@@ -1396,23 +1396,28 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	c, sink := connectWithTrace(ctx, t)
 	fixture, err := installAgents(t, c, "staff")
 	require.NoError(t, err)
-	workerScript := recomposeRecordingTurn(core.NewQuery(c).LLM(), "inspect worker", "parentName")
-	// Recompose removes the original leading prompt and appends its replacement
-	// during the reload tool call. Record that mid-conversation system message.
+	workerScript := recomposeRecordingTurn(core.NewQuery(c).LLM().WithSystemPrompt("Worker role: helper"), "inspect worker", "parentName")
 	reloadCall := recomposeTool("refresh_reload", "reload")
 	parentCall := recomposeTool("refresh_parent", "parentName")
 	workerScript = workerScript.WithPrompt("refresh worker").
-		WithResponse([]core.LLMContentBlockInput{reloadCall}).
+		WithResponse([]core.LLMContentBlockInput{reloadCall})
+	workerModel := cannedRecordingModel(ctx, t, c, workerScript)
+	// Recomposition replaces the leading prompt with one at the end of the
+	// history. Switch recordings during reload to match that new history.
+	workerScript = workerScript.WithoutSystemPrompts().
 		WithSystemPrompt("Updated worker role: helper").
 		WithToolResult(reloadCall.CallID, "", false).
 		WithResponse([]core.LLMContentBlockInput{parentCall}).
 		WithToolResult(parentCall.CallID, "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "refresh worker done"}})
 	workerScript = recomposeRecordingTurn(workerScript, "restored worker", "parentName")
-	workerModel := cannedRecordingModel(ctx, t, c, workerScript)
+	reloadedModel := cannedRecordingModel(ctx, t, c, workerScript)
 	source, err := fixture.File("../staff/main.dang").Contents(ctx)
 	require.NoError(t, err)
-	source = strings.ReplaceAll(source, "__WORKER_MODEL__", workerModel)
+	source = strings.NewReplacer(
+		"__WORKER_MODEL__", workerModel,
+		"__RELOADED_WORKER_MODEL__", reloadedModel,
+	).Replace(source)
 	ws := agentFixtureWorkspace(fixture.WithNewFile("../staff/main.dang", source))
 
 	// Discovery remains directive-based even though explicit asExpertise is
@@ -1421,7 +1426,7 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	defaults := recordedExpertise(ctx, t, c, defaultLLM)
 	require.Len(t, defaults, 1)
 	require.Equal(t, "dag://#Staff.agent", defaults[0].Artifact.URI)
-	chiefModel := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(core.NewQuery(c).LLM(), "hire child", "hire"))
+	chiefModel := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(defaultLLM, "hire child", "hire"))
 	chiefEntries, err := uriExpertiseIDs(ctx, c, ws, "staff/agent")
 	require.NoError(t, err)
 	chief := spawnWithExpertise(ctx, t, c, core.NewQuery(c).LLM(core.LLMOpts{Model: chiefModel}).WithWorkspace(ws), "chief", chiefEntries)
