@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/leases"
-	cerrdefs "github.com/containerd/errdefs"
 	"github.com/stretchr/testify/require"
 
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -13,22 +12,6 @@ import (
 )
 
 const leaseExpireLabel = "containerd.io/gc.expire"
-
-func requireSnapshotGone(t *testing.T, store *testutil.Store, snapshotID string) {
-	t.Helper()
-	ctx := context.Background()
-	_, err := store.Snapshots.Stat(ctx, snapshotID)
-	require.True(t, cerrdefs.IsNotFound(err), "snapshot %s still exists: %v", snapshotID, err)
-	all, err := store.Leases.List(ctx)
-	require.NoError(t, err)
-	for _, lease := range all {
-		resources, err := store.Leases.ListResources(ctx, lease)
-		require.NoError(t, err)
-		for _, resource := range resources {
-			require.NotEqual(t, snapshotID, resource.ID, "lease %s still references %s", lease.ID, snapshotID)
-		}
-	}
-}
 
 func operationLeaseOf(t *testing.T, ctx context.Context, store *testutil.Store) leases.Lease {
 	t.Helper()

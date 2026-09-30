@@ -425,3 +425,7 @@ func TestCachePersistenceWorkerUsesEncodedSnapshotLinks(t *testing.T) {
 var _ bkcache.SnapshotManager = (*fakeSnapshotManager)(nil)
 var _ PersistedObject = (*persistSnapshotValue)(nil)
 var _ PersistedSnapshotRefLinkProvider = (*persistSnapshotValue)(nil)
+
+func (*fakeSnapshotManager) LeaseExistingSnapshot(context.Context, string) (bkcache.ImmutableRef, error) {
+	panic("unexpected LeaseExistingSnapshot")
+}

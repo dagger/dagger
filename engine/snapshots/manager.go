@@ -65,6 +65,7 @@ type Accessor interface {
 
 type SnapshotManager interface {
 	Accessor
+	LeaseExistingSnapshot(context.Context, string) (ImmutableRef, error)
 	SnapshotSize(ctx context.Context, snapshotID string) (int64, error)
 	// SnapshotParent returns the snapshot's parent ID, or "" for a base
 	// snapshot. Owner leases retain the whole parent chain.
