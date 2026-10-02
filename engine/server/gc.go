@@ -100,6 +100,11 @@ func (srv *Server) PruneEngineLocalCacheEntries(ctx context.Context, opts core.E
 	if err != nil {
 		return nil, fmt.Errorf("failed to prune dagql cache: %w", err)
 	}
+	// Like a GC pass, an explicit prune also reclaims data released outside
+	// any prune, even when it removes no entries itself.
+	if err := srv.snapshotGarbage.CollectIfPending(ctx); err != nil {
+		return nil, fmt.Errorf("collect snapshot garbage: %w", err)
+	}
 	if len(report.Entries) == 0 {
 		return &core.EngineCacheEntrySet{}, nil
 	}
