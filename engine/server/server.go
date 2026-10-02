@@ -92,6 +92,7 @@ type Server struct {
 
 	containerdMetaBoltDB *bolt.DB
 	containerdMetaDB     *ctdmetadata.DB
+	snapshotGarbage      *snapshotGarbage
 	localContentStore    content.Store
 	contentStore         *containerdsnapshot.Store
 	builtinContentStore  content.Store
@@ -540,14 +541,8 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	srv.workerDefaultGCPolicy = getDefaultDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.rootDir)
 
 	dagqlCacheDBPath := filepath.Join(srv.rootDir, "dagql-cache.db")
-	snapshotGC := func(ctx context.Context) error {
-		stats, err := srv.containerdMetaDB.GarbageCollect(ctx)
-		if err != nil {
-			return err
-		}
-		slog.Debug("containerd garbage collect after dagql prune", "stats", stats)
-		return nil
-	}
+	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB)
+	snapshotGC := srv.snapshotGarbage.Collect
 	srv.engineCache, err = dagql.NewCache(ctx, dagqlCacheDBPath, srv.workerCache, snapshotGC)
 	if err != nil {
 		return localCacheStateResetDagqlOpenFailed, fmt.Errorf("failed to create dagql cache: %w", err)
@@ -598,6 +593,7 @@ func (srv *Server) closeLocalCacheStateForReset() error {
 	srv.snapshotterName = ""
 	srv.localContentStore = nil
 	srv.containerdMetaDB = nil
+	srv.snapshotGarbage = nil
 	srv.leaseManager = nil
 	srv.contentStore = nil
 	srv.workerGCPolicies = nil
