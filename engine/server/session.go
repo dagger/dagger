@@ -820,10 +820,15 @@ func (sess *daggerSession) telemetryReadersLocked(origin *clientRecord, ancestor
 }
 
 // withSessionStore appends the main client to the clients that read origin's
-// telemetry when origin's root is another root client, so the main client's
-// store holds the telemetry of the whole session. A root client always keeps
-// its store, so the main client is always a reader.
+// telemetry when origin's root is another root client in a detached session,
+// so the main client's store holds the telemetry of the whole session for the
+// session stream. In an attached session the main client's store holds only
+// its own work, since that is what its display shows. A root client always
+// keeps its store, so the main client is always a reader.
 func (sess *daggerSession) withSessionStore(origin *clientRecord, readers []string) []string {
+	if !sess.detached {
+		return readers
+	}
 	root := origin.clientID
 	if len(origin.parentClientIDs) > 0 {
 		root = origin.parentClientIDs[0]
