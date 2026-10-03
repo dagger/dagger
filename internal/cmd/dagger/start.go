@@ -165,6 +165,14 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 		jobs.Go(func() (err error) {
 			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
+			// Start the service on its own, so that it belongs to the session
+			// rather than to this client's port forward, and keeps running
+			// when this client leaves. The tunnel below forwards the service
+			// with the host's port choices applied (tunnels[i]); the backends
+			// of both are the same running containers.
+			if _, err := core.Ref[*core.Service](query, result.Value.ID).Start(serviceCtx); err != nil {
+				return err
+			}
 			tunnel, err := core.NewQuery(dag).Host().Tunnel(tunnels[i], core.HostTunnelOpts{AllInterfaces: startAllInterfaces}).Start(serviceCtx)
 			if err != nil {
 				return err
