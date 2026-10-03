@@ -244,6 +244,25 @@ func withEngineAction(
 
 		Frontend.SetClient(sess.Dagger())
 
+		if params.Background {
+			reportBackgroundSession(sess.SessionID)
+			// A background client exits when the engine closes it or ends
+			// its session.
+			var cancel context.CancelCauseFunc
+			ctx, cancel = context.WithCancelCause(ctx)
+			cleanup.Add("stop watching the session", func() error {
+				cancel(nil)
+				return nil
+			})
+			go func() {
+				select {
+				case <-sess.AttachablesDone():
+					cancel(errors.New("the session ended or closed this client"))
+				case <-ctx.Done():
+				}
+			}()
+		}
+
 		return cleanup.Run, fn(ctx, sess)
 	})
 }
