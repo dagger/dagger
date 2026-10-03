@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -406,6 +407,14 @@ func frontendCanPrompt(fe idtui.Frontend) bool {
 // after initEngineTelemetry. Shared by withEngine and withSetupSessions.
 func finalizeEngineParams(ctx context.Context, params client.Params) (client.Params, error) {
 	params.GitRemote, params.WorkspacePath = cloudWorkspace(ctx, params.Workspace)
+
+	if sessionFlag != "" {
+		params.SessionID = sessionFlag
+		params.JoinExistingSession = true
+	}
+	if params.Command == "" {
+		params.Command = strings.Join(append([]string{"dagger"}, os.Args[1:]...), " ")
+	}
 
 	params.CloudURLCallback = func(ctx context.Context, url string, msg string, logged bool) {
 		Frontend.SetCloudURL(ctx, url, msg, logged)
