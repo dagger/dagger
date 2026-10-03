@@ -118,7 +118,7 @@ func TestMayCallEngineFlags(t *testing.T) {
 	flags := pflag.NewFlagSet("engine", pflag.ContinueOnError)
 	installMayCallEngineFlags(flags)
 
-	expected := []string{"cloud", "engine", "interactive", "interactive-command", "profile", "profile-ebpf", "shell-command-on-error", "shell-on-error", "stop-timeout"}
+	expected := []string{"cloud", "engine", "interactive", "interactive-command", "profile", "profile-ebpf", "session", "shell-command-on-error", "shell-on-error", "stop-timeout"}
 	var count int
 	flags.VisitAll(func(*pflag.Flag) { count++ })
 	require.Equal(t, len(expected), count)
@@ -284,6 +284,7 @@ func TestMayCallEngineCommands(t *testing.T) {
 		"dagger sdk scope name",
 		"dagger sdk scope sdk",
 		"dagger session",
+		"dagger sessions",
 		"dagger settings",
 		"dagger setup",
 		"dagger script",
@@ -686,6 +687,7 @@ func TestMayRenderPipelineCommands(t *testing.T) {
 		"dagger query",
 		"dagger run",
 		"dagger session",
+		"dagger sessions",
 		"dagger script",
 		"dagger shell",
 		"dagger trace",
