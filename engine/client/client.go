@@ -214,6 +214,10 @@ type Params struct {
 	// HostPolicy limits what this client does on its host for the engine.
 	// Nil serves every host request. See HostPolicy.
 	HostPolicy *HostPolicy
+
+	// DetachedSession makes a session this client creates outlive it; see
+	// engine.ClientMetadata.DetachedSession.
+	DetachedSession bool
 }
 
 type Client struct {
@@ -2315,6 +2319,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		Profile:                        c.Profile,
 		ProfileEBPF:                    c.ProfileEBPF,
 		PromptQueue:                    c.PromptQueue,
+		DetachedSession:                c.DetachedSession,
 	}
 	if c.primarySpan.IsValid() {
 		md.PrimaryTraceID = c.primarySpan.TraceID().String()
