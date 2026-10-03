@@ -55,9 +55,11 @@ var (
 	cpuprofile = os.Getenv("CPUPROFILE")
 	pprofAddr  = os.Getenv("PPROF")
 
-	workdir      string
-	workspaceRef string
-	workspaceEnv string
+	workdir string
+	// invocationDir is the directory the CLI was started in, before --workdir.
+	invocationDir string
+	workspaceRef  string
+	workspaceEnv  string
 
 	silent                    = silentFromEnv()
 	verbose                   int
@@ -1094,6 +1096,7 @@ func Main() {
 	// whoever holds it register commands the terminal runs later.
 	resumeToken = takeResumeToken(os.Getenv, os.Unsetenv)
 	runSSHAskpass()
+	setupBackgroundMode()
 	installRootGlobalFlags()
 	if err := validateFlagCapabilities(rootCmd, os.Args[1:]); err != nil {
 		cmd, _ := resolveCommand(rootCmd, os.Args[1:])
@@ -1103,7 +1106,8 @@ func Main() {
 	// Some global flags affect how the client connects, so read them before
 	// Cobra executes the command tree. Cobra still does the normal parse later.
 	commandArgs := parseGlobalFlags(rootCmd, os.Args[1:])
-	invocationDir, err := pathutil.Getwd()
+	var err error
+	invocationDir, err = pathutil.Getwd()
 	if err != nil {
 		fmt.Fprintln(stderr, rootCmd.ErrPrefix(), err)
 		os.Exit(1)
@@ -1142,6 +1146,11 @@ func Main() {
 	}
 	replayGlobalFlags(rootCmd)
 	configureProgressOptions()
+	if inBackground {
+		// The background copy of a detached command writes plain progress to
+		// its log file.
+		progress = "plain"
+	}
 	if err := resolveProgressFrontend(); err != nil {
 		fmt.Fprintf(stderr, "%s\n", err)
 		exitWithCode(1)
@@ -1170,8 +1179,14 @@ func Main() {
 			return discovery.execute(ctx, rootCmd.ExecuteContext)
 		}
 	}
-	if err := execute(ctx); err != nil {
-		exitWithCode(commandErrorStatus(err))
+	err = execute(ctx)
+	code := 0
+	if err != nil {
+		code = commandErrorStatus(err)
+	}
+	finishBackground(err, code)
+	if code != 0 {
+		exitWithCode(code)
 	}
 	stop()
 }
