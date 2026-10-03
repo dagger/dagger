@@ -336,6 +336,11 @@ type ClientMetadata struct {
 	// ProfileEBPF names the eBPF programs a profiled session asks for (see
 	// engine/ebpf/wcbpf), loaded while it lasts.
 	ProfileEBPF []string `json:"profile_ebpf,omitempty"`
+
+	// DetachedSession asks for the session this client creates to outlive it:
+	// a detached session ends only when it is stopped through the engine API
+	// or when the engine stops. Only the creating client's value is used.
+	DetachedSession bool `json:"detached_session,omitempty"`
 }
 
 type suppressTelemetryCtxKey struct{}
