@@ -768,7 +768,7 @@ func (sess *daggerSession) telemetryRouteClientIDs(record *clientRecord) ([]stri
 			return nil, fmt.Errorf("telemetry ancestor client %q has mismatched ancestry for client %q", parentID, record.clientID)
 		}
 	}
-	return sess.telemetryReadersLocked(record, record.parentClientIDs), nil
+	return sess.withSessionStore(record, sess.telemetryReadersLocked(record, record.parentClientIDs)), nil
 }
 
 // telemetryRouteOriginClientID resolves an immutable origin ID through the
@@ -800,7 +800,7 @@ func (sess *daggerSession) telemetryRouteOriginClientID(originClientID string) (
 		}
 		route = append(route, parentID)
 	}
-	return sess.telemetryReadersLocked(record, record.parentClientIDs), nil
+	return sess.withSessionStore(record, sess.telemetryReadersLocked(record, record.parentClientIDs)), nil
 }
 
 // telemetryReadersLocked returns origin and its validated ancestors, in that
@@ -817,6 +817,21 @@ func (sess *daggerSession) telemetryReadersLocked(origin *clientRecord, ancestor
 		}
 	}
 	return readers
+}
+
+// withSessionStore appends the main client to the clients that read origin's
+// telemetry when origin's root is another root client, so the main client's
+// store holds the telemetry of the whole session. A root client always keeps
+// its store, so the main client is always a reader.
+func (sess *daggerSession) withSessionStore(origin *clientRecord, readers []string) []string {
+	root := origin.clientID
+	if len(origin.parentClientIDs) > 0 {
+		root = origin.parentClientIDs[0]
+	}
+	if root == sess.mainClientCallerID {
+		return readers
+	}
+	return append(readers, sess.mainClientCallerID)
 }
 
 // telemetryDeliveryClientIDs preserves the delivery-domain key order used by
@@ -2894,13 +2909,25 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 			return telemetryRecordErr(path, err)
 		}
 		mux = http.NewServeMux()
-		mux.HandleFunc("GET /v1/traces", httpHandlerFunc(srv.telemetryPubSub.TracesSubscribeHandler, record))
-		mux.HandleFunc("GET /v1/logs", httpHandlerFunc(srv.telemetryPubSub.LogsSubscribeHandler, record))
-		mux.HandleFunc("GET /v1/metrics", httpHandlerFunc(srv.telemetryPubSub.MetricsSubscribeHandler, record))
-		mux.HandleFunc("POST /v1/logs/query", httpHandlerFunc(srv.telemetryPubSub.LogsQueryHandler, record))
-		mux.HandleFunc("POST /v1/logs/search", httpHandlerFunc(srv.telemetryPubSub.LogsSearchHandler, record))
-		mux.HandleFunc("POST "+enginetel.LiveFlushPath, httpHandlerFunc(srv.telemetryPubSub.FlushHandler, record))
-		mux.HandleFunc("POST "+enginetel.LiveSpanQueryPath, httpHandlerFunc(srv.telemetryPubSub.SpansQueryHandler, record))
+		// The store the reads and the flush go to. A session telemetry request
+		// (engine.SessionTelemetryHeader) reads the main client's store, the
+		// requests that go with a subscription included: the log and span
+		// queries and the flush. Only a client's own telemetry, POSTed to the
+		// ingest handlers below, always goes to its own store.
+		store := record
+		if r.Header.Get(engine.SessionTelemetryHeader) == "true" {
+			store, err = srv.clientRecordFromIDs(clientMetadata.SessionID, record.daggerSession.mainClientCallerID)
+			if err != nil {
+				return fmt.Errorf("get main client record: %w", err)
+			}
+		}
+		mux.HandleFunc("GET /v1/traces", httpHandlerFunc(srv.telemetryPubSub.TracesSubscribeHandler, store))
+		mux.HandleFunc("GET /v1/logs", httpHandlerFunc(srv.telemetryPubSub.LogsSubscribeHandler, store))
+		mux.HandleFunc("GET /v1/metrics", httpHandlerFunc(srv.telemetryPubSub.MetricsSubscribeHandler, store))
+		mux.HandleFunc("POST /v1/logs/query", httpHandlerFunc(srv.telemetryPubSub.LogsQueryHandler, store))
+		mux.HandleFunc("POST /v1/logs/search", httpHandlerFunc(srv.telemetryPubSub.LogsSearchHandler, store))
+		mux.HandleFunc("POST "+enginetel.LiveFlushPath, httpHandlerFunc(srv.telemetryPubSub.FlushHandler, store))
+		mux.HandleFunc("POST "+enginetel.LiveSpanQueryPath, httpHandlerFunc(srv.telemetryPubSub.SpansQueryHandler, store))
 		// The client's own telemetry (engine.ClientTelemetryIngestHeader).
 		ps := srv.telemetryPubSub
 		mux.HandleFunc("POST /v1/traces", ps.clientIngestHandler(ps.ingestClientTraces, record))

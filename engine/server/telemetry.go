@@ -908,8 +908,23 @@ func fetchLogRows(ctx context.Context, db *clientdb.DB, since int64, limit int, 
 	return logs[len(logs)-1].ID, keptRows(logs, keep), len(logs), nil
 }
 
+// streamViewerID returns the client a telemetry stream is for. The stream
+// leaves out the rows ingested from that client, which it has already. It is
+// the client of record, except in a session telemetry stream, which reads the
+// main client's store for whichever client subscribed: that client's own
+// ingested rows are in the main client's store too, and so are the main
+// client's, which the subscriber has not seen.
+func streamViewerID(r *http.Request, record *clientRecord) string {
+	if r.Header.Get(engine.SessionTelemetryHeader) == "true" {
+		if md, err := engine.ClientMetadataFromHTTPHeaders(r.Header); err == nil && md.ClientID != "" {
+			return md.ClientID
+		}
+	}
+	return record.clientID
+}
+
 func (ps *PubSub) TracesSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
-	keep := streamedSpanRow(record.clientID)
+	keep := streamedSpanRow(streamViewerID(r, record))
 	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		return fetchTraceStreamBatchFiltered(ctx, db, since, limit, keep)
 	})
@@ -938,7 +953,7 @@ func fetchTraceStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since i
 }
 
 func (ps *PubSub) LogsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
-	keep := streamedLogRow(record.clientID)
+	keep := streamedLogRow(streamViewerID(r, record))
 	if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayPresence {
 		return ps.serveLiveStream(w, r, record, presenceLogFetcher(keep), enginetel.MaxLivePayloadSize, liveStreamOptions{indexed: true})
 	}
@@ -965,7 +980,7 @@ func fetchLogStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since int
 }
 
 func (ps *PubSub) MetricsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
-	keep := streamedMetricRow(record.clientID)
+	keep := streamedMetricRow(streamViewerID(r, record))
 	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		metrics, err := db.Read().SelectMetricsSince(ctx, clientdb.SelectMetricsSinceParams{
 			ID:    since,
@@ -1628,7 +1643,12 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 
 	streamCtx, stopStream := context.WithCancel(r.Context())
 	defer stopStream()
-	streamEnd := record.telemetryStreamEnd(streamCtx)
+	// A client's stream ends when the client shuts down; a session stream,
+	// when the session does.
+	var streamEnd <-chan struct{} = record.daggerSession.shutdownCh
+	if r.Header.Get(engine.SessionTelemetryHeader) != "true" {
+		streamEnd = record.telemetryStreamEnd(streamCtx)
+	}
 	terminating := opts.oneShot
 	batchLimit := otlpBatchSize
 	// Each batch is encoded into the buffer the last written one used: a
