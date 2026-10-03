@@ -229,7 +229,8 @@ type Params struct {
 	SessionTelemetry bool
 
 	// Background and Command describe this client process in session
-	// listings; see engine.ClientMetadata.
+	// listings; see engine.ClientMetadata. A background client has no
+	// terminal, so it does not serve one.
 	Background bool
 	Command    string
 }
@@ -295,6 +296,8 @@ type Client struct {
 	bkName     string
 	numCPU     int
 	sessionSrv *SessionAttachablesServer
+	// attachablesDone is closed when the attachables connection ends.
+	attachablesDone chan struct{}
 
 	// A client for the dagger API that is directly hooked up to this engine client.
 	// Currently used for the dagger CLI so it can avoid making a subprocess of itself...
@@ -844,13 +847,16 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		authprovider.NewDockerAuthProvider(config.LoadDefaultConfigFile(os.Stderr), nil),
 		// host=>container networking
 		h2c.NewTunnelListenerAttachable(ctx),
-		// terminal
-		terminal.NewTerminalAttachable(ctx, c.Params.WithTerminal),
 		// Git attachable
 		git.NewGitAttachable(ctx, git.GitAttachableOpts{
 			PromptHandler:        c.Params.PromptHandler,
 			SSHAskpassExecutable: c.Params.SSHAskpassExecutable,
 		}),
+	}
+
+	if !c.Params.Background {
+		// terminal
+		attachables = append(attachables, terminal.NewTerminalAttachable(ctx, c.Params.WithTerminal))
 	}
 
 	if c.Params.Stdin != nil && c.Params.Stdout != nil {
@@ -935,7 +941,9 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 // cancelled command still needs them to persist workspace locks and finish
 // other cleanup; Close stops them after the engine acknowledges shutdown.
 func (c *Client) runSessionAttachables() {
+	c.attachablesDone = make(chan struct{})
 	c.eg.Go(func() error {
+		defer close(c.attachablesDone)
 		ctx, cancel, err := c.withClientCloseCancel(c.internalCtx)
 		if err != nil {
 			return err
@@ -971,6 +979,13 @@ func (c *Client) SessionLost() error {
 		return *err
 	}
 	return nil
+}
+
+// AttachablesDone is closed when this client's attachables connection ends:
+// when the client closes, or when the engine closes the client or ends its
+// session.
+func (c *Client) AttachablesDone() <-chan struct{} {
+	return c.attachablesDone
 }
 
 // HostPolicyViolation returns the first host request that the host policy
