@@ -429,6 +429,12 @@ const (
 	// already.
 	ClientTelemetryIngestHeader = "X-Dagger-Client-Telemetry-Ingest"
 	ClientTelemetryIngestStore  = "store"
+
+	// SessionTelemetryHeader, set to "true" on a telemetry subscription,
+	// subscribes to the whole session's telemetry instead of the client's
+	// own: the stream replays and follows the store of the session's main
+	// client, which every client's telemetry reaches, until the session ends.
+	SessionTelemetryHeader = "X-Dagger-Session-Telemetry"
 )
 
 func (m ClientMetadata) AppendToHTTPHeaders(h http.Header) http.Header {
