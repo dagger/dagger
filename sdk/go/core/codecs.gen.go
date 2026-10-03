@@ -235,6 +235,24 @@ func (r *EngineCacheEntrySet) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *EngineSession) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = EngineSession{query: selectNode(initRoot().QueryBuilder(), id, "EngineSession")}
+	return nil
+}
+
+func (r *EngineSessionClient) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = EngineSessionClient{query: selectNode(initRoot().QueryBuilder(), id, "EngineSessionClient")}
+	return nil
+}
+
 func (r *EnumTypeDef) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
