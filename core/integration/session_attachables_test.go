@@ -11,6 +11,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,15 +21,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/charmbracelet/huh"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/engine/client"
+	"github.com/dagger/dagger/engine/session/terminal"
 	"github.com/dagger/dagger/internal/buildkit/identity"
 )
 
@@ -47,6 +51,86 @@ func connectEngineClient(ctx context.Context, t testing.TB, params client.Params
 	require.NoError(t, err)
 	t.Cleanup(func() { c.Close() })
 	return c
+}
+
+func (SessionAttachablesSuite) TestTerminalGoesToRequestingClient(ctx context.Context, t *testctx.T) {
+	var mu sync.Mutex
+	var opened []string
+	recordTerminal := func(name string) terminal.WithTerminalFunc {
+		return func(func(io.Reader, io.Writer, io.Writer) error) error {
+			mu.Lock()
+			opened = append(opened, name)
+			mu.Unlock()
+			return errors.New("test terminal declined")
+		}
+	}
+
+	creator := connectEngineClient(ctx, t, client.Params{WithTerminal: recordTerminal("creator")})
+	joiner := connectEngineClient(ctx, t, client.Params{
+		SessionID:    creator.SessionID,
+		WithTerminal: recordTerminal("joiner"),
+	})
+
+	_, err := core.NewQuery(joiner.Dagger()).Container().
+		From(alpineImage).
+		WithEnvVariable("BUST", identity.NewID()).
+		Terminal().
+		Sync(ctx)
+	require.Error(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"joiner"}, opened)
+}
+
+// recordingPromptHandler answers every yes/no question yes and records what
+// it was asked.
+type recordingPromptHandler struct {
+	mu      sync.Mutex
+	prompts []string
+}
+
+func (h *recordingPromptHandler) HandlePrompt(_ context.Context, _, prompt string, dest any) error {
+	h.mu.Lock()
+	h.prompts = append(h.prompts, prompt)
+	h.mu.Unlock()
+	if b, ok := dest.(*bool); ok {
+		*b = true
+	}
+	return nil
+}
+
+func (h *recordingPromptHandler) HandleForm(context.Context, *huh.Form) error {
+	return errors.New("forms are not used by this test")
+}
+
+// TestPromptGoesToOwningClient covers who is asked a question that a call
+// makes in a session with two root clients: the client that made the call, on
+// its own terminal. A client with no prompt handler is not asked, and
+// the other client does not answer for it.
+func (SessionAttachablesSuite) TestPromptGoesToOwningClient(ctx context.Context, t *testctx.T) {
+	// The creator has no prompt handler; the joiner has one.
+	creator := connectEngineClient(ctx, t, client.Params{})
+	prompts := &recordingPromptHandler{}
+	joiner := connectEngineClient(ctx, t, client.Params{
+		SessionID:     creator.SessionID,
+		PromptHandler: prompts,
+	})
+
+	// The joiner's call asks the joiner, and its answer is the result.
+	answer, err := core.NewQuery(joiner.Dagger()).Prompt("joiner question").Boolean(ctx)
+	require.NoError(t, err)
+	require.True(t, answer)
+
+	// Nobody can answer the creator's call, so it gets the default, no.
+	answer, err = core.NewQuery(creator.Dagger()).Prompt("creator question").Boolean(ctx)
+	require.NoError(t, err)
+	require.False(t, answer)
+
+	prompts.mu.Lock()
+	defer prompts.mu.Unlock()
+	require.Len(t, prompts.prompts, 1)
+	require.Contains(t, prompts.prompts[0], "joiner question")
 }
 
 const (
