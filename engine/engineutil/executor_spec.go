@@ -1331,6 +1331,28 @@ func (c *Client) setProxyEnvs(_ context.Context, state *execState) error {
 		}
 	}
 
+	// Every other _DAGGER_ENGINE_SYSTEMENV_<NAME> set on the engine reaches
+	// every exec as <NAME>, e.g. UV_DEFAULT_INDEX for engines that must use
+	// internal mirrors, so containers that module code builds, which cannot
+	// declare system env variables, pick them up too. The Go module settings
+	// are left to the rules above.
+	for _, kv := range os.Environ() {
+		name, ok := strings.CutPrefix(kv, systemEnvPrefix)
+		if !ok {
+			continue
+		}
+		systemEnvName, systemVal, _ := strings.Cut(name, "=")
+		if systemEnvName == "" || handled[systemEnvName] || slices.Contains(goModuleEnvNames, systemEnvName) {
+			continue
+		}
+		if _, ok := state.origEnvMap[systemEnvName]; ok {
+			// don't overwrite explicit user-provided values
+			continue
+		}
+		handled[systemEnvName] = true
+		state.spec.Process.Env = append(state.spec.Process.Env, systemEnvName+"="+systemVal)
+	}
+
 	return nil
 }
 
