@@ -2190,6 +2190,10 @@ func (s *directorySchema) asGit(
 		CommittedCheckout: args.CommittedCheckout,
 		Scoped:            args.Scoped,
 	}
+	// Git must read only the directory's own files.
+	if err := backend.ValidateSelfContained(ctx); err != nil {
+		return inst, err
+	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
 		return inst, err
