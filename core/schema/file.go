@@ -554,4 +554,3 @@ func (s *fileSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.F
 	}
 	return syncedID(ctx, parent, args.Recipe)
 }
-
