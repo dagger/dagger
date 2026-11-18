@@ -57,15 +57,16 @@ In each CI job, set `DAGGER_ENGINE` to the engine for the checks of that job:
 |---|---|
 | Same Kubernetes node as the CI runner | `unix:///run/dagger/engine.sock` |
 | Kubernetes pod, and the CI runner can use `kubectl` | `kube-pod://POD?namespace=NAMESPACE` |
+| Kubernetes pod that the CLI starts with `kubectl` | `image+kubectl://IMAGE?namespace=NAMESPACE` |
 | Other host on the network | `tcp://HOST:PORT` |
 | Other host, with client certificates | `tls://HOST:PORT?ca_path=CA&cert_path=CERT&key_path=KEY` |
 | Cloud Engines | `cloud` |
 
-Set `DAGGER_ENGINE` in every CI job. If it is not set, the CLI starts an engine on the CI runner. On an ephemeral runner, the cache of that engine is lost after each job.
+Set `DAGGER_ENGINE` in every CI job. If it is not set, the CLI starts an engine on the CI runner. If the runner has no container runtime, but `kubectl` on the runner can create pods, the CLI starts the engine as a pod in the current namespace instead. On an ephemeral runner, the cache of an engine on the runner is lost after each job.
 
 Install the CLI in the CI job at the same version as the engine.
 
-A `tcp://` address has no authentication. Any system that can connect to the port can run containers on the engine. Make the port available only on a private network that the CI runners use, or [require client certificates](#require-client-certificates). With `kube-pod://`, the Kubernetes permissions of the CI runner control access to the engine.
+A `tcp://` address has no authentication. Any system that can connect to the port can run containers on the engine. Make the port available only on a private network that the CI runners use, or [require client certificates](#require-client-certificates). With `kube-pod://` and `image+kubectl://`, the Kubernetes permissions of the CI runner control access to the engine.
 
 To run a check on Cloud Engines, set `DAGGER_ENGINE=cloud` and `DAGGER_CLOUD_TOKEN`. With this token, the CLI also sends the traces of the job to Dagger Cloud.
 
@@ -184,6 +185,57 @@ DAGGER_ENGINE='kube-pod://checks-dagger-helm-engine-0?namespace=dagger' dagger c
 
 To put more than one engine behind one address, use a TCP load balancer with source IP affinity. A CLI session opens more than one connection to the engine, and all of them must go to the same engine. Without affinity, the session fails. On Kubernetes, give the engines of the group a shared label with the chart's `engine.labels` value. Then create a Service that selects this label and sets `sessionAffinity: ClientIP`. If the CI runners connect through NAT with one source IP, all their jobs go to one engine.
 
+### Start the engine from the CI job
+
+Without the Helm chart, the CLI can start the engine itself. With `image+kubectl://`, the CLI in the CI job uses `kubectl` to run the engine image as a pod, then connects to the pod with `kubectl exec`:
+
+<CodeBlock language="shell">
+{`DAGGER_ENGINE='image+kubectl://registry.dagger.io/engine:v${daggerVersion}?namespace=dagger&volume=pvc:dagger-cache&requests=cpu=4,memory=16Gi' dagger check`}
+</CodeBlock>
+
+Give the engine image with the same version as the CLI. To pull from a mirror, give the image in the mirror instead.
+
+The CLI names the pod `dagger-engine-VERSION-HASH`, after the engine version and a hash of the pod configuration. Later jobs with the same CLI version and configuration reuse that pod and its cache. Jobs with a different configuration, for example other `requests` or another `engine.json`, get their own pod, so they do not replace each other's engine. To choose the pod name, add `pod=NAME`.
+
+The CLI gives the objects that it creates the [recommended labels](https://kubernetes.io/docs/concepts/overview/working-with-objects/common-labels/): `app.kubernetes.io/name=dagger-engine`, `app.kubernetes.io/part-of=dagger`, `app.kubernetes.io/component=engine`, `app.kubernetes.io/managed-by=dagger`, `app.kubernetes.io/version` with the engine version, and `app.kubernetes.io/instance` with the pod name. When the CLI version changes, the CLI deletes the engine pods, ConfigMaps and Secrets with `managed-by=dagger`, `component=engine` and another version before it starts the pod for the new version. It does not touch other objects in the namespace, or engine pods of the same version with another configuration. To keep the engines of other versions, add `cleanup=false`.
+
+These URL parameters configure the pod:
+
+| Parameter | Value |
+|---|---|
+| `namespace`, `context`, `kubeconfig` | The cluster and namespace. They default to those of the current `kubectl` context |
+| `volume` | The volume for the cache: `emptyDir` (the default), `emptyDir:SIZE_LIMIT`, `pvc:CLAIM`, `hostPath:PATH`, or a JSON Kubernetes `VolumeSource` |
+| `requests`, `limits` | Resources for the engine container, as `NAME=QUANTITY` pairs separated by commas |
+| `env` | An environment variable for the engine, as `KEY=VALUE`. Repeat it for more variables |
+
+An `emptyDir` volume is lost when the pod is deleted. With a `pvc:` or `hostPath:` volume, the cache survives when the pod restarts or is replaced. Each pod uses its own directory on the volume, so the first job after an upgrade or a configuration change starts with an empty cache. The CLI does not delete the directories of old pods.
+
+A `ReadWriteOnce` PVC can be attached to only one node at a time. The CLI deletes the pods of old versions before it starts a new one, so an upgrade can move the engine to another node. But two engine pods with different configurations cannot run on different nodes at the same time. To share one PVC between them, use a `ReadWriteMany` PVC, or give every job that uses the PVC the same configuration.
+
+Before it starts the engine, the CLI checks that the CI runner has all of these permissions in the namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dagger-engine
+  namespace: dagger
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps, secrets]
+    verbs: [get, list, create, patch, delete]
+```
+
+The CLI stores `DAGGER_CLOUD_TOKEN`, if it is set, in a Secret with the name of the pod. It also stores [`engine.json`](#configure-the-engines) in a ConfigMap with that name.
+
+The engine pod runs as a privileged container, so the namespace must allow privileged pods.
+
 ## Deploy with Docker
 
 On a host without Kubernetes, run the engine image with Docker:
@@ -229,5 +281,6 @@ The engine reads [`engine.json`](../reference/config-files/engine-json.mdx) at s
 
 - **Helm chart:** set the `engine.configJson` value
 - **Docker:** mount the file at `/etc/dagger/engine.json`
+- **`image+kubectl://`:** put the file on the CI runner at `$XDG_CONFIG_HOME/dagger/engine.json`, by default `~/.config/dagger/engine.json`. The CLI copies it into a ConfigMap and mounts it in the engine pod
 
 A few settings, such as registry client certificates, are only available in `engine.toml`. See [Settings only in engine.toml](../reference/config-files/engine-json.mdx#settings-only-in-enginetoml).
