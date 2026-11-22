@@ -235,6 +235,11 @@ type persistedEdge struct {
 // (Query._builtinContainer) is gone: the built-in SDKs' files come through the
 // image's entries. Older stores holding its records cannot decode them, so
 // they are wiped on import.
+//
+// A store also holds answers the engine's content checksum computed
+// (engine/contenthash), such as Directory.digest's, whose format a release
+// may change. A change to the checksum's output raises this version, so an
+// old store is wiped rather than serving an old digest beside new ones.
 const cachePersistenceSchemaVersion = "24"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
