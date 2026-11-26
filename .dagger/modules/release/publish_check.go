@@ -599,6 +599,7 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --netlify-token=env://FAKE_NETLIFY_TOKEN \
   --netlify-api-url "http://mock:8080/netlify/api/v1" \
   --pypi-token=env://FAKE_PYPI_TOKEN \
+  --pypi-clients-core-token=env://FAKE_PYPI_CLIENTS_CORE_TOKEN \
   --pypi-url "http://mock:8080/pypi/legacy/" \
   --npm-token=env://FAKE_NPM_TOKEN \
   --npm-registry-url "http://verdaccio:4873" \
@@ -627,6 +628,7 @@ exit "$status"
 		WithSecretVariable("FAKE_GITHUB_TOKEN", core.SetSecret("fake-github-token-"+randomID(), publishCheckRegistryPass)).
 		WithSecretVariable("FAKE_NETLIFY_TOKEN", core.SetSecret("fake-netlify-token-"+randomID(), "fake-netlify-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_PYPI_TOKEN", core.SetSecret("fake-pypi-token-"+randomID(), "fake-pypi-token"+tokenSuffix)).
+		WithSecretVariable("FAKE_PYPI_CLIENTS_CORE_TOKEN", core.SetSecret("fake-clients-core-token-"+randomID(), "fake-clients-core-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_NPM_TOKEN", core.SetSecret("fake-npm-token-"+randomID(), "fake-npm-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_HEX_API_KEY", core.SetSecret("fake-hex-api-key-"+randomID(), "fake-hex-api-key"+tokenSuffix)).
 		WithSecretVariable("FAKE_CARGO_REGISTRY_TOKEN", core.SetSecret("fake-cargo-token-"+randomID(), "fake-cargo-token"+tokenSuffix)).
@@ -1762,22 +1764,24 @@ else:
     )
 
 pypi = [e for e in events if e.get("kind") == "pypi_publish"]
-need(len(pypi) == 2, f"expected exactly two PyPI uploads, got {len(pypi)}")
-pypi_filetypes = {e.get("filetype") for e in pypi}
-need(pypi_filetypes == {"sdist", "bdist_wheel"}, f"PyPI should upload exactly sdist and wheel, got {pypi_filetypes}")
-expected_pypi_filenames = {
-    f"dagger_io-{registry_version}.tar.gz",
-    f"dagger_io-{registry_version}-py3-none-any.whl",
-}
-pypi_filenames = {e.get("filename") for e in pypi}
-need(pypi_filenames == expected_pypi_filenames, f"PyPI upload filenames mismatch: expected {expected_pypi_filenames}, got {pypi_filenames}")
+need(len(pypi) == 4, f"expected exactly four PyPI uploads, got {len(pypi)}")
+for project, token in {"dagger_io": "fake-pypi-token", "dagger_clients_core": "fake-clients-core-token"}.items():
+    uploads = [e for e in pypi if e.get("package_name", "").replace("-", "_") == project]
+    filetypes = sorted(e.get("filetype") for e in uploads)
+    need(filetypes == ["bdist_wheel", "sdist"], f"PyPI should upload exactly one sdist and one wheel of {project}, got {filetypes}")
+    filenames = {e.get("filename") for e in uploads}
+    expected_filenames = {
+        f"{project}-{registry_version}.tar.gz",
+        f"{project}-{registry_version}-py3-none-any.whl",
+    }
+    need(filenames == expected_filenames, f"PyPI upload filenames of {project} mismatch: expected {expected_filenames}, got {filenames}")
+    for event in uploads:
+        need(token in auth_payload(event.get("auth_header", "")), f"PyPI upload of {project} missing its own fake token auth: {event.get('auth_header')!r}")
 for event in pypi:
-    need(event.get("package_name") in {"dagger-io", "dagger_io"}, f"unexpected PyPI package name: {event.get('package_name')!r}")
     need(
         event.get("package_version") == registry_version,
         f"PyPI upload version mismatch: {event.get('package_version')!r}",
     )
-    need("fake-pypi-token" in auth_payload(event.get("auth_header", "")), f"PyPI upload missing fake token auth: {event.get('auth_header')!r}")
 
 hex_publish = [e for e in events if e.get("kind") == "hex_publish"]
 need(len(hex_publish) == 1, f"expected one Hex package publish, got {len(hex_publish)}")

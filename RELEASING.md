@@ -210,7 +210,7 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 
 - A new image to [ghcr.io/dagger/engine](https://github.com/dagger/dagger/pkgs/container/engine) (mirrored to registry.dagger.io/engine using https://github.com/dagger/registry-redirect).
 - Go packages to [🐙 dagger.io/dagger](https://pkg.go.dev/dagger.io/dagger) via [github.com/dagger/dagger-go-sdk](https://github.com/dagger/dagger-go-sdk/tags).
-- Python packages to [🐍 dagger-io](https://pypi.org/project/dagger-io).
+- Python packages to [🐍 dagger-io](https://pypi.org/project/dagger-io) and [🐍 dagger-clients-core](https://pypi.org/project/dagger-clients-core).
 - Typescript packages to [⬢ npmjs.com/package/@dagger.io/dagger](https://www.npmjs.com/package/@dagger.io/dagger).
 - Elixir packages to [🧪 hex.pm/packages/dagger](https://hex.pm/packages/dagger).
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
@@ -244,7 +244,7 @@ W="github.com/dagger/dagger@$ENGINE_VERSION"
 
 dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
 dagger -W "$W" call php-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
-dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN
+dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN --pypi-clients-core-token env://PYPI_CLIENTS_CORE_TOKEN
 dagger -W "$W" call typescript-client release --source-tag "$ENGINE_VERSION" --npm-token env://NPM_TOKEN
 dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key env://HEX_API_KEY
 dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TOKEN"
