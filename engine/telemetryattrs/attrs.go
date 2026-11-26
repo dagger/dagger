@@ -56,6 +56,14 @@ const (
 	// Engine. It is a resource attribute on client and engine telemetry. (bool)
 	CloudEngineAttr = "dagger.io/cloud.engine"
 
+	// EngineRemoteCacheAttr reports that the engine runs with the remote
+	// cache: its remote cache integration is attached, which takes the remote
+	// cache service's URL and an engine token. It is a resource attribute on a
+	// session's spans and logs, from the engine's start, before it has
+	// connected to the service, and absent on any other engine, such as one a
+	// test starts inside a check. (bool)
+	EngineRemoteCacheAttr = "dagger.io/engine.remote_cache"
+
 	// EngineSessionAttr is the ID of the engine session whose telemetry this
 	// is. It is a resource attribute on a session's own spans and logs, so
 	// sessions that share one trace stay apart. (string)
