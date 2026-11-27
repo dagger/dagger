@@ -850,9 +850,17 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				break
 			}
 
+			// Record the remote with the default socket: a recipe replayed by a
+			// client without an SSH agent of its own (a resumed agent's) asks
+			// the owner to lend theirs for it (see Host._sshAuthSocket).
 			if err := srv.Select(sshSocketCtx, srv.Root(), &scopedSock,
 				dagql.Selector{Field: "host"},
-				dagql.Selector{Field: "_sshAuthSocket"},
+				dagql.Selector{
+					Field: "_sshAuthSocket",
+					Args: []dagql.NamedInput{
+						{Name: "remote", Value: dagql.Opt(dagql.NewString(remote.String()))},
+					},
+				},
 			); err != nil {
 				return inst, fmt.Errorf("failed to select SSH auth socket: %w", err)
 			}
