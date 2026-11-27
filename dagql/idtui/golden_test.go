@@ -761,12 +761,12 @@ func readWorkspaceLocks(paths []string) string {
 }
 
 // removeFixtureWorkspaceLocks removes the lockfiles of viztest's fixture
-// workspaces. The suite keeps them until it ends, so the examples of one
-// workspace share its pins.
+// workspaces and any generated file left behind by an interrupted run.
+// The suite keeps the lockfiles until it ends so the examples share pins.
 func removeFixtureWorkspaceLocks() {
 	locks, _ := filepath.Glob("viztest/sdks/checks/*/dagger.lock")
-	for _, lock := range locks {
-		os.Remove(lock)
+	for _, path := range append(locks, "viztest/sdks/checks/dang/generated.txt") {
+		os.Remove(path)
 	}
 }
 
