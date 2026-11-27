@@ -33,8 +33,8 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 		return snap
 	}
 	check := func(id byte, name string) dagui.SpanSnapshot {
-		snap := span(id, 0, "dag://?check="+name, failed, false)
-		snap.CheckName = "dag://?check=" + name
+		snap := span(id, 0, "dag://#View."+name, failed, false)
+		snap.CheckName = "dag://#View." + name
 		return snap
 	}
 	names := func(spans []*dagui.Span) []string {
@@ -54,7 +54,7 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 			span(4, 3, "view:View.__check_failing", failed, true),
 		})
 		root := db.Spans.Map[prettyTestSpanID(1)]
-		require.Equal(t, []string{"dag://?check=failing"}, names(CheckRootCauses(root)))
+		require.Equal(t, []string{"dag://#View.failing"}, names(CheckRootCauses(root)))
 	})
 
 	t.Run("failed span under passthrough", func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 			span(5, 4, "view:helper", failed, true),
 		})
 		root := db.Spans.Map[prettyTestSpanID(1)]
-		require.Equal(t, []string{"dag://?check=failing", "load source"}, names(CheckRootCauses(root)))
+		require.Equal(t, []string{"dag://#View.failing", "load source"}, names(CheckRootCauses(root)))
 	})
 
 	t.Run("cause-linked passthrough leaf", func(t *testing.T) {
@@ -89,7 +89,7 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 			resume,
 		})
 		root := db.Spans.Map[prettyTestSpanID(1)]
-		require.Equal(t, []string{"dag://?check=one"}, names(CheckRootCauses(root)))
+		require.Equal(t, []string{"dag://#View.one"}, names(CheckRootCauses(root)))
 	})
 
 	t.Run("failed exec in function plumbing", func(t *testing.T) {
@@ -106,7 +106,7 @@ func TestCheckRootCausesSkipPassthrough(t *testing.T) {
 			span(5, 4, "withExec python -m dagger.mod call", failed, false),
 		})
 		root := db.Spans.Map[prettyTestSpanID(1)]
-		require.Equal(t, []string{"dag://?check=failing"}, names(CheckRootCauses(root)))
+		require.Equal(t, []string{"dag://#View.failing"}, names(CheckRootCauses(root)))
 	})
 
 	t.Run("deeper origin", func(t *testing.T) {
