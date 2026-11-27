@@ -247,7 +247,18 @@ func aroundFuncTelemetry(
 	if plumbing, ok := moduleProcessPlumbingParent(ctx, spanName, req.Field); ok {
 		startCtx = trace.ContextWithSpanContext(ctx, plumbing)
 	}
+	prev := trace.SpanContextFromContext(startCtx)
 	ctx, span := Tracer(ctx).Start(startCtx, spanName, trace.WithAttributes(attrs...))
+	// A span whose attribution goes to its caller is, for attribution, a
+	// profiling span: the caller's span is the one users see, so the call's
+	// error origin, its containers' traceparent (their logs and SDK spans)
+	// and its function's output name that span (see dagql.MarkProfilingSpan),
+	// and its end never stamps it as an origin (dagql.EndProfSpan).
+	end := telemetry.EndWithCause
+	if req.CallerAttributedTelemetry {
+		ctx = dagql.MarkProfilingSpan(ctx, prev)
+		end = dagql.EndProfSpan
+	}
 	initCacheEvidence(span, req)
 
 	// Fill any gaps in this call's recipe closure over the payload log lane.
@@ -265,7 +276,7 @@ func aroundFuncTelemetry(
 			"digest", callDigest.String(),
 		)
 
-		defer EndCallSpan(ctx, span, err)
+		defer endCallSpan(ctx, span, err, end)
 		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
 		logResult(ctx, res, req.ResultCall)
 	}
@@ -275,12 +286,16 @@ func aroundFuncTelemetry(
 // Preserve the error for the caller and cache: the call was canceled, so
 // it did not produce a result. Unexpected cancellation still fails the span.
 func EndCallSpan(ctx context.Context, span trace.Span, err *error) {
+	endCallSpan(ctx, span, err, telemetry.EndWithCause)
+}
+
+func endCallSpan(ctx context.Context, span trace.Span, err *error, end func(trace.Span, *error)) {
 	if err != nil && *err != nil && isSocketServerStop(ctx, *err) {
 		span.SetAttributes(attribute.Bool(telemetry.CanceledAttr, true))
 		span.End()
 		return
 	}
-	telemetry.EndWithCause(span, err)
+	end(span, err)
 }
 
 // hiddenCallEvidence reports the cache decision of a call hidden from the
