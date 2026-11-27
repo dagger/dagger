@@ -1,11 +1,8 @@
 pub description = "Toolchain to develop the Dagger Go SDK"
 
-let goSdkRemote = "https://github.com/dagger/go-sdk"
-
-# Move this pin only to a reviewed github.com/dagger/go-sdk commit for which
-# compareCodegen reports no difference: its dagger-go-sdk-codegen generates
-# the core bindings that the Go SDK releases.
-let goSdkCodegenCommit = "23a3091161d3e25848458a813f2e56f6a4a052eb"
+# Move the core-codegen dependency only to a reviewed github.com/dagger/go-sdk
+# release for which compareCodegen reports no difference: its
+# dagger-go-sdk-codegen generates the core bindings that the Go SDK releases.
 
 let goSdkCodegenImage = "golang:1.26.1-alpine"
 
@@ -17,17 +14,6 @@ let withBoundedGoBuilds(ctr: Container!): Container! {
   ctr
     .withEnvVariable("GOMAXPROCS", goBuildJobs)
     .withEnvVariable("GOFLAGS", "-p=" + goBuildJobs)
-}
-
-# dagger-go-sdk-codegen asks the engine's naming API how to spell each
-# identifier for the schema's version.
-let withGoSdkCodegenCore(ctr: Container!): Container! {
-  ctr.withExec([
-    "dagger-go-sdk-codegen", "core",
-    "--output", "./core",
-    "--dag-output", "./dag",
-    "--introspection-json-path", "/schema.json",
-  ], experimentalPrivilegedNesting: true)
 }
 
 # Mirrors the exclude patterns of engine-dev's New. If the two lists drift,
@@ -164,22 +150,6 @@ type GoClientDev {
   }
 
   """
-  Build dagger-go-sdk-codegen at the pinned github.com/dagger/go-sdk commit
-  """
-  pub goSdkCodegen: File! {
-    withBoundedGoBuilds(container.from(goSdkCodegenImage))
-      .withEnvVariable("CGO_ENABLED", "0")
-      .withEnvVariable("GOTOOLCHAIN", "local")
-      .withMountedDirectory(
-        "/src",
-        git(goSdkRemote).commit(goSdkCodegenCommit).tree.directory("cmd/dagger-go-sdk-codegen"),
-      )
-      .withWorkdir("/src")
-      .withExec(["go", "build", "-mod=readonly", "-trimpath", "-o", "/out/dagger-go-sdk-codegen", "."])
-      .file("/out/dagger-go-sdk-codegen")
-  }
-
-  """
   Introspect the API of the dev engine, as a JSON file
   """
   pub introspectionJson: File! {
@@ -284,9 +254,7 @@ type GoClientDev {
     # A Go image: dagger-go-sdk-codegen finds sdk/go's module with the go command.
     let ctr = container
       .from(golang.image(version: "1.27"))
-      .withFile("/usr/local/bin/dagger-go-sdk-codegen", goSdkCodegen)
       .withFile("/usr/local/bin/export-driver", engine.exportDriver)
-      .withMountedFile("/schema.json", engine.introspectionJson)
       .withMountedDirectory("/gobuild-archives", archives)
       .withEnvVariable("GOPACKAGESDRIVER", "/usr/local/bin/export-driver")
       .withEnvVariable("GOLANGCI_EXPORT_ARCHIVES", "/gobuild-archives")
@@ -294,8 +262,8 @@ type GoClientDev {
       .withEnvVariable("GOLANGCI_EXPORT_COMPILE", "never")
       .withDirectory("/src", src)
       .withWorkdir("/src/" + sourcePath)
-    withGoSdkCodegenCore(ctr)
-      .directory("/src")
+    src
+      .withDirectory(sourcePath, coreCodegen.core(ctr, engine.introspectionJson))
       .changes(src)
   }
 
@@ -390,26 +358,23 @@ type GoClientDev {
         "--introspection-json-path", "/schema.json",
       ])
       .directory("sdk/go")
-    let external = env
-      .withFile("/usr/local/bin/dagger-go-sdk-codegen", goSdkCodegen)
-      .withWorkdir("sdk/go")
+    let external = env.withWorkdir("sdk/go")
     container
       .from(goSdkCodegenImage)
       .withMountedFile("/compare-codegen.sh", script)
       .withMountedDirectory("/capture", schemaCapture)
       .withMountedDirectory("/candidate", candidate.directory(sourcePath))
       .withMountedDirectory("/embedded", embedded)
-      .withMountedDirectory("/external", withGoSdkCodegenCore(external).directory("."))
+      .withMountedDirectory("/external", coreCodegen.core(external, schemaCapture.file("schema.json")))
       .withMountedDirectory(
         "/external-rerun",
         # a distinct exec, so the rerun does not hit the first run's cache
-        withGoSdkCodegenCore(external.withEnvVariable("CODEGEN_RUN", "2")).directory("."),
+        coreCodegen.core(external.withEnvVariable("CODEGEN_RUN", "2"), schemaCapture.file("schema.json")),
       )
       .withEnvVariable("CANDIDATE_REF", sourceTag)
       .withEnvVariable("CANDIDATE_COMMIT", commit)
       .withEnvVariable("ENGINE_SOURCE", engineSource)
-      .withEnvVariable("GENERATOR_REPO", goSdkRemote)
-      .withEnvVariable("GENERATOR_COMMIT", goSdkCodegenCommit)
+      .withEnvVariable("GENERATOR_DIGEST", coreCodegen.binary.digest)
       .withExec(["sh", "/compare-codegen.sh"])
       .stdout
   }

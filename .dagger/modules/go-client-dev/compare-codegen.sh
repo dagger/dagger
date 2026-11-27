@@ -40,8 +40,7 @@ echo "engine binary       sha256:$(cat /capture/engine-binary.sha256)"
 echo "engine rootfs       $(cat /capture/engine-rootfs.digest)"
 echo "schema sha256       $(cat /capture/schema.sha256)"
 echo "schema version      $(grep -o '"__schemaVersion": *"[^"]*"' /capture/schema.json | cut -d'"' -f4)"
-echo "generator repo      $GENERATOR_REPO"
-echo "generator commit    $GENERATOR_COMMIT"
+echo "generator binary    $GENERATOR_DIGEST"
 echo
 
 check "schema sha256" "$(sha256sum /capture/schema.json | cut -d' ' -f1)" "$(cat /capture/schema.sha256)"
