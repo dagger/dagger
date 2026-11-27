@@ -85,13 +85,6 @@ func (r *GoClientDev) Generate() *Changeset { // go-client-dev (../../:0:0)
 	return new(Changeset).WithGraphQLQuery(q)
 }
 
-// Build dagger-go-sdk-codegen at the pinned github.com/dagger/go-sdk commit
-func (r *GoClientDev) GoSDKCodegen() *File { // go-client-dev (../../:0:0)
-	q := r.query.Select("goSdkCodegen")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
 // A unique identifier for this GoClientDev.
 func (r *GoClientDev) ID(ctx context.Context) (ID, error) {
 	if r.id != nil {
