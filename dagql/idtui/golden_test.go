@@ -768,6 +768,9 @@ func removeFixtureWorkspaceLocks() {
 	for _, path := range append(locks, "viztest/sdks/checks/dang/generated.txt") {
 		os.Remove(path)
 	}
+	// The subdirectory sdks-dang-generate-file-subdir runs from.
+	os.Remove("viztest/sdks/checks/dang/sub/generated.txt")
+	os.Remove("viztest/sdks/checks/dang/sub")
 }
 
 // warmupOnce runs an example's command once, to cache what it caches, without

@@ -145,7 +145,10 @@ func sdkCommandExamples() []Example {
 			Setup: func(t *testctx.T) {
 				sub := filepath.Join(workspace("dang"), "sub")
 				require.NoError(t, os.MkdirAll(sub, 0o755))
-				t.Cleanup(func() { os.RemoveAll(sub) })
+				t.Cleanup(func() {
+					os.Remove(filepath.Join(sub, "generated.txt"))
+					os.Remove(sub)
+				})
 			},
 			AfterWarmup: func(t *testctx.T) {
 				require.NoError(t, os.Remove(filepath.Join(workspace("dang"), "sub", "generated.txt")))
