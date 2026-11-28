@@ -1393,7 +1393,7 @@ func runSelectedChecks(ctx context.Context, dag *dagger.Client, items []artifact
 		fmt.Fprintln(stdio.Stderr, line)
 	}
 	stdio.Close()
-	results, err := runArtifactItems(ctx, dag, items, checksFailFast, checksParallel)
+	results, err := runArtifactItems(ctx, dag, items, checksFailFast, checksParallel, nil)
 	if err != nil {
 		return err
 	}
