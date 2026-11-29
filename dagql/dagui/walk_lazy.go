@@ -15,12 +15,27 @@ package dagui
 //   - whether anything beneath it is running: the trees on the way down to
 //     each running span, found by walking up from it (runningEdges).
 
-// emitLazy finishes a tree a lazy walk built, building beneath it if Rows
-// will show it expanded.
-func (w *spanWalker) emitLazy(tree *TraceTree) {
+// emitLazy finishes a tree a lazy walk built into list, building beneath it
+// if Rows will show it expanded. In a list that may collapse same-shape
+// siblings, that waits until the list is done (see collapse): a tree that
+// joins a collapsed group isn't shown, expanded or not.
+func (w *spanWalker) emitLazy(list *treeList, tree *TraceTree) {
 	tree.lazy = w
 	tree.IsRunningOrChildRunning = w.runningBeneath(tree)
-	if w.shallow || !tree.IsExpanded(w.opts) {
+	if w.shallow {
+		return
+	}
+	if w.collapses(list) {
+		list.unbuilt = append(list.unbuilt, tree)
+		return
+	}
+	w.buildLazy(tree)
+}
+
+// buildLazy builds beneath a tree a lazy walk built, if Rows will show it
+// expanded.
+func (w *spanWalker) buildLazy(tree *TraceTree) {
+	if !tree.IsExpanded(w.opts) {
 		return
 	}
 	if tree.ShouldShowRevealedSpans(w.opts) {
@@ -132,13 +147,7 @@ func (w *spanWalker) homeTree(body []*TraceTree, span *Span) *TraceTree {
 	trees := body
 	var tree *TraceTree
 	for i := len(path) - 1; i >= 0; i-- {
-		tree = nil
-		for _, candidate := range trees {
-			if candidate.Span == path[i] && !candidate.revealedCopy {
-				tree = candidate
-				break
-			}
-		}
+		tree = findHome(trees, path[i])
 		if tree == nil {
 			return nil
 		}
@@ -147,6 +156,28 @@ func (w *spanWalker) homeTree(body []*TraceTree, span *Span) *TraceTree {
 		}
 	}
 	return tree
+}
+
+// findHome returns span's home tree among trees, looking among the members
+// of same-shape groups too (see collapse.go): a group holds its members'
+// trees in the place of the list they're placed in.
+func findHome(trees []*TraceTree, span *Span) *TraceTree {
+	for _, candidate := range trees {
+		if candidate.revealedCopy {
+			continue
+		}
+		if candidate.Span == span {
+			return candidate
+		}
+		if candidate.Group != nil {
+			for _, member := range candidate.Children {
+				if member.Span == span {
+					return member
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // runningEdge is a step down from a span's trees toward a running span: to
