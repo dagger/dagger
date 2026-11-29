@@ -26,14 +26,7 @@ $ viztest: Viztest! X.Xs CACHED
 │
 ╰╴✔ Dep.fileContents(files: [xxh3:XXXXXXXXXXXXXXXX, xxh3:XXXXXXXXXXXXXXXX, xxh3:XXXXXXXXXXXXXXXX]): String! X.Xs
   ┃ DDDEEEFFF
-  ├╴$ File.contents: String! X.Xs CACHED
-  │ ┃ DDD
-  │
-  ├╴$ File.contents: String! X.Xs CACHED
-  │ ┃ EEE
-  │
-  ╰╴$ File.contents: String! X.Xs CACHED
-    ┃ FFF
+  ╰╴$ File.contents: String! ×3 X.Xs  $ 3 CACHED
 
 
 Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1
