@@ -75,6 +75,10 @@ type spanWalker struct {
 	// running is, for each span the walk may place, the spans placed beneath
 	// it on the way to a running span (see runningEdges); built on first use.
 	running map[*Span][]runningEdge
+
+	// collapseScratch is room for collapsing same-shape siblings (see
+	// collapse.go).
+	collapseScratch collapseScratch
 }
 
 // spanMode is how the walk treats a span.
@@ -597,6 +601,9 @@ type treeList struct {
 	// probe makes the list build nothing, only note in found whether it
 	// would hold any tree.
 	probe, found bool
+	// unbuilt holds the trees a lazy walk builds beneath once the list is
+	// done, when it may collapse same-shape siblings (see collapse).
+	unbuilt []*TraceTree
 }
 
 // walk builds the view's top-level trees.
@@ -604,6 +611,7 @@ func (w *spanWalker) walk() []*TraceTree {
 	top := &treeList{}
 	if w.container != nil {
 		w.fill(top, w.container)
+		w.collapse(top, w.container)
 		return top.trees
 	}
 	for _, span := range w.roots {
@@ -628,6 +636,7 @@ func (w *spanWalker) walk() []*TraceTree {
 			w.emit(top, span)
 		}
 	}
+	w.collapse(top, nil)
 	return top.trees
 }
 
@@ -738,7 +747,7 @@ func (w *spanWalker) emit(list *treeList, span *Span) {
 		w.emitted(tree, list.revealed)
 	}
 	if w.lazy {
-		w.emitLazy(tree)
+		w.emitLazy(list, tree)
 		return
 	}
 	if w.descend != nil && !w.descend(tree) {
@@ -777,6 +786,7 @@ func (w *spanWalker) buildChildren(tree *TraceTree) {
 	}
 	children := treeList{parent: tree, revealed: tree.revealedCopy}
 	w.fill(&children, tree.Span)
+	w.collapse(&children, tree.Span)
 	tree.Children = children.trees
 }
 
