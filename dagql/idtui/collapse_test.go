@@ -38,6 +38,10 @@ func newCollapseFrontend(t *testing.T, n, failed int, collapse bool) (*frontendP
 	snaps := []dagui.SpanSnapshot{{
 		ID: rootID, TraceID: prettyTestTraceID(), Name: "check",
 		StartTime: start, EndTime: start.Add(time.Minute), Final: true,
+	}, {
+		// a row of another kind before them, as an item's check row is
+		ID: prettyTestSpanID(2), TraceID: prettyTestTraceID(), ParentID: rootID, Name: "item",
+		StartTime: start, EndTime: start.Add(time.Second), Final: true,
 	}}
 	var members []dagui.SpanID
 	for i := 1; i <= n; i++ {
@@ -82,9 +86,11 @@ func TestCollapseRendersGroupRow(t *testing.T) {
 	frame := collapseFrame(fe)
 	require.Contains(t, frame, "Artifact.value: Node! ×4 of __evaluationItems[*] 5.0s  ✔ 4")
 	require.Equal(t, 1, strings.Count(frame, "Artifact.value"), "the members are collapsed:\n%s", frame)
-	require.Len(t, fe.rows.Order, 1)
-	group := fe.rows.Order[0]
+	require.Len(t, fe.rows.Order, 2)
+	group := fe.rows.Order[1]
 	require.NotNil(t, group.Group)
+	// spaced like the call rows it stands for
+	require.Contains(t, frame, "item 1.0s\n\n▶ ✔ Artifact.value")
 
 	// enter opens the group, rather than zooming into a span that isn't in
 	// the DB
@@ -112,7 +118,7 @@ func TestCollapseSurfacesFailedMember(t *testing.T) {
 	require.Contains(t, frame, "boom")
 
 	// r jumps from the group to its failed member
-	group := fe.rows.Order[0]
+	group := fe.rows.Order[1]
 	require.NotNil(t, group.Group)
 	fe.FocusedSpan = group.Span.ID
 	fe.goErrorOrigin()

@@ -70,6 +70,18 @@ func (ct *collapseTrace) call(parent int, receiver, field string, args ...*callp
 	return idx
 }
 
+// callIn adds a call span named Type.field right beneath the span at
+// snapshot index parent, returning its snapshot's index.
+func (ct *collapseTrace) callIn(parent int, name, receiver, field string) int {
+	idx := ct.span(parent, name)
+	digest := fmt.Sprintf("call%d", idx)
+	ct.db.addCall(digest, &callpbv1.Call{
+		Digest: digest, ReceiverDigest: receiver, Field: field, Type: nthNamed("Check"),
+	})
+	ct.snaps[idx].CallDigest = digest
+	return idx
+}
+
 // span adds a plain span beneath the span at snapshot index parent,
 // returning its snapshot's index.
 func (ct *collapseTrace) span(parent int, name string) int {
@@ -147,8 +159,9 @@ func TestCollapseShapeKeys(t *testing.T) {
 	}
 	_, ok = shape(noReceiver)
 	require.False(t, ok, "a call without a receiver has no shape")
-	_, ok = shape(unknownReceiver)
-	require.False(t, ok, "a call on an unknown receiver has no shape yet")
+	s, ok := shape(unknownReceiver)
+	require.True(t, ok, "a call on an unknown receiver is typed from its name")
+	require.Equal(t, s1, s, "Artifact.value on an unknown receiver")
 	require.NotContains(t, db.shapes, ct.snaps[unknownReceiver].CallDigest, "an unknown receiver isn't memoized")
 
 	// args compare by value, not by message identity
@@ -241,6 +254,44 @@ func TestCollapseNonAdjacent(t *testing.T) {
 	require.Equal(t, group.Span.ID, rows.Order[3].Parent.Span.ID)
 	require.Equal(t, rows.Order[3], rows.BySpan[member.ID])
 	require.Equal(t, rows.Order[1], rows.BySpan[group.Span.ID])
+}
+
+func TestCollapseChainEnds(t *testing.T) {
+	// Each item's Check.pass chains onto the item's run, beside it under a
+	// "POST /query" of their own, as a collection check's CLI reads each
+	// item's verdict.
+	ct := newCollapseTrace(t)
+	for i := range 3 {
+		query := ct.span(collapseCheckID, "POST /query")
+		ct.snaps[query].Passthrough = true
+		run := ct.callIn(query, "Artifact.run", ct.item(i+1), "run")
+		ct.callIn(query, "Check.pass", ct.snaps[run].CallDigest, "pass")
+	}
+	db := ct.importAll()
+
+	// without collapse: run, then .pass chained onto it, for each item
+	opts := collapseOpts()
+	opts.CollapseSameShape = false
+	require.Equal(t,
+		"Artifact.run chained=false final=false, Check.pass chained=true final=true, "+
+			"Artifact.run chained=false final=false, Check.pass chained=true final=true, "+
+			"Artifact.run chained=false final=false, Check.pass chained=true final=true",
+		describeSiblings(db.RowsView(opts).Body))
+
+	// with it: the runs, which a chain continues from, stay as they are,
+	// and end their chains now; the .pass calls that ended them collapse
+	view := db.RowsView(collapseOpts())
+	require.Equal(t,
+		"Artifact.run chained=false final=true, Check.pass chained=false final=true, "+
+			"Artifact.run chained=false final=true, Artifact.run chained=false final=true",
+		describeSiblings(view.Body))
+	group := view.Body[1]
+	require.NotNil(t, group.Group)
+	require.Len(t, group.Children, 3)
+	for _, member := range group.Children {
+		require.False(t, member.Chained)
+		require.True(t, member.Final)
+	}
 }
 
 func TestCollapseNotCandidates(t *testing.T) {

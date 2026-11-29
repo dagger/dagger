@@ -66,6 +66,12 @@ func renderGroupCounts(out TermOutput, counts dagui.GroupCounts) {
 	}
 }
 
+// rowIsCall reports whether a row shows a call: a call span's, or a
+// same-shape group's, whose own span holds none.
+func rowIsCall(row *dagui.TraceRow) bool {
+	return row.Group != nil || row.Span.Call() != nil
+}
+
 // focusedRowSpan returns the focused row's span: the span itself, or a
 // same-shape group's synthetic span, which isn't in the DB.
 func (fe *frontendPretty) focusedRowSpan() *dagui.Span {
