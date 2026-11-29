@@ -266,22 +266,30 @@ func (w *spanWalker) group(list *treeList, parent *Span) {
 	if len(sc.index) > 0 {
 		clear(sc.index)
 	}
-	slotOf := sc.slotOf[:0]
+	var slotOf []int32 // allocated once a tree has a shape: most lists hold no calls
 	grouped := false
-	for _, tree := range list.trees {
-		var slot int32
-		if collapsible(tree) {
-			if shape, ok := w.db.shapeOf(tree.Span); ok {
-				slot = sc.slot(shape)
-				sc.slots[slot-1].members++
-				if sc.slots[slot-1].members >= SameShapeThreshold {
-					grouped = true
-				}
-			}
+	for i, tree := range list.trees {
+		if !collapsible(tree) {
+			continue
 		}
-		slotOf = append(slotOf, slot)
+		shape, ok := w.db.shapeOf(tree.Span)
+		if !ok {
+			continue
+		}
+		if slotOf == nil {
+			if cap(sc.slotOf) < len(list.trees) {
+				sc.slotOf = make([]int32, len(list.trees))
+			}
+			slotOf = sc.slotOf[:len(list.trees)]
+			clear(slotOf)
+		}
+		slot := sc.slot(shape)
+		slotOf[i] = slot
+		sc.slots[slot-1].members++
+		if sc.slots[slot-1].members >= SameShapeThreshold {
+			grouped = true
+		}
 	}
-	sc.slotOf = slotOf
 	if !grouped {
 		return
 	}
