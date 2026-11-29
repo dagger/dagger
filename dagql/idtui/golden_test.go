@@ -229,6 +229,9 @@ main = true
 		{Function: "pending", Fail: true, RevealNoisySpans: true},
 		{Function: "list", Args: []string{"--dir", listDir}},
 		{Function: "object-lists"},
+		// an element of a list, passed to another call, renders as an index
+		// on the list's selector
+		{Function: "list-element-arg"},
 		{Function: "nested-calls"},
 		{Function: "path-args", Args: []string{"--file", "golden_test.go", "--dir", listDir}},
 		{
