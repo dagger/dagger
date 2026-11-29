@@ -213,6 +213,11 @@ type DB struct {
 	// them. addCall invalidates provisional entries.
 	spanCalls map[*Span]spanCalls
 
+	// shapes memoizes the same-shape collapse key of the calls whose spans
+	// the walk has asked about, by call digest; 0 for a call without one
+	// (see shapeOf).
+	shapes map[string]uint64
+
 	// names interns span names, which repeat heavily: a dagql call span is
 	// named for its Type.field.
 	names map[string]string

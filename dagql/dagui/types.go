@@ -19,6 +19,11 @@ type Task struct {
 type TraceTree struct {
 	Span *Span
 
+	// Group is set on the tree of a group of same-shape siblings (see
+	// FrontendOpts.CollapseSameShape). Span is then the group's synthetic
+	// span, which isn't in the DB, and Children are the members' trees.
+	Group *SpanGroup `json:",omitempty"`
+
 	Parent *TraceTree
 
 	IsRunningOrChildRunning bool
@@ -59,6 +64,10 @@ type TraceRow struct {
 	Index int
 
 	Span *Span
+
+	// Group is set on the row of a group of same-shape siblings: see
+	// TraceTree.Group.
+	Group *SpanGroup `json:",omitempty"`
 
 	Parent         *TraceRow `json:"-"`
 	Previous       *TraceRow `json:"-"`
@@ -216,6 +225,7 @@ func (lv *RowsView) Rows(opts FrontendOpts) *Rows {
 		row := &TraceRow{
 			Index: len(rows.Order),
 			Span:  tree.Span,
+			Group: tree.Group,
 
 			Parent: parent,
 
@@ -321,6 +331,13 @@ func (row *TraceTree) IsExpanded(opts FrontendOpts) bool {
 	expanded, toggled := opts.SpanExpanded[row.Span.ID]
 	if toggled {
 		return expanded
+	}
+
+	if row.Group != nil {
+		// A group stays collapsed, even where everything else expands --
+		// that's what it's for -- unless a member failed: failures always
+		// show.
+		return row.Group.Counts.Failed > 0
 	}
 
 	verbosity := opts.Verbosity
