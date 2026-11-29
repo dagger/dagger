@@ -34,9 +34,16 @@ import (
 // the shape. Everything a frontend keys by span ID -- expansion, focus, the
 // rows' BySpan -- then works for the group as for any row, and keeps working
 // as live members join it, since they don't change its ID. Its status
-// aggregates its members' (see newGroupSpan), and a member's failure always
+// aggregates its members' (see fillGroupSpan), and a member's failure always
 // shows: the group fails with it, opens by itself (see TraceTree.IsExpanded),
 // and carries the failed members' error origins.
+//
+// A live group can still dissolve: a call that a later call chains onto
+// isn't a candidate (see collapsible), so the item runs a collection check
+// makes may read as one row until each item's Check.pass arrives and
+// chains onto its run. The runs then show on their own, and the passes
+// form a group of their own, under another ID: whatever was opened or
+// focused on the first group stays with its ID, which no row has anymore.
 
 // SameShapeThreshold is how many siblings of a shape it takes to collapse
 // them: a pair stays two rows, since a ×2 row saves one line and hides a
@@ -139,7 +146,7 @@ func collapsible(tree *TraceTree) bool {
 // A receiver this client hasn't seen -- a trace loaded from Cloud holds the
 // calls with spans of their own, not the list elements they're called on --
 // is typed as the span's own row would type it (Span.Base, from the span's
-// Type.field name). That shape isn't memoized: the receiver may yet arrive.
+// Type.field name). That shape is memoized until the receiver arrives.
 func (db *DB) shapeOf(span *Span) (uint64, bool) {
 	if shape, ok := db.shapes[span.CallDigest]; ok {
 		return shape, shape != 0
@@ -163,7 +170,27 @@ func (db *DB) shapeOf(span *Span) (uint64, bool) {
 	if base == nil || base.GetType().GetNamedType() == "" {
 		return 0, false
 	}
-	return callShape(base.GetType(), call), true
+	shape := callShape(base.GetType(), call)
+	// provisional: addCall forgets it when the receiver arrives
+	db.memoShape(span.CallDigest, shape)
+	if db.shapesOnName == nil {
+		db.shapesOnName = map[string][]string{}
+	}
+	db.shapesOnName[call.ReceiverDigest] = append(db.shapesOnName[call.ReceiverDigest], span.CallDigest)
+	return shape, true
+}
+
+// forgetNamedShapes forgets the shapes typed from span names for the calls
+// on receiver, which has arrived (see shapeOf).
+func (db *DB) forgetNamedShapes(receiver string) {
+	calls, ok := db.shapesOnName[receiver]
+	if !ok {
+		return
+	}
+	for _, call := range calls {
+		delete(db.shapes, call)
+	}
+	delete(db.shapesOnName, receiver)
 }
 
 func (db *DB) memoShape(digest string, shape uint64) {
@@ -511,18 +538,25 @@ func fillGroupSpan(span *Span, id SpanID, parent *Span, group *SpanGroup, interv
 // chain renders it: "__evaluationItems[*]" when they're elements of the same
 // list (see DB.SelectorOf), an index that's the same for every member
 // rendering as itself. It's "" when the members' receivers have nothing in
-// common to show.
+// common to show. Members whose receivers this client hasn't seen are left
+// out, but then no index is known to be the same for every member.
 func (db *DB) GroupReceiver(group *SpanGroup) string {
 	var list *callpbv1.Call
 	var nth []int64
 	var varies []bool
+	unknown := false
 	for _, member := range group.Members {
 		call := member.Call()
 		if call == nil {
 			return ""
 		}
-		sel := db.SelectorOf(db.Call(call.ReceiverDigest))
-		if sel.Call == nil || !sel.Indexed() {
+		recv := db.Call(call.ReceiverDigest)
+		if recv == nil {
+			unknown = true
+			continue
+		}
+		sel := db.SelectorOf(recv)
+		if !sel.Indexed() {
 			return ""
 		}
 		if list == nil {
@@ -538,9 +572,12 @@ func (db *DB) GroupReceiver(group *SpanGroup) string {
 			}
 		}
 	}
+	if list == nil {
+		return ""
+	}
 	label := list.Field
 	for i, n := range nth {
-		if varies[i] {
+		if varies[i] || unknown {
 			label += "[*]"
 		} else {
 			label += "[" + strconv.FormatInt(n, 10) + "]"
