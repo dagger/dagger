@@ -128,6 +128,13 @@ func describeCollapsed(view *RowsView) string {
 	return strings.Join(out, ", ")
 }
 
+func mustShape(t *testing.T, db *DB, id SpanID) uint64 {
+	t.Helper()
+	shape, ok := db.shapeOf(db.Spans.Map[id])
+	require.True(t, ok)
+	return shape
+}
+
 func strArg(name, value string) *callpbv1.Argument {
 	return nthStringArg(name, value)
 }
@@ -162,7 +169,13 @@ func TestCollapseShapeKeys(t *testing.T) {
 	s, ok := shape(unknownReceiver)
 	require.True(t, ok, "a call on an unknown receiver is typed from its name")
 	require.Equal(t, s1, s, "Artifact.value on an unknown receiver")
-	require.NotContains(t, db.shapes, ct.snaps[unknownReceiver].CallDigest, "an unknown receiver isn't memoized")
+	// memoized until the receiver arrives, then typed by it
+	require.Contains(t, db.shapes, ct.snaps[unknownReceiver].CallDigest)
+	db.addCall("missing", &callpbv1.Call{Digest: "missing", Field: "missing", Type: nthNamed("Other")})
+	require.NotContains(t, db.shapes, ct.snaps[unknownReceiver].CallDigest)
+	s, ok = shape(unknownReceiver)
+	require.True(t, ok)
+	require.Equal(t, mustShape(t, db, ct.snaps[otherType].ID), s, "Artifact.value on an Other")
 
 	// args compare by value, not by message identity
 	a := callShape(nthNamed("T"), &callpbv1.Call{Field: "f", Args: []*callpbv1.Argument{strArg("x", "a"), strArg("y", "b")}})
