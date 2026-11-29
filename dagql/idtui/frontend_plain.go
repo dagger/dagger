@@ -628,6 +628,7 @@ func (fe *frontendPlain) renderStep(span *dagui.Span, depth int, done bool) {
 			Args:           spanCall.Args,
 			Type:           spanCall.Type,
 			ReceiverDigest: spanCall.ReceiverDigest,
+			Nth:            spanCall.Nth,
 		}
 		if done {
 			call.Args = nil
