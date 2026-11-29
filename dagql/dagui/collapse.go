@@ -117,11 +117,13 @@ func (counts *GroupCounts) add(status memberStatus) {
 // mean something on their own, or render specially, never do: checks,
 // generators, tests, services, agents and conversation messages (each
 // surfaced on its own), spans that encapsulate, reveal, or roll up what's
-// beneath them, progress rows, and calls in a chain. Spans with logs of
-// their own still do: the logs show once the group is expanded.
+// beneath them, progress rows, and calls a later call chains onto (which
+// would break its chain). The end of a chain can: Check.pass on the item's
+// Check, say, which then ends its own chain (see group). Spans with logs of
+// their own can too: the logs show once the group is expanded.
 func collapsible(tree *TraceTree) bool {
 	span := tree.Span
-	if span.CallDigest == "" || tree.revealedCopy || tree.Chained || !tree.Final ||
+	if span.CallDigest == "" || tree.revealedCopy || !tree.Final ||
 		tree.RevealedChildren || span.Reveal || span.Encapsulate ||
 		span.RollUpSpans || span.RollUpLogs || span.Message != "" ||
 		span.IsSurfacedKind() || span.HasProgress() {
@@ -131,10 +133,13 @@ func collapsible(tree *TraceTree) bool {
 }
 
 // shapeOf returns the shape of the call span reports, and false if it has
-// none: no call, or a call without a receiver, or one whose receiver this
-// client hasn't seen. Shapes are memoized by call digest, which pins the
-// call down; one whose receiver is still unknown isn't memoized, since it
-// may yet arrive.
+// none: no call, or a call without a receiver. Shapes are memoized by call
+// digest, which pins the call down.
+//
+// A receiver this client hasn't seen -- a trace loaded from Cloud holds the
+// calls with spans of their own, not the list elements they're called on --
+// is typed as the span's own row would type it (Span.Base, from the span's
+// Type.field name). That shape isn't memoized: the receiver may yet arrive.
 func (db *DB) shapeOf(span *Span) (uint64, bool) {
 	if shape, ok := db.shapes[span.CallDigest]; ok {
 		return shape, shape != 0
@@ -149,13 +154,16 @@ func (db *DB) shapeOf(span *Span) (uint64, bool) {
 		db.memoShape(span.CallDigest, 0)
 		return 0, false
 	}
-	recv := db.Call(call.ReceiverDigest)
-	if recv == nil {
+	if recv := db.Call(call.ReceiverDigest); recv != nil {
+		shape := callShape(recv.GetType(), call)
+		db.memoShape(span.CallDigest, shape)
+		return shape, true
+	}
+	base := span.Base()
+	if base == nil || base.GetType().GetNamedType() == "" {
 		return 0, false
 	}
-	shape := callShape(recv.GetType(), call)
-	db.memoShape(span.CallDigest, shape)
-	return shape, true
+	return callShape(base.GetType(), call), true
 }
 
 func (db *DB) memoShape(digest string, shape uint64) {
@@ -208,9 +216,8 @@ func appendType(buf []byte, t *callpbv1.Type) []byte {
 	} else {
 		buf = append(buf, t.GetNamedType()...)
 	}
-	if t.GetNonNull() {
-		buf = append(buf, '!')
-	}
+	// nullability isn't part of a shape: a receiver typed from a span's
+	// name doesn't know it
 	return buf
 }
 
@@ -309,14 +316,27 @@ func (w *spanWalker) group(list *treeList, parent *Span) {
 	memberSpans := make([]*Span, members)
 
 	out := list.trees[:0]
+	// the last call tree, which the next call tree may chain onto (see emit)
+	var lastCall *TraceTree
 	for i, tree := range list.trees {
 		var slot *shapeSlot
 		if s := slotOf[i]; s > 0 {
 			slot = &slots[s-1]
 		}
+		prev := lastCall
+		if tree.Span.CallDigest != "" {
+			lastCall = tree
+		}
 		if slot == nil || slot.members < SameShapeThreshold {
 			out = append(out, tree)
 			continue
+		}
+		if tree.Chained {
+			// A member leaves the chain it ended: the call it chained onto
+			// ends its own now. It's the end of the chain, and nothing
+			// else chains onto a call but the next one.
+			tree.Chained = false
+			prev.Final = true
 		}
 		if slot.alloc == nil {
 			slot.alloc = &allocs[0]

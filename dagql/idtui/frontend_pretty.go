@@ -6895,10 +6895,10 @@ func (fe *frontendPretty) renderTreeGap(_ *renderer, row *dagui.TraceRow, gapPre
 		row.PreviousVisual.Depth >= row.Depth &&
 		!row.Chained &&
 		(row.PreviousVisual.Depth > row.Depth ||
-			row.Span.Call() != nil ||
+			rowIsCall(row) ||
 			row.Span.CheckName != "" ||
 			row.Span.GeneratorName != "" ||
-			(row.PreviousVisual.Span.Call() != nil && row.Span.Call() == nil) ||
+			(rowIsCall(row.PreviousVisual) && !rowIsCall(row)) ||
 			(row.PreviousVisual.Span.Message != "" && row.Span.Message != "") ||
 			(row.PreviousVisual.Span.Message == "" && row.Span.Message != "")) {
 		return []string{trimmedPrefix}
