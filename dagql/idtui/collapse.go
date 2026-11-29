@@ -72,6 +72,21 @@ func rowIsCall(row *dagui.TraceRow) bool {
 	return row.Group != nil || row.Span.Call() != nil
 }
 
+// nearestShownRow returns the row of the nearest tree holding id's home tree
+// that the rows show, such as the collapsed group it's a member of, or nil.
+func (fe *frontendPretty) nearestShownRow(id dagui.SpanID) *dagui.TraceRow {
+	span := fe.db.Spans.Map[id]
+	if span == nil || fe.rowsView == nil || fe.rows == nil {
+		return nil
+	}
+	for tree := fe.rowsView.HomeTree(span); tree != nil; tree = tree.Parent {
+		if row := fe.rows.BySpan[tree.Span.ID]; row != nil {
+			return row
+		}
+	}
+	return nil
+}
+
 // focusedRowSpan returns the focused row's span: the span itself, or a
 // same-shape group's synthetic span, which isn't in the DB.
 func (fe *frontendPretty) focusedRowSpan() *dagui.Span {

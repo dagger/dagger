@@ -110,6 +110,29 @@ func TestCollapseRendersGroupRow(t *testing.T) {
 	require.NotContains(t, frame, "×")
 }
 
+func TestCollapseKeepsFocusOnJoiningRow(t *testing.T) {
+	// two siblings: no group yet
+	fe, members := newCollapseFrontend(t, 2, 0, true)
+	collapseFrame(fe)
+	require.NotNil(t, fe.rows.BySpan[members[0]])
+	fe.autoFocus = false
+	fe.focus(fe.rows.BySpan[members[0]])
+
+	// a third arrives, and the focused row joins the group it forms
+	at := time.Unix(110, 0)
+	fe.db.Calls["item3"] = &callpbv1.Call{Digest: "item3", ReceiverDigest: "items", Field: "__evaluationItems", Nth: 3, Type: &callpbv1.Type{NamedType: "Artifact"}}
+	fe.db.Calls["value3"] = &callpbv1.Call{Digest: "value3", ReceiverDigest: "item3", Field: "value", Type: &callpbv1.Type{NamedType: "Node"}}
+	fe.db.ImportSnapshots([]dagui.SpanSnapshot{{
+		ID: prettyTestSpanID(99), TraceID: prettyTestTraceID(), ParentID: prettyTestSpanID(1), Name: "Artifact.value",
+		CallDigest: "value3", StartTime: at, EndTime: at.Add(time.Second), Final: true,
+	}})
+	collapseFrame(fe)
+	group := fe.rows.Order[len(fe.rows.Order)-1]
+	require.NotNil(t, group.Group)
+	require.Equal(t, group.Span.ID, fe.FocusedSpan, "the cursor stays on the group its row joined")
+	require.False(t, fe.autoFocus)
+}
+
 func TestCollapseSurfacesFailedMember(t *testing.T) {
 	fe, members := newCollapseFrontend(t, 4, 3, true)
 	frame := collapseFrame(fe)
