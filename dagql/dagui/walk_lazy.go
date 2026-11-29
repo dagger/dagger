@@ -22,7 +22,9 @@ package dagui
 func (w *spanWalker) emitLazy(list *treeList, tree *TraceTree) {
 	tree.lazy = w
 	tree.IsRunningOrChildRunning = w.runningBeneath(tree)
-	if w.shallow {
+	if w.shallow || !tree.IsExpanded(w.opts) {
+		// Joining a group only takes a tree deeper, where it's never
+		// expanded when it isn't here (see TraceTree.IsExpanded).
 		return
 	}
 	if w.collapses(list) {
