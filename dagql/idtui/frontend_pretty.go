@@ -10633,9 +10633,10 @@ func (l *prettyLogs) extractSpanContext(span *dagui.Span) string {
 		return "exec"
 	}
 
-	// For function calls, use the function name
+	// For function calls, use the function name, indexed for an element of
+	// a list
 	if call.Field != "" {
-		return call.Field
+		return l.DB.SelectorOf(call).Label()
 	}
 
 	// Fallback to span name

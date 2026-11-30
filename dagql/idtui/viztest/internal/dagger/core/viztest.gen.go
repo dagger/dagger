@@ -45,6 +45,7 @@ type Viztest struct { // viztest (../../../../../../:0:0)
 	httpreadme               *string
 	id                       *ViztestID
 	list                     *string
+	listElementArg           *string
 	logStderr                *Void
 	logStdout                *Void
 	logWithChildren          *string
@@ -478,6 +479,20 @@ func (r *Viztest) List(ctx context.Context, dir *Directory) (string, error) {
 	}
 	q := r.query.Select("list")
 	q = q.Arg("dir", dir)
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// ListElementArg passes an element of a list a core call returned to
+// another call, which renders it as an index on the list's selector.
+func (r *Viztest) ListElementArg(ctx context.Context) (string, error) {
+	if r.listElementArg != nil {
+		return *r.listElementArg, nil
+	}
+	q := r.query.Select("listElementArg")
 
 	var response string
 

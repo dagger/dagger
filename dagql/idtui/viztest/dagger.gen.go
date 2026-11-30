@@ -473,6 +473,13 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 				}
 			}
 			return (*Viztest).List(&parent, ctx, dir)
+		case "ListElementArg":
+			var parent Viztest
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return (*Viztest).ListElementArg(&parent, ctx)
 		case "LogStderr":
 			var parent Viztest
 			err = json.Unmarshal(parentJSON, &parent)
@@ -965,6 +972,12 @@ func invoke(ctx context.Context, parentJSON []byte, parentName string, fnName st
 							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
 							WithSourceMap(dag.SourceMap("main.go", 754, 1)).
 							WithArg("dir", dag.TypeDef().WithObject("Directory"), dagger.FunctionWithArgOpts{SourceMap: dag.SourceMap("main.go", 754, 43)})).
+					WithFunction(
+						dag.Function("ListElementArg",
+							dag.TypeDef().WithKind(dagger.TypeDefKindStringKind)).
+							WithDescription("ListElementArg passes an element of a list a core call returned to\nanother call, which renders it as an index on the list's selector.").
+							WithCachePolicy(dagger.FunctionCachePolicyPerSession).
+							WithSourceMap(dag.SourceMap("main.go", 885, 1))).
 					WithFunction(
 						dag.Function("LogStderr",
 							dag.TypeDef().WithKind(dagger.TypeDefKindVoidKind).WithOptional(true)).
