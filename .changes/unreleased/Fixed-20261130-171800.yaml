@@ -1,0 +1,12 @@
+kind: Fixed
+body: |
+  Objects returned by functions that take a `Workspace` are now identified by
+  their type and module, not only by their fields. A module installed under two
+  names could fail with `expected DaggerEngine!, got EngineDev!`, and with two
+  modules that share a name, such as two versions of one module, a call that
+  takes one of their objects through an interface could return the result
+  computed for the other's.
+time: 2026-11-30T17:18:00Z
+custom:
+  Author: eunomie
+  PR: 15313
