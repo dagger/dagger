@@ -9,6 +9,10 @@ engineVersion = "v1.0.0-0"
   source = "../../../cmd/codegen"
 
 [[dependencies]]
+  name = "core-codegen"
+  source = "github.com/dagger/go-sdk/helpers/core-codegen@v1.9.3"
+
+[[dependencies]]
   name = "engine-dev"
   source = "../engine-dev"
 
