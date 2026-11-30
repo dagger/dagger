@@ -509,6 +509,9 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	if !ok {
 		return fmt.Errorf("expected *ModuleObject, got %T", value)
 	}
+	if err := content.CollectObjectType(ctx, t.mod, t.typeDef.Name); err != nil {
+		return err
+	}
 	objFields := obj.Fields
 	if obj.TypeDef.Collection != nil && obj.TypeDef.Collection.Enabled {
 		base := obj

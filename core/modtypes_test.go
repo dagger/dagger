@@ -45,3 +45,74 @@ func TestCollectedContentCollectUnknownAnyResult(t *testing.T) {
 	assert.NilError(t, content.CollectUnknown(ctx, res))
 	assert.Assert(t, content.Digest() != "")
 }
+
+// The cache takes results with the same content digest for one another, so
+// objects must share one only if they are of the same type of the same module
+// with the same fields.
+func TestCollectContentIdentifiesObjects(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	root := &Query{}
+	server := &moduleObjectTestServer{mockServer: &mockServer{}, cache: cache, root: root}
+	root.Server = server
+	dag := newCoreDagqlServerForTest(t, root)
+	server.dag = dag
+	ctx = dagql.ContextWithCache(ctx, cache)
+	ctx = ContextWithQuery(ctx, root)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "collect-content-client", SessionID: "collect-content-session"})
+	installModuleObjectTestModuleClass(dag)
+	installTypeDefTestClasses(dag)
+
+	newModule := func(name string, defs ...*ObjectTypeDef) dagql.ObjectResult[*Module] {
+		mod := &Module{NameField: name, OriginalName: name, Deps: NewSchemaBuilder(root, nil)}
+		for _, def := range defs {
+			obj := newTypeDefDetachedResult(t, dag, name+"-"+def.Name+"-object", def)
+			mod.ObjectDefs = append(mod.ObjectDefs, newTypeDefDetachedResult(t, dag, name+"-"+def.Name+"-type", (&TypeDef{}).WithObjectTypeDef(obj)))
+		}
+		return newTypeDefAttachedResult(t, ctx, cache, dag, name+"-module", mod)
+	}
+	digestOf := func(t *testing.T, typ *ModuleObjectType, fields map[string]any) string {
+		t.Helper()
+		obj := &ModuleObject{Module: typ.mod, TypeDef: typ.typeDef, Fields: fields}
+		res, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall("make-"+typ.typeDef.Name, obj))
+		assert.NilError(t, err)
+		content := NewCollectedContent()
+		assert.NilError(t, typ.CollectContent(dagql.ContextWithCall(ctx, moduleObjectTestSyntheticCall("parent", obj)), res, content))
+		return content.Digest().String()
+	}
+
+	childA := NewObjectTypeDef("ChildA", "", nil)
+	childB := NewObjectTypeDef("ChildB", "", nil)
+	mod := newModule("mod", childA, childB)
+	other := newModule("other", childA, childB)
+	typ := func(mod dagql.ObjectResult[*Module], name string) *ModuleObjectType {
+		return &ModuleObjectType{mod: mod, typeDef: NewObjectTypeDef(name, "", nil)}
+	}
+	parentWith := func(child *ObjectTypeDef) *ModuleObjectType {
+		childType := newTypeDefDetachedResult(t, dag, "child-"+child.Name, (&TypeDef{}).WithObjectTypeDef(
+			newTypeDefDetachedResult(t, dag, "child-object-"+child.Name, child)))
+		def := NewObjectTypeDef("Parent", "", nil)
+		def.Fields = append(def.Fields, newTypeDefDetachedResult(t, dag, "child-field-"+child.Name, NewFieldTypeDef("child", childType, "", nil)))
+		return &ModuleObjectType{mod: mod, typeDef: def}
+	}
+	fields := map[string]any{"subnet": 89}
+	nested := map[string]any{"child": map[string]any{"n": 1}}
+
+	for name, tc := range map[string]struct {
+		a, b       *ModuleObjectType
+		fields     map[string]any
+		sameDigest bool
+	}{
+		"one type of one module":       {typ(mod, "EngineDev"), typ(mod, "EngineDev"), fields, true},
+		"two types of one module":      {typ(mod, "EngineDev"), typ(mod, "DaggerEngine"), fields, false},
+		"one type name in two modules": {typ(mod, "EngineDev"), typ(other, "EngineDev"), fields, false},
+		"nested objects of two types":  {parentWith(childA), parentWith(childB), nested, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.sameDigest, digestOf(t, tc.a, tc.fields) == digestOf(t, tc.b, tc.fields))
+		})
+	}
+}
