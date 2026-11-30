@@ -14,8 +14,12 @@ import (
 func describeRows(rows *Rows) string {
 	var out strings.Builder
 	for _, row := range rows.Order {
+		name := row.Span.Name
+		if row.Group != nil {
+			name += fmt.Sprintf(" ×%d %s", len(row.Group.Members), row.Span.ID)
+		}
 		fmt.Fprintf(&out, "%s%s chained=%v final=%v running=%v children=%v showing=%v expanded=%v\n",
-			strings.Repeat("  ", row.Depth), row.Span.Name, row.Chained, row.Final,
+			strings.Repeat("  ", row.Depth), name, row.Chained, row.Final,
 			row.IsRunningOrChildRunning, row.HasChildren, row.ShowingChildren, row.Expanded)
 	}
 	return out.String()
@@ -26,8 +30,12 @@ func describeRows(rows *Rows) string {
 // before they're built, so a lazy tree has to work it out unbuilt.
 func describeAll(tree *TraceTree, opts FrontendOpts, depth int, out *strings.Builder) {
 	hasChildren := tree.hasVisibleChildren(opts)
+	name := tree.Span.Name
+	if tree.Group != nil {
+		name += fmt.Sprintf(" ×%d %s", len(tree.Group.Members), tree.Span.ID)
+	}
 	fmt.Fprintf(out, "%s%s chained=%v final=%v running=%v revealed=%v children=%v\n",
-		strings.Repeat("  ", depth), tree.Span.Name,
+		strings.Repeat("  ", depth), name,
 		tree.Chained, tree.Final, tree.IsRunningOrChildRunning, tree.RevealedChildren, hasChildren)
 	for _, child := range tree.ChildTrees() {
 		describeAll(child, opts, depth+1, out)
@@ -61,6 +69,51 @@ func randomExpansion(rng *rand.Rand, ids []SpanID, opts FrontendOpts) FrontendOp
 	return opts
 }
 
+// countGroups counts the same-shape groups among trees and beneath them.
+func countGroups(trees []*TraceTree) int {
+	n := 0
+	for _, tree := range trees {
+		if tree.Group != nil {
+			n++
+		}
+		n += countGroups(tree.Children) + countGroups(tree.Revealed)
+	}
+	return n
+}
+
+// collapsing turns on same-shape collapse (see collapse.go).
+func collapsing(opts FrontendOpts) FrontendOpts {
+	opts.CollapseSameShape = true
+	return opts
+}
+
+// expandGroupsAtRandom expands and collapses the same-shape groups of the
+// full view at random, as randomExpansion does spans.
+func expandGroupsAtRandom(rng *rand.Rand, db *DB, opts FrontendOpts) FrontendOpts {
+	expanded := map[SpanID]bool{}
+	for id, v := range opts.SpanExpanded {
+		expanded[id] = v
+	}
+	var visit func([]*TraceTree)
+	visit = func(trees []*TraceTree) {
+		for _, tree := range trees {
+			if tree.Group != nil {
+				switch rng.Intn(3) {
+				case 0:
+					expanded[tree.Span.ID] = true
+				case 1:
+					expanded[tree.Span.ID] = false
+				}
+			}
+			visit(tree.Children)
+			visit(tree.Revealed)
+		}
+	}
+	visit(db.rowsView(opts, false).Body)
+	opts.SpanExpanded = expanded
+	return opts
+}
+
 // TestLazyRowsMatchFullTree holds a lazy RowsView to the full one: over
 // random traces (see randomTraceDB) and random views, expansions included,
 //
@@ -73,11 +126,20 @@ func randomExpansion(rng *rand.Rand, ids []SpanID, opts FrontendOpts) FrontendOp
 //   - HomeTree finds each span's home tree, at the same place.
 func TestLazyRowsMatchFullTree(t *testing.T) {
 	const runs = 3000
-	failures := 0
+	failures, groups := 0, 0
+	defer func() {
+		if groups == 0 {
+			t.Error("no view collapsed any same-shape siblings")
+		}
+	}()
 	for seed := range runs {
 		rng := rand.New(rand.NewSource(int64(seed)))
 		db, ids := randomTraceDB(rng)
 		opts := randomExpansion(rng, ids, randomViewOpts(rng, ids))
+		if seed%2 == 0 {
+			// random calls share their shape a lot (see newRandomTrace)
+			opts = expandGroupsAtRandom(rng, db, collapsing(opts))
+		}
 
 		fail := func(format string, args ...any) {
 			t.Helper()
@@ -90,6 +152,7 @@ func TestLazyRowsMatchFullTree(t *testing.T) {
 		}
 
 		full := db.rowsView(opts, false)
+		groups += countGroups(full.Body)
 		want := describeRows(full.Rows(opts))
 		if got := describeRows(db.rowsView(opts, true).Rows(opts)); got != want {
 			fail("rows differ:\nfull:\n%s\nlazy:\n%s", want, got)
@@ -135,7 +198,8 @@ func TestLazyRowsMatchFullTree(t *testing.T) {
 				continue
 			}
 			for want != nil {
-				if want.Span != got.Span || want.Chained != got.Chained || want.Final != got.Final ||
+				// a group's span is built with its view, so compare IDs
+				if want.Span.ID != got.Span.ID || want.Chained != got.Chained || want.Final != got.Final ||
 					want.IsRunningOrChildRunning != got.IsRunningOrChildRunning {
 					fail("HomeTree(%s) differs at %s", span.Name, want.Span.Name)
 					break
@@ -279,6 +343,9 @@ func TestLazyRowsMatchFullTreeStreaming(t *testing.T) {
 			for range 3 {
 				views++
 				opts := randomExpansion(rng, rt.ids, randomViewOpts(rng, rt.ids))
+				if views%2 == 0 {
+					opts = expandGroupsAtRandom(rng, db, collapsing(opts))
+				}
 				full := db.rowsView(opts, false)
 				want := describeRows(full.Rows(opts))
 				if got := describeRows(db.rowsView(opts, true).Rows(opts)); got != want {

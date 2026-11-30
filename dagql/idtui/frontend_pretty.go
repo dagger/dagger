@@ -1932,6 +1932,11 @@ func (fe *frontendPretty) Run(ctx context.Context, opts dagui.FrontendOpts, run 
 	if opts.GCThreshold == 0 {
 		opts.GCThreshold = 1 * time.Second
 	}
+	// The interactive TUI renders same-shape siblings as one row (see
+	// collapse.go), which its user can open. Nobody can open a row in a
+	// printed report -- CI's, or an AI agent's only view of the run -- so
+	// it keeps every row, and the output beneath them.
+	opts.CollapseSameShape = !fe.reportOnly && !agentStyle(&opts)
 	fe.FrontendOpts = opts
 
 	if fe.reportOnly {
@@ -4002,7 +4007,8 @@ func (fe *frontendPretty) keys(out *termenv.Output) []key.Binding { //nolint:goc
 			KeyEnabled(fe.searchQuery != "" || (fe.ZoomedSpan.IsValid() && fe.ZoomedSpan != fe.db.PrimarySpan))),
 		key.NewBinding(key.WithKeys("r"),
 			key.WithHelp("r", "go to error"),
-			KeyEnabled(focused != nil && len(focused.ErrorOrigins.Spans()) > 0)),
+			// a same-shape group's row carries its members' error origins
+			KeyEnabled(fe.focusedRowSpan() != nil && len(fe.focusedRowSpan().ErrorOrigins.Spans()) > 0)),
 		key.NewBinding(key.WithKeys("p"),
 			key.WithHelp("p", progressToggleHelp(fe.progressExpanded[fe.FocusedSpan])),
 			KeyEnabled(focused != nil && fe.spanHasProgressRollup(fe.FocusedSpan))),
@@ -5292,6 +5298,14 @@ func (fe *frontendPretty) recalculateViewLocked() {
 		return
 	}
 
+	if fe.focusedIndex() < 0 && !fe.autoFocus {
+		// The focused row may have joined a collapsed same-shape group
+		// (dagui.FrontendOpts.CollapseSameShape) as a live sibling arrived:
+		// keep the user's place on the group.
+		if row := fe.nearestShownRow(fe.FocusedSpan); row != nil && row.Group != nil {
+			fe.focus(row)
+		}
+	}
 	if fe.focusedIndex() < 0 {
 		// durability: focused span disappeared from view
 		fe.autoFocus = true
@@ -6891,10 +6905,10 @@ func (fe *frontendPretty) renderTreeGap(_ *renderer, row *dagui.TraceRow, gapPre
 		row.PreviousVisual.Depth >= row.Depth &&
 		!row.Chained &&
 		(row.PreviousVisual.Depth > row.Depth ||
-			row.Span.Call() != nil ||
+			rowIsCall(row) ||
 			row.Span.CheckName != "" ||
 			row.Span.GeneratorName != "" ||
-			(row.PreviousVisual.Span.Call() != nil && row.Span.Call() == nil) ||
+			(rowIsCall(row.PreviousVisual) && !rowIsCall(row)) ||
 			(row.PreviousVisual.Span.Message != "" && row.Span.Message != "") ||
 			(row.PreviousVisual.Span.Message == "" && row.Span.Message != "")) {
 		return []string{trimmedPrefix}
@@ -7339,6 +7353,15 @@ func (fe *frontendPretty) handleNavKeyUV(ev uv.KeyPressEvent) {
 		}
 		return
 	case "enter":
+		if fe.focusedGroup() != nil {
+			// A same-shape group's span isn't in the DB, so there's nothing
+			// to zoom into: open or close it instead.
+			row := fe.rows.BySpan[fe.FocusedSpan]
+			fe.setExpanded(fe.FocusedSpan, !row.Expanded)
+			fe.syncAfterExpandToggle(fe.FocusedSpan)
+			fe.recalculateViewLocked()
+			return
+		}
 		fe.ZoomedSpan = fe.FocusedSpan
 		fe.renderVersion++
 		fe.recalculateViewLocked()
@@ -8517,7 +8540,8 @@ func (fe *frontendPretty) openOrGoIn() {
 
 func (fe *frontendPretty) goErrorOrigin() {
 	fe.autoFocus = false
-	focused := fe.db.Spans.Map[fe.FocusedSpan]
+	// a same-shape group carries its failed members' error origins
+	focused := fe.focusedRowSpan()
 	if focused == nil {
 		return
 	}
@@ -9512,6 +9536,10 @@ func (fe *frontendPretty) renderStepTitle(ctx tuist.Context, out TermOutput, r *
 		} else {
 			empty = true
 		}
+	} else if row.Group != nil {
+		if err := fe.renderGroupTitle(out, r, row, prefix, abridged); err != nil {
+			return err
+		}
 	} else if call := span.Call(); call != nil {
 		if err := r.renderCall(out, span, call, prefix, chained, depth, span.Internal, row, abridged); err != nil {
 			return err
@@ -9532,6 +9560,9 @@ func (fe *frontendPretty) renderStepTitle(ctx tuist.Context, out TermOutput, r *
 		// TODO: when a span has child spans that have progress, do 2-d progress
 		// fe.renderVertexTasks(out, span, depth)
 		fe.renderDurationDynamic(ctx, out, r, span, statusHost, !empty)
+		if row.Group != nil {
+			renderGroupCounts(out, row.Group.Counts)
+		}
 		fe.renderToolOutputSummary(out, span)
 
 		// Flag how many tokens a tool call's result added to the model's

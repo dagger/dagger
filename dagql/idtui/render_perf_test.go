@@ -110,15 +110,23 @@ func newLargeTraceFrontend(tb testing.TB, tops, fanout, depth int, agent bool) (
 // the root; unzoomed lists every span as a top-level candidate.
 func BenchmarkStreamingFrame(b *testing.B) {
 	for _, shape := range []string{"zoomed", "agent", "unzoomed"} {
-		b.Run(shape, func(b *testing.B) {
-			benchmarkStreamingFrame(b, shape)
-		})
+		for _, collapse := range []bool{false, true} {
+			name := shape
+			if collapse {
+				// as the TUI runs (see frontendPretty.Run)
+				name += "/collapse"
+			}
+			b.Run(name, func(b *testing.B) {
+				benchmarkStreamingFrame(b, shape, collapse)
+			})
+		}
 	}
 }
 
-func benchmarkStreamingFrame(b *testing.B, shape string) {
+func benchmarkStreamingFrame(b *testing.B, shape string, collapse bool) {
 	const frameGap = 25 * time.Millisecond
 	fe, leaves, next := newLargeTraceFrontend(b, 50, 10, 4, shape == "agent") // ~555k spans
+	fe.FrontendOpts.CollapseSameShape = collapse
 	if shape == "zoomed" {
 		fe.ZoomedSpan = perfSpanID(0)
 		fe.recalculateViewLocked()

@@ -228,6 +228,9 @@ main = true
 		{Function: "fail-encapsulated", Fail: true},
 		{Function: "pending", Fail: true, RevealNoisySpans: true},
 		{Function: "list", Args: []string{"--dir", listDir}},
+		// its three File.contents calls share a shape: the TUI collapses
+		// them into one row, but a report, which nobody can open a row
+		// in, keeps them (see frontendPretty.Run)
 		{Function: "object-lists"},
 		// an element of a list, passed to another call, renders as an index
 		// on the list's selector
