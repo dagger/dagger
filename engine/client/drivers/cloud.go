@@ -84,8 +84,8 @@ func (d *daggerCloudDriver) Available(ctx context.Context) (bool, error) {
 
 // Provision returns the connector of a Cloud Engine. dagger-cloud:// with the
 // default host requests an engine from Dagger Cloud, and connects to its
-// address. dagger-cloud://<host> connects to the engine gateway at host,
-// which asks Dagger Cloud for the engine.
+// address. dagger-cloud://<host> connects to the Cloud engine endpoint at
+// host, which asks Dagger Cloud for the engine.
 func (d *daggerCloudDriver) Provision(ctx context.Context, target *url.URL, opts *DriverOpts) (Connector, error) {
 	if opts.CloudAuth == nil {
 		return nil, errors.New("please run `dagger login <org>` first or configure a DAGGER_CLOUD_TOKEN")
@@ -114,11 +114,11 @@ func (d *daggerCloudDriver) Provision(ctx context.Context, target *url.URL, opts
 		ClientID:      opts.ClientID,
 	}
 	if target != nil && target.Host != "" && target.Host != defaultCloudHost() {
-		body, err := cloud.GatewayEngineRequest(ctx, request)
+		body, err := cloud.EndpointEngineRequest(ctx, request)
 		if err != nil {
 			return nil, err
 		}
-		return newGatewayConnector(client, target.Host, body), nil
+		return newEndpointConnector(client, target.Host, body), nil
 	}
 
 	engineSpec, err := client.Engine(ctx, request)

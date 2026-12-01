@@ -217,27 +217,27 @@ func newEngineSpec(ctx context.Context, req EngineRequest) (*EngineSpec, error) 
 	}, nil
 }
 
-// The handshake of a connection to an engine gateway: an HTTP request that
-// the connection then upgrades to a connection to the engine.
+// The handshake of a connection to a Cloud engine endpoint: an HTTP request
+// that the connection then upgrades to a connection to the engine.
 const (
-	GatewayConnectPath     = "/v1/connect"
-	GatewayUpgradeProtocol = "dagger-engine"
-	GatewayEngineIDHeader  = "X-Dagger-Engine-Id"
-	GatewayClaimIDHeader   = "X-Dagger-Claim-Id"
+	EndpointConnectPath     = "/v1/connect"
+	EndpointUpgradeProtocol = "dagger-engine"
+	EndpointEngineIDHeader  = "X-Dagger-Engine-Id"
+	EndpointClaimIDHeader   = "X-Dagger-Claim-Id"
 )
 
-// GatewayHandshake returns the handshake of a connection to the engine
-// gateway at host. It has the engine request and the credentials that Engine
-// sends to Dagger Cloud: the gateway asks Dagger Cloud where the client goes
-// with them. The body is built once, so all the connections of a client
-// send the same request.
-func (c *Client) GatewayHandshake(ctx context.Context, host string, body []byte) (*http.Request, error) {
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+GatewayConnectPath, bytes.NewReader(body))
+// EndpointHandshake returns the handshake of a connection to the Cloud
+// engine endpoint at host. It has the engine request and the credentials
+// that Engine sends to Dagger Cloud: the endpoint asks Dagger Cloud where the
+// client goes with them. The body is built once, so all the connections of a
+// client send the same request.
+func (c *Client) EndpointHandshake(ctx context.Context, host string, body []byte) (*http.Request, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+EndpointConnectPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	r.Header.Set("Connection", "Upgrade")
-	r.Header.Set("Upgrade", GatewayUpgradeProtocol)
+	r.Header.Set("Upgrade", EndpointUpgradeProtocol)
 	r.Header.Set("Content-Type", "application/json")
 	if c.ca != nil && c.ca.Org != nil && c.ca.Org.ID != "" {
 		r.Header.Set("X-Dagger-Org", c.ca.Org.ID)
@@ -252,9 +252,9 @@ func (c *Client) GatewayHandshake(ctx context.Context, host string, body []byte)
 	return r, nil
 }
 
-// GatewayEngineRequest returns the body of the handshake of a client with an
-// engine gateway.
-func GatewayEngineRequest(ctx context.Context, req EngineRequest) ([]byte, error) {
+// EndpointEngineRequest returns the body of the handshake of a client with a
+// Cloud engine endpoint.
+func EndpointEngineRequest(ctx context.Context, req EngineRequest) ([]byte, error) {
 	engineSpec, err := newEngineSpec(ctx, req)
 	if err != nil {
 		return nil, err

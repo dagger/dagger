@@ -18,11 +18,11 @@ import (
 	"github.com/dagger/dagger/internal/cloud"
 )
 
-// gatewayConnectTimeout is the longest time of one connection to an engine
-// gateway. The first connection of a client waits at the gateway until its
-// engine is ready: the gateway waits up to 3 minutes for a machine that
-// starts.
-const gatewayConnectTimeout = 4 * time.Minute
+// endpointConnectTimeout is the longest time of one connection to a Cloud
+// engine endpoint. The endpoint answers the first connection of a client
+// when its engine is ready, and the start of an engine machine can take
+// minutes.
+const endpointConnectTimeout = 4 * time.Minute
 
 // PermanentError is an error of a Connector that another attempt does not
 // change, such as a refusal of the credentials of the client. A caller that
@@ -34,18 +34,18 @@ type PermanentError struct {
 func (e *PermanentError) Error() string { return e.Err.Error() }
 func (e *PermanentError) Unwrap() error { return e.Err }
 
-// gatewayConnector connects a client to its engine through the engine
-// gateway of a BYOC fleet (dagger-cloud://<gateway host>). Each connection
-// sends the handshake of the client: its engine request and its
-// credentials. The gateway asks Dagger Cloud where the client goes, and
-// copies the connection to the engine. There is no other call to Dagger
-// Cloud: the first connection is the request for the engine.
-type gatewayConnector struct {
+// endpointConnector connects a client to its engine through a Cloud engine
+// endpoint (dagger-cloud://<host>), such as the engine gateway of a BYOC
+// fleet. Each connection sends the handshake of the client: its engine
+// request and its credentials. The endpoint asks Dagger Cloud where the
+// client goes, and copies the connection to the engine. There is no other
+// call to Dagger Cloud: the first connection is the request for the engine.
+type endpointConnector struct {
 	client  *cloud.Client
 	host    string
 	address string
 	body    []byte
-	// rootCAs are the CAs of the certificate of the gateway. Nil: the CAs
+	// rootCAs are the CAs of the certificate of the endpoint. Nil: the CAs
 	// of the system.
 	rootCAs *x509.CertPool
 
@@ -54,25 +54,25 @@ type gatewayConnector struct {
 	claimID  string
 }
 
-func newGatewayConnector(client *cloud.Client, host string, body []byte) *gatewayConnector {
+func newEndpointConnector(client *cloud.Client, host string, body []byte) *endpointConnector {
 	address := host
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		address = net.JoinHostPort(host, "443")
 	}
-	return &gatewayConnector{client: client, host: host, address: address, body: body}
+	return &endpointConnector{client: client, host: host, address: address, body: body}
 }
 
-func (gc *gatewayConnector) Connect(ctx context.Context) (_ net.Conn, rerr error) {
-	serverName, _, err := net.SplitHostPort(gc.address)
+func (ec *endpointConnector) Connect(ctx context.Context) (_ net.Conn, rerr error) {
+	serverName, _, err := net.SplitHostPort(ec.address)
 	if err != nil {
 		return nil, err
 	}
 	dialer := net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", gc.address)
+	rawConn, err := dialer.DialContext(ctx, "tcp", ec.address)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dial TCP to the engine gateway %s: %w", gc.address, err)
+		return nil, fmt.Errorf("failed to dial TCP to the Cloud engine endpoint %s: %w", ec.address, err)
 	}
-	conn := tls.Client(rawConn, &tls.Config{ServerName: serverName, RootCAs: gc.rootCAs, MinVersion: tls.VersionTLS12})
+	conn := tls.Client(rawConn, &tls.Config{ServerName: serverName, RootCAs: ec.rootCAs, MinVersion: tls.VersionTLS12})
 	defer func() {
 		if rerr != nil {
 			conn.Close()
@@ -82,25 +82,25 @@ func (gc *gatewayConnector) Connect(ctx context.Context) (_ net.Conn, rerr error
 	err = conn.HandshakeContext(handshakeCtx)
 	cancelHandshake()
 	if err != nil {
-		return nil, fmt.Errorf("tls handshake failed with the engine gateway %s: %w", gc.address, err)
+		return nil, fmt.Errorf("tls handshake failed with the Cloud engine endpoint %s: %w", ec.address, err)
 	}
 
-	// The gateway answers when the engine is ready, or with an error. The
+	// The endpoint answers when the engine is ready, or with an error. The
 	// connection ends with ctx.
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	req, err := gc.client.GatewayHandshake(ctx, gc.host, gc.body)
+	req, err := ec.client.EndpointHandshake(ctx, ec.host, ec.body)
 	if err != nil {
 		return nil, err
 	}
 	if err := req.Write(conn); err != nil {
-		return nil, fmt.Errorf("send the handshake to the engine gateway: %w", err)
+		return nil, fmt.Errorf("send the handshake to the Cloud engine endpoint: %w", err)
 	}
-	if engineID := gc.EngineID(); engineID != "" {
-		// The client has its engine, and the gateway knows its place. The
-		// connection does not wait for the answer of the gateway, which
+	if engineID := ec.EngineID(); engineID != "" {
+		// The client has its engine, and the endpoint knows its place. The
+		// connection does not wait for the answer of the endpoint, which
 		// would cost one round trip: the client sends its bytes at once,
-		// and the gateway gives them to the engine. The first read gets the
+		// and the endpoint gives them to the engine. The first read gets the
 		// answer.
 		if !stop() {
 			return nil, context.Cause(ctx)
@@ -113,25 +113,25 @@ func (gc *gatewayConnector) Connect(ctx context.Context) (_ net.Conn, rerr error
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
-		return nil, fmt.Errorf("read the answer of the engine gateway: %w", err)
+		return nil, fmt.Errorf("read the answer of the Cloud engine endpoint: %w", err)
 	}
 	if res.StatusCode != http.StatusSwitchingProtocols {
-		return nil, gatewayError(res)
+		return nil, endpointError(res)
 	}
 	if !stop() {
 		return nil, context.Cause(ctx)
 	}
 
-	gc.mu.Lock()
-	gc.engineID = res.Header.Get(cloud.GatewayEngineIDHeader)
-	gc.claimID = res.Header.Get(cloud.GatewayClaimIDHeader)
-	gc.mu.Unlock()
+	ec.mu.Lock()
+	ec.engineID = res.Header.Get(cloud.EndpointEngineIDHeader)
+	ec.claimID = res.Header.Get(cloud.EndpointClaimIDHeader)
+	ec.mu.Unlock()
 	return &bufferedConn{Conn: conn, reader: reader}, nil
 }
 
-// gatewayError is the error of an answer of the gateway that is not an
-// upgrade. The gateway gives the answers of Dagger Cloud as they are.
-func gatewayError(res *http.Response) error {
+// endpointError is the error of an answer of the endpoint that is not an
+// upgrade. The endpoint gives the answers of Dagger Cloud as they are.
+func endpointError(res *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	res.Body.Close()
 	message := strings.TrimSpace(string(body))
@@ -142,35 +142,35 @@ func gatewayError(res *http.Response) error {
 	err := fmt.Errorf("failed to provision a remote Engine: %s", message)
 	switch res.StatusCode {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusTooManyRequests:
-		// The gateway or its replica can answer differently to the next
+		// The endpoint or its replica can answer differently to the next
 		// connection.
 		return err
 	default:
-		// A refusal of the request, or the end of the wait of the gateway
+		// A refusal of the request, or the end of the wait of the endpoint
 		// for an engine: another connection gets the same answer.
 		return &PermanentError{Err: err}
 	}
 }
 
-func (gc *gatewayConnector) EngineID() string {
-	gc.mu.Lock()
-	defer gc.mu.Unlock()
-	return gc.engineID
+func (ec *endpointConnector) EngineID() string {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	return ec.engineID
 }
 
-func (gc *gatewayConnector) ClaimID() string {
-	gc.mu.Lock()
-	defer gc.mu.Unlock()
-	return gc.claimID
+func (ec *endpointConnector) ClaimID() string {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	return ec.claimID
 }
 
 // ConnectTimeout is the time that a caller gives to one connection.
-func (gc *gatewayConnector) ConnectTimeout() time.Duration {
-	return gatewayConnectTimeout
+func (ec *endpointConnector) ConnectTimeout() time.Duration {
+	return endpointConnectTimeout
 }
 
-// upgradingConn is a connection to the engine that the gateway did not answer
-// yet. Its first read reads the answer of the gateway, and fails when the
+// upgradingConn is a connection to the engine that the endpoint did not answer
+// yet. Its first read reads the answer of the endpoint, and fails when the
 // answer is not an upgrade to the engine of the client.
 type upgradingConn struct {
 	net.Conn
@@ -190,14 +190,14 @@ func (c *upgradingConn) Read(p []byte) (int, error) {
 		res, err := http.ReadResponse(reader, c.req)
 		switch {
 		case err != nil:
-			c.err = fmt.Errorf("read the answer of the engine gateway: %w", err)
+			c.err = fmt.Errorf("read the answer of the Cloud engine endpoint: %w", err)
 		case res.StatusCode != http.StatusSwitchingProtocols:
-			c.err = gatewayError(res)
-		case res.Header.Get(cloud.GatewayEngineIDHeader) != c.engineID:
-			// The engine of the client is gone, and the gateway placed the
+			c.err = endpointError(res)
+		case res.Header.Get(cloud.EndpointEngineIDHeader) != c.engineID:
+			// The engine of the client is gone, and the endpoint placed the
 			// client again. The session cannot continue on another engine.
-			c.err = &PermanentError{Err: fmt.Errorf("the engine gateway moved the client from engine %s to engine %s",
-				c.engineID, res.Header.Get(cloud.GatewayEngineIDHeader))}
+			c.err = &PermanentError{Err: fmt.Errorf("the Cloud engine endpoint moved the client from engine %s to engine %s",
+				c.engineID, res.Header.Get(cloud.EndpointEngineIDHeader))}
 		default:
 			c.reader = reader
 		}
@@ -216,7 +216,7 @@ func (c *upgradingConn) CloseWrite() error {
 }
 
 // bufferedConn is a connection whose first bytes are in a reader: the bytes
-// of the engine that came with the answer of the gateway.
+// of the engine that came with the answer of the endpoint.
 type bufferedConn struct {
 	net.Conn
 	reader *bufio.Reader

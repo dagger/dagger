@@ -26,10 +26,10 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// fakeGateway serves one handshake on each connection with answer, and
+// fakeEndpoint serves one handshake on each connection with answer, and
 // returns the requests that it got. The reader of answer has the bytes that
 // came after the handshake.
-func fakeGateway(t *testing.T, answer func(conn net.Conn, reader *bufio.Reader, req *http.Request)) (address string, roots *x509.CertPool, requests chan *http.Request) {
+func fakeEndpoint(t *testing.T, answer func(conn net.Conn, reader *bufio.Reader, req *http.Request)) (address string, roots *x509.CertPool, requests chan *http.Request) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -76,37 +76,37 @@ func fakeGateway(t *testing.T, answer func(conn net.Conn, reader *bufio.Reader, 
 	return l.Addr().String(), roots, requests
 }
 
-func testConnector(t *testing.T, address string, roots *x509.CertPool) *gatewayConnector {
+func testConnector(t *testing.T, address string, roots *x509.CertPool) *endpointConnector {
 	t.Helper()
 	client, err := cloud.NewClient(context.Background(), &auth.Cloud{
 		Token: &oauth2.Token{AccessToken: "the-token-of-the-org", TokenType: "Basic"},
 		Org:   &auth.Org{ID: "the-org"},
 	})
 	require.NoError(t, err)
-	body, err := cloud.GatewayEngineRequest(context.Background(), cloud.EngineRequest{ClientID: "client-1", Module: "github.com/acme/repo"})
+	body, err := cloud.EndpointEngineRequest(context.Background(), cloud.EngineRequest{ClientID: "client-1", Module: "github.com/acme/repo"})
 	require.NoError(t, err)
-	gc := newGatewayConnector(client, address, body)
-	gc.rootCAs = roots
-	return gc
+	ec := newEndpointConnector(client, address, body)
+	ec.rootCAs = roots
+	return ec
 }
 
-func TestTheGatewayConnectorSendsTheEngineRequestAndReachesTheEngine(t *testing.T) {
-	address, roots, requests := fakeGateway(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
+func TestTheEndpointConnectorSendsTheEngineRequestAndReachesTheEngine(t *testing.T) {
+	address, roots, requests := fakeEndpoint(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
 		// The first bytes of the engine come in the same packet as the
 		// answer.
 		io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dagger-engine\r\n"+
 			"X-Dagger-Engine-Id: engine-1\r\nX-Dagger-Claim-Id: claim-1\r\n\r\nengine:")
 		io.Copy(conn, conn)
 	})
-	gc := testConnector(t, address, roots)
+	ec := testConnector(t, address, roots)
 
-	conn, err := gc.Connect(context.Background())
+	conn, err := ec.Connect(context.Background())
 	require.NoError(t, err)
 	defer conn.Close()
 
 	req := <-requests
-	require.Equal(t, cloud.GatewayConnectPath, req.URL.Path)
-	require.Equal(t, cloud.GatewayUpgradeProtocol, req.Header.Get("Upgrade"))
+	require.Equal(t, cloud.EndpointConnectPath, req.URL.Path)
+	require.Equal(t, cloud.EndpointUpgradeProtocol, req.Header.Get("Upgrade"))
 	require.Equal(t, "the-org", req.Header.Get("X-Dagger-Org"))
 	user, password, ok := req.BasicAuth()
 	require.True(t, ok)
@@ -117,8 +117,8 @@ func TestTheGatewayConnectorSendsTheEngineRequestAndReachesTheEngine(t *testing.
 	require.Equal(t, "client-1", engineRequest.ClientID)
 	require.Equal(t, "github.com/acme/repo", engineRequest.Module)
 
-	require.Equal(t, "engine-1", gc.EngineID())
-	require.Equal(t, "claim-1", gc.ClaimID())
+	require.Equal(t, "engine-1", ec.EngineID())
+	require.Equal(t, "claim-1", ec.ClaimID())
 
 	_, err = io.WriteString(conn, "hello")
 	require.NoError(t, err)
@@ -129,8 +129,8 @@ func TestTheGatewayConnectorSendsTheEngineRequestAndReachesTheEngine(t *testing.
 	require.Equal(t, "engine:hello", string(got))
 }
 
-func TestARefusalOfTheGatewayIsPermanent(t *testing.T) {
-	address, roots, _ := fakeGateway(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
+func TestARefusalOfTheEndpointIsPermanent(t *testing.T) {
+	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
 		body := `{"message":"please run dagger login"}`
 		io.WriteString(conn, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 37\r\n\r\n"+body)
 	})
@@ -140,8 +140,8 @@ func TestARefusalOfTheGatewayIsPermanent(t *testing.T) {
 	require.ErrorContains(t, err, "please run dagger login")
 }
 
-func TestAnUnavailableGatewayIsNotPermanent(t *testing.T) {
-	address, roots, _ := fakeGateway(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
+func TestAnUnavailableEndpointIsNotPermanent(t *testing.T) {
+	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, _ *bufio.Reader, _ *http.Request) {
 		io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
 	})
 	_, err := testConnector(t, address, roots).Connect(context.Background())
@@ -150,7 +150,7 @@ func TestAnUnavailableGatewayIsNotPermanent(t *testing.T) {
 	require.False(t, errors.As(err, &permanent), "%v", err)
 }
 
-// upgrade is the answer of a gateway that connects a client to its engine.
+// upgrade is the answer of an endpoint that connects a client to its engine.
 const upgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dagger-engine\r\n" +
 	"X-Dagger-Engine-Id: engine-1\r\nX-Dagger-Claim-Id: claim-1\r\n\r\n"
 
@@ -163,15 +163,15 @@ func readWithin(t *testing.T, conn net.Conn, n int) (string, error) {
 	return string(got), err
 }
 
-// After the first connection of a client, the gateway knows where the client
+// After the first connection of a client, the endpoint knows where the client
 // goes. A later connection sends its bytes with the handshake and does not
-// wait for the answer of the gateway, so it costs no more round trips than
+// wait for the answer of the endpoint, so it costs no more round trips than
 // a direct connection to the engine.
-func TestALaterConnectionDoesNotWaitForTheAnswerOfTheGateway(t *testing.T) {
+func TestALaterConnectionDoesNotWaitForTheAnswerOfTheEndpoint(t *testing.T) {
 	var connections atomic.Int32
-	address, roots, _ := fakeGateway(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
+	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
 		if connections.Add(1) > 1 {
-			// This gateway answers a later connection only after the
+			// This endpoint answers a later connection only after the
 			// first bytes of the client.
 			hello := make([]byte, len("hello"))
 			if _, err := io.ReadFull(reader, hello); err != nil {
@@ -183,29 +183,29 @@ func TestALaterConnectionDoesNotWaitForTheAnswerOfTheGateway(t *testing.T) {
 		io.WriteString(conn, upgrade)
 		io.Copy(conn, reader)
 	})
-	gc := testConnector(t, address, roots)
+	ec := testConnector(t, address, roots)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	first, err := gc.Connect(ctx)
+	first, err := ec.Connect(ctx)
 	require.NoError(t, err)
 	defer first.Close()
 
-	later, err := gc.Connect(ctx)
+	later, err := ec.Connect(ctx)
 	require.NoError(t, err)
 	defer later.Close()
 	_, err = io.WriteString(later, "hello")
 	require.NoError(t, err)
 	got, err := readWithin(t, later, len("engine:hello"))
-	require.NoError(t, err, "the later connection waited for the answer of the gateway")
+	require.NoError(t, err, "the later connection waited for the answer of the endpoint")
 	require.Equal(t, "engine:hello", got)
 }
 
-// A later connection that the gateway refuses fails at its first read, with
-// the message of the gateway.
+// A later connection that the endpoint refuses fails at its first read, with
+// the message of the endpoint.
 func TestARefusalOfALaterConnectionFailsItsFirstRead(t *testing.T) {
 	var connections atomic.Int32
-	address, roots, _ := fakeGateway(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
+	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
 		if connections.Add(1) > 1 {
 			body := `{"message":"the token expired"}`
 			io.WriteString(conn, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: "+
@@ -215,25 +215,25 @@ func TestARefusalOfALaterConnectionFailsItsFirstRead(t *testing.T) {
 		io.WriteString(conn, upgrade)
 		io.Copy(conn, reader)
 	})
-	gc := testConnector(t, address, roots)
+	ec := testConnector(t, address, roots)
 
-	first, err := gc.Connect(context.Background())
+	first, err := ec.Connect(context.Background())
 	require.NoError(t, err)
 	defer first.Close()
 
-	later, err := gc.Connect(context.Background())
+	later, err := ec.Connect(context.Background())
 	require.NoError(t, err)
 	defer later.Close()
 	_, err = readWithin(t, later, 1)
 	require.ErrorContains(t, err, "the token expired")
 }
 
-// All the connections of a session go to one engine. When the gateway puts a
+// All the connections of a session go to one engine. When the endpoint puts a
 // later connection on another engine, such as after the first engine
 // stopped, the connection fails at its first read.
 func TestALaterConnectionToAnotherEngineFailsItsFirstRead(t *testing.T) {
 	var connections atomic.Int32
-	address, roots, _ := fakeGateway(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
+	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
 		if connections.Add(1) > 1 {
 			io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dagger-engine\r\n"+
 				"X-Dagger-Engine-Id: engine-2\r\nX-Dagger-Claim-Id: claim-2\r\n\r\nengine:")
@@ -243,13 +243,13 @@ func TestALaterConnectionToAnotherEngineFailsItsFirstRead(t *testing.T) {
 		io.WriteString(conn, upgrade)
 		io.Copy(conn, reader)
 	})
-	gc := testConnector(t, address, roots)
+	ec := testConnector(t, address, roots)
 
-	first, err := gc.Connect(context.Background())
+	first, err := ec.Connect(context.Background())
 	require.NoError(t, err)
 	defer first.Close()
 
-	later, err := gc.Connect(context.Background())
+	later, err := ec.Connect(context.Background())
 	require.NoError(t, err)
 	defer later.Close()
 	_, err = readWithin(t, later, 1)

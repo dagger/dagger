@@ -25,8 +25,8 @@ const (
 func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.Connector) (_ *bkclient.Client, _ *bkclient.Info, rerr error) {
 	backoffConfig := backoff.DefaultConfig
 	backoffConfig.MaxDelay = 30 * time.Second
-	// A connector can need more time for one connection, such as the
-	// engine gateway, which answers the first connection of a client when
+	// A connector can need more time for one connection, such as a Cloud
+	// engine endpoint, which answers the first connection of a client when
 	// its engine is ready. A shorter limit would end the wait and start
 	// it again after a back-off.
 	connectTimeout := 10 * time.Second

@@ -49,7 +49,7 @@ func TestNewBuildkitClientStopsAtAPermanentErrorOfTheConnector(t *testing.T) {
 	connector := connectorFunc(func(context.Context) (net.Conn, error) {
 		return nil, refusal
 	})
-	remote, err := url.Parse("dagger-cloud://gateway.example.com")
+	remote, err := url.Parse("dagger-cloud://engine.example.com")
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
