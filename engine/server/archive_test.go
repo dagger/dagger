@@ -59,6 +59,12 @@ func controlTestRecord(t *testing.T, rec logapi.Record) sdklog.Record {
 	return capture.records[0]
 }
 func archiveFixture(t *testing.T) (*Server, *daggerSession, *clientdb.DB, agentcontrol.Expectation) {
+	return archiveFixtureWithContinuation(t, "")
+}
+
+// archiveFixtureWithContinuation is archiveFixture for a main client that
+// presents an archive continuation token.
+func archiveFixtureWithContinuation(t *testing.T, continuationToken string) (*Server, *daggerSession, *clientdb.DB, agentcontrol.Expectation) {
 	t.Helper()
 	root := t.TempDir()
 	dbs := clientdb.NewDBs(filepath.Join(root, "stores"))
@@ -67,7 +73,7 @@ func archiveFixture(t *testing.T) (*Server, *daggerSession, *clientdb.DB, agentc
 	srv := &Server{clientDBs: dbs, archives: manager}
 	sess := &daggerSession{sessionID: "session", mainClientCallerID: "main", clientRecords: map[string]*clientRecord{}}
 	sess.telemetryPubSub = NewPubSub(srv)
-	sess.clientRecords["main"] = &clientRecord{daggerSession: sess, clientID: "main", clientMetadata: &engine.ClientMetadata{ClientSecretToken: "secret"}}
+	sess.clientRecords["main"] = &clientRecord{daggerSession: sess, clientID: "main", clientMetadata: &engine.ClientMetadata{ClientSecretToken: "secret", ArchiveContinuationToken: continuationToken}}
 	require.NoError(t, sess.ensureArchive(archiveTestTrace))
 	db, err := dbs.Open(t.Context(), "main")
 	require.NoError(t, err)
@@ -737,6 +743,72 @@ func TestArchiveSharedTraceBelongsToFirstSession(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, archive.StateClosed, m.State)
 	require.Equal(t, first.mainClientCallerID, m.MainClientID)
+}
+
+// TestArchiveContinuationByTheSameCLI: a later session whose main client
+// presents the same archive continuation token as the session that registered
+// a trace's archive (the same CLI process, reconnecting under its trace)
+// continues that archive once it has been finalized. A session without the
+// token, as a nested session that inherited TRACEPARENT has, still cannot,
+// and neither can the same CLI before the first session's archive has ended.
+func TestArchiveContinuationByTheSameCLI(t *testing.T) {
+	const token = "cli-process-token"
+	newSession := func(srv *Server, id, token string) *daggerSession {
+		sess := &daggerSession{sessionID: id, mainClientCallerID: id + "-main", clientRecords: map[string]*clientRecord{}}
+		sess.telemetryPubSub = NewPubSub(srv)
+		sess.clientRecords[sess.mainClientCallerID] = &clientRecord{daggerSession: sess, clientID: sess.mainClientCallerID, clientMetadata: &engine.ClientMetadata{
+			ClientSecretToken: "secret", ArchiveContinuationToken: token,
+		}}
+		return sess
+	}
+	srv, first, _, _ := archiveFixtureWithContinuation(t, token)
+	require.NotEmpty(t, first.archiveManifest.ContinuationHash)
+	require.NotContains(t, first.archiveManifest.ContinuationHash, token, "only the token's hash is recorded")
+	require.NoError(t, srv.archives.SetTitle(archiveTestTrace, "parked agent"))
+
+	early := newSession(srv, "early", token)
+	require.ErrorContains(t, early.ensureArchive(archiveTestTrace), "already registered", "the first session still owns its archive")
+
+	require.NoError(t, srv.finalizeSessionArchive(t.Context(), first, nil))
+	sealed, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateClosed, sealed.State)
+
+	nested := newSession(srv, "nested", "")
+	require.ErrorContains(t, nested.ensureArchive(archiveTestTrace), "already registered")
+	other := newSession(srv, "other", "another-cli-token")
+	require.ErrorContains(t, other.ensureArchive(archiveTestTrace), "already registered")
+
+	// The hash stays between the engine and the CLI: archive readers never
+	// see it.
+	reader := newSession(srv, "reader", "").clientRecords["reader-main"]
+	for _, path := range []string{"/v1/telemetry/archives", "/v1/telemetry/archives/" + archiveTestTrace} {
+		rec := httptest.NewRecorder()
+		require.NoError(t, srv.serveArchiveHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil), reader))
+		require.Equal(t, http.StatusOK, rec.Code, path)
+		require.Contains(t, rec.Body.String(), archiveTestTrace, path)
+		require.NotContains(t, rec.Body.String(), "continuationHash", path)
+	}
+
+	rejoined := newSession(srv, "rejoined", token)
+	require.NoError(t, rejoined.ensureArchive(archiveTestTrace))
+	m, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateActive, m.State)
+	require.Equal(t, rejoined.mainClientCallerID, m.MainClientID)
+	require.True(t, m.StartedAt.Equal(sealed.StartedAt), "the continued archive keeps the session's start")
+	require.Equal(t, "parked agent", m.Title)
+	keep := srv.archives.KeepSet()
+	require.False(t, keep[first.mainClientCallerID], "the superseded store is left to store GC")
+	require.True(t, keep[rejoined.mainClientCallerID])
+
+	// The continuing session seals the archive as its own.
+	rejoined.archiveExpected = agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{}, Subscriptions: map[agentcontrol.EdgeKey]int64{}}
+	require.NoError(t, srv.finalizeSessionArchive(t.Context(), rejoined, nil))
+	m, err = srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateClosed, m.State, "failure: %s", m.Failure)
+	require.Equal(t, rejoined.mainClientCallerID, m.MainClientID)
 }
 
 // TestArchiveInitFailureIsNotFatal: an unusable archive directory disables
