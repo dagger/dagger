@@ -346,7 +346,7 @@ func (a *sessionAgent) isTarget() bool {
 // conversation-scoped surfaces: it must be the target, and there must be a
 // frontend to paint on (the routing policy is exercised without one).
 func (a *sessionAgent) uiActive() bool {
-	return a.isTarget() && a.session.frontend != nil
+	return a.isTarget() && a.session.frontend != nil && !a.session.retired.Load()
 }
 
 func (a *sessionAgent) ShouldAutocompact() bool {
