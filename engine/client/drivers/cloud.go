@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client/imageload"
 	"github.com/dagger/dagger/internal/cloud"
 )
@@ -81,7 +82,11 @@ func (d *daggerCloudDriver) Available(ctx context.Context) (bool, error) {
 	return true, nil // assume always available
 }
 
-func (d *daggerCloudDriver) Provision(ctx context.Context, _ *url.URL, opts *DriverOpts) (Connector, error) {
+// Provision returns the connector of a Cloud Engine. dagger-cloud:// with the
+// default host requests an engine from Dagger Cloud, and connects to its
+// address. dagger-cloud://<host> connects to the engine gateway at host,
+// which asks Dagger Cloud for the engine.
+func (d *daggerCloudDriver) Provision(ctx context.Context, target *url.URL, opts *DriverOpts) (Connector, error) {
 	if opts.CloudAuth == nil {
 		return nil, errors.New("please run `dagger login <org>` first or configure a DAGGER_CLOUD_TOKEN")
 	}
@@ -100,14 +105,23 @@ func (d *daggerCloudDriver) Provision(ctx context.Context, _ *url.URL, opts *Dri
 		execCmd = opts.ExecCmd
 	}
 
-	engineSpec, err := client.Engine(ctx, cloud.EngineRequest{
+	request := cloud.EngineRequest{
 		Module:        module,
 		Function:      function,
 		ExecCmd:       execCmd,
 		GitRemote:     opts.GitRemote,
 		WorkspacePath: opts.WorkspacePath,
 		ClientID:      opts.ClientID,
-	})
+	}
+	if target != nil && target.Host != "" && target.Host != defaultCloudHost() {
+		body, err := cloud.GatewayEngineRequest(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		return newGatewayConnector(client, target.Host, body), nil
+	}
+
+	engineSpec, err := client.Engine(ctx, request)
 	if err != nil {
 		if errors.Is(err, cloud.ErrNoOrg) {
 			return nil, errors.New("please associate this Engine with an org by running `dagger login <org>")
@@ -116,6 +130,16 @@ func (d *daggerCloudDriver) Provision(ctx context.Context, _ *url.URL, opts *Dri
 	}
 
 	return &DaggerCloudConnector{EngineSpec: *engineSpec}, nil
+}
+
+// defaultCloudHost is the host of dagger-cloud:// for Dagger Cloud itself
+// (engine.DefaultCloudRunnerHost).
+func defaultCloudHost() string {
+	u, err := url.Parse(engine.DefaultCloudRunnerHost)
+	if err != nil {
+		return ""
+	}
+	return u.Host
 }
 
 func (d *daggerCloudDriver) ImageLoader(ctx context.Context) imageload.Backend {

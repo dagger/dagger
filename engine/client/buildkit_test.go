@@ -2,16 +2,19 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/client/drivers"
 	controlapi "github.com/dagger/dagger/internal/buildkit/api/services/control"
 	apitypes "github.com/dagger/dagger/internal/buildkit/api/types"
 )
@@ -36,6 +39,24 @@ func TestNewBuildkitClientAsksForInfoOnce(t *testing.T) {
 	require.Equal(t, "v9.9.9", info.BuildkitVersion.Version)
 	require.Equal(t, 7, info.SystemInfo.NumCPU)
 	require.EqualValues(t, 1, control.infoCalls.Load())
+}
+
+// A permanent error of the connector, such as a refusal of the credentials
+// of the client, ends the wait for the engine at once: the next attempts get
+// the same error.
+func TestNewBuildkitClientStopsAtAPermanentErrorOfTheConnector(t *testing.T) {
+	refusal := &drivers.PermanentError{Err: errors.New("the token is not valid")}
+	connector := connectorFunc(func(context.Context) (net.Conn, error) {
+		return nil, refusal
+	})
+	remote, err := url.Parse("dagger-cloud://gateway.example.com")
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	_, _, err = newBuildkitClient(ctx, remote, connector)
+	require.ErrorIs(t, err, refusal)
+	require.NoError(t, ctx.Err(), "the client waited for the engine after the permanent error")
 }
 
 type countingControl struct {

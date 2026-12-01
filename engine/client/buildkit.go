@@ -25,14 +25,31 @@ const (
 func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.Connector) (_ *bkclient.Client, _ *bkclient.Info, rerr error) {
 	backoffConfig := backoff.DefaultConfig
 	backoffConfig.MaxDelay = 30 * time.Second
+	// A connector can need more time for one connection, such as the
+	// engine gateway, which answers the first connection of a client when
+	// its engine is ready. A shorter limit would end the wait and start
+	// it again after a back-off.
+	connectTimeout := 10 * time.Second
+	if c, ok := connector.(interface{ ConnectTimeout() time.Duration }); ok && c.ConnectTimeout() > connectTimeout {
+		connectTimeout = c.ConnectTimeout()
+	}
+	// A permanent error of the connector ends the wait for the engine: the
+	// next attempts get the same error.
+	engineWait, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	opts := []bkclient.ClientOpt{
 		bkclient.WithTracerProvider(otel.GetTracerProvider()), // TODO verify?
 		bkclient.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return connector.Connect(ctx)
+			conn, err := connector.Connect(ctx)
+			var permanent *drivers.PermanentError
+			if errors.As(err, &permanent) {
+				stop(err)
+			}
+			return conn, err
 		}),
 		bkclient.WithGRPCDialOption(grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff:           backoffConfig,
-			MinConnectTimeout: 10 * time.Second,
+			MinConnectTimeout: connectTimeout,
 		})),
 	}
 
@@ -46,10 +63,14 @@ func newBuildkitClient(ctx context.Context, remote *url.URL, connector drivers.C
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	waitCtx, cancel := context.WithTimeout(engineWait, 10*time.Minute)
 	defer cancel()
-	info, err := c.WaitInfo(ctx)
+	info, err := c.WaitInfo(waitCtx)
 	if err != nil {
+		var permanent *drivers.PermanentError
+		if cause := context.Cause(engineWait); errors.As(cause, &permanent) {
+			return nil, nil, cause
+		}
 		return nil, nil, err
 	}
 	if info == nil {
