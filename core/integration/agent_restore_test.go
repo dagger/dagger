@@ -621,14 +621,21 @@ func (AgentRestoreSuite) TestRestoreNotificationGraph(ctx context.Context, t *te
 	}
 	// A level check against the restored state would queue the old completion.
 	// Explicitly start the subscriber loops to expose even queued stale events.
-	require.Never(t, func() bool {
+	// For a second, no restored subscriber may wake. The checks run here and
+	// not in require.Never, whose goroutine the test doesn't wait for: a
+	// query still running there when the test ends fails on its cancelled
+	// context.
+	deadline := time.Now().Add(time.Second)
+	for {
 		for _, h := range []*agentHandle{restoredChief, restoredObserver, restoredRemoved} {
-			if h.state(ctx, t) != "IDLE" || len(h.mustRun(ctx, t, "snapshot { messages { role } }").Get("snapshot.messages").Array()) != 0 {
-				return true
-			}
+			require.Equal(t, "IDLE", h.state(ctx, t), "restore synthesized a historical notification")
+			require.Empty(t, h.mustRun(ctx, t, "snapshot { messages { role } }").Get("snapshot.messages").Array(), "restore synthesized a historical notification")
 		}
-		return false
-	}, time.Second, 100*time.Millisecond, "restore synthesized a historical notification")
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	restoredWorker := restored[plan["worker"].ID]
 	_, reply, err = restoredWorker.sendAndWait(ctx, t, "new task")
 	require.NoError(t, err)
