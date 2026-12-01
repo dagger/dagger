@@ -392,7 +392,8 @@ func TestFilesyncSourceFindUp(t *testing.T) {
 
 // A local import's stats carry what the engine's Linux mirror can hold. A
 // symlink there is always 0777, so the bits a host such as macOS records for
-// a link are not sent. A file's and a directory's bits are.
+// a link are not sent. A file's and a directory's bits are, less the group and
+// other write bits (see TestNormalizeLocalImportStatUmaskWriteBits).
 func TestNormalizeLocalImportStatSymlinkPermissions(t *testing.T) {
 	t.Parallel()
 
@@ -406,6 +407,33 @@ func TestNormalizeLocalImportStatSymlinkPermissions(t *testing.T) {
 		{"symlink on Linux", os.ModeSymlink | 0o777, os.ModeSymlink | 0o777},
 		{"file", 0o640, 0o640},
 		{"directory", os.ModeDir | 0o750, os.ModeDir | 0o750},
+	} {
+		st := &fstypes.Stat{Mode: uint32(tc.mode)}
+		normalizeLocalImportStat(st)
+		require.Equal(t, tc.want, os.FileMode(st.Mode), tc.name)
+	}
+}
+
+// Group and other write bits come from the umask a tree was created under, so
+// they are not sent: a checkout under umask 002 sends what one under 022 does.
+// The other bits, the executable ones included, are sent.
+func TestNormalizeLocalImportStatUmaskWriteBits(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want os.FileMode
+	}{
+		{"file checked out under umask 022", 0o644, 0o644},
+		{"file checked out under umask 002", 0o664, 0o644},
+		{"file created under umask 000", 0o666, 0o644},
+		{"executable checked out under umask 002", 0o775, 0o755},
+		{"file without group or other bits", 0o600, 0o600},
+		{"directory created under umask 022", os.ModeDir | 0o755, os.ModeDir | 0o755},
+		{"directory created under umask 002", os.ModeDir | 0o775, os.ModeDir | 0o755},
+		{"directory created under umask 000", os.ModeDir | 0o777, os.ModeDir | 0o755},
+		{"symlink", os.ModeSymlink | 0o777, os.ModeSymlink | 0o777},
 	} {
 		st := &fstypes.Stat{Mode: uint32(tc.mode)}
 		normalizeLocalImportStat(st)

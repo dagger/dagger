@@ -43,10 +43,6 @@ func (h *statHash) Reset() {
 
 	// skip a symlink's permission bits: Linux has none to set, so the mirror's link is 0777 whatever the client sent
 	mode := h.stat.Mode
-	// Git checkouts commonly differ only in group and other write bits because of
-	// the umask used to create them. Those bits do not describe the workspace
-	// content and should not split cache entries for otherwise identical trees.
-	mode &^= 0o022
 	if os.FileMode(mode)&os.ModeSymlink != 0 {
 		mode |= uint32(os.ModePerm)
 	}
