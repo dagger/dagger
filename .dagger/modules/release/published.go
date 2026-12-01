@@ -24,8 +24,8 @@ const treatAlreadyPublishedAsDone = true
 
 const alreadyPublishedNote = "already published, not uploaded again"
 
-// pypiVersionURL returns the PyPI JSON API URL for a dagger-io version.
-func pypiVersionURL(pypiRepo, pypiURL, version string) (string, error) {
+// pypiVersionURL returns the PyPI JSON API URL for a version of project.
+func pypiVersionURL(pypiRepo, pypiURL, project, version string) (string, error) {
 	base := "https://pypi.org"
 	switch {
 	case pypiURL != "":
@@ -37,7 +37,7 @@ func pypiVersionURL(pypiRepo, pypiURL, version string) (string, error) {
 	case pypiRepo == "test":
 		base = "https://test.pypi.org"
 	}
-	return base + "/pypi/dagger-io/" + pep440Version(version) + "/json", nil
+	return base + "/pypi/" + project + "/" + pep440Version(version) + "/json", nil
 }
 
 var pep440PrereleaseRe = regexp.MustCompile(`^(\d+\.\d+\.\d+)-(alpha|beta|rc)\.?(\d+)$`)
@@ -52,13 +52,13 @@ func pep440Version(version string) string {
 	return m[1] + map[string]string{"alpha": "a", "beta": "b", "rc": "rc"}[m[2]] + m[3]
 }
 
-// npmVersionURL returns the registry URL for an @dagger.io/dagger version.
+// npmVersionURL returns the registry URL for an @dagger.io/core version.
 func npmVersionURL(npmRegistryURL, version string) string {
 	base := strings.TrimSuffix(npmRegistryURL, "/")
 	if base == "" {
 		base = "https://registry.npmjs.org"
 	}
-	return base + "/@dagger.io%2fdagger/" + version
+	return base + "/@dagger.io%2fcore/" + version
 }
 
 // hexVersionURL returns the Hex API URL for a dagger package version.
@@ -84,6 +84,42 @@ func registryHasVersion(ctx context.Context, versionURL string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("GET %s: unexpected status %s", versionURL, status)
+}
+
+// npmLatestTag returns the registry's current `latest` for a package, or "" when
+// the package has none yet.
+//
+// Read from the packument rather than the version document: dist-tags live on
+// the package, and a release has to know what `latest` points at now to decide
+// whether its own version should replace it.
+func npmLatestTag(ctx context.Context, packumentURL string) (string, error) {
+	status, body, err := registryGet(ctx, packumentURL)
+	if err != nil {
+		return "", err
+	}
+	switch status {
+	case "404":
+		return "", nil
+	case "200":
+	default:
+		return "", fmt.Errorf("GET %s: unexpected status %s", packumentURL, status)
+	}
+	var doc struct {
+		DistTags map[string]string `json:"dist-tags"`
+	}
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		return "", fmt.Errorf("GET %s: decode packument: %w", packumentURL, err)
+	}
+	return doc.DistTags["latest"], nil
+}
+
+// npmPackumentURL returns the registry URL for the @dagger.io/core packument.
+func npmPackumentURL(npmRegistryURL string) string {
+	base := strings.TrimSuffix(npmRegistryURL, "/")
+	if base == "" {
+		base = "https://registry.npmjs.org"
+	}
+	return base + "/@dagger.io%2fcore"
 }
 
 // pypiHasFiles reports whether the PyPI JSON API at versionURL lists every
@@ -120,10 +156,10 @@ func pypiHasFiles(ctx context.Context, versionURL string, files []string) (bool,
 	return true, nil
 }
 
-// pypiFiles returns the files a dagger-io release uploads to PyPI.
-func pypiFiles(version string) []string {
-	v := pep440Version(version)
-	return []string{"dagger_io-" + v + ".tar.gz", "dagger_io-" + v + "-py3-none-any.whl"}
+// pypiFiles returns the files a release of project uploads to PyPI.
+func pypiFiles(project, version string) []string {
+	name := strings.ReplaceAll(project, "-", "_") + "-" + pep440Version(version)
+	return []string{name + ".tar.gz", name + "-py3-none-any.whl"}
 }
 
 // hexHasReleaseWithDocs reports whether the Hex API at versionURL has the

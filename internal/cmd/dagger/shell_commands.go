@@ -501,7 +501,7 @@ func (h *shellCallHandler) selectEffortInteractive(ctx context.Context) error {
 	}
 
 	_, model := target.llmSnapshot()
-	options := reasoningEffortOptions(model.Model)
+	options := reasoningEffortOptions(model)
 
 	var selected string
 	form := idtui.NewForm(
@@ -529,42 +529,36 @@ func (h *shellCallHandler) selectEffortInteractive(ctx context.Context) error {
 }
 
 // reasoningEffortOptions builds the option list for the interactive ".effort"
-// picker from the current model's catwalk metadata: the levels the model
-// actually supports, plus "none" to disable reasoning. When the model isn't in
-// the catalog (e.g. a local or custom endpoint), or is a reasoning-capable
-// model without explicit levels, it falls back to the conventional
-// low/medium/high levels. Known models that can't reason at all get only
-// "none".
-func reasoningEffortOptions(model string) []huh.Option[string] {
-	var levels []string
-	var defaultLevel string
-	canReason := true // unknown models get the conventional fallback below
-	for _, e := range llmconfig.ProviderEntries() {
-		m, ok := llmconfig.ModelByID(e.ConfigKey, model)
-		if !ok {
-			continue
-		}
-		canReason = m.CanReason
-		if m.CanReason {
-			levels = m.ReasoningLevels
-			defaultLevel = m.DefaultReasoningEffort
-			break
+// picker from the current provider's catwalk model metadata: the levels the model
+// actually supports, plus "none" when reasoning can be disabled. Unknown models
+// and budget-based models use Dagger's conventional low/medium/high levels.
+// Known models that can't reason at all get only "none". Only look across
+// providers when the current provider is unknown.
+func reasoningEffortOptions(model modelSelection) []huh.Option[string] {
+	var metadata llmconfig.ModelInfo
+	var found bool
+	if model.Provider != "" {
+		metadata, found = llmconfig.ModelByID(model.Provider, model.Model)
+	} else {
+		for _, e := range llmconfig.ProviderEntries() {
+			metadata, found = llmconfig.ModelByID(e.ConfigKey, model.Model)
+			if found {
+				break
+			}
 		}
 	}
-	if canReason && len(levels) == 0 {
-		levels = []string{"low", "medium", "high"}
-	}
-	if !slices.Contains(levels, "none") {
-		levels = append([]string{"none"}, levels...)
+
+	if !found {
+		metadata.CanReason = true // retain the conventional fallback for unknown models
 	}
 
 	var options []huh.Option[string]
-	for _, level := range levels {
-		label := level
-		if level == defaultLevel {
+	for _, level := range metadata.ReasoningEffortLevels() {
+		label := level.Display
+		if level.Value == metadata.DefaultReasoningEffort {
 			label += " (default)"
 		}
-		options = append(options, huh.NewOption(label, level))
+		options = append(options, huh.NewOption(label, level.Value))
 	}
 	return options
 }
@@ -947,7 +941,10 @@ Without arguments, the current working directory is replaced by the initial cont
 				h.modDefs.Store(def.SourceDigest, newDef)
 
 				// Reload type definitions
-				if err := newDef.loadTypeDefs(ctx, h.dag); err != nil {
+				loadCtx, span := startLoadingTypeDefs(ctx)
+				err = newDef.loadTypeDefs(loadCtx, h.dag)
+				telemetry.EndWithCause(span, &err)
+				if err != nil {
 					return fmt.Errorf("failed to reload type definitions: %w", err)
 				}
 

@@ -216,13 +216,13 @@ func (lazy *ContainerExecLazy) EvaluateContainerGroup(ctx context.Context, ctr *
 	switch group {
 	case ContainerLazyGroupMetadata:
 		return lazy.State.LazyState.EvaluateGroup(ctx, "Container.withExec", group, func(ctx context.Context) error {
-			// The exec changes no metadata: the child's plain fields are
-			// the parent's, settled without running anything. (This
-			// preserves the previously evaluated-state behavior for
-			// ImageRef too: WithExec clears it on the shell but the
-			// parent copy restores it, exactly as the old whole-body
-			// parent-state copy did.)
-			return materializeContainerMetadataFromParent(ctx, ctr, lazy.State.Parent)
+			// The exec changes no metadata other than ImageRef: the child's
+			// plain fields are the parent's, settled without running anything.
+			if err := materializeContainerMetadataFromParent(ctx, ctr, lazy.State.Parent); err != nil {
+				return err
+			}
+			ctr.ImageRef = ""
+			return nil
 		})
 	case ContainerLazyGroupExecOutputs:
 		return lazy.State.evaluateOutputs(ctx, ctr)
@@ -2310,7 +2310,8 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			if !serviceBindingExited {
 				var existingExecErr *ExecError
 				if !errors.As(rerr, &existingExecErr) {
-					execErr, ok, err := execErrorFromMetaRef(ctx, engineClient, causeCtx, rerr, metaSpec, metaRef)
+					execErr, ok, err := execErrorFromMetaRef(ctx, engineClient, causeCtx, rerr, metaSpec, metaRef,
+						execMD != nil && execMD.FunctionErrorFile)
 					if err != nil {
 						rerr = errors.Join(err, rerr)
 						return
@@ -2350,11 +2351,20 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			// already names the function call instead.
 			SetExecutionIdentity(ctx, execMD)
 			// A function runtime's exec carries its own call and keeps its
-			// span; an API exec run for a call that set a process span, such
-			// as a module entrypoint's module process, reports to that call.
+			// span; a module entrypoint's module process reports to the call
+			// that set a process span. The entrypoint's other execs, such as
+			// the ones building the module, keep their own span and logs.
 			if state.FunctionCall == nil {
-				if fnCall, err := query.CurrentFunctionCall(ctx); err == nil && fnCall.ProcessSpanContext().IsValid() {
-					execMD.UserFacingSpanCtx = fnCall.ProcessSpanContext()
+				if fnCall, err := query.CurrentFunctionCall(ctx); err == nil &&
+					IsModuleProcessExec(fnCall, container.Config.Env) {
+					if fnCall.ProcessSpanContext().IsValid() {
+						execMD.UserFacingSpanCtx = fnCall.ProcessSpanContext()
+					}
+					// A marked module process can report its function's
+					// error in a file (see engineutil.FunctionErrorPathEnv);
+					// one that can't be told apart from the other execs
+					// gets none, or every exec would.
+					execMD.FunctionErrorFile = fnCall.MarksModuleProcess()
 				}
 			}
 		}

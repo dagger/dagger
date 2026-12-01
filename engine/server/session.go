@@ -161,6 +161,10 @@ type daggerSession struct {
 	shutdownCh        chan struct{}
 	closeShutdownOnce sync.Once
 
+	// interrupt is the session's graceful interrupt, which its main client
+	// asks for with the interrupt endpoint.
+	interrupt *sessionInterrupt
+
 	// telemetryEnded is closed once shutdownTelemetry has written the
 	// session's last telemetry, the session-end carrier included, to the
 	// client stores.
@@ -181,6 +185,9 @@ type daggerSession struct {
 	// spans; its unbounded queue's peak is reported at shutdown.
 	protectedSpans *enginetel.ProtectedSpanProcessor
 	loggerProvider *sdklog.LoggerProvider
+	// logProcessors are loggerProvider's processors, for its shutdown to
+	// shut down when the provider can't (enginetel.ShutdownLoggerProvider).
+	logProcessors  []sdklog.Processor
 	spanExporter   sdktrace.SpanExporter
 	logExporter    sdklog.Exporter
 	telemetryDebug LifecycleTelemetryCounts
@@ -501,6 +508,8 @@ type clientRuntime struct {
 	// load failures by moduleProgressName; failed modules stay pending to keep
 	// reporting their error
 	failedModules map[string]error
+
+	reportedFailedModules map[string]bool
 	// configErr is a workspace config that could not be made effective — a
 	// failed [[include]], or a module left without a source — for a client
 	// that does not auto-load modules. The workspace still binds, so a config
@@ -611,6 +620,7 @@ func (client *clientRuntime) releaseHeavyState() {
 	client.extraModulesLoaded = false
 	client.extraModulesErr = nil
 	client.failedModules = nil
+	client.reportedFailedModules = nil
 	client.configErr = nil
 	client.mainServed = false
 	client.servedModuleKeys = nil
@@ -926,7 +936,9 @@ func (sess *daggerSession) shutdownTelemetry(ctx context.Context) error {
 		traceDur += timedProviderOp(ctx, &errs, sess.workloadTracerProvider.Shutdown)
 	}
 	if sess.loggerProvider != nil {
-		logDur += timedProviderOp(ctx, &errs, sess.loggerProvider.Shutdown)
+		logDur += timedProviderOp(ctx, &errs, func(ctx context.Context) error {
+			return enginetel.ShutdownLoggerProvider(ctx, sess.loggerProvider, sess.logProcessors...)
+		})
 	}
 	if sess.cloudForwarder != nil {
 		// Nothing reaches the store anymore: the forwarder publishes the
@@ -1122,21 +1134,24 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 		loggerResource = telemetry.Resource
 	}
 	callPayloads := enginetel.NewCallPayloadBatchProcessor(logExporter)
-	loggerOpts := []sdklog.LoggerProviderOption{
-		sdklog.WithResource(loggerResource),
-		// Stamp origin before either batch processor copies the record. Call
-		// payloads take their own lossless, retrying, on-demand batch path so
-		// sparse closures reach clients before fast calls finish and recipe
-		// bursts never evict ordinary logs (exec output) from the bounded queue;
-		// the ordinary 250ms batch processor carries everything else. Agent
-		// control records follow the call frames queued before them.
-		sdklog.WithProcessor(telemetryOriginLogProcessor{sessionID: sess.sessionID}),
-		sdklog.WithProcessor(callPayloads),
-		sdklog.WithProcessor(enginetel.NewControlBatchProcessor(controlAfterCallsExporter{
+	// Stamp origin before either batch processor copies the record. Call
+	// payloads take their own lossless, retrying, on-demand batch path so
+	// sparse closures reach clients before fast calls finish and recipe
+	// bursts never evict ordinary logs (exec output) from the bounded queue;
+	// the ordinary 250ms batch processor carries everything else. Agent
+	// control records follow the call frames queued before them.
+	sess.logProcessors = []sdklog.Processor{
+		telemetryOriginLogProcessor{sessionID: sess.sessionID},
+		callPayloads,
+		enginetel.NewControlBatchProcessor(controlAfterCallsExporter{
 			next:  logExporter,
 			calls: []func(context.Context) error{protectedSpans.ForceFlush, callPayloads.ForceFlush},
-		})),
-		sdklog.WithProcessor(enginetel.WithoutCallPayloads(enginetel.NewLogBatchProcessor(logExporter))),
+		}),
+		enginetel.WithoutCallPayloads(enginetel.NewLogBatchProcessor(logExporter)),
+	}
+	loggerOpts := []sdklog.LoggerProviderOption{sdklog.WithResource(loggerResource)}
+	for _, processor := range sess.logProcessors {
+		loggerOpts = append(loggerOpts, sdklog.WithProcessor(processor))
 	}
 	// Span: wcprof lazy parent, wcprof count, cache spans, origin, call
 	// spans, live, and workload export when enabled.
@@ -1348,6 +1363,8 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	// session's telemetry is itself shut down here.
 	teardown := sess.phase.beginTeardown()
 
+	// Whatever is still stopping gracefully is killed: the client is gone.
+	sess.interrupt.forceStop()
 	step := teardown.beginStep("session.stopServices")
 	if err := sess.services.StopSessionServices(ctx, sess.sessionID); err != nil {
 		slog.Warn("error stopping services", "error", err)
@@ -1538,6 +1555,7 @@ func (srv *Server) getOrCreateSessionLocked(sessionID, clientID string) (*dagger
 		mainClientCallerID: clientID,
 		clientRecords:      map[string]*clientRecord{},
 		clientRuntimes:     map[string]*clientRuntime{},
+		interrupt:          newSessionInterrupt(),
 	}
 	sess.schemaBuilderMemo.Store(core.NewSchemaBuilderMemo())
 	sess.lifecycleMu.Lock()
@@ -1702,6 +1720,7 @@ func (srv *Server) initializeSessionEngineClient(ctx context.Context, sess *dagg
 	engineUtilOpts.GetRegistryResolver = srv.RegistryResolver
 	engineUtilOpts.Interactive = sess.interactive
 	engineUtilOpts.InteractiveCommand = sess.interactiveCommand
+	engineUtilOpts.GracefulStop = sess.interrupt.gracefulStop
 	engineUtilClient, err := engineutil.NewClient(ctx, &engineUtilOpts)
 	if err != nil {
 		return fmt.Errorf("failed to create session engine client: %w", err)
@@ -1952,7 +1971,7 @@ func (srv *Server) sessionFromID(sessID string) (*daggerSession, error) {
 	sess, ok := srv.daggerSessions[sessID]
 	srv.daggerSessionsMu.RUnlock()
 	if !ok {
-		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q not found", sessID)}
+		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}
 	}
 
 	// Purpose-specific lookups remain lock-free with respect to lifecycleMu so
@@ -1961,7 +1980,7 @@ func (srv *Server) sessionFromID(sessID string) (*daggerSession, error) {
 	case sessionStateInitialized:
 		// continue
 	case sessionStateRemoved:
-		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q not found", sessID)}
+		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}
 	case sessionStateUninitialized:
 		return nil, fmt.Errorf("session %q not initialized", sessID)
 	default:
@@ -1987,9 +2006,25 @@ func (srv *Server) clientRecordFromIDs(sessID, clientID string) (*clientRecord, 
 		return nil, fmt.Errorf("client record %q not found", clientID)
 	}
 	if sess.state.Load() == sessionStateRemoved {
-		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q not found", sessID)}
+		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}
 	}
 	return record, nil
+}
+
+// errSessionNotFound is the error of a session the server doesn't hold:
+// not created yet, or removed.
+var errSessionNotFound = errors.New("not found")
+
+// telemetryRecordErr is the error a telemetry request at path gets when its
+// client record can't be found. A span query comes from a client the
+// session streamed to, so a session not found has ended: 410 Gone, as it
+// can't answer again.
+func telemetryRecordErr(path string, err error) error {
+	err = fmt.Errorf("get client record: %w", err)
+	if path == enginetel.LiveSpanQueryPath && errors.Is(err, errSessionNotFound) {
+		return httpErr(err, http.StatusGone)
+	}
+	return err
 }
 
 // clientRuntimeForRecord resolves retained execution state after the caller has
@@ -2747,11 +2782,11 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 
 	var mux *http.ServeMux
 	switch path := r.URL.Path; {
-	case len(childMetadata) == 0 && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics" || path == "/v1/logs/query" || path == "/v1/logs/search" || path == enginetel.LiveFlushPath):
+	case len(childMetadata) == 0 && (path == "/v1/traces" || path == "/v1/logs" || path == "/v1/metrics" || path == "/v1/logs/query" || path == "/v1/logs/search" || path == enginetel.LiveFlushPath || path == enginetel.LiveSpanQueryPath):
 		// Telemetry subscriptions require only the stable client record.
 		record, err := srv.clientRecordFromIDs(clientMetadata.SessionID, clientMetadata.ClientID)
 		if err != nil {
-			return fmt.Errorf("get client record: %w", err)
+			return telemetryRecordErr(path, err)
 		}
 		mux = http.NewServeMux()
 		mux.HandleFunc("GET /v1/traces", httpHandlerFunc(srv.telemetryPubSub.TracesSubscribeHandler, record))
@@ -2760,6 +2795,7 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 		mux.HandleFunc("POST /v1/logs/query", httpHandlerFunc(srv.telemetryPubSub.LogsQueryHandler, record))
 		mux.HandleFunc("POST /v1/logs/search", httpHandlerFunc(srv.telemetryPubSub.LogsSearchHandler, record))
 		mux.HandleFunc("POST "+enginetel.LiveFlushPath, httpHandlerFunc(srv.telemetryPubSub.FlushHandler, record))
+		mux.HandleFunc("POST "+enginetel.LiveSpanQueryPath, httpHandlerFunc(srv.telemetryPubSub.SpansQueryHandler, record))
 		// The client's own telemetry (engine.ClientTelemetryIngestHeader).
 		ps := srv.telemetryPubSub
 		mux.HandleFunc("POST /v1/traces", ps.clientIngestHandler(ps.ingestClientTraces, record))
@@ -2856,12 +2892,16 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	case path == engine.ShutdownEndpoint:
 		httpHandlerFunc(srv.serveShutdown, client).ServeHTTP(w, r)
 		return
+	case path == engine.InterruptEndpoint:
+		httpHandlerFunc(srv.serveInterrupt, client).ServeHTTP(w, r)
+		return
 	}
 	mux := http.NewServeMux()
 	mux.Handle(engine.SessionAttachablesEndpoint, httpHandlerFunc(srv.serveSessionAttachables, client.clientRecord))
 	mux.Handle(engine.QueryEndpoint, httpHandlerFunc(srv.serveQuery, client))
 	mux.Handle(engine.InitEndpoint, httpHandlerFunc(srv.serveInit, client))
 	mux.Handle(engine.ShutdownEndpoint, httpHandlerFunc(srv.serveShutdown, client))
+	mux.Handle(engine.InterruptEndpoint, httpHandlerFunc(srv.serveInterrupt, client))
 	mux.Handle(engine.LLMConfigEndpoint, httpHandlerFunc(srv.serveLLMConfig, client))
 	sess.endpointMu.RLock()
 	for path, handler := range sess.endpoints {
@@ -3434,6 +3474,13 @@ func (srv *Server) serveShutdown(w http.ResponseWriter, r *http.Request, client 
 		// want the client to see them stop. Stop errors are not surfaced
 		// (matching prior behavior), so the phase always returns nil.
 		_ = drainPhase("stop session services", func() error {
+			if sess.interrupt.interrupted() {
+				// An interrupted session's services and execs are stopping
+				// gracefully; let them, within the interrupt's deadline.
+				if err := sess.interrupt.wait(ctx); err != nil {
+					slog.Warn("graceful stops did not finish before shutdown", "error", err)
+				}
+			}
 			sess.services.StopSessionServices(ctx, sess.sessionID)
 			return nil
 		})

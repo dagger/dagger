@@ -37,6 +37,7 @@ import (
 	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -454,6 +455,69 @@ exec /usr/local/bin/crun.real "$@"
 			require.Empty(t, strings.TrimSpace(containers), "containers left in the runtime")
 		})
 	}
+}
+
+// Something outside an exec's container can still be using its rootfs mount
+// after the process exits (#14744). The exec must still succeed, its rootfs
+// must not stay mounted, and its result must stay usable while the old mount
+// is still held.
+func (EngineSuite) TestExecRootfsBusyAfterExit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	// A process in the engine's mount namespace keeps its cwd in the rootfs of
+	// the exec that marks it, until the engine has unmounted it or 30s pass,
+	// and then until an exec on the first one's result runs. It reports
+	// whether the engine detached the rootfs while it was held, and whether
+	// that next exec ran while it still was.
+	results := core.NewQuery(c).CacheVolume("rootfs-holder-" + rand.Text())
+	devEngineSvc := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
+		entrypoint, err := ctr.Entrypoint(ctx)
+		require.NoError(t, err)
+		return ctr.
+			WithMountedCache("/holder", results).
+			WithEntrypoint(append([]string{"sh", "-c", `(
+	until set -- /tmp/rootfs*/hold-rootfs && [ -e "$1" ]; do sleep 0.05; done
+	d=${1%/hold-rootfs}
+	cd "$d" || exit 1
+	touch rootfs-held
+	i=0
+	while grep -q " $d " /proc/self/mountinfo && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+	if grep -q " $d " /proc/self/mountinfo; then result=mounted; else result=detached; fi
+	i=0
+	until set -- /tmp/rootfs*/reused && [ -e "$1" ] || [ $i -ge 300 ]; do sleep 0.1; i=$((i+1)); done
+	if [ $result = detached ] && [ ! -e "$1" ]; then result=not-reused-while-held; fi
+	cd /
+	echo $result > /holder/result.tmp
+	mv /holder/result.tmp /holder/result
+) &
+exec "$0" "$@"`,
+			}, entrypoint...))
+	}))
+	// Keep the engine, and so the holder, running after the client is done.
+	_, err := devEngineSvc.Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = devEngineSvc.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true})
+	})
+	_, err = engineClientContainer(ctx, t, c, devEngineSvc).
+		WithExec([]string{"dagger", "query"}, core.ContainerWithExecOpts{
+			Stdin: `{container{from(address:"` + alpineImage + `"){
+				withExec(args:["sh","-c","touch /hold-rootfs && timeout 60 sh -c 'until [ -e /rootfs-held ]; do sleep 0.1; done'"]){
+					withExec(args:["sh","-c","touch /reused && sleep 1"]){exitCode}
+				}
+			}}}`,
+			DisableDaggerInDagger: true,
+		}).
+		Sync(ctx)
+	assert.NoError(t, err)
+
+	result, err := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedCache("/holder", results).
+		WithEnvVariable("READ", rand.Text()).
+		WithExec([]string{"sh", "-c", "timeout 120 sh -c 'until [ -e /holder/result ]; do sleep 0.1; done'; cat /holder/result"}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "detached", strings.TrimSpace(result), "the exec's rootfs mount while still held")
 }
 
 func (EngineSuite) TestDaggerExec(ctx context.Context, t *testctx.T) {
@@ -964,7 +1028,7 @@ func (EngineSuite) TestMaxParallelism(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		nested := connect(ctx, t,
 			dagger.WithRunnerHost(endpoint),
-			dagger.WithLogOutput(testutil.NewTWriter(t)),
+			dagger.WithLogOutput(testutil.ClientLogOutput(t)),
 		)
 		return core.NewQuery(nested)
 	}
@@ -1052,41 +1116,42 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 				Protocol: core.NetworkProtocolTcp,
 			})
 	})
-	devEngine := devEngineContainerAsService(devEngineCtr)
+	// Hold this engine across setup and scraping, including gaps between execs.
+	devEngine, err := devEngineContainerAsService(devEngineCtr).Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = devEngine.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
 
-	clientCtr := engineClientContainer(ctx, t, c, devEngine)
+	// Seed through the same session whose connection we measure, and keep it
+	// alive throughout scraping. A separate seed session can be pruned after
+	// it closes, leaving the disk-size gauge at zero indefinitely.
+	token := rand.Text()
+	clientSvc, err := engineClientContainer(ctx, t, c, devEngine).
+		WithEnvVariable("DAGGER_SESSION_TOKEN", token).
+		WithDefaultArgs([]string{"dagger", "-m", "core", "api", "listen", "--listen", "0.0.0.0:8080"}).
+		WithExposedPort(8080).
+		AsService(core.ContainerAsServiceOpts{DisableDaggerInDagger: true}).Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = clientSvc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
 
-	// Seed the disk cache explicitly before checking its gauges.
-	out, err := clientCtr.WithExec([]string{
-		"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN",
-		"dagger", "-m", "core", "api", "query",
-	}, core.ContainerWithExecOpts{
-		Stdin: `{directory{withNewFile(path: "metrics-fixture", contents: "cached"){sync}}}`,
+	metricsCtr := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "curl"}).
+		WithServiceBinding("dev-engine", devEngine).
+		WithServiceBinding("client", clientSvc)
+	out, err := metricsCtr.WithExec([]string{
+		"curl", "--fail", "--silent", "--show-error", "-u", token + ":",
+		"-H", "content-type: application/json", "-d",
+		`{"query":"{directory{withNewFile(path: \"metrics-fixture\", contents: \"cached\"){file(path: \"metrics-fixture\"){contents}}}}"}`,
+		"http://client:8080/query",
 	}).Stdout(ctx)
-	require.NoError(t, err, out)
-
-	var eg errgroup.Group
-	clientCtx, clientCancel := context.WithCancel(ctx)
-	t.Cleanup(clientCancel)
-	eg.Go(func() error {
-		_, err := clientCtr.
-			With(daggerNonNestedExec("listen")).
-			Sync(clientCtx)
-		if strings.Contains(err.Error(), "context canceled") {
-			return nil // expected, we cancel it later
-		}
-		if err != nil {
-			t.Logf("error running dagger listen: %v", err)
-		}
-		return err
-	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"data":{"directory":{"withNewFile":{"file":{"contents":"cached"}}}}}`, out)
 
 	var foundAll bool
+	var lastMetrics map[string]float64
 	for range 30 {
-		out, err := clientCtr.
-			WithExec([]string{"apk", "add", "curl"}).
+		out, err := metricsCtr.
 			WithEnvVariable("CACHEBUST", rand.Text()).
-			WithExec([]string{"sh", "-c", "curl -s http://dev-engine:9090/metrics"}).
+			WithExec([]string{"curl", "--fail", "--silent", "--show-error", "http://dev-engine:9090/metrics"}).
 			Stdout(ctx)
 		if err != nil {
 			t.Logf("error fetching metrics: %v", err)
@@ -1103,6 +1168,7 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 			"dagger_local_cache_entries":                  {},
 		}
 		foundMetrics := map[string]float64{}
+		lastMetrics = foundMetrics
 		for _, line := range strings.Split(out, "\n") {
 			line = strings.TrimSpace(line)
 
@@ -1155,7 +1221,7 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 				}
 			case "dagger_local_cache_entries":
 				if num <= 0 {
-					t.Logf("expected dagger_local_cache_entries >= 0, got %v", num)
+					t.Logf("expected dagger_local_cache_entries > 0, got %v", num)
 					validatedAll = false
 				}
 			default:
@@ -1171,10 +1237,7 @@ func (EngineSuite) TestPrometheusMetrics(ctx context.Context, t *testctx.T) {
 		// retry again in a second
 		time.Sleep(1 * time.Second)
 	}
-	require.True(t, foundAll, "did not find all expected metrics in output after 30 attempts")
-
-	clientCancel()
-	require.NoError(t, eg.Wait(), "error from client exec")
+	require.True(t, foundAll, "did not find all expected metrics in output after 30 attempts; last=%v", lastMetrics)
 }
 
 // TestSessionTeardownSurvivesNestedClientStartup kills the CLI while module

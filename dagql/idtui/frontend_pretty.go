@@ -266,6 +266,11 @@ type frontendPretty struct {
 	spanProvider   func(dagui.SpanID)
 	requestedSpans map[dagui.SpanID]bool
 
+	// fold reads back the spans the DB folded (dagui.WithFold) from a live
+	// session, once it serves span queries (SetSpanQuery); nil for a DB
+	// that doesn't fold.
+	fold *liveFold
+
 	// supportProvider fetches spans the view holds only references to that
 	// its rows' time breakdowns draw on (dagui.Span.TimeBreakdownSpans): what
 	// a row waited on, which a trace loaded in parts may leave out. Without
@@ -476,6 +481,13 @@ type frontendPretty struct {
 	searchGen      uint64
 	searchPartial  bool
 	searchUnplaced int
+	// searchFoldedMore counts the folded spans whose name matches past
+	// what the search reads back (foldSearchLimit): while there are any,
+	// its match count is a lower bound.
+	searchFoldedMore int
+	// searchFoldedLost counts the folded spans whose name matches that
+	// can't be read back anymore (liveFold.gone).
+	searchFoldedLost int
 	// searchNames memoizes the spans whose name matches the search, until
 	// the query or the DB's spans change (see searchNameMatches).
 	searchNames struct {
@@ -1261,13 +1273,11 @@ func (fe *frontendPretty) SetClient(client *dagger.Client) {
 }
 
 func NewPretty(w io.Writer) Frontend {
-	return NewWithDB(w, dagui.NewDB())
+	return newFolding(w, false)
 }
 
 func NewReporter(w io.Writer) Frontend {
-	fe := NewWithDB(w, dagui.NewDB())
-	fe.reportOnly = true
-	return fe
+	return newFolding(w, true)
 }
 
 // dispatch runs fn on the TUI event loop goroutine (when the TUI is running)
@@ -3551,39 +3561,42 @@ func (fe prettySpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.R
 	// and Dispatch runs asynchronously on the UI goroutine.
 	spansCopy := make([]sdktrace.ReadOnlySpan, len(spans))
 	copy(spansCopy, spans)
-	spanIDs := make([]dagui.SpanID, len(spans))
-	for i, s := range spans {
-		spanIDs[i] = dagui.SpanID{SpanID: s.SpanContext().SpanID()}
-	}
 	fe.dispatch(func() {
-		fe.db.ExportSpans(context.Background(), spansCopy)
-		for _, id := range spanIDs {
-			fe.requestArrivedSpanLogs(id)
-			if fe.logs.flushResolvedLogsForSpan(id) {
-				fe.updateSpanTreesForLogs(id)
-				fe.updateLogPagerForLogs(id)
-			}
-			if sr, ok := fe.spanTrees[id]; ok {
-				// An update can carry attributes the span didn't start with.
-				fe.trackTestOwnerTree(id, sr)
-				sr.Update()
-			}
-		}
-		fe.testsDirty = true
-		for view := range fe.spanLists {
-			view.UpdateAll()
-		}
-		if fe.commandView != nil {
-			fe.commandView.Update()
-		}
-		fe.updateAgentRoster()
-		fe.notifyAgentSteps()
-		// Don't recalculate here — set dirty flag so Render coalesces
-		// multiple ExportSpans batches into one recalculate per frame.
-		fe.viewDirty = true
-		fe.Update()
+		fe.exportSpansLocked(context.Background(), spansCopy)
 	})
 	return nil
+}
+
+// exportSpansLocked ingests spans and brings the view's state up to date
+// with them. ctx is passed on to the DB (e.g. dagui.FoldFill).
+func (fe *frontendPretty) exportSpansLocked(ctx context.Context, spans []sdktrace.ReadOnlySpan) {
+	fe.db.ExportSpans(ctx, spans)
+	for _, s := range spans {
+		id := dagui.SpanID{SpanID: s.SpanContext().SpanID()}
+		fe.requestArrivedSpanLogs(id)
+		if fe.logs.flushResolvedLogsForSpan(id) {
+			fe.updateSpanTreesForLogs(id)
+			fe.updateLogPagerForLogs(id)
+		}
+		if sr, ok := fe.spanTrees[id]; ok {
+			// An update can carry attributes the span didn't start with.
+			fe.trackTestOwnerTree(id, sr)
+			sr.Update()
+		}
+	}
+	fe.testsDirty = true
+	for view := range fe.spanLists {
+		view.UpdateAll()
+	}
+	if fe.commandView != nil {
+		fe.commandView.Update()
+	}
+	fe.updateAgentRoster()
+	fe.notifyAgentSteps()
+	// Don't recalculate here — set dirty flag so Render coalesces
+	// multiple ExportSpans batches into one recalculate per frame.
+	fe.viewDirty = true
+	fe.Update()
 }
 
 func (fe *frontendPretty) updateSpanTreesForLogs(spanID dagui.SpanID) {
@@ -4012,7 +4025,7 @@ func (fe *frontendPretty) keys(out *termenv.Output) []key.Binding { //nolint:goc
 		key.NewBinding(key.WithKeys("/"),
 			key.WithHelp("/", "search")),
 		key.NewBinding(key.WithKeys("n"),
-			key.WithHelp("n", fe.searchCountHint("next")),
+			key.WithHelp("n", fe.searchCountHint()),
 			KeyEnabled(fe.searchQuery != "")),
 		key.NewBinding(key.WithKeys("N"),
 			key.WithHelp("N", "prev"),
@@ -4072,13 +4085,19 @@ func (fe *frontendPretty) escHelp() string {
 	return "unzoom"
 }
 
-func (fe *frontendPretty) searchCountHint(base string) string {
+// searchCountHint is the "n" key's help: "next", with the match count.
+func (fe *frontendPretty) searchCountHint() string {
 	// Logs not loaded may be left out of what was searched.
 	scope := fe.searchScope()
-	if len(fe.searchMatches) == 0 {
-		return base + " (0" + scope + ")"
+	// Past the read-back cap the count is a lower bound: more spans match.
+	var more string
+	if fe.searchFoldedMore > 0 || fe.searchFoldedLost > 0 {
+		more = "+"
 	}
-	return fmt.Sprintf("%s (%d/%d%s)", base, fe.searchIdx+1, len(fe.searchMatches), scope)
+	if len(fe.searchMatches) == 0 {
+		return "next (0" + more + scope + ")"
+	}
+	return fmt.Sprintf("next (%d/%d%s%s)", fe.searchIdx+1, len(fe.searchMatches), more, scope)
 }
 
 func KeyEnabled(enabled bool) key.BindingOpt {
@@ -4095,6 +4114,9 @@ func isEscapeKey(keyStr string) bool {
 
 // Render implements tuist.Component. It produces the full TUI output as lines.
 func (fe *frontendPretty) Render(ctx tuist.Context) {
+	if fe.fold != nil {
+		fe.fold.frameRendering()
+	}
 	if !fe.finalRender && (fe.backgrounded || fe.quitting) {
 		return
 	}
@@ -5118,6 +5140,9 @@ func (fe *frontendPretty) recalculateViewLocked() {
 	if !fe.reportOnly && fe.ZoomedSpan.IsValid() && fe.ZoomedSpan != fe.primarySpan() {
 		fe.requestSubtree(fe.ZoomedSpan)
 	}
+	// A DB that folds holds no folded span for a row to show: read back
+	// those beneath what's shown expanded.
+	fe.readFoldedRowsLocked()
 
 	// The rows' time breakdowns may draw on spans a trace loaded in parts
 	// left out, such as what a row waited on: fetch them, so the row's time
@@ -5187,7 +5212,8 @@ func (fe *frontendPretty) recalculateViewLocked() {
 		// Eager failure-detail fetch is REPORT-ONLY. The non-interactive report
 		// renders once and can't wait for a fetch dispatched mid-render, so it
 		// pre-fetches every surfaced failure's logs here -- failed rows, failed
-		// test cases, root-cause origins, surfaced checks' causes. Interactive
+		// test cases, root-cause origins, surfaced checks' causes -- and the
+		// logs of message rows, which are the message itself. Interactive
 		// must NOT do this: it re-renders on arrival, so it fetches lazily from
 		// each view as it actually renders (LogsView.OnMount for inline logs,
 		// TestView.RequestLogs for test cases, renderErrorCause / renderCauseDetail
@@ -5197,7 +5223,7 @@ func (fe *frontendPretty) recalculateViewLocked() {
 		// render too, at exit (RequestFinalLogs), which has no later pass.
 		if fe.reportOnly || fe.finalLogs {
 			for _, row := range fe.rows.Order {
-				if row.Span != nil && row.Span.IsFailed() {
+				if row.Span != nil && (row.Span.IsFailed() || row.Span.Message != "") {
 					fe.requestLogs(row.Span.ID)
 				}
 			}
@@ -6099,6 +6125,12 @@ func (fe *frontendPretty) promoteConversationLocked() {
 	if fe.promotedConversationHost != nil &&
 		(fe.promotedConversationAgent != scope || fe.promotedConversationHost != host) {
 		fe.db.DemoteConversationNodesFrom(fe.promotedConversationHost, fe.promotedConversation)
+	} else if fe.promotedConversationHost != nil {
+		// Same scope, but the tree may have changed shape: a message filed
+		// at the top while the chain above it hadn't arrived (as a folding
+		// DB's ancestors read back) nests beneath its message once it has.
+		// Withdraw the placements the new tree no longer makes.
+		withdrawStaleConversation(host, fe.promotedConversation, nodes)
 	}
 	fe.db.PromoteConversationNodesTo(host, nodes)
 	fe.promotedConversationAgent = scope
@@ -6107,6 +6139,35 @@ func (fe *frontendPretty) promoteConversationLocked() {
 	host.Passthrough = true
 	if !fe.ZoomedSpan.IsValid() {
 		fe.ZoomedSpan = fe.db.PrimarySpan
+	}
+}
+
+// withdrawStaleConversation removes the placements (a message revealed
+// beneath the host or beneath another message) that promoting old under host
+// made and promoting nodes doesn't.
+func withdrawStaleConversation(host *dagui.Span, old, nodes []*dagui.MessageNode) {
+	if len(old) == 0 || (len(old) == len(nodes) && &old[0] == &nodes[0]) {
+		// the same tree
+		return
+	}
+	type placement struct{ parent, span *dagui.Span }
+	placements := func(nodes []*dagui.MessageNode) map[placement]bool {
+		set := map[placement]bool{}
+		var walk func(parent *dagui.Span, nodes []*dagui.MessageNode)
+		walk = func(parent *dagui.Span, nodes []*dagui.MessageNode) {
+			for _, node := range nodes {
+				set[placement{parent, node.Span}] = true
+				walk(node.Span, node.Children)
+			}
+		}
+		walk(host, nodes)
+		return set
+	}
+	current := placements(nodes)
+	for p := range placements(old) {
+		if !current[p] {
+			p.parent.RemoveRevealedSpan(p.span)
+		}
 	}
 }
 
@@ -7651,6 +7712,7 @@ func (fe *frontendPretty) confirmSearch(query string) {
 	}
 	fe.searchQuery = query
 	fe.searchIdx = -1
+	fe.searchFoldedMore, fe.searchFoldedLost = fe.readFoldedMatchesLocked(query)
 	fe.startLogSearch(query)
 	// Push query to all vterms (triggers midterm Search), read results,
 	// navigate to first match, then update highlights + dirty trees.
@@ -8322,16 +8384,34 @@ func (fe *frontendPretty) quitAction(interruptErr error) {
 	} else if fe.interrupted {
 		slog.Warn("exiting immediately")
 		fe.quitting = true
+		if fe.OnInterrupt != nil && !errors.Is(interruptErr, ErrShellExited) {
+			// tell the engine to kill what is still stopping before we go
+			go func() {
+				fe.OnInterrupt()
+				fe.dispatch(fe.doQuit)
+			}()
+			return
+		}
 		fe.doQuit()
 	} else {
 		// Ctrl+D on an empty prompt is an ordinary exit, not an interrupt:
 		// tearing the session down is the expected outcome, so don't warn
 		// about it. A second press still exits immediately.
-		if !errors.Is(interruptErr, ErrShellExited) {
-			slog.Warn("canceling... (press again to exit immediately)")
-		}
 		fe.interrupted = true
-		fe.interrupt(interruptErr)
+		if errors.Is(interruptErr, ErrShellExited) || fe.OnInterrupt == nil {
+			if !errors.Is(interruptErr, ErrShellExited) {
+				slog.Warn("canceling... (press again to exit immediately)")
+			}
+			fe.interrupt(interruptErr)
+			return
+		}
+		slog.Warn("canceling... (press again to exit immediately)")
+		// Tell the engine to stop the run's work gracefully before cancelling
+		// it, so the execs the cancellation leaves get SIGTERM, not SIGKILL.
+		go func() {
+			fe.OnInterrupt()
+			fe.interrupt(interruptErr)
+		}()
 	}
 }
 
@@ -8546,6 +8626,8 @@ func (fe *frontendPretty) renderRowContentRest(ctx tuist.Context, out TermOutput
 	if len(span.ProgressSpans.Spans()) > 0 && (!row.Expanded || !row.HasChildren) {
 		fe.renderProgressRollup(ctx, out, r, row, prefix, statusHost)
 	}
+	fe.renderFoldGone(out, r, row, prefix)
+	fe.renderOwnRootCauseLogs(out, row)
 	if fe.rollsUpSubChecks(row) {
 		// A check deferring to its inline CHECKS rollup: the failure is explained
 		// by the failed sub-checks rendered in the rollup above, so don't also dump
@@ -8571,6 +8653,41 @@ func (fe *frontendPretty) renderRowContentRest(ctx tuist.Context, out TermOutput
 		fe.renderStepError(out, r, row, prefix)
 	}
 	fe.renderDebug(out, row.Span, prefix+Block25+" ", false)
+}
+
+// renderOwnRootCauseLogs renders, below a collapsed row of the final report,
+// the logs of the row's own span when that span is a root cause the report
+// appends below the tree (showRootCauseLast), such as a function call that
+// failed with an error of its own. The row's error follows them, as an
+// origin's does in its block, and the root-cause section then has nothing
+// left to add: without this, the row printed a bare error and the section
+// repeated the span, title and error, to show its logs.
+func (fe *frontendPretty) renderOwnRootCauseLogs(out TermOutput, row *dagui.TraceRow) {
+	span := row.Span
+	// A top-level row only, whose logs print unindented, as a top-level
+	// origin block's do.
+	if !fe.finalRender || row.Expanded || row.Depth != 0 || !span.IsFailed() || fe.claims.hasLog(span.ID) {
+		return
+	}
+	if span.RollUpLogs || fe.shellTranscript() {
+		// The row printed its logs already (see renderRowContentRest).
+		return
+	}
+	logs := fe.logs.Logs[span.ID]
+	if logs == nil || logs.UsedHeight() == 0 {
+		return
+	}
+	if !fe.renderPolicy().showRootCauseLast {
+		return
+	}
+	zoomSpan := fe.db.Spans.Map[fe.ZoomedSpan]
+	if zoomSpan == nil || !slices.Contains(fe.checkRootCauses(zoomSpan), span) {
+		return
+	}
+	logs.SetPrefix("")
+	logs.SetHeight(logs.UsedHeight())
+	fmt.Fprint(out, logs.View())
+	fe.claims.claimLog(span)
 }
 
 // renderableErrorOrigins filters a failed span's tracked origins down to the
@@ -9012,42 +9129,6 @@ func (fe *frontendPretty) renderRootCauseSection(ctx tuist.Context, r *renderer,
 }
 
 func (fe *frontendPretty) renderErrorCause(ctx tuist.Context, out TermOutput, r *renderer, row *dagui.TraceRow, prefix string, rootCause *dagui.Span, statusHost statusIconHost) {
-	// The origin's home tree, for the breadcrumb of trees above it; the view
-	// may not have built it, e.g. beneath a collapsed row.
-	rootCauseTree := fe.rowsView.HomeTree(rootCause)
-	if rootCauseTree == nil {
-		// error origin has no tree, likely due to internal/hidden spans
-		// create a synthetic tree by walking span parents
-		var syntheticParents []*dagui.Span
-		for current := rootCause; current != nil && current.ParentID.IsValid(); {
-			parent := fe.db.Spans.Map[current.ParentID]
-			if parent == nil {
-				break
-			}
-			syntheticParents = append(syntheticParents, parent)
-			current = parent
-			// Stop if we reach the current row's span or a boundary
-			if parent.ID == row.Span.ID {
-				break
-			}
-		}
-
-		// Create synthetic tree structure
-		rootCauseTree = &dagui.TraceTree{
-			Span: rootCause,
-		}
-
-		// Build parent chain
-		current := rootCauseTree
-		for i := len(syntheticParents) - 1; i >= 0; i-- {
-			parent := &dagui.TraceTree{
-				Span: syntheticParents[i],
-			}
-			current.Parent = parent
-			current = parent
-		}
-	}
-
 	rootCauseRow := &dagui.TraceRow{
 		Span:     rootCause,
 		Chained:  false,
@@ -9055,26 +9136,26 @@ func (fe *frontendPretty) renderErrorCause(ctx tuist.Context, out TermOutput, r 
 		Depth:    row.Depth,
 	}
 
+	// The breadcrumb follows the origin's home tree, which the view may not
+	// have built yet, e.g. beneath a collapsed row; with no tree, likely due
+	// to internal or hidden spans, it follows the origin's parent spans.
 	var parents []*dagui.TraceRow
-	for p := rootCauseTree.Parent; p != nil; p = p.Parent {
-		if p.Span.ID == row.Span.ID {
-			break
-		}
-		if !p.Span.Received {
-			// An ancestor we never fetched: the error origin is point-fetched by
-			// ID, but its parents aren't, so a synthetic-tree walk can reach an
-			// unreceived placeholder (no name, call, or message). renderStepTitle
-			// would render it blank, leaving a stray "› " breadcrumb segment with
-			// nothing before it. Skip it -- we have no data to show.
-			continue
-		}
-		parentRow := &dagui.TraceRow{
-			Span:     p.Span,
-			Chained:  p.Chained,
+	crumb := func(span *dagui.Span, chained bool) {
+		parents = append(parents, &dagui.TraceRow{
+			Span:     span,
+			Chained:  chained,
 			Depth:    row.Depth,
 			Expanded: true,
+		})
+	}
+	if rootCauseTree := fe.rowsView.HomeTree(rootCause); rootCauseTree != nil {
+		for _, p := range rootCauseTree.ErrorCauseBreadcrumb(row.Span.ID) {
+			crumb(p.Span, p.Chained)
 		}
-		parents = append(parents, parentRow)
+	} else {
+		for _, p := range rootCause.ErrorCauseBreadcrumb(row.Span.ID) {
+			crumb(p, false)
+		}
 	}
 
 	indent := strings.Repeat("  ", row.Depth)

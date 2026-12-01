@@ -24,6 +24,7 @@ import (
 	"github.com/dagger/dagger/internal/cmd/dagger/llmconfig"
 	"github.com/dagger/dagger/util/cleanups"
 	telemetry "github.com/dagger/otel-go"
+	_ "github.com/dagger/otel-go/otlp" // OpenTelemetry's exporters for OTEL_EXPORTER_OTLP_*, grpc included
 	"github.com/muesli/termenv"
 	"go.opentelemetry.io/otel"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -194,6 +195,13 @@ func withEngineAction(
 		if err != nil {
 			return cleanup.Run, err
 		}
+		// Cleanups run last first: interrupts reach the session until its
+		// close is over, so a second interrupt during the close forces it.
+		detachInterrupts := interrupts.attach(sess)
+		cleanup.Add("detach interrupts", func() error {
+			detachInterrupts()
+			return nil
+		})
 		cleanup.Add("close dagger session", sess.Close)
 		detach := cliLocalTelemetry.attach(ctx, sess)
 		traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
@@ -209,6 +217,14 @@ func withEngineAction(
 					cliLocalTelemetry.attach(ctx, sess)()
 					cancel()
 				}
+				return nil
+			})
+		}
+		if fold := startLiveFold(Frontend, sess, traceID); fold != nil {
+			// After the command's telemetry is handed over, and before the
+			// final logs are read: they're the logs of what it shows.
+			cleanup.Add("read the final rows' folded spans", func() error {
+				settleLiveFold(ctx, fold)
 				return nil
 			})
 		}

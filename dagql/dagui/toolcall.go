@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 
 	telemetry "github.com/dagger/otel-go"
@@ -56,13 +56,14 @@ func (db *DB) ingestToolArgs(record sdklog.Record, spanID SpanID, body string) {
 	if !isJSONRecord(record) {
 		return
 	}
-	span := db.Spans.Map[spanID]
-	if span == nil {
+	if db.fold.IsFolded(spanID) {
+		// rendered nowhere (a tool call is retained)
 		return
 	}
-	if span.Received && !keepsToolArgs(span) {
+	span := db.Spans.Map[spanID]
+	if span != nil && span.Received && !keepsToolArgs(span) {
 		// Not a tool call, or one whose attributes have its arguments. A
-		// span not received yet is a placeholder whose tool isn't known:
+		// span not received yet (or a placeholder) whose tool isn't known:
 		// keep its arguments in case it is one, until it turns out not to
 		// be (see pruneToolArgs).
 		return
@@ -91,6 +92,10 @@ func (db *DB) ingestToolArgs(record sdklog.Record, spanID SpanID, body string) {
 		// drop it and let the attributes speak.
 		args.chunks, args.size = nil, 0
 		args.overflowed = true
+	}
+	if span == nil {
+		// it's kept for the span when it arrives (see pruneToolArgs)
+		return
 	}
 	if span.Received {
 		// Records can arrive after their call ended: kept only while
@@ -263,7 +268,7 @@ func withoutPath(value any, path []string) any {
 
 func isJSONRecord(record sdklog.Record) bool {
 	var isJSON bool
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == telemetry.ContentTypeAttr {
 			ct, _ := LogValueString(kv.Value)
 			isJSON = ct == "application/json"

@@ -59,6 +59,7 @@ jobs:
             --github-org-name="$GITHUB_ORG_NAME" \
             --netlify-token=env://NETLIFY_TOKEN \
             --pypi-token=env://PYPI_TOKEN \
+            --pypi-clients-core-token=env://PYPI_CLIENTS_CORE_TOKEN \
             --pypi-repo="$PYPI_REPO" \
             --npm-token=env://NPM_TOKEN \
             --hex-api-key=env://HEX_API_KEY \
@@ -82,6 +83,7 @@ jobs:
 
           NETLIFY_TOKEN: ${{ secrets.NETLIFY_TOKEN }}
           PYPI_TOKEN: ${{ secrets.RELEASE_PYPI_TOKEN }}
+          PYPI_CLIENTS_CORE_TOKEN: ${{ secrets.RELEASE_PYPI_CLIENTS_CORE_TOKEN }}
           PYPI_REPO: ${{ secrets.RELEASE_PYPI_REPO }}
           NPM_TOKEN: ${{ secrets.RELEASE_NPM_TOKEN }}
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
@@ -126,6 +128,48 @@ jobs:
         with:
           function: open-pr --to="${{ github.ref_name }}" --github-token=env://RELEASE_DAGGER_CI_TOKEN --github-assignee="${{ github.actor }}"
           module: github.com/dagger/dagger.io/infra/dagger-version-manager@main
+
+  # Copy the released engine image to the Namespace registry, so Namespace
+  # runners can start the engine of every release, pre-releases included.
+  dagger-io-publish-namespace-engine:
+    needs: publish
+    if: |
+      github.repository == 'dagger/dagger' &&
+      startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The job succeeds only when the dagger.io run that copies the image
+      # succeeds, so a failed copy fails this release workflow.
+      - name: "Publish the engine image to Namespace"
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_DAGGER_CI_TOKEN }}
+          ENGINE_VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          run="$(gh api --method POST \
+            repos/dagger/dagger.io/actions/workflows/publish-namespace-engine.yml/dispatches \
+            -f ref=main \
+            -f "inputs[engine_version]=$ENGINE_VERSION" \
+            -F return_run_details=true)"
+          run_id="$(jq -r '.workflow_run_id // empty' <<<"$run")"
+          if [ -z "$run_id" ]; then
+            echo "::error::the dispatch returned no workflow run: $run"
+            exit 1
+          fi
+          echo "Publishing to Namespace: $(jq -r .html_url <<<"$run")"
+          # The new run may not be visible in the API yet, so gh run watch
+          # can 404 at first.
+          for attempt in 1 2 3; do
+            if gh run watch "$run_id" --repo dagger/dagger.io --exit-status --interval 30; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "gh run watch failed (attempt $attempt/3), retrying in 3s"
+              sleep 3
+            fi
+          done
+          exit 1
 
   # TODO: daggerize provisioning tests
   test-provision-macos:
@@ -246,7 +290,7 @@ jobs:
           node-version: 22
       - uses: oven-sh/setup-bun@v1
         with:
-          bun-version: 1.1.26
+          bun-version: 1.3.0
       - name: "Test TypeScript SDK (Node)"
         run: |
           cd sdk/typescript
@@ -519,7 +563,7 @@ jobs:
           node-version: 22
       - uses: oven-sh/setup-bun@v1
         with:
-          bun-version: 1.1.26
+          bun-version: 1.3.0
       - name: "Test TypeScript SDK (Node)"
         run: |
           cd sdk/typescript

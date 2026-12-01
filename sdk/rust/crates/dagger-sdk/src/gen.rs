@@ -104,39 +104,61 @@ impl Void {
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct BuildArg {
+    #[serde(rename = "name")]
     pub name: String,
+    #[serde(rename = "value")]
     pub value: String,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct LlmContentBlockInput {
+    #[serde(rename = "arguments")]
     pub arguments: Json,
+    #[serde(rename = "callId")]
     pub call_id: String,
+    #[serde(rename = "content")]
     pub content: Vec<LlmContentBlockInput>,
+    #[serde(rename = "data")]
     pub data: Bytes,
+    #[serde(rename = "errored")]
     pub errored: bool,
+    #[serde(rename = "file")]
     pub file: Id,
+    #[serde(rename = "kind")]
     pub kind: LlmContentBlockKind,
+    #[serde(rename = "mimeType")]
     pub mime_type: String,
+    #[serde(rename = "signature")]
     pub signature: String,
+    #[serde(rename = "text")]
     pub text: String,
+    #[serde(rename = "toolName")]
     pub tool_name: String,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct LlmMessageOriginInput {
+    #[serde(rename = "agentName")]
     pub agent_name: String,
+    #[serde(rename = "kind")]
     pub kind: LlmMessageOriginKind,
+    #[serde(rename = "ref")]
     pub r#ref: String,
+    #[serde(rename = "replyTo")]
     pub reply_to: String,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct PipelineLabel {
+    #[serde(rename = "name")]
     pub name: String,
+    #[serde(rename = "value")]
     pub value: String,
 }
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct PortForward {
+    #[serde(rename = "backend")]
     pub backend: isize,
+    #[serde(rename = "frontend")]
     pub frontend: isize,
+    #[serde(rename = "protocol")]
     pub protocol: NetworkProtocol,
 }
 /// An object that can be exported to the host.
@@ -1107,6 +1129,12 @@ pub struct ArtifactUriOpts {
     #[builder(setter(into, strip_option), default)]
     pub type_assertion: Option<bool>,
 }
+#[derive(Builder, Debug, PartialEq)]
+pub struct ArtifactDimensionKeysOpts {
+    /// Return all artifact coordinates, including constant dimensions.
+    #[builder(setter(into, strip_option), default)]
+    pub all: Option<bool>,
+}
 impl IntoID<Id> for Artifact {
     fn into_id(
         self,
@@ -1215,9 +1243,40 @@ impl Artifact {
         let query = self.selection.select("path");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The module name, collection keys, and full path key in the artifact type dimension.
+    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn dimension_keys(&self) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
         let query = self.selection.select("dimensionKeys");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ArtifactDimensionKey {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("ArtifactDimensionKey"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn dimension_keys_opts(
+        &self,
+        opts: ArtifactDimensionKeysOpts,
+    ) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
+        let mut query = self.selection.select("dimensionKeys");
+        if let Some(all) = opts.all {
+            query = query.arg("all", all);
+        }
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids
@@ -1304,7 +1363,7 @@ impl ArtifactDimension {
         let query = self.selection.select("collectionType");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Stable identifier: collection schema path, type:TypeName for an artifact type, or module.
+    /// Collection schema type name, module, name, or a legacy selector identifier.
     pub async fn identifier(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("identifier");
         query.execute(self.graphql_client.clone()).await
@@ -1504,6 +1563,18 @@ pub struct ArtifactsFilterTypesOpts {
     /// Remove the matching artifacts instead.
     #[builder(setter(into, strip_option), default)]
     pub exclude: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct ArtifactsFilterDimensionsOpts {
+    /// Remove artifacts with any listed dimension.
+    #[builder(setter(into, strip_option), default)]
+    pub exclude: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct ArtifactsDimensionsOpts {
+    /// List all workspace schema dimensions without runtime discovery.
+    #[builder(setter(into, strip_option), default)]
+    pub all: Option<bool>,
 }
 impl IntoID<Id> for Artifacts {
     fn into_id(
@@ -1934,6 +2005,10 @@ impl Artifacts {
         }
     }
     /// Keep artifacts selected through any listed dimension.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn filter_dimensions(&self, dimensions: Vec<impl Into<String>>) -> Artifacts {
         let mut query = self.selection.select("filterDimensions");
         query = query.arg(
@@ -1943,6 +2018,33 @@ impl Artifacts {
                 .map(|i| i.into())
                 .collect::<Vec<String>>(),
         );
+        Artifacts {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Keep artifacts selected through any listed dimension.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn filter_dimensions_opts(
+        &self,
+        dimensions: Vec<impl Into<String>>,
+        opts: ArtifactsFilterDimensionsOpts,
+    ) -> Artifacts {
+        let mut query = self.selection.select("filterDimensions");
+        query = query.arg(
+            "dimensions",
+            dimensions
+                .into_iter()
+                .map(|i| i.into())
+                .collect::<Vec<String>>(),
+        );
+        if let Some(exclude) = opts.exclude {
+            query = query.arg("exclude", exclude);
+        }
         Artifacts {
             proc: self.proc.clone(),
             selection: query,
@@ -1983,9 +2085,28 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// List dimension identifiers represented in this selection, sorted with no duplicates.
+    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn dimensions(&self) -> Result<Vec<String>, DaggerError> {
         let query = self.selection.select("dimensions");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn dimensions_opts(
+        &self,
+        opts: ArtifactsDimensionsOpts,
+    ) -> Result<Vec<String>, DaggerError> {
+        let mut query = self.selection.select("dimensions");
+        if let Some(all) = opts.all {
+            query = query.arg("all", all);
+        }
         query.execute(self.graphql_client.clone()).await
     }
     /// List keys represented in this selection for the given dimension, sorted with no duplicates.
@@ -1997,7 +2118,7 @@ impl Artifacts {
         query = query.arg("dimension", dimension.into());
         query.execute(self.graphql_client.clone()).await
     }
-    /// List collection items represented in this selection for the given dimension. Preserve parent keys and remove duplicate item addresses. Does not evaluate item values.
+    /// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
     pub async fn dimension_items(
         &self,
         dimension: impl Into<String>,
@@ -2035,7 +2156,7 @@ impl Artifacts {
             })
             .collect())
     }
-    /// Require exactly one artifact; fail if there are zero or multiple matches. Several matches are listed, one address per line.
+    /// Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches.
     pub fn one(&self) -> Artifact {
         let query = self.selection.select("one");
         Artifact {
@@ -5621,7 +5742,9 @@ impl Container {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// The unique image reference which can only be retrieved immediately after the 'Container.From' call.
+    /// The reference of the image this container was created from, pinned by digest (e.g., "docker.io/library/alpine:3.20@sha256:..."). Can only be retrieved immediately after the 'Container.From' call.
+    /// References that resolve to the same image share one cached result, so the repository and tag may be those of any such reference. The digest always identifies this image.
+    /// After 'Container.import' with a tag, it returns that tag instead, without a digest.
     pub async fn image_ref(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("imageRef");
         query.execute(self.graphql_client.clone()).await
@@ -6338,6 +6461,25 @@ impl CurrentModule {
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
+    }
+    /// The Git ref of the module's source: the resolved commit of a Git source, or the HEAD of the repository that contains a local source. Null for a Directory source, or a local source outside a Git repository.
+    /// Its asRepository pins HEAD to that commit. For a local source, the repository holds the whole checkout, including files the module does not load, so asRepository.uncommitted lists the uncommitted changes of the whole checkout.
+    /// For a Git source loaded from a private remote, asRepository and tree are read without the credentials of the client that loaded the module and may fail to authenticate; commitSha needs none.
+    /// A local repository is read when this field is first selected for a module load, not when the module loads: a file changed in between can differ from the module's contextDirectory.
+    /// A function result cached across sessions is not recomputed when the repository changes: use the PER_SESSION or NEVER cache policy for a function that returns what it reads from this field.
+    pub async fn git_ref(&self) -> Result<Option<GitRef>, DaggerError> {
+        let query = self.selection.select("gitRef");
+        let query = query.select("id");
+        let id: Option<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(id.map(|id| GitRef {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("GitRef"),
+            graphql_client: self.graphql_client.clone(),
+        }))
     }
     /// The name of the module being executed in
     pub async fn name(&self) -> Result<String, DaggerError> {
@@ -21697,6 +21839,8 @@ pub enum ArtifactDimensionKind {
     Collection,
     #[serde(rename = "MODULE")]
     Module,
+    #[serde(rename = "NAME")]
+    Name,
     #[serde(rename = "TYPE")]
     Type,
 }

@@ -247,7 +247,7 @@ func emitCloudTestTelemetry(t *testing.T, sess *daggerSession, client *clientRun
 	ctx, span := sess.tracerProvider.Tracer("test").Start(ctx, "cloud-span")
 	rec := otellog.Record{}
 	rec.SetTimestamp(time.Now())
-	rec.SetBody(otellog.StringValue("cloud-log"))
+	rec.SetBody(attribute.StringValue("cloud-log"))
 	telemetry.Logger(ctx, "test").Emit(ctx, rec)
 	gauge, err := client.meterProvider.Meter("test").Int64Gauge("cloud.metric")
 	require.NoError(t, err)
@@ -529,8 +529,8 @@ func TestScaleOutTelemetryFollowsTheSession(t *testing.T) {
 	}))
 	require.NoError(t, params.EngineTrace.ExportSpans(ctx, []sdktrace.ReadOnlySpan{remote.Snapshot()}))
 	var rec, published otellog.Record
-	rec.SetBody(otellog.StringValue("remote-log"))
-	published.SetBody(otellog.StringValue("published-log"))
+	rec.SetBody(attribute.StringValue("remote-log"))
+	published.SetBody(attribute.StringValue("published-log"))
 	require.NoError(t, params.EngineLogsWithoutCloud.Export(ctx, []sdklog.Record{controlTestRecord(t, published)}))
 	require.NoError(t, params.EngineLogs.Export(ctx, []sdklog.Record{controlTestRecord(t, rec)}))
 
@@ -901,10 +901,10 @@ func TestCallPayloadReachesCloudOnce(t *testing.T) {
 	}))
 	var rec otellog.Record
 	rec.SetTimestamp(time.Now())
-	rec.SetBody(otellog.BytesValue([]byte("payload")))
+	rec.SetBody(attribute.ByteSliceValue([]byte("payload")))
 	rec.AddAttributes(
-		otellog.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType),
-		otellog.String(telemetryattrs.CallPayloadDigestAttr, digest),
+		attribute.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType),
+		attribute.String(telemetryattrs.CallPayloadDigestAttr, digest),
 	)
 	telemetry.Logger(emitCtx, "test").Emit(emitCtx, rec)
 	require.NoError(t, sess.FlushTelemetry(ctx, "test"))
@@ -950,10 +950,10 @@ func TestCallPayloadReachesCloudOnce(t *testing.T) {
 func cloudPayloadRecordValue(digest string) otellog.Record {
 	var rec otellog.Record
 	rec.SetTimestamp(time.Now())
-	rec.SetBody(otellog.BytesValue([]byte("payload " + digest)))
+	rec.SetBody(attribute.ByteSliceValue([]byte("payload " + digest)))
 	rec.AddAttributes(
-		otellog.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType),
-		otellog.String(telemetryattrs.CallPayloadDigestAttr, digest),
+		attribute.String(telemetry.ContentTypeAttr, telemetryattrs.CallPayloadContentType),
+		attribute.String(telemetryattrs.CallPayloadDigestAttr, digest),
 	)
 	return rec
 }
@@ -961,7 +961,7 @@ func cloudPayloadRecordValue(digest string) otellog.Record {
 func cloudOtherRecord(i int) otellog.Record {
 	var rec otellog.Record
 	rec.SetTimestamp(time.Now())
-	rec.SetBody(otellog.StringValue(fmt.Sprintf("exec output %d", i)))
+	rec.SetBody(attribute.StringValue(fmt.Sprintf("exec output %d", i)))
 	return rec
 }
 
@@ -1007,6 +1007,50 @@ func gaugeMetrics(value int64) *metricdata.ResourceMetrics {
 		}}}},
 	}
 }
+
+// shutdownMetricExporter lets the test release the first export, then holds
+// subsequent exports and exporter shutdown until their contexts end.
+type shutdownMetricExporter struct {
+	started      chan context.Context
+	releaseFirst chan struct{}
+	shutdownCtx  chan context.Context
+	exports      int
+}
+
+func (e *shutdownMetricExporter) Export(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+	e.exports++
+	e.started <- ctx
+	if e.exports == 1 {
+		select {
+		case <-e.releaseFirst:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (*shutdownMetricExporter) Temporality(sdkmetric.InstrumentKind) metricdata.Temporality {
+	return metricdata.DeltaTemporality
+}
+
+func (*shutdownMetricExporter) Aggregation(sdkmetric.InstrumentKind) sdkmetric.Aggregation {
+	return sdkmetric.AggregationDefault{}
+}
+
+func (*shutdownMetricExporter) ForceFlush(context.Context) error { return nil }
+
+func (e *shutdownMetricExporter) Shutdown(ctx context.Context) error {
+	e.shutdownCtx <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Shutdown has one bound for draining, the export in flight and exporter
+// release. Synchronize each export explicitly; fake time advances only after
+// the second export is waiting, independently of HTTP and goroutine scheduling.
 
 // Against a Cloud that never answers, shutting the queue down takes one
 // bound in all, draining, the exports in flight and the release: the first
@@ -1069,37 +1113,48 @@ func TestEngineStopDeliversLastCloudMetrics(t *testing.T) {
 
 func TestCloudMetricQueueShutdownIsBounded(t *testing.T) {
 	t.Parallel()
-	receiver := newCloudReceiver(t, true)
-	_, _, metrics, err := enginetel.NewCloudExporters(t.Context(), basicCloudAuth("dag_test_token"), nil, receiver.URL)
-	require.NoError(t, err)
-	const bound = 300 * time.Millisecond
-	q := newCloudMetricQueue(metrics, cloudFlushBound{sessionID: "session", timeout: bound})
-	require.NoError(t, q.Export(t.Context(), gaugeMetrics(1)))
-	require.NoError(t, q.Export(t.Context(), gaugeMetrics(2)))
-	select {
-	case <-receiver.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the first export never reached Cloud")
-	}
-	// Shut down a little after the first export started, so that it reaches
-	// its own bound, and the second export starts, before the drain
-	// deadline.
-	time.Sleep(bound / 3)
+	synctest.Test(t, func(t *testing.T) {
+		metrics := &shutdownMetricExporter{
+			started:      make(chan context.Context),
+			releaseFirst: make(chan struct{}),
+			shutdownCtx:  make(chan context.Context, 1),
+		}
+		const bound = 300 * time.Millisecond
+		q := newCloudMetricQueue(metrics, cloudFlushBound{sessionID: "session", timeout: bound})
+		require.NoError(t, q.Export(t.Context(), gaugeMetrics(1)))
+		require.NoError(t, q.Export(t.Context(), gaugeMetrics(2)))
+		<-metrics.started
 
-	start := time.Now()
-	require.NoError(t, q.Shutdown(t.Context()))
-	require.Less(t, time.Since(start), bound+150*time.Millisecond, "one bound for draining, the exports in flight and the release")
-	select {
-	case <-receiver.entered:
-	default:
-		t.Fatal("the second export never started before the drain deadline")
-	}
-	select {
-	case <-q.drained:
-	default:
-		t.Fatal("the export in flight was not cancelled: the worker still waits on Cloud")
-	}
-	require.GreaterOrEqual(t, q.dropped, 1, "a cancelled in-flight export must be counted as dropped")
+		start := time.Now()
+		finished := make(chan error, 1)
+		go func() { finished <- q.Shutdown(t.Context()) }()
+		// Shutdown is waiting on the drain, with its deadline installed.
+		synctest.Wait()
+		// Release the first export at a known fake time during the drain.
+		// The second export's own timeout must outlive the drain deadline,
+		// so only shutdown cancellation can stop it within the shared bound.
+		time.AfterFunc(bound/3, func() { close(metrics.releaseFirst) })
+		second := <-metrics.started
+		synctest.Wait()
+		require.NoError(t, second.Err(), "the second export starts during the drain")
+		secondDeadline, ok := second.Deadline()
+		require.True(t, ok)
+		require.Equal(t, start.Add(bound+bound/3), secondDeadline)
+
+		require.NoError(t, <-finished)
+		require.Equal(t, bound, time.Since(start), "one bound for draining, the exports in flight and the release")
+		require.Error(t, second.Err(), "the export in flight must be cancelled")
+		select {
+		case <-q.drained:
+		default:
+			t.Fatal("the export in flight was not cancelled: the worker still waits on Cloud")
+		}
+		require.Equal(t, 1, q.dropped, "the cancelled in-flight export must be counted as dropped")
+		release := <-metrics.shutdownCtx
+		deadline, ok := release.Deadline()
+		require.True(t, ok)
+		require.Equal(t, start.Add(bound), deadline, "exporter release shares the drain deadline")
+	})
 }
 
 // Stopping refreshes waits for a file operation in flight even when the

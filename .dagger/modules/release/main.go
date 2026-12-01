@@ -139,6 +139,7 @@ func (r *Release) Publish( //nolint:gocyclo
 	netlifyToken *dagger.Secret, // +optional
 	netlifyAPIURL string, // +optional
 	pypiToken *dagger.Secret, // +optional
+	pypiClientsCoreToken *dagger.Secret, // +optional
 	pypiRepo string, // +optional
 	pypiURL string, // +optional
 	npmToken *dagger.Secret, // +optional
@@ -201,7 +202,7 @@ func (r *Release) Publish( //nolint:gocyclo
 		Name: "🚗 CLI",
 		Tag:  tag,
 	}
-	cliDevOpts := clidev.CliDevOpts{
+	cliDevOpts := clidev.CLIDevOpts{
 		// Dependencies don't inherit the workspace; forward it explicitly.
 		Ws: r.Workspace,
 	}
@@ -217,9 +218,9 @@ func (r *Release) Publish( //nolint:gocyclo
 	case !dryRun:
 		_, err := cliDev.
 			Publish(tag, commit, githubOrgName, clidev.CLIDevPublishOpts{
-				GithubToken:        githubToken,
-				GithubHost:         githubHost,
-				GithubCaCert:       githubCaCert,
+				GitHubToken:        githubToken,
+				GitHubHost:         githubHost,
+				GitHubCaCert:       githubCaCert,
 				AwsAccessKeyID:     awsAccessKeyID,
 				AwsSecretAccessKey: awsSecretAccessKey,
 				AwsRegion:          awsRegion,
@@ -300,12 +301,16 @@ func (r *Release) Publish( //nolint:gocyclo
 			release: func(ctx context.Context) error {
 				return goclientdev.New(r.Workspace).Release(ctx, tag, goclientdev.GoClientDevReleaseOpts{
 					SourceRepo:  sdkSourceRepo,
-					GithubToken: githubToken,
+					GitHubToken: githubToken,
 					DestRemote:  goSdkDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return goclientdev.New(r.Workspace).ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{SourceRepo: sdkSourceRepo})
+				return goclientdev.New(r.Workspace).ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{
+					SourceRepo: sdkSourceRepo,
+					SourceTag:  tag,
+					DestRemote: goSdkDestRemote,
+				})
 			},
 		},
 		{
@@ -315,38 +320,80 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://pypi.org/project/dagger-io/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
 				return pythonclientdev.New(r.Workspace).Release(ctx, tag, pythonclientdev.PythonClientDevReleaseOpts{
-					PypiRepo:  pypiRepo,
-					PypiURL:   pypiURL,
-					PypiToken: pypiToken,
+					PypiRepo:             pypiRepo,
+					PypiURL:              pypiURL,
+					PypiToken:            pypiToken,
+					PypiClientsCoreToken: pypiClientsCoreToken,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
 				return checkError(ctx, pythonclientdev.New(r.Workspace).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
-				u, err := pypiVersionURL(pypiRepo, pypiURL, strings.TrimPrefix(version, "v"))
-				if err != nil {
-					return false, err
+				for _, project := range []string{"dagger-io", "dagger-clients-core"} {
+					u, err := pypiVersionURL(pypiRepo, pypiURL, project, strings.TrimPrefix(version, "v"))
+					if err != nil {
+						return false, err
+					}
+					ok, err := pypiHasFiles(ctx, u, pypiFiles(project, strings.TrimPrefix(version, "v")))
+					if !ok || err != nil {
+						return false, err
+					}
 				}
-				return pypiHasFiles(ctx, u, pypiFiles(strings.TrimPrefix(version, "v")))
+				return true, nil
 			},
 		},
 		{
 			name: "⬢ TypeScript SDK",
 			path: "sdk/typescript/",
 			tag:  "sdk/typescript/",
-			link: "https://www.npmjs.com/package/@dagger.io/dagger/v/" + strings.TrimPrefix(version, "v"),
+			link: "https://www.npmjs.com/package/@dagger.io/core/v/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return typescriptclientdev.New(r.Workspace).Release(ctx, tag, typescriptclientdev.TypescriptClientDevReleaseOpts{
-					NpmToken:       npmToken,
+				npmVersion := strings.TrimPrefix(version, "v")
+				ts := typescriptclientdev.New(r.Workspace)
+				// Publish only what is not already there. npm refuses a second
+				// publish of a version, so a release re-run to repair the
+				// dist-tag below must not attempt one.
+				already, err := registryHasVersion(ctx, npmVersionURL(npmRegistryURL, npmVersion))
+				if err != nil {
+					return err
+				}
+				if !already {
+					if err := ts.ReleaseCore(ctx, tag, typescriptclientdev.TypescriptClientDevReleaseCoreOpts{
+						NpmToken:       npmToken,
+						NpmRegistryURL: npmRegistryURL,
+					}); err != nil {
+						return err
+					}
+				}
+				currentLatest, err := npmLatestTag(ctx, npmPackumentURL(npmRegistryURL))
+				if err != nil {
+					return err
+				}
+				if !shouldMoveNpmLatest(npmVersion, currentLatest) {
+					return nil
+				}
+				return ts.PromoteCoreLatest(ctx, npmVersion, npmToken, typescriptclientdev.TypescriptClientDevPromoteCoreLatestOpts{
 					NpmRegistryURL: npmRegistryURL,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, typescriptclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, typescriptclientdev.New(r.Workspace).ReleaseCoreDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
-				return registryHasVersion(ctx, npmVersionURL(npmRegistryURL, strings.TrimPrefix(version, "v")))
+				npmVersion := strings.TrimPrefix(version, "v")
+				onRegistry, err := registryHasVersion(ctx, npmVersionURL(npmRegistryURL, npmVersion))
+				if err != nil || !onRegistry {
+					return false, err
+				}
+				// Not done until `latest` is settled: a release whose publish
+				// landed and whose dist-tag move did not has to be retried,
+				// and reporting it published is what skipped the repair.
+				currentLatest, err := npmLatestTag(ctx, npmPackumentURL(npmRegistryURL))
+				if err != nil {
+					return false, err
+				}
+				return !shouldMoveNpmLatest(npmVersion, currentLatest), nil
 			},
 		},
 		{
@@ -394,7 +441,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			release: func(ctx context.Context) error {
 				return phpclientdev.New(r.Workspace).Release(ctx, tag, phpclientdev.PhpClientDevReleaseOpts{
 					SourceRepo:  sdkSourceRepo,
-					GithubToken: githubToken,
+					GitHubToken: githubToken,
 					Dest:        phpSdkDestRemote,
 				})
 			},

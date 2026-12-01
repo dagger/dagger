@@ -1,4 +1,4 @@
-# Releasing ![shields.io](https://img.shields.io/badge/Last%20updated%20on-November%209,%202026-success?style=flat-square)
+# Releasing ![shields.io](https://img.shields.io/badge/Last%20updated%20on-November%2025,%202026-success?style=flat-square)
 
 This document describes the process for releasing Dagger.
 
@@ -113,7 +113,6 @@ to dagger.
 - [dagger](https://github.com/dagger/dagger) (the most recent release)
 - [changie](https://changie.dev)
 - [gh](https://cli.github.com/) github cli tool
-- [golang](https://go.dev)
 
 ## 📝 Preparation
 
@@ -174,9 +173,23 @@ to dagger.
 
 > [!NOTE]
 >
-> CI on main currently has the MacOS workflow failing, it needs fixing.
+> The macOS SDK provisioning test that runs after the publish job is flaky: it
+> failed after the `v1.0.0-beta.28` publish while passing on `main`.
 
 ## 🚀 Release
+
+- [ ] Before pushing the tag, create the winget branch the publish will use,
+      from a microsoft/winget-pkgs commit a few minutes old. The publish
+      otherwise creates it from microsoft's newest commit, and GitHub refused
+      that with `422 Reference update failed` during `v1.0.0-beta.29`, which
+      stopped the publish before the SDKs. The publish skips creating a branch
+      that exists.
+
+  ```console
+  # GNU date; on macOS use: date -u -v-5M +%Y-%m-%dT%H:%M:%SZ
+  WINGET_BASE=$(gh api "repos/microsoft/winget-pkgs/commits?sha=master&until=$(date -u -d '-5 minutes' +%Y-%m-%dT%H:%M:%SZ)&per_page=1" --jq '.[0].sha')
+  gh api -X POST repos/dagger/winget-pkgs/git/refs -f ref="refs/heads/dagger-${ENGINE_VERSION#v}" -f sha="$WINGET_BASE"
+  ```
 
 - [ ] When you have confirmed that all checks on `$RELEASE_BRANCH` are green, pull the latest changes, and push the tag to trigger the release workflow by running:
 
@@ -197,14 +210,63 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 
 - A new image to [ghcr.io/dagger/engine](https://github.com/dagger/dagger/pkgs/container/engine) (mirrored to registry.dagger.io/engine using https://github.com/dagger/registry-redirect).
 - Go packages to [🐙 dagger.io/dagger](https://pkg.go.dev/dagger.io/dagger) via [github.com/dagger/dagger-go-sdk](https://github.com/dagger/dagger-go-sdk/tags).
-- Python packages to [🐍 dagger-io](https://pypi.org/project/dagger-io).
+- Python packages to [🐍 dagger-io](https://pypi.org/project/dagger-io) and [🐍 dagger-clients-core](https://pypi.org/project/dagger-clients-core).
 - Typescript packages to [⬢ npmjs.com/package/@dagger.io/dagger](https://www.npmjs.com/package/@dagger.io/dagger).
 - Elixir packages to [🧪 hex.pm/packages/dagger](https://hex.pm/packages/dagger).
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
 - PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags).
 - Helm charts to [☸️ registry.dagger.io/dagger-helm](https://github.com/dagger/dagger/pkgs/container/dagger-helm).
 
-This will also kick off [`.github/workflows/evals.yml`], which is currently broken at the moment.
+For a prerelease (a version with a suffix, such as `v1.0.0-beta.N`), the
+workflow publishes the engine, the CLI and every package above, but creates no
+GitHub releases or per-SDK tags, deploys no docs, sends no Discord announcement
+and opens no dagger.io PR.
+
+### If the publish workflow fails partway
+
+The job summary holds the release report, which lists what was published.
+`release publish` publishes the engine first and the CLI second, and stops
+before the SDKs and the Helm chart if either fails.
+
+Once the CLI has been uploaded, don't rerun the workflow. A rerun rebuilds the
+CLI and uploads it again to the same paths on dl.dagger.io, but the CDN is
+invalidated only for the install scripts: it can keep serving the first upload
+while the Homebrew and Nix formulas get the rebuild's checksums. A rerun also
+pushes the engine image again under the same tag.
+
+Instead, publish what is missing from a checkout of the tag, with the most
+recent release's CLI and the registry credentials, calling the same functions
+`release publish` calls:
+
+```console
+git checkout "$ENGINE_VERSION"
+W="github.com/dagger/dagger@$ENGINE_VERSION"
+
+dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
+dagger -W "$W" call php-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
+dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN --pypi-clients-core-token env://PYPI_CLIENTS_CORE_TOKEN
+dagger -W "$W" call typescript-client release --source-tag "$ENGINE_VERSION" --npm-token env://NPM_TOKEN
+dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key env://HEX_API_KEY
+dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TOKEN"
+```
+
+- Pass `--callback` to the Go SDK: from the CLI, its default resolves against
+  the workspace root instead of the module's directory.
+- Call the Rust SDK through `dagger -c`: `dagger call` rejects it, because its
+  constructor's `workspace` argument collides with the `--workspace` flag.
+- The Helm chart's publish step is private to the `release` module. Run its
+  steps in a container:
+
+  ```console
+  dagger -c "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04 | container --packages=helm-3~3.19.2 | with-directory /dagger-helm \$(git https://github.com/dagger/dagger | tag $ENGINE_VERSION | tree | directory helm/dagger) | with-workdir /dagger-helm | with-secret-variable GITHUB_TOKEN env://GITHUB_TOKEN | with-exec -- sh -c 'helm registry login ghcr.io/dagger --username dagger --password \$GITHUB_TOKEN && helm package . && helm push dagger-helm-${ENGINE_VERSION#v}.tgz oci://ghcr.io/dagger && helm registry logout ghcr.io/dagger' | stdout"
+  ```
+
+These commands publish only the SDKs and the Helm chart. Check separately what
+else the failed run skipped. In the CLI step, the package managers (Homebrew,
+Nix, winget) are written after the upload, and the install scripts and version
+pointers after that. For a stable release, the run also skips the docs, the
+GitHub releases and the Discord announcement, and the dagger.io PR job runs only
+after a successful publish job.
 
 - [ ] Double-check the engine+cli release:
 
@@ -227,15 +289,15 @@ This will also kick off [`.github/workflows/evals.yml`], which is currently brok
       and updated to their latest versions.
       _Note_: the [Go package](https://pkg.go.dev/dagger.io/dagger) may not be instantly updated due to caching.
 
-- [ ] Double-check that git tags + github releases have been made for each component.
+- [ ] For a stable release, double-check that git tags + github releases have been made for each component.
 
 ## 🌌 Daggerverse && Dagger Cloud
 
-- [ ] Ask @marcosnils @matipan @sipsma on the release thread to review and merge the newly opened dagger.io PR (this is created by the publish workflow). This PR updates both the Daggerverse and Dagger Cloud. If anything fails, cc @kpenfound @matipan.
+- [ ] For a stable release, ask @marcosnils @matipan @sipsma on the release thread to review and merge the newly opened dagger.io PR (this is created by the publish workflow; it is not opened for prereleases). This PR updates both the Daggerverse and Dagger Cloud. If anything fails, cc @kpenfound @matipan.
 
-- [ ] Make sure the new engine image is available to Dagger Cloud's engines. This is automated for regular releases, but for prereleases (such as `v1.0.0-beta.N`) it is a manual step: ask the team if you don't know how to run it. Until it is done, `dagger --cloud` with the new CLI cannot start an engine.
+- [ ] Make sure the new engine image is available to Dagger Cloud's engines.  A "Publish Namespace Engine" workflow is triggered as part of the tagged pipelines which publishes the image to namespace. Verify this workflow ended successfully.
 
-- [ ] Validate that the newly published version of the engine is available in Dagger Cloud by running `dagger --cloud core version` with the `$ENGINE_VERSION` binary. This upgrade occurs automatically once the OCI image is published.
+- [ ] Check that the new version works on Dagger Cloud. Publishing the image to namespace in the previous step also loads a module on each built-in SDK (Go, Python and TypeScript) on a Cloud engine of `$ENGINE_VERSION`, and fails if one doesn't load. Don't go on until it has passed. `dagger --cloud core version` is not enough on its own: it loads no module, and it passed on the `v1.0.0-beta.29` and `v1.0.0-beta.30` Cloud engines, which could load none.
 
 ## Post release steps
 
@@ -303,6 +365,11 @@ This will also kick off [`.github/workflows/evals.yml`], which is currently brok
   git commit -a -s -m "chore: bump internal tooling to $ENGINE_VERSION"
   ```
 
+  CI's checks may still run an older engine than the one just released. Code
+  that only the new engine generates differently, such as a new doc comment,
+  then fails the PR's `go-sdk/generate/stale` check. Keep `main`'s version of
+  those files until CI's checks move to the new engine.
+
 - [ ] Choose the next release version and update `internal/version/VERSION`.
       For stable releases, default to the next patch unless a minor or major
       release is planned. For numbered prereleases, advance the prerelease
@@ -321,11 +388,15 @@ This will also kick off [`.github/workflows/evals.yml`], which is currently brok
   provisioning version. CI checks that these generated files are up to date.
 
   ```console
-  dagger generate \
-    'release:*target-version' \
-    golang:modules:packages:generate \
-    -y
+  dagger generate 'release:*target-version' -y
+  dagger generate 'dag://?golang-package=sdk/go/engineconn&name=generate' -y
   ```
+
+  The second command runs only the Go generator of `sdk/go/engineconn`, which
+  writes the only Go file derived from `internal/version/VERSION`. Selecting
+  every Go package's generator (`golang:modules:packages:generate`) runs
+  hundreds of them, and during `v1.0.0-beta.29` that made the engine
+  unreachable. The two selections can't be combined in one command.
 
   This updates source files for the next release. Already-published artifacts and
   the versioned docs snapshot stay at the released version; `current_docs` is the

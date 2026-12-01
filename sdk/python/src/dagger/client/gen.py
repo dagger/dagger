@@ -84,6 +84,8 @@ class ArtifactDimensionKind(Enum):
 
     MODULE = "MODULE"
 
+    NAME = "NAME"
+
     TYPE = "TYPE"
 
 
@@ -504,6 +506,13 @@ class BuildArg(Input):
     value: str
     """The build argument value."""
 
+    @classmethod
+    def _graphql_field_names(cls) -> dict[str, str]:
+        return {
+            "name": "name",
+            "value": "value",
+        }
+
 
 @typecheck
 @dataclass(slots=True)
@@ -543,6 +552,22 @@ class LLMContentBlockInput(Input):
     tool_name: str | None = ""
     """The name of the tool to call (for TOOL_CALL kind)."""
 
+    @classmethod
+    def _graphql_field_names(cls) -> dict[str, str]:
+        return {
+            "arguments": "arguments",
+            "call_id": "callId",
+            "content": "content",
+            "data": "data",
+            "errored": "errored",
+            "file": "file",
+            "kind": "kind",
+            "mime_type": "mimeType",
+            "signature": "signature",
+            "text": "text",
+            "tool_name": "toolName",
+        }
+
 
 @typecheck
 @dataclass(slots=True)
@@ -562,6 +587,15 @@ class LLMMessageOriginInput(Input):
     reply_to: str | None = ""
     """The ref of the message this one answers, if any."""
 
+    @classmethod
+    def _graphql_field_names(cls) -> dict[str, str]:
+        return {
+            "agent_name": "agentName",
+            "kind": "kind",
+            "ref": "ref",
+            "reply_to": "replyTo",
+        }
+
 
 @typecheck
 @dataclass(slots=True)
@@ -573,6 +607,13 @@ class PipelineLabel(Input):
 
     value: str
     """Label value."""
+
+    @classmethod
+    def _graphql_field_names(cls) -> dict[str, str]:
+        return {
+            "name": "name",
+            "value": "value",
+        }
 
 
 @typecheck
@@ -588,6 +629,14 @@ class PortForward(Input):
 
     protocol: NetworkProtocol | None = NetworkProtocol.TCP
     """Transport layer protocol to use for traffic."""
+
+    @classmethod
+    def _graphql_field_names(cls) -> dict[str, str]:
+        return {
+            "backend": "backend",
+            "frontend": "frontend",
+            "protocol": "protocol",
+        }
 
 
 @runtime_checkable
@@ -1576,11 +1625,20 @@ class Artifact(Type):
         _ctx = self._select("description", _args)
         return await _ctx.execute(str)
 
-    async def dimension_keys(self) -> list["ArtifactDimensionKey"]:
-        """The module name, collection keys, and full path key in the artifact
-        type dimension.
+    async def dimension_keys(
+        self, *, all: bool | None = False
+    ) -> list["ArtifactDimensionKey"]:
+        """The artifact coordinates in its source selection's visible dimensions.
+        Without a source selection, return all coordinates.
+
+        Parameters
+        ----------
+        all:
+            Return all artifact coordinates, including constant dimensions.
         """
-        _args: list[Arg] = []
+        _args = [
+            Arg("all", all, False),
+        ]
         _ctx = self._select("dimensionKeys", _args)
         return await _ctx.execute_object_list(ArtifactDimensionKey)
 
@@ -1816,8 +1874,8 @@ class ArtifactDimension(Type):
         return await _ctx.execute(str)
 
     async def identifier(self) -> str:
-        """Stable identifier: collection schema path, type:TypeName for an
-        artifact type, or module.
+        """Collection schema type name, module, name, or a legacy selector
+        identifier.
 
         Returns
         -------
@@ -2242,9 +2300,8 @@ class Artifacts(Type):
         return await _ctx.execute_object_list(ArtifactDimension)
 
     async def dimension_items(self, dimension: str) -> list[Artifact]:
-        """List collection items represented in this selection for the given
-        dimension. Preserve parent keys and remove duplicate item addresses.
-        Does not evaluate item values.
+        """List collection items represented in this selection. Retain the source
+        selection's visible dimensions without evaluating item values.
         """
         _args = [
             Arg("dimension", dimension),
@@ -2276,9 +2333,14 @@ class Artifacts(Type):
         _ctx = self._select("dimensionKeys", _args)
         return await _ctx.execute(list[str])
 
-    async def dimensions(self) -> list[str]:
-        """List dimension identifiers represented in this selection, sorted with
-        no duplicates.
+    async def dimensions(self, *, all: bool | None = False) -> list[str]:
+        """List dimensions whose cells differ across selected rows. Missing cells
+        differ from present keys.
+
+        Parameters
+        ----------
+        all:
+            List all workspace schema dimensions without runtime discovery.
 
         Returns
         -------
@@ -2294,7 +2356,9 @@ class Artifacts(Type):
         QueryError
             If the API returns an error.
         """
-        _args: list[Arg] = []
+        _args = [
+            Arg("all", all, False),
+        ]
         _ctx = self._select("dimensions", _args)
         return await _ctx.execute(list[str])
 
@@ -2310,10 +2374,23 @@ class Artifacts(Type):
         _ctx = self._select("filterDimensionKeys", _args)
         return Artifacts(_ctx)
 
-    def filter_dimensions(self, dimensions: list[str]) -> Self:
-        """Keep artifacts selected through any listed dimension."""
+    def filter_dimensions(
+        self,
+        dimensions: list[str],
+        *,
+        exclude: bool | None = False,
+    ) -> Self:
+        """Keep artifacts selected through any listed dimension.
+
+        Parameters
+        ----------
+        dimensions:
+        exclude:
+            Remove artifacts with any listed dimension.
+        """
         _args = [
             Arg("dimensions", dimensions),
+            Arg("exclude", exclude, False),
         ]
         _ctx = self._select("filterDimensions", _args)
         return Artifacts(_ctx)
@@ -2490,8 +2567,8 @@ class Artifacts(Type):
         return await _ctx.execute_object_list(Module)
 
     def one(self) -> Artifact:
-        """Require exactly one artifact; fail if there are zero or multiple
-        matches. Several matches are listed, one address per line.
+        """Require exactly one artifact from the selected items snapshot; fail if
+        there are zero or multiple matches.
         """
         _args: list[Arg] = []
         _ctx = self._select("one", _args)
@@ -3949,8 +4026,16 @@ class Container(Type):
         return await _ctx.execute(str)
 
     async def image_ref(self) -> str:
-        """The unique image reference which can only be retrieved immediately
-        after the 'Container.From' call.
+        """The reference of the image this container was created from, pinned by
+        digest (e.g., "docker.io/library/alpine:3.20@sha256:..."). Can only be
+        retrieved immediately after the 'Container.From' call.
+
+        References that resolve to the same image share one cached result, so
+        the repository and tag may be those of any such reference. The digest
+        always identifies this image.
+
+        After 'Container.import' with a tag, it returns that tag instead,
+        without a digest.
 
         Returns
         -------
@@ -5983,6 +6068,33 @@ class CurrentModule(Type):
         _args: list[Arg] = []
         _ctx = self._select("generatedContextDirectory", _args)
         return Directory(_ctx)
+
+    async def git_ref(self) -> "GitRef | None":
+        """The Git ref of the module's source: the resolved commit of a Git
+        source, or the HEAD of the repository that contains a local source.
+        Null for a Directory source, or a local source outside a Git
+        repository.
+
+        Its asRepository pins HEAD to that commit. For a local source, the
+        repository holds the whole checkout, including files the module does
+        not load, so asRepository.uncommitted lists the uncommitted changes of
+        the whole checkout.
+
+        For a Git source loaded from a private remote, asRepository and tree
+        are read without the credentials of the client that loaded the module
+        and may fail to authenticate; commitSha needs none.
+
+        A local repository is read when this field is first selected for a
+        module load, not when the module loads: a file changed in between can
+        differ from the module's contextDirectory.
+
+        A function result cached across sessions is not recomputed when the
+        repository changes: use the PER_SESSION or NEVER cache policy for a
+        function that returns what it reads from this field.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("gitRef", _args)
+        return await _ctx.execute_object(GitRef)
 
     async def id(self) -> str:
         """A unique identifier for this CurrentModule.

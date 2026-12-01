@@ -15,10 +15,10 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
+type CacheVolume = core.CacheVolume
 type ID = core.ID
 type Node = core.Node
 type Service = core.Service
-type Void = core.Void
 
 // Client borrows a shared connection. Its API contains only the bound module.
 type Client struct{ *Query }

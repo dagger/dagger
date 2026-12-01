@@ -11,6 +11,11 @@ export default [
   {
     ignores: [
       "dist/",
+      // Reformatting packages/core/client.gen.ts would make core-bindings/stale
+      // fail for good: 23k generated lines that have to stay byte-identical to
+      // what the generator renders. The handful of hand-written files beside it
+      // ride along rather than splitting the pattern.
+      "packages/core/**",
       "**/testdata/**",
       "dev/**",
       "runtime/template/src/**",

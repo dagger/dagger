@@ -599,6 +599,7 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --netlify-token=env://FAKE_NETLIFY_TOKEN \
   --netlify-api-url "http://mock:8080/netlify/api/v1" \
   --pypi-token=env://FAKE_PYPI_TOKEN \
+  --pypi-clients-core-token=env://FAKE_PYPI_CLIENTS_CORE_TOKEN \
   --pypi-url "http://mock:8080/pypi/legacy/" \
   --npm-token=env://FAKE_NPM_TOKEN \
   --npm-registry-url "http://verdaccio:4873" \
@@ -627,6 +628,7 @@ exit "$status"
 		WithSecretVariable("FAKE_GITHUB_TOKEN", core.SetSecret("fake-github-token-"+randomID(), publishCheckRegistryPass)).
 		WithSecretVariable("FAKE_NETLIFY_TOKEN", core.SetSecret("fake-netlify-token-"+randomID(), "fake-netlify-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_PYPI_TOKEN", core.SetSecret("fake-pypi-token-"+randomID(), "fake-pypi-token"+tokenSuffix)).
+		WithSecretVariable("FAKE_PYPI_CLIENTS_CORE_TOKEN", core.SetSecret("fake-clients-core-token-"+randomID(), "fake-clients-core-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_NPM_TOKEN", core.SetSecret("fake-npm-token-"+randomID(), "fake-npm-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_HEX_API_KEY", core.SetSecret("fake-hex-api-key-"+randomID(), "fake-hex-api-key"+tokenSuffix)).
 		WithSecretVariable("FAKE_CARGO_REGISTRY_TOKEN", core.SetSecret("fake-cargo-token-"+randomID(), "fake-cargo-token"+tokenSuffix)).
@@ -1762,22 +1764,24 @@ else:
     )
 
 pypi = [e for e in events if e.get("kind") == "pypi_publish"]
-need(len(pypi) == 2, f"expected exactly two PyPI uploads, got {len(pypi)}")
-pypi_filetypes = {e.get("filetype") for e in pypi}
-need(pypi_filetypes == {"sdist", "bdist_wheel"}, f"PyPI should upload exactly sdist and wheel, got {pypi_filetypes}")
-expected_pypi_filenames = {
-    f"dagger_io-{registry_version}.tar.gz",
-    f"dagger_io-{registry_version}-py3-none-any.whl",
-}
-pypi_filenames = {e.get("filename") for e in pypi}
-need(pypi_filenames == expected_pypi_filenames, f"PyPI upload filenames mismatch: expected {expected_pypi_filenames}, got {pypi_filenames}")
+need(len(pypi) == 4, f"expected exactly four PyPI uploads, got {len(pypi)}")
+for project, token in {"dagger_io": "fake-pypi-token", "dagger_clients_core": "fake-clients-core-token"}.items():
+    uploads = [e for e in pypi if e.get("package_name", "").replace("-", "_") == project]
+    filetypes = sorted(e.get("filetype") for e in uploads)
+    need(filetypes == ["bdist_wheel", "sdist"], f"PyPI should upload exactly one sdist and one wheel of {project}, got {filetypes}")
+    filenames = {e.get("filename") for e in uploads}
+    expected_filenames = {
+        f"{project}-{registry_version}.tar.gz",
+        f"{project}-{registry_version}-py3-none-any.whl",
+    }
+    need(filenames == expected_filenames, f"PyPI upload filenames of {project} mismatch: expected {expected_filenames}, got {filenames}")
+    for event in uploads:
+        need(token in auth_payload(event.get("auth_header", "")), f"PyPI upload of {project} missing its own fake token auth: {event.get('auth_header')!r}")
 for event in pypi:
-    need(event.get("package_name") in {"dagger-io", "dagger_io"}, f"unexpected PyPI package name: {event.get('package_name')!r}")
     need(
         event.get("package_version") == registry_version,
         f"PyPI upload version mismatch: {event.get('package_version')!r}",
     )
-    need("fake-pypi-token" in auth_payload(event.get("auth_header", "")), f"PyPI upload missing fake token auth: {event.get('auth_header')!r}")
 
 hex_publish = [e for e in events if e.get("kind") == "hex_publish"]
 need(len(hex_publish) == 1, f"expected one Hex package publish, got {len(hex_publish)}")
@@ -2015,10 +2019,10 @@ func (env *publishCheckEnv) assertNpmVersion(
 		WithEnvVariable("NPM_DIST_TAG", distTag).
 		WithExec([]string{"sh", "-ec", `
 	set -eu
-	npm view "@dagger.io/dagger@$RELEASE_VERSION" --registry "http://verdaccio:4873" --json > /tmp/npm-view.json
-	npm view "@dagger.io/dagger" dist-tags \
+	npm view "@dagger.io/core@$RELEASE_VERSION" --registry "http://verdaccio:4873" --json > /tmp/npm-view.json
+	npm view "@dagger.io/core" dist-tags \
 	  --registry "http://verdaccio:4873" --json > /tmp/npm-tags.json
-	npm pack "@dagger.io/dagger@$RELEASE_VERSION" --registry "http://verdaccio:4873" --pack-destination /tmp --json > /tmp/npm-pack.json
+	npm pack "@dagger.io/core@$RELEASE_VERSION" --registry "http://verdaccio:4873" --pack-destination /tmp --json > /tmp/npm-pack.json
 	node <<'JS'
 	const fs = require("fs");
 	const childProcess = require("child_process");
@@ -2034,32 +2038,32 @@ func (env *publishCheckEnv) assertNpmVersion(
 	const version = process.env.RELEASE_VERSION;
 	const distTag = process.env.NPM_DIST_TAG;
 	const view = JSON.parse(fs.readFileSync("/tmp/npm-view.json", "utf8"));
-		need(view.name === "@dagger.io/dagger", "unexpected npm package name: " + view.name);
+		need(view.name === "@dagger.io/core", "unexpected npm package name: " + view.name);
 		need(view.version === version, "unexpected npm package version: " + view.version);
-		need(typeof view.dist?.tarball === "string" && view.dist.tarball.endsWith("@dagger.io/dagger/-/dagger-" + version + ".tgz"), "unexpected npm tarball URL: " + view.dist?.tarball);
+		need(typeof view.dist?.tarball === "string" && view.dist.tarball.endsWith("@dagger.io/core/-/core-" + version + ".tgz"), "unexpected npm tarball URL: " + view.dist?.tarball);
 		need(typeof view.dist?.integrity === "string" && view.dist.integrity.startsWith("sha512-"), "unexpected npm integrity: " + view.dist?.integrity);
 	const tags = JSON.parse(fs.readFileSync("/tmp/npm-tags.json", "utf8"));
 		need(tags[distTag] === version, "unexpected npm " + distTag + " tag: " + tags[distTag]);
 
 	const pack = JSON.parse(fs.readFileSync("/tmp/npm-pack.json", "utf8"))[0];
-		need(pack.name === "@dagger.io/dagger", "unexpected packed npm package name: " + pack.name);
+		need(pack.name === "@dagger.io/core", "unexpected packed npm package name: " + pack.name);
 		need(pack.version === version, "unexpected packed npm package version: " + pack.version);
 		const filename = "/tmp/" + pack.filename;
 		need(fs.existsSync(filename), "npm pack did not produce " + filename);
 	const listing = childProcess.execFileSync("tar", ["-tzf", filename], {encoding: "utf8"}).trim().split("\n");
 	for (const file of [
 	  "package/package.json",
-	  "package/dist/src/index.js",
-	  "package/dist/src/index.d.ts",
+	  "package/dist/index.js",
+	  "package/dist/index.d.ts",
 	]) {
 		  need(listing.includes(file), "packed npm package missing " + file);
 		}
 		childProcess.execFileSync("tar", ["-xzf", filename, "-C", "/tmp", "package/package.json"]);
 		const packageJSON = JSON.parse(fs.readFileSync("/tmp/package/package.json", "utf8"));
-		need(packageJSON.name === "@dagger.io/dagger", "packed package.json name mismatch: " + packageJSON.name);
+		need(packageJSON.name === "@dagger.io/core", "packed package.json name mismatch: " + packageJSON.name);
 		need(packageJSON.version === version, "packed package.json version mismatch: " + packageJSON.version);
-		need(packageJSON.main === "dist/src/index.js", "packed package.json main mismatch: " + packageJSON.main);
-		need(packageJSON.types === "./dist/src/index.d.ts", "packed package.json types mismatch: " + packageJSON.types);
+		need(packageJSON.main === "./dist/index.js", "packed package.json main mismatch: " + packageJSON.main);
+		need(packageJSON.types === "./dist/index.d.ts", "packed package.json types mismatch: " + packageJSON.types);
 JS
 	`}).
 		Sync(ctx)
@@ -2169,10 +2173,18 @@ grep -F "return '`+env.releaseVersion+`';" php-sdk/src/Connection/version.php
 }
 
 func gitSmartHTTPServiceDir(hostname string, dir *dagger.Directory) (*dagger.Service, string) {
+	return gitSmartHTTPService(hostname, dir).WithHostname("git"), "http://" + hostname
+}
+
+// hostname only names the repository in go-get responses; the service keeps
+// its content-derived hostname, which other modules can resolve.
+func gitSmartHTTPService(hostname string, dir *dagger.Directory) *dagger.Service {
 	tmpl := template.Must(template.New("").Parse(`
 server {
 	listen       80;
 	server_name  localhost;
+	# Pushing a full repository history exceeds the 1m default.
+	client_max_body_size 0;
 
 	location ~ ^/(.*)$ {
 		if ($arg_go-get = "1") {
@@ -2198,7 +2210,7 @@ server {
 		RepoURL:    "http://" + hostname + "/repo",
 	})
 
-	svc := core.NewContainer().
+	return core.NewContainer().
 		From("nginx").
 		WithExec([]string{"sh", "-lc", `
 set -eux
@@ -2212,10 +2224,7 @@ test -x /usr/lib/git-core/git-http-backend
 		WithEnvVariable("CACHE_BUSTER", time.Now().Format(time.RFC3339Nano)).
 		WithExposedPort(80).
 		WithEntrypoint([]string{"sh", "-lc", "spawn-fcgi -s /var/run/fcgiwrap.socket -M 766 /usr/sbin/fcgiwrap && exec nginx -g 'daemon off;'"}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true}).
-		WithHostname("git")
-
-	return svc, "http://" + hostname
+		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 }
 
 func gitUserConfig(ctr *dagger.Container) *dagger.Container {

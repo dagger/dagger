@@ -1145,6 +1145,7 @@ func (srv *Server) ensureModulesLoadedModeWithSuccess(ctx context.Context, clien
 		kept := make([]pendingModule, 0, len(demand))
 		for _, mod := range demand {
 			if err, ok := client.failedModules[moduleProgressName(mod)]; ok {
+				client.reportFailedModuleLocked(ctx, mod, err, mode)
 				loadFailures = append(loadFailures, moduleLoadFailure(mod, err))
 				continue
 			}
@@ -1182,7 +1183,7 @@ func (srv *Server) ensureModulesLoadedModeWithSuccess(ctx context.Context, clien
 			loadErr := moduleLoadErr(load, resolveErrs[i])
 			client.recordFailedModule(load.mod, loadErr)
 			if mode.BestEffort() {
-				reportSkippedModule(ctx, moduleProgressName(load.mod), core.LoadFailureCause("", loadErr, mode))
+				client.reportFailedModuleLocked(ctx, load.mod, loadErr, mode)
 				loadFailures = append(loadFailures, moduleLoadFailure(load.mod, loadErr))
 				continue
 			}
@@ -1285,8 +1286,12 @@ func (srv *Server) resolveModuleLoadBatch(
 		gitWS, gitWSErr = sessionGitWorkspace(ctx, client.dag)
 	}
 
+	// Each load starts its own span rather than the job's: the span fails
+	// with the load, while the job succeeds, so that every load runs and its
+	// error is collected. The span encapsulates the load: its steps show
+	// only when the load fails.
 	jobs := parallel.New().
-		WithContextualTracer(true)
+		WithTracing(false)
 	for i, load := range loads {
 		i := i
 		load := load
@@ -1295,7 +1300,9 @@ func (srv *Server) resolveModuleLoadBatch(
 			continue
 		}
 		jobs = jobs.WithJob(moduleLoadJobName(load), func(ctx context.Context) error {
+			ctx, span := core.Tracer(ctx).Start(ctx, moduleLoadJobName(load), telemetry.Encapsulate())
 			resolved, err := srv.resolveModuleLoad(ctx, client.dag, gitWS, load)
+			telemetry.EndWithCause(span, &err)
 			if err != nil {
 				resolveErrs[i] = err
 				return nil //nolint:nilerr // errors collected for deterministic ordering
@@ -1360,6 +1367,24 @@ func (client *clientRuntime) recordFailedModule(mod pendingModule, err error) {
 		client.failedModules = make(map[string]error)
 	}
 	client.failedModules[moduleProgressName(mod)] = err
+}
+
+func (client *clientRuntime) reportFailedModuleLocked(ctx context.Context, mod pendingModule, err error, mode core.ModuleLoadMode) {
+	if mode == core.ModuleLoadMetadata || !mode.BestEffort() {
+		return
+	}
+	name := moduleProgressName(mod)
+	if client.reportedFailedModules[name] {
+		return
+	}
+	reportSkippedModule(ctx, name, core.LoadFailureCause("", err, mode))
+
+	if _, cached := client.failedModules[name]; cached {
+		if client.reportedFailedModules == nil {
+			client.reportedFailedModules = make(map[string]bool)
+		}
+		client.reportedFailedModules[name] = true
+	}
 }
 
 // removePendingModules drops served modules from the pending set and records
@@ -1875,12 +1900,11 @@ func moduleProgressName(mod pendingModule) string {
 	return "<unknown>"
 }
 
+// moduleLoadJobName names a module load's span the same for both kinds: an
+// extra module, one a client asks for with -m, is usually the main module, so
+// "extra" would only leak the engine's own vocabulary.
 func moduleLoadJobName(load moduleLoadRequest) string {
-	prefix := "load module: "
-	if load.mod.Kind == moduleLoadKindExtra {
-		prefix = "load extra module: "
-	}
-	return prefix + moduleProgressName(load.mod)
+	return "load module: " + moduleProgressName(load.mod)
 }
 
 // reportSkippedModule surfaces a best-effort load failure as its own span,

@@ -3,10 +3,45 @@ package modelcatalog_test
 import (
 	"testing"
 
+	"charm.land/catwalk/v3/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/embedded"
 	"github.com/dagger/dagger/core/modelcatalog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCopilotCatalog(t *testing.T) {
+	var found bool
+	for _, provider := range embedded.GetAll() {
+		if provider.ID != catwalk.InferenceProviderCopilot {
+			continue
+		}
+		found = true
+		for _, want := range provider.Models {
+			got, ok := modelcatalog.Lookup("github-copilot", want.ID)
+			require.True(t, ok, want.ID)
+			assert.Equal(t, want.ContextWindow, got.ContextWindow, want.ID)
+			wantCost := want.Pricing.Input + want.Pricing.Output + want.Pricing.CacheHit + want.Pricing.CacheCreate
+			assert.InDelta(t, wantCost, modelcatalog.Cost("github-copilot", want.ID, 1_000_000, 1_000_000, 1_000_000, 1_000_000), 1e-9)
+		}
+		small, ok := modelcatalog.DefaultSmallModel("github-copilot")
+		require.True(t, ok)
+		assert.Equal(t, "claude-haiku-5.5", small)
+	}
+	require.True(t, found, "the pinned Catwalk version has a Copilot catalog")
+	// These vendor spellings have metadata in their own catalogs, but not in
+	// Copilot's. Never borrow their windows for an unknown Copilot model.
+	for provider, model := range map[string]string{
+		"anthropic": "claude-sonnet-4-5", "openai": "gpt-5.5-pro", "google": "gemini-2.5-flash",
+	} {
+		_, ok := modelcatalog.Lookup(provider, model)
+		require.True(t, ok, model)
+		got, ok := modelcatalog.Lookup("github-copilot", model)
+		assert.False(t, ok, model)
+		assert.Zero(t, got.ContextWindow)
+	}
+	assert.Zero(t, modelcatalog.Cost("github-copilot", "unknown", 1, 1, 1, 1))
+}
 
 func TestNormalizeModelID(t *testing.T) {
 	for input, want := range map[string]string{
@@ -44,16 +79,44 @@ func TestLookup(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestEndpointType(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model string
+		want            catwalk.Type
+	}{
+		{"github-copilot", "albatross", catwalk.TypeResponses},
+		{"github-copilot", "claude-sonnet-5.5", catwalk.TypeCompletions},
+		{"github-copilot", "gpt-6-luna-decisions", catwalk.TypeCompletions},
+		{"openai", "gpt-6.2-sol", catwalk.TypeResponses},
+		{"anthropic", "claude-sonnet-5-5", catwalk.TypeMessages},
+		{"github-copilot", "unknown", ""},
+		{"unknown", "gpt-6.2-sol", ""},
+		{"local", "gpt-6.2-sol", ""},
+	} {
+		t.Run(tc.provider+"/"+tc.model, func(t *testing.T) {
+			got, ok := modelcatalog.EndpointType(tc.provider, tc.model)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want != "", ok)
+		})
+	}
+}
+
 func TestDefaultSmallModel(t *testing.T) {
 	for provider, want := range map[string]string{
-		"anthropic":    "claude-haiku-4-5-20251001",
-		"openai":       "gpt-5.6-luna",
-		"openai-codex": "gpt-5.6-luna",
-		"google":       "gemini-3-flash-preview",
+		"anthropic":      "claude-haiku-5-5",
+		"openai":         "gpt-6-luna",
+		"openai-codex":   "gpt-6-luna",
+		"google":         "gemini-3.8-flash",
+		"github-copilot": "claude-haiku-5.5",
+		"openrouter":     "anthropic/claude-haiku-5.5",
 	} {
 		got, ok := modelcatalog.DefaultSmallModel(provider)
 		require.True(t, ok, "expected %q to have a small-model default", provider)
 		assert.Equal(t, want, got)
+		metadata, ok := modelcatalog.Lookup(provider, got)
+		require.True(t, ok, "small model %s/%s must be catalogued", provider, got)
+		assert.Positive(t, metadata.ContextWindow)
+		assert.Positive(t, metadata.DefaultMaxTokens)
 	}
 
 	for _, provider := range []string{"local", "other", "unknown"} {

@@ -474,7 +474,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 				dagql.Arg("disk").Doc(`Keep the temporary directory on the engine's disk instead of in memory, `+
 					`for contents too large for memory. Each process gets an empty directory of its own, removed once the process ends. `+
-					`It can't be combined with size.`).View(AfterVersion("v1.0.0-beta.28")),
+					`It can't be combined with size.`).View(AfterVersion("v1.0.0-beta.29")),
 			),
 
 		dagql.NodeFuncWithDynamicInputs("withMountedCache", s.withMountedCache, s.withMountedCacheDynamicInputs).
@@ -958,8 +958,14 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`Formatted as [host]/[user]/[repo]:[tag] (e.g. docker.io/dagger/dagger:main).`),
 			),
 
-		dagql.Func("imageRef", s.imageRef).
+		dagql.NodeFunc("imageRef", s.imageRef).
+			View(BeforeVersion("v1.0.0-beta.31")).
 			Doc(`The unique image reference which can only be retrieved immediately after the 'Container.From' call.`),
+		dagql.NodeFunc("imageRef", s.imageRef).
+			View(AfterVersion("v1.0.0-beta.31")).
+			Doc(`The reference of the image this container was created from, pinned by digest (e.g., "docker.io/library/alpine:3.20@sha256:..."). Can only be retrieved immediately after the 'Container.From' call.`,
+				`References that resolve to the same image share one cached result, so the repository and tag may be those of any such reference. The digest always identifies this image.`,
+				`After 'Container.import' with a tag, it returns that tag instead, without a digest.`),
 
 		dagql.NodeFunc("manifest", s.manifest).
 			View(AfterVersion("v1.0.0-0")).
@@ -1842,11 +1848,14 @@ func (s *containerSchema) withError(ctx context.Context, parent dagql.ObjectResu
 	return inst, errors.New(args.Err)
 }
 
-// withExecDynamicInputs gives a process that a module entrypoint starts for a
-// call the module of that call. The module enters the exec's identity, so the
-// module does not depend on which client evaluates the exec, and execs of
-// different modules do not share a result. The process does not get the call:
-// an exec that holds a function call cannot be persisted.
+// withExecDynamicInputs gives the module process that a module entrypoint
+// starts for a call the module of that call (see core.IsModuleProcessExec);
+// the other execs the entrypoint starts, such as the ones building the
+// module, get none, so they are shared across modules. The module enters the
+// exec's identity, so the module does not depend on which client evaluates
+// the exec, and execs of different modules do not share a result. The process
+// does not get the call: an exec that holds a function call cannot be
+// persisted.
 func (s *containerSchema) withExecDynamicInputs(
 	ctx context.Context,
 	parent dagql.ObjectResult[*core.Container],
@@ -1860,6 +1869,20 @@ func (s *containerSchema) withExecDynamicInputs(
 	nesting, err := execNesting(core.AfterVersion(defaultNestingVersion).Contains(req.View), args)
 	if err != nil || !nesting {
 		return err
+	}
+	fnCall, err := core.CurrentModuleProcessCall(ctx)
+	if err != nil || fnCall == nil {
+		return err
+	}
+	var env []string
+	if fnCall.MarksModuleProcess() {
+		if err := evaluateContainerMetadata(ctx, parent); err != nil {
+			return err
+		}
+		env = parent.Self().Config.Env
+	}
+	if !core.IsModuleProcessExec(fnCall, env) {
+		return nil
 	}
 	mod, err := core.ModuleProcessModule(ctx)
 	if err != nil || mod.Self() == nil {
@@ -4874,8 +4897,15 @@ func (s *containerSchema) withoutRegistryAuth(ctx context.Context, parent dagql.
 	return parent, nil
 }
 
-func (s *containerSchema) imageRef(ctx context.Context, parent *core.Container, args struct{}) (string, error) {
-	return parent.ImageRefOrErr(ctx)
+func (s *containerSchema) imageRef(ctx context.Context, parent dagql.ObjectResult[*core.Container], args struct{}) (string, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := cache.EvaluateParts(ctx, parent, core.ContainerPartMetadata); err != nil {
+		return "", err
+	}
+	return parent.Self().ImageRefOrErr(ctx)
 }
 
 type containerManifestArgs struct {

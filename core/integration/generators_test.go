@@ -27,8 +27,10 @@ import (
 	"github.com/containerd/continuity/fs"
 	"github.com/creack/pty"
 	workspacecfg "github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/dagger/util/lockfile"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -121,12 +123,33 @@ func (GeneratorsSuite) TestGenerateDoesNotUploadGitignoredFiles(ctx context.Cont
 	require.NoError(t, os.WriteFile(sdkFile, sdkCode, 0644))
 
 	var logs safeBuffer
-	c := connect(ctx, t, dagger.WithWorkdir(workdir), dagger.WithLogOutput(&logs), dagger.WithVerbosity(2))
+	sink := newAgentTraceSink(t)
+	c := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkdir(workdir), dagger.WithLogOutput(&logs), dagger.WithVerbosity(2))...)
 	empty, err := core.NewQuery(c).CurrentWorkspace().SDK("test").Generate().IsEmpty(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
 	require.NoError(t, c.Close())
 	require.NotRegexp(t, `(?m)^\d+\s+:\s+(?:┆\s+)*\.venv(?:\s+DONE.*)?$`, logs.String(), "generate must not upload gitignored content")
+
+	// A host read without an include makes the client walk every gitignored
+	// file. Only the local SDK's context directory needs the whole root.
+	var wholeRootReads int
+	sink.read(func(db *dagui.DB) {
+		for _, span := range db.Spans.Order {
+			// A call's exec span repeats the call's name and arguments.
+			if span.Name != "Host.directory" || span.Passthrough {
+				continue
+			}
+			args := map[string]bool{}
+			for _, arg := range span.Call().GetArgs() {
+				args[arg.GetName()] = true
+			}
+			if args["gitignore"] && !args["include"] {
+				wholeRootReads++
+			}
+		}
+	})
+	require.Equal(t, 1, wholeRootReads)
 }
 
 func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T) {
@@ -216,7 +239,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					}).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Regexp(t, `changeset-failure.*ERROR`, out)
+				require.Regexp(t, `dag://\?name=changesetFailure.*ERROR`, out)
 				require.Contains(t, out, "could not generate the changeset")
 			})
 		})
@@ -419,8 +442,8 @@ func (GeneratorsSuite) TestGeneratorsInstalledInWorkspace(ctx context.Context, t
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "dag+generator://?generator="+tc.path+"/generate-files")
-				require.Contains(t, out, "dag+generator://?generator="+tc.path+"/generate-other-files")
+				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-files")
+				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-other-files")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -1237,17 +1260,6 @@ module = "bad"
 	require.Contains(t, out, "bad/generate")
 }
 
-// TestWorkspaceGenerateNarrowsToRequestedModule locks in that
-// `dagger generate <module>` only loads the named generator's module. The
-// workspace generators resolver loads modules on demand from its include
-// argument, so an unrelated broken/stale workspace module is never loaded just
-// to enumerate generators and cannot block regenerating a healthy module --
-// including the case where running generate is itself the fix for the broken
-// module.
-//
-// See also TestSingleQueryWorkspaceModuleLoadingSkipsUnreferencedBrokenModules
-// in workspace_test.go, which covers the root-field demand path for raw
-// queries.
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -1274,13 +1286,6 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 	})
 
 	t.Run("listing across all modules enumerates the healthy generators despite a broken module", func(ctx context.Context, t *testctx.T) {
-		// Enumerating all generators loads modules best-effort: the broken
-		// module is still loaded (unlike the narrowed cases above, which never
-		// touch it) but its failure is tolerated, so listing still succeeds and
-		// shows the healthy generator instead of aborting. The skip is reported
-		// beside the list (SKIPPED MODULES), with the load error, which quotes
-		// the broken source, so unlike the narrowed cases this one can't assert
-		// the source never shows up.
 		out, err := base.
 			With(daggerExec("generate", "-l", "-f=link")).
 			CombinedOutput(ctx)
@@ -1726,6 +1731,59 @@ func (GeneratorsSuite) TestGeneratorArtifactEvaluation(ctx context.Context, t *t
 }`)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[{"value":{"changeset":{"isEmpty":false}}}]}}}}`, out)
+}
+
+// TestGeneratorChangesetSpanIsVisible covers the changeset Generator.sync
+// selects to run a generator: it's the work sync was asked for, so its span
+// is not internal, and frontends that hide internal spans don't hide the
+// generator's function beneath it. The CLI's introspection of the artifact's
+// type, which it runs beside the generator, emits no spans.
+func (GeneratorsSuite) TestGeneratorChangesetSpanIsVisible(ctx context.Context, t *testctx.T) {
+	c, sink := connectWithTrace(ctx, t)
+	fixture := artifactViewWorkspace(t, c, `type View {
+  write(ws: Workspace!): Changeset! @generate {
+    let before = ws.directory(".")
+    before.withNewFile("generated.txt", "generated\n").changes(before)
+  }
+}`).WithEnvVariable("CACHEBUSTER", rand.Text())
+
+	_, err := fixture.With(daggerExec("generate", "write", "-y")).Sync(ctx)
+	require.NoError(t, err)
+
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		sink.read(func(db *dagui.DB) {
+			var changesets []*dagui.Span
+			for _, span := range db.Spans.Order {
+				call := span.Call()
+				if call == nil || span.IsRunning() {
+					continue
+				}
+				if call.Field == "__type" || strings.HasPrefix(span.Name, "__Type.") || strings.HasPrefix(span.Name, "__Field.") {
+					assert.Failf(ct, "introspection span", "%s is emitted", span.Name)
+				}
+				if span.Name == "Generator.changeset" {
+					changesets = append(changesets, span)
+				}
+			}
+			if !assert.NotEmpty(ct, changesets, "the generator's changeset span") {
+				return
+			}
+			// The CLI reads the completed generator's changeset too, which
+			// runs nothing: one of them runs the function.
+			var fn bool
+			for _, changeset := range changesets {
+				assert.False(ct, changeset.Internal, "the changeset span is not internal")
+				assert.False(ct, changeset.Passthrough, "the changeset span keeps its row")
+				for _, child := range changeset.ChildSpans.Spans() {
+					if call := child.Call(); call != nil && call.Field == "write" {
+						fn = true
+						assert.False(ct, child.Internal, "the generator's function is not internal")
+					}
+				}
+			}
+			assert.True(ct, fn, "the generator's function runs beneath its changeset")
+		})
+	}, time.Minute, 100*time.Millisecond)
 }
 
 // TestClientSchemaIntrospectionJSON locks in that

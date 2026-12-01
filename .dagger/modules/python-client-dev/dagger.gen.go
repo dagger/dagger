@@ -216,6 +216,20 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return (*PythonClientDev).Docs(&parent), nil
+		case "Libraries":
+			var parent PythonClientDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			return (*PythonClientDev).Libraries(&parent, version), nil
 		case "Lint":
 			var parent PythonClientDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -278,6 +292,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg token", err))
 				}
 			}
+			var clientsCoreToken *core.Secret
+			if inputArgs["clientsCoreToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["clientsCoreToken"]), &clientsCoreToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientsCoreToken", err))
+				}
+			}
 			var version string
 			if inputArgs["version"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
@@ -292,7 +313,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg url", err))
 				}
 			}
-			return (*PythonClientDev).Publish(&parent, token, version, url), nil
+			return (*PythonClientDev).Publish(&parent, token, clientsCoreToken, version, url), nil
 		case "Python310":
 			var parent PythonClientDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -369,7 +390,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pypiToken", err))
 				}
 			}
-			return nil, (*PythonClientDev).Release(&parent, ctx, sourceTag, dryRun, pypiRepo, pypiUrl, pypiToken)
+			var pypiClientsCoreToken *core.Secret
+			if inputArgs["pypiClientsCoreToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["pypiClientsCoreToken"]), &pypiClientsCoreToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pypiClientsCoreToken", err))
+				}
+			}
+			return nil, (*PythonClientDev).Release(&parent, ctx, sourceTag, dryRun, pypiRepo, pypiUrl, pypiToken, pypiClientsCoreToken)
 		case "ReleaseDryRun":
 			var parent PythonClientDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -390,6 +418,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg token", err))
 				}
 			}
+			var clientsCoreToken *core.Secret
+			if inputArgs["clientsCoreToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["clientsCoreToken"]), &clientsCoreToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientsCoreToken", err))
+				}
+			}
 			var version string
 			if inputArgs["version"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
@@ -397,7 +432,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
 				}
 			}
-			return (*PythonClientDev).TestPublish(&parent, token, version), nil
+			return (*PythonClientDev).TestPublish(&parent, token, clientsCoreToken, version), nil
 		case "Typecheck":
 			var parent PythonClientDev
 			err = json.Unmarshal(parentJSON, &parent)

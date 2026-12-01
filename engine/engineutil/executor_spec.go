@@ -665,6 +665,28 @@ func unmountFromRootfs(ops rootfsUnmountOps, dstPath string, recursive bool) err
 	return ops.unmountRecursive(dstPath, 0)
 }
 
+// unmountRootfs unmounts an exec's rootfs once the exec is done, detaching it
+// instead if it is still busy after containerd's EBUSY retries (#14744). The
+// exec's processes only ever see a clone of this mount, so whatever holds it
+// is outside the exec and won't be waited out; failing the exec over it would
+// also leak the mount for the engine's lifetime. A detached mount is gone from
+// the engine's namespace at once, and the kernel frees it when the holder lets
+// go.
+func unmountRootfs(ctx context.Context, ops rootfsUnmountOps, execID, rootfsPath string) error {
+	err := ops.unmount(rootfsPath, 0)
+	if !errors.Is(err, unix.EBUSY) {
+		return err
+	}
+	if detachErr := ops.unmountSyscall(rootfsPath, unix.MNT_DETACH); detachErr != nil {
+		return errors.Join(err, detachErr)
+	}
+	bklog.G(ctx).WithError(err).
+		WithField("id", execID).
+		WithField("rootfs", rootfsPath).
+		Warn("rootfs still busy after unmount retries, detached it")
+	return nil
+}
+
 //nolint:gocyclo
 func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 	var err error
@@ -701,7 +723,7 @@ func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 	overlayIncompatDirs := overlay.VolatileIncompatDirs(rootMnts)
 
 	state.cleanups.Add("unmount rootfs", func() error {
-		if err := mount.Unmount(state.rootfsPath, 0); err != nil {
+		if err := unmountRootfs(ctx, systemRootfsUnmountOps, state.id, state.rootfsPath); err != nil {
 			return err
 		}
 		for _, dir := range overlayIncompatDirs {
@@ -769,10 +791,21 @@ func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 		}
 	}
 
+	functionErrorFile, err := setupFunctionErrorFile(state)
+	if err != nil {
+		return err
+	}
+	stubbed := state.mounts
+	if functionErrorFile {
+		// The function error file's mount is the engine's own, so its stub
+		// must not be left in the process's filesystem.
+		stubbed = append(slices.Clone(stubbed), executor.Mount{Dest: FunctionErrorMountPath})
+	}
+
 	state.cleanups.Add("cleanup rootfs stubs", cleanups.Infallible(executor.MountStubsCleaner(
 		ctx,
 		state.rootfsPath,
-		state.mounts,
+		stubbed,
 		state.procInfo.Meta.RemoveMountStubsRecursive,
 	)))
 
@@ -846,6 +879,34 @@ func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 	}
 
 	return nil
+}
+
+// setupFunctionErrorFile gives a module entrypoint's module process the file
+// it writes its function's error to (FunctionErrorPathEnv): a directory of the
+// exec's meta mount, bound into the container, so the engine reads the file
+// from the exec's meta snapshot as it reads its stdout and exit code. Anyone
+// may write there, as the process may run as any user.
+func setupFunctionErrorFile(state *execState) (bool, error) {
+	if state.execMD == nil || !state.execMD.FunctionErrorFile || state.metaMountDirPath == "" {
+		return false, nil
+	}
+	dir := filepath.Join(state.metaMountDirPath, MetaMountFunctionErrorDir)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return false, fmt.Errorf("create function error dir: %w", err)
+	}
+	// MkdirAll is subject to the umask.
+	if err := os.Chmod(dir, 0o777); err != nil {
+		return false, fmt.Errorf("chmod function error dir: %w", err)
+	}
+	state.nonRootMounts = append(state.nonRootMounts, mount.Mount{
+		Type:    "bind",
+		Source:  dir,
+		Target:  FunctionErrorMountPath,
+		Options: []string{"rbind"},
+	})
+	state.spec.Process.Env = append(state.spec.Process.Env,
+		FunctionErrorPathEnv+"="+path.Join(FunctionErrorMountPath, FunctionErrorFileName))
+	return true, nil
 }
 
 // consumeRecursiveReadOnlyOption handles the OCI rro option for mounts Dagger
