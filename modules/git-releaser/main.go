@@ -6,6 +6,7 @@ import (
 	"dagger.io/dagger/core"
 	"dagger/git-releaser/internal/dagger"
 	"dagger/git-releaser/internal/dagger/clients/alpine"
+	_ "embed"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -173,3 +174,57 @@ func (gitrel *GitReleaser) Release(
 	_, err := result.Sync(ctx)
 	return err
 }
+
+// Publish a directory as the whole content of a git repository, whose history
+// and tags are never rewritten
+// +cache="session"
+func (gitrel *GitReleaser) ReleaseTree(
+	ctx context.Context,
+	// The content to publish
+	tree *dagger.Directory,
+	// Git remote to push the release to
+	destRemote string,
+	// Remote tag to release to, or "main" to advance the main branch
+	destTag string,
+	// Message of the commit, which is created only if the content changed
+	message string,
+	// Github authentication token
+	githubToken *dagger.Secret, // +optional
+	// Execute a dry run without actually releasing
+	dryRun bool, // +optional
+) error {
+	ctr := alpine.New(alpine.AlpineOpts{
+		Branch:   gitrel.AlpineVersion,
+		Packages: []string{"git"},
+	}).
+		Container()
+
+	if !dryRun && githubToken != nil {
+		githubTokenRaw, err := githubToken.Plaintext(ctx)
+		if err != nil {
+			return err
+		}
+		encodedPAT := base64.URLEncoding.EncodeToString([]byte("pat:" + githubTokenRaw))
+		ctr = ctr.
+			WithEnvVariable("GIT_CONFIG_COUNT", "1").
+			WithEnvVariable("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader").
+			WithSecretVariable("GIT_CONFIG_VALUE_0", core.SetSecret("GITHUB_HEADER", fmt.Sprintf("AUTHORIZATION: Basic %s", encodedPAT)))
+	}
+	if dryRun {
+		ctr = ctr.WithEnvVariable("DRY_RUN", "1")
+	}
+
+	_, err := ctr.
+		WithEnvVariable("CACHEBUSTER", rand.Text()).
+		WithEnvVariable("GIT_TERMINAL_PROMPT", "0").
+		WithEnvVariable("DEST_REMOTE", destRemote).
+		WithEnvVariable("DEST_TAG", destTag).
+		WithEnvVariable("MESSAGE", message).
+		WithMountedDirectory("/tree", tree).
+		WithExec([]string{"sh", "-c", releaseTreeScript}).
+		Sync(ctx)
+	return err
+}
+
+//go:embed release-tree.sh
+var releaseTreeScript string

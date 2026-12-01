@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
+type Directory = core.Directory
 type File = core.File
 type GitRepository = core.GitRepository
 type ID = core.ID
