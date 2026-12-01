@@ -158,7 +158,18 @@ jobs:
             exit 1
           fi
           echo "Publishing to Namespace: $(jq -r .html_url <<<"$run")"
-          gh run watch "$run_id" --repo dagger/dagger.io --exit-status --interval 30
+          # The new run may not be visible in the API yet, so gh run watch
+          # can 404 at first.
+          for attempt in 1 2 3; do
+            if gh run watch "$run_id" --repo dagger/dagger.io --exit-status --interval 30; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "gh run watch failed (attempt $attempt/3), retrying in 3s"
+              sleep 3
+            fi
+          done
+          exit 1
 
   # TODO: daggerize provisioning tests
   test-provision-macos:
