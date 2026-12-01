@@ -54,6 +54,8 @@ type publishCheckEnv struct {
 	goSDKDestRemote  string
 	phpSDKDestRemote string
 
+	phpClientsCoreDestRemote string
+
 	registrySvc *dagger.Service
 	motoSvc     *dagger.Service
 	verdaccio   *dagger.Service
@@ -244,6 +246,11 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		return err
 	}
 
+	phpRefs, err := env.phpRefs(ctx)
+	if err != nil {
+		return err
+	}
+
 	// Rerunning a release must finish it, as when a run fails partway and is
 	// rerun on a fresh runner. Package registries reject re-uploads, so the
 	// rerun must recognize what they already have instead of uploading again.
@@ -263,7 +270,21 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := env.assertNoRegistryUploadsSince(ctx, rerunStart); err != nil {
 		return err
 	}
+	rerunPHPRefs, err := env.phpRefs(ctx)
+	if err != nil {
+		return err
+	}
+	if rerunPHPRefs != phpRefs {
+		return fmt.Errorf("rerunning a release should push nothing to the PHP repositories:\nbefore:\n%s\nafter:\n%s", phpRefs, rerunPHPRefs)
+	}
 	return nil
+}
+
+func (env *publishCheckEnv) phpRefs(ctx context.Context) (string, error) {
+	return env.gitStdout(ctx, `
+git ls-remote "$PHP_SDK_DEST_REMOTE"
+git ls-remote "$PHP_CLIENTS_CORE_DEST_REMOTE"
+`)
 }
 
 // assertNoRegistryUploadsSince checks that no package registry upload was
@@ -378,13 +399,23 @@ git commit -m "initial release source"
 
 mkdir -p /root/srv
 git clone --no-local --bare . /root/srv/repo
-for repo in repo go-sdk.git php-sdk.git; do
+for repo in repo go-sdk.git php-sdk.git php-clients-core.git; do
 	if [ "$repo" != "repo" ]; then
 		git init --bare "/root/srv/$repo"
 	fi
 	git -C "/root/srv/$repo" config http.receivepack true
 	git -C "/root/srv/$repo" update-server-info
 done
+
+git clone /root/srv/php-sdk.git /root/php-sdk
+cd /root/php-sdk
+for dir in runtime scripts tests; do
+	mkdir "$dir"
+	touch "$dir/file"
+done
+git add -A
+git commit -m "earlier PHP SDK"
+git push origin HEAD:main
 `).
 		WithExec([]string{"sh", "/root/create-release-repo.sh"})
 
@@ -395,6 +426,7 @@ done
 	env.repoURL += "/repo"
 	env.goSDKDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/go-sdk.git"
 	env.phpSDKDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/php-sdk.git"
+	env.phpClientsCoreDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/php-clients-core.git"
 	env.gitHost, err = serviceHost(env.repoURL)
 	if err != nil {
 		return nil, err
@@ -616,6 +648,7 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --artefacts-fqdn "mock:8080" \
   --go-sdk-dest-remote "$GO_SDK_DEST_REMOTE" \
   --php-sdk-dest-remote "$PHP_SDK_DEST_REMOTE" \
+  --php-clients-core-dest-remote "$PHP_CLIENTS_CORE_DEST_REMOTE" \
   --helm-registry "registry:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
@@ -641,6 +674,7 @@ exit "$status"
 		WithEnvVariable("AWS_CLOUDFRONT_DISTRIBUTION", env.awsCloudfrontDistribution).
 		WithEnvVariable("GO_SDK_DEST_REMOTE", env.goSDKDestRemote).
 		WithEnvVariable("PHP_SDK_DEST_REMOTE", env.phpSDKDestRemote).
+		WithEnvVariable("PHP_CLIENTS_CORE_DEST_REMOTE", env.phpClientsCoreDestRemote).
 		WithEnvVariable("PUBLISH_RUN_CACHE_BUSTER", randomID()).
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
@@ -660,6 +694,7 @@ func (env *publishCheckEnv) gitStdout(ctx context.Context, script string) (strin
 		WithEnvVariable("RELEASE_COMMIT", env.commit).
 		WithEnvVariable("GO_SDK_DEST_REMOTE", env.goSDKDestRemote).
 		WithEnvVariable("PHP_SDK_DEST_REMOTE", env.phpSDKDestRemote).
+		WithEnvVariable("PHP_CLIENTS_CORE_DEST_REMOTE", env.phpClientsCoreDestRemote).
 		WithEnvVariable("GIT_CACHE_BUSTER", randomID()).
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
@@ -2162,10 +2197,20 @@ fi
 git clone "$PHP_SDK_DEST_REMOTE" php-sdk
 git -C php-sdk checkout "$RELEASE_TAG"
 test -f php-sdk/composer.json
-test -d php-sdk/generated
 test -f php-sdk/src/Connection/version.php
-test ! -d php-sdk/sdk
+for path in generated runtime scripts tests sdk; do
+	test ! -e "php-sdk/$path"
+done
+git -C php-sdk log --format=%s origin/main | grep -Fx "earlier PHP SDK"
+git -C php-sdk log --format=%s "$RELEASE_TAG" | grep -Fx "earlier PHP SDK"
 grep -F "return '`+env.releaseVersion+`';" php-sdk/src/Connection/version.php
+
+git clone "$PHP_CLIENTS_CORE_DEST_REMOTE" php-clients-core
+grep -F '"dagger/dagger": "dev-main"' php-clients-core/composer.json
+git -C php-clients-core checkout "$RELEASE_TAG"
+test -f php-clients-core/generated/Client.php
+test ! -e php-clients-core/src
+grep -F '"dagger/dagger": "`+env.releaseVersion+`"' php-clients-core/composer.json
 `); err != nil {
 		return fmt.Errorf("check SDK mirror contents: %w", err)
 	}

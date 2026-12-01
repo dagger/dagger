@@ -214,7 +214,7 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 - Typescript packages to [⬢ npmjs.com/package/@dagger.io/dagger](https://www.npmjs.com/package/@dagger.io/dagger).
 - Elixir packages to [🧪 hex.pm/packages/dagger](https://hex.pm/packages/dagger).
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
-- PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags).
+- PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags), and [🐘 packagist.org/packages/dagger/clients-core](https://packagist.org/packages/dagger/clients-core) via [github.com/dagger/dagger-php-clients-core](https://github.com/dagger/dagger-php-clients-core/tags).
 - Helm charts to [☸️ registry.dagger.io/dagger-helm](https://github.com/dagger/dagger/pkgs/container/dagger-helm).
 
 For a prerelease (a version with a suffix, such as `v1.0.0-beta.N`), the
@@ -243,7 +243,7 @@ git checkout "$ENGINE_VERSION"
 W="github.com/dagger/dagger@$ENGINE_VERSION"
 
 dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
-dagger -W "$W" call php-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
+dagger -W "$W" call php-client release --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
 dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN --pypi-clients-core-token env://PYPI_CLIENTS_CORE_TOKEN
 dagger -W "$W" call typescript-client release --source-tag "$ENGINE_VERSION" --npm-token env://NPM_TOKEN
 dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key env://HEX_API_KEY
