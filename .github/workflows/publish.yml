@@ -59,6 +59,7 @@ jobs:
             --github-org-name="$GITHUB_ORG_NAME" \
             --netlify-token=env://NETLIFY_TOKEN \
             --pypi-token=env://PYPI_TOKEN \
+            --pypi-clients-core-token=env://PYPI_CLIENTS_CORE_TOKEN \
             --pypi-repo="$PYPI_REPO" \
             --npm-token=env://NPM_TOKEN \
             --hex-api-key=env://HEX_API_KEY \
@@ -82,6 +83,7 @@ jobs:
 
           NETLIFY_TOKEN: ${{ secrets.NETLIFY_TOKEN }}
           PYPI_TOKEN: ${{ secrets.RELEASE_PYPI_TOKEN }}
+          PYPI_CLIENTS_CORE_TOKEN: ${{ secrets.RELEASE_PYPI_CLIENTS_CORE_TOKEN }}
           PYPI_REPO: ${{ secrets.RELEASE_PYPI_REPO }}
           NPM_TOKEN: ${{ secrets.RELEASE_NPM_TOKEN }}
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}

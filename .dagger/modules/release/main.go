@@ -139,6 +139,7 @@ func (r *Release) Publish( //nolint:gocyclo
 	netlifyToken *dagger.Secret, // +optional
 	netlifyAPIURL string, // +optional
 	pypiToken *dagger.Secret, // +optional
+	pypiClientsCoreToken *dagger.Secret, // +optional
 	pypiRepo string, // +optional
 	pypiURL string, // +optional
 	npmToken *dagger.Secret, // +optional
@@ -319,20 +320,27 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://pypi.org/project/dagger-io/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
 				return pythonclientdev.New(r.Workspace).Release(ctx, tag, pythonclientdev.PythonClientDevReleaseOpts{
-					PypiRepo:  pypiRepo,
-					PypiURL:   pypiURL,
-					PypiToken: pypiToken,
+					PypiRepo:             pypiRepo,
+					PypiURL:              pypiURL,
+					PypiToken:            pypiToken,
+					PypiClientsCoreToken: pypiClientsCoreToken,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
 				return checkError(ctx, pythonclientdev.New(r.Workspace).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
-				u, err := pypiVersionURL(pypiRepo, pypiURL, strings.TrimPrefix(version, "v"))
-				if err != nil {
-					return false, err
+				for _, project := range []string{"dagger-io", "dagger-clients-core"} {
+					u, err := pypiVersionURL(pypiRepo, pypiURL, project, strings.TrimPrefix(version, "v"))
+					if err != nil {
+						return false, err
+					}
+					ok, err := pypiHasFiles(ctx, u, pypiFiles(project, strings.TrimPrefix(version, "v")))
+					if !ok || err != nil {
+						return false, err
+					}
 				}
-				return pypiHasFiles(ctx, u, pypiFiles(strings.TrimPrefix(version, "v")))
+				return true, nil
 			},
 		},
 		{
