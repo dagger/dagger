@@ -197,7 +197,7 @@ func TestLateParentCausesRollUpCounts(t *testing.T) {
 // in untimed, which takes seconds, far longer than the arrival it times.
 func BenchmarkLateParentCauses(b *testing.B) {
 	for _, bc := range []struct {
-		name                            string
+		name                          string
 		depth, layers, width, beneath int
 	}{
 		// causes that meet again and again on the way up
