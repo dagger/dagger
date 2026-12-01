@@ -184,67 +184,107 @@ func withEngineAction(
 			return cleanupTelemetry(rerr)
 		})
 
-		params, err := finalizeEngineParams(ctx, params)
-		if err != nil {
-			return cleanup.Run, err
-		}
-		params.EngineLogsPresence = liveLogsWanted(ctx)
-
 		// Connect to and run with the engine
-		sess, err := client.Connect(ctx, params)
+		sess, err := openEngineSession(ctx, params, engineSessionOpts{})
 		if err != nil {
 			return cleanup.Run, err
 		}
-		// Cleanups run last first: interrupts reach the session until its
-		// close is over, so a second interrupt during the close forces it.
-		detachInterrupts := interrupts.attach(sess)
-		cleanup.Add("detach interrupts", func() error {
-			detachInterrupts()
-			return nil
-		})
-		cleanup.Add("close dagger session", sess.Close)
-		detach := cliLocalTelemetry.attach(ctx, sess)
-		traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
-		if live := startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID); live != nil {
-			// After the command's telemetry is handed over, so the store
-			// holds all of its output, and before the session closes.
-			cleanup.Add("read the final logs", func() error {
-				finishLiveLogs(ctx, sess, live)
-				if live.diag.wrote() {
-					// Its warnings may have come after the hand-over:
-					// hand them over too, bounded like the hand-over.
-					ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localTelemetryFlushTimeout)
-					cliLocalTelemetry.attach(ctx, sess)()
-					cancel()
-				}
-				return nil
-			})
-		}
-		if fold := startLiveFold(Frontend, sess, traceID); fold != nil {
-			// After the command's telemetry is handed over, and before the
-			// final logs are read: they're the logs of what it shows.
-			cleanup.Add("read the final rows' folded spans", func() error {
-				settleLiveFold(ctx, fold)
-				return nil
-			})
-		}
-		cleanup.Add("hand the command's telemetry to the engine", func() error {
-			// Take in what the engine has for the command so far, such as
-			// a session title for its span, before ending it.
-			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engineTelemetrySettleTimeout)
-			settleEngineTelemetry(settleCtx, sess)
-			cancel()
-			// End the command first, so the engine stores its span and
-			// output whole before the session closes.
-			endCommand(rerr)
-			detach()
-			return nil
+		cleanup.Add("close dagger session", func() error {
+			return sess.close(ctx, func() { endCommand(rerr) })
 		})
 
-		Frontend.SetClient(sess.Dagger())
-
-		return cleanup.Run, fn(ctx, sess)
+		return cleanup.Run, fn(ctx, sess.Client)
 	})
+}
+
+// engineSession is one engine session of a command: the client, and the
+// telemetry plumbing set up around it for the command's frontend.
+type engineSession struct {
+	*client.Client
+
+	// detach stops handing local telemetry to the session.
+	detach func()
+	// detachInterrupts stops the CLI's interrupts reaching the session.
+	detachInterrupts func()
+	// live reads the session's display text on demand; nil when the session
+	// pushes it.
+	live *liveLogs
+	// fold reads back the spans the frontend folded; nil when it folds none.
+	fold idtui.FoldFrontend
+}
+
+// engineSessionOpts are the per-command choices openEngineSession makes.
+type engineSessionOpts struct {
+	// detachable is set for a session the command may close and replace with
+	// another under the same trace (see commandEngine). Such a session
+	// pushes all of its telemetry, display text included, and nothing is
+	// folded: what the frontend reads on demand it reads from the session's
+	// own store, which a later session of the command cannot read.
+	detachable bool
+}
+
+// openEngineSession connects an engine session for the command running
+// under ctx and wires the command's telemetry and frontend to it. Must be
+// called inside Frontend.Run, after initEngineTelemetry.
+func openEngineSession(ctx context.Context, params client.Params, opts engineSessionOpts) (*engineSession, error) {
+	params, err := finalizeEngineParams(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	params.EngineLogsPresence = !opts.detachable && liveLogsWanted(ctx)
+
+	sess, err := client.Connect(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	es := &engineSession{Client: sess}
+	es.detachInterrupts = interrupts.attach(sess)
+	es.detach = cliLocalTelemetry.attach(ctx, sess)
+	traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
+	es.live = startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID)
+	if !opts.detachable {
+		es.fold = startLiveFold(Frontend, sess, traceID)
+	}
+	Frontend.SetClient(sess.Dagger())
+	return es, nil
+}
+
+// close ends the session, after reading in what the frontend still needs
+// from it. endCommand, when set, ends the command once the engine's
+// telemetry for it has settled, so the engine stores the command's span and
+// output whole before the session closes; a session closed while the command
+// goes on passes nil.
+func (es *engineSession) close(ctx context.Context, endCommand func()) error {
+	// Take in what the engine has for the command so far, such as a session
+	// title for its span, before ending it.
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engineTelemetrySettleTimeout)
+	settleEngineTelemetry(settleCtx, es.Client)
+	cancel()
+	if endCommand != nil {
+		endCommand()
+	}
+	es.detach()
+	if es.fold != nil {
+		// After the command's telemetry is handed over, and before the final
+		// logs are read: they're the logs of what it shows.
+		settleLiveFold(ctx, es.fold)
+	}
+	if es.live != nil {
+		// After the command's telemetry is handed over, so the store holds
+		// all of its output, and before the session closes.
+		finishLiveLogs(ctx, es.Client, es.live)
+		if es.live.diag.wrote() {
+			// Its warnings may have come after the hand-over: hand them
+			// over too, bounded like the hand-over.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localTelemetryFlushTimeout)
+			cliLocalTelemetry.attach(ctx, es.Client)()
+			cancel()
+		}
+	}
+	// Interrupts reach the session until its close is over, so a second
+	// interrupt during the close forces it.
+	defer es.detachInterrupts()
+	return es.Client.Close()
 }
 
 // engineTelemetrySession is the session settleEngineTelemetry waits on: a

@@ -701,7 +701,19 @@ func (s *LLMSession) ContextVizURL() (string, error) {
 			// Engine round trips run on the session's plumbing context: a
 			// closed browser tab must not strand a half-evaluated query, and
 			// the server dies with the session anyway.
-			conv, err := s.fetchContextVizConversation(s.plumbingCtx)
+			// The engine session may have been replaced since the server
+			// started (see agentParker): read from the one in service. A
+			// poll does not reconnect a session closed while idle.
+			current := s
+			if s.shell != nil {
+				if s.shell.engineParked() {
+					return nil, fmt.Errorf("the engine session is closed while idle; send a prompt to reconnect")
+				}
+				if live, _ := s.shell.llmMaybe(); live != nil {
+					current = live
+				}
+			}
+			conv, err := current.fetchContextVizConversation(current.plumbingCtx)
 			if err != nil {
 				return nil, err
 			}

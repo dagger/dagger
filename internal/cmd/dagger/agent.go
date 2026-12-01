@@ -33,6 +33,7 @@ var agentResume agentResumeFlag
 var agentTrace string
 var agentFocus string
 var agentBackfill bool
+var agentIdleDisconnect time.Duration
 
 var agentCmd = &cobra.Command{
 	Use:   "agent [FILTERS] [OPTIONS]",
@@ -89,9 +90,14 @@ Use /help for everyday commands and advanced options.`,
 		// Atomic because a second Ctrl+D exits the frontend without waiting
 		// for the run to return.
 		var resumeTrace atomic.Pointer[string]
-		err = withEngine(
-			cmd.Context(), params,
-			func(ctx context.Context, engineClient *client.Client) error {
+		// Only a new session's prompt closes its engine session while idle.
+		// A resumed one reads the history it shows from the archive, on
+		// demand, through the session it resumed in.
+		reconnectable := agentIdleDisconnect > 0 && traceID == "" && !listArchives && !agentListMode
+		err = withReconnectableEngine(
+			cmd.Context(), params, reconnectable,
+			func(ctx context.Context, eng *commandEngine) error {
+				engineClient := eng.Client()
 				source := archive.NewClient(client.EngineConn(engineClient))
 				if listArchives {
 					if !pickArchive {
@@ -146,8 +152,19 @@ Use /help for everyday commands and advanced options.`,
 					restore:              restore,
 					initialAgent:         initialAgent,
 					generateSessionTitle: true,
+					engine:               eng,
+					idleDisconnect:       agentIdleDisconnect,
 					exitedResumable: func(traceID string) {
-						if resumeServable(ctx, source, traceID, cloudTraceConfigured) {
+						current := eng.Client()
+						if current == nil {
+							// Closed while idle: whether anything serves the
+							// trace was decided before closing.
+							if eng.Resumable() {
+								resumeTrace.Store(&traceID)
+							}
+							return
+						}
+						if resumeServable(ctx, archive.NewClient(client.EngineConn(current)), traceID, cloudTraceConfigured) {
 							resumeTrace.Store(&traceID)
 						}
 					},
@@ -268,6 +285,8 @@ func init() {
 	_ = agentCmd.Flags().MarkDeprecated("trace", "use -r/--resume <trace-id> instead")
 	agentCmd.Flags().StringVar(&agentFocus, "agent", "",
 		"With -r, focus this restored agent (runtime handle or name) instead of the top-level one")
+	agentCmd.Flags().DurationVar(&agentIdleDisconnect, "idle-disconnect", defaultAgentIdleDisconnect,
+		"Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. The session stays connected while agents or services run or work is unsaved. 0 keeps it connected")
 	agentCmd.Flags().BoolVar(&agentBackfill, "backfill", false,
 		"With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole")
 }

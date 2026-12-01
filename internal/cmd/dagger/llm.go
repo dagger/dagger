@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"dagger.io/dagger/core"
 
@@ -108,6 +109,19 @@ type LLMSession struct {
 	// start-once dance.
 	contextVizURL string
 	contextVizL   sync.Mutex
+
+	// retired is set once the engine session this session's conversations
+	// live in has been closed and a new LLMSession took over (see
+	// agentParker): nothing it holds may reach the engine or paint the UI.
+	retired atomic.Bool
+}
+
+// retire takes the session out of service once another replaced it.
+func (s *LLMSession) retire() {
+	s.retired.Store(true)
+	if s.plumbingSpan != nil {
+		s.plumbingSpan.End()
+	}
 }
 
 func NewLLMSession(
@@ -187,6 +201,18 @@ func newLLMSession(ctx context.Context, dag *dagger.Client, llmModel string, she
 // tools resolves focus and the runtime snapshot at request time, so background
 // conversations cannot replace the toolset shown for the selected agent.
 func (s *LLMSession) tools(ctx context.Context) (string, error) {
+	if s.shell != nil && s.shell.parker != nil {
+		leave, err := s.shell.parker.enter(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer leave()
+		if current, _ := s.shell.llmMaybe(); current != nil && current != s {
+			// The engine session was replaced since the frontend asked
+			// this one: answer from the one that took over.
+			return current.tools(ctx)
+		}
+	}
 	a := s.Target()
 	if a == nil {
 		return "", fmt.Errorf("no LLM session active")
