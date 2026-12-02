@@ -23,7 +23,12 @@ import (
 )
 
 type LocalGitRepository struct {
-	Directory    dagql.ObjectResult[*Directory]
+	Directory dagql.ObjectResult[*Directory]
+	// Committed is Directory without its uncommitted changes, with the same
+	// Git metadata. A workspace of a ref is made of it, so that it is the same
+	// whatever is uncommitted. Set only for a checkout read apart from its
+	// changes.
+	Committed    dagql.ObjectResult[*Directory]
 	CheckoutBase *GitCheckoutBase
 	// HistorySource is the exact authorized remote anchor of owned shallow
 	// storage. Descendant commits retain one capability, not an ancestry chain.

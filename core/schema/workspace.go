@@ -763,7 +763,13 @@ func syntheticWorkspaceFromGitRef(
 	}
 	ws.SetRootfs(rootResult)
 	ws.SetSource(core.NewWorkspaceSourceGitRef(ref.Result))
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, ws)
+	inst, err := dagql.NewObjectResultForCurrentCall(ctx, srv, ws)
+	if err != nil {
+		return inst, err
+	}
+	// The workspace of one ref is the same one however it was reached, such as
+	// from a clean checkout or, through gitRefAsWorkspace, one with edits.
+	return withWorkspaceContentIdentity(ctx, inst)
 }
 
 func detectWorkspaceFilesInDirectory(
@@ -818,17 +824,19 @@ func (s *workspaceSchema) currentWorkspace(
 		return inst, err
 	}
 	// Each call is keyed separately, since a host checkout can change between
-	// calls. A workspace that holds its own content (a Git ref or an in-engine
-	// directory) can't, so identify it by that content: functions that take it
-	// then hit across calls, sessions and engines.
-	identity, ok, err := ws.ContentIdentity(ctx)
-	if err != nil {
+	// calls. A workspace that holds its own content can't.
+	return withWorkspaceContentIdentity(ctx, inst)
+}
+
+// withWorkspaceContentIdentity identifies a workspace that holds its own
+// content (a Git ref or an in-engine directory) by that content: functions that
+// take it then hit across calls, sessions and engines.
+func withWorkspaceContentIdentity(ctx context.Context, inst dagql.ObjectResult[*core.Workspace]) (dagql.ObjectResult[*core.Workspace], error) {
+	identity, ok, err := inst.Self().ContentIdentity(ctx)
+	if err != nil || !ok {
 		return inst, err
 	}
-	if ok {
-		return inst.WithContentDigest(ctx, identity)
-	}
-	return inst, nil
+	return inst.WithContentDigest(ctx, identity)
 }
 
 func (s *workspaceSchema) cwd(
@@ -4229,19 +4237,16 @@ func (s *workspaceSchema) workspaceGitRepository(
 		return inst, err
 	}
 
-	var (
-		dir  dagql.ObjectResult[*core.Directory]
-		err  error
-		fast bool
-	)
+	var backend *core.LocalGitRepository
 	if ws.HostPath() != "" && ws.ClientLocalBase() {
-		dir, fast, err = s.materializeWorkspaceGitUncommitted(ctx, ws)
+		var err error
+		backend, err = s.materializeWorkspaceGitUncommitted(ctx, ws)
 		if err != nil {
 			return inst, fmt.Errorf("workspace git uncommitted: %w", err)
 		}
 	}
-	if !fast {
-		dir, err = s.resolveRootfs(ctx, ws, ".", core.CopyFilter{}, false)
+	if backend == nil {
+		dir, err := s.resolveRootfs(ctx, ws, ".", core.CopyFilter{}, false)
 		if err != nil {
 			return inst, fmt.Errorf("workspace git directory: %w", err)
 		}
@@ -4255,6 +4260,7 @@ func (s *workspaceSchema) workspaceGitRepository(
 		if err != nil {
 			return inst, fmt.Errorf("workspace git directory: %w", err)
 		}
+		backend = &core.LocalGitRepository{Directory: dir}
 	} else if changes, ok := ws.OverlayChanges(); ok && changes.Self() != nil {
 		changesID, err := changes.ID()
 		if err != nil {
@@ -4264,17 +4270,32 @@ func (s *workspaceSchema) workspaceGitRepository(
 		if err != nil {
 			return inst, err
 		}
-		if err := srv.Select(ctx, dir, &dir, dagql.Selector{
+		if err := srv.Select(ctx, backend.Directory, &backend.Directory, dagql.Selector{
 			Field: "withChanges",
 			Args:  []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](changesID)}},
 		}); err != nil {
 			return inst, fmt.Errorf("workspace git directory (overlay): %w", err)
 		}
+		// The overlay may edit .git, which the committed directory would not follow.
+		backend.Committed = dagql.ObjectResult[*core.Directory]{}
+	}
+	if backend.Committed.Self() != nil {
+		dir, err := backend.Directory.ContentPreferredDigest(ctx)
+		if err != nil {
+			return inst, err
+		}
+		committed, err := backend.Committed.ContentPreferredDigest(ctx)
+		if err != nil {
+			return inst, err
+		}
+		// With nothing uncommitted, the directory is the committed one. A ref
+		// in it would be the same ref as in this repository, and its
+		// workspace, selected from asWorkspace of this one, a recursive call.
+		if dir == committed {
+			backend.Committed = dagql.ObjectResult[*core.Directory]{}
+		}
 	}
 
-	backend := &core.LocalGitRepository{
-		Directory: dir,
-	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
 		return inst, err
@@ -4291,63 +4312,63 @@ func (s *workspaceSchema) workspaceGitRepository(
 // without resolving its whole root directory. It checks out the canonical pack
 // for HEAD, asks the client for only the uncommitted changes (the git-visible
 // working-tree delta, including untracked files), and applies that delta
-// directly to an engine snapshot. The bool is false when the client predates
-// the delta RPC (or the checkout has no canonical HEAD), in which case callers
+// directly to an engine snapshot: the repository's directory, beside the
+// checkout of HEAD it was made from. It is nil when the client predates the
+// delta RPC (or the checkout has no canonical HEAD), in which case callers
 // retain the full-directory compatibility path.
 func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	ctx context.Context,
 	ws *core.Workspace,
-) (dagql.ObjectResult[*core.Directory], bool, error) {
-	var inst dagql.ObjectResult[*core.Directory]
+) (*core.LocalGitRepository, error) {
 	clientCtx, err := s.withWorkspaceClientContext(ctx, ws)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	// Pin the session's view of the checkout to the read epoch, so an export
 	// that moved the working tree is re-read rather than served from the
 	// pre-export materialization.
 	epoch, err := core.WorkspaceReadEpoch(clientCtx)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	var scratch dagql.ObjectResult[*core.Directory]
 	if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	canonical, err := core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	if _, err := canonical.Self().Stat(clientCtx, canonical, srv, ".git", true); err != nil {
 		// MaterializeHostGitCheckout leaves scratch unchanged for clients that
 		// do not implement checkout packing.
-		return inst, false, nil //nolint:nilerr // fall back to the full-directory path
+		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 
 	var repoResult dagql.ObjectResult[*core.GitRepository]
 	if err := srv.Select(clientCtx, canonical, &repoResult, dagql.Selector{Field: "asGit"}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	var head dagql.Result[*core.GitRef]
 	if err := srv.Select(clientCtx, repoResult, &head, dagql.Selector{Field: "head"}); err != nil {
 		// An unborn checkout has no HEAD tree. The old directory route retains
 		// its existing behavior for this uncommon state.
-		return inst, false, nil //nolint:nilerr // fall back to the full-directory path
+		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 	if head.Self() == nil || head.Self().Ref == nil || head.Self().Ref.SHA == "" {
-		return inst, false, nil
+		return nil, nil
 	}
 	headID, err := head.ID()
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	headObject, err := dagql.NewID[*core.GitRef](headID).Load(clientCtx, srv)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 
 	var clean dagql.ObjectResult[*core.Directory]
@@ -4359,24 +4380,25 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 			{Name: "includeTags", Value: dagql.NewBoolean(true)},
 		},
 	}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 
 	// The checkout's HEAD tree is shared across epochs and sessions; its
 	// uncommitted changes are read again in each epoch, as an export may have
 	// changed them without moving HEAD.
-	if err := srv.Select(dagql.WithNamedPerClientCacheScope(clientCtx, epoch), clean, &inst, dagql.Selector{
+	var dirty dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(dagql.WithNamedPerClientCacheScope(clientCtx, epoch), clean, &dirty, dagql.Selector{
 		Field: "__withGitUncommitted",
 		Args: []dagql.NamedInput{
 			{Name: "checkoutPath", Value: dagql.NewString(ws.HostPath())},
 			{Name: "expectedHeadSHA", Value: dagql.NewString(head.Self().Ref.SHA)},
 		},
 	}); errors.Is(err, engineutil.ErrGitUncommittedUnsupported) {
-		return dagql.ObjectResult[*core.Directory]{}, false, nil
+		return nil, nil
 	} else if err != nil {
-		return dagql.ObjectResult[*core.Directory]{}, false, err
+		return nil, err
 	}
-	return inst, true, nil
+	return &core.LocalGitRepository{Directory: dirty, Committed: clean}, nil
 }
 
 // materializeWorkspaceGit replaces a host-backed workspace's synced .git with

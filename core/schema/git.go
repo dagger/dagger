@@ -2623,7 +2623,58 @@ func (s *gitSchema) asWorkspace(ctx context.Context, parent dagql.ObjectResult[*
 }
 
 func (s *gitSchema) gitRefAsWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args workspaceArgs) (dagql.ObjectResult[*core.Workspace], error) {
-	return syntheticWorkspaceFromGitRef(ctx, parent, args.Cwd)
+	committed, err := committedGitRef(ctx, parent)
+	if err != nil {
+		return dagql.ObjectResult[*core.Workspace]{}, err
+	}
+	if committed.Self() == nil {
+		return syntheticWorkspaceFromGitRef(ctx, parent, args.Cwd)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return dagql.ObjectResult[*core.Workspace]{}, err
+	}
+	var ws dagql.ObjectResult[*core.Workspace]
+	err = srv.Select(ctx, committed, &ws, dagql.Selector{Field: "asWorkspace", Args: []dagql.NamedInput{{Name: "cwd", Value: dagql.NewString(args.Cwd)}}})
+	return ws, err
+}
+
+// committedGitRef is ref in its repository without the uncommitted changes of
+// the checkout it was read from. A workspace of a ref has nothing uncommitted,
+// so one made of that ref is the same workspace whatever is. It is zero where
+// the repository has no such state apart, or where the ref has another name or
+// commit in it.
+func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) (none dagql.ObjectResult[*core.GitRef], _ error) {
+	if ref.Self().Ref == nil || ref.Self().Repo.Self() == nil {
+		return none, nil
+	}
+	repo := ref.Self().Repo.Self()
+	local, ok := repo.Backend.(*core.LocalGitRepository)
+	if !ok || local.Committed.Self() == nil {
+		return none, nil
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return none, err
+	}
+	var committed dagql.ObjectResult[*core.GitRepository]
+	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{Field: "asGit"}); err != nil {
+		return none, fmt.Errorf("committed repository: %w", err)
+	}
+	want := ref.Self().Ref
+	selector := dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString(want.Name)}}}
+	if want.Name == "" {
+		// A detached HEAD has no name.
+		selector = dagql.Selector{Field: "head"}
+	}
+	var found dagql.ObjectResult[*core.GitRef]
+	if err := srv.Select(ctx, committed, &found, selector); err != nil {
+		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
+	}
+	if got := found.Self().Ref; got == nil || got.Name != want.Name || got.SHA != want.SHA {
+		return none, nil
+	}
+	return found, nil
 }
 
 type withAuthTokenArgs struct {
