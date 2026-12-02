@@ -2598,8 +2598,28 @@ func (s *gitSchema) asWorkspace(ctx context.Context, parent dagql.ObjectResult[*
 		return ws, err
 	}
 	var result dagql.ObjectResult[*core.Workspace]
-	err = srv.Select(ctx, ws, &result, dagql.Selector{Field: "withChanges", Args: []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](id)}}})
-	return result, err
+	if err := srv.Select(ctx, ws, &result, dagql.Selector{Field: "withChanges", Args: []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](id)}}}); err != nil {
+		return result, err
+	}
+	// The uncommitted changes may add or remove config and lock files, so the
+	// selection is that of the tree they leave, not of head's.
+	tree, err := workspaceRootfs(result.Self())
+	if err != nil {
+		return result, err
+	}
+	detected, err := detectWorkspaceFilesInDirectory(ctx, tree, result.Self().Cwd)
+	if err != nil {
+		return result, err
+	}
+	if detected.ConfigFile == result.Self().ConfigFile && detected.LockFile == result.Self().LockFile {
+		return result, nil
+	}
+	var selected dagql.ObjectResult[*core.Workspace]
+	err = srv.Select(ctx, result, &selected, dagql.Selector{Field: "withConfigPaths", Args: []dagql.NamedInput{
+		{Name: "configFile", Value: dagql.NewString(detected.ConfigFile)},
+		{Name: "lockFile", Value: dagql.NewString(detected.LockFile)},
+	}})
+	return selected, err
 }
 
 func (s *gitSchema) gitRefAsWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args workspaceArgs) (dagql.ObjectResult[*core.Workspace], error) {
