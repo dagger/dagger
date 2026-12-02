@@ -101,6 +101,10 @@ type affectedChange struct {
 	// everything says that the change is the whole workspace, which every check
 	// depends on: there is nothing to plan.
 	everything bool
+	// askReads says that the checks of the sides are asked what they read. A
+	// workspace given by a Git URL is not asked: generation can read its Git
+	// metadata, and its sides are copies without it.
+	askReads bool
 }
 
 // The names of the spans that time the steps of a comparison. They are hidden
@@ -408,7 +412,7 @@ func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Comman
 			if err != nil {
 				return err
 			}
-			before, err = buildSide(ctx, dag, side, limit)
+			before, err = buildSide(ctx, dag, side, limit, change.askReads)
 			return err
 		})
 		if beforeErr != nil {
@@ -425,7 +429,7 @@ func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Comman
 		buildCtx, stopBuild := context.WithCancel(ctx)
 		defer stopBuild()
 		defer context.AfterFunc(baseFailed, stopBuild)()
-		afterPlan, err = buildSide(buildCtx, dag, after, limit)
+		afterPlan, err = buildSide(buildCtx, dag, after, limit, change.askReads)
 		if baseFailed.Err() != nil {
 			// The side's checks are listed, which is all that is used of it.
 			return ctx.Err()
@@ -544,7 +548,7 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 
 // buildSide plans the checks of a side: it builds the object of each. No check
 // runs.
-func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted) (_ checkPlan, rerr error) {
+func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted, askReads bool) (_ checkPlan, rerr error) {
 	ctx, span := Tracer().Start(ctx, buildSpan, telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
 	unique, plan := withoutDuplicates(side.items)
@@ -557,7 +561,7 @@ func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *
 		}
 		group.Go(func() error {
 			defer limit.Release(1)
-			value := checkValueOf(ctx, dag, item)
+			value := checkValueOf(ctx, dag, item, askReads)
 			mu.Lock()
 			plan[item.key()] = value
 			mu.Unlock()
@@ -813,28 +817,45 @@ func checkAddress(ctx context.Context, dag *dagger.Client, item, key string) str
 // once.
 const planConcurrency = 16
 
-// checkValueOf builds one check's object. A check that cannot be built has an
-// error of its own, so it does not fail the others.
-func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck) checkValue {
+// checkValueOf builds one check's object, and with askReads asks what the check
+// reads. A check that cannot be built has an error of its own, so it does not
+// fail the others.
+func checkValueOf(ctx context.Context, dag *dagger.Client, item keyedCheck, askReads bool) checkValue {
 	if item.LoadError != "" {
 		return checkValue{Item: item.ID, Error: item.LoadError, Unloaded: item.ModuleName}
 	}
+	query := `query($id: ID!) { node(id: $id) { ... on Artifact { value { id } } } }`
+	if askReads {
+		query = `query($id: ID!) { node(id: $id) { ... on Artifact { value { id ... on Check { reads: __reads { id } } } } } }`
+	}
 	var response struct {
 		Node struct {
-			Value *struct{ ID string }
+			Value *struct {
+				ID    string
+				Reads *struct{ ID string }
+			}
 		}
 	}
 	err := dag.Do(ctx, &dagger.Request{
-		Query:     `query($id: ID!) { node(id: $id) { ... on Artifact { value { id } } } }`,
+		Query:     query,
 		Variables: map[string]any{"id": item.ID},
 	}, &dagger.Response{Data: &response})
+	built := response.Node.Value
 	switch {
+	case built != nil && built.ID != "":
+		// An error beside the check's object is of what it reads, which is then
+		// not known.
+		value := checkValue{Item: item.ID, ID: built.ID}
+		if err != nil {
+			slog.Debug("could not read what a check reads", "error", err)
+		} else if built.Reads != nil {
+			value.Reads = built.Reads.ID
+		}
+		return value
 	case err != nil:
 		return checkValue{Item: item.ID, Error: err.Error()}
-	case response.Node.Value == nil:
-		return checkValue{Item: item.ID, Error: "it has no value"}
 	}
-	return checkValue{Item: item.ID, ID: response.Node.Value.ID}
+	return checkValue{Item: item.ID, Error: "it has no value"}
 }
 
 // askRecipeDifferences asks the engine where the objects of each pair part.
@@ -1073,12 +1094,14 @@ func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange
 	// The edited side is the repository's own workspace: head with the
 	// uncommitted changes, whose config and lock file are those of the tree the
 	// changes leave. A config they add or remove is the one it selects.
+	_, local := localWorkspaceRoot(address)
 	return &affectedChange{
-		mode:    affectedUncommitted,
-		before:  git.Head().AsWorkspace(core.GitRefAsWorkspaceOpts{Cwd: cwd}),
-		after:   repo.AsWorkspace(core.GitRepositoryAsWorkspaceOpts{Cwd: cwd}),
-		files:   files,
-		ignored: true,
+		mode:     affectedUncommitted,
+		before:   git.Head().AsWorkspace(core.GitRefAsWorkspaceOpts{Cwd: cwd}),
+		after:    repo.AsWorkspace(core.GitRepositoryAsWorkspaceOpts{Cwd: cwd}),
+		files:    files,
+		ignored:  true,
+		askReads: local,
 	}, nil
 }
 
@@ -1147,11 +1170,12 @@ func sinceChange(ctx context.Context, ws *core.Workspace, rev string) (*affected
 		after = withoutURL(head, cwd)
 	}
 	return &affectedChange{
-		mode:    affectedSince,
-		before:  baseWorkspace,
-		after:   after,
-		files:   files,
-		ignored: local,
+		mode:     affectedSince,
+		before:   baseWorkspace,
+		after:    after,
+		files:    files,
+		ignored:  local,
+		askReads: local,
 	}, nil
 }
 
@@ -1212,7 +1236,8 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 	}
 	// The two copies are of the workspace as it is. One given by a URL is read
 	// without it, as for --since, so that its modules are keyed by their edits.
-	if _, local := localWorkspaceRoot(address); !local {
+	_, local := localWorkspaceRoot(address)
+	if !local {
 		ws = withoutURL(ws.Git().Head(), cwd)
 	}
 	var paths []namedPath
@@ -1231,7 +1256,7 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 		paths = append(paths, namedPath{arg: p, root: root, dir: isDir})
 	}
 	before, after := ws, ws
-	change := &affectedChange{mode: affectedChanged}
+	change := &affectedChange{mode: affectedChanged, askReads: local}
 	covered := withoutCovered(paths)
 	if len(covered) == 1 && covered[0].dir && covered[0].root == "." {
 		// Without the workspace there is no config to plan the checks from, and

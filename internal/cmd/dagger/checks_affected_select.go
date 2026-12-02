@@ -31,8 +31,11 @@ const (
 // check's object, or why it has none.
 type checkValue struct {
 	// Item is the handle of the check itself, to ask the engine more of it.
-	Item  string
-	ID    string
+	Item string
+	ID   string
+	// Reads is the handle of what the check reads, where the side says that
+	// apart from the check's identity.
+	Reads string
 	Error string
 	// Unloaded names the module this check stands for, where the side could not
 	// load it. It is no check of the module.
@@ -224,11 +227,22 @@ type verdict struct {
 	pair *handlePair
 }
 
+// compared are the two objects that say whether a check is the same on both
+// sides: what each side says the check reads, where both say it, and otherwise
+// the two checks.
+func compared(before, after checkValue) handlePair {
+	if before.Reads != "" && after.Reads != "" {
+		return handlePair{before: before.Reads, after: after.Reads}
+	}
+	return handlePair{before: before.ID, after: after.ID}
+}
+
 // decide says what the change does to each of the checks of the live
-// workspace, as far as the two sides' plans tell. A check whose two objects are
-// one object is not affected. One whose objects differ is left for the engine
-// to compare, as a pair the engine holds equal is not affected either. Any
-// other check is affected: no check is skipped for lack of information.
+// workspace, as far as the two sides' plans tell. A check whose two objects to
+// compare are one object is not affected. One whose objects differ is left for
+// the engine to compare, as a pair the engine holds equal is not affected
+// either. Any other check is affected: no check is skipped for lack of
+// information.
 //
 // onlyAfter is the reason of a check that only the after side has.
 func decide(live []liveCheck, before, after checkPlan, onlyAfter string) []verdict {
@@ -252,10 +266,12 @@ func decide(live []liveCheck, before, after checkPlan, onlyAfter string) []verdi
 			v.Reason = "cannot be compared: it is only in the base plan"
 		case b.Error != "" || a.Error != "":
 			v.Reason = "cannot be compared: " + firstLine(cmpOr(a.Error, b.Error))
-		case b.ID == a.ID:
-			v.Affected = false
 		default:
-			v.pair = &handlePair{before: b.ID, after: a.ID}
+			if pair := compared(b, a); pair.before == pair.after {
+				v.Affected = false
+			} else {
+				v.pair = &pair
+			}
 		}
 		verdicts[i] = v
 	}
