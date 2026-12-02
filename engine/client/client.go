@@ -206,6 +206,13 @@ type Params struct {
 	// ProfileEBPF names the eBPF programs to profile the session with.
 	ProfileEBPF []string
 
+	// ArchiveContinuationToken is a random secret the CLI generates once per
+	// process and passes to every session it opens. It lets a later session
+	// of the same process continue the telemetry archive an earlier session
+	// registered for the same trace, once that session has ended (see
+	// engine.ClientMetadata.ArchiveContinuationToken). Empty opts out.
+	ArchiveContinuationToken string
+
 	// HostPolicy limits what this client does on its host for the engine.
 	// Nil serves every host request. See HostPolicy.
 	HostPolicy *HostPolicy
@@ -2296,6 +2303,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		CloudClaimID:                   cloudClaimID,
 		Profile:                        c.Profile,
 		ProfileEBPF:                    c.ProfileEBPF,
+		ArchiveContinuationToken:       c.ArchiveContinuationToken,
 	}
 	if c.primarySpan.IsValid() {
 		md.PrimaryTraceID = c.primarySpan.TraceID().String()

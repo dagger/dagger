@@ -294,6 +294,9 @@ type DB struct {
 	// agentAncestryGaps are the not-yet-received spans the last roster
 	// build's ancestry walks ended at (see DB.agentParent).
 	agentAncestryGaps map[SpanID]struct{}
+	// parkedSessions are the engine sessions the live CLI closed while idle
+	// (see DB.SetSessionParked).
+	parkedSessions map[string]bool
 
 	// kindSpans indexes the spans the whole-trace surfacing scans look for
 	// (see isIndexedKind), so they don't read every span on every rebuild.

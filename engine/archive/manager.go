@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +55,8 @@ type Bootstrap struct {
 // Manifest describes one archive. An archive is identified by its trace ID
 // alone: the first session to register a trace owns its archive, except that
 // an ended telemetry-only archive yields to an agent session, or to a plain
-// session that started earlier (see RegisterTelemetryOnly).
+// session that started earlier (see RegisterTelemetryOnly), and an ended
+// archive yields to a later session of the same CLI (see RegisterContinuable).
 type Manifest struct {
 	Version      int    `json:"version"`
 	TraceID      string `json:"traceID"`
@@ -73,6 +75,13 @@ type Manifest struct {
 	Bootstrap     Bootstrap  `json:"bootstrap,omitempty"`
 	HighWater     HighWater  `json:"highWater"`
 	Failure       string     `json:"failure,omitempty"`
+
+	// ContinuationHash is the hex SHA-256 of the archive continuation token
+	// the registering session's main client presented, if any. A later
+	// session presenting the same token may continue the archive once it has
+	// ended (see RegisterContinuable). It is persisted so continuation
+	// survives an engine restart; the engine's archive API leaves it out.
+	ContinuationHash string `json:"continuationHash,omitempty"`
 }
 
 type FailureKind string
@@ -277,7 +286,23 @@ func validateManifest(manifest Manifest) error {
 // exception is an ended telemetry-only archive: agent state outranks a plain
 // session's telemetry, so an agent session sharing its trace takes it over.
 func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
-	return m.register(traceID, mainClientID, false, time.Time{})
+	return m.register(traceID, mainClientID, registration{})
+}
+
+// RegisterContinuable is Register for a session whose main client presented
+// an archive continuation token; continuationHash is the token's hex SHA-256,
+// recorded in the manifest. A process like `dagger agent` closes its engine
+// session while idle and later opens a new one under the same trace, so a
+// later registration presenting the same hash continues the trace's archive
+// once its session has ended (closed, interrupted or incomplete): the new
+// archive supersedes it, keeping its start time and title, since it is the
+// same user session. The superseded store is left to store GC, as for a
+// superseded telemetry-only archive. An archive whose session is still active
+// or finalizing is never continued. A nested session that inherited the trace
+// has no token, or another one, so it is refused as by Register. An empty
+// continuationHash is Register.
+func (m *Manager) RegisterContinuable(traceID, mainClientID, continuationHash string) (Manifest, error) {
+	return m.register(traceID, mainClientID, registration{continuationHash: continuationHash})
 }
 
 // RegisterTelemetryOnly creates the active archive for a session that recorded
@@ -287,10 +312,17 @@ func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
 // trace: it supersedes an ended telemetry-only archive of a session that
 // started after it. It never displaces any other archive.
 func (m *Manager) RegisterTelemetryOnly(traceID, mainClientID string, startedAt time.Time) (Manifest, error) {
-	return m.register(traceID, mainClientID, true, startedAt)
+	return m.register(traceID, mainClientID, registration{telemetryOnly: true, startedAt: startedAt})
 }
 
-func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, startedAt time.Time) (Manifest, error) {
+// registration holds what distinguishes the Register variants.
+type registration struct {
+	telemetryOnly    bool
+	startedAt        time.Time
+	continuationHash string
+}
+
+func (m *Manager) register(traceID, mainClientID string, reg registration) (Manifest, error) {
 	if _, err := trace.TraceIDFromHex(traceID); err != nil {
 		return Manifest{}, fmt.Errorf("invalid canonical trace ID: %w", err)
 	}
@@ -298,12 +330,14 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 		return Manifest{}, errors.New("main client ID is required")
 	}
 	now := m.now().UTC()
+	startedAt := reg.startedAt
 	if startedAt.IsZero() {
 		startedAt = now
 	}
 	manifest := Manifest{
 		Version: ManifestVersion, TraceID: traceID, MainClientID: mainClientID,
-		TelemetryOnly: telemetryOnly, State: StateActive, StartedAt: startedAt.UTC(), ExpiresAt: now.Add(m.ttl),
+		TelemetryOnly: reg.telemetryOnly, ContinuationHash: reg.continuationHash,
+		State: StateActive, StartedAt: startedAt.UTC(), ExpiresAt: now.Add(m.ttl),
 	}
 	if err := validateManifest(manifest); err != nil {
 		return Manifest{}, err
@@ -311,16 +345,22 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 	// Every session that inherits the trace registers it from its telemetry
 	// export, so a later registration fails without waiting on updates.
 	m.mu.RLock()
-	_, err := m.registrableLocked(manifest)
+	_, _, err := m.registrableLocked(manifest)
 	m.mu.RUnlock()
 	if err != nil {
 		return Manifest{}, err
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	superseded, err := m.registrableLocked(manifest)
+	superseded, continued, err := m.registrableLocked(manifest)
 	if err != nil {
 		return Manifest{}, err
+	}
+	if continued {
+		// The same user session, reconnected: it started when the archive
+		// did, and keeps the title it was given.
+		manifest.StartedAt = superseded.StartedAt
+		manifest.Title = superseded.Title
 	}
 	// Unlike updates, the first write holds mu: a lookup racing a new
 	// archive waits to find it rather than missing it.
@@ -343,20 +383,36 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 	return manifest, nil
 }
 
-// registrableLocked requires mu or writeMu. It returns the ended
-// telemetry-only archive the registration would supersede, if any.
-func (m *Manager) registrableLocked(next Manifest) (*Manifest, error) {
+// registrableLocked requires mu or writeMu. It returns the ended archive the
+// registration would supersede, if any: a telemetry-only one, or one the
+// registration continues (continued), presenting the same continuation hash.
+func (m *Manager) registrableLocked(next Manifest) (superseded *Manifest, continued bool, _ error) {
 	if existing, exists := m.entries[next.TraceID]; exists {
 		ended := existing.State == StateClosed || existing.State.Unsealed()
 		if ended && existing.TelemetryOnly && (!next.TelemetryOnly || next.StartedAt.Before(existing.StartedAt)) {
-			return existing, nil
+			return existing, false, nil
 		}
-		return nil, fmt.Errorf("archive for trace %s is already registered", next.TraceID)
+		if ended && continues(*existing, next) {
+			return existing, true, nil
+		}
+		// The state says why: a continuation that arrives while its
+		// predecessor is still finalizing is refused as active or finalizing.
+		return nil, false, fmt.Errorf("archive for trace %s is already registered: %w", next.TraceID, &Failure{Kind: FailureState, State: existing.State})
 	}
 	if err := m.corrupt[next.TraceID]; err != nil {
-		return nil, &Failure{Kind: FailureCorrupt, Err: err}
+		return nil, false, &Failure{Kind: FailureCorrupt, Err: err}
 	}
-	return nil, nil
+	return nil, false, nil
+}
+
+// continues reports whether next is a later session of the CLI that
+// registered existing: both agent archives, registered with the same
+// non-empty continuation hash.
+func continues(existing, next Manifest) bool {
+	if existing.TelemetryOnly || next.TelemetryOnly || existing.ContinuationHash == "" || next.ContinuationHash == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(existing.ContinuationHash), []byte(next.ContinuationHash)) == 1
 }
 
 func (m *Manager) BeginFinalizing(traceID string) error {

@@ -149,6 +149,15 @@ type ClientMetadata struct {
 	PrimaryTraceID string `json:"primary_trace_id,omitempty"`
 	PrimarySpanID  string `json:"primary_span_id,omitempty"`
 
+	// ArchiveContinuationToken is a random secret generated once per CLI
+	// process. A session whose main client presents the same token as the
+	// session that registered a trace's telemetry archive may continue that
+	// archive once it has ended: it is the same CLI command reconnecting
+	// (e.g. an idle `dagger agent` that parked its session), not a nested
+	// session that merely inherited the trace. The engine keeps only its
+	// hash. Only meaningful for a session's main client.
+	ArchiveContinuationToken string `json:"archive_continuation_token,omitempty"`
+
 	// Interactive mode
 	Interactive bool `json:"interactive"`
 

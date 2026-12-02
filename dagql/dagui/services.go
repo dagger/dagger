@@ -64,6 +64,19 @@ func (db *DB) SurfacedServicesForSpan(root *Span) []*ServiceNode {
 
 func isServiceInstanceSpan(s *Span) bool { return s.Service && !s.Internal }
 
+// HasRunningService reports whether any service instance of the live trace is
+// still running, wherever in the trace it was started: unlike the surfaced
+// services, a service a module call started for its own use counts too.
+func (db *DB) HasRunningService() bool {
+	live := db.liveTraceID()
+	for span := range db.kindSpanIter() {
+		if span.Service && span.TraceID == live && span.IsRunning() {
+			return true
+		}
+	}
+	return false
+}
+
 // isServiceDisplaySpan reports whether s is a `dagger up` per-service display
 // span (see DB.ServiceDisplaySpans): a service name without the engine's
 // service-instance mark.
