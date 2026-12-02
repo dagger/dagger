@@ -46,9 +46,10 @@ type TestSplit {
   ) {
     self.diagnostics = diagnostics
     self.testRunner = engineTests(ws: ws)
-    # The include makes the read a copy identified by those files alone.
-    self.fastboltDifftest = ws.directory("hack/fastbolt-difftest", include: ["**"])
-    self.releasedSchemaDump = ws.file("core/schema/released_schema_test.go")
+    # From the workspace's root, wherever the caller is in it. The include
+    # makes the read a copy identified by those files alone.
+    self.fastboltDifftest = ws.directory("/hack/fastbolt-difftest", include: ["**"])
+    self.releasedSchemaDump = ws.file("/core/schema/released_schema_test.go")
     self
   }
 

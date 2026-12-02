@@ -1084,12 +1084,12 @@ type EngineLab {
       .binary(ws: tree)
   }
 
-  # Filtered reads of just these paths, so the tree changes only when they do.
+  # One filtered read from the workspace's root, so the tree changes only when
+  # these files do, wherever the caller is, and a workspace without them gives
+  # a tree without them: the constructor reads this for every workspace the
+  # lab is used against.
   let wcprofReportTree(source: Workspace!): Directory! {
-    directory
-      .withFile("go.mod", source.file("go.mod"))
-      .withFile("go.sum", source.file("go.sum"))
-      .withDirectory("engine/wcprof", source.directory("engine/wcprof", include: ["**"]))
+    source.directory("/", include: ["go.mod", "go.sum", "engine/wcprof/**"])
       .withDirectory(wcprofReportPkg, currentModule.source.directory("wcprof-report"))
   }
 
