@@ -139,7 +139,7 @@ type Entrypoint implements ModuleEntrypoint {
             .withDescription("Exercise the release publish path against local mock endpoints.")
             .withSourceMap(sourceMap("publish_check.go", 77, 1))
             .withCheck
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "Source tree to publish. The check commits this exact tree to a local git\nservice and invokes release through a nested engine using that git ref.", defaultPath: "/", sourceMap: sourceMap("publish_check.go", 83, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "Source tree to publish. The check commits this exact tree to a local git\nservice and invokes release through a nested engine using that git ref.\nThe default leaves out root paths that a release never reads, so that an\nedit to them alone doesn't select this check. A release that comes to\nread a left-out file by its path finds it missing, and fails here.", defaultPath: "/", ignore: [".git", "README.md", "CODE_OF_CONDUCT.md", "RELEASING.md", "hack", "e2e", "evals", "future", "internal-docs", "skills"], sourceMap: sourceMap("publish_check.go", 98, 2))
         )
         .withFunction(
           function("PythonSdkTargetVersion", typeDef.withObject("Changeset"))
