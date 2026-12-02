@@ -145,6 +145,17 @@ func (c TestCounts) add(other TestCounts) TestCounts {
 	}
 }
 
+func (c TestCounts) sub(other TestCounts) TestCounts {
+	return TestCounts{
+		Failing: c.Failing - other.Failing,
+		Running: c.Running - other.Running,
+		Passing: c.Passing - other.Passing,
+		Skipped: c.Skipped - other.Skipped,
+
+		Unreported: c.Unreported - other.Unreported,
+	}
+}
+
 func countForCategory(category TestCategory) TestCounts {
 	switch category {
 	case TestCategoryFailing:
@@ -204,6 +215,9 @@ type TestNode struct {
 	Counts       TestCounts
 
 	suiteName string
+	// start is the span's start time when the node was built. Sorting reads
+	// it live, so a changed start time means the view's order is stale.
+	start time.Time
 }
 
 // SelfCounts returns the counts this node contributes for itself, before its
@@ -380,15 +394,23 @@ type TestIndex struct {
 	// placeholders included) reaches it, filtered by the containment flags of
 	// the spans in between, with aggregates computed from those tests'
 	// status. An update to span S can therefore only change the views rooted
-	// at S or at one of its ancestors, so spanUpdated drops just those
-	// entries, along both S's current chain and the chain the ancestry index
-	// last recorded for it, which still names the old ancestors after a
-	// reparent (see invalidateScopedViews). It does so only for updates to a
-	// known test or to a real ancestor of one: updates to spans unrelated to
-	// any test -- the bulk of a live agent session -- leave the memo intact.
-	// Structural changes clear the whole memo (see markStructureDirty);
-	// aggregate-only updates to the global view do not.
+	// at S or at one of its ancestors, and spanUpdated handles only updates
+	// to a known test or to a real ancestor of one: updates to spans
+	// unrelated to any test -- the bulk of a live agent session -- leave the
+	// memo intact.
+	//
+	// A status-only update to a test refreshes the views holding it in place,
+	// so memoized views are not immutable: like the global view, they change
+	// between reads. Any other change to a test, or a change to an ancestor's
+	// parent or containment flags, drops the affected views for a rebuild,
+	// along both S's current chain and the chain the ancestry index last
+	// recorded for it, which still names the old ancestors after a reparent
+	// (see updateScopedViews and invalidateScopedViews). Structural changes to
+	// the global view clear the whole memo (see markStructureDirty).
 	perSpanViews map[SpanID]*TestView
+
+	scopedRefreshScratch []scopedRefresh
+	scopedRefreshCount   int
 
 	initialScanCount       int
 	structuralRebuildCount int
@@ -475,6 +497,103 @@ func (idx *TestIndex) ViewForSpan(root *Span) *TestView {
 	return view
 }
 
+// updateScopedViews brings the memoized scoped views up to date with an
+// update to span, a known test or a real ancestor of one. It must run before
+// spanUpdated records span's new structure or forgets its ancestry.
+//
+// When span's structural signature (parent, containment flags, whether it is a
+// test) is unchanged, membership and containment are unchanged in every view.
+// An ordinary ancestor then changes no view at all: views read nothing else of
+// it. A test whose metadata and start time -- everything sorting and suite
+// grouping read -- are unchanged as well has only had its status change, so
+// the views holding it are refreshed in place, as applyAggregateUpdates does
+// for the global view. Anything else drops the affected views for a rebuild.
+func (idx *TestIndex) updateScopedViews(span *Span, known, hasNodeMetadata bool) {
+	if len(idx.perSpanViews) == 0 {
+		return
+	}
+	previous, ok := idx.spanStructure[span.ID]
+	if !ok || previous != testStructure(span) || known != hasNodeMetadata {
+		idx.invalidateScopedViews(span)
+		return
+	}
+	if !known {
+		return
+	}
+
+	// Only the views rooted at span or an ancestor can hold it. Check every
+	// node first, so a metadata change never leaves some views refreshed and
+	// others dropped.
+	kind, name, fullName, suiteName, _ := testNodeMetadata(span)
+	refresh := idx.scopedRefreshScratch[:0]
+	for root := span; root != nil; root = root.ParentSpan {
+		view := idx.perSpanViews[root.ID]
+		if view == nil {
+			continue
+		}
+		node := view.BySpan[span.ID]
+		if node == nil {
+			// Contained below root, before and after.
+			continue
+		}
+		if node.Kind != kind || node.Name != name || node.FullName != fullName ||
+			node.suiteName != suiteName || !node.start.Equal(span.StartTime) {
+			idx.invalidateScopedViews(span)
+			return
+		}
+		refresh = append(refresh, scopedRefresh{view, node})
+	}
+	for _, r := range refresh {
+		r.view.refreshAggregates(r.node)
+	}
+	idx.scopedRefreshCount += len(refresh)
+	clear(refresh)
+	idx.scopedRefreshScratch = refresh[:0]
+}
+
+type scopedRefresh struct {
+	view *TestView
+	node *TestNode
+}
+
+// refreshAggregates recomputes node's status-derived fields from its span,
+// then its ancestors' and the view's counts, by replacing each one's old
+// contribution with its new one. That costs the node's depth, not the size of
+// its suites: a host's suite can hold thousands of cases. A node's own
+// contribution depends on its children (only leaves count, plus the
+// failing-parent guard in SelfCounts), so each one on the path is taken
+// before anything changes and recomputed after its child has.
+//
+// It serves both the global view and the memoized scoped views: all keep
+// their nodes' aggregates consistent, and the view's Counts the sum of its
+// roots'.
+func (v *TestView) refreshAggregates(node *TestNode) {
+	type step struct {
+		node *TestNode
+		self TestCounts
+	}
+	var buf [16]step
+	path := buf[:0]
+	for n := node; n != nil; n = n.Parent {
+		path = append(path, step{n, n.SelfCounts()})
+	}
+	node.SelfCategory = node.Span.TestCategory()
+	var childBefore, childAfter TestCounts
+	for i, s := range path {
+		n := s.node
+		before := n.Counts
+		counts := before.sub(s.self)
+		if i > 0 {
+			counts = counts.sub(childBefore).add(childAfter)
+		}
+		n.Counts = counts.add(n.SelfCounts())
+		n.Category = aggregateTestCategory(n.Kind, n.SelfCategory, n.Counts)
+		childBefore, childAfter = before, n.Counts
+	}
+	// The last step is one of the view's roots.
+	v.Counts = v.Counts.sub(childBefore).add(childAfter)
+}
+
 // invalidateScopedViews drops the memoized views that can include span or
 // depend on it: the view rooted at span itself and those rooted at its
 // ancestors. Membership and containment both follow the real parent chain
@@ -548,6 +667,7 @@ func newTestNode(span *Span) *TestNode {
 		FullName:  fullName,
 		Span:      span,
 		suiteName: suiteName,
+		start:     span.StartTime,
 	}
 }
 
@@ -597,11 +717,12 @@ func (idx *TestIndex) spanUpdated(span *Span) {
 
 	// Only tests and their real ancestors shape scoped views, and only the
 	// views rooted at the span or its ancestors. This must run before the
-	// index below forgets or replaces the span's previous ancestry. The
-	// reverse index may be stale while a structural rebuild is pending, but
-	// marking that rebuild cleared the whole memo anyway.
+	// index below records the span's new structure, or forgets or replaces
+	// its previous ancestry. The index may be stale while a structural
+	// rebuild is pending, but marking that rebuild cleared the whole memo
+	// anyway.
 	if hasNodeMetadata || known || node != nil || len(idx.testsByAncestor[span.ID]) > 0 {
-		idx.invalidateScopedViews(span)
+		idx.updateScopedViews(span, known, hasNodeMetadata)
 	}
 
 	if hasNodeMetadata {
@@ -630,7 +751,8 @@ func (idx *TestIndex) spanUpdated(span *Span) {
 	if !hasNodeMetadata || !idx.globalIncluded[span.ID] {
 		// Non-test updates that do not affect a test's containment/parentage and
 		// updates to boundary-contained tests leave the global cached view alone.
-		// Their scoped views were already invalidated above, by ancestry.
+		// Their scoped views were already brought up to date above
+		// (updateScopedViews).
 		return
 	}
 
@@ -640,7 +762,9 @@ func (idx *TestIndex) spanUpdated(span *Span) {
 	}
 
 	kind, name, fullName, suiteName, ok := testNodeMetadata(span)
-	if !ok || node.Kind != kind || node.Name != name || node.FullName != fullName || node.suiteName != suiteName {
+	// Sorting also reads the start time, so a change to it is structural too.
+	if !ok || node.Kind != kind || node.Name != name || node.FullName != fullName ||
+		node.suiteName != suiteName || !node.start.Equal(span.StartTime) {
 		idx.markStructureDirty()
 		return
 	}
@@ -747,6 +871,7 @@ func (idx *TestIndex) indexTestAncestors(testID SpanID, span *Span) {
 		}
 	}
 	delete(idx.ancestorIDsByTest, testID)
+	defer idx.forgetUntrackedStructure(previous)
 	if span == nil {
 		return
 	}
@@ -757,6 +882,24 @@ func (idx *TestIndex) indexTestAncestors(testID SpanID, span *Span) {
 		}
 		idx.testsByAncestor[parent.ID][testID] = struct{}{}
 		idx.ancestorIDsByTest[testID] = append(idx.ancestorIDsByTest[testID], parent.ID)
+	}
+}
+
+// forgetUntrackedStructure drops the signatures of former ancestors left with
+// no test beneath them. Their updates no longer reach spanUpdated, so a
+// signature kept for one would go stale, and rememberSpanStructure would
+// never refresh it should a test be indexed beneath it again: a later change
+// back to the recorded state would then look like no change at all. Known
+// tests keep theirs; their own updates keep it current.
+func (idx *TestIndex) forgetUntrackedStructure(formerAncestors []SpanID) {
+	for _, id := range formerAncestors {
+		if len(idx.testsByAncestor[id]) > 0 {
+			continue
+		}
+		if _, known := idx.knownTestSpans[id]; known {
+			continue
+		}
+		delete(idx.spanStructure, id)
 	}
 }
 
@@ -939,37 +1082,18 @@ func (idx *TestIndex) applyAggregateUpdates() {
 		idx.rebuildStructure()
 		return
 	}
+	// Each refresh costs the node's depth: summing a suite's children instead
+	// would cost the size of the suite, for every status change beneath it.
 	for spanID := range idx.dirtySpans {
 		node := idx.nodesBySpan[spanID]
 		if node == nil {
 			continue
 		}
-		idx.updateNodeAggregate(node)
+		idx.cachedView.refreshAggregates(node)
 	}
 	clear(idx.dirtySpans)
 	idx.aggregateDirty = false
 	idx.builtVersion = idx.version
-
-	idx.cachedView.Counts = TestCounts{}
-	for _, root := range idx.cachedView.Roots {
-		idx.cachedView.Counts = idx.cachedView.Counts.add(root.Counts)
-	}
-}
-
-func (idx *TestIndex) updateNodeAggregate(node *TestNode) {
-	node.SelfCategory = node.Span.TestCategory()
-	// Recompute from the children upward rather than propagating a self-count
-	// delta: a node's self-count depends on its children (only leaves count,
-	// plus the failing-parent guard), so an ancestor's own contribution can
-	// change when a descendant's counts change.
-	for current := node; current != nil; current = current.Parent {
-		counts := TestCounts{}
-		for _, child := range current.Children {
-			counts = counts.add(child.Counts)
-		}
-		current.Counts = counts.add(current.SelfCounts())
-		current.Category = aggregateTestCategory(current.Kind, current.SelfCategory, current.Counts)
-	}
 }
 
 // testMayRollUp follows the same root-relative containment as spanMayRollUp,

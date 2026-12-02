@@ -744,11 +744,12 @@ func TestViewForSpanMemoizedPerFrame(t *testing.T) {
 		t.Fatal("unrelated span updates must not invalidate scoped views")
 	}
 
-	// A status-only update to a contained test changes the view's aggregates.
+	// A status-only update to a contained test changes the view's aggregates,
+	// in place.
 	db.ImportSnapshots([]SpanSnapshot{
 		testSnapshot(3, "case-b", testID(1), TestStatusSuccess),
 	})
-	if updated := db.TestViewForSpan(root); updated == fresh || updated.Counts.Failing != 0 || updated.Counts.Passing != 2 {
+	if updated := db.TestViewForSpan(root); updated.Counts.Failing != 0 || updated.Counts.Passing != 2 {
 		t.Fatalf("status update must refresh the scoped view, got %+v", updated.Counts)
 	}
 }
@@ -772,9 +773,13 @@ func renderTestViewForComparison(view *TestView) string {
 	var walk func([]*TestNode, int)
 	walk = func(nodes []*TestNode, depth int) {
 		for _, node := range nodes {
-			fmt.Fprintf(&out, "%s%s kind=%d name=%q full=%q self=%s category=%s counts=%+v\n",
+			var rep SpanID
+			if node.RepresentativeSpan != nil {
+				rep = node.RepresentativeSpan.ID
+			}
+			fmt.Fprintf(&out, "%s%s kind=%d name=%q full=%q self=%s category=%s counts=%+v rep=%s\n",
 				strings.Repeat("  ", depth), node.ID, node.Kind, node.Name, node.FullName,
-				node.SelfCategory, node.Category, node.Counts)
+				node.SelfCategory, node.Category, node.Counts, rep)
 			walk(node.Children, depth+1)
 		}
 	}
@@ -785,10 +790,20 @@ func renderTestViewForComparison(view *TestView) string {
 // TestViewForSpanMatchesFullScan drives random structural, metadata and status
 // updates -- including late parents (placeholders), reparenting and
 // containment flags -- and checks every span's memoized, reverse-indexed
-// scoped view against a full scan after each one.
+// scoped view against a full scan and a fresh build after each one. The
+// status mode settles a random structure first, then mostly changes statuses,
+// so memoized views go through long runs of in-place refreshes.
 func TestViewForSpanMatchesFullScan(t *testing.T) {
+	for _, mode := range []string{"mixed", "status"} {
+		t.Run(mode, func(t *testing.T) {
+			testViewForSpanMatchesFullScan(t, mode == "status")
+		})
+	}
+}
+
+func testViewForSpanMatchesFullScan(t *testing.T, statusHeavy bool) {
 	const spans = 24
-	for seed := range int64(20) {
+	for seed := range int64(50) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			db := NewDB()
@@ -804,7 +819,11 @@ func TestViewForSpanMatchesFullScan(t *testing.T) {
 			for step := range 300 {
 				i := 1 + rng.Intn(spans)
 				snap := &snapshots[i]
-				switch rng.Intn(9) {
+				op := rng.Intn(10)
+				if statusHeavy && step >= 50 && rng.Intn(10) != 0 {
+					op = 5 + rng.Intn(3)
+				}
+				switch op {
 				case 0:
 					if snap.TestCaseName == "" {
 						snap.TestCaseName = fmt.Sprintf("case-%d", i)
@@ -843,16 +862,31 @@ func TestViewForSpanMatchesFullScan(t *testing.T) {
 						snap.EndTime = snap.StartTime.Add(time.Second)
 					}
 				case 8:
-					snap.Name = fmt.Sprintf("span-%d-%d", i, step)
+					// Shared names leave start times to decide the order.
+					snap.Name = fmt.Sprintf("name-%d", rng.Intn(3))
+				case 9:
+					// Sorting reads start times; keep the span's running state.
+					shift := time.Duration(rng.Intn(5)-2) * time.Second
+					snap.StartTime = snap.StartTime.Add(shift)
+					snap.EndTime = snap.EndTime.Add(shift)
 				}
 				db.ImportSnapshots([]SpanSnapshot{*snap})
+				if got, want := renderTestViewForComparison(db.TestView()), renderTestViewForComparison(bruteForceTestViewForSpan(db, nil)); got != want {
+					t.Fatalf("step %d: global view diverged from full scan\ngot:\n%s\nwant:\n%s", step, got, want)
+				}
 				for id, span := range db.Spans.Map {
 					got := renderTestViewForComparison(db.TestViewForSpan(span))
 					want := renderTestViewForComparison(bruteForceTestViewForSpan(db, span))
 					if got != want {
 						t.Fatalf("step %d: scoped view for %s diverged from full scan\ngot:\n%s\nwant:\n%s", step, id, got, want)
 					}
+					if fresh := renderTestViewForComparison(db.testIndex.buildViewForSpan(span)); got != fresh {
+						t.Fatalf("step %d: scoped view for %s diverged from a fresh build\ngot:\n%s\nwant:\n%s", step, id, got, fresh)
+					}
 				}
+			}
+			if statusHeavy && db.testIndex.scopedRefreshCount == 0 {
+				t.Fatal("status updates never took the in-place path")
 			}
 		})
 	}
@@ -997,21 +1031,108 @@ func TestViewForSpanInvalidatesOnlyAffectedRoots(t *testing.T) {
 		t.Fatal("a test status update rebuilt an unrelated sibling item's view")
 	}
 	newA := db.TestViewForSpan(itemA)
-	if newA == viewA {
-		t.Fatal("the updated test's own item kept its stale view")
-	}
 	if newA.Counts != (TestCounts{Passing: 1, Running: 1}) || newA.FindSuiteByName("pkg").Category != TestCategoryRunning {
 		t.Fatalf("stale item aggregates: %+v", newA.Counts)
 	}
 	newHost := db.TestViewForSpan(host)
-	if newHost == hostView {
-		t.Fatal("the common ancestor kept its stale view")
-	}
 	if newHost.Counts != (TestCounts{Passing: 5, Running: 1}) {
 		t.Fatalf("stale host aggregates: %+v", newHost.Counts)
 	}
 	if testView := db.TestViewForSpan(db.Spans.Map[running.ID]); testView.Counts != (TestCounts{Running: 1}) {
 		t.Fatalf("stale view rooted at the test itself: %+v", testView.Counts)
+	}
+	// A status-only update is refreshed in place rather than rebuilt: the
+	// host's view spans every test.
+	if newA != viewA || newHost != hostView {
+		t.Fatal("a status-only update rebuilt its ancestors' views")
+	}
+	assertScopedViewsFresh(t, db)
+}
+
+// assertScopedViewsFresh checks every span's memoized scoped view against one
+// built from scratch.
+func assertScopedViewsFresh(t *testing.T, db *DB) {
+	t.Helper()
+	for id, span := range db.Spans.Map {
+		got := renderTestViewForComparison(db.TestViewForSpan(span))
+		want := renderTestViewForComparison(db.testIndex.buildViewForSpan(span))
+		if got != want {
+			t.Fatalf("scoped view for %s diverged from a fresh build\ngot:\n%s\nwant:\n%s", id, got, want)
+		}
+	}
+}
+
+func TestViewForSpanRefreshesStatusInPlace(t *testing.T) {
+	// Tool-owned tests never reach the global view, whose own structural
+	// rebuilds would otherwise clear the memo before the scoped checks run.
+	for _, toolOwned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tool=%t", toolOwned), func(t *testing.T) {
+			testViewForSpanRefreshesStatusInPlace(t, toolOwned)
+		})
+	}
+}
+
+func testViewForSpanRefreshesStatusInPlace(t *testing.T, toolOwned bool) {
+	db := NewDB()
+	host := checkSnapshot(1, "host", SpanID{}, "host")
+	if toolOwned {
+		host = toolCallSnapshot(1, 0, "test")
+	}
+	item := checkSnapshot(2, "item", host.ID, "host/item")
+	parent := testSnapshot(3, "TestParent", item.ID, TestStatusSuccess)
+	parent.TestSuiteName = "pkg"
+	childA := testSnapshot(4, "TestParent/a", parent.ID, TestStatusSuccess)
+	childA.TestSuiteName = "pkg"
+	childB := testSnapshot(5, "TestParent/b", parent.ID, TestStatusSuccess)
+	childB.TestSuiteName = "pkg"
+	orphan := testSnapshot(6, "TestOrphan", item.ID, TestStatusSuccess)
+	orphan.TestSuiteName = "pkg"
+	db.ImportSnapshots([]SpanSnapshot{host, item, parent, childA, childB, orphan})
+	hostSpan := db.Spans.Map[host.ID]
+	hostView := db.TestViewForSpan(hostSpan)
+	assertScopedViewsFresh(t, db)
+	refreshes := db.testIndex.scopedRefreshCount
+
+	steps := []func(){
+		// A failed parent counts only while no subtest accounts for the
+		// failure (SelfCounts), so these change its counts through its
+		// children as well as its own status.
+		func() { parent.TestStatus = TestStatusFailure },
+		func() { childA.TestStatus = TestStatusFailure },
+		func() { childA.TestStatus = TestStatusSuccess },
+		func() { childB.TestStatus = TestStatusSkipped },
+		func() { parent.TestStatus = TestStatusSuccess },
+		func() { orphan.TestStatus = TestStatusInProgress; orphan.EndTime = time.Time{} },
+		func() { orphan.Status.Code = codes.Error; orphan.TestStatus = TestStatusUnset },
+		func() { orphan.EndTime = orphan.StartTime.Add(time.Second) },
+	}
+	for i, step := range steps {
+		step()
+		db.ImportSnapshots([]SpanSnapshot{parent, childA, childB, orphan})
+		if db.TestViewForSpan(hostSpan) != hostView {
+			t.Fatalf("step %d: a status-only update rebuilt the host's view", i)
+		}
+		assertScopedViewsFresh(t, db)
+	}
+	if db.testIndex.scopedRefreshCount == refreshes {
+		t.Fatal("status updates never took the in-place path")
+	}
+
+	// Anything sorting or grouping reads still rebuilds.
+	for i, step := range []func(){
+		func() { childA.Name = "TestParent/z" },
+		func() { childB.StartTime = time.Unix(0, 0) },
+		func() { orphan.TestSuiteName = "other" },
+		func() { orphan.TestCaseName = "TestRenamed" },
+		func() { orphan.TestCaseName, orphan.TestSuiteName = "", "orphan-suite" },
+	} {
+		step()
+		db.ImportSnapshots([]SpanSnapshot{childA, childB, orphan})
+		if db.TestViewForSpan(hostSpan) == hostView {
+			t.Fatalf("rebuild step %d: a metadata or ordering change kept the host's view", i)
+		}
+		hostView = db.TestViewForSpan(hostSpan)
+		assertScopedViewsFresh(t, db)
 	}
 }
 
@@ -1124,6 +1245,34 @@ func TestViewForSpanInvalidatesOnContainmentChanges(t *testing.T) {
 	}
 }
 
+// A span that loses its last test stops receiving index updates, so a flag
+// change it makes meanwhile must not be measured, once a test is beneath it
+// again, against the signature recorded before.
+func TestViewForSpanTracksAncestorFlagsAcrossUntracking(t *testing.T) {
+	db := NewDB()
+	tool := toolCallSnapshot(1, 0, "test")
+	item := checkSnapshot(2, "item", tool.ID, "item")
+	wrapper := checkSnapshot(3, "wrapper", item.ID, "")
+	other := checkSnapshot(4, "other", item.ID, "")
+	test := testSnapshot(5, "test", wrapper.ID, TestStatusSuccess)
+	db.ImportSnapshots([]SpanSnapshot{tool, item, wrapper, other, test})
+	itemSpan := db.Spans.Map[item.ID]
+	steps := []func() SpanSnapshot{
+		func() SpanSnapshot { test.ParentID = other.ID; return test },
+		func() SpanSnapshot { wrapper.Boundary = true; return wrapper },
+		func() SpanSnapshot { test.ParentID = wrapper.ID; return test },
+		func() SpanSnapshot { wrapper.Boundary = false; return wrapper },
+	}
+	for i, step := range steps {
+		assertScopedViewsFresh(t, db)
+		db.ImportSnapshots([]SpanSnapshot{step()})
+		assertScopedViewsFresh(t, db)
+		if i == len(steps)-1 && db.TestViewForSpan(itemSpan).Counts.Total() != 1 {
+			t.Fatal("the test was lost from its item after its wrapper's barrier was removed")
+		}
+	}
+}
+
 // BenchmarkTestViewForSpanLiveCollection is a Cloud render frame during a
 // live collection check: one test's status changes, then the page asks for
 // the scoped view of every item and (as Cloud does) of the host. The items
@@ -1149,11 +1298,15 @@ func BenchmarkTestViewForSpanLiveCollection(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
+				// A running test is a running span too: its activity reaches
+				// the item and host, which see updates of their own.
 				snap := &cases[i%items][(i/items)%tests]
 				if snap.TestStatus == TestStatusInProgress {
 					snap.TestStatus = TestStatusSuccess
+					snap.EndTime = snap.StartTime.Add(time.Second)
 				} else {
 					snap.TestStatus = TestStatusInProgress
+					snap.EndTime = time.Time{}
 				}
 				db.ImportSnapshots([]SpanSnapshot{*snap})
 				render()
