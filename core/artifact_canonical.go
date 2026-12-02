@@ -42,7 +42,7 @@ func (a *Artifact) LocalPath() []string {
 			Field:          node.Name,
 			CollectionItem: node.CollectionDimension != nil,
 			ModuleRoot: node.Parent == nil ||
-				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && len(node.Path()) == 1,
+				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && node.pathLen() == 1,
 		}
 		route = append(route, step)
 		if step.CollectionItem || step.ModuleRoot {
@@ -52,13 +52,14 @@ func (a *Artifact) LocalPath() []string {
 	slices.Reverse(route)
 	path := flattening.LocalFieldPath(route)
 
-	for _, nodePath := range [][]string{a.Node.CLIPath(), a.Node.CommandCLIPath()} {
+	cliPath, commandPath := a.Node.cliPaths()
+	for _, nodePath := range [][]string{cliPath, commandPath} {
 		if len(nodePath) > 0 && len(nodePath) < len(a.Path) && slices.Equal(nodePath, a.Path[:len(nodePath)]) {
 			path = append(path, a.Path[len(nodePath):]...)
 			break
 		}
 	}
-	if len(a.Node.CommandCLIPath()) == 0 && slices.Equal(a.Path, []string{"stale"}) {
+	if len(commandPath) == 0 && slices.Equal(a.Path, []string{"stale"}) {
 		path = append(path, "stale")
 	}
 	return path

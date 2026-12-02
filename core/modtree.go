@@ -37,17 +37,32 @@ type ModTreeNode struct {
 	LegacyBatchKeys []string
 }
 
+// Path is the names of the nodes from the root's children down to this one,
+// without the collection items, which have no name of their own in it.
 func (node *ModTreeNode) Path() ModTreePath {
-	if node.Parent == nil {
+	n := node.pathLen()
+	if n == 0 {
 		return nil
 	}
-	if node.CollectionDimension != nil {
-		return node.Parent.Path()
+	path := make(ModTreePath, n)
+	for ; node.Parent != nil; node = node.Parent {
+		if node.CollectionDimension == nil {
+			n--
+			path[n] = node.Name
+		}
 	}
-	var path ModTreePath
-	path = append(path, node.Parent.Path()...)
-	path = append(path, node.Name)
 	return path
+}
+
+// pathLen is len(node.Path()), without making the path.
+func (node *ModTreeNode) pathLen() int {
+	n := 0
+	for ; node.Parent != nil; node = node.Parent {
+		if node.CollectionDimension == nil {
+			n++
+		}
+	}
+	return n
 }
 
 func NewModTree(ctx context.Context, mod dagql.ObjectResult[*Module]) (*ModTreeNode, error) {
@@ -417,6 +432,17 @@ func (node *ModTreeNode) CLIPath() []string {
 // CommandCLIPath is the node's command path in current CLI spelling.
 func (node *ModTreeNode) CommandCLIPath() []string {
 	return node.CommandPath().CliCase(LatestNamer)
+}
+
+// cliPaths are CLIPath and CommandCLIPath from one pass over the path: the
+// command path is the path without its module, in the same spelling.
+func (node *ModTreeNode) cliPaths() (cli, command []string) {
+	path := node.Path()
+	cli = path.CliCase(LatestNamer)
+	if node.inWorkspaceMain() && len(path) > 0 {
+		return cli, cli[1:]
+	}
+	return cli, cli
 }
 
 func (node *ModTreeNode) PathString() string {
