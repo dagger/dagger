@@ -192,6 +192,55 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return nil, (*GitReleaser).Release(&parent, ctx, sourceRepo, sourceTag, destRemote, destTag, sourcePath, callback, githubToken, dryRun)
+		case "ReleaseTree":
+			var parent GitReleaser
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var tree *core.Directory
+			if inputArgs["tree"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["tree"]), &tree)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg tree", err))
+				}
+			}
+			var destRemote string
+			if inputArgs["destRemote"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["destRemote"]), &destRemote)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg destRemote", err))
+				}
+			}
+			var destTag string
+			if inputArgs["destTag"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["destTag"]), &destTag)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg destTag", err))
+				}
+			}
+			var message string
+			if inputArgs["message"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["message"]), &message)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg message", err))
+				}
+			}
+			var githubToken *core.Secret
+			if inputArgs["githubToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["githubToken"]), &githubToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg githubToken", err))
+				}
+			}
+			var dryRun bool
+			if inputArgs["dryRun"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["dryRun"]), &dryRun)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dryRun", err))
+				}
+			}
+			return nil, (*GitReleaser).ReleaseTree(&parent, ctx, tree, destRemote, destTag, message, githubToken, dryRun)
 		case "":
 			var parent GitReleaser
 			err = json.Unmarshal(parentJSON, &parent)

@@ -20,7 +20,6 @@ type Container = core.Container
 type ContainerWithEnvVariableOpts = core.ContainerWithEnvVariableOpts
 type Directory = core.Directory
 type DirectoryFilterOpts = core.DirectoryFilterOpts
-type GitRepository = core.GitRepository
 type ID = core.ID
 type Node = core.Node
 type Secret = core.Secret

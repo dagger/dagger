@@ -150,6 +150,7 @@ func (r *Release) Publish( //nolint:gocyclo
 	cargoRegistryIndex string, // +optional
 	goSdkDestRemote string, // +optional
 	phpSdkDestRemote string, // +optional
+	phpClientsCoreDestRemote string, // +optional
 
 	awsAccessKeyID *dagger.Secret, // +optional
 	awsSecretAccessKey *dagger.Secret, // +optional
@@ -273,12 +274,12 @@ func (r *Release) Publish( //nolint:gocyclo
 		report.Artifacts = append(report.Artifacts, artifact)
 	}
 
-	// The Go and PHP SDKs release from release's own repository. Publish runs
-	// on the engine .github/actions/call pins, and an engine without "core:
-	// give a module served from a module's tree its contextual git" resolves
-	// their default source repository, in a module release serves from its
-	// tree, to a checkout without the remote's branches and tags (Go) or to
-	// nothing (PHP). Drop this once the pinned engine includes that change.
+	// The Go SDK releases from release's own repository. Publish runs on the
+	// engine .github/actions/call pins, and an engine without "core: give a
+	// module served from a module's tree its contextual git" resolves its
+	// default source repository, in a module release serves from its tree, to
+	// a checkout without the remote's branches and tags. Drop this once the
+	// pinned engine includes that change.
 	sdkSourceRepo := r.Workspace.Git().Head().AsRepository()
 	components := []struct {
 		name    string
@@ -440,13 +441,13 @@ func (r *Release) Publish( //nolint:gocyclo
 			dev:  true,
 			release: func(ctx context.Context) error {
 				return phpclientdev.New(r.Workspace).Release(ctx, tag, phpclientdev.PhpClientDevReleaseOpts{
-					SourceRepo:  sdkSourceRepo,
-					GitHubToken: githubToken,
-					Dest:        phpSdkDestRemote,
+					GitHubToken:     githubToken,
+					Dest:            phpSdkDestRemote,
+					ClientsCoreDest: phpClientsCoreDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return phpclientdev.New(r.Workspace).ReleaseDryRun(ctx, phpclientdev.PhpClientDevReleaseDryRunOpts{SourceRepo: sdkSourceRepo})
+				return phpclientdev.New(r.Workspace).ReleaseDryRun(ctx)
 			},
 		},
 		{
