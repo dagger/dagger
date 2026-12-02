@@ -19,6 +19,8 @@ import (
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/util/gitutil"
+	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 )
 
 // ErrNoGitContext reports that a checkout has no git repository at all: no
@@ -352,8 +354,16 @@ func MaterializeGitCheckoutPack(ctx context.Context, pack *engineutil.GitCheckou
 // uncommitted changes (tracked modifications plus untracked files) to a
 // canonical HEAD checkout and recreates lightweight markers for omitted
 // untracked nested repositories. The result keeps HEAD's canonical .git and a
-// dirty working tree suitable for LocalGitRepository.uncommitted.
+// dirty working tree suitable for LocalGitRepository.uncommitted. With nothing
+// uncommitted it is tree itself.
 func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[*Directory], pack *engineutil.GitUncommittedPack) (inst dagql.ObjectResult[*Directory], rerr error) {
+	if pack.PatchPath == "" && len(pack.NestedRepositories) == 0 {
+		return tree, nil
+	}
+	contentDigest, err := gitUncommittedDigest(ctx, tree, pack)
+	if err != nil {
+		return inst, err
+	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -439,7 +449,33 @@ func MaterializeGitUncommittedPack(ctx context.Context, tree dagql.ObjectResult[
 		_ = dir.OnRelease(context.WithoutCancel(ctx))
 		return inst, err
 	}
-	return inst, nil
+	return inst.WithContentDigest(ctx, contentDigest)
+}
+
+// gitUncommittedDigest identifies a checkout with uncommitted changes by what
+// it is made of, HEAD's checkout and what pack applies to it, without hashing
+// its files. Each session reads the changes again; reading the same ones, it
+// then reads the same checkout as the sessions before it, and finds what they
+// computed from it.
+func gitUncommittedDigest(ctx context.Context, tree dagql.ObjectResult[*Directory], pack *engineutil.GitUncommittedPack) (_ digest.Digest, rerr error) {
+	treeDigest, err := tree.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", fmt.Errorf("canonical checkout digest: %w", err)
+	}
+	var patchDigest digest.Digest
+	if pack.PatchPath != "" {
+		patch, err := os.Open(pack.PatchPath)
+		if err != nil {
+			return "", fmt.Errorf("open uncommitted patch: %w", err)
+		}
+		defer func() { rerr = errors.Join(rerr, patch.Close()) }()
+		patchDigest, err = digest.FromReader(patch)
+		if err != nil {
+			return "", fmt.Errorf("hash uncommitted patch: %w", err)
+		}
+	}
+	inputs := []string{"gitUncommitted", treeDigest.String(), pack.HeadSHA, patchDigest.String()}
+	return hashutil.HashStrings(append(inputs, pack.NestedRepositories...)...), nil
 }
 
 func reconstructGitDir(ctx context.Context, root string, pack *engineutil.GitCheckoutPack, originURL string) error {
