@@ -34,9 +34,14 @@ type commandEngine struct {
 	// connected again; see engineSessionOpts.detachable.
 	reconnectable bool
 
+	// open opens a session; nil is openEngineSession. Tests replace it.
+	open func(context.Context, client.Params, engineSessionOpts) (*engineSession, error)
+
 	mu sync.Mutex
 	// sess is the open session; nil while disconnected.
 	sess *engineSession
+	// endSess ends the context sess was opened with, once it has closed.
+	endSess context.CancelCauseFunc
 	// fixed is the session the command runs in when it did not open it (an
 	// open session, see takeOpenSession), which it must not close.
 	fixed *client.Client
@@ -79,6 +84,9 @@ func (e *commandEngine) Reconnectable() bool {
 	return e.reconnectable && e.fixed == nil
 }
 
+// errSessionClosed ends the context of a session the command closed.
+var errSessionClosed = errors.New("engine session closed")
+
 // Connect connects a session unless one is open, returning its client. ctx
 // bounds the connection; the session itself belongs to the command.
 func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
@@ -90,18 +98,39 @@ func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
 	if e.sess != nil {
 		return e.sess.Client, nil
 	}
-	// Connect under the command's span, whoever asks, but give up when the
-	// asker does.
-	connectCtx, cancel := context.WithCancelCause(e.ctx)
-	defer cancel(nil)
-	stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
-	defer stop()
-	sess, err := openEngineSession(connectCtx, e.params, engineSessionOpts{detachable: e.reconnectable})
+	open := e.open
+	if open == nil {
+		open = openEngineSession
+	}
+	// Connect under the command's span, whoever asks. The context the session
+	// is opened with lives as long as the session: its host services (git
+	// credentials and SSH, tunnels, terminals, ...) keep it and run their
+	// work under it, so it must not end with the connection attempt. The
+	// asker bounds only the attempt.
+	sessCtx, endSess := context.WithCancelCause(e.ctx)
+	stop := context.AfterFunc(ctx, func() { endSess(context.Cause(ctx)) })
+	sess, err := open(sessCtx, e.params, engineSessionOpts{detachable: e.reconnectable})
+	if !stop() && err == nil {
+		// The asker gave up just as the session came up, ending the
+		// session's context with it: the session is of no use.
+		Frontend.SetClient(nil)
+		err = errors.Join(context.Cause(ctx), sess.close(e.ctx, nil))
+	}
 	if err != nil {
+		endSess(err)
 		return nil, err
 	}
 	e.sess = sess
+	e.endSess = endSess
 	return sess.Client, nil
+}
+
+// closeSession closes the open session, then ends its context.
+func (e *commandEngine) closeSession(endCommand func()) error {
+	sess, endSess := e.sess, e.endSess
+	e.sess, e.endSess = nil, nil
+	defer endSess(errSessionClosed)
+	return sess.close(e.ctx, endCommand)
 }
 
 // Disconnect closes the open session, if any, while the command goes on.
@@ -114,11 +143,9 @@ func (e *commandEngine) Disconnect() error {
 	if e.sess == nil {
 		return nil
 	}
-	sess := e.sess
-	e.sess = nil
 	// Nothing may reach the closed session through the frontend.
 	Frontend.SetClient(nil)
-	return sess.close(e.ctx, nil)
+	return e.closeSession(nil)
 }
 
 // close ends the command's connection for good, ending the command with
@@ -133,9 +160,7 @@ func (e *commandEngine) close(endCommand func()) error {
 		endCommand()
 		return nil
 	}
-	sess := e.sess
-	e.sess = nil
-	return sess.close(e.ctx, endCommand)
+	return e.closeSession(endCommand)
 }
 
 // UpdateLLMConfig replaces the open session's LLM routing configuration, and
