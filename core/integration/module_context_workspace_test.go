@@ -192,3 +192,69 @@ func (ModuleSuite) TestContextGitOfWorkspaceCommit(ctx context.Context, t *testc
 	require.Equal(t, headID, editedID, "an uncommitted edit leaves the ref alone")
 	require.Contains(t, failure, headSHA)
 }
+
+// Planning the checks of HEAD's workspace, as a comparison does for a side,
+// leaves a check of the checkout to run on the checkout, even one whose module
+// reads the changed file only through a dependency's +defaultPath.
+func (ModuleSuite) TestContextSidePlanChangesNoRun(ctx context.Context, t *testctx.T) {
+	for _, closed := range []bool{false, true} {
+		name := "a side planned in the run's session"
+		if closed {
+			name = "a side planned in an earlier session"
+		}
+		t.Run(name, func(ctx context.Context, t *testctx.T) {
+			workdir, commit := contextReader(ctx, t, `type Reader {
+  pub report: Void @check { raise dep.value }
+}
+`)
+			commit(map[string]string{
+				"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`,
+				"dep/dagger.json":    `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`,
+				"dep/main.dang": `type Dep {
+  let dir: Directory!
+
+  new(dir: Directory! @defaultPath(path: "/data")) {
+    self.dir = dir
+    self
+  }
+
+  pub value: String! { dir.file("x").contents }
+}
+`,
+				"data/x": "HEAD's data",
+			})
+			edit := func() {
+				require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+			}
+			// A session reads a file it has read once: edit before the run's
+			// session reads anything.
+			if !closed {
+				edit()
+			}
+			c := connect(ctx, t, dagger.WithWorkdir(workdir))
+			headID, err := core.NewQuery(c).CurrentWorkspace().Git().Head().AsWorkspace().ID(ctx)
+			require.NoError(t, err)
+			side, err := testutil.QueryWithClient[struct {
+				Node struct {
+					Artifacts struct {
+						One struct {
+							Value struct{ ID string }
+						}
+					}
+				}
+			}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["reader/report"]) { one { value { ... on Check { id } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": headID}})
+			require.NoError(t, err)
+			require.NotEmpty(t, side.Node.Artifacts.One.Value.ID)
+			if closed {
+				require.NoError(t, c.Close())
+				edit()
+				c = connect(ctx, t, dagger.WithWorkdir(workdir))
+			}
+
+			_, failure := plannedReport(ctx, t, c, core.NewQuery(c).CurrentWorkspace())
+			require.Contains(t, failure, "the checkout's data")
+		})
+	}
+}
