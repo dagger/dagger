@@ -33,18 +33,10 @@ import (
 )
 
 // A module that encodes the official release process of the Dagger Engine
-type Release struct {
-	// The files the *TargetVersion generators read and regenerate. Every field
-	// here is part of the identity of every check of this module, so it holds
-	// nothing else.
-	VersionFiles *dagger.Directory // +private
-}
-
-func New(ws *dagger.Workspace) *Release {
-	return &Release{VersionFiles: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
-		Include: versionFiles(),
-	})}
-}
+//
+// It holds no files: every field of the module is part of the identity of every
+// check of it, so each function takes what it reads as an argument of its own.
+type Release struct{}
 
 type ReleaseReport struct {
 	Ref     string
@@ -481,7 +473,7 @@ func (r *Release) Publish( //nolint:gocyclo
 					if mavenCentralToken == nil {
 						return errors.New("the Java SDK snapshot needs --maven-central-token")
 					}
-					target, err := r.targetVersion(ctx)
+					target, err := targetVersion(ctx, ws.Directory("/", dagger.WorkspaceDirectoryOpts{Include: []string{versionFile}}))
 					if err != nil {
 						return err
 					}

@@ -32,8 +32,8 @@ func helmChart(source *dagger.Directory) *dagger.Container {
 		WithWorkdir("/dagger-helm")
 }
 
-func (r *Release) helmSetVersion(ctx context.Context, version string) (*dagger.File, error) {
-	chartYaml, err := r.VersionFiles.File(helmChartFile).Contents(ctx)
+func helmSetVersion(ctx context.Context, source *dagger.Directory, version string) (*dagger.File, error) {
+	chartYaml, err := source.File(helmChartFile).Contents(ctx)
 	if err != nil {
 		return nil, err
 	}
