@@ -972,16 +972,24 @@ func (s *workspaceSchema) workspaceReadPathExists(
 	resolvedPath string,
 ) (bool, error) {
 	rp := path.Clean(filepath.ToSlash(resolvedPath))
+	if exists, decided, err := workspaceOverlayDeltaExists(ctx, ws, rp); decided {
+		return exists, err
+	}
+	return s.workspaceBasePathExists(ctx, ws, rp)
+}
+
+// workspaceOverlayDeltaExists answers for a resolved path whose existence a
+// host workspace's edits decide; where they don't, the host decides.
+func workspaceOverlayDeltaExists(ctx context.Context, ws *core.Workspace, rp string) (exists, decided bool, _ error) {
+	delta, ok := ws.OverlayDeltaRoot()
+	if !ok {
+		return false, false, nil
+	}
 	// The delta contains created paths and parents of edited children. A
 	// touched path (or its descendants) is authoritative even when absent:
 	// deleting it must not expose the old host path again.
-	if delta, ok := ws.OverlayDeltaRoot(); ok {
-		_, exists, err := core.StatFSExists(ctx, &core.DirectoryStatFS{Dir: delta}, rp)
-		if err != nil || exists || ws.OverlayPathTouched(rp) {
-			return exists, err
-		}
-	}
-	return s.workspaceBasePathExists(ctx, ws, rp)
+	_, exists, err := core.StatFSExists(ctx, &core.DirectoryStatFS{Dir: delta}, rp)
+	return exists, err != nil || exists || ws.OverlayPathTouched(rp), err
 }
 
 // workspaceBasePathExists excludes host overlay edits: a path created only
@@ -4712,6 +4720,9 @@ func (s *workspaceSchema) findUp(
 		curDir = "."
 	}
 
+	// A copy's edits are in the engine, read as the caller, not as the host's
+	// owner.
+	editsCtx := ctx
 	var statFS core.StatFS
 	pathForStat := func(candidate string) (string, error) {
 		return candidate, nil
@@ -4762,6 +4773,9 @@ func (s *workspaceSchema) findUp(
 				// The mount shadows whatever the source holds here.
 				return false, nil
 			}
+		}
+		if exists, decided, err := workspaceOverlayDeltaExists(editsCtx, ws, candidate); decided {
+			return exists, err
 		}
 		statPath, err := pathForStat(candidate)
 		if err != nil {
