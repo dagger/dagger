@@ -491,6 +491,8 @@ type listedArtifact struct {
 	Coordinates                []struct{ Dimension, Key string }
 	Path                       []string
 	DimensionKeys              []struct{ Dimension, Key string }
+	// Reason says why a check is listed, when it is listed for a change.
+	Reason string `json:"-"`
 }
 
 // fullPath is the full path in the artifact's type key. URI is a projection,
