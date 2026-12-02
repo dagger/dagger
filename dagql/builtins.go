@@ -115,12 +115,7 @@ func (d DynamicArrayOutput) NthValue(i int, call *ResultCall) (AnyResult, error)
 	if call == nil {
 		return nil, fmt.Errorf("index %d from %T without call frame", i, d)
 	}
-	elemCall := call.clone()
-	elemCall.Nth = int64(i)
-	if elemCall.Type != nil {
-		elemCall.Type = elemCall.Type.Elem
-	}
-	return newDetachedResult(elemCall, t), nil
+	return detachedListItem(call, i, t), nil
 }
 
 func (DynamicArrayOutput) valueEnumerable() {}
@@ -389,10 +384,5 @@ func (d DynamicArrayInput) NthValue(i int, call *ResultCall) (AnyResult, error) 
 	if call == nil {
 		return nil, fmt.Errorf("index %d from %T without call frame", i, d)
 	}
-	elemCall := call.clone()
-	elemCall.Nth = int64(i)
-	if elemCall.Type != nil {
-		elemCall.Type = elemCall.Type.Elem
-	}
-	return newDetachedResult(elemCall, t), nil
+	return detachedListItem(call, i, t), nil
 }
