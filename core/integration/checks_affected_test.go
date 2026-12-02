@@ -1,0 +1,913 @@
+package core
+
+// These tests cover `dagger check` with --uncommitted, --since and --changed,
+// which list or run only the checks a change affects. The workspace is a Git
+// repository of Dang modules, each with a check that reads a part of it.
+//
+// See also:
+// - checks_test.go: discovering and running checks.
+// - recipe_differences_test.go: the engine call that says where two checks
+//   part.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/require"
+)
+
+type ChecksAffectedSuite struct{}
+
+func TestChecksAffected(t *testing.T) {
+	testctx.New(t, Middleware()...).RunTests(ChecksAffectedSuite{})
+}
+
+// affectedModule is a module with one check, which reads the files of the
+// workspace under dir. Its fields are the settings it can be given.
+func affectedModule(typeName, check, dir, file string, fields ...string) (string, string) {
+	toml := "name = \"" + strings.ToLower(typeName) + "\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n"
+	source := fmt.Sprintf(`type %s {
+%s  pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!%s"])
+  """Checks the files of %s."""
+  pub %s: Void @check { source.file("%s/%s").contents; null }
+}`, typeName, strings.Join(fields, ""), dir, dir, check, dir, file)
+	return toml, source
+}
+
+// affectedWorkspace is a committed Git repository on the branch main, whose
+// modules app and docs each have a check that reads one directory:
+// verifyApp reads src and verifyDocs reads docs.
+func affectedWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	appToml, appSource := affectedModule("App", "verifyApp", "src", "a.txt", "  pub greeting: String! = \"hello\"\n")
+	docsToml, docsSource := affectedModule("Docs", "verifyDocs", "docs", "readme.md")
+	return gitRepoBase(t, c).
+		// The CLI is the client of the session, as it is when it is run by hand.
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithNewFile(".gitignore", "*.log\n").
+		WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+`).
+		WithNewFile("app/dagger-module.toml", appToml).
+		WithNewFile("app/main.dang", appSource).
+		WithNewFile("docs-module/dagger-module.toml", docsToml).
+		WithNewFile("docs-module/main.dang", docsSource).
+		WithNewFile("src/a.txt", "a").
+		WithNewFile("src/b.txt", "b").
+		WithNewFile("docs/readme.md", "docs").
+		WithNewFile("README.md", "readme").
+		WithExec([]string{"git", "branch", "-M", "main"}).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "base"})
+}
+
+// affectedList runs `dagger check -l` with the flags and returns what it wrote
+// to its standard output (the listing) and its standard error (the lines about
+// the change).
+func affectedList(ctx context.Context, t *testctx.T, ctr *core.Container, flags ...string) (string, string) {
+	t.Helper()
+	run := ctr.With(daggerNonNestedExec(append([]string{"check", "-l"}, flags...)...))
+	stdout, err := run.Stdout(ctx)
+	require.NoError(t, err)
+	stderr, err := run.Stderr(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check -l %s\n%s\n%s", strings.Join(flags, " "), stderr, stdout)
+	return stdout, stderr
+}
+
+// A check is affected when what it reads changed, and the reason names it.
+func (ChecksAffectedSuite) TestUncommitted(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := affectedWorkspace(t, c)
+
+	t.Run("an edit one check reads", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base.WithNewFile("src/a.txt", "changed"), "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `src/a.txt`")
+		require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+		require.Contains(t, info, "Git ignores")
+	})
+
+	t.Run("a file that was removed", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base.WithoutFile("src/b.txt"), "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `src/b.txt`")
+	})
+
+	t.Run("a directory that was removed", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base.WithoutDirectory("docs"), "--uncommitted")
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+		require.Contains(t, out, "depends on `docs/`")
+		require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+	})
+
+	t.Run("a file that no check reads", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base.WithNewFile("README.md", "changed"), "--uncommitted")
+		require.NotContains(t, out, "verify")
+		require.Contains(t, info, "0 of 2 checks are affected by 1 changed file")
+	})
+
+	t.Run("a module's code", func(ctx context.Context, t *testctx.T) {
+		_, source := affectedModule("App", "verifyApp", "src", "b.txt", "  pub greeting: String! = \"hello\"\n")
+		out, _ := affectedList(ctx, t, base.WithNewFile("app/main.dang", source), "--uncommitted")
+		require.Regexp(t, "module `app` changed in `app/main.dang`.*verifyApp", out)
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("a module that gains an argument", func(ctx context.Context, t *testctx.T) {
+		// What differs in the calls to a module whose code changed is the
+		// consequence of that change: the reason is the module and nothing else.
+		_, source := affectedModule("App", "verifyApp", "src", "a.txt",
+			"  pub greeting: String! = \"hello\"\n", "  pub extra: String! = \"more\"\n")
+		out, _ := affectedList(ctx, t, base.WithNewFile("app/main.dang", source), "--uncommitted")
+		require.Regexp(t, "module `app` changed in `app/main.dang`.*verifyApp", out)
+		require.NotContains(t, out, "verifyDocs")
+		for _, unwanted := range []string{";", "extra", "now takes", "declaredClients", "something that changed"} {
+			require.NotContains(t, out, unwanted)
+		}
+	})
+
+	t.Run("a module's settings", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base.WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "goodbye"
+
+[modules.docs]
+source = "./docs-module"
+`), "--uncommitted")
+		require.Regexp(t, "settings of module `app` in `dagger.toml`.*verifyApp", out)
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("no changes", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base, "--uncommitted")
+		require.Empty(t, strings.TrimSpace(out))
+		require.Contains(t, info, "No uncommitted changes.")
+	})
+
+	t.Run("a checkout with no commit", func(ctx context.Context, t *testctx.T) {
+		// There is no head to compare the edits with: the command says so, and not
+		// what the engine says of the ref it cannot make.
+		unborn := gitRepoBase(t, c).
+			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+			With(nonNestedDevEngine(c)).
+			WithNewFile("dagger.toml", "[modules]\n")
+		out, err := unborn.With(daggerNonNestedExecFail("check", "-l", "--uncommitted")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "--uncommitted needs a commit to compare with, and this checkout has none yet")
+	})
+
+	t.Run("a changed submodule", func(ctx context.Context, t *testctx.T) {
+		// The engine reads a checkout without what changed inside a submodule, and
+		// says that nothing did: the command says that it cannot read the changes,
+		// from the root of the checkout and from a directory of it.
+		submodule := base.WithExec([]string{"sh", "-ec", `git config --global protocol.file.allow always
+git init -q -b main /sub
+echo needed > /sub/needed.txt
+git -C /sub add -A
+git -C /sub commit -q -m sub
+git submodule --quiet add /sub vendor/sub
+git add -A
+git commit -q -m submodule
+echo changed >> vendor/sub/needed.txt`})
+		for _, tc := range []struct{ flag, dir string }{
+			{"--uncommitted", "/work"},
+			{"--uncommitted", "/work/src"},
+			{"--since=main", "/work"},
+		} {
+			out, err := submodule.WithWorkdir(tc.dir).With(daggerNonNestedExecFail("check", "-l", tc.flag)).CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, `cannot read the changes of a submodule: changed submodule at "vendor/sub"; name paths with --changed`, tc.flag+" in "+tc.dir)
+		}
+	})
+
+	t.Run("a file Git ignores", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base.WithNewFile("src/debug.log", "noise"), "--uncommitted")
+		require.Empty(t, strings.TrimSpace(out))
+		require.Contains(t, info, "No uncommitted changes.")
+	})
+
+	t.Run("a new check", func(ctx context.Context, t *testctx.T) {
+		toml, source := affectedModule("Extra", "verifyExtra", "src", "b.txt")
+		out, info := affectedList(ctx, t, base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.extra]
+source = "./extra"
+`).
+			WithNewFile("extra/dagger-module.toml", toml).
+			WithNewFile("extra/main.dang", source), "--uncommitted")
+		require.Regexp(t, "new check.*verifyExtra", out)
+		require.Contains(t, info, "checks are affected by 3 changed files")
+	})
+
+	t.Run("a check by the name of another, added by the change", func(ctx context.Context, t *testctx.T) {
+		// The shortest address of verifyApp is its name while no other check has
+		// it, and a longer one after the change adds a check by that name. It is
+		// the same check, and its address is no part of what says so.
+		toml, source := affectedModule("Other", "verifyApp", "src", "b.txt")
+		out, info := affectedList(ctx, t, base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.other]
+source = "./other"
+`).
+			WithNewFile("other/dagger-module.toml", toml).
+			WithNewFile("other/main.dang", source), "--uncommitted")
+		require.Contains(t, info, "1 of 3 checks are affected by 3 changed files")
+		require.Equal(t, 1, strings.Count(out, "new check"))
+		require.NotContains(t, out, "module `app`")
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("a check that moves to another module under the same short name", func(ctx context.Context, t *testctx.T) {
+		// verifyApp is in app before the change and in docs after it. Its short
+		// address is the same on both sides, and it is not the same check.
+		appToml, appSource := affectedModule("App", "verifyAppRenamed", "src", "a.txt", "  pub greeting: String! = \"hello\"\n")
+		_, docsSource := affectedModule("Docs", "verifyApp", "docs", "readme.md")
+		out, info := affectedList(ctx, t, base.
+			WithNewFile("app/dagger-module.toml", appToml).
+			WithNewFile("app/main.dang", appSource).
+			WithNewFile("docs-module/main.dang", docsSource), "--uncommitted")
+		require.Contains(t, info, "2 of 2 checks are affected")
+		require.Equal(t, 2, strings.Count(out, "new check"), "each check of a module it was not in before is new")
+	})
+
+	t.Run("staleness checks that the config turns on", func(ctx context.Context, t *testctx.T) {
+		// Each side is planned with the policy of its own config: the base, which
+		// leaves out the checks of generators, must not get them from the edit.
+		toml := func(generated string) string {
+			return generated + `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.gen]
+source = "./gen"
+`
+		}
+		committed := base.
+			WithNewFile("dagger.toml", toml("check-generated = false\n\n")).
+			WithNewFile("gen/dagger-module.toml", "name = \"gen\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("gen/main.dang", `type Gen {
+  """Generates nothing."""
+  pub clean(ws: Workspace!): Changeset! @generate { ws.changes(ws) }
+}`).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "gen"})
+		out, info := affectedList(ctx, t, committed.WithNewFile("dagger.toml", toml("")), "--uncommitted")
+		require.Contains(t, out, "new check")
+		require.Contains(t, out, "stale")
+		require.NotContains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.Contains(t, info, "1 changed file")
+	})
+
+	t.Run("a config added below the workspace's root", func(ctx context.Context, t *testctx.T) {
+		// From sub/, the workspace is the nearest config's. The edited side must
+		// select the one the edit adds, not the committed one at the root, or the
+		// check that has the same address in both is taken for the same.
+		committed := base.
+			WithNewFile("sub/keep.txt", "keep").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "sub"})
+		edited := committed.
+			WithNewFile("sub/dagger.toml", `[modules.app]
+source = "../app"
+settings.greeting = "hi"
+`).
+			WithWorkdir("/work/sub")
+		out, _ := affectedList(ctx, t, edited, "--uncommitted")
+		// The only check of this workspace is listed without its name: the link
+		// of a check that nothing else is called like is `dag+check://`. Its
+		// description is the one of verifyApp.
+		require.Contains(t, out, "Checks the files of src.")
+		require.NotContains(t, out, "Checks the files of docs.")
+		require.Contains(t, out, "sub/dagger.toml")
+	})
+
+	t.Run("a file a check reads", func(ctx context.Context, t *testctx.T) {
+		// A File says its name and not where it was read from: the reason finds
+		// the changed file that goes by it.
+		committed := base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.proxy]
+source = "./proxy"
+`).
+			WithNewFile("proxy/dagger-module.toml", "name = \"proxy\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("proxy/main.dang", `type Proxy {
+  pub conf: File! @defaultPath(path: "/conf/nginx.conf")
+  pub verifyProxy: Void @check { conf.contents; null }
+}`).
+			WithNewFile("conf/nginx.conf", "listen 80").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "proxy"})
+		out, _ := affectedList(ctx, t, committed.WithNewFile("conf/nginx.conf", "listen 8080"), "--uncommitted")
+		require.Contains(t, out, "verifyProxy")
+		require.Contains(t, out, "depends on `conf/nginx.conf`")
+		require.NotContains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("a check that cannot be built before the change", func(ctx context.Context, t *testctx.T) {
+		// The module's constructor needs a file the committed workspace lacks.
+		committed := base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.fragile]
+source = "./fragile"
+`).
+			WithNewFile("fragile/dagger-module.toml", "name = \"fragile\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("fragile/main.dang", `type Fragile {
+  pub config: File! @defaultPath(path: "/fragile.cfg")
+  pub verifyFragile: Void @check { config.contents; null }
+}`).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "fragile"})
+		out, _ := affectedList(ctx, t, committed.WithNewFile("fragile.cfg", "on"), "--uncommitted")
+		require.Regexp(t, "it could not be loaded before the change.*verifyFragile", out)
+		require.NotContains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("a base that cannot be planned", func(ctx context.Context, t *testctx.T) {
+		// The committed config does not parse; the working copy's does.
+		broken := base.
+			WithNewFile("dagger.toml", "[modules\n").
+			WithExec([]string{"git", "commit", "-am", "broken"})
+		fixed := broken.WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+`)
+		run := fixed.With(daggerNonNestedExec("check", "-l", "--uncommitted"))
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		info, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		// Every check is selected, and says so in a few words.
+		require.Regexp(t, "the base could not be planned.*verifyApp", out)
+		require.Regexp(t, "the base could not be planned.*verifyDocs", out)
+		require.Contains(t, info, "2 of 2 checks are affected by 1 changed file")
+		// The error is said once, not once for each check.
+		require.Equal(t, 1, strings.Count(info, "The base could not be planned, so every check is selected:"))
+		require.NotContains(t, out, "parse")
+	})
+
+	t.Run("run only what is affected", func(ctx context.Context, t *testctx.T) {
+		out, err := base.WithNewFile("src/a.txt", "changed").
+			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `verify-app.*OK`, out)
+		require.NotContains(t, out, "verify-docs")
+		require.Contains(t, out, "1 of 2 checks are affected by 1 changed file")
+	})
+
+	t.Run("what the change removes is said when no check is affected", func(ctx context.Context, t *testctx.T) {
+		// The check that is left is the same, so nothing is run; the other is gone
+		// with its module, and the command says so as a listing does.
+		edited := base.WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+`)
+		out, err := edited.With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "No checks are affected by 1 changed file.")
+		require.Contains(t, out, "The change removes 1 check")
+	})
+
+	t.Run("a name that matches nothing fails with no change too", func(ctx context.Context, t *testctx.T) {
+		// A clean checkout has no change to compare, and the selection is still
+		// wrong: the command fails as a plain `dagger check missing-check` does.
+		out, err := base.With(daggerNonNestedExecFail("check", "missing-check", "--uncommitted")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `no checks matched pattern "missing-check"`)
+		require.NotContains(t, out, "No uncommitted changes.")
+
+		out, err = base.With(daggerNonNestedExec("check", "--check=verify-app", "--uncommitted")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "No uncommitted changes.")
+	})
+
+	t.Run("a name narrows the checks", func(ctx context.Context, t *testctx.T) {
+		edited := base.WithNewFile("src/a.txt", "changed").WithNewFile("docs/readme.md", "changed")
+		out, _ := affectedList(ctx, t, edited, "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, out, "verifyDocs")
+
+		out, _ = affectedList(ctx, t, edited, "--uncommitted", "--check=verify-app")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+
+		out, _ = affectedList(ctx, t, edited, "--uncommitted", "--skip=dag://app/verify-app")
+		require.NotContains(t, out, "verifyApp")
+		require.Contains(t, out, "verifyDocs")
+	})
+
+	t.Run("from a subdirectory", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base.WithNewFile("src/a.txt", "changed").WithWorkdir("/work/src"), "--uncommitted")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `src/a.txt`")
+	})
+
+	t.Run("the same selection every time", func(ctx context.Context, t *testctx.T) {
+		edited := base.WithNewFile("src/a.txt", "changed")
+		var first string
+		for i := range 3 {
+			// Each run is a session of its own, as each CI run is.
+			out, _ := affectedList(ctx, t, edited.WithEnvVariable("RUN", fmt.Sprint(i)), "--uncommitted")
+			if i == 0 {
+				first = out
+				require.Contains(t, out, "verifyApp")
+				continue
+			}
+			require.Equal(t, first, out)
+		}
+	})
+}
+
+// --since compares the merge base of a revision and HEAD with HEAD and what is
+// not committed.
+func (ChecksAffectedSuite) TestSince(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	feature := affectedWorkspace(t, c).
+		WithExec([]string{"git", "checkout", "-b", "feature"}).
+		WithNewFile("docs/readme.md", "changed").
+		WithExec([]string{"git", "commit", "-am", "docs"})
+
+	t.Run("committed changes", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, feature, "--since=main")
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+		require.Contains(t, out, "depends on `docs/readme.md`")
+		require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+	})
+
+	t.Run("with what is not committed", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, feature.WithNewFile("src/b.txt", "changed"), "--since=main")
+		require.Contains(t, out, "verifyDocs")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, info, "2 of 2 checks are affected by 2 changed files")
+	})
+
+	t.Run("from the merge base", func(ctx context.Context, t *testctx.T) {
+		// main moves on: what changed there is not this branch's change.
+		moved := feature.
+			WithExec([]string{"git", "checkout", "main"}).
+			WithNewFile("src/a.txt", "main moved").
+			WithExec([]string{"git", "commit", "-am", "main moved"}).
+			WithExec([]string{"git", "checkout", "feature"})
+		out, _ := affectedList(ctx, t, moved, "--since=main")
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+	})
+
+	t.Run("no changes", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, feature, "--since=HEAD")
+		require.Empty(t, strings.TrimSpace(out))
+		require.Contains(t, info, "No changes since HEAD.")
+	})
+
+	t.Run("a revision that is not there", func(ctx context.Context, t *testctx.T) {
+		out, err := feature.With(daggerNonNestedExecFail("check", "-l", "--since=nowhere")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"nowhere" is not a commit, branch or tag of this repository`)
+	})
+}
+
+// A workspace that is a Git ref is not a checkout on the host: the engine finds
+// the merge base and the committed changes. This is what a pull request on a
+// hosted checkout asks.
+func (ChecksAffectedSuite) TestSinceGitRefWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	feature := affectedWorkspace(t, c).
+		WithExec([]string{"git", "checkout", "-b", "feature"}).
+		WithNewFile("docs/readme.md", "changed").
+		WithExec([]string{"git", "commit", "-am", "docs"})
+	remote := workspaceSelectionRemoteRepo(ctx, t, c, makeGitDir(c, feature.Directory("/work"), "feature"))
+	// The caller is nowhere near the workspace.
+	caller := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithWorkdir("/caller")
+	list := func(flags ...string) *core.Container {
+		args := append([]string{"-W", remote + "#feature", "check", "-l"}, flags...)
+		return caller.With(daggerNonNestedExec(args...))
+	}
+
+	t.Run("a branch ahead of main", func(ctx context.Context, t *testctx.T) {
+		run := list("--since=main")
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		info, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <git ref> check -l --since=main\n%s\n%s", info, out)
+		// What reads the changed file is selected, and says which. A module that
+		// did not change is the same at both commits, though each is a commit of
+		// a URL.
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+		require.Contains(t, out, "depends on `docs/readme.md`")
+		require.NotContains(t, out, "module `docs` changed", "the module did not change")
+		require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+		require.NotContains(t, info, "Git ignores", "a workspace given by a URL has no checkout whose ignored files could matter")
+	})
+
+	t.Run("a path named in a workspace given by a URL", func(ctx context.Context, t *testctx.T) {
+		// The two copies are of the tree with no URL, as for --since: a module
+		// that is not changed is the same in both.
+		out, err := list("--changed", "docs/readme.md").Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <git ref> check -l --changed docs/readme.md\n%s", out)
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+		require.Contains(t, out, "depends on `docs/readme.md`")
+	})
+
+	t.Run("absolute links and descriptions", func(ctx context.Context, t *testctx.T) {
+		// A listing shows each affected check as any listing does, in the form
+		// the flags ask for.
+		out, err := list("--since=main", "--absolute").Stdout(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger -W <git ref> check -l --since=main --absolute\n%s", out)
+		require.Contains(t, out, "verifyDocs")
+		require.Regexp(t, `@[0-9a-f]{7,}`, out, "an absolute link carries the commit")
+		require.Contains(t, out, "Checks the files of docs.")
+		require.Contains(t, out, "depends on `docs/readme.md`")
+	})
+
+	t.Run("no changes", func(ctx context.Context, t *testctx.T) {
+		info, err := list("--since=feature").Stderr(ctx)
+		require.NoError(t, err)
+		require.Contains(t, info, "No changes since feature.")
+	})
+
+	t.Run("a revision that is not there", func(ctx context.Context, t *testctx.T) {
+		out, err := caller.
+			With(daggerNonNestedExecFail("-W", remote+"#feature", "check", "-l", "--since=nowhere")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"nowhere" is not a commit, branch or tag of this repository`)
+	})
+}
+
+// The engine reads the changes of a checkout by packing it, and the pack
+// carries no shallow boundary, so the changes of a shallow clone cannot be read.
+// The command says that, and --changed, which reads no Git, works there.
+func (ChecksAffectedSuite) TestShallowClone(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	shallow := affectedWorkspace(t, c).
+		WithNewFile("README.md", "second").
+		WithExec([]string{"git", "commit", "-a", "-m", "second"}).
+		WithExec([]string{"git", "clone", "-q", "--depth", "1", "file:///work", "/shallow"}).
+		WithWorkdir("/shallow").
+		WithNewFile("src/a.txt", "changed")
+	for _, tc := range []struct{ flag, name string }{
+		{"--uncommitted", "--uncommitted"},
+		{"--since=HEAD", "--since"},
+	} {
+		out, err := shallow.With(daggerNonNestedExecFail("check", "-l", tc.flag)).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, tc.name+" cannot read the changes: this is a shallow clone; run `git fetch --unshallow`, or name paths with --changed", tc.flag)
+	}
+	out, _ := affectedList(ctx, t, shallow, "--changed", "src/a.txt")
+	require.Contains(t, out, "verifyApp")
+	require.NotContains(t, out, "verifyDocs")
+}
+
+// With scale-out a check's object is made on a cloud engine, so a change has
+// nothing to compare: the command says so, whichever way scale-out was asked for.
+func (ChecksAffectedSuite) TestScaleOutIsRefused(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := affectedWorkspace(t, c).WithNewFile("src/a.txt", "changed")
+	for _, flag := range []string{"--uncommitted", "--since=main", "--changed=src/a.txt"} {
+		out, err := base.With(daggerNonNestedExecFail("check", "-l", "--scale-out", flag)).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, strings.SplitN(flag, "=", 2)[0]+" cannot be used with scale-out", flag)
+	}
+	out, err := base.WithEnvVariable("_EXPERIMENTAL_DAGGER_CHECKS_SCALE_OUT", "1").
+		With(daggerNonNestedExecFail("check", "-l", "--uncommitted")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "--uncommitted cannot be used with scale-out", "the environment turns it on as the flag does")
+}
+
+// --changed asks what would be affected if the paths changed: the checks of the
+// workspace as it is are compared with those of a copy without them.
+func (ChecksAffectedSuite) TestChanged(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := affectedWorkspace(t, c)
+
+	t.Run("the whole workspace", func(ctx context.Context, t *testctx.T) {
+		// Every check is a check of the workspace it is in.
+		out, info := affectedList(ctx, t, base, "--changed", ".")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `./`")
+		require.Contains(t, info, "2 of 2 checks are affected by 1 named path")
+	})
+
+	t.Run("a check that takes the workspace", func(ctx context.Context, t *testctx.T) {
+		// The workspaces of the two sides are made by other calls than each
+		// other. The reason says that the check takes the workspace, not which
+		// calls made it.
+		whole := base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.whole]
+source = "./whole"
+`).
+			WithNewFile("whole/dagger-module.toml", "name = \"whole\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("whole/main.dang", `type Whole {
+  """Reads the workspace it is given."""
+  pub verifyWhole(ws: Workspace!): Void @check { ws.file("README.md").contents; null }
+}`).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "whole"})
+		out, _ := affectedList(ctx, t, whole, "--changed", "docs")
+		require.Contains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `docs/`")
+		require.Contains(t, out, "verifyWhole")
+		require.Contains(t, out, "takes the whole workspace")
+		require.NotContains(t, out, "verifyApp")
+		require.NotContains(t, out, "instead of")
+	})
+
+	t.Run("a name the engine reads as a pattern", func(ctx context.Context, t *testctx.T) {
+		// A path with such a character would be read as a pattern: for src/[id].tsx
+		// nothing would be removed, and the check would come out the same.
+		withPattern := base.
+			WithNewFile("src/[id].tsx", "page").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "page"})
+		out, err := withPattern.With(daggerNonNestedExecFail("check", "-l", "--changed", "src/[id].tsx")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "name the directory it is in instead")
+		require.NotContains(t, out, "verifyApp")
+
+		// From inside a directory of such a name, the path is the same.
+		inside := withPattern.
+			WithNewFile("src/[id]/page.tsx", "page").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "inside"}).
+			WithWorkdir("/work/src/[id]")
+		out, err = inside.With(daggerNonNestedExecFail("check", "-l", "--changed", "page.tsx")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "name the directory it is in instead")
+
+		// Its directory names it.
+		out, _ = affectedList(ctx, t, withPattern, "--changed", "src")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, out, "depends on `src/`")
+	})
+
+	t.Run("a file", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base, "--changed", "src/a.txt")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.Contains(t, out, "depends on `src/a.txt`")
+		require.Contains(t, info, "1 of 2 checks are affected by 1 named path")
+		require.NotContains(t, info, "Git ignores")
+	})
+
+	t.Run("a directory", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base, "--changed", "docs")
+		require.Contains(t, out, "verifyDocs")
+		require.NotContains(t, out, "verifyApp")
+	})
+
+	t.Run("two paths", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base, "--changed", "src/a.txt", "--changed", "docs/readme.md")
+		require.Contains(t, out, "verifyApp")
+		require.Contains(t, out, "verifyDocs")
+	})
+
+	t.Run("a path no check reads", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base, "--changed", "README.md")
+		require.NotContains(t, out, "verify")
+		require.Contains(t, info, "0 of 2 checks are affected by 1 named path")
+	})
+
+	t.Run("a path the workspace cannot load without", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, base, "--changed", "dagger.toml")
+		require.Regexp(t, `verifyApp.*depends on `+"`dagger.toml`", out)
+		require.Regexp(t, `verifyDocs.*depends on `+"`dagger.toml`", out)
+		require.Contains(t, info, "2 of 2 checks are affected by 1 named path")
+	})
+
+	t.Run("relative to the current directory", func(ctx context.Context, t *testctx.T) {
+		out, _ := affectedList(ctx, t, base.WithWorkdir("/work/src"), "--changed", "a.txt")
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+	})
+
+	t.Run("a path that is not there", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerNonNestedExecFail("check", "-l", "--changed", "src/missing.txt")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "src/missing.txt")
+		require.Contains(t, out, "no such file or directory")
+	})
+
+	t.Run("run only what is affected", func(ctx context.Context, t *testctx.T) {
+		out, err := base.
+			With(daggerNonNestedExec("--progress=report", "check", "--changed", "docs")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `verify-docs.*OK`, out)
+		require.NotContains(t, out, "verify-app")
+	})
+}
+
+// heldWorkspace is the workspace of affectedWorkspace with modules whose
+// constructors are given the Workspace and keep what they read from it, as the
+// modules of a repository do: reader keeps the markdown files, and site's pages,
+// a collection, each keep its pages. whole's check takes the workspace itself.
+func heldWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	module := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.reader]
+source = "./reader"
+
+[modules.whole]
+source = "./whole"
+
+[modules.site]
+source = "./site"
+`).
+		WithNewFile("reader/dagger-module.toml", module("reader")).
+		WithNewFile("reader/main.dang", `type Reader {
+  pub inputs: Directory!
+  new(ws: Workspace!) {
+    self.inputs = ws.directory("/", include: ["**/*.md"])
+    self
+  }
+  """Reads the markdown files of the workspace."""
+  pub verifyReader: Void @check { inputs.file("README.md").contents; null }
+}`).
+		WithNewFile("whole/dagger-module.toml", module("whole")).
+		WithNewFile("whole/main.dang", `type Whole {
+  """Takes the workspace itself."""
+  pub verifyWhole(ws: Workspace!): Void @check { ws.file("README.md").contents; null }
+}`).
+		WithNewFile("site/dagger-module.toml", module("site")).
+		WithNewFile("site/main.dang", `type Site {
+  pub inputs: Directory!
+  new(ws: Workspace!) {
+    self.inputs = ws.directory("/", include: ["pages/*.md"])
+    self
+  }
+  pages: Pages! { Pages(names: ["a", "b"], inputs: inputs) }
+}
+type Pages @collection {
+  pub names: [String!]! @keys
+  pub inputs: Directory!
+  item(name: String!): Page! @get { Page(name: name, inputs: inputs) }
+}
+type Page {
+  pub name: String!
+  pub inputs: Directory!
+  """Reads a page."""
+  pub verifyPage: Void @check { inputs.file("pages/" + name + ".md").contents; null }
+}`).
+		WithNewFile("pages/a.md", "a").
+		WithNewFile("pages/b.md", "b").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "held"})
+}
+
+// rowOf is the line of a listing that names a check.
+func rowOf(t testing.TB, out, check string) string {
+	t.Helper()
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.Contains(line, check) {
+			return line
+		}
+	}
+	t.Fatalf("no row for %s in:\n%s", check, out)
+	return ""
+}
+
+// A module whose constructor is given the workspace and keeps what it reads is
+// told by what it keeps: the files, not the workspace, which differs for every
+// pair of copies. What takes the workspace itself says so.
+func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	held := heldWorkspace(t, c)
+
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		edit  func(*core.Container) *core.Container
+	}{
+		{"uncommitted", []string{"--uncommitted"}, func(ctr *core.Container) *core.Container {
+			return ctr.WithNewFile("README.md", "edited")
+		}},
+		{"changed", []string{"--changed", "README.md"}, func(ctr *core.Container) *core.Container { return ctr }},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			edited := tc.edit(held)
+			// The second listing is the same, in a session of its own on the same
+			// engine, where what the first made is in the cache.
+			var first string
+			for i := range 2 {
+				out, _ := affectedList(ctx, t, edited, tc.flags...)
+				// What the module kept is what the reason names: the workspace it was
+				// made from is not a second reason.
+				reader := rowOf(t, out, "verifyReader")
+				require.Contains(t, reader, "depends on `README.md`", i)
+				require.NotContains(t, reader, "whole workspace", i)
+				require.Contains(t, rowOf(t, out, "verifyWhole"), "takes the whole workspace", i)
+				require.NotContains(t, out, "verifyApp", i)
+				require.NotContains(t, out, "verifyDocs", i)
+				require.NotContains(t, out, "verifyPage", i)
+				require.NotContains(t, out, "instead of", i)
+				if i == 0 {
+					first = out
+				} else {
+					require.Equal(t, first, out)
+				}
+			}
+		})
+	}
+
+	t.Run("a collection", func(ctx context.Context, t *testctx.T) {
+		// Each page of the collection holds the pages, and the reason names the one
+		// that changed.
+		out, _ := affectedList(ctx, t, held.WithNewFile("pages/a.md", "edited"), "--uncommitted")
+		page := rowOf(t, out, "verifyPage")
+		require.Contains(t, page, "depends on `pages/a.md`")
+		require.NotContains(t, page, "whole workspace")
+		require.NotContains(t, out, "verifyApp")
+		require.NotContains(t, out, "instead of")
+	})
+}
+
+// The three flags each ask for a different change: asking for more than one is
+// a mistake.
+func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := affectedWorkspace(t, c)
+	out, err := base.
+		With(daggerNonNestedExecFail("check", "-l", "--uncommitted", "--since=main", "--changed", "src")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "none of the others can be")
+	require.Contains(t, out, "uncommitted")
+	require.Contains(t, out, "since")
+	require.Contains(t, out, "changed")
+}
