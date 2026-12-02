@@ -45,22 +45,16 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 }
 
 func (r Release) MarshalJSON() ([]byte, error) {
-	var concrete struct {
-		VersionFiles *dagger.Directory
-	}
-	concrete.VersionFiles = r.VersionFiles
+	var concrete struct{}
 	return json.Marshal(&concrete)
 }
 
 func (r *Release) UnmarshalJSON(bs []byte) error {
-	var concrete struct {
-		VersionFiles *dagger.Directory
-	}
+	var concrete struct{}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
 		return err
 	}
-	r.VersionFiles = concrete.VersionFiles
 	return nil
 }
 
@@ -197,20 +191,36 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			fnName = ""
 		}
 		switch fnName {
+		case "":
+			return &Release{}, nil
 		case "DocsTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).DocsTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).DocsTargetVersion(&parent, ctx, source)
 		case "ElixirSdkTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).ElixirSdkTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).ElixirSdkTargetVersion(&parent, ctx, source)
 		case "GetMaintainers":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
@@ -259,14 +269,28 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).HelmTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).HelmTargetVersion(&parent, ctx, source)
 		case "JavaSdkTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).JavaSdkTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).JavaSdkTargetVersion(&parent, ctx, source)
 		case "Notify":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
@@ -315,7 +339,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).PhpSdkTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).PhpSdkTargetVersion(&parent, ctx, source)
 		case "Publish":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
@@ -644,35 +675,42 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).PythonSdkTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).PythonSdkTargetVersion(&parent, ctx, source)
 		case "RustSdkTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).RustSdkTargetVersion(&parent, ctx)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+				}
+			}
+			return (*Release).RustSdkTargetVersion(&parent, ctx, source)
 		case "TypescriptSdkTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*Release).TypescriptSdkTargetVersion(&parent, ctx)
-		case "":
-			var parent Release
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var ws *core.Workspace
-			if inputArgs["ws"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
+			var source *core.Directory
+			if inputArgs["source"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
 				}
 			}
-			return New(ws), nil
+			return (*Release).TypescriptSdkTargetVersion(&parent, ctx, source)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}
