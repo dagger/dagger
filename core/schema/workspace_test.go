@@ -1745,3 +1745,39 @@ func modTreeNode(parts ...string) *core.ModTreeNode {
 	}
 	return parent
 }
+
+func TestSelectsNone(t *testing.T) {
+	// An edit of a file, a removed directory with its file and an added empty one.
+	touched := []string{"app/main.go", "docs/old/", "docs/old/page.md", "added/"}
+	for _, tc := range []struct {
+		include, exclude []string
+		gitignore        bool
+		want             bool
+	}{
+		{include: []string{"sdk/**"}, want: true},
+		{include: []string{"**/*.py"}, want: true},
+		{include: []string{"app/**", "!app/main.go"}, want: true},
+		{exclude: []string{"app", "docs", "added"}, want: true},
+		{exclude: []string{"*", "!sdk"}, want: true},
+		{include: []string{"app"}},
+		{include: []string{"**/*.go"}},
+		{include: []string{"docs/old"}},
+		{include: []string{"added"}},
+		{exclude: []string{"app", "docs"}},
+		{exclude: []string{"*", "!docs"}},
+		{include: []string{"sdk/**"}, gitignore: true, want: true},
+		{gitignore: true},
+	} {
+		got, err := selectsNone(touched, core.CopyFilter{Include: tc.include, Exclude: tc.exclude}, tc.gitignore)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "include %v exclude %v gitignore %v", tc.include, tc.exclude, tc.gitignore)
+	}
+
+	// An edited .gitignore changes what a copy of any file below it selects.
+	got, err := selectsNone([]string{"sdk/.gitignore"}, core.CopyFilter{Include: []string{"app/**"}}, true)
+	require.NoError(t, err)
+	require.False(t, got)
+	got, err = selectsNone([]string{"sdk/.gitignore"}, core.CopyFilter{Include: []string{"app/**"}}, false)
+	require.NoError(t, err)
+	require.True(t, got)
+}
