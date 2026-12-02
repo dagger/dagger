@@ -945,6 +945,223 @@ func BenchmarkTestIndexDescendantStatusUpdates(b *testing.B) {
 	}
 }
 
+func spanIDFor(n uint64) SpanID {
+	var id SpanID
+	binary.BigEndian.PutUint64(id.SpanID[:], n)
+	return id
+}
+
+// collectionCheckTests is a live collection check, as Cloud renders it: a
+// host check with one child check per item, each running its own tests.
+func collectionCheckTests(items, tests int) (*DB, *Span, []*Span, [][]SpanSnapshot) {
+	db := NewDB()
+	host := checkSnapshot(1, "host", SpanID{}, "host")
+	snapshots := []SpanSnapshot{host}
+	cases := make([][]SpanSnapshot, items)
+	for i := range items {
+		item := checkSnapshot(2, fmt.Sprintf("item-%03d", i), host.ID, fmt.Sprintf("host/item-%03d", i))
+		item.ID = spanIDFor(uint64(100 + i))
+		snapshots = append(snapshots, item)
+		for j := range tests {
+			test := testSnapshot(3, fmt.Sprintf("Test%03d", j), item.ID, TestStatusSuccess)
+			test.ID = spanIDFor(uint64(1_000_000 + i*tests + j))
+			test.TestSuiteName = "pkg"
+			cases[i] = append(cases[i], test)
+		}
+		snapshots = append(snapshots, cases[i]...)
+	}
+	db.ImportSnapshots(snapshots)
+	itemSpans := make([]*Span, items)
+	for i := range items {
+		itemSpans[i] = db.Spans.Map[spanIDFor(uint64(100+i))]
+	}
+	return db, db.Spans.Map[host.ID], itemSpans, cases
+}
+
+func TestViewForSpanInvalidatesOnlyAffectedRoots(t *testing.T) {
+	db, host, items, cases := collectionCheckTests(3, 2)
+	itemA, itemB := items[0], items[1]
+	hostView := db.TestViewForSpan(host)
+	viewA := db.TestViewForSpan(itemA)
+	viewB := db.TestViewForSpan(itemB)
+	if hostView.Counts != (TestCounts{Passing: 6}) || viewA.Counts != (TestCounts{Passing: 2}) {
+		t.Fatalf("unexpected initial counts: host=%+v a=%+v", hostView.Counts, viewA.Counts)
+	}
+
+	running := cases[0][1]
+	running.TestStatus = TestStatusInProgress
+	running.EndTime = time.Time{}
+	db.ImportSnapshots([]SpanSnapshot{running})
+
+	if again := db.TestViewForSpan(itemB); again != viewB {
+		t.Fatal("a test status update rebuilt an unrelated sibling item's view")
+	}
+	newA := db.TestViewForSpan(itemA)
+	if newA == viewA {
+		t.Fatal("the updated test's own item kept its stale view")
+	}
+	if newA.Counts != (TestCounts{Passing: 1, Running: 1}) || newA.FindSuiteByName("pkg").Category != TestCategoryRunning {
+		t.Fatalf("stale item aggregates: %+v", newA.Counts)
+	}
+	newHost := db.TestViewForSpan(host)
+	if newHost == hostView {
+		t.Fatal("the common ancestor kept its stale view")
+	}
+	if newHost.Counts != (TestCounts{Passing: 5, Running: 1}) {
+		t.Fatalf("stale host aggregates: %+v", newHost.Counts)
+	}
+	if testView := db.TestViewForSpan(db.Spans.Map[running.ID]); testView.Counts != (TestCounts{Running: 1}) {
+		t.Fatalf("stale view rooted at the test itself: %+v", testView.Counts)
+	}
+}
+
+func TestViewForSpanInvalidatesOldAndNewAncestorsOnReparent(t *testing.T) {
+	db, host, items, cases := collectionCheckTests(3, 2)
+	itemA, itemB, itemC := items[0], items[1], items[2]
+	bridge := checkSnapshot(4, "bridge", itemA.ID, "")
+	moved := cases[0][1]
+	moved.ParentID = bridge.ID
+	db.ImportSnapshots([]SpanSnapshot{bridge, moved})
+	global := db.TestView()
+	hostView := db.TestViewForSpan(host)
+	viewC := db.TestViewForSpan(itemC)
+	if db.TestViewForSpan(itemA).Counts.Total() != 2 || db.TestViewForSpan(itemB).Counts.Total() != 2 {
+		t.Fatal("unexpected initial scope")
+	}
+
+	// Move the bridge (an ordinary ancestor of the test) to another item. The
+	// test's global containment and nearest test parent are unchanged, so the
+	// index does not rebuild: only the ancestry-targeted invalidation keeps
+	// both items' views current.
+	bridge.ParentID = itemB.ID
+	db.ImportSnapshots([]SpanSnapshot{bridge})
+	if db.TestView() != global {
+		t.Fatal("reparenting an ordinary ancestor rebuilt the global view")
+	}
+	if got := db.TestViewForSpan(itemA).Counts.Total(); got != 1 {
+		t.Fatalf("old ancestor kept the moved test: %d tests", got)
+	}
+	if got := db.TestViewForSpan(itemB).Counts.Total(); got != 3 {
+		t.Fatalf("new ancestor missed the moved test: %d tests", got)
+	}
+	if db.TestViewForSpan(itemC) != viewC {
+		t.Fatal("reparenting rebuilt an unrelated item's view")
+	}
+	if got := db.TestViewForSpan(host).Counts.Total(); got != hostView.Counts.Total() {
+		t.Fatalf("the common ancestor's view changed size: %d -> %d", hostView.Counts.Total(), got)
+	}
+
+	// Move the test itself back under the first item directly.
+	moved.ParentID = itemA.ID
+	db.ImportSnapshots([]SpanSnapshot{moved})
+	if a, b := db.TestViewForSpan(itemA).Counts.Total(), db.TestViewForSpan(itemB).Counts.Total(); a != 2 || b != 2 {
+		t.Fatalf("test reparent was not reflected: a=%d b=%d", a, b)
+	}
+	if db.TestViewForSpan(db.Spans.Map[bridge.ID]).HasTests() {
+		t.Fatal("the test's old parent kept it")
+	}
+}
+
+func TestViewForSpanInvalidatesOnContainmentChanges(t *testing.T) {
+	// Tool-owned tests never reach the global view, so containment changes
+	// beneath the tool call never rebuild the index: the memo must notice
+	// them by ancestry alone.
+	db := NewDB()
+	tool := toolCallSnapshot(1, 0, "test")
+	item := checkSnapshot(2, "item", tool.ID, "item")
+	other := checkSnapshot(3, "other", tool.ID, "other")
+	wrapper := checkSnapshot(4, "wrapper", item.ID, "")
+	test := testSnapshot(5, "test", wrapper.ID, TestStatusSuccess)
+	otherTest := testSnapshot(6, "other test", other.ID, TestStatusSuccess)
+	db.ImportSnapshots([]SpanSnapshot{tool, item, other, wrapper, test, otherTest})
+	if db.HasTests() {
+		t.Fatal("tool-owned tests escaped into the global view")
+	}
+	toolSpan, itemSpan := db.Spans.Map[tool.ID], db.Spans.Map[item.ID]
+	wrapperSpan, otherSpan := db.Spans.Map[wrapper.ID], db.Spans.Map[other.ID]
+	otherView := db.TestViewForSpan(otherSpan)
+	if db.TestViewForSpan(toolSpan).Counts.Total() != 2 || !db.TestViewForSpan(itemSpan).HasTests() {
+		t.Fatal("unexpected initial scope")
+	}
+	rebuilds := db.testIndex.structuralRebuildCount
+
+	for _, encapsulate := range []bool{false, true} {
+		if encapsulate {
+			wrapper.Encapsulate = true
+		} else {
+			wrapper.Boundary = true
+		}
+		db.ImportSnapshots([]SpanSnapshot{wrapper})
+		if db.TestViewForSpan(itemSpan).HasTests() || db.TestViewForSpan(toolSpan).Counts.Total() != 1 {
+			t.Fatalf("encapsulate=%t: a new barrier did not contain the test above it", encapsulate)
+		}
+		if !db.TestViewForSpan(wrapperSpan).HasTests() {
+			t.Fatalf("encapsulate=%t: a root's own barrier must not hide its test", encapsulate)
+		}
+		wrapper.Boundary, wrapper.Encapsulate = false, false
+		db.ImportSnapshots([]SpanSnapshot{wrapper})
+		if !db.TestViewForSpan(itemSpan).HasTests() || db.TestViewForSpan(toolSpan).Counts.Total() != 2 {
+			t.Fatalf("encapsulate=%t: removing the barrier did not reveal the test", encapsulate)
+		}
+	}
+
+	// A test discovered beneath an already-memoized root must reach it.
+	emptyView := db.TestViewForSpan(wrapperSpan)
+	late := testSnapshot(7, "late", wrapper.ID, TestStatusFailure)
+	db.ImportSnapshots([]SpanSnapshot{late})
+	if v := db.TestViewForSpan(wrapperSpan); v == emptyView || v.FindCaseByName("late") == nil {
+		t.Fatal("a new test was missing from its memoized parent's view")
+	}
+	if db.TestViewForSpan(toolSpan).Counts != (TestCounts{Passing: 2, Failing: 1}) {
+		t.Fatalf("a new test was missing from its memoized ancestor's view: %+v", db.TestViewForSpan(toolSpan).Counts)
+	}
+
+	if db.TestViewForSpan(otherSpan) != otherView {
+		t.Fatal("changes under one item rebuilt an unrelated item's view")
+	}
+	if db.testIndex.structuralRebuildCount != rebuilds {
+		t.Fatal("expected contained changes to avoid structural rebuilds")
+	}
+}
+
+// BenchmarkTestViewForSpanLiveCollection is a Cloud render frame during a
+// live collection check: one test's status changes, then the page asks for
+// the scoped view of every item and (as Cloud does) of the host. The items
+// case isolates the per-item views from the host's, which spans every test.
+func BenchmarkTestViewForSpanLiveCollection(b *testing.B) {
+	const items, tests = 50, 100
+	for _, withHost := range []bool{false, true} {
+		name := "items"
+		if withHost {
+			name = "items+host"
+		}
+		b.Run(name, func(b *testing.B) {
+			db, host, itemSpans, cases := collectionCheckTests(items, tests)
+			render := func() {
+				for _, item := range itemSpans {
+					db.TestViewForSpan(item)
+				}
+				if withHost {
+					db.TestViewForSpan(host)
+				}
+			}
+			render()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				snap := &cases[i%items][(i/items)%tests]
+				if snap.TestStatus == TestStatusInProgress {
+					snap.TestStatus = TestStatusSuccess
+				} else {
+					snap.TestStatus = TestStatusInProgress
+				}
+				db.ImportSnapshots([]SpanSnapshot{*snap})
+				render()
+			}
+		})
+	}
+}
+
 func TestTestIndexReparentingWithoutGlobalRebuild(t *testing.T) {
 	db := NewDB()
 	left := testSnapshot(1, "left", SpanID{}, TestStatusUnset)

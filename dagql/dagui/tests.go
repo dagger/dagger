@@ -372,22 +372,23 @@ type TestIndex struct {
 	version      uint64
 	builtVersion uint64
 
-	// perSpanViews memoizes ViewForSpan per root for the current index
-	// version and scoped epoch. Render passes read the same roots several
-	// times per frame (claims seeding, row predicates, rollups) and every
-	// check/tool row asks for its own view.
+	// perSpanViews memoizes ViewForSpan per root. Render passes read the same
+	// roots several times per frame (claims seeding, row predicates, rollups)
+	// and every check/tool row asks for its own view.
 	//
-	// scopedEpoch advances on every update that can change some scoped view:
-	// one to a known test span (structure, metadata or status) or to a real
-	// ancestor of one. Scoped view nodes carry aggregate counts and
-	// categories, so status updates must invalidate them too. Updates to
-	// spans unrelated to any test -- the bulk of a live agent session -- leave
-	// the memo intact.
-	perSpanViews    map[SpanID]*TestView
-	perSpanVersion  uint64
-	perSpanEpoch    uint64
-	perSpanMemoInit bool
-	scopedEpoch     uint64
+	// A root's view holds the known tests whose real parent chain (ParentSpan,
+	// placeholders included) reaches it, filtered by the containment flags of
+	// the spans in between, with aggregates computed from those tests'
+	// status. An update to span S can therefore only change the views rooted
+	// at S or at one of its ancestors, so spanUpdated drops just those
+	// entries, along both S's current chain and the chain the ancestry index
+	// last recorded for it, which still names the old ancestors after a
+	// reparent (see invalidateScopedViews). It does so only for updates to a
+	// known test or to a real ancestor of one: updates to spans unrelated to
+	// any test -- the bulk of a live agent session -- leave the memo intact.
+	// Structural changes clear the whole memo (see markStructureDirty);
+	// aggregate-only updates to the global view do not.
+	perSpanViews map[SpanID]*TestView
 
 	initialScanCount       int
 	structuralRebuildCount int
@@ -457,22 +458,58 @@ func (idx *TestIndex) ViewForSpan(root *Span) *TestView {
 	if root == nil {
 		return idx.View()
 	}
+	// Bring the index up to date first: a pending structural rebuild clears
+	// the memo before any view is built from it.
 	idx.View()
 
-	// Serve repeated reads from the memo until an index change or an update
-	// touching a test or one of its ancestors (see scopedEpoch).
-	if !idx.perSpanMemoInit || idx.perSpanVersion != idx.version || idx.perSpanEpoch != idx.scopedEpoch {
-		idx.perSpanViews = make(map[SpanID]*TestView)
-		idx.perSpanVersion = idx.version
-		idx.perSpanEpoch = idx.scopedEpoch
-		idx.perSpanMemoInit = true
-	}
+	// Serve repeated reads from the memo until an update invalidates this
+	// root (see perSpanViews).
 	if view, ok := idx.perSpanViews[root.ID]; ok {
 		return view
 	}
 	view := idx.buildViewForSpan(root)
+	if idx.perSpanViews == nil {
+		idx.perSpanViews = make(map[SpanID]*TestView)
+	}
 	idx.perSpanViews[root.ID] = view
 	return view
+}
+
+// invalidateScopedViews drops the memoized views that can include span or
+// depend on it: the view rooted at span itself and those rooted at its
+// ancestors. Membership and containment both follow the real parent chain
+// (testsByAncestor, testMayRollUp), so no other root can see span. Links and
+// causes are not followed: they affect a test's status, and propagating that
+// status updates the test span itself, which arrives here in turn.
+//
+// The current ParentSpan chain covers the ancestors span has now. The
+// ancestry index still records the ones it had when last indexed, which
+// differ after a reparent: integrateSpan notifies once before wiring the new
+// parent, but cover the old chain from the index too rather than rely on
+// that ordering.
+func (idx *TestIndex) invalidateScopedViews(span *Span) {
+	if len(idx.perSpanViews) == 0 {
+		return
+	}
+	delete(idx.perSpanViews, span.ID)
+	for parent := span.ParentSpan; parent != nil; parent = parent.ParentSpan {
+		delete(idx.perSpanViews, parent.ID)
+	}
+	indexed, isTest := idx.ancestorIDsByTest[span.ID]
+	if !isTest {
+		// An ordinary ancestor has no entry of its own. Every test beneath it
+		// was indexed with the same chain above it, so any one will do.
+		for testID := range idx.testsByAncestor[span.ID] {
+			chain := idx.ancestorIDsByTest[testID]
+			if i := slices.Index(chain, span.ID); i >= 0 {
+				indexed = chain[i+1:]
+			}
+			break
+		}
+	}
+	for _, id := range indexed {
+		delete(idx.perSpanViews, id)
+	}
 }
 
 // buildViewForSpan builds the view of the tests that roll up to root. Its
@@ -558,11 +595,13 @@ func (idx *TestIndex) spanUpdated(span *Span) {
 	node := idx.nodesBySpan[span.ID]
 	_, known := idx.knownTestSpans[span.ID]
 
-	// Only tests and their real ancestors shape scoped views. The reverse
-	// index may be stale while a structural rebuild is pending, but marking
-	// that rebuild advanced the version, which invalidates the memo anyway.
+	// Only tests and their real ancestors shape scoped views, and only the
+	// views rooted at the span or its ancestors. This must run before the
+	// index below forgets or replaces the span's previous ancestry. The
+	// reverse index may be stale while a structural rebuild is pending, but
+	// marking that rebuild cleared the whole memo anyway.
 	if hasNodeMetadata || known || node != nil || len(idx.testsByAncestor[span.ID]) > 0 {
-		idx.scopedEpoch++
+		idx.invalidateScopedViews(span)
 	}
 
 	if hasNodeMetadata {
@@ -591,7 +630,7 @@ func (idx *TestIndex) spanUpdated(span *Span) {
 	if !hasNodeMetadata || !idx.globalIncluded[span.ID] {
 		// Non-test updates that do not affect a test's containment/parentage and
 		// updates to boundary-contained tests leave the global cached view alone.
-		// Scoped views still invalidate on the DB mutation epoch.
+		// Their scoped views were already invalidated above, by ancestry.
 		return
 	}
 
@@ -732,6 +771,9 @@ func (idx *TestIndex) rememberSpanStructure(span *Span) {
 func (idx *TestIndex) markStructureDirty() {
 	idx.structureDirty = true
 	idx.version++
+	// The rebuild may change any test's containment or parentage, and with
+	// it any scoped view.
+	clear(idx.perSpanViews)
 }
 
 func (idx *TestIndex) markAggregateDirty(spanID SpanID) {
