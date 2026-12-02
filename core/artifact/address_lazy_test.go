@@ -133,3 +133,43 @@ func TestLazyAddressIndexReportsDiscoveryErrors(t *testing.T) {
 	require.ErrorContains(t, err, "collection failed")
 	require.False(t, ok)
 }
+
+// A candidate that one sibling's row rejects discovers that sibling, not every
+// template whose shape could hold a colliding row.
+func TestLazyAddressIndexRejectedCandidateDiscoversOneTemplate(t *testing.T) {
+	ctx := context.Background()
+	c := func(dimension, key string) flattening.Coordinate {
+		return flattening.Coordinate{Dimension: dimension, Key: key}
+	}
+	packages := []string{"cmd/dagger", "core", "dagql"}
+	var discovered []string
+	var all []AddressRow
+	var templates []*AddressTemplate
+	// The target's own template comes last; the others share its collection.
+	for _, name := range []string{"generate", "lint", "vet", "test"} {
+		var rows []AddressRow
+		for _, pkg := range packages {
+			row := AddressRow{Type: "*", Coordinates: []flattening.Coordinate{c(flattening.ModuleDimension, "golang"), c("golang-package", pkg), c(flattening.NameDimension, name)}}
+			rows = append(rows, row)
+			all = append(all, row)
+		}
+		templates = append(templates, &AddressTemplate{
+			Type: "*", Coordinates: []flattening.Coordinate{c(flattening.ModuleDimension, "golang"), c(flattening.NameDimension, name)}, Dimensions: []string{"golang-package"},
+			Discover: func(context.Context) ([]AddressRow, error) {
+				discovered = append(discovered, name)
+				return rows, nil
+			},
+		})
+	}
+	target := AddressRow{Type: "*", Coordinates: []flattening.Coordinate{c(flattening.ModuleDimension, "golang"), c("golang-package", "core"), c(flattening.NameDimension, "test")}}
+	want, wantOK := NewAddressIndex(all, true).Selectors(target)
+	require.True(t, wantOK)
+
+	got, ok, err := NewLazyAddressIndex(nil, templates).PlanSelectors(ctx, target)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, want, got)
+	// The package alone is rejected by the first sibling's row for the same
+	// package: the target's template and that one sibling, not all four.
+	require.Equal(t, []string{"test", "generate"}, discovered)
+}
