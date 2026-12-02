@@ -1125,6 +1125,26 @@ settings.input = "dag://provider:marker"
 } } }`)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{"withNewFile":{"artifacts":{"items":[]}}}}`, out)
+	// A module removed in the session that has listed the workspace's
+	// artifacts is not in what is listed and resolved after.
+	out, err = base.With(daggerQuery(`{ currentWorkspace {
+  before: artifacts { filterUri(uri: "dag://consumer/base") { items { uri } } }
+  withoutModule(name: "consumer") {
+    removed: artifacts { filterUri(uri: "dag://consumer/base") { items { uri } } }
+  }
+} }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"currentWorkspace":{
+  "before":{"filterUri":{"items":[{"uri":"dag://?module=consumer&name=base"}]}},
+  "withoutModule":{"removed":{"filterUri":{"items":[]}}}
+}}`, out)
+	_, err = base.With(daggerQuery(`{ currentWorkspace {
+  before: resolve(value: "dag://provider/base") { container { file(path: "/marker") { contents } } }
+  withoutModule(name: "provider") {
+    after: resolve(value: "dag://provider/base") { container { id } }
+  }
+} }`)).Stdout(ctx)
+	requireErrOut(t, err, "no artifact matches")
 	_, err = base.With(daggerQuery(`{ address(value: "provider/marker") { file { contents } } }`)).Stdout(ctx)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "artifact")
