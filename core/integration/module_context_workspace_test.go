@@ -165,3 +165,30 @@ func (ModuleSuite) TestContextFileOfWorkspaceCopy(ctx context.Context, t *testct
 		})
 	}
 }
+
+// A module of a workspace made from a checkout's commit gets that commit's
+// repository for a +defaultPath git argument.
+func (ModuleSuite) TestContextGitOfWorkspaceCommit(ctx context.Context, t *testctx.T) {
+	workdir, commit := contextReader(ctx, t, `type Reader {
+  pub report(ref: GitRef! @defaultPath(path: "/")): Void @check { raise ref.commitSha }
+}
+`)
+	parentSHA := commit(map[string]string{"other.txt": "parent"})
+	headSHA := commit(map[string]string{"other.txt": "head"})
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+
+	head := core.NewQuery(c).CurrentWorkspace().Git().Head()
+	atHead := head.AsWorkspace()
+	atParent := head.AsRepository().Ref(parentSHA).AsWorkspace()
+
+	headID, failure := plannedReport(ctx, t, c, atHead)
+	require.Contains(t, failure, headSHA)
+
+	parentID, failure := plannedReport(ctx, t, c, atParent)
+	require.Contains(t, failure, parentSHA)
+	require.NotEqual(t, headID, parentID, "another commit")
+
+	editedID, failure := plannedReport(ctx, t, c, atHead.WithNewFile("other.txt", "edited"))
+	require.Equal(t, headID, editedID, "an uncommitted edit leaves the ref alone")
+	require.Contains(t, failure, headSHA)
+}

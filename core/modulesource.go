@@ -2186,34 +2186,38 @@ func (src *ModuleSource) LoadContextGit(
 			return inst, err
 		}
 	}
-	if src.Kind == ModuleSourceKindGit && src.Workspace.Self() != nil {
-		ref, ok := src.Workspace.Self().SourceGitRef()
-		if !ok || ref.Self().Repo.Self() == nil {
-			return inst, fmt.Errorf("git workspace module source has no backing repository")
-		}
-		// A Git workspace deliberately keeps its checkout tree free of .git and
-		// retains the selected GitRef as separate source provenance. Derive a
-		// repository from that exact ref so contextual GitRepository/GitRef
-		// arguments keep the original credentials and service bindings while HEAD
-		// remains pinned to the workspace ref.
-		refID, err := ref.ID()
-		if err != nil {
-			return inst, err
-		}
-		refObj, err := dagql.NewID[*GitRef](refID).Load(ctx, dag)
-		if err != nil {
-			return inst, err
-		}
-		if err := dag.Select(ctx, refObj, &inst, dagql.Selector{
-			Field: "asRepository",
-		}); err != nil {
-			return inst, fmt.Errorf("pin git workspace source repository: %w", err)
-		}
-		return inst, nil
-	}
-
 	if src.Kind == ModuleSourceKindDir && src.DirSrc != nil && src.DirSrc.OriginGit.Self() != nil {
 		return src.DirSrc.OriginGit, nil
+	}
+
+	if ws := src.Workspace.Self(); ws != nil && (src.Kind == ModuleSourceKindGit || src.Kind == ModuleSourceKindDir) {
+		ref, ok := ws.SourceGitRef()
+		switch {
+		case ok && ref.Self().Repo.Self() != nil:
+			// A Git workspace deliberately keeps its checkout tree free of
+			// .git and retains the selected GitRef as separate source
+			// provenance. Derive a repository from that exact ref so
+			// contextual GitRepository/GitRef arguments keep the original
+			// credentials and service bindings while HEAD remains pinned to
+			// the workspace ref. The modules of a checkout's commit load as
+			// Directory sources of such a workspace.
+			refID, err := ref.ID()
+			if err != nil {
+				return inst, err
+			}
+			refObj, err := dagql.NewID[*GitRef](refID).Load(ctx, dag)
+			if err != nil {
+				return inst, err
+			}
+			if err := dag.Select(ctx, refObj, &inst, dagql.Selector{
+				Field: "asRepository",
+			}); err != nil {
+				return inst, fmt.Errorf("pin git workspace source repository: %w", err)
+			}
+			return inst, nil
+		case src.Kind == ModuleSourceKindGit:
+			return inst, fmt.Errorf("git workspace module source has no backing repository")
+		}
 	}
 
 	if src.Kind == ModuleSourceKindGit {
