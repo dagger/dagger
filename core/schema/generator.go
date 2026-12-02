@@ -15,6 +15,7 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 	stale := dagql.NodeFunc("stale", s.stale).Doc("A check that passes when this generator would produce no changes.")
 	stale.Spec.Directives = append(stale.Spec.Directives, &ast.Directive{Name: "check"})
 	dagql.Fields[*core.Generator]{
+		dagql.NodeFunc("__withAddress", s.withAddress).View(AllVersion),
 		dagql.NodeFunc("changeset", s.changeset).DoNotCache("Use the generation function cache policy.").Reevaluate().Doc("Run the generator and return its changes."),
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
@@ -22,10 +23,22 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 		stale,
 	}.Install(srv)
 }
+func (generatorSchema) withAddress(_ context.Context, parent dagql.ObjectResult[*core.Generator], args struct {
+	Address      string
+	StaleAddress string
+}) (*core.Generator, error) {
+	result := parent.Self().Clone()
+	result.Address, result.StaleAddress = args.Address, args.StaleAddress
+	return result, nil
+}
 func (generatorSchema) changeset(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (dagql.ObjectResult[*core.Changeset], error) {
 	var result dagql.ObjectResult[*core.Changeset]
 	if parent.Self().Result.Self() != nil {
 		return parent.Self().Result, nil
+	}
+	if parent.Self().Receiver.Self() != nil {
+		err := parent.Self().RunFunction(ctx, &result)
+		return result, err
 	}
 	inputs, err := artifactInputs(ctx, parent.Self().Artifact, parent.Self().Arguments)
 	if err != nil {
@@ -35,11 +48,7 @@ func (generatorSchema) changeset(ctx context.Context, parent dagql.ObjectResult[
 	return result, err
 }
 func (generatorSchema) stale(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (*core.Check, error) {
-	address, err := parent.Self().Artifact.StaleArtifact().URI(core.ArtifactURIOpts{DimensionKeys: true})
-	if err != nil {
-		return nil, err
-	}
-	return &core.Check{Generator: parent, Assertion: dagql.NonNull(dagql.String("generated files are up to date")), Address: address}, nil
+	return &core.Check{Generator: parent, Assertion: dagql.NonNull(dagql.String("generated files are up to date")), Address: parent.Self().StaleAddress}, nil
 }
 func (generatorSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (*core.Generator, error) {
 	srv, err := core.CurrentDagqlServer(ctx)

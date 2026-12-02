@@ -199,14 +199,17 @@ func (node *ModTreeNode) Clone() *ModTreeNode {
 }
 
 func (node *ModTreeNode) DagqlValue(ctx context.Context, dest any) error {
-	return node.dagqlValue(ctx, dest, nil)
+	return node.dagqlValue(ctx, dest, "", nil)
 }
 
 // dagqlValue selects the node's value, passing leafArgs as arguments to the
 // final Select (the leaf function). Parent objects are always auto-constructed
 // with defaults (no leafArgs), so leafArgs only ever fill the leaf itself — e.g.
 // the @agent fold supplies `base` here.
-func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []dagql.NamedInput) error {
+//
+// leafField, if set, is selected on the leaf's parent object instead of the
+// leaf's own field, with the arguments bound for the leaf.
+func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafField string, leafArgs []dagql.NamedInput) error {
 	// We can't direct-select the dagql path, because Select() doesn't support traversing
 	// lists
 	// FIXME: as an optimization, one-shot when possible?
@@ -266,8 +269,14 @@ func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []da
 			}
 			args = append(args, dagql.NamedInput{Name: "key", Value: key})
 		}
-		return srv.Select(dagql.WithNonInternalTelemetry(ctx), parentObjValue, dest, dagql.Selector{
-			Field: node.Name,
+		field := node.Name
+		if leafField != "" {
+			field = leafField
+		} else {
+			ctx = dagql.WithNonInternalTelemetry(ctx)
+		}
+		return srv.Select(ctx, parentObjValue, dest, dagql.Selector{
+			Field: field,
 			Args:  append(args, leafArgs...),
 		})
 	}

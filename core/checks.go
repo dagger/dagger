@@ -83,9 +83,7 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 			if failure == nil && !empty {
 				// Stale: running the generator is what fixes this check. Not
 				// when the generator itself failed, which it would just repeat.
-				if uri, err := c.Generator.Self().Artifact.URI(ArtifactURIOpts{DimensionKeys: true}); err == nil {
-					c.StaleGenerator = uri
-				}
+				c.StaleGenerator = c.Generator.Self().Address
 				c.StalePatch = summarizePatch(ctx, srv, changes, stalePatchLimits)
 				failure = fmt.Errorf("generated files are not up to date")
 			}

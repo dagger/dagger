@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -727,8 +728,7 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 	}
 	switch artifact.TypeName {
 	case "Generator":
-		err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &result, dagql.Selector{Field: "__generator", Args: []dagql.NamedInput{{Name: "arguments", Value: arguments}}})
-		return result, err
+		return planGenerator(ctx, parent.(dagql.AnyObjectResult), artifact, arguments)
 	case "Expertise":
 		if len(inputs) != 0 {
 			return nil, fmt.Errorf("artifacts of type Expertise receive their LLM through LLM.spawn(expertise:) or LLM.compose; artifact arguments are not supported")
@@ -737,9 +737,7 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 		return result, err
 	case "Check":
 		if artifact.Node != nil && artifact.Node.Name == "stale" && artifact.Node.Parent.ObjectType() != nil && artifact.Node.Parent.ObjectType().Name == "Generator" {
-			var gen dagql.ObjectResult[*core.Generator]
-			// Use a concrete constructor so retained IDs can reconstruct the target.
-			err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &gen, dagql.Selector{Field: "__generator", Args: []dagql.NamedInput{{Name: "arguments", Value: arguments}}})
+			gen, err := planGenerator(ctx, parent.(dagql.AnyObjectResult), artifact, arguments)
 			if err != nil {
 				return nil, err
 			}
@@ -772,6 +770,71 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 		}
 	}
 	return result, nil
+}
+
+// planGenerator is the Generator of a generator artifact, or of its staleness
+// check, with its addresses.
+//
+// A module's generation function is planned as a call on its receiver, so that
+// the same call has the same identity whichever listing it came from. Other
+// generators are planned from the artifact, as is one whose receiver cannot be
+// constructed: it is still listed, and fails when it runs.
+func planGenerator(ctx context.Context, parent dagql.AnyObjectResult, artifact *core.Artifact, arguments core.JSON) (dagql.ObjectResult[*core.Generator], error) {
+	var gen, addressed dagql.ObjectResult[*core.Generator]
+	g, err := core.NewGenerator(artifact, arguments)
+	if err != nil {
+		return gen, err
+	}
+	address, err := g.Artifact.URI(core.ArtifactURIOpts{DimensionKeys: true})
+	if err != nil {
+		return gen, err
+	}
+	staleAddress, err := g.Artifact.StaleArtifact().URI(core.ArtifactURIOpts{DimensionKeys: true})
+	if err != nil {
+		return gen, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return gen, err
+	}
+	projected := false
+	// A core generation function has no module.
+	if g.Artifact.Node.Module.Self() != nil {
+		inputs, err := artifactInputs(ctx, g.Artifact, arguments)
+		if err != nil {
+			return gen, err
+		}
+		err = evaluateGeneratorFunction(ctx, g.Artifact, &gen, inputs)
+		switch {
+		case err == nil:
+			projected = true
+		case ctx.Err() != nil:
+			return gen, err
+		default:
+			slog.WarnContext(ctx, "could not plan generator from its receiver", "generator", address, "error", err)
+		}
+	}
+	if !projected {
+		// Use a concrete constructor so retained IDs can reconstruct the target.
+		if err := srv.Select(ctx, parent, &gen, dagql.Selector{Field: "__generator", Args: []dagql.NamedInput{{Name: "arguments", Value: arguments}}}); err != nil {
+			return gen, err
+		}
+	}
+	err = srv.Select(ctx, gen, &addressed, dagql.Selector{Field: "__withAddress", Args: []dagql.NamedInput{
+		{Name: "address", Value: dagql.String(address)},
+		{Name: "staleAddress", Value: dagql.String(staleAddress)},
+	}})
+	return addressed, err
+}
+
+// evaluateGeneratorFunction selects the hidden field of the artifact's
+// generation function in the context evaluating the artifact would use.
+func evaluateGeneratorFunction(ctx context.Context, artifact *core.Artifact, dest any, inputs []dagql.NamedInput) error {
+	ctx, err := artifact.WorkspaceContext(ctx)
+	if err != nil {
+		return err
+	}
+	return artifact.EvaluateGenerator(ctx, dest, inputs...)
 }
 
 // Construct checks through concrete Check fields. An Artifact.value call has
@@ -814,7 +877,7 @@ func newArtifactGenerator(ctx context.Context, a *core.Artifact, arguments core.
 			if err != nil {
 				return err
 			}
-			g.Inputs = append(g.Inputs, value)
+			g.ArtifactInputs = append(g.ArtifactInputs, value)
 		case dagql.DynamicOptional:
 			if input.Valid {
 				return retain(input.Value)
