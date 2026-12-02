@@ -171,7 +171,16 @@ func (index *AddressIndex) absorb(templates []*addressTemplate, rows [][]Address
 
 // PlanSelectors is Selectors for an index with templates: it discovers the
 // templates whose rows could change target's plan, and only those.
+//
+// A candidate selector is accepted only when no template could hold a row it
+// also selects, so every such template is needed to accept it. One discovered
+// row is enough to reject it, though, so a candidate's templates come in
+// batches of one, two, four and so on, each batch in parallel, and the search
+// runs again between batches: a candidate that a sibling's row rejects expands
+// that sibling, not every template of its shape. The plans are the same.
 func (index *AddressIndex) PlanSelectors(ctx context.Context, target AddressRow) ([]dagaddress.Pair, bool, error) {
+	batch := 1
+	var later []*addressTemplate
 	for {
 		index.mu.Lock()
 		selectors, ok, need := index.selectors(target)
@@ -179,6 +188,15 @@ func (index *AddressIndex) PlanSelectors(ctx context.Context, target AddressRow)
 		if len(need) == 0 {
 			return selectors, ok, nil
 		}
+		// Templates left over from the last round belong to the same
+		// candidate; anything else starts again with one.
+		if !slices.ContainsFunc(need, func(t *addressTemplate) bool { return !slices.Contains(later, t) }) {
+			batch *= 2
+		} else {
+			batch = 1
+		}
+		n := min(batch, len(need))
+		need, later = need[:n], need[n:]
 		rows := make([][]AddressRow, len(need))
 		group, gctx := errgroup.WithContext(ctx)
 		for i, template := range need {
