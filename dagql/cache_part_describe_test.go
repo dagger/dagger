@@ -166,6 +166,13 @@ func TestCompletePartsDescribedFromLiveValues(t *testing.T) {
 		{name: "inline list items", value: func() Typed {
 			return Array[*describedPartValue]{{done: true}, {}, {done: true, cant: true}}
 		}, want: sortedStrings([]string{key(PersistedRefPath{}.Field("items").Index(0)), key(PersistedRefPath{}.Field("items").Index(2))}), encodes: 1},
+		{name: "nested list items", value: func() Typed {
+			return Array[Array[*describedPartValue]]{{{done: true}}, {{}, {done: true}}}
+		}, want: sortedStrings([]string{
+			key(PersistedRefPath{}.Field("items").Index(0).Field("items").Index(0)),
+			key(PersistedRefPath{}.Field("items").Index(1).Field("items").Index(1)),
+		})},
+		{name: "plain list items", value: func() Typed { return Array[String]{"a", "b"} }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
