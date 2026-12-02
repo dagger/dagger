@@ -645,6 +645,14 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		repo.Directory = typed
 		owned = append(owned, typed)
 	}
+	if repo.Committed.Self() != nil {
+		committed, err := attachLazyInput(attach, repo.Committed, "git repository committed directory")
+		if err != nil {
+			return nil, err
+		}
+		repo.Committed = committed
+		owned = append(owned, committed)
+	}
 	if repo.HistorySource.Self() != nil {
 		if err := repo.validateHistorySource(ctx); err != nil {
 			return nil, err
@@ -757,6 +765,7 @@ type persistedLocalGitRepositoryPayload struct {
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
 	DirectoryResultID     uint64                    `json:"directoryResultID"`
+	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 }
 
@@ -886,6 +895,13 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 		payload.Local = &persistedLocalGitRepositoryPayload{
 			DirectoryResultID: dirID,
 		}
+		if backend.Committed.Self() != nil {
+			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.CommittedResultID = committedID
+		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
 				return dagql.PersistedObjectEncoding{}, err
@@ -973,6 +989,13 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 			return nil, err
 		}
 		backend := &LocalGitRepository{Directory: dir}
+		if persisted.Local.CommittedResultID != 0 {
+			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
+			if err != nil {
+				return nil, err
+			}
+			backend.Committed = committed
+		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
 			if err != nil {

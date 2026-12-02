@@ -3,7 +3,8 @@ package core
 // These tests cover how the current workspace is identified in the cache: a
 // workspace that holds its own content (a Git ref) is identified by it, so
 // functions that take it hit across sessions; a host checkout is read live
-// and keeps a key per call.
+// and keeps a key per call, but the workspaces made of its refs hold their
+// content too.
 //
 // See also:
 // - engine_persistence_test.go: the same workspace across an engine restart.
@@ -12,11 +13,15 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
@@ -247,4 +252,167 @@ func (WorkspaceSuite) TestLiveWorkspaceKeyedPerCall(ctx context.Context, t *test
 			workspaceIdentityCall(ctx, t, ctr, "-m", "/mod", "check"),
 			workspaceIdentityCall(ctx, t, ctr, "-m", "/mod", "check"))
 	})
+}
+
+// TestHostCheckoutRefWorkspaceIdentity checks what a later session finds of a
+// workspace made from a host checkout's repository. The workspace of a ref has
+// nothing uncommitted, so it is the same one after an edit. The repository's own
+// workspace holds the edits, and is the same one until they change.
+func (WorkspaceSuite) TestHostCheckoutRefWorkspaceIdentity(ctx context.Context, t *testctx.T) {
+	repo := t.TempDir()
+	home := t.TempDir()
+	copyTestdataFixture(ctx, t, filepath.Join(repo, "lister"), "modules", "go", "workspace-identity-lister")
+	// Unique per run, so nothing an earlier run computed is found.
+	committed := rand.Text()
+	note := filepath.Join(repo, "note.txt")
+	require.NoError(t, os.WriteFile(note, []byte(committed), 0o644))
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "."}, {"commit", "-qm", "init"}} {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "HOME="+home,
+			"GIT_AUTHOR_NAME=Dagger Tests", "GIT_AUTHOR_EMAIL=dagger@example.com",
+			"GIT_COMMITTER_NAME=Dagger Tests", "GIT_COMMITTER_EMAIL=dagger@example.com")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+
+	type changes struct {
+		IsEmpty       bool
+		ModifiedPaths []string
+	}
+	type read struct {
+		// head and changed are what lister.read returned of the workspace of
+		// HEAD and of the repository: the note, and a value made when it ran.
+		head, changed []string
+	}
+	// Each session is a new client, as each dagger invocation is.
+	session := func(contents string) read {
+		t.Helper()
+		require.NoError(t, os.WriteFile(note, []byte(contents), 0o644))
+		c := connect(ctx, t, dagger.WithWorkdir(repo))
+		defer func() { require.NoError(t, c.Close()) }()
+		require.NoError(t, core.NewQuery(c).ModuleSource(filepath.Join(repo, "lister")).AsModule().Serve(ctx))
+
+		ws, err := testutil.QueryWithClient[struct {
+			CurrentWorkspace struct {
+				Git struct {
+					Live struct {
+						CommitSha    string
+						AsRepository struct{ Uncommitted changes }
+					}
+					Head struct {
+						AsWorkspace struct {
+							ID  string
+							Git struct {
+								Uncommitted changes
+								Head        struct {
+									Name         string
+									AsRepository struct{ Uncommitted changes }
+								}
+							}
+						}
+					}
+					Repository struct {
+						AsRepository struct {
+							AsWorkspace struct {
+								ID  string
+								Git struct {
+									Uncommitted changes
+									Head        struct {
+										AsRepository struct {
+											Uncommitted changes
+											AsWorkspace struct {
+												File struct{ Contents string }
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}](c, t, `{ currentWorkspace { git {
+			live: head { commitSha asRepository { uncommitted { modifiedPaths } } }
+			head { asWorkspace { id git {
+				uncommitted { isEmpty }
+				head { name asRepository { uncommitted { isEmpty } } }
+			} } }
+			repository: head { asRepository { asWorkspace { id git {
+				uncommitted { modifiedPaths }
+				head { asRepository { uncommitted { isEmpty } asWorkspace { file(path: "note.txt") { contents } } } }
+			} } } }
+		} } }`, nil)
+		require.NoError(t, err)
+		git := ws.CurrentWorkspace.Git
+		ofRepository := git.Repository.AsRepository.AsWorkspace
+
+		if contents != committed {
+			require.Equal(t, []string{"note.txt"}, git.Live.AsRepository.Uncommitted.ModifiedPaths)
+
+			// The workspace of HEAD has nothing uncommitted, and its
+			// repository says so too.
+			ofHead := git.Head.AsWorkspace.Git
+			require.Equal(t, "refs/heads/main", ofHead.Head.Name)
+			require.True(t, ofHead.Uncommitted.IsEmpty)
+			require.True(t, ofHead.Head.AsRepository.Uncommitted.IsEmpty)
+
+			// The repository's workspace holds the edits: they are its own
+			// uncommitted changes, not those of the repository of its HEAD.
+			ofRepo := ofRepository.Git
+			require.Equal(t, []string{"note.txt"}, ofRepo.Uncommitted.ModifiedPaths)
+			require.True(t, ofRepo.Head.AsRepository.Uncommitted.IsEmpty)
+			require.Equal(t, committed, ofRepo.Head.AsRepository.AsWorkspace.File.Contents)
+
+			// What an overlay writes in .git is in the repository of the
+			// workspace of HEAD.
+			overlaid, err := testutil.QueryWithClient[struct {
+				CurrentWorkspace struct {
+					WithNewFile struct {
+						Git struct {
+							Head struct {
+								AsWorkspace struct {
+									Git struct {
+										Head struct {
+											AsRepository struct{ Tags []string }
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}](c, t, `query($sha: String!) { currentWorkspace { withNewFile(path: ".git/refs/tags/overlaid", contents: $sha) {
+				git { head { asWorkspace { git { head { asRepository { tags } } } } } }
+			} } }`, &testutil.QueryOptions{Variables: map[string]any{"sha": git.Live.CommitSha + "\n"}})
+			require.NoError(t, err)
+			require.Equal(t, []string{"overlaid"}, overlaid.CurrentWorkspace.WithNewFile.Git.Head.AsWorkspace.Git.Head.AsRepository.Tags)
+		}
+
+		got, err := testutil.QueryWithClient[struct {
+			Lister struct{ Head, Changed []string }
+		}](c, t, `query($head: ID!, $changed: ID!) { lister {
+			head: read(ws: $head, path: "note.txt")
+			changed: read(ws: $changed, path: "note.txt")
+		} }`, &testutil.QueryOptions{Variables: map[string]any{
+			"head":    git.Head.AsWorkspace.ID,
+			"changed": ofRepository.ID,
+		}})
+		require.NoError(t, err)
+		return read{head: got.Lister.Head, changed: got.Lister.Changed}
+	}
+
+	clean := session(committed)
+	require.Equal(t, committed, clean.head[0])
+
+	first := session(committed + " first edit")
+	require.Equal(t, clean.head, first.head, "the workspace of HEAD is the clean checkout's, found again after an edit")
+	require.Equal(t, committed+" first edit", first.changed[0])
+
+	second := session(committed + " second edit")
+	require.Equal(t, clean.head, second.head, "the workspace of HEAD is found again after another edit")
+	require.Equal(t, committed+" second edit", second.changed[0])
+
+	again := session(committed + " second edit")
+	require.Equal(t, second, again, "with nothing edited since, both workspaces are found again")
 }
