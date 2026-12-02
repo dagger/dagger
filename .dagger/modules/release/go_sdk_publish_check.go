@@ -120,8 +120,12 @@ git -C /srv/dest.git config http.receivepack true
 	}
 
 	// Releasing uses go-client's Git releaser alone, nothing of a workspace,
-	// so go-client is made from an empty one.
-	goSDK := goclientdev.New(core.NewDirectory().AsWorkspace())
+	// so go-client is made from an empty one. Its source directory is given
+	// too: left to its default, it is read from the workspace while the check
+	// runs.
+	goSDK := goclientdev.New(core.NewDirectory().AsWorkspace(), goclientdev.GoClientDevOpts{
+		WorkspaceDir: core.NewDirectory(),
+	})
 	if err := goSDK.Release(ctx, "main", goclientdev.GoClientDevReleaseOpts{
 		SourceRepo: seedRepo,
 		DestRemote: destRemote,
