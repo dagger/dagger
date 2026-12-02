@@ -93,16 +93,46 @@ func (db *DB) CollectionTable(group *Span) *CollectionTable {
 	if table, ok := db.collectionTables[group.ID]; ok {
 		return table
 	}
-	var items []collectionItem
-	for _, node := range db.collectionItems(group) {
-		items = append(items, collectionItem{
-			name:     node.Name,
-			reported: reportedTestNames(db.TestViewForSpan(node.Span)),
-		})
-	}
-	table := buildCollectionTable(items)
+	table := db.buildCollectionTable(group)
 	db.collectionTables[group.ID] = table
 	return table
+}
+
+func (db *DB) buildCollectionTable(group *Span) *CollectionTable {
+	nodes := db.collectionItems(group)
+	items := make([]collectionItem, len(nodes))
+	for i, node := range nodes {
+		addr, ok := db.parseAddress(node.Name)
+		if !ok {
+			// Not items of one check after all.
+			return nil
+		}
+		span := node.Span
+		items[i] = collectionItem{
+			name:  node.Name,
+			addr:  addr,
+			tests: func() *TestView { return db.TestViewForSpan(span) },
+		}
+	}
+	return buildCollectionTable(items)
+}
+
+// parseAddress is ParseAddress, memoized per name: names don't change, and
+// a live collection check's table is rebuilt from its items' names on every
+// DB mutation. Callers must treat the result as read-only.
+func (db *DB) parseAddress(name string) (*Address, bool) {
+	if addr, ok := db.addresses[name]; ok {
+		return addr, addr != nil
+	}
+	addr, ok := ParseAddress(name)
+	if !ok {
+		addr = nil
+	}
+	if db.addresses == nil {
+		db.addresses = map[string]*Address{}
+	}
+	db.addresses[name] = addr
+	return addr, ok
 }
 
 // collectionItems returns the checks surfaced beneath group: a check
@@ -119,11 +149,13 @@ func (db *DB) collectionItems(group *Span) []*CheckNode {
 	return items
 }
 
-// collectionItem is an item of a collection check: its check name, and the
-// names of the tests and suites it reported (see reportedTestNames).
+// collectionItem is an item of a collection check: its check name, its
+// address if already parsed, and the tests it reported, fetched only if a
+// column needs them (see coverKeys).
 type collectionItem struct {
-	name     string
-	reported map[string]bool
+	name  string
+	addr  *Address
+	tests func() *TestView
 }
 
 func buildCollectionTable(items []collectionItem) *CollectionTable {
@@ -135,7 +167,10 @@ func buildCollectionTable(items []collectionItem) *CollectionTable {
 	var order []string
 	seen := map[string]bool{}
 	for i, item := range items {
-		addr, ok := ParseAddress(item.name)
+		addr, ok := item.addr, item.addr != nil
+		if !ok {
+			addr, ok = ParseAddress(item.name)
+		}
 		if !ok || (i > 0 && addr.Path != addrs[0].Path) {
 			// Not items of one check after all.
 			return nil
@@ -162,29 +197,13 @@ func buildCollectionTable(items []collectionItem) *CollectionTable {
 		}
 		return false
 	}
-	// covered reports whether every key of a column is a test or suite the
-	// item it labels reported.
-	covered := func(name string) bool {
-		some := false
-		for i, item := range items {
-			for _, key := range keysOf(i, name) {
-				if !item.reported[key] {
-					return false
-				}
-				some = true
+	keyed := func(name string) bool {
+		for i := range items {
+			if len(keysOf(i, name)) > 0 {
+				return true
 			}
 		}
-		return some
-	}
-	var columns, hidden []string
-	for _, name := range order {
-		switch {
-		case !varies(name):
-		case covered(name):
-			hidden = append(hidden, name)
-		default:
-			columns = append(columns, name)
-		}
+		return false
 	}
 	distinct := func(columns []string) bool {
 		rows := map[string]bool{}
@@ -200,6 +219,76 @@ func buildCollectionTable(items []collectionItem) *CollectionTable {
 			rows[key] = true
 		}
 		return true
+	}
+	// The columns that vary show, but for those the items' tests may
+	// cover: the ones with keys.
+	var columns, checked []string
+	for _, name := range order {
+		switch {
+		case !varies(name):
+		case keyed(name):
+			checked = append(checked, name)
+		default:
+			columns = append(columns, name)
+		}
+	}
+	// A column the rows need, not telling apart without it, shows whether
+	// the tests cover it or not: if it were hidden, so would be the rest
+	// of the columns that leave it out, and they don't tell the rows apart
+	// (adding columns can only tell rows further apart). If the rows need
+	// every column the tests could cover, all show, and their tests aren't
+	// consulted: a collection that varies only by Go package, say.
+	needsAll := true
+	for i := range checked {
+		if distinct(slices.Concat(columns, checked[:i], checked[i+1:])) {
+			needsAll = false
+			break
+		}
+	}
+	var hidden []string
+	if needsAll {
+		columns = append(columns, checked...)
+	} else {
+		// uncovered holds, per item, which of its keys in the checked
+		// columns none of its tests and suites names, worked out when
+		// first asked.
+		uncovered := make([]map[string]bool, len(items))
+		reported := func(i int, key string) bool {
+			if uncovered[i] == nil {
+				pending := map[string]bool{}
+				for _, name := range checked {
+					for _, key := range keysOf(i, name) {
+						pending[key] = true
+					}
+				}
+				if len(pending) > 0 && items[i].tests != nil {
+					coverKeys(items[i].tests(), pending)
+				}
+				uncovered[i] = pending
+			}
+			return !uncovered[i][key]
+		}
+		// covered reports whether every key of a column is a test or suite
+		// the item it labels reported.
+		covered := func(name string) bool {
+			some := false
+			for i := range items {
+				for _, key := range keysOf(i, name) {
+					if !reported(i, key) {
+						return false
+					}
+					some = true
+				}
+			}
+			return some
+		}
+		for _, name := range checked {
+			if covered(name) {
+				hidden = append(hidden, name)
+			} else {
+				columns = append(columns, name)
+			}
+		}
 	}
 	maxKeys := func(name string) int {
 		most := 0
@@ -226,31 +315,49 @@ func buildCollectionTable(items []collectionItem) *CollectionTable {
 	return table
 }
 
-// reportedTestNames returns the names a test view reports: its tests' names
+// coverKeys deletes from keys those a test view reports: its tests' names
 // and full names, and its suites', each also by every trailing part of it
 // after a "/", so a key names a test or suite whichever way it's qualified
-// (pkg/dang names github.com/vito/dang/pkg/dang).
-func reportedTestNames(view *TestView) map[string]bool {
-	names := map[string]bool{}
-	if view == nil {
-		return names
+// (pkg/dang names github.com/vito/dang/pkg/dang). It stops once none are
+// left.
+//
+// It looks up only the item's own keys, a handful, rather than gathering
+// every name the view reports: a live collection check rebuilds its table
+// on every update, for items with hundreds of tests each.
+func coverKeys(view *TestView, keys map[string]bool) {
+	if view == nil || len(keys) == 0 {
+		return
 	}
-	add := func(name string) {
+	// cover deletes name and its trailing parts from keys, and reports
+	// whether that leaves none.
+	cover := func(name string) bool {
 		for name != "" {
-			names[name] = true
+			if keys[name] {
+				delete(keys, name)
+				if len(keys) == 0 {
+					return true
+				}
+			}
 			_, rest, ok := strings.Cut(name, "/")
 			if !ok {
 				break
 			}
 			name = rest
 		}
+		return false
 	}
+	// A name covers nothing the second time: skip a full name that is the
+	// name, and a suite's name repeated across its tests.
+	var suite string
 	for _, node := range view.BySpan {
-		add(node.Name)
-		add(node.FullName)
-		if node.Span != nil {
-			add(node.Span.TestSuiteName)
+		if cover(node.Name) || (node.FullName != node.Name && cover(node.FullName)) {
+			return
+		}
+		if node.Span != nil && node.Span.TestSuiteName != suite {
+			suite = node.Span.TestSuiteName
+			if cover(suite) {
+				return
+			}
 		}
 	}
-	return names
 }
