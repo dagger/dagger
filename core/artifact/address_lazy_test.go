@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -142,6 +143,7 @@ func TestLazyAddressIndexRejectedCandidateDiscoversOneTemplate(t *testing.T) {
 		return flattening.Coordinate{Dimension: dimension, Key: key}
 	}
 	packages := []string{"cmd/dagger", "core", "dagql"}
+	var mu sync.Mutex
 	var discovered []string
 	var all []AddressRow
 	var templates []*AddressTemplate
@@ -156,6 +158,8 @@ func TestLazyAddressIndexRejectedCandidateDiscoversOneTemplate(t *testing.T) {
 		templates = append(templates, &AddressTemplate{
 			Type: "*", Coordinates: []flattening.Coordinate{c(flattening.ModuleDimension, "golang"), c(flattening.NameDimension, name)}, Dimensions: []string{"golang-package"},
 			Discover: func(context.Context) ([]AddressRow, error) {
+				mu.Lock()
+				defer mu.Unlock()
 				discovered = append(discovered, name)
 				return rows, nil
 			},
