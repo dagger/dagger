@@ -1,0 +1,167 @@
+package core
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/internal/testutil"
+	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/require"
+)
+
+// contextReader is a checkout of a workspace whose module reader is the given
+// Dang source, with the files x.txt and other.txt outside the module. commit
+// writes files and commits everything, and returns the commit.
+func contextReader(ctx context.Context, t *testctx.T, source string) (workdir string, commit func(files map[string]string) string) {
+	t.Helper()
+	workdir = t.TempDir()
+	initGitRepo(ctx, t, workdir)
+	git := func(args ...string) string {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = workdir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	commit = func(files map[string]string) string {
+		for path, contents := range files {
+			path = filepath.Join(workdir, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+		}
+		git("add", "-A")
+		git("commit", "-qm", "commit")
+		return git("rev-parse", "HEAD")
+	}
+	commit(map[string]string{
+		"dagger.toml":        "[modules.reader]\nsource = \"reader\"\n",
+		"reader/dagger.json": `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"}}`,
+		"reader/main.dang":   source,
+		"x.txt":              "committed x",
+		"other.txt":          "committed other",
+	})
+	return workdir, commit
+}
+
+// plannedReport plans the check reader:report in ws and runs it. It returns
+// the planned check's ID and the failure it reports.
+func plannedReport(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.Workspace) (id, failure string) {
+	t.Helper()
+	wsID, err := ws.ID(ctx)
+	require.NoError(t, err)
+	res, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct {
+				One struct {
+					Value struct {
+						ID   string
+						Sync struct {
+							Error struct{ Message string }
+						}
+					}
+				}
+			}
+		}
+	}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["reader/report"]) { one { value { ... on Check { id sync { error { message } } } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
+	require.NoError(t, err)
+	check := res.Node.Artifacts.One.Value
+	return check.ID, check.Sync.Error.Message
+}
+
+// A tool object of one workspace that a conversation bound to another reads
+// its +defaultPath file from the workspace its module was loaded through.
+func (ModuleSuite) TestContextFileOfBoundTool(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	workspaceHolding := func(contents string) *core.Workspace {
+		return core.NewQuery(c).Directory().
+			WithNewFile("reader/dagger.json", `{"name":"reader","engineVersion":"latest","sdk":{"source":"dang"}}`).
+			WithNewFile("reader/main.dang", `type Reader {
+  pub report(input: File! @defaultPath(path: "/input.txt")): Void @check { raise input.contents }
+}
+`).
+			WithNewFile("input.txt", contents).
+			AsWorkspace()
+	}
+	require.NoError(t, workspaceHolding("the tool's own").ModuleSource("/reader").AsModule().Serve(ctx))
+	tool, err := testutil.QueryWithClient[struct {
+		Reader struct{ ID string }
+	}](c, t, `{ reader { id } }`, nil)
+	require.NoError(t, err)
+	bound, err := workspaceHolding("the conversation's").ID(ctx)
+	require.NoError(t, err)
+
+	res, err := testutil.QueryWithClient[struct {
+		LLM struct {
+			WithTools struct {
+				WithWorkspace struct {
+					Artifacts struct {
+						One struct {
+							Value struct {
+								Sync struct {
+									Error struct{ Message string }
+								}
+							}
+						}
+					}
+				}
+			}
+		} `json:"llm"`
+	}](c, t, `query($tool: ID!, $bound: ID!) { llm(model: "unused") {
+  withTools(object: $tool) { withWorkspace(workspace: $bound) {
+    artifacts(include: ["reader/report"]) { one { value { ... on Check { sync { error { message } } } } } }
+  } }
+} }`, &testutil.QueryOptions{Variables: map[string]any{"tool": tool.Reader.ID, "bound": bound}})
+	require.NoError(t, err)
+	require.Contains(t, res.LLM.WithTools.WithWorkspace.Artifacts.One.Value.Sync.Error.Message, "the tool's own")
+}
+
+// A +defaultPath file outside its module is read from the workspace a check is
+// planned in, as a +defaultPath directory is, and identifies the check by its
+// content.
+func (ModuleSuite) TestContextFileOfWorkspaceCopy(ctx context.Context, t *testctx.T) {
+	workdir, _ := contextReader(ctx, t, `type Reader {
+  let x: File!
+
+  new(x: File! @defaultPath(path: "/x.txt")) {
+    self.x = x
+    self
+  }
+
+  pub report: Void @check { raise x.contents }
+}
+`)
+	c := connect(ctx, t, dagger.WithWorkdir(workdir))
+	live := core.NewQuery(c).CurrentWorkspace()
+	head := live.Git().Head().AsWorkspace()
+
+	for _, side := range []struct {
+		name string
+		base *core.Workspace
+		same *core.Workspace
+	}{
+		{"copies of the checkout", live.WithNewFile("other.txt", "committed other"), live.WithNewFile("x.txt", "committed x")},
+		{"HEAD and HEAD with edits", head, head.WithNewFile("x.txt", "committed x")},
+	} {
+		t.Run(side.name, func(ctx context.Context, t *testctx.T) {
+			base, failure := plannedReport(ctx, t, c, side.base)
+			require.Contains(t, failure, "committed x")
+
+			same, _ := plannedReport(ctx, t, c, side.same)
+			require.Equal(t, base, same, "an edit that changes nothing")
+
+			other, _ := plannedReport(ctx, t, c, side.base.WithNewFile("other.txt", "edited other"))
+			require.Equal(t, base, other, "an edit of another file")
+
+			edited, failure := plannedReport(ctx, t, c, side.base.WithNewFile("x.txt", "edited x"))
+			require.NotEqual(t, base, edited, "an edit of the file")
+			require.Contains(t, failure, "edited x")
+		})
+	}
+}

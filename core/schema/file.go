@@ -10,8 +10,6 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
-	"github.com/dagger/dagger/util/hashutil"
-	"github.com/opencontainers/go-digest"
 )
 
 type fileSchema struct{}
@@ -535,52 +533,9 @@ func (s *fileSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.F
 		return res, err
 	}
 	if args.KeyByContent {
-		if err := keyFileByContent(ctx, parent); err != nil {
+		if _, err := core.KeyFileByContent(ctx, parent); err != nil {
 			return res, err
 		}
 	}
 	return syncedID(ctx, parent, args.Recipe)
-}
-
-func keyFileByContent(ctx context.Context, file dagql.ObjectResult[*core.File]) error {
-	frame, err := file.ResultCall()
-	if err != nil {
-		return err
-	}
-	if frame.ContentDigest() != "" {
-		return nil
-	}
-	// A sync can leave a result completed on another engine to its reader, so
-	// bring the content here to hash it.
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return err
-	}
-	if err := cache.Evaluate(ctx, file); err != nil {
-		return err
-	}
-	dgst, err := fileContentDigest(ctx, file.Self())
-	if err != nil {
-		return err
-	}
-	_, err = file.WithContentDigest(ctx, dgst)
-	return err
-}
-
-// fileContentDigest is the content key of an evaluated file: its path and its
-// content's hash.
-func fileContentDigest(ctx context.Context, file *core.File) (digest.Digest, error) {
-	snapshot, ok := file.Snapshot.Peek()
-	if !ok {
-		return "", fmt.Errorf("file snapshot not set after evaluation")
-	}
-	filePath, ok := file.File.Peek()
-	if !ok {
-		return "", fmt.Errorf("file path not set after evaluation")
-	}
-	dgst, err := core.GetContentHashFromFile(ctx, snapshot, filePath)
-	if err != nil {
-		return "", err
-	}
-	return hashutil.HashStrings(filePath, string(dgst)), nil
 }
