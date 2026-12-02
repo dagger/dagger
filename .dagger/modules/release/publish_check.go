@@ -79,7 +79,22 @@ func (r *Release) PublishWithMockEndpoints(
 
 	// Source tree to publish. The check commits this exact tree to a local git
 	// service and invokes release through a nested engine using that git ref.
+	// The default leaves out root paths that a release never reads, so that an
+	// edit to them alone doesn't select this check. A release that comes to
+	// read a left-out file by its path finds it missing, and fails here.
 	// +defaultPath="/"
+	// +ignore=[
+	//   ".git",
+	//   "README.md",
+	//   "CODE_OF_CONDUCT.md",
+	//   "RELEASING.md",
+	//   "hack",
+	//   "e2e",
+	//   "evals",
+	//   "future",
+	//   "internal-docs",
+	//   "skills"
+	// ]
 	source *dagger.Directory,
 ) (rerr error) {
 	// A failure below reports the release report first; check that it does.
@@ -87,7 +102,7 @@ func (r *Release) PublishWithMockEndpoints(
 		return err
 	}
 
-	env, err := newPublishCheckEnv(ctx, source.WithoutDirectory(".git"))
+	env, err := newPublishCheckEnv(ctx, source)
 	if err != nil {
 		return err
 	}
