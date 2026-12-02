@@ -1,6 +1,7 @@
 package daggercmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +22,9 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // This file is `dagger check` run on only the checks a change affects.
@@ -163,6 +166,9 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 	}
 
 	after, verdicts, notes, err := affectedVerdicts(ctx, dag, cmd, args, change)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		// Without the changed side's checks, the live ones are what there is.
 		// What is wrong with a selection is found here again, and is the
@@ -377,33 +383,61 @@ func unplannedNote(side string, err error) string {
 	return fmt.Sprintf("The %s could not be planned, so every check is selected: %s", side, firstLine(err.Error()))
 }
 
-// affectedVerdicts plans the two sides of the change, one after the other, and
-// says what the change does to each check of the changed side. It fails when
-// the checks of that side cannot be listed. The notes are lines for the reader
+// affectedVerdicts plans the two sides of the change, both at once, and says
+// what the change does to each check of the changed side. It fails when the
+// checks of that side cannot be listed. The notes are lines for the reader
 // about what could not be done.
 func affectedVerdicts(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, args []string, change *affectedChange) (sideChecks, []verdict, []string, error) {
-	// One side after the other: two checks made from the same inputs at the
-	// same moment can each be built, and get an object of their own.
+	// Both sides read the flags that were set, and pflag sorts them on the first
+	// read, which writes.
+	cmd.Flags().Visit(func(*pflag.Flag) {})
+	// The two sides share one limit on the checks being built.
+	limit := semaphore.NewWeighted(planConcurrency)
+	// Nothing is compared unless both sides are planned, so when one cannot be,
+	// the other is not built any further.
+	baseCtx, stopBase := context.WithCancel(ctx)
+	defer stopBase()
+	baseFailed, failBase := context.WithCancel(context.Background())
+	defer failBase()
 	var before checkPlan
-	beforeErr := affectedStep(ctx, planBaseSpan, func(ctx context.Context) error {
-		side, err := listSide(ctx, dag, change.before, cmd, args)
-		if err != nil {
+	var beforeErr error
+	var base sync.WaitGroup
+	base.Go(func() {
+		beforeErr = affectedStep(baseCtx, planBaseSpan, func(ctx context.Context) error {
+			side, err := listSide(ctx, dag, change.before, cmd, args)
+			if err != nil {
+				return err
+			}
+			before, err = buildSide(ctx, dag, side, limit)
 			return err
+		})
+		if beforeErr != nil {
+			failBase()
 		}
-		before, err = buildSide(ctx, dag, side)
-		return err
 	})
 	var after sideChecks
 	var afterPlan checkPlan
-	if err := affectedStep(ctx, planChangedSpan, func(ctx context.Context) (err error) {
+	err := affectedStep(ctx, planChangedSpan, func(ctx context.Context) (err error) {
 		after, err = listSide(ctx, dag, change.after, cmd, args)
-		if err != nil || beforeErr != nil {
-			// With no base there is nothing to compare an object with.
+		if err != nil {
 			return err
 		}
-		afterPlan, err = buildSide(ctx, dag, after)
+		buildCtx, stopBuild := context.WithCancel(ctx)
+		defer stopBuild()
+		defer context.AfterFunc(baseFailed, stopBuild)()
+		afterPlan, err = buildSide(buildCtx, dag, after, limit)
+		if baseFailed.Err() != nil {
+			// The side's checks are listed, which is all that is used of it.
+			return ctx.Err()
+		}
 		return err
-	}); err != nil {
+	})
+	if err != nil {
+		stopBase()
+	}
+	base.Wait()
+	// A command that was canceled has not found a side that cannot be planned.
+	if err := cmp.Or(ctx.Err(), err); err != nil {
 		return sideChecks{}, nil, nil, err
 	}
 	var verdicts []verdict
@@ -510,15 +544,19 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 
 // buildSide plans the checks of a side: it builds the object of each. No check
 // runs.
-func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks) (_ checkPlan, rerr error) {
+func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted) (_ checkPlan, rerr error) {
 	ctx, span := Tracer().Start(ctx, buildSpan, telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
 	unique, plan := withoutDuplicates(side.items)
 	var mu sync.Mutex
 	var group errgroup.Group
-	group.SetLimit(planConcurrency)
 	for _, item := range unique {
+		if err := limit.Acquire(ctx, 1); err != nil {
+			_ = group.Wait()
+			return nil, err
+		}
 		group.Go(func() error {
+			defer limit.Release(1)
 			value := checkValueOf(ctx, dag, item)
 			mu.Lock()
 			plan[item.key()] = value
@@ -527,6 +565,10 @@ func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks) (_ chec
 		})
 	}
 	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	// A check whose build was cut short has nothing said of it.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -552,29 +594,45 @@ func liveSelection(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 // ones. Those in the same collections are read together, at their paths and at
 // their keys, so that the rest of a large collection is not listed.
 func readSelectedLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) ([]liveCheck, error) {
+	groups := byCollections(selected)
+	read := make([][]liveCheck, len(groups))
+	reading, ctx := errgroup.WithContext(ctx)
+	for i, group := range groups {
+		reading.Go(func() (err error) {
+			read[i], err = readGroupLive(ctx, dag, ws, cmd, args, group)
+			return err
+		})
+	}
+	if err := reading.Wait(); err != nil {
+		return nil, err
+	}
+	return slices.Concat(read...), nil
+}
+
+// readGroupLive reads the checks of the live workspace that are those of a
+// group of selected ones, which are in the same collections.
+func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, group []verdict) ([]liveCheck, error) {
+	selection, err := liveSelection(ctx, dag, ws, cmd, args, group)
+	if err != nil {
+		return nil, err
+	}
+	for _, filter := range collectionKeys(group) {
+		selection = selection.FilterDimensionKeys(filter.Dimension, filter.Keys)
+	}
+	// The live items are not asked for their addresses: the engine makes an
+	// address against every check of the workspace.
+	items, err := readEvaluationItemsWith(ctx, dag, selection, keyFields)
+	if err != nil {
+		return nil, err
+	}
+	wanted := map[string]bool{}
+	for _, v := range group {
+		wanted[v.Key] = true
+	}
 	var live []liveCheck
-	for _, group := range byCollections(selected) {
-		selection, err := liveSelection(ctx, dag, ws, cmd, args, group)
-		if err != nil {
-			return nil, err
-		}
-		for _, filter := range collectionKeys(group) {
-			selection = selection.FilterDimensionKeys(filter.Dimension, filter.Keys)
-		}
-		// The live items are not asked for their addresses: the engine makes an
-		// address against every check of the workspace.
-		items, err := readEvaluationItemsWith(ctx, dag, selection, keyFields)
-		if err != nil {
-			return nil, err
-		}
-		wanted := map[string]bool{}
-		for _, v := range group {
-			wanted[v.Key] = true
-		}
-		for _, l := range liveChecks(items) {
-			if wanted[l.Key] {
-				live = append(live, l)
-			}
+	for _, l := range liveChecks(items) {
+		if wanted[l.Key] {
+			live = append(live, l)
 		}
 	}
 	return live, nil
@@ -586,12 +644,15 @@ func readSelectedLive(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 // missing are the addresses of those the live workspace does not have, such as
 // a check made by a file Git ignores.
 func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) (items []artifactExecutionItem, missing []string, err error) {
+	var addresses []string
+	var addressErr error
+	var reading sync.WaitGroup
+	reading.Go(func() {
+		addresses, addressErr = readAddresses(artifactPreparationContext(ctx), dag, checkIDs(selected))
+	})
 	live, err := readSelectedLive(ctx, dag, ws, cmd, args, selected)
-	if err != nil {
-		return nil, nil, err
-	}
-	addresses, err := readAddresses(artifactPreparationContext(ctx), dag, checkIDs(selected))
-	if err != nil {
+	reading.Wait()
+	if err := errors.Join(err, addressErr); err != nil {
 		return nil, nil, err
 	}
 	address := make(map[string]string, len(selected))
@@ -748,7 +809,8 @@ func checkAddress(ctx context.Context, dag *dagger.Client, item, key string) str
 	return name
 }
 
-// planConcurrency is how many checks are built at once on one side.
+// planConcurrency is how many checks, or objects of a difference, are read at
+// once.
 const planConcurrency = 16
 
 // checkValueOf builds one check's object. A check that cannot be built has an
