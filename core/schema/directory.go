@@ -1098,7 +1098,7 @@ func (s *directorySchema) file(ctx context.Context, parent dagql.ObjectResult[*c
 		}
 	}
 
-	dgst, err := fileContentDigest(ctx, fileResult.Self())
+	dgst, err := core.FileContentDigest(ctx, fileResult.Self())
 	if err != nil {
 		return inst, err
 	}
