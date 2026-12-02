@@ -28,8 +28,15 @@ type LocalGitRepository struct {
 	// Git metadata. A workspace of a ref is made of it, so that it is the same
 	// whatever is uncommitted. Set only for a checkout read apart from its
 	// changes.
-	Committed    dagql.ObjectResult[*Directory]
-	CheckoutBase *GitCheckoutBase
+	Committed dagql.ObjectResult[*Directory]
+	// CommittedCheckout marks the repository of a Committed directory. Its
+	// only branch is the checked-out one, which is not part of what a commit
+	// is: a ref or commit of it is identified by the commit, its name, the
+	// tags and the remotes, so that it stays the same one when the checkout's
+	// branches or HEAD move. Any other local repository is identified by its
+	// whole directory.
+	CommittedCheckout bool
+	CheckoutBase      *GitCheckoutBase
 	// HistorySource is the exact authorized remote anchor of owned shallow
 	// storage. Descendant commits retain one capability, not an ancestry chain.
 	HistorySource dagql.ObjectResult[*GitRef]

@@ -50,3 +50,13 @@ func (m *Lister) Read(ctx context.Context, ws *dagger.Workspace, path string) ([
 	}
 	return []string{contents, rand.Text()}, nil
 }
+
+// OfRepository and OfDirectory take a value and return one that changes
+// whenever their body runs, as Token does of a workspace.
+func (m *Lister) OfRepository(repo *dagger.GitRepository) string {
+	return rand.Text()
+}
+
+func (m *Lister) OfDirectory(dir *dagger.Directory) string {
+	return rand.Text()
+}

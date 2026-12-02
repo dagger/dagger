@@ -416,3 +416,167 @@ func (WorkspaceSuite) TestHostCheckoutRefWorkspaceIdentity(ctx context.Context, 
 	again := session(committed + " second edit")
 	require.Equal(t, second, again, "with nothing edited since, both workspaces are found again")
 }
+
+// TestHostCheckoutCommitWorkspaceIdentity checks that the workspace of a commit
+// of a host checkout, and what a value can keep of it, is found by a later
+// session whatever the checkout's branches and HEAD have done since, and is
+// another one once the tags, the remotes or the upstream change.
+func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Context, t *testctx.T) {
+	repo := t.TempDir()
+	home := t.TempDir()
+	copyTestdataFixture(ctx, t, filepath.Join(repo, "lister"), "modules", "go", "workspace-identity-lister")
+	copyTestdataFixture(ctx, t, filepath.Join(repo, "commit-lister"), "modules", "go", "workspace-identity-commit-lister")
+	// Unique per run, so nothing an earlier run computed is found.
+	committed := rand.Text()
+	note := filepath.Join(repo, "note.txt")
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "HOME="+home,
+			"GIT_AUTHOR_NAME=Dagger Tests", "GIT_AUTHOR_EMAIL=dagger@example.com",
+			"GIT_COMMITTER_NAME=Dagger Tests", "GIT_COMMITTER_EMAIL=dagger@example.com")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	commit := func(contents string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(note, []byte(contents), 0o644))
+		git("add", ".")
+		git("commit", "-qm", contents)
+	}
+	git("init", "-q", "-b", "main")
+	commit(committed)
+	base := git("rev-parse", "HEAD")
+
+	// What lister returned of each value: its token is the same as an earlier
+	// session's when the value is the same one.
+	// workspace is the workspace of base; commit, tree and repository are what a
+	// function in it can keep of the commit.
+	type found struct{ workspace, commit, tree, repository string }
+	session := func(opts ...dagger.ClientOpt) found {
+		t.Helper()
+		c := connect(ctx, t, append([]dagger.ClientOpt{dagger.WithWorkdir(repo)}, opts...)...)
+		defer func() { require.NoError(t, c.Close()) }()
+		for _, module := range []string{"lister", "commit-lister"} {
+			require.NoError(t, core.NewQuery(c).ModuleSource(filepath.Join(repo, module)).AsModule().Serve(ctx))
+		}
+
+		values, err := testutil.QueryWithClient[struct {
+			CurrentWorkspace struct {
+				Git struct {
+					Head struct {
+						AsRepository struct {
+							Ref struct {
+								AsWorkspace struct {
+									ID  string
+									Git struct {
+										Head struct {
+											TargetCommit, Tree, AsRepository struct{ ID string }
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}](c, t, `query($base: String!) { currentWorkspace { git { head { asRepository { ref(name: $base) { asWorkspace {
+			id
+			git { head { targetCommit { id } tree { id } asRepository { id } } }
+		} } } } } } }`, &testutil.QueryOptions{Variables: map[string]any{"base": base}})
+		require.NoError(t, err)
+		ws := values.CurrentWorkspace.Git.Head.AsRepository.Ref.AsWorkspace
+
+		got, err := testutil.QueryWithClient[struct {
+			Lister struct {
+				Workspace        []string
+				Tree, Repository string
+			}
+			CommitLister struct{ OfCommit string }
+		}](c, t, `query($ws: ID!, $commit: ID!, $tree: ID!, $repository: ID!) {
+			lister {
+				workspace: read(ws: $ws, path: "note.txt")
+				tree: ofDirectory(dir: $tree)
+				repository: ofRepository(repo: $repository)
+			}
+			commitLister { ofCommit(commit: $commit) }
+		}`, &testutil.QueryOptions{Variables: map[string]any{
+			"ws":         ws.ID,
+			"commit":     ws.Git.Head.TargetCommit.ID,
+			"tree":       ws.Git.Head.Tree.ID,
+			"repository": ws.Git.Head.AsRepository.ID,
+		}})
+		require.NoError(t, err)
+		require.Equal(t, committed, got.Lister.Workspace[0])
+		return found{
+			workspace:  got.Lister.Workspace[1],
+			commit:     got.CommitLister.OfCommit,
+			tree:       got.Lister.Tree,
+			repository: got.Lister.Repository,
+		}
+	}
+	sameCommit := func(want, got found, after string) {
+		t.Helper()
+		require.Equal(t, want.workspace, got.workspace, "workspace of the commit after %s", after)
+		require.Equal(t, want.commit, got.commit, "commit after %s", after)
+		require.Equal(t, want.tree, got.tree, "tree with .git after %s", after)
+		require.Equal(t, want.repository, got.repository, "repository of the ref after %s", after)
+	}
+
+	last := session()
+
+	// None of these changes what the commit is.
+	for _, step := range []struct {
+		after string
+		do    func()
+	}{
+		{"a commit on the checked-out branch", func() { commit("second") }},
+		{"an uncommitted edit", func() { require.NoError(t, os.WriteFile(note, []byte("edit"), 0o644)) }},
+		{"a new branch", func() { git("checkout", "-q", "--", "."); git("branch", "other") }},
+		{"a commit on another branch", func() {
+			git("checkout", "-q", "other")
+			commit("other")
+			git("checkout", "-q", "main")
+		}},
+		{"a checkout of another branch at the same commit", func() { git("checkout", "-q", "-b", "twin") }},
+	} {
+		step.do()
+		got := session()
+		sameCommit(last, got, step.after)
+		last = got
+	}
+
+	// Another client finds them too, in its own checkout of the commit at
+	// another path, on a detached HEAD as CI leaves one.
+	elsewhere := t.TempDir()
+	out, err := exec.CommandContext(ctx, "cp", "-a", repo+"/.", elsewhere).CombinedOutput()
+	require.NoError(t, err, string(out))
+	out, err = exec.CommandContext(ctx, "git", "-C", elsewhere, "checkout", "-q", "--detach").CombinedOutput()
+	require.NoError(t, err, string(out))
+	sameCommit(last, session(dagger.WithWorkdir(elsewhere), dagger.WithEnvironmentVariable("XDG_STATE_HOME", t.TempDir())), "another client's checkout")
+
+	// Each of these is something a function can read of the commit. The
+	// branch gets an upstream once its remote is set too.
+	git("config", "branch.twin.merge", "refs/heads/main")
+	for _, step := range []struct {
+		after string
+		args  []string
+	}{
+		{"a new tag", []string{"tag", "light", base}},
+		{"a moved tag", []string{"tag", "-f", "light", "HEAD"}},
+		{"a new annotated tag", []string{"tag", "-a", "-m", "one", "annotated", base}},
+		{"a new message for an annotated tag", []string{"tag", "-f", "-a", "-m", "two", "annotated", base}},
+		{"a new remote", []string{"remote", "add", "origin", "https://example.invalid/one.git"}},
+		{"a changed remote", []string{"remote", "set-url", "origin", "https://example.invalid/two.git"}},
+		{"a branch with an upstream", []string{"config", "branch.twin.remote", "origin"}},
+	} {
+		git(step.args...)
+		got := session()
+		require.NotEqual(t, last.workspace, got.workspace, "workspace of the commit after %s", step.after)
+		require.NotEqual(t, last.commit, got.commit, "commit after %s", step.after)
+		require.NotEqual(t, last.repository, got.repository, "repository of the ref after %s", step.after)
+		last = got
+	}
+}
