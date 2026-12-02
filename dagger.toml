@@ -111,7 +111,7 @@ source = "dagger.io/dotnet/PsScriptAnalyzer"
 source = ".dagger/modules/python-client-dev"
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
-check.skip = ["release-dry-run"]
+check.skip = ["engine:release-dry-run"]
 
 [modules.release]
 source = ".dagger/modules/release"

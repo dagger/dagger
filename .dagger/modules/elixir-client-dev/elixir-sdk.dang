@@ -7,16 +7,6 @@ type ElixirClientDev {
 
   pub sourcePath: String!
 
-  """
-  The dev engine of the workspace
-  """
-  let engine: EngineDev!
-
-  """
-  The API schema of the workspace's engine source
-  """
-  let apiSchema: EngineSchema!
-
   new(
     workspaceDir: Directory!
       @defaultPath(path: "/")
@@ -26,25 +16,47 @@ type ElixirClientDev {
       ]),
     baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def",
     sourcePath: String! = "sdk/elixir",
-    """
-    Workspace the dev engine is built from
-    """
-    ws: Workspace!,
   ) {
     self.workspaceDir = workspaceDir
     self.baseImage = baseImage
     self.sourcePath = sourcePath
-    self.engine = engineDev(ws: ws)
-    self.apiSchema = engineSchema(ws: ws)
     self
+  }
+
+  """
+  The checks and generators that run a dev engine built from the workspace.
+  They are on an object of their own, so that only they are different checks
+  after the engine changes.
+  """
+  pub engine(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): EngineChecks! {
+    EngineChecks(sdk: self, ws: ws)
   }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
   }
 
-  pub devContainer: Container! {
-    engine
+  """
+  The SDK's dev container, with a client of a dev engine built from the
+  workspace
+  """
+  pub devContainer(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Container! {
+    devContainerFor(engineDev(ws: ws))
+  }
+
+  # devContainer, with a client of dev's engine.
+  let devContainerFor(dev: EngineDev!): Container! {
+    dev
       .installClient(
         withBase(source),
       )
@@ -56,41 +68,6 @@ type ElixirClientDev {
   pub lint: Void @check {
     withBase(source)
       .withExec(["mix", "credo"])
-      .sync
-
-    null
-  }
-
-  """
-  Regenerate the Elixir SDK API
-  """
-  pub clientLibrary: Changeset! @generate {
-    # Make sure everything is relative to git root
-    let before = directory
-      .withDirectory(sourcePath, source)
-
-    # Generating needs no engine: the introspection JSON is computed without one.
-    let gen = withCodegen(withBase(source))
-      .withMountedFile("/schema.json", apiSchema.introspectionJson)
-      .withExec(["mix", "dagger.codegen", "generate", "--introspection", "/schema.json", "--outdir", "gen"])
-      .withExec(["mix", "format", "gen/*.ex"])
-      .directory("gen")
-
-    let layer = directory
-      .withDirectory(sourcePath + "/lib/dagger/gen", gen)
-
-    let after = before.withDirectory("", layer)
-
-    after.changes(before)
-  }
-
-  """
-  Run the SDK tests
-  """
-  pub sdkTest: Void @check {
-    devContainer
-      .withoutFile("dagger.json")
-      .withExec(["mix", "test"])
       .sync
 
     null
@@ -111,8 +88,13 @@ type ElixirClientDev {
   """
   Update codegen test snapshots (auto-accept Mneme changes)
   """
-  pub updateCodegenTests: Changeset! {
-    let ctr = withCodegen(devContainer)
+  pub updateCodegenTests(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Changeset! {
+    let ctr = withCodegen(devContainer(ws: ws))
     let before = ctr.directory("/").filter(include: ["sdk/elixir/**"])
     ctr
       .withEnvVariable("MNEME_ACCEPT", "1")
@@ -187,7 +169,12 @@ type ElixirClientDev {
   """
   Sync Elixir image to keep both dev and runtime modules consistent
   """
-  pub syncImage: File! {
+  pub syncImage(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): File! {
     let path = "runtime/main.go"
     let runtimeMainGo = withBase(source)
       .file(path)
@@ -198,7 +185,7 @@ type ElixirClientDev {
       "elixirImage = \"" + baseImage + "\"\n",
     ).contents
 
-    devContainer
+    devContainer(ws: ws)
       .from("golang:1.23-alpine")
       .withNewFile(path, newRuntimeMainGo)
       .withExec(["go", "fmt", path])
@@ -239,5 +226,64 @@ type ElixirClientDev {
 
   let versionFromTag(tag: String!): String! {
     tag.trimPrefix(sourcePath.trimRight("/") + "/")
+  }
+}
+
+"""
+The Elixir SDK's checks and generators that run a dev engine
+"""
+type EngineChecks {
+  let sdk: ElixirClientDev!
+
+  """
+  The dev engine of the workspace
+  """
+  let dev: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(sdk: ElixirClientDev!, ws: Workspace!) {
+    self.sdk = sdk
+    self.dev = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Regenerate the Elixir SDK API
+  """
+  pub clientLibrary: Changeset! @generate {
+    # Make sure everything is relative to git root
+    let before = directory
+      .withDirectory(sdk.sourcePath, sdk.source)
+
+    # Generating needs no engine: the introspection JSON is computed without one.
+    let gen = sdk.withCodegen(sdk.withBase(sdk.source))
+      .withMountedFile("/schema.json", apiSchema.introspectionJson)
+      .withExec(["mix", "dagger.codegen", "generate", "--introspection", "/schema.json", "--outdir", "gen"])
+      .withExec(["mix", "format", "gen/*.ex"])
+      .directory("gen")
+
+    let layer = directory
+      .withDirectory(sdk.sourcePath + "/lib/dagger/gen", gen)
+
+    let after = before.withDirectory("", layer)
+
+    after.changes(before)
+  }
+
+  """
+  Run the SDK tests
+  """
+  pub sdkTest: Void @check {
+    sdk.devContainerFor(dev)
+      .withoutFile("dagger.json")
+      .withExec(["mix", "test"])
+      .sync
+
+    null
   }
 }

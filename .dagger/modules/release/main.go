@@ -321,14 +321,14 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://pkg.go.dev/dagger.io/dagger@" + cmp.Or(version, "main"),
 			dev:  true,
 			release: func(ctx context.Context) error {
-				return goclientdev.New(ws).Release(ctx, tag, goclientdev.GoClientDevReleaseOpts{
+				return goclientdev.New().Release(ctx, tag, goclientdev.GoClientDevReleaseOpts{
 					SourceRepo:  sdkSourceRepo,
 					GitHubToken: githubToken,
 					DestRemote:  goSdkDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return goclientdev.New(ws).ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{
+				return goclientdev.New().ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{
 					SourceRepo: sdkSourceRepo,
 					SourceTag:  tag,
 					DestRemote: goSdkDestRemote,
@@ -341,7 +341,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			tag:  "sdk/python/",
 			link: "https://pypi.org/project/dagger-io/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return pythonclientdev.New(ws).Release(ctx, tag, pythonclientdev.PythonClientDevReleaseOpts{
+				return pythonclientdev.New().Release(ctx, ws, tag, pythonclientdev.PythonClientDevReleaseOpts{
 					PypiRepo:             pypiRepo,
 					PypiURL:              pypiURL,
 					PypiToken:            pypiToken,
@@ -349,7 +349,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, pythonclientdev.New(ws).ReleaseDryRun())
+				return checkError(ctx, pythonclientdev.New().Engine(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				for _, project := range []string{"dagger-io", "dagger-clients-core"} {
@@ -372,7 +372,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://www.npmjs.com/package/@dagger.io/core/v/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
 				npmVersion := strings.TrimPrefix(version, "v")
-				ts := typescriptclientdev.New(ws)
+				ts := typescriptclientdev.New()
 				// Publish only what is not already there. npm refuses a second
 				// publish of a version, so a release re-run to repair the
 				// dist-tag below must not attempt one.
@@ -400,7 +400,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, typescriptclientdev.New(ws).ReleaseCoreDryRun())
+				return checkError(ctx, typescriptclientdev.New().ReleaseCoreDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				npmVersion := strings.TrimPrefix(version, "v")
@@ -424,13 +424,13 @@ func (r *Release) Publish( //nolint:gocyclo
 			tag:  "sdk/elixir/",
 			link: "https://hex.pm/packages/dagger/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return elixirclientdev.New(ws).Publish(ctx, tag, elixirclientdev.ElixirClientDevPublishOpts{
+				return elixirclientdev.New().Publish(ctx, tag, elixirclientdev.ElixirClientDevPublishOpts{
 					HexAPIKey: hexAPIKey,
 					HexAPIURL: hexAPIURL,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, elixirclientdev.New(ws).ReleaseDryRun())
+				return checkError(ctx, elixirclientdev.New().ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				return hexHasReleaseWithDocs(ctx, hexVersionURL(hexAPIURL, strings.TrimPrefix(version, "v")))
@@ -461,14 +461,14 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://packagist.org/packages/dagger/dagger#" + cmp.Or(version, "dev-main"),
 			dev:  true,
 			release: func(ctx context.Context) error {
-				return phpclientdev.New(ws).Release(ctx, tag, phpclientdev.PhpClientDevReleaseOpts{
+				return phpclientdev.New().Release(ctx, ws, tag, phpclientdev.PhpClientDevReleaseOpts{
 					GitHubToken:     githubToken,
 					Dest:            phpSdkDestRemote,
 					ClientsCoreDest: phpClientsCoreDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return phpclientdev.New(ws).ReleaseDryRun(ctx)
+				return phpclientdev.New().ReleaseDryRun(ctx, ws)
 			},
 		},
 		{

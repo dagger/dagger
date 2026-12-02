@@ -19,6 +19,7 @@ type Changeset = core.Changeset
 type Check = core.Check
 type Container = core.Container
 type Directory = core.Directory
+type Engine = core.Engine
 type File = core.File
 type GitRepository = core.GitRepository
 type ID = core.ID

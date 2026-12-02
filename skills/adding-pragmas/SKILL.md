@@ -253,7 +253,7 @@ directive gated to `v1.0.0-0`.
 ./hack/dev dagger call --progress=dots engine-tests test --run 'TestAgents' --pkg ./core/integration/
 
 # then reuse the deployed engine for the rest
-./hack/with-dev dagger check --progress=dots typescript-client:test-nodejs-lts
+./hack/with-dev dagger check --progress=dots typescript-client:engine:test-nodejs-lts
 ./hack/with-dev dagger check --progress=dots typescript-client:lint-typescript typescript-client:format
 ./hack/with-dev dagger check --progress=dots python-client:lint python-client:python-313:unit
 ```

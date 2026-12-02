@@ -72,17 +72,26 @@ func (r *GoClientDev) CompareCodegen(ctx context.Context, sourceTag string, expe
 }
 
 // Build a container to run the go toolchain
-func (r *GoClientDev) DevContainer() *Container { // go-client-dev (../../:0:0)
+func (r *GoClientDev) DevContainer(ws *Workspace) *Container { // go-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("devContainer")
+	q = q.Arg("ws", ws)
 
 	return new(Container).WithGraphQLQuery(q)
 }
 
-// Regenerate the Go SDK API
-func (r *GoClientDev) Generate() *Changeset { // go-client-dev (../../:0:0)
-	q := r.query.Select("generate")
+// The checks and generators that run a dev engine built from the workspace.
+// They are on an object of their own, so that only they are different checks
+// after the engine changes.
+func (r *GoClientDev) Engine(ws *Workspace) *GoClientDevEngineChecks { // go-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("engine")
+	q = q.Arg("ws", ws)
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return &GoClientDevEngineChecks{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // A unique identifier for this GoClientDev.
@@ -141,8 +150,10 @@ func (r *GoClientDev) UnmarshalJSON(bs []byte) error {
 }
 
 // Introspect the API of the dev engine, as a JSON file
-func (r *GoClientDev) IntrospectionJSON() *File { // go-client-dev (../../:0:0)
+func (r *GoClientDev) IntrospectionJSON(ws *Workspace) *File { // go-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("introspectionJson")
+	q = q.Arg("ws", ws)
 
 	return new(File).WithGraphQLQuery(q)
 }
@@ -299,13 +310,6 @@ func (r *GoClientDev) SourcePath(ctx context.Context) (string, error) { // go-cl
 	return response, q.Execute(ctx)
 }
 
-// Test the Go SDK
-func (r *GoClientDev) Test() *Check { // go-client-dev (../../:0:0)
-	q := r.query.Select("test")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 // Workspace with all the files needed to develop the SDK
 func (r *GoClientDev) WorkspaceDir() *Directory { // go-client-dev (../../:0:0)
 	q := r.query.Select("workspaceDir")
@@ -316,6 +320,101 @@ func (r *GoClientDev) WorkspaceDir() *Directory { // go-client-dev (../../:0:0)
 // AsNode returns this GoClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GoClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The Go SDK's checks and generators that run a dev engine
+type GoClientDevEngineChecks struct { // go-client-dev (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *GoClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *GoClientDevEngineChecks {
+	return &GoClientDevEngineChecks{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Regenerate the Go SDK API
+func (r *GoClientDevEngineChecks) Generate() *Changeset { // go-client-dev (../../:0:0)
+	q := r.query.Select("generate")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// A unique identifier for this GoClientDevEngineChecks.
+func (r *GoClientDevEngineChecks) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GoClientDevEngineChecks) XXX_GraphQLType() string {
+	return "GoClientDevEngineChecks"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GoClientDevEngineChecks) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GoClientDevEngineChecks) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GoClientDevEngineChecks) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *GoClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = GoClientDevEngineChecks{query: selectNode(Connect().QueryBuilder(), id, "GoClientDevEngineChecks")}
+	return nil
+}
+
+// Test the Go SDK
+func (r *GoClientDevEngineChecks) Test() *Check { // go-client-dev (../../:0:0)
+	q := r.query.Select("test")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this GoClientDevEngineChecks as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GoClientDevEngineChecks) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
@@ -331,8 +430,7 @@ type GoClientDevOpts struct {
 	SourcePath string // go-client-dev (../../:0:0)
 }
 
-func (r *Query) GoClientDev(ws *Workspace, opts ...GoClientDevOpts) *GoClientDev { // go-client-dev (../../:0:0)
-	assertNotNil("ws", ws)
+func (r *Query) GoClientDev(opts ...GoClientDevOpts) *GoClientDev { // go-client-dev (../../:0:0)
 	q := r.query.Select("goClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `workspaceDir` optional argument
@@ -344,7 +442,6 @@ func (r *Query) GoClientDev(ws *Workspace, opts ...GoClientDevOpts) *GoClientDev
 			q = q.Arg("sourcePath", opts[i].SourcePath)
 		}
 	}
-	q = q.Arg("ws", ws)
 
 	return &GoClientDev{
 		query:     q,
@@ -354,6 +451,6 @@ func (r *Query) GoClientDev(ws *Workspace, opts ...GoClientDevOpts) *GoClientDev
 
 // New calls GoClientDev on the default connection.
 // Use Connect(connection).GoClientDev to call it on an explicit connection.
-func New(ws *Workspace, opts ...GoClientDevOpts) *GoClientDev {
-	return Connect().GoClientDev(ws, opts...)
+func New(opts ...GoClientDevOpts) *GoClientDev {
+	return Connect().GoClientDev(opts...)
 }

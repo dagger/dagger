@@ -94,21 +94,6 @@ type GoClientDev {
   """
   pub sourcePath: String!
 
-  """
-  The dev engine of the workspace
-  """
-  let engine: EngineDev!
-
-  """
-  The engine's test runner, for the workspace
-  """
-  let testRunner: EngineTests!
-
-  """
-  The API schema of the workspace's engine source
-  """
-  let apiSchema: EngineSchema!
-
   new(
     """
     Workspace with all the files needed to develop the SDK
@@ -129,29 +114,41 @@ type GoClientDev {
     Path of the Go SDK source within the workspace
     """
     sourcePath: String! = "sdk/go",
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self
+  }
+
+  """
+  The checks and generators that run a dev engine built from the workspace.
+  They are on an object of their own, so that only they are different checks
+  after the engine changes.
+  """
+  pub engine(
     """
     Workspace the dev engine is built from
     """
     ws: Workspace!,
-  ) {
-    self.workspaceDir = workspaceDir
-    self.sourcePath = sourcePath
-    self.engine = engineDev(ws: ws)
-    self.testRunner = engineTests(ws: ws)
-    self.apiSchema = engineSchema(ws: ws)
-    self
+  ): EngineChecks! {
+    EngineChecks(goSdk: self, ws: ws)
   }
 
   """
   Build a container to run the go toolchain
   """
-  pub devContainer: Container! {
-    devContainerFor(engine)
+  pub devContainer(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Container! {
+    devContainerFor(engineDev(ws: ws), engineTests(ws: ws))
   }
 
-  # devContainer, with a client of dev's engine.
-  let devContainerFor(dev: EngineDev!): Container! {
-    let ctr = testRunner
+  # devContainer, with a client of dev's engine and runner's Go environment.
+  let devContainerFor(dev: EngineDev!, runner: EngineTests!): Container! {
+    let ctr = runner
       .goEnv(source: workspaceDir)
       .withWorkdir(sourcePath)
     # "sdk" is an arbitrary name for state persistence
@@ -163,32 +160,15 @@ type GoClientDev {
   }
 
   """
-  Test the Go SDK
-  """
-  pub test: Void @check {
-    # As the engine's tests run: each package's test binary built by
-    # dagger/go's per-package build, and run from its package's directory.
-    # The tests never run the go command, so they run with the dev engine's
-    # client installed and no Go toolchain.
-    # "sdk" is an arbitrary name for state persistence
-    let client = engine
-      .installClient(service: engine.service("sdk"))
-      .withMountedDirectory("/app", workspaceDir)
-    testRunner.testModule(
-      container: client,
-      source: workspaceDir,
-      module: sourcePath,
-      skip: "TestProvision",
-      testVerbose: true,
-    )
-    null
-  }
-
-  """
   Introspect the API of the dev engine, as a JSON file
   """
-  pub introspectionJson: File! {
-    introspect(devContainer)
+  pub introspectionJson(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): File! {
+    introspect(devContainer(ws: ws))
   }
 
   # The API of the engine that ctr, a devContainer, is a client of.
@@ -236,7 +216,7 @@ type GoClientDev {
     let engine = dev.container
     container
       .from(goSdkCodegenImage)
-      .withFile("/capture/schema.json", introspect(devContainerFor(dev)))
+      .withFile("/capture/schema.json", introspect(devContainerFor(dev, engineTests(ws: ws))))
       .withFile("/capture/engine-source.sha256sum", manifest)
       .withNewFile("/capture/engine-rootfs.digest", engine.rootfs.digest + "\n")
       .withNewFile("/capture/engine-commit", commit + "\n")
@@ -280,37 +260,6 @@ type GoClientDev {
       raise "a retargeted engine symlink matches its commit"
     }
     null
-  }
-
-  """
-  Regenerate the Go SDK API
-  """
-  pub generate: Changeset! @generate {
-    # As the Go SDK's code generation runs: dagger-go-sdk-codegen, on the API
-    # schema the introspect tool computes from the engine's source without an
-    # engine, loading what sdk/go imports through the export driver from
-    # dagger/go's archives, so no go command compiles anything. Generating
-    # writes only Go files, never go.mod.
-    let src = engine.source
-    let sdk = src.directory(sourcePath).asWorkspace
-    let golang = go(version: "1.27")
-    let archives = golang
-      .module(ws: sdk, path: ".", findUp: false)
-      .archives(ws: sdk, dependencies: true, packages: ["."], noTests: true)
-    # A Go image: dagger-go-sdk-codegen finds sdk/go's module with the go command.
-    let ctr = container
-      .from(golang.image(version: "1.27"))
-      .withFile("/usr/local/bin/export-driver", engine.exportDriver)
-      .withMountedDirectory("/gobuild-archives", archives)
-      .withEnvVariable("GOPACKAGESDRIVER", "/usr/local/bin/export-driver")
-      .withEnvVariable("GOLANGCI_EXPORT_ARCHIVES", "/gobuild-archives")
-      .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
-      .withEnvVariable("GOLANGCI_EXPORT_COMPILE", "never")
-      .withDirectory("/src", src)
-      .withWorkdir("/src/" + sourcePath)
-    src
-      .withDirectory(sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
-      .changes(src)
   }
 
   """
@@ -457,5 +406,88 @@ type GoClientDev {
 
   let versionFromTag(tag: String!): String! {
     tag.trimPrefix(sourcePath.trimRight("/") + "/")
+  }
+}
+
+"""
+The Go SDK's checks and generators that run a dev engine
+"""
+type EngineChecks {
+  let goSdk: GoClientDev!
+
+  """
+  The dev engine of the workspace
+  """
+  let dev: EngineDev!
+
+  """
+  The engine's test runner, for the workspace
+  """
+  let testRunner: EngineTests!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(goSdk: GoClientDev!, ws: Workspace!) {
+    self.goSdk = goSdk
+    self.dev = engineDev(ws: ws)
+    self.testRunner = engineTests(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Test the Go SDK
+  """
+  pub test: Void @check {
+    # As the engine's tests run: each package's test binary built by
+    # dagger/go's per-package build, and run from its package's directory.
+    # The tests never run the go command, so they run with the dev engine's
+    # client installed and no Go toolchain.
+    # "sdk" is an arbitrary name for state persistence
+    let client = dev
+      .installClient(service: dev.service("sdk"))
+      .withMountedDirectory("/app", goSdk.workspaceDir)
+    testRunner.testModule(
+      container: client,
+      source: goSdk.workspaceDir,
+      module: goSdk.sourcePath,
+      skip: "TestProvision",
+      testVerbose: true,
+    )
+    null
+  }
+
+  """
+  Regenerate the Go SDK API
+  """
+  pub generate: Changeset! @generate {
+    # As the Go SDK's code generation runs: dagger-go-sdk-codegen, on the API
+    # schema the introspect tool computes from the engine's source without an
+    # engine, loading what sdk/go imports through the export driver from
+    # dagger/go's archives, so no go command compiles anything. Generating
+    # writes only Go files, never go.mod.
+    let src = dev.source
+    let sdk = src.directory(goSdk.sourcePath).asWorkspace
+    let golang = go(version: "1.27")
+    let archives = golang
+      .module(ws: sdk, path: ".", findUp: false)
+      .archives(ws: sdk, dependencies: true, packages: ["."], noTests: true)
+    # A Go image: dagger-go-sdk-codegen finds sdk/go's module with the go command.
+    let ctr = container
+      .from(golang.image(version: "1.27"))
+      .withFile("/usr/local/bin/export-driver", dev.exportDriver)
+      .withMountedDirectory("/gobuild-archives", archives)
+      .withEnvVariable("GOPACKAGESDRIVER", "/usr/local/bin/export-driver")
+      .withEnvVariable("GOLANGCI_EXPORT_ARCHIVES", "/gobuild-archives")
+      .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
+      .withEnvVariable("GOLANGCI_EXPORT_COMPILE", "never")
+      .withDirectory("/src", src)
+      .withWorkdir("/src/" + goSdk.sourcePath)
+    src
+      .withDirectory(goSdk.sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
+      .changes(src)
   }
 }

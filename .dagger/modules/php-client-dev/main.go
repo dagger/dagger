@@ -28,10 +28,8 @@ type PhpClientDev struct {
 	OriginalWorkspace *dagger.Directory // +private
 	Workspace         *dagger.Directory // +private
 	SourcePath        string            // +private
-	// The dev engine built from the workspace, for what runs one
-	Engine *enginedev.EngineDev // +private
-	// The API schema of the workspace's engine source
-	APISchema *engineschema.EngineSchema // +private
+	// Credentials to install on clients of the dev engine
+	ClientDockerConfig *dagger.Secret // +private
 }
 
 // Develop the Dagger PHP SDK (experimental)
@@ -46,23 +44,38 @@ func New(
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace the dev engine is built from. Auto-injected on a direct call;
-	// dependencies don't inherit it, so callers must forward it.
-	ws *dagger.Workspace,
 ) *PhpClientDev {
 	return &PhpClientDev{
-		Workspace:         workspaceDir,
-		OriginalWorkspace: workspaceDir,
-		SourcePath:        sourcePath,
-		Engine: enginedev.New(ws, enginedev.EngineDevOpts{
-			ClientDockerConfig: clientDockerConfig,
-		}),
-		APISchema: engineschema.New(ws),
+		Workspace:          workspaceDir,
+		OriginalWorkspace:  workspaceDir,
+		SourcePath:         sourcePath,
+		ClientDockerConfig: clientDockerConfig,
 	}
 }
 
-func (t PhpClientDev) BaseContainer() *dagger.Container {
-	return t.installClient(t.base())
+// The checks and generators that run a dev engine built from the workspace.
+// They are on an object of their own, so that only they are different checks
+// after the engine changes.
+func (t PhpClientDev) Engine(
+	// Workspace the dev engine is built from
+	ws *dagger.Workspace,
+) *EngineChecks {
+	return &EngineChecks{SDK: &t, Dev: t.devEngine(ws)}
+}
+
+func (t PhpClientDev) devEngine(ws *dagger.Workspace) *enginedev.EngineDev {
+	return enginedev.New(ws, enginedev.EngineDevOpts{
+		ClientDockerConfig: t.ClientDockerConfig,
+	})
+}
+
+// The PHP base container, with a client of a dev engine built from the
+// workspace
+func (t PhpClientDev) BaseContainer(
+	// Workspace the dev engine is built from
+	ws *dagger.Workspace,
+) *dagger.Container {
+	return installClient(t.devEngine(ws), t.base())
 }
 
 // base is the PHP base container, without a Dagger engine.
@@ -89,17 +102,19 @@ func (t PhpClientDev) base() *dagger.Container {
 // Returns the PHP SDK workspace mounted in a dev container, with a client of a
 // dev engine built from the workspace, and working directory set to the SDK source
 func (t PhpClientDev) DevContainer(
+	// Workspace the dev engine is built from
+	ws *dagger.Workspace,
 	// Run composer install before returning the container
 	//+default="false"
 	runInstall bool,
 ) *dagger.Container {
-	return t.installClient(t.container(runInstall))
+	return installClient(t.devEngine(ws), t.container(runInstall))
 }
 
-// installClient binds a dev engine built from the workspace to the given
-// container, and installs its CLI.
-func (t PhpClientDev) installClient(ctr *dagger.Container) *dagger.Container {
-	return t.Engine.InstallClient(enginedev.EngineDevInstallClientOpts{Client: ctr})
+// installClient binds the dev engine to the given container, and installs its
+// CLI.
+func installClient(dev *enginedev.EngineDev, ctr *dagger.Container) *dagger.Container {
+	return dev.InstallClient(enginedev.EngineDevInstallClientOpts{Client: ctr})
 }
 
 // container is the PHP SDK workspace mounted in a container without a Dagger
@@ -147,27 +162,20 @@ func (t PhpClientDev) PhpStan(ctx context.Context) error {
 	return err
 }
 
-// Test the PHP SDK with PHPUnit (https://phpunit.de/)
-// +check
-func (t PhpClientDev) Test(ctx context.Context) error {
-	_, err := t.DevContainer(true).
-		WithExec([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "phpunit"}).Sync(ctx)
-
-	return err
-}
-
-// Regenerate the PHP SDK API
-// +generate
-func (t *PhpClientDev) API() *dagger.Changeset {
-	return t.WithGeneratedClient().Changes()
-}
-
 func (t *PhpClientDev) Changes() *dagger.Changeset {
 	return t.Workspace.Changes(t.OriginalWorkspace)
 }
 
-func (t *PhpClientDev) WithGeneratedClient() *PhpClientDev {
-	relLayer := t.DevContainer(true).
+func (t *PhpClientDev) WithGeneratedClient(
+	// Workspace the dev engine is built from
+	ws *dagger.Workspace,
+) *PhpClientDev {
+	return t.withGeneratedClient(t.devEngine(ws))
+}
+
+// WithGeneratedClient, with the client that dev's engine generates.
+func (t *PhpClientDev) withGeneratedClient(dev *enginedev.EngineDev) *PhpClientDev {
+	relLayer := installClient(dev, t.container(true)).
 		WithExec([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "dagger", "api", "exec", "--load-workspace-modules", "./scripts/codegen.php"}).
 		Directory(".").
 		Filter(dagger.DirectoryFilterOpts{
@@ -186,13 +194,15 @@ func (t *PhpClientDev) WithGeneratedClient() *PhpClientDev {
 // The packages a release publishes, built by dagger/php-sdk: dagger/, the SDK
 // library, and clients-core/, the core client generated from this workspace's API
 func (t PhpClientDev) Libraries(
+	// Workspace the dev engine that generates the libraries is built from
+	ws *dagger.Workspace,
 	// The version of the packages, without a leading "v"
 	version string,
 	// The version of the library that the core client requires, if not version
 	// +optional
 	requirement string,
 ) *dagger.Directory {
-	return phpsdk.New().Libraries().Dist(version, t.APISchema.IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
+	return phpsdk.New().Libraries().Dist(version, engineschema.New(ws).IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
 		Requirement: requirement,
 	})
 }
@@ -201,6 +211,8 @@ func (t PhpClientDev) Libraries(
 // +cache="session"
 func (t PhpClientDev) ReleaseDryRun(
 	ctx context.Context,
+	// Workspace the dev engine that generates the libraries is built from
+	ws *dagger.Workspace,
 	// Tag to fake-release: names the version and the destination tag. The
 	// content is the workspace's, which must be at that tag.
 	// +default="main"
@@ -212,7 +224,7 @@ func (t PhpClientDev) ReleaseDryRun(
 	// +default="https://github.com/dagger/dagger-php-clients-core.git"
 	clientsCoreDestRemote string,
 ) error {
-	return t.release(ctx, sourceTag, destRemote, clientsCoreDestRemote, nil, true)
+	return t.release(ctx, ws, sourceTag, destRemote, clientsCoreDestRemote, nil, true)
 }
 
 // Get v1.2.3 from sdk/php/v1.2.3
@@ -225,6 +237,8 @@ func (t PhpClientDev) VersionFromTag(tag string) string {
 // +cache="session"
 func (t PhpClientDev) Release(
 	ctx context.Context,
+	// Workspace the dev engine that generates the libraries is built from
+	ws *dagger.Workspace,
 
 	// Tag to release: names the version and the destination tag. The content
 	// is the workspace's, which must be at that tag.
@@ -239,11 +253,13 @@ func (t PhpClientDev) Release(
 	// +optional
 	githubToken *dagger.Secret,
 ) error {
-	return t.release(ctx, sourceTag, dest, clientsCoreDest, githubToken, false)
+	return t.release(ctx, ws, sourceTag, dest, clientsCoreDest, githubToken, false)
 }
 
 func (t PhpClientDev) release(
 	ctx context.Context,
+	// Workspace the dev engine that generates the libraries is built from
+	ws *dagger.Workspace,
 	sourceTag, dest, clientsCoreDest string,
 	githubToken *dagger.Secret,
 	dryRun bool,
@@ -261,7 +277,7 @@ func (t PhpClientDev) release(
 		}
 		version, requirement = match[1], "dev-main"
 	}
-	libraries := t.Libraries(version, requirement)
+	libraries := t.Libraries(ws, version, requirement)
 	if dryRun {
 		if err := phpsdk.New().Libraries().Check(ctx, libraries); err != nil {
 			return err
@@ -295,4 +311,27 @@ func (t PhpClientDev) release(
 		}
 	}
 	return nil
+}
+
+// The PHP SDK's checks and generators that run a dev engine
+type EngineChecks struct {
+	SDK *PhpClientDev // +private
+	// The dev engine built from the workspace
+	Dev *enginedev.EngineDev // +private
+}
+
+// Test the PHP SDK with PHPUnit (https://phpunit.de/)
+// +check
+func (t EngineChecks) Test(ctx context.Context) error {
+	_, err := installClient(t.Dev, t.SDK.container(true)).
+		WithExec([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "phpunit"}).Sync(ctx)
+
+	return err
+}
+
+// Regenerate the PHP SDK API
+// +generate
+func (t EngineChecks) API() *dagger.Changeset {
+	sdk := *t.SDK
+	return sdk.withGeneratedClient(t.Dev).Changes()
 }

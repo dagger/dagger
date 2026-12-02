@@ -40,15 +40,12 @@ func (r *PhpClientDev) WithGraphQLQuery(q *querybuilder.Selection) *PhpClientDev
 	}
 }
 
-// Regenerate the PHP SDK API
-func (r *PhpClientDev) API() *Changeset { // php-client-dev (../../main.go:161:1)
-	q := r.query.Select("api")
-
-	return new(Changeset).WithGraphQLQuery(q)
-}
-
-func (r *PhpClientDev) BaseContainer() *Container { // php-client-dev (../../main.go:64:1)
+// The PHP base container, with a client of a dev engine built from the
+// workspace
+func (r *PhpClientDev) BaseContainer(ws *Workspace) *Container { // php-client-dev (../../main.go:74:1)
+	assertNotNil("ws", ws)
 	q := r.query.Select("baseContainer")
+	q = q.Arg("ws", ws)
 
 	return new(Container).WithGraphQLQuery(q)
 }
@@ -64,12 +61,13 @@ type PhpClientDevDevContainerOpts struct {
 	//
 	// Run composer install before returning the container
 	//
-	RunInstall bool // php-client-dev (../../main.go:94:2)
+	RunInstall bool // php-client-dev (../../main.go:109:2)
 }
 
 // Returns the PHP SDK workspace mounted in a dev container, with a client of a
 // dev engine built from the workspace, and working directory set to the SDK source
-func (r *PhpClientDev) DevContainer(opts ...PhpClientDevDevContainerOpts) *Container { // php-client-dev (../../main.go:91:1)
+func (r *PhpClientDev) DevContainer(ws *Workspace, opts ...PhpClientDevDevContainerOpts) *Container { // php-client-dev (../../main.go:104:1)
+	assertNotNil("ws", ws)
 	q := r.query.Select("devContainer")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `runInstall` optional argument
@@ -77,8 +75,23 @@ func (r *PhpClientDev) DevContainer(opts ...PhpClientDevDevContainerOpts) *Conta
 			q = q.Arg("runInstall", opts[i].RunInstall)
 		}
 	}
+	q = q.Arg("ws", ws)
 
 	return new(Container).WithGraphQLQuery(q)
+}
+
+// The checks and generators that run a dev engine built from the workspace.
+// They are on an object of their own, so that only they are different checks
+// after the engine changes.
+func (r *PhpClientDev) Engine(ws *Workspace) *PhpClientDevEngineChecks { // php-client-dev (../../main.go:59:1)
+	assertNotNil("ws", ws)
+	q := r.query.Select("engine")
+	q = q.Arg("ws", ws)
+
+	return &PhpClientDevEngineChecks{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // A unique identifier for this PhpClientDev.
@@ -141,12 +154,13 @@ type PhpClientDevLibrariesOpts struct {
 	//
 	// The version of the library that the core client requires, if not version
 	//
-	Requirement string // php-client-dev (../../main.go:193:2)
+	Requirement string // php-client-dev (../../main.go:203:2)
 }
 
 // The packages a release publishes, built by dagger/php-sdk: dagger/, the SDK
 // library, and clients-core/, the core client generated from this workspace's API
-func (r *PhpClientDev) Libraries(version string, opts ...PhpClientDevLibrariesOpts) *Directory { // php-client-dev (../../main.go:188:1)
+func (r *PhpClientDev) Libraries(ws *Workspace, version string, opts ...PhpClientDevLibrariesOpts) *Directory { // php-client-dev (../../main.go:196:1)
+	assertNotNil("ws", ws)
 	q := r.query.Select("libraries")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `requirement` optional argument
@@ -154,20 +168,21 @@ func (r *PhpClientDev) Libraries(version string, opts ...PhpClientDevLibrariesOp
 			q = q.Arg("requirement", opts[i].Requirement)
 		}
 	}
+	q = q.Arg("ws", ws)
 	q = q.Arg("version", version)
 
 	return new(Directory).WithGraphQLQuery(q)
 }
 
 // Lint the PHP code with PHP CodeSniffer (https://github.com/squizlabs/PHP_CodeSniffer)
-func (r *PhpClientDev) PhpCodeSniffer() *Check { // php-client-dev (../../main.go:131:1)
+func (r *PhpClientDev) PhpCodeSniffer() *Check { // php-client-dev (../../main.go:146:1)
 	q := r.query.Select("phpCodeSniffer")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
 // Analyze the PHP code with PHPStan (https://phpstan.org)
-func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:141:1)
+func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:156:1)
 	q := r.query.Select("phpStan")
 
 	return new(Check).WithGraphQLQuery(q)
@@ -177,16 +192,17 @@ func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:141:1
 type PhpClientDevReleaseOpts struct {
 
 	// Default: "https://github.com/dagger/dagger-php-sdk.git"
-	Dest string // php-client-dev (../../main.go:235:2)
+	Dest string // php-client-dev (../../main.go:249:2)
 
 	// Default: "https://github.com/dagger/dagger-php-clients-core.git"
-	ClientsCoreDest string // php-client-dev (../../main.go:238:2)
+	ClientsCoreDest string // php-client-dev (../../main.go:252:2)
 
-	GitHubToken *Secret // php-client-dev (../../main.go:240:2)
+	GitHubToken *Secret // php-client-dev (../../main.go:254:2)
 }
 
 // Publish the PHP SDK
-func (r *PhpClientDev) Release(ctx context.Context, sourceTag string, opts ...PhpClientDevReleaseOpts) error { // php-client-dev (../../main.go:226:1)
+func (r *PhpClientDev) Release(ctx context.Context, ws *Workspace, sourceTag string, opts ...PhpClientDevReleaseOpts) error { // php-client-dev (../../main.go:238:1)
+	assertNotNil("ws", ws)
 	if r.release != nil {
 		return nil
 	}
@@ -205,6 +221,7 @@ func (r *PhpClientDev) Release(ctx context.Context, sourceTag string, opts ...Ph
 			q = q.Arg("githubToken", opts[i].GitHubToken)
 		}
 	}
+	q = q.Arg("ws", ws)
 	q = q.Arg("sourceTag", sourceTag)
 
 	return q.Execute(ctx)
@@ -218,23 +235,24 @@ type PhpClientDevReleaseDryRunOpts struct {
 	//
 	//
 	// Default: "main"
-	SourceTag string // php-client-dev (../../main.go:207:2)
+	SourceTag string // php-client-dev (../../main.go:219:2)
 	//
 	// Target git remote to fake-release the library *to*
 	//
 	//
 	// Default: "https://github.com/dagger/dagger-php-sdk.git"
-	DestRemote string // php-client-dev (../../main.go:210:2)
+	DestRemote string // php-client-dev (../../main.go:222:2)
 	//
 	// Target git remote to fake-release the core client *to*
 	//
 	//
 	// Default: "https://github.com/dagger/dagger-php-clients-core.git"
-	ClientsCoreDestRemote string // php-client-dev (../../main.go:213:2)
+	ClientsCoreDestRemote string // php-client-dev (../../main.go:225:2)
 }
 
 // Test the publishing process
-func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, opts ...PhpClientDevReleaseDryRunOpts) error { // php-client-dev (../../main.go:202:1)
+func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, ws *Workspace, opts ...PhpClientDevReleaseDryRunOpts) error { // php-client-dev (../../main.go:212:1)
+	assertNotNil("ws", ws)
 	if r.releaseDryRun != nil {
 		return nil
 	}
@@ -253,26 +271,20 @@ func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, opts ...PhpClientDevRe
 			q = q.Arg("clientsCoreDestRemote", opts[i].ClientsCoreDestRemote)
 		}
 	}
+	q = q.Arg("ws", ws)
 
 	return q.Execute(ctx)
 }
 
 // Source returns the source directory for the PHP SDK
-func (r *PhpClientDev) Source() *Directory { // php-client-dev (../../main.go:125:1)
+func (r *PhpClientDev) Source() *Directory { // php-client-dev (../../main.go:140:1)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
 }
 
-// Test the PHP SDK with PHPUnit (https://phpunit.de/)
-func (r *PhpClientDev) Test() *Check { // php-client-dev (../../main.go:152:1)
-	q := r.query.Select("test")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 // Get v1.2.3 from sdk/php/v1.2.3
-func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, error) { // php-client-dev (../../main.go:219:1)
+func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, error) { // php-client-dev (../../main.go:231:1)
 	if r.versionFromTag != nil {
 		return *r.versionFromTag, nil
 	}
@@ -285,8 +297,10 @@ func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, 
 	return response, q.Execute(ctx)
 }
 
-func (r *PhpClientDev) WithGeneratedClient() *PhpClientDev { // php-client-dev (../../main.go:169:1)
+func (r *PhpClientDev) WithGeneratedClient(ws *Workspace) *PhpClientDev { // php-client-dev (../../main.go:169:1)
+	assertNotNil("ws", ws)
 	q := r.query.Select("withGeneratedClient")
+	q = q.Arg("ws", ws)
 
 	return &PhpClientDev{
 		query:     q,
@@ -300,27 +314,121 @@ func (r *PhpClientDev) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// The PHP SDK's checks and generators that run a dev engine
+type PhpClientDevEngineChecks struct { // php-client-dev (../../main.go:317:6)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *PhpClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *PhpClientDevEngineChecks {
+	return &PhpClientDevEngineChecks{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Regenerate the PHP SDK API
+func (r *PhpClientDevEngineChecks) API() *Changeset { // php-client-dev (../../main.go:334:1)
+	q := r.query.Select("api")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// A unique identifier for this PhpClientDevEngineChecks.
+func (r *PhpClientDevEngineChecks) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *PhpClientDevEngineChecks) XXX_GraphQLType() string {
+	return "PhpClientDevEngineChecks"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *PhpClientDevEngineChecks) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *PhpClientDevEngineChecks) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *PhpClientDevEngineChecks) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *PhpClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = PhpClientDevEngineChecks{query: selectNode(Connect().QueryBuilder(), id, "PhpClientDevEngineChecks")}
+	return nil
+}
+
+// Test the PHP SDK with PHPUnit (https://phpunit.de/)
+func (r *PhpClientDevEngineChecks) Test() *Check { // php-client-dev (../../main.go:325:1)
+	q := r.query.Select("test")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this PhpClientDevEngineChecks as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *PhpClientDevEngineChecks) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // PhpClientDevOpts contains options for Query.PhpClientDev
 type PhpClientDevOpts struct {
 	//
 	// A directory with all the files needed to develop the SDK
 	//
-	WorkspaceDir *Directory // php-client-dev (../../main.go:42:2)
+	WorkspaceDir *Directory // php-client-dev (../../main.go:40:2)
 	//
 	// The path of the SDK source in the workspace
 	//
 	//
 	// Default: "sdk/php"
-	SourcePath string // php-client-dev (../../main.go:45:2)
+	SourcePath string // php-client-dev (../../main.go:43:2)
 	//
 	// A docker config file with credentials to install on clients.
 	//
-	ClientDockerConfig *Secret // php-client-dev (../../main.go:48:2)
+	ClientDockerConfig *Secret // php-client-dev (../../main.go:46:2)
 }
 
 // Develop the Dagger PHP SDK (experimental)
-func (r *Query) PhpClientDev(ws *Workspace, opts ...PhpClientDevOpts) *PhpClientDev { // php-client-dev (../../main.go:38:1)
-	assertNotNil("ws", ws)
+func (r *Query) PhpClientDev(opts ...PhpClientDevOpts) *PhpClientDev { // php-client-dev (../../main.go:36:1)
 	q := r.query.Select("phpClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `workspaceDir` optional argument
@@ -336,7 +444,6 @@ func (r *Query) PhpClientDev(ws *Workspace, opts ...PhpClientDevOpts) *PhpClient
 			q = q.Arg("clientDockerConfig", opts[i].ClientDockerConfig)
 		}
 	}
-	q = q.Arg("ws", ws)
 
 	return &PhpClientDev{
 		query:     q,
@@ -348,6 +455,6 @@ func (r *Query) PhpClientDev(ws *Workspace, opts ...PhpClientDevOpts) *PhpClient
 // Use Connect(connection).PhpClientDev to call it on an explicit connection.
 //
 // Develop the Dagger PHP SDK (experimental)
-func New(ws *Workspace, opts ...PhpClientDevOpts) *PhpClientDev {
-	return Connect().PhpClientDev(ws, opts...)
+func New(opts ...PhpClientDevOpts) *PhpClientDev {
+	return Connect().PhpClientDev(opts...)
 }
