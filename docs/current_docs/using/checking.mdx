@@ -131,6 +131,92 @@ dagger check github.com/dagger/dagger@main:golang
 
 The `dag://` prefix is optional for command arguments. One command can select one workspace. Relative addresses in the same command use that workspace.
 
+## Check only what changed
+
+A change affects a check when something the check reads is different with the change. `dagger check` can plan the checks of the workspace before a change and with it, and run only those that are not the same on both sides.
+
+```shell
+dagger check --uncommitted
+```
+
+One flag names the change. They exclude each other.
+
+| Flag | What changed | The base it is compared with |
+| --- | --- | --- |
+| `--uncommitted` | The edits not yet committed | HEAD |
+| `--since=REV` | The commits since `REV`, and the edits not yet committed | The merge base of `REV` and HEAD |
+| `--changed=PATH` | `PATH`. Repeat the flag to name more paths | The workspace without `PATH` |
+
+`--uncommitted` and `--since` read the change from Git, so an edit to a file that Git ignores is not a change. `--changed` names paths and does not use Git. A path is relative to the current directory, and a directory means everything under it. A path that does not exist is an error, and so is one with `*`, `?`, `[` or `\` in it, which the engine reads as part of a pattern: name the directory it is in instead.
+
+The flags cannot be used with scale-out, because a check is made on a cloud engine there and there is nothing to compare.
+
+Names, filters and `--skip` narrow the checks as they do for any run. With `-l`, the checks that are affected are listed, each with the reason it was selected:
+
+```shell
+dagger check -l --changed src/a.txt --changed docs/readme.md
+```
+
+```text
+2 of 2 checks are affected by 2 named paths
+
+NAME                          REASON                       LINK
+verifyApp, app.verify-app     depends on `src/a.txt`       dag://?name=verifyApp
+verifyDocs, docs.verify-docs  depends on `docs/readme.md`  dag://?name=verifyDocs
+```
+
+The first line says how many of the selected checks are affected. When a single check is listed, the table has no `NAME` column, because there is nothing to tell apart:
+
+```shell
+dagger check -l --since=main
+```
+
+```text
+1 of 2 checks are affected by 1 changed file
+Edits to files Git ignores are not changes here.
+
+REASON                       LINK
+depends on `docs/readme.md`  dag://?name=verifyDocs
+```
+
+Without `-l`, the same checks run, and nothing else does. When nothing is affected, the command says so and exits successfully.
+
+### Reasons
+
+The reason names what changed in something the check reads:
+
+- **A file or a directory**: ``depends on `src/a.txt` ``, naming the first few changed files and how many more there are
+- **A module's code**: ``module `app` changed in `app/main.dang` ``, naming the changed files under the module's source or under the source of a module it depends on
+- **A module's settings**: ``settings of module `app` in `dagger.toml` ``, when the only change near the module is in the workspace's config
+- **One of several files**: ``depends on `app/config.yaml` or `docs/config.yaml` ``, when the file that changed fits more than one of the changed files
+- **A new check**: `new check`, for a check that the workspace did not have before the change
+- **The whole workspace**: `takes the whole workspace`, for a check that reads everything in it
+- **The commit**: `takes the commit`, for a check that reads the Git commit, which differs whenever HEAD does
+- **A directory a module made**: ``depends on a directory whose `_headers_.gohdr` changed``, when the check reads a directory that a module made from the workspace, and what differs in it is not a file that changed
+- **Anything else**: `depends on something that changed`, for an input that is none of these, followed by the function of a module that the check reached it through, when there is one. It is left out when the check has a reason with a name
+
+A check is selected by what it holds, which can be more than it needs. A module that is given the workspace and keeps what it reads from it is told by the files it kept.
+
+With `--uncommitted` and `--since`, the first lines also say how many checks the change removes, and name the first few. They are not selected, as there is nothing to run.
+
+A check that cannot be compared is selected too, with the reason. The command never leaves a check out because it could not compare it. When a whole side of the comparison cannot be planned, which happens when a changed `dagger.toml` does not parse, every check is selected and one line above the table says why.
+
+`--changed=dagger.toml` selects every check. The workspace cannot be loaded without its config, and the reason is ``depends on `dagger.toml` ``.
+
+A workspace selected by a Git ref works the same way. `--since` finds the merge base in that repository, so the repository has to hold the history back to it.
+
+`--uncommitted` and `--since` cannot read the changes of a shallow clone, which is what many CI systems check out by default. They fail and say to run `git fetch --unshallow`. `--changed` reads no Git and works in a shallow clone.
+
+`--uncommitted` and `--since` cannot read the changes inside a submodule either. They fail and name the submodule that changed, in a repository that has submodules. Name the paths with `--changed` instead.
+
+### What it cannot see
+
+A check is selected by what it is given. A change that reaches a check in another way is not seen:
+
+- **An edit to a file that Git ignores**, with `--uncommitted` and `--since`.
+- **Files that another module of the workspace reads on its own,** by its own default path, or in a module that the workspace serves without `dagger.toml` declaring it. When a check calls such a module and does not pass the files, a change to them does not select the check. These files are not part of what the function cache keys such a check on, so a result from before the change can be reused when the check is run without these flags. Passing the files in the call, or giving the check's own function the default path, makes the change seen.
+- **Anything that is not in the workspace**, such as a live URL.
+
 ## Stop on first failure
 
 By default every check runs so you see all failures at once. To cancel the rest as soon as one fails:

@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  A workspace with edits, or made from a checkout's commit, is now read as it is in more places: a `File` argument with a default path, `Workspace.findUp`, a module installed by an absolute path, and the `dagger.toml` that uncommitted changes add or remove. A `GitRef` or `GitRepository` argument with a default path gets the repository in a workspace made from a checkout's commit. A function of a module loaded as a directory runs again when a client that `dagger.toml` declares for the module changes.
+time: 2026-12-02T12:00:00Z
+custom:
+  Author: sipsma
+  PR: "15325"
