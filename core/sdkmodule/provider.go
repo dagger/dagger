@@ -21,6 +21,7 @@ const (
 	findClientRootFunction    = "findClientRoot"
 	generateScopeFunction     = "generateScope"
 	defaultModulePathFunction = "defaultModulePath"
+	scopeSourcesFunction      = "scopeSources"
 )
 
 // Provider is one loaded SDK module.
@@ -202,6 +203,44 @@ func (provider *Provider) GenerateScope(
 	})
 }
 
+// ImplementsScopeSources reports whether this provider implements the
+// optional scopeSources function.
+func (provider *Provider) ImplementsScopeSources() bool {
+	return provider.funcs[scopeSourcesFunction] != nil
+}
+
+// ScopeSources asks the provider for the files that generating the scopes reads
+// or writes, at their paths from the root of ws. ws is at the root of the
+// workspace, and the scopes are paths from it. The result is empty when the
+// provider can't say. Callers must check ImplementsScopeSources first.
+func (provider *Provider) ScopeSources(
+	ctx context.Context,
+	ws dagql.ObjectResult[*core.Workspace],
+	moduleScopes []string,
+	clientScopes []string,
+) (dagql.ObjectResult[*core.Directory], error) {
+	var result dagql.ObjectResult[*core.Directory]
+	inst, err := provider.instantiate(ctx)
+	if err != nil {
+		return result, err
+	}
+	wsID, err := ws.ID()
+	if err != nil {
+		return result, fmt.Errorf("SDK module scopeSources workspace ID: %w", err)
+	}
+	if err := inst.dag.Select(ctx, inst.object, &result, dagql.Selector{
+		Field: scopeSourcesFunction,
+		Args: []dagql.NamedInput{
+			{Name: "ws", Value: dagql.NewID[*core.Workspace](wsID)},
+			{Name: "moduleScopes", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(moduleScopes...))},
+			{Name: "clientScopes", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(clientScopes...))},
+		},
+	}); err != nil {
+		return result, fmt.Errorf("call SDK module scopeSources: %w", err)
+	}
+	return result, nil
+}
+
 type instance struct {
 	dag    *dagql.Server
 	object dagql.AnyObjectResult
@@ -295,6 +334,16 @@ func (provider *Provider) validate() error {
 			},
 			optional: true,
 		},
+		{
+			name:   scopeSourcesFunction,
+			result: "Directory",
+			args: []argumentShape{
+				{name: "ws", typ: "Workspace!"},
+				{name: "moduleScopes", typ: "[String!]!"},
+				{name: "clientScopes", typ: "[String!]!"},
+			},
+			optional: true,
+		},
 	}
 
 	for _, check := range checks {
@@ -338,7 +387,7 @@ func implementedFunctions(mod *core.Module) map[string]*core.Function {
 	for _, fn := range main.Functions {
 		name := strcase.ToLowerCamel(fn.Self().Name)
 		switch name {
-		case findClientRootFunction, generateScopeFunction, defaultModulePathFunction:
+		case findClientRootFunction, generateScopeFunction, defaultModulePathFunction, scopeSourcesFunction:
 			functions[name] = fn.Self()
 		}
 	}

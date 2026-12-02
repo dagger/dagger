@@ -195,8 +195,12 @@ func (ModuleSuite) TestContextGitOfWorkspaceCommit(ctx context.Context, t *testc
 
 // Planning the checks of HEAD's workspace, as a comparison does for a side,
 // leaves a check of the checkout to run on the checkout, even one whose module
-// reads the changed file only through a dependency's +defaultPath.
+// reads the changed file only through a dependency's +defaultPath. So does
+// asking what an SDK's staleness check reads.
 func (ModuleSuite) TestContextSidePlanChangesNoRun(ctx context.Context, t *testctx.T) {
+	// The SDK module is served over Git, as a local one is not asked what its
+	// check reads. Its service outlives the sessions of the subtests.
+	sdk := serveSDKSources(ctx, t, connect(ctx, t), map[string]string{"says": sdkSources})
 	for _, closed := range []bool{false, true} {
 		name := "a side planned in the run's session"
 		if closed {
@@ -222,9 +226,24 @@ func (ModuleSuite) TestContextSidePlanChangesNoRun(ctx context.Context, t *testc
 }
 `,
 				"data/x": "HEAD's data",
+				"dagger.toml": `[modules.reader]
+source = "reader"
+
+[modules.scope-sdk]
+source = "` + sdk.source("says") + `"
+
+[sdks.test]
+module = "scope-sdk"
+
+[sdks.test.scopes.tool]
+clients = ["./reader"]
+`,
+				"tool/input.txt":     "HEAD's input",
+				"tool/generated.txt": "HEAD's input",
 			})
 			edit := func() {
 				require.NoError(t, os.WriteFile(filepath.Join(workdir, "data", "x"), []byte("the checkout's data"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(workdir, "tool", "input.txt"), []byte("the checkout's input"), 0o644))
 			}
 			// A session reads a file it has read once: edit before the run's
 			// session reads anything.
@@ -247,6 +266,8 @@ func (ModuleSuite) TestContextSidePlanChangesNoRun(ctx context.Context, t *testc
 } } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": headID}})
 			require.NoError(t, err)
 			require.NotEmpty(t, side.Node.Artifacts.One.Value.ID)
+			sideStale := staleSDKCheck(t, c, headID, `id reads: __reads { id }`)
+			require.NotEmpty(t, sideStale.Reads.ID, "the side is asked what the SDK's check reads")
 			if closed {
 				require.NoError(t, c.Close())
 				edit()
@@ -255,6 +276,35 @@ func (ModuleSuite) TestContextSidePlanChangesNoRun(ctx context.Context, t *testc
 
 			_, failure := plannedReport(ctx, t, c, core.NewQuery(c).CurrentWorkspace())
 			require.Contains(t, failure, "the checkout's data")
+			liveID, err := core.NewQuery(c).CurrentWorkspace().ID(ctx)
+			require.NoError(t, err)
+			liveStale := staleSDKCheck(t, c, liveID, `sync { error { message } }`)
+			require.Contains(t, liveStale.Sync.Error.Message, "generated files are not up to date")
 		})
 	}
+}
+
+type plannedStaleCheck struct {
+	ID    string
+	Reads struct{ ID string }
+	Sync  struct {
+		Error struct{ Message string }
+	}
+}
+
+// staleSDKCheck reads fields of the check that what the SDK scope-sdk generates
+// in a workspace is up to date.
+func staleSDKCheck(t *testctx.T, c *dagger.Client, wsID core.ID, fields string) plannedStaleCheck {
+	t.Helper()
+	res, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct {
+				One struct{ Value plannedStaleCheck }
+			}
+		}
+	}](c, t, `query($ws: ID!) { node(id: $ws) { ... on Workspace {
+  artifacts(include: ["scope-sdk/generate/stale"]) { one { value { ... on Check { `+fields+` } } } }
+} } }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
+	require.NoError(t, err)
+	return res.Node.Artifacts.One.Value
 }

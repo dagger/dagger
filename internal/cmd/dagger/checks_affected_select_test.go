@@ -76,6 +76,27 @@ func TestDecide(t *testing.T) {
 	require.Equal(t, []handlePair{{before: "h2", after: "h2b"}}, pendingPairs(verdicts))
 }
 
+// Where both sides say what a check reads, that is what is compared, not the
+// checks.
+func TestDecideByWhatChecksRead(t *testing.T) {
+	before := checkPlan{
+		"reads the same": {ID: "h1", Reads: "r1"},
+		"reads another":  {ID: "h2", Reads: "r2"},
+		"said by one":    {ID: "h3", Reads: "r3"},
+		"same check":     {ID: "h4"},
+	}
+	after := checkPlan{
+		"reads the same": {ID: "h1b", Reads: "r1"},
+		"reads another":  {ID: "h2b", Reads: "r2b"},
+		"said by one":    {ID: "h3b"},
+		"same check":     {ID: "h4", Reads: "r4"},
+	}
+	verdicts := decide(keyed("reads the same", "reads another", "said by one", "same check"), before, after, "new check")
+
+	require.Equal(t, []string{"reads another", "said by one"}, affectedURIs(verdicts))
+	require.Equal(t, []handlePair{{before: "r2", after: "r2b"}, {before: "h3", after: "h3b"}}, pendingPairs(verdicts))
+}
+
 func TestDecideChecksThatShareAKey(t *testing.T) {
 	plan := checkPlan{"twin": {Item: "i1", Error: notToldApart}, "other": {ID: "h1"}}
 	verdicts := decide(append(keyed("twin", "other"), keyed("twin")...), plan, plan, "new check")

@@ -580,7 +580,28 @@ defaultModulePath(
 ): String!
 ```
 
-The engine must validate the complete names, arguments, and result types of required functions. When `defaultModulePath` exists, the engine must also validate its complete shape. An SDK module that does not implement the optional function still implements the interface.
+An SDK module can also implement this optional function:
+
+```graphql
+"""
+Return the files that generating the scopes reads or writes, at their paths
+from the workspace root.
+
+Return null when that can't be said.
+"""
+scopeSources(
+  """The command invocation workspace, at its root."""
+  ws: Workspace!
+
+  """Recorded scopes that are modules, as paths from the workspace root."""
+  moduleScopes: [String!]!
+
+  """The other recorded scopes, as paths from the workspace root."""
+  clientScopes: [String!]!
+): Directory
+```
+
+The engine must validate the complete names, arguments, and result types of required functions. When an optional function exists, the engine must also validate its complete shape. An SDK module that does not implement the optional functions still implements the interface.
 
 The engine must not detect this interface from legacy runtime functions.
 
@@ -631,6 +652,18 @@ The engine validates a nonempty result as a workspace-root-relative destination 
 An absent function or an empty result selects the engine default path.
 
 The engine persists the selected path before generation. It never calls the function again for that module. An SDK update cannot move an existing module.
+
+### `scopeSources`
+
+This function lets `dagger check --uncommitted`, `--since` and `--changed` tell whether a change can affect the check that an SDK's generated files are up to date. It does not change what that check runs on.
+
+The engine calls it for one SDK's part of the plan: once per set of effective settings, with all the scopes that have them. Scopes of other SDKs that those scopes depend on are asked of their own SDK. If one SDK of the plan has no `scopeSources` function, or one call returns null, the check is compared as it is without them.
+
+The result must hold every file that generating the scopes reads or writes. A generated file that the SDK overwrites without reading belongs in it too: editing or removing that file changes what the check says. The function must return null when anything but the files of the workspace can change the outcome.
+
+The engine adds the workspace config and lock files, and the sources of the local client targets and of their local dependencies. The function does not need to return them. The engine does not collect what a local SDK module is made of: if an SDK module of the plan is local, the check is compared as it is without the function.
+
+A missing file in the result is not detected by the engine: an edit of that file then does not select the check. An SDK should test that generating from only the returned files writes what generating from the whole workspace writes.
 
 ### `generateScope`
 
