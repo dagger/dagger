@@ -42,7 +42,7 @@ func (a *Artifact) LocalPath() []string {
 			Field:          node.Name,
 			CollectionItem: node.CollectionDimension != nil,
 			ModuleRoot: node.Parent == nil ||
-				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && len(node.Path()) == 1,
+				a.ModuleName != "" && SameCLIName(node.Name, a.ModuleName) && node.pathLen() == 1,
 		}
 		route = append(route, step)
 		if step.CollectionItem || step.ModuleRoot {
