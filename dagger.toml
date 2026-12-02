@@ -46,6 +46,9 @@ source = "github.com/dagger/go@v0.5.0"
 
 [modules.golang.settings]
 base = "dag://dagger-dev/go-base"
+# Docs snippets and test data. Nothing builds these main packages, and each
+# would be a package with a `go generate` check that has nothing to run.
+build = ["!docs/**", "!core/integration/testdata/**"]
 generate = [
   "dagql/**",
   "engine/**",
