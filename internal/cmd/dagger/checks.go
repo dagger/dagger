@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -36,6 +37,7 @@ const checksParallelEnv = "DAGGER_CHECK_PARALLEL"
 
 func init() {
 	registerCommandArtifactFlags(checksCmd)
+	registerAffectedFlags(checksCmd)
 	checksCmd.Flags().BoolVarP(&checksListMode, "list", "l", false, "List available checks")
 	checksCmd.Flags().BoolVar(&checksFailFast, "fail-fast", false, "Cancel remaining checks on first failure")
 	checksCmd.Flags().BoolVar(&checksGenerated, "generated", true, "Include staleness checks for 'dagger generate'")
@@ -65,6 +67,10 @@ func runChecksCommand(cmd *cobra.Command, args []string) error {
 	if err := validateParallel(checksParallel); err != nil {
 		return err
 	}
+	affected, err := affectedModeOf(cmd)
+	if err != nil {
+		return err
+	}
 	params, err := checksClientParams(args)
 	if err != nil {
 		return err
@@ -75,6 +81,14 @@ func runChecksCommand(cmd *cobra.Command, args []string) error {
 		func(ctx context.Context, engineClient *client.Client) error {
 			dag := engineClient.Dagger()
 			ws := core.NewQuery(dag).CurrentWorkspace()
+			if affected != affectedNone {
+				// What the client ended up with says it, whether the flag or the
+				// environment asked for scale-out.
+				if engineClient.EnableCloudScaleOut {
+					return affectedScaleOutError(affected)
+				}
+				return runAffectedChecks(ctx, dag, ws, cmd, args, affected)
+			}
 			artifacts, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, args, false)
 			if err != nil {
 				return err
@@ -101,12 +115,20 @@ func checksClientParams(args []string) (client.Params, error) {
 	}, args)
 }
 
-func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, include []string) error {
+// startChecksSpan opens the span a run of checks is reported under. It is the
+// primary span: the frontend prints what is written to it, and what is logged
+// goes to it.
+func startChecksSpan(ctx context.Context) (context.Context, trace.Span) {
 	ctx = artifactExecutionContext(ctx)
-	ctx, zoomSpan := Tracer().Start(ctx, "checks", telemetry.Passthrough())
-	defer zoomSpan.End()
-	Frontend.SetPrimary(dagui.SpanID{SpanID: zoomSpan.SpanContext().SpanID()})
+	ctx, span := Tracer().Start(ctx, "checks", telemetry.Passthrough())
+	Frontend.SetPrimary(dagui.SpanID{SpanID: span.SpanContext().SpanID()})
 	slog.SetDefault(slog.SpanLogger(ctx, InstrumentationLibrary))
+	return ctx, span
+}
+
+func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, include []string) error {
+	ctx, zoomSpan := startChecksSpan(ctx)
+	defer zoomSpan.End()
 	// We don't actually use the API for rendering results
 	// Instead, we rely on telemetry
 	// FIXME: this feels a little weird. Can we move the relevant telemetry collection in the API?
