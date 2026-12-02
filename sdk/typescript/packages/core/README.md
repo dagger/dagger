@@ -3,8 +3,8 @@
 The generated Dagger API bindings, `dag`, and the typed `connect`.
 
 `client.gen.ts` is **generated** — 23k lines of it — by
-`typescript-client:core-bindings`, which renders this engine's schema through
-dagger/typescript-sdk's codegen. Do not edit it; `core-bindings/stale` fails
+`typescript-client:engine:core-bindings`, which renders this engine's schema through
+dagger/typescript-sdk's codegen. Do not edit it; `engine:core-bindings/stale` fails
 until it matches what that renders.
 
 Everything else here is ordinary source belonging to this repo.

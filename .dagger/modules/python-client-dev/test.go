@@ -6,13 +6,18 @@ import (
 	"dagger.io/dagger/core"
 
 	"dagger/python-client-dev/internal/dagger"
+	enginedev "dagger/python-client-dev/internal/dagger/clients/engine-dev"
 	"dagger/python-client-dev/internal/dagger/clients/pytest"
 )
 
 type TestForPythonVersion struct {
-	// The base container to run the tests
+	// The container to run the tests in, without a Dagger engine
 	// +private
-	Container *dagger.Container
+	BaseContainer *dagger.Container
+	// The dev engine the tests reach. Run installs its client, and so builds
+	// and runs it: making the suite's checks does neither.
+	// +private
+	Dev *enginedev.EngineDev
 	// The python version to test against
 	// +private
 	Version string
@@ -42,14 +47,14 @@ func (t *TestForPythonVersion) Run(
 		InstallPytestOtel(
 			// Make the venv for this Python version before the plugin goes in:
 			// otherwise `uv run` replaces the venv, and the plugin with it.
-			t.Container.
+			installClient(t.Dev, t.BaseContainer).
 				WithEnvVariable("UV_PYTHON", t.Version).
 				WithExec(uv("sync")),
 			pytest.PytestInstallPytestOtelOpts{
 				Runner:    pytest.PytestRunnerUv,
 				EnvTarget: pytest.PytestEnvTargetVenv,
 			})
-	// The tests must reach the dev engine that DevContainer configures, not
+	// The tests must reach the dev engine that installClient configures, not
 	// the engine running this exec: unset the session it gives every exec.
 	_, err := ctr.
 		WithExec(append([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "uv", "run", "pytest"}, args...)).

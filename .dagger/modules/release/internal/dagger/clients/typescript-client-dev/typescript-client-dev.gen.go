@@ -26,8 +26,7 @@ type TypescriptClientDevOpts struct {
 	CorePath string // typescript-client-dev (../../:0:0)
 }
 
-func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOpts) *TypescriptClientDev { // typescript-client-dev (../../:0:0)
-	assertNotNil("ws", ws)
+func (r *Query) TypescriptClientDev(opts ...TypescriptClientDevOpts) *TypescriptClientDev { // typescript-client-dev (../../:0:0)
 	q := r.query.Select("typescriptClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `workspaceDir` optional argument
@@ -55,7 +54,6 @@ func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOp
 			q = q.Arg("corePath", opts[i].CorePath)
 		}
 	}
-	q = q.Arg("ws", ws)
 
 	return &TypescriptClientDev{
 		query: q,
@@ -64,8 +62,8 @@ func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOp
 
 // New calls TypescriptClientDev on the default connection.
 // Use Connect(connection).TypescriptClientDev to call it on an explicit connection.
-func New(ws *Workspace, opts ...TypescriptClientDevOpts) *TypescriptClientDev {
-	return Connect().TypescriptClientDev(ws, opts...)
+func New(opts ...TypescriptClientDevOpts) *TypescriptClientDev {
+	return Connect().TypescriptClientDev(opts...)
 }
 
 type TypescriptClientDev struct { // typescript-client-dev (../../:0:0)
@@ -126,45 +124,6 @@ func (r *TypescriptClientDev) BunjsDevContainer() *Container { // typescript-cli
 	return new(Container).WithGraphQLQuery(q)
 }
 
-// Generate the Typescript client library
-func (r *TypescriptClientDev) ClientLibrary() *Changeset { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("clientLibrary")
-
-	return new(Changeset).WithGraphQLQuery(q)
-}
-
-// Regenerate @dagger.io/core's bindings from this repo's engine.
-//
-// The engine is the source of truth for the API the bindings describe, so they
-// are rendered from this repo's engine and not copied from a dagger/typescript-sdk
-// release: an engine can move with nothing in that repo moving, and a copy would
-// be stale exactly then. Measured on this tree — rendering against main picked up
-// a `disk` option on temporary directories, and later a whole artifact-dimension
-// API, that a pinned copy had missed.
-//
-// The renderer comes from typescript-sdk's own codegen module, so there is no
-// second copy of its build here. The container handed to it is wired to this
-// repo's engine with `installClient`, not left to privileged nesting: the
-// generator styles identifiers through `Naming.formatIdentifiers` over the
-// session it runs in, so nesting would spell the bindings the way the *ambient*
-// engine does while the schema came from the dev engine.
-//
-// client.gen.ts is the only generated file; everything else in the package is
-// ordinary source here. connect.ts, core.ts and index.ts were copied from
-// typescript-sdk at a pinned tag at first, which both kept a pin alive for three
-// small hand-written files and pointed at the directory the next step deletes —
-// typescript-sdk is to depend on the published @dagger.io/core rather than carry
-// its own copy of it.
-//
-// The version in package.json is a placeholder the release overwrites from the
-// tag, which is what lets a client fix ship inside one engine release
-// (1.0.0-beta.25.2 did).
-func (r *TypescriptClientDev) CoreBindings() *Changeset { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("coreBindings")
-
-	return new(Changeset).WithGraphQLQuery(q)
-}
-
 // Where @dagger.io/core lives, relative to the workspace root.
 func (r *TypescriptClientDev) CorePath(ctx context.Context) (string, error) { // typescript-client-dev (../../:0:0)
 	if r.corePath != nil {
@@ -176,6 +135,19 @@ func (r *TypescriptClientDev) CorePath(ctx context.Context) (string, error) { //
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// The checks and generators that run a dev engine built from the workspace.
+// They are on an object of their own, so that only they are different checks
+// after the engine changes.
+func (r *TypescriptClientDev) Engine(ws *Workspace) *TypescriptClientDevEngineChecks { // typescript-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("engine")
+	q = q.Arg("ws", ws)
+
+	return &TypescriptClientDevEngineChecks{
+		query: q,
+	}
 }
 
 // Format the SDK source with prettier via eslint --fix
@@ -443,36 +415,17 @@ func (r *TypescriptClientDev) SourcePath(ctx context.Context) (string, error) { 
 	return response, q.Execute(ctx)
 }
 
-// Test the SDK with BunJS
-func (r *TypescriptClientDev) TestBunjs() *Check { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("testBunjs")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 // Test the SDK with the given version of NodeJS
-func (r *TypescriptClientDev) TestNodejs(ctx context.Context, nodeVersion string) error { // typescript-client-dev (../../:0:0)
+func (r *TypescriptClientDev) TestNodejs(ctx context.Context, nodeVersion string, ws *Workspace) error { // typescript-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	if r.testNodejs != nil {
 		return nil
 	}
 	q := r.query.Select("testNodejs")
 	q = q.Arg("nodeVersion", nodeVersion)
+	q = q.Arg("ws", ws)
 
 	return q.Execute(ctx)
-}
-
-// Test the SDK with LTS version of Node
-func (r *TypescriptClientDev) TestNodejsLts() *Check { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("testNodejsLts")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
-// Test the SDK with previous LTS version of Node
-func (r *TypescriptClientDev) TestNodejsPrevLts() *Check { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("testNodejsPrevLts")
-
-	return new(Check).WithGraphQLQuery(q)
 }
 
 func (r *TypescriptClientDev) WorkspaceDir() *Directory { // typescript-client-dev (../../:0:0)
@@ -484,5 +437,133 @@ func (r *TypescriptClientDev) WorkspaceDir() *Directory { // typescript-client-d
 // AsNode returns this TypescriptClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *TypescriptClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The TypeScript SDK's checks and generators that run a dev engine
+type TypescriptClientDevEngineChecks struct { // typescript-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *TypescriptClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *TypescriptClientDevEngineChecks {
+	return &TypescriptClientDevEngineChecks{
+		query: q,
+	}
+}
+
+// Generate the Typescript client library
+func (r *TypescriptClientDevEngineChecks) ClientLibrary() *Changeset { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("clientLibrary")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// Regenerate @dagger.io/core's bindings from this repo's engine.
+//
+// The engine is the source of truth for the API the bindings describe, so they
+// are rendered from this repo's engine and not copied from a dagger/typescript-sdk
+// release: an engine can move with nothing in that repo moving, and a copy would
+// be stale exactly then. Measured on this tree — rendering against main picked up
+// a `disk` option on temporary directories, and later a whole artifact-dimension
+// API, that a pinned copy had missed.
+//
+// The renderer comes from typescript-sdk's own codegen module, so there is no
+// second copy of its build here. The container handed to it is wired to this
+// repo's engine with `installClient`, not left to privileged nesting: the
+// generator styles identifiers through `Naming.formatIdentifiers` over the
+// session it runs in, so nesting would spell the bindings the way the *ambient*
+// engine does while the schema came from the dev engine.
+//
+// client.gen.ts is the only generated file; everything else in the package is
+// ordinary source here. connect.ts, core.ts and index.ts were copied from
+// typescript-sdk at a pinned tag at first, which both kept a pin alive for three
+// small hand-written files and pointed at the directory the next step deletes —
+// typescript-sdk is to depend on the published @dagger.io/core rather than carry
+// its own copy of it.
+//
+// The version in package.json is a placeholder the release overwrites from the
+// tag, which is what lets a client fix ship inside one engine release
+// (1.0.0-beta.25.2 did).
+func (r *TypescriptClientDevEngineChecks) CoreBindings() *Changeset { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("coreBindings")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// A unique identifier for this TypescriptClientDevEngineChecks.
+func (r *TypescriptClientDevEngineChecks) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *TypescriptClientDevEngineChecks) XXX_GraphQLType() string {
+	return "TypescriptClientDevEngineChecks"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *TypescriptClientDevEngineChecks) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *TypescriptClientDevEngineChecks) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *TypescriptClientDevEngineChecks) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *TypescriptClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = TypescriptClientDevEngineChecks{query: selectNode(Connect().QueryBuilder(), id, "TypescriptClientDevEngineChecks")}
+	return nil
+}
+
+// Test the SDK with BunJS
+func (r *TypescriptClientDevEngineChecks) TestBunjs() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("testBunjs")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// Test the SDK with LTS version of Node
+func (r *TypescriptClientDevEngineChecks) TestNodejsLts() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("testNodejsLts")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// Test the SDK with previous LTS version of Node
+func (r *TypescriptClientDevEngineChecks) TestNodejsPrevLts() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("testNodejsPrevLts")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this TypescriptClientDevEngineChecks as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *TypescriptClientDevEngineChecks) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }

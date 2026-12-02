@@ -119,11 +119,10 @@ git -C /srv/dest.git config http.receivepack true
 		return strings.TrimSpace(out), nil
 	}
 
-	// Releasing uses go-client's Git releaser alone, nothing of a workspace,
-	// so go-client is made from an empty one. Its source directory is given
-	// too: left to its default, it is read from the workspace while the check
-	// runs.
-	goSDK := goclientdev.New(core.NewDirectory().AsWorkspace(), goclientdev.GoClientDevOpts{
+	// Releasing uses go-client's Git releaser alone, nothing of its sources.
+	// Its source directory is given empty: left to its default, it is read
+	// from the workspace while the check runs.
+	goSDK := goclientdev.New(goclientdev.GoClientDevOpts{
 		WorkspaceDir: core.NewDirectory(),
 	})
 	if err := goSDK.Release(ctx, "main", goclientdev.GoClientDevReleaseOpts{
