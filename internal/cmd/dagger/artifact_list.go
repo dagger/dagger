@@ -53,14 +53,14 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
-	return reportListedArtifacts(ctx, dag, cmd, items)
+	return reportListedArtifacts(ctx, dag, core.NewQuery(dag).CurrentWorkspace(), cmd, items)
 }
 
-// reportListedArtifacts prints the listed artifacts in the format asked for.
-// Items that share a group link are printed as one row.
-func reportListedArtifacts(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, items []listedArtifact) error {
+// reportListedArtifacts prints the listed artifacts of a workspace in the
+// format asked for. Items that share a group link are printed as one row.
+func reportListedArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, items []listedArtifact) error {
 	output := groupListedArtifacts(items)
-	names, err := prepareArtifactOutput(ctx, dag, cmd, output)
+	names, err := prepareArtifactOutput(ctx, dag, ws, cmd, output)
 	if err != nil {
 		return err
 	}
