@@ -226,6 +226,39 @@ func changesetPathCount(paths *ChangesetPaths) int {
 	return len(paths.Added) + len(paths.Modified) + len(paths.AllRemoved)
 }
 
+// CopyDifferences lists the paths at which copies of the changeset's two sides
+// can differ. Unlike ComputePaths, which reports what Git would, that includes
+// a file that only its permissions or owner set apart. A directory ends with a
+// slash.
+func (ch *Changeset) CopyDifferences(ctx context.Context) (paths []string, _ error) {
+	memo := ch.paths
+	memo.copiesMu.Lock()
+	defer memo.copiesMu.Unlock()
+	if memo.copiesKnown {
+		return memo.copyPaths, nil
+	}
+
+	beforeDigest, err := ch.Before.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("before content-preferred digest: %w", err)
+	}
+	afterDigest, err := ch.After.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("after content-preferred digest: %w", err)
+	}
+	if beforeDigest != afterDigest {
+		if err := ch.withMountedDirs(ctx, func(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) (err error) {
+			paths, err = copyDifferences(ctx, beforeDir, afterDir, layers)
+			return err
+		}); err != nil {
+			// Not memoized: the failure may be the caller's cancellation.
+			return nil, err
+		}
+	}
+	memo.copiesKnown, memo.copyPaths = true, paths
+	return paths, nil
+}
+
 // PathCountExceeds reports whether the changeset touches more than limit
 // paths, counted the way ComputePaths reports them (see changesetPathCount).
 // It exists for callers deciding whether a changeset is too large to present
@@ -597,6 +630,12 @@ type changesetPathsMemo struct {
 	boundLimit   int
 	boundExceeds bool
 	boundKnown   bool
+
+	// copies memoizes CopyDifferences, which every filtered read of an edited
+	// workspace asks.
+	copiesMu    sync.Mutex
+	copiesKnown bool
+	copyPaths   []string
 }
 
 type changesetJSONEnvelope struct {

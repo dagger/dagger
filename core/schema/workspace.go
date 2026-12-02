@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/layercopy"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -1101,6 +1102,9 @@ func (s *workspaceSchema) resolveRootfsInner(
 				return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
 			}
 		}
+		if unedited, ok := uneditedReadRoot(ctx, ws, resolvedPath, filter, gitignore); ok {
+			root = unedited
+		}
 		return s.resolveRootfsFromDirectory(ctx, srv, ws, root, resolvedPath, filter, gitignore)
 	}
 	if _, ok := ws.BaseSource().(*core.WorkspaceSourceRootlessLocal); ok {
@@ -1201,6 +1205,56 @@ func (s *workspaceSchema) resolveRootfsFromDirectory(
 	}
 
 	return ctxDir, nil
+}
+
+// uneditedReadRoot returns the tree an edited workspace's edits apply to, if a
+// filtered read of the workspace root can be made from it: one that selects
+// nothing the edits touch holds the same files from either tree, so it is the
+// same read, and from the unedited tree it is found where it was read before.
+func uneditedReadRoot(
+	ctx context.Context,
+	ws *core.Workspace,
+	resolvedPath string,
+	filter core.CopyFilter,
+	gitignore bool,
+) (none dagql.ObjectResult[*core.Directory], _ bool) {
+	if (resolvedPath != "." && resolvedPath != "") || (filter.IsEmpty() && !gitignore) {
+		return none, false
+	}
+	changes, ok := ws.OverlayChanges()
+	if !ok || changes.Self().Before.Self() == nil {
+		return none, false
+	}
+	touched, err := changes.Self().CopyDifferences(ctx)
+	apart := false
+	if err == nil {
+		apart, err = selectsNone(touched, filter, gitignore)
+	}
+	if err != nil {
+		slog.Warn("comparing a read with the workspace's edits failed; reading the edited tree", "error", err)
+		return none, false
+	}
+	if !apart {
+		return none, false
+	}
+	return changes.Self().Before, true
+}
+
+// selectsNone reports whether a copy with filter selects none of paths, where a
+// path ending in a slash is a directory. A gitignore filter only narrows what
+// is selected, except by what an edited .gitignore says.
+func selectsNone(paths []string, filter core.CopyFilter, gitignore bool) (bool, error) {
+	if gitignore && slices.ContainsFunc(paths, func(p string) bool { return path.Base(p) == ".gitignore" }) {
+		return false, nil
+	}
+	files, dirs, err := layercopy.NewPathTree(paths).SelectedPaths(".", layercopy.Filter{
+		Include: filter.Include,
+		Exclude: filter.Exclude,
+	})
+	if err != nil {
+		return false, err
+	}
+	return len(files) == 0 && len(dirs) == 0, nil
 }
 
 // contentKeyedFilteredRead identifies a filtered read by the files it selects.
