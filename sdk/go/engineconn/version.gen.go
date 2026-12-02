@@ -2,4 +2,4 @@
 
 package engineconn
 
-const CLIVersion = "1.0.0-beta.31"
+const CLIVersion = "1.0.0-beta.32"
