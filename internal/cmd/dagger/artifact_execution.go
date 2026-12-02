@@ -336,7 +336,7 @@ func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 			}
 			targets = listArtifactTargets(selection, cmd, defs)
 		} else {
-			targets, err = commandArtifactTargets(ctx, dag, cmd, selection)
+			targets, err = commandArtifactTargets(ctx, dag, ws, cmd, selection)
 			if err != nil {
 				return nil, err
 			}
