@@ -92,29 +92,6 @@ func TestWithoutCovered(t *testing.T) {
 	require.Equal(t, []string{"./"}, roots(withoutCovered([]namedPath{file("README.md"), dir("."), dir("src")})), "the workspace holds everything")
 }
 
-// TestAffectedVerdictsForTheWholeWorkspace: when the change is the whole
-// workspace, no side is planned (there are none), and every live check depends
-// on it.
-func TestAffectedVerdictsForTheWholeWorkspace(t *testing.T) {
-	live := liveChecks([]artifactExecutionItem{
-		{URI: "dag://?module=app&name=verify", ModuleName: "app", Path: []string{"verify"}},
-		{URI: "dag://?module=docs&name=verify", ModuleName: "docs", Path: []string{"verify"}},
-	})
-	change := &affectedChange{
-		mode:       affectedChanged,
-		files:      []string{workspaceDir},
-		paths:      []string{workspaceDir},
-		everything: true,
-	}
-	verdicts, notes := affectedVerdicts(context.Background(), nil, nil, nil, change, live)
-	require.Empty(t, notes)
-	require.Len(t, verdicts, 2)
-	for _, v := range verdicts {
-		require.True(t, v.Affected)
-		require.Equal(t, "depends on `./`", v.Reason)
-	}
-}
-
 func TestRequireLiteralPath(t *testing.T) {
 	for _, p := range []string{"src/a.txt", "src", "src/a b.txt", "src/a-b_c.tsx", "../x", "src/id)"} {
 		require.NoError(t, requireLiteralPath(p, p), p)

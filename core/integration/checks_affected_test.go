@@ -366,6 +366,65 @@ source = "./fragile"
 		require.NotContains(t, out, "verifyDocs")
 	})
 
+	t.Run("a module only the checkout can load", func(ctx context.Context, t *testctx.T) {
+		// A module configured by a path of the host loads in the checkout, and
+		// in neither side of the change, which are of Git.
+		ctr := base.
+			WithNewFile("/outside/dagger-module.toml", "name = \"outside\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("/outside/main.dang", "type Outside {\n  pub verifyOutside: Void @check { null }\n}").
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.outside]
+source = "/outside"
+`).
+			WithExec([]string{"git", "commit", "-am", "outside"}).
+			WithNewFile("src/a.txt", "changed")
+		out, info := affectedList(ctx, t, ctr, "--uncommitted")
+		require.Regexp(t, "verifyOutside.*cannot be compared: .*outside the frozen workspace", out)
+		require.Contains(t, out, "verifyApp")
+		require.NotContains(t, out, "verifyDocs")
+		require.NotRegexp(t, `outside\s+load\s`, out)
+		require.Contains(t, info, "2 of 3 checks are affected by 1 changed file")
+		require.NotContains(t, info, "removes")
+
+		run, err := ctr.
+			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `verify-outside.*OK`, run)
+		require.Regexp(t, `verify-app.*OK`, run)
+		require.NotContains(t, run, "verify-docs")
+	})
+
+	t.Run("a module the base cannot load", func(ctx context.Context, t *testctx.T) {
+		// The committed source of the module does not parse.
+		committed := base.
+			WithNewFile("dagger.toml", `[modules.app]
+source = "./app"
+settings.greeting = "hello"
+
+[modules.docs]
+source = "./docs-module"
+
+[modules.mended]
+source = "./mended"
+`).
+			WithNewFile("mended/dagger-module.toml", "name = \"mended\"\nengineVersion = \"v1.0.0-beta.20\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("mended/main.dang", "type Mended {").
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-m", "mended"})
+		out, info := affectedList(ctx, t, committed.
+			WithNewFile("mended/main.dang", "type Mended {\n  pub verifyMended: Void @check { null }\n}"), "--uncommitted")
+		require.Regexp(t, "cannot be compared: it could not be loaded before the change.*verifyMended", out)
+		require.NotContains(t, out, "verifyDocs")
+		require.NotContains(t, info, "removes")
+	})
+
 	t.Run("a base that cannot be planned", func(ctx context.Context, t *testctx.T) {
 		// The committed config does not parse; the working copy's does.
 		broken := base.
@@ -894,6 +953,18 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		require.NotContains(t, page, "whole workspace")
 		require.NotContains(t, out, "verifyApp")
 		require.NotContains(t, out, "instead of")
+
+		// The page is looked up in the live workspace by its key, and runs
+		// there, beside checks that are in no collection.
+		run, err := held.WithNewFile("pages/a.md", "edited").
+			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check --uncommitted\n%s", run)
+		require.Regexp(t, `verify-page.*OK`, run)
+		require.Regexp(t, `verify-reader.*OK`, run)
+		require.NotContains(t, run, "not in this workspace")
+		require.NotContains(t, run, "verify-app")
 	})
 }
 

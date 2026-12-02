@@ -13,18 +13,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func prepareArtifactOutput(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, items []listedArtifact) (map[string]string, error) {
+func prepareArtifactOutput(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, items []listedArtifact) (map[string]string, error) {
 	format, _ := cmd.Flags().GetString("format")
 	if len(items) == 0 || format == "link" {
 		return nil, nil
 	}
 	// All naming queries must reuse this discovery result. currentWorkspace
 	// creates a new workspace on each call.
-	workspaceID, err := core.NewQuery(dag).CurrentWorkspace().ID(ctx)
+	workspaceID, err := ws.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ws := core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
+	ws = core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
 	include, err := artifactOutputModules(ctx, ws, items)
 	if err != nil {
 		return nil, err

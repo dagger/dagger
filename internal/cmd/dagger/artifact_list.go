@@ -95,13 +95,13 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
-	return reportListedArtifacts(ctx, dag, cmd, items, all || filtered || cmd.Annotations[artifactListCollection] != "")
+	return reportListedArtifacts(ctx, dag, core.NewQuery(dag).CurrentWorkspace(), cmd, items, all || filtered || cmd.Annotations[artifactListCollection] != "")
 }
 
-// reportListedArtifacts prints the listed artifacts in the format asked for.
-// Expanded says that a collection's items are listed each by itself, not
-// collapsed where they form a product.
-func reportListedArtifacts(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, items []listedArtifact, expanded bool) error {
+// reportListedArtifacts prints the listed artifacts of a workspace in the
+// format asked for. Expanded says that a collection's items are listed each by
+// itself, not collapsed where they form a product.
+func reportListedArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, items []listedArtifact, expanded bool) error {
 	// Group by the full path. A projected type key can repeat across paths
 	// with different dimensions, so it only prints the group.
 	groups := map[string][]listedArtifact{}
@@ -132,7 +132,7 @@ func reportListedArtifacts(ctx context.Context, dag *dagger.Client, cmd *cobra.C
 			output = append(output, item)
 		}
 	}
-	names, err := prepareArtifactOutput(ctx, dag, cmd, output)
+	names, err := prepareArtifactOutput(ctx, dag, ws, cmd, output)
 	if err != nil {
 		return err
 	}

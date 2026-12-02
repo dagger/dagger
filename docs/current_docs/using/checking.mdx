@@ -147,7 +147,7 @@ One flag names the change. They exclude each other.
 | `--since=REV` | The commits since `REV`, and the edits not yet committed | The merge base of `REV` and HEAD |
 | `--changed=PATH` | `PATH`. Repeat the flag to name more paths | The workspace without `PATH` |
 
-`--uncommitted` and `--since` read the change from Git, so an edit to a file that Git ignores is not a change. `--changed` names paths and does not use Git. A path is relative to the current directory, and a directory means everything under it. A path that does not exist is an error, and so is one with `*`, `?`, `[` or `\` in it, which the engine reads as part of a pattern: name the directory it is in instead.
+`--uncommitted` and `--since` read the change from Git, so an edit to a file that Git ignores is not a change, and a check that only such a file adds is not selected. `--changed` names paths and does not use Git. A path is relative to the current directory, and a directory means everything under it. A path that does not exist is an error, and so is one with `*`, `?`, `[` or `\` in it, which the engine reads as part of a pattern: name the directory it is in instead.
 
 The flags cannot be used with scale-out, because a check is made on a cloud engine there and there is nothing to compare.
 

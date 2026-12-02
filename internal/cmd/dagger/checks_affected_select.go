@@ -2,11 +2,14 @@ package daggercmd
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/dagger/dagger/core/artifact"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 )
 
@@ -31,11 +34,25 @@ type checkValue struct {
 	Item  string
 	ID    string
 	Error string
+	// Unloaded names the module this check stands for, where the side could not
+	// load it. It is no check of the module.
+	Unloaded string
 }
 
 // checkPlan is the checks one side plans, by the key that says which check is
 // which on every side: see checkKey.
 type checkPlan map[string]checkValue
+
+// unloaded are the modules the side could not load.
+func (p checkPlan) unloaded() map[string]bool {
+	modules := map[string]bool{}
+	for _, value := range p {
+		if value.Unloaded != "" {
+			modules[value.Unloaded] = true
+		}
+	}
+	return modules
+}
 
 // coordinate is the key of a check in one dimension of its collections.
 type coordinate = struct{ Dimension, Key string }
@@ -65,6 +82,43 @@ type keyedCheck struct {
 }
 
 func (k keyedCheck) key() string { return checkKey(k.ModuleName, k.Path, k.Coordinates) }
+
+// byCollections groups the checks by the collections they are in.
+func byCollections(verdicts []verdict) [][]verdict {
+	groups := map[string][]verdict{}
+	for _, v := range verdicts {
+		var dimensions []string
+		for _, filter := range collectionKeys([]verdict{v}) {
+			dimensions = append(dimensions, filter.Dimension)
+		}
+		in := strings.Join(dimensions, "\x00")
+		groups[in] = append(groups[in], v)
+	}
+	grouped := make([][]verdict, 0, len(groups))
+	for _, in := range slices.Sorted(maps.Keys(groups)) {
+		grouped = append(grouped, groups[in])
+	}
+	return grouped
+}
+
+// collectionKeys are the keys the checks have in each collection they are in,
+// in one order for the same checks.
+func collectionKeys(verdicts []verdict) []dagaddress.DimensionFilter {
+	keys := map[string][]string{}
+	for _, v := range verdicts {
+		for _, c := range v.Item.Coordinates {
+			if !artifact.IsStaticDimension(c.Dimension) {
+				keys[c.Dimension] = append(keys[c.Dimension], c.Key)
+			}
+		}
+	}
+	filters := make([]dagaddress.DimensionFilter, 0, len(keys))
+	for _, dimension := range slices.Sorted(maps.Keys(keys)) {
+		slices.Sort(keys[dimension])
+		filters = append(filters, dagaddress.DimensionFilter{Dimension: dimension, Keys: slices.Compact(keys[dimension])})
+	}
+	return filters
+}
 
 // liveCheck is a check of the live workspace with its key.
 type liveCheck struct {
@@ -208,12 +262,31 @@ func decide(live []liveCheck, before, after checkPlan, onlyAfter string) []verdi
 	return verdicts
 }
 
+// notAdded gives the checks of a module the base could not load their reason.
+// The base has none of them, and that does not say the change adds them.
+func notAdded(verdicts []verdict, before checkPlan) {
+	unloaded := before.unloaded()
+	for i := range verdicts {
+		v := &verdicts[i]
+		if _, ok := before[v.Key]; !ok && unloaded[v.Item.ModuleName] {
+			v.Reason = "cannot be compared: it could not be loaded before the change"
+		}
+	}
+}
+
 // removedChecks lists the keys of the checks the base plan has, and neither
 // the changed plan nor the live workspace do: the checks the change removes.
+// A check that stands for a module the base could not load is none, and the
+// checks of a module the changed side cannot load are not known to be gone.
 func removedChecks(before, after checkPlan, live []liveCheck) []string {
+	unloaded := after.unloaded()
 	var removed []string
-	for key := range before {
+	for key, value := range before {
 		if _, ok := after[key]; ok {
+			continue
+		}
+		module, _, _ := strings.Cut(key, "\x00")
+		if value.Unloaded != "" || unloaded[module] {
 			continue
 		}
 		if slices.ContainsFunc(live, func(l liveCheck) bool { return l.Key == key }) {
