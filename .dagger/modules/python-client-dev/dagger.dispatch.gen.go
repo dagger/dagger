@@ -66,9 +66,9 @@ var functions = []functionSpec{
 	{Name: "build", Receiver: "Docs", FnName: "Build", Args: map[string]argumentSpec{}},
 	{Name: "preview", Receiver: "Docs", FnName: "Preview", Args: map[string]argumentSpec{"bind": {Required: false, Default: "8000", Encoding: "json"}}},
 	{Name: "testForPythonVersion", Receiver: "TestForPythonVersion", FnName: "", Args: map[string]argumentSpec{}},
-	{Name: "run", Receiver: "TestForPythonVersion", FnName: "Run", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}, "args": {Required: true, Default: "", Encoding: "json"}}},
-	{Name: "slow", Receiver: "TestForPythonVersion", FnName: "Slow", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
-	{Name: "unit", Receiver: "TestForPythonVersion", FnName: "Unit", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "run", Receiver: "TestForPythonVersion", FnName: "Run", Args: map[string]argumentSpec{"args": {Required: true, Default: "", Encoding: "json"}}},
+	{Name: "slow", Receiver: "TestForPythonVersion", FnName: "Slow", Args: map[string]argumentSpec{}},
+	{Name: "unit", Receiver: "TestForPythonVersion", FnName: "Unit", Args: map[string]argumentSpec{}},
 }
 
 func main() {

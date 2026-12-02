@@ -34,11 +34,16 @@ import (
 
 // A module that encodes the official release process of the Dagger Engine
 type Release struct {
-	Workspace *dagger.Workspace // +private
+	// The files the *TargetVersion generators read and regenerate. Every field
+	// here is part of the identity of every check of this module, so it holds
+	// nothing else.
+	VersionFiles *dagger.Directory // +private
 }
 
 func New(ws *dagger.Workspace) *Release {
-	return &Release{Workspace: ws}
+	return &Release{VersionFiles: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Include: versionFiles(),
+	})}
 }
 
 type ReleaseReport struct {
@@ -124,6 +129,9 @@ func (report *ReleaseReport) hasErrors() bool {
 // +cache="session"
 func (r *Release) Publish( //nolint:gocyclo
 	ctx context.Context,
+	// What the release is published from, besides the engine's and the CLI's
+	// sources: the SDKs, the changelogs, the Helm chart and the Git history
+	ws *dagger.Workspace,
 	tag string,
 	commit string,
 
@@ -197,7 +205,7 @@ func (r *Release) Publish( //nolint:gocyclo
 		// this is a public release
 		tags = append(tags, "latest")
 	}
-	err := enginedev.New(r.Workspace).Publish(ctx, tags, enginedev.EngineDevPublishOpts{
+	err := enginedev.New(ws, enginedev.EngineDevOpts{VCSCommit: commit}).Publish(ctx, tags, enginedev.EngineDevPublishOpts{
 		Image:            registryImage,
 		RegistryUsername: registryUsername,
 		RegistryPassword: registryPassword,
@@ -214,8 +222,7 @@ func (r *Release) Publish( //nolint:gocyclo
 		Tag:  tag,
 	}
 	cliDevOpts := clidev.CLIDevOpts{
-		// Dependencies don't inherit the workspace; forward it explicitly.
-		Ws: r.Workspace,
+		VCSCommit: commit,
 	}
 	if version != "" {
 		cliDevOpts.Version = version
@@ -290,7 +297,7 @@ func (r *Release) Publish( //nolint:gocyclo
 	// default source repository, in a module release serves from its tree, to
 	// a checkout without the remote's branches and tags. Drop this once the
 	// pinned engine includes that change.
-	sdkSourceRepo := r.Workspace.Git().Head().AsRepository()
+	sdkSourceRepo := ws.Git().Head().AsRepository()
 	javaLink := "https://central.sonatype.com/artifact/io.dagger/dagger-clients-core/" + strings.TrimPrefix(version, "v")
 	if version == "" {
 		javaLink = "https://central.sonatype.com/repository/maven-snapshots/io/dagger/dagger-clients-core/maven-metadata.xml"
@@ -314,14 +321,14 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://pkg.go.dev/dagger.io/dagger@" + cmp.Or(version, "main"),
 			dev:  true,
 			release: func(ctx context.Context) error {
-				return goclientdev.New(r.Workspace).Release(ctx, tag, goclientdev.GoClientDevReleaseOpts{
+				return goclientdev.New(ws).Release(ctx, tag, goclientdev.GoClientDevReleaseOpts{
 					SourceRepo:  sdkSourceRepo,
 					GitHubToken: githubToken,
 					DestRemote:  goSdkDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return goclientdev.New(r.Workspace).ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{
+				return goclientdev.New(ws).ReleaseDryRun(ctx, goclientdev.GoClientDevReleaseDryRunOpts{
 					SourceRepo: sdkSourceRepo,
 					SourceTag:  tag,
 					DestRemote: goSdkDestRemote,
@@ -334,7 +341,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			tag:  "sdk/python/",
 			link: "https://pypi.org/project/dagger-io/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return pythonclientdev.New(r.Workspace).Release(ctx, tag, pythonclientdev.PythonClientDevReleaseOpts{
+				return pythonclientdev.New(ws).Release(ctx, tag, pythonclientdev.PythonClientDevReleaseOpts{
 					PypiRepo:             pypiRepo,
 					PypiURL:              pypiURL,
 					PypiToken:            pypiToken,
@@ -342,7 +349,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, pythonclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, pythonclientdev.New(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				for _, project := range []string{"dagger-io", "dagger-clients-core"} {
@@ -365,7 +372,7 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://www.npmjs.com/package/@dagger.io/core/v/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
 				npmVersion := strings.TrimPrefix(version, "v")
-				ts := typescriptclientdev.New(r.Workspace)
+				ts := typescriptclientdev.New(ws)
 				// Publish only what is not already there. npm refuses a second
 				// publish of a version, so a release re-run to repair the
 				// dist-tag below must not attempt one.
@@ -393,7 +400,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, typescriptclientdev.New(r.Workspace).ReleaseCoreDryRun())
+				return checkError(ctx, typescriptclientdev.New(ws).ReleaseCoreDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				npmVersion := strings.TrimPrefix(version, "v")
@@ -417,13 +424,13 @@ func (r *Release) Publish( //nolint:gocyclo
 			tag:  "sdk/elixir/",
 			link: "https://hex.pm/packages/dagger/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return elixirclientdev.New(r.Workspace).Publish(ctx, tag, elixirclientdev.ElixirClientDevPublishOpts{
+				return elixirclientdev.New(ws).Publish(ctx, tag, elixirclientdev.ElixirClientDevPublishOpts{
 					HexAPIKey: hexAPIKey,
 					HexAPIURL: hexAPIURL,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, elixirclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, elixirclientdev.New(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				return hexHasReleaseWithDocs(ctx, hexVersionURL(hexAPIURL, strings.TrimPrefix(version, "v")))
@@ -435,13 +442,13 @@ func (r *Release) Publish( //nolint:gocyclo
 			tag:  "sdk/rust/",
 			link: "https://crates.io/crates/dagger-sdk/" + strings.TrimPrefix(version, "v"),
 			release: func(ctx context.Context) error {
-				return rustclientdev.New(r.Workspace).
+				return rustclientdev.New(ws).
 					Release(ctx, tag, cargoRegistryToken, rustclientdev.RustClientDevReleaseOpts{
 						CargoRegistryIndex: cargoRegistryIndex,
 					})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, rustclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, rustclientdev.New(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				return crateHasVersion(ctx, cargoRegistryIndex, strings.TrimPrefix(version, "v"))
@@ -454,14 +461,14 @@ func (r *Release) Publish( //nolint:gocyclo
 			link: "https://packagist.org/packages/dagger/dagger#" + cmp.Or(version, "dev-main"),
 			dev:  true,
 			release: func(ctx context.Context) error {
-				return phpclientdev.New(r.Workspace).Release(ctx, tag, phpclientdev.PhpClientDevReleaseOpts{
+				return phpclientdev.New(ws).Release(ctx, tag, phpclientdev.PhpClientDevReleaseOpts{
 					GitHubToken:     githubToken,
 					Dest:            phpSdkDestRemote,
 					ClientsCoreDest: phpClientsCoreDestRemote,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return phpclientdev.New(r.Workspace).ReleaseDryRun(ctx)
+				return phpclientdev.New(ws).ReleaseDryRun(ctx)
 			},
 		},
 		{
@@ -478,19 +485,19 @@ func (r *Release) Publish( //nolint:gocyclo
 					if err != nil {
 						return err
 					}
-					return javaclientdev.New(r.Workspace).Snapshot(ctx, target, mavenCentralToken, javaclientdev.JavaClientDevSnapshotOpts{
+					return javaclientdev.New(ws).Snapshot(ctx, target, mavenCentralToken, javaclientdev.JavaClientDevSnapshotOpts{
 						URL: mavenSnapshotsURL,
 					})
 				}
 				if mavenCentralToken == nil || mavenSigningKey == nil || mavenSigningPassphrase == nil {
 					return errors.New("the Java SDK needs --maven-central-token, --maven-signing-key and --maven-signing-passphrase")
 				}
-				return javaclientdev.New(r.Workspace).Release(ctx, tag, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, javaclientdev.JavaClientDevReleaseOpts{
+				return javaclientdev.New(ws).Release(ctx, tag, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, javaclientdev.JavaClientDevReleaseOpts{
 					URL: mavenCentralURL,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, javaclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, javaclientdev.New(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				if version == "" {
@@ -512,12 +519,12 @@ func (r *Release) Publish( //nolint:gocyclo
 				if rubygemsAPIKey == nil {
 					return errors.New("the Ruby SDK needs --rubygems-api-key")
 				}
-				return rubyclientdev.New(r.Workspace).Release(ctx, tag, rubygemsAPIKey, rubyclientdev.RubyClientDevReleaseOpts{
+				return rubyclientdev.New(ws).Release(ctx, tag, rubygemsAPIKey, rubyclientdev.RubyClientDevReleaseOpts{
 					URL: rubygemsURL,
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, rubyclientdev.New(r.Workspace).ReleaseDryRun())
+				return checkError(ctx, rubyclientdev.New(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				for _, gem := range []string{"dagger-sdk", "dagger-clients-core"} {
@@ -537,10 +544,10 @@ func (r *Release) Publish( //nolint:gocyclo
 			// Helm publishing was inlined from helm-dev so release owns the
 			// package/push step without reintroducing that module dependency.
 			release: func(ctx context.Context) error {
-				return r.helmPublish(ctx, tag, githubToken, helmRegistry, false)
+				return helmPublish(ctx, helmChartSource(ws), tag, githubToken, helmRegistry, false)
 			},
 			dryRun: func(ctx context.Context) error {
-				return r.helmReleaseDryRun(ctx)
+				return helmReleaseDryRun(ctx, helmChartSource(ws))
 			},
 		},
 	}
@@ -600,7 +607,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				}()
 
 				if target != "" {
-					notes := changie.New(r.Workspace).LookupEntry(component.path, version)
+					notes := changie.New(ws).LookupEntry(component.path, version)
 					repo := "https://github.com/dagger/dagger"
 					if githubHost != "" {
 						repo = "https://" + githubHost + "/dagger/dagger"

@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "b9d5621e426718303d939e599540acbfb27ca8c533e92a6a3f255fe915710ed9",
-    "php-client-dev.gen.go": "28dc8ddbd512e5e36e6bbcd1eca64c8e0307b31ee64395e78bef732dbbeb0deb"
+    "php-client-dev.gen.go": "6d92de690e0ecfcde0e68e03f70f6839fb83805e168538e261a44e02059fc82b"
   }
 }

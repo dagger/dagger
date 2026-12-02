@@ -3,6 +3,9 @@
 package main
 
 import (
+	enginedev "dagger/python-client-dev/internal/dagger/clients/engine-dev"
+	engineschema "dagger/python-client-dev/internal/dagger/clients/engine-schema"
+
 	core "dagger.io/dagger/core"
 
 	"context"
@@ -46,30 +49,30 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 
 func (r PythonClientDev) MarshalJSON() ([]byte, error) {
 	var concrete struct {
-		BaseContainer      *dagger.Container
-		Workspace          *dagger.Directory
-		SourcePath         string
-		SupportedVersions  []string
-		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		BaseContainer     *dagger.Container
+		Workspace         *dagger.Directory
+		SourcePath        string
+		SupportedVersions []string
+		Engine            *enginedev.EngineDev
+		APISchema         *engineschema.EngineSchema
 	}
 	concrete.BaseContainer = r.BaseContainer
 	concrete.Workspace = r.Workspace
 	concrete.SourcePath = r.SourcePath
 	concrete.SupportedVersions = r.SupportedVersions
-	concrete.ClientDockerConfig = r.ClientDockerConfig
-	concrete.Ws = r.Ws
+	concrete.Engine = r.Engine
+	concrete.APISchema = r.APISchema
 	return json.Marshal(&concrete)
 }
 
 func (r *PythonClientDev) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
-		BaseContainer      *dagger.Container
-		Workspace          *dagger.Directory
-		SourcePath         string
-		SupportedVersions  []string
-		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		BaseContainer     *dagger.Container
+		Workspace         *dagger.Directory
+		SourcePath        string
+		SupportedVersions []string
+		Engine            *enginedev.EngineDev
+		APISchema         *engineschema.EngineSchema
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -79,8 +82,8 @@ func (r *PythonClientDev) UnmarshalJSON(bs []byte) error {
 	r.Workspace = concrete.Workspace
 	r.SourcePath = concrete.SourcePath
 	r.SupportedVersions = concrete.SupportedVersions
-	r.ClientDockerConfig = concrete.ClientDockerConfig
-	r.Ws = concrete.Ws
+	r.Engine = concrete.Engine
+	r.APISchema = concrete.APISchema
 	return nil
 }
 
@@ -505,13 +508,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var ws *core.Workspace
-			if inputArgs["ws"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
-				}
-			}
 			var args []string
 			if inputArgs["args"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["args"]), &args)
@@ -519,35 +515,21 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg args", err))
 				}
 			}
-			return nil, (*TestForPythonVersion).Run(&parent, ctx, ws, args)
+			return nil, (*TestForPythonVersion).Run(&parent, ctx, args)
 		case "Slow":
 			var parent TestForPythonVersion
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var ws *core.Workspace
-			if inputArgs["ws"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
-				}
-			}
-			return nil, (*TestForPythonVersion).Slow(&parent, ctx, ws)
+			return nil, (*TestForPythonVersion).Slow(&parent, ctx)
 		case "Unit":
 			var parent TestForPythonVersion
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var ws *core.Workspace
-			if inputArgs["ws"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
-				}
-			}
-			return nil, (*TestForPythonVersion).Unit(&parent, ctx, ws)
+			return nil, (*TestForPythonVersion).Unit(&parent, ctx)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

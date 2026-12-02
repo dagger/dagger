@@ -120,7 +120,12 @@ type EngineLab {
   let cloudCredentials: Secret = null
   let daggerConfig: Secret = null
 
+  # The tree wcprofReportTest tests in, read when the module is made so that the
+  # check holds no Workspace. Empty when made without one, as `stop` does.
+  let wcprofReportTestTree: Directory! = directory
+
   new(
+    ws: Workspace,
     """
     Dagger Cloud credentials for the from-source CLI — the contents of the
     host's ~/.config/dagger/credentials.json — so debugging commands that talk
@@ -144,6 +149,9 @@ type EngineLab {
   ) {
     self.cloudCredentials = cloudCredentials
     self.daggerConfig = daggerConfig
+    if (ws != null) {
+      self.wcprofReportTestTree = wcprofReportTree(ws)
+    }
     self
   }
 
@@ -209,7 +217,7 @@ type EngineLab {
     # CLI and the engine binding are what's expensive and deliberate to pin,
     # while the tree is re-mounted per call (see `withSource`).
     let base = wolfi.container(packages: ["curl", "jq", "git"])
-    let cli = cliDev(ws: source, source: srcDir).binary
+    let cli = cliDev(source: srcDir).binary
 
     self.client = dev
       .installClient(client: base, service: svc)
@@ -645,7 +653,7 @@ type EngineLab {
     let dir = workdir ?? source.directory("/")
     let run = ["env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN", "dagger"]
     let client = withCredentials(
-      dev.installClient(client: base, service: svc).withFile("/usr/local/bin/dagger", cliDev(ws: source, source: source.directory("/")).binary),
+      dev.installClient(client: base, service: svc).withFile("/usr/local/bin/dagger", cliDev(source: source.directory("/")).binary),
       cloudCredentials,
       daggerConfig,
     )
@@ -983,8 +991,8 @@ type EngineLab {
   """
   Test the wcprof-report helper, in the same tree it is built in.
   """
-  wcprofReportTest(source: Workspace!): Void @check {
-    let tree = wcprofReportTree(source)
+  wcprofReportTest: Void @check {
+    let tree = wcprofReportTestTree
     let ws = tree.asWorkspace
     # The race detector needs cgo, so the test binary is built, and run, in
     # Go's Debian image, which has a C toolchain.
@@ -1018,7 +1026,7 @@ type EngineLab {
       engine.stop
       print("Stopped engine service")
     }
-    engineLab
+    engineLab(ws: null)
   }
 
   # ---- helpers ------------------------------------------------------------
@@ -1076,12 +1084,12 @@ type EngineLab {
       .binary(ws: tree)
   }
 
+  # Filtered reads of just these paths, so the tree changes only when they do.
   let wcprofReportTree(source: Workspace!): Directory! {
-    let ws = source.directory("/")
     directory
-      .withFile("go.mod", ws.file("go.mod"))
-      .withFile("go.sum", ws.file("go.sum"))
-      .withDirectory("engine/wcprof", ws.directory("engine/wcprof"))
+      .withFile("go.mod", source.file("go.mod"))
+      .withFile("go.sum", source.file("go.sum"))
+      .withDirectory("engine/wcprof", source.directory("engine/wcprof", include: ["**"]))
       .withDirectory(wcprofReportPkg, currentModule.source.directory("wcprof-report"))
   }
 

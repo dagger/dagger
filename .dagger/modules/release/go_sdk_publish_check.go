@@ -119,7 +119,9 @@ git -C /srv/dest.git config http.receivepack true
 		return strings.TrimSpace(out), nil
 	}
 
-	goSDK := goclientdev.New(r.Workspace)
+	// Releasing uses go-client's Git releaser alone, nothing of a workspace,
+	// so go-client is made from an empty one.
+	goSDK := goclientdev.New(core.NewDirectory().AsWorkspace())
 	if err := goSDK.Release(ctx, "main", goclientdev.GoClientDevReleaseOpts{
 		SourceRepo: seedRepo,
 		DestRemote: destRemote,

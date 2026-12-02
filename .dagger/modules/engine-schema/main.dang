@@ -6,9 +6,48 @@ and start no engine.
 """
 type EngineSchema {
   """
-  The repository that holds the engine source.
+  The files that the build of cmd/introspect reads: the Go module files of
+  the repository root, and each directory that holds a package that
+  cmd/introspect imports. A directory is selected whole, so each file that
+  a package embeds is there. If cmd/introspect imports a package from a
+  directory that is not in this list, the build stops, and the directory
+  must be added. docs-dev's References copies this list, with the settings
+  file that goVersion is read from: keep the two in sync.
   """
-  let ws: Workspace!
+  let source: Directory!
+
+  """
+  The Go version of the engine's build, from engine-dev's build settings.
+  """
+  let goVersion: String!
+
+  # What the schema is made from is read here, so a check holds it and not
+  # the workspace.
+  new(
+    """
+    The repository that holds the engine source.
+    """
+    ws: Workspace!,
+  ) {
+    self.source = ws.directory("/", include: [
+      "go.mod",
+      "go.sum",
+      "analytics",
+      "auth",
+      "cmd/codegen/introspection",
+      "cmd/introspect",
+      "core",
+      "dagql",
+      "engine",
+      "internal",
+      "network",
+      "sdk/go",
+      "util",
+    ])
+    let settings = TOML.decode(ws.file("/.dagger/modules/engine-dev/build-settings.toml").contents) :: {{golangVersion: String!}}!
+    self.goVersion = settings.golangVersion
+    self
+  }
 
   """
   The engine API schema as introspection JSON. Client libraries are
@@ -66,39 +105,5 @@ type EngineSchema {
       .packages(ws: src)
       .get(key: "cmd/introspect")
       .binary(ws: src)
-  }
-
-  """
-  The files that the build of cmd/introspect reads: the Go module files of
-  the repository root, and each directory that holds a package that
-  cmd/introspect imports. A directory is selected whole, so each file that
-  a package embeds is there. If cmd/introspect imports a package from a
-  directory that is not in this list, the build stops, and the directory
-  must be added.
-  """
-  let source: Directory! {
-    ws.directory("/", include: [
-      "go.mod",
-      "go.sum",
-      "analytics",
-      "auth",
-      "cmd/codegen/introspection",
-      "cmd/introspect",
-      "core",
-      "dagql",
-      "engine",
-      "internal",
-      "network",
-      "sdk/go",
-      "util",
-    ])
-  }
-
-  """
-  The Go version of the engine's build, from engine-dev's build settings.
-  """
-  let goVersion: String! {
-    let settings = TOML.decode(ws.file("/.dagger/modules/engine-dev/build-settings.toml").contents) :: {{golangVersion: String!}}!
-    settings.golangVersion
   }
 }

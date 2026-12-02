@@ -34,9 +34,11 @@ type RustClientDev struct {
 	Workspace         *dagger.Directory // +private
 	SourcePath        string            // +private
 	// Rust container to develop the Rust SDK, without a Dagger engine
-	BaseContainer      *dagger.Container
-	ClientDockerConfig *dagger.Secret    // +private
-	Ws                 *dagger.Workspace // +private
+	BaseContainer *dagger.Container
+	// The dev engine built from the workspace, for what runs one
+	Engine *enginedev.EngineDev // +private
+	// The API schema of the workspace's engine source
+	APISchema *engineschema.EngineSchema // +private
 }
 
 func New(
@@ -60,12 +62,14 @@ func New(
 		WithWorkdir("/src")
 
 	return &RustClientDev{
-		OriginalWorkspace:  rustSrc,
-		Workspace:          rustSrc,
-		SourcePath:         sourcePath,
-		BaseContainer:      baseContainer,
-		ClientDockerConfig: clientDockerConfig,
-		Ws:                 workspace,
+		OriginalWorkspace: rustSrc,
+		Workspace:         rustSrc,
+		SourcePath:        sourcePath,
+		BaseContainer:     baseContainer,
+		Engine: enginedev.New(workspace, enginedev.EngineDevOpts{
+			ClientDockerConfig: clientDockerConfig,
+		}),
+		APISchema: engineschema.New(workspace),
 	}
 }
 
@@ -78,9 +82,7 @@ func (t *RustClientDev) DevContainer(
 	// +default="false"
 	runInstall bool,
 ) *dagger.Container {
-	return enginedev.New(t.Ws, enginedev.EngineDevOpts{
-		ClientDockerConfig: t.ClientDockerConfig,
-	}).InstallClient(enginedev.EngineDevInstallClientOpts{
+	return t.Engine.InstallClient(enginedev.EngineDevInstallClientOpts{
 		Client: t.container(runInstall),
 	})
 }
@@ -163,7 +165,7 @@ func (t *RustClientDev) Changes() *dagger.Changeset {
 
 func (t *RustClientDev) WithGeneratedClient() *RustClientDev {
 	relLayer := t.container(true).
-		WithMountedFile("/introspection.json", engineschema.New(t.Ws).IntrospectionJSON()).
+		WithMountedFile("/introspection.json", t.APISchema.IntrospectionJSON()).
 		WithExec([]string{"cargo", "run", "-p", "dagger-bootstrap", "generate", "/introspection.json", "--output", rustGeneratedClientFilePath}).
 		WithExec([]string{"cargo", "fix", "--all", "--allow-no-vcs"}).
 		WithExec([]string{"cargo", "fmt"}).

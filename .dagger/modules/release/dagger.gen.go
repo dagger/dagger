@@ -46,21 +46,21 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 
 func (r Release) MarshalJSON() ([]byte, error) {
 	var concrete struct {
-		Workspace *dagger.Workspace
+		VersionFiles *dagger.Directory
 	}
-	concrete.Workspace = r.Workspace
+	concrete.VersionFiles = r.VersionFiles
 	return json.Marshal(&concrete)
 }
 
 func (r *Release) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
-		Workspace *dagger.Workspace
+		VersionFiles *dagger.Directory
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
 		return err
 	}
-	r.Workspace = concrete.Workspace
+	r.VersionFiles = concrete.VersionFiles
 	return nil
 }
 
@@ -321,6 +321,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var ws *core.Workspace
+			if inputArgs["ws"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
+				}
 			}
 			var tag string
 			if inputArgs["tag"] != nil {
@@ -616,7 +623,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg discordWebhook", err))
 				}
 			}
-			return (*Release).Publish(&parent, ctx, tag, commit, dryRun, registryImage, registryUsername, registryPassword, githubToken, githubOrgName, githubHost, githubCaCert, netlifyToken, netlifyApiurl, pypiToken, pypiClientsCoreToken, pypiRepo, pypiUrl, npmToken, npmRegistryUrl, hexApikey, hexApiurl, cargoRegistryToken, cargoRegistryIndex, goSdkDestRemote, phpSdkDestRemote, phpClientsCoreDestRemote, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, mavenCentralUrl, mavenRepositoryUrl, mavenSnapshotsUrl, rubygemsApikey, rubygemsUrl, awsAccessKeyId, awsSecretAccessKey, awsRegion, awsBucket, awsCloudfrontDistribution, awsEndpointUrl, artefactsFqdn, helmRegistry, discordWebhook)
+			return (*Release).Publish(&parent, ctx, ws, tag, commit, dryRun, registryImage, registryUsername, registryPassword, githubToken, githubOrgName, githubHost, githubCaCert, netlifyToken, netlifyApiurl, pypiToken, pypiClientsCoreToken, pypiRepo, pypiUrl, npmToken, npmRegistryUrl, hexApikey, hexApiurl, cargoRegistryToken, cargoRegistryIndex, goSdkDestRemote, phpSdkDestRemote, phpClientsCoreDestRemote, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, mavenCentralUrl, mavenRepositoryUrl, mavenSnapshotsUrl, rubygemsApikey, rubygemsUrl, awsAccessKeyId, awsSecretAccessKey, awsRegion, awsBucket, awsCloudfrontDistribution, awsEndpointUrl, artefactsFqdn, helmRegistry, discordWebhook)
 		case "PublishWithMockEndpoints":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)

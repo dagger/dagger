@@ -39,7 +39,7 @@ func (r *DocsDev) Check() *Check { // docs-dev (../../main.go:214:1)
 }
 
 // Deploys a current build of the docs.
-func (r *DocsDev) Deploy(ctx context.Context, message string, netlifyToken *Secret) (string, error) { // docs-dev (../../main.go:283:1)
+func (r *DocsDev) Deploy(ctx context.Context, message string, netlifyToken *Secret) (string, error) { // docs-dev (../../main.go:301:1)
 	assertNotNil("netlifyToken", netlifyToken)
 	if r.deploy != nil {
 		return *r.deploy, nil
@@ -157,13 +157,13 @@ func (r *DocsDev) UnmarshalJSON(bs []byte) error {
 
 // DocsDevPublishOpts contains options for DocsDev.Publish
 type DocsDevPublishOpts struct {
-	Deployment string // docs-dev (../../main.go:316:2)
+	Deployment string // docs-dev (../../main.go:334:2)
 
-	APIURL string // docs-dev (../../main.go:318:2)
+	APIURL string // docs-dev (../../main.go:336:2)
 }
 
 // Publish a previous deployment to production - defaults to the latest deployment on the main branch.
-func (r *DocsDev) Publish(ctx context.Context, netlifyToken *Secret, opts ...DocsDevPublishOpts) error { // docs-dev (../../main.go:312:1)
+func (r *DocsDev) Publish(ctx context.Context, netlifyToken *Secret, opts ...DocsDevPublishOpts) error { // docs-dev (../../main.go:330:1)
 	assertNotNil("netlifyToken", netlifyToken)
 	if r.publish != nil {
 		return nil
@@ -191,11 +191,12 @@ type DocsDevReferencesOpts struct {
 	//
 	Version string // docs-dev (../../main.go:238:2)
 	//
-	// Workspace that engine-schema reads the engine source from (References
-	// is the only docs-dev method that reads it). Auto-injected on a direct
-	// call; dependencies don't inherit it.
+	// The engine's source, whose API the schema is. It is an argument here, not
+	// a field of DocsDev, so that an engine change leaves docs' other checks
+	// alone. The filter copies what engine-schema reads (source and goVersion
+	// in .dagger/modules/engine-schema/main.dang); keep it in sync.
 	//
-	Ws *Workspace // docs-dev (../../main.go:244:2)
+	EngineSource *Directory // docs-dev (../../main.go:262:2)
 }
 
 // Regenerate the GraphQL schema and API reference pages
@@ -206,9 +207,9 @@ func (r *DocsDev) References(opts ...DocsDevReferencesOpts) *Changeset { // docs
 		if !querybuilder.IsZeroValue(opts[i].Version) {
 			q = q.Arg("version", opts[i].Version)
 		}
-		// `ws` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Ws) {
-			q = q.Arg("ws", opts[i].Ws)
+		// `engineSource` optional argument
+		if !querybuilder.IsZeroValue(opts[i].EngineSource) {
+			q = q.Arg("engineSource", opts[i].EngineSource)
 		}
 	}
 

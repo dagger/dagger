@@ -8,31 +8,61 @@ type DotnetClientDev {
   """
   let dotnetSdkImage = "mcr.microsoft.com/dotnet/sdk:8.0-alpine3.20@sha256:d04ba63aae736552b2b03bf0e63efa46d0c765726c831b401044543319d63219"
 
-  ################################################
-  #### ### #### Implicit constructor #### ### ####
+  ##################################
+  #### ### #### Constructor #### ###
   """
   A directory with all the files needed to develop the SDK.
   """
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/dotnet/sdk/.config",
-      "!sdk/dotnet/sdk/Dagger.sln",
-      "!sdk/dotnet/sdk/Dagger.sln.DotSettings.user",
-      "!sdk/dotnet/sdk/global.json",
-      "!sdk/dotnet/sdk/**/*.cs",
-      "!sdk/dotnet/sdk/**/*.csproj",
-    ])
 
   """
   The path of the SDK in the workspace.
   """
-  pub sourcePath: String! = "sdk/dotnet/sdk"
+  pub sourcePath: String!
 
-  let ws: Workspace!
+  let originalWorkspace: Directory!
 
-  let originalWorkspace: Directory! = workspaceDir
+  """
+  The dev engine of the workspace
+  """
+  let engine: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(
+    """
+    A directory with all the files needed to develop the SDK.
+    """
+    workspaceDir: Directory!
+      @defaultPath(path: "/")
+      @ignorePatterns(patterns: [
+        "*",
+        "!sdk/dotnet/sdk/.config",
+        "!sdk/dotnet/sdk/Dagger.sln",
+        "!sdk/dotnet/sdk/Dagger.sln.DotSettings.user",
+        "!sdk/dotnet/sdk/global.json",
+        "!sdk/dotnet/sdk/**/*.cs",
+        "!sdk/dotnet/sdk/**/*.csproj",
+      ]),
+    """
+    The path of the SDK in the workspace.
+    """
+    sourcePath: String! = "sdk/dotnet/sdk",
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.originalWorkspace = workspaceDir
+    self.sourcePath = sourcePath
+    self.engine = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
 
   let baseContainer: Container! {
     container
@@ -59,7 +89,7 @@ type DotnetClientDev {
   SDK source.
   """
   pub devContainer: Container! {
-    engineDev(ws: self.ws).installClient(sdkContainer)
+    engine.installClient(sdkContainer)
   }
 
   """
@@ -74,7 +104,7 @@ type DotnetClientDev {
         .withExec(["dotnet", "csharpier", "--check", "."])
         .sync,
       tests: devContainer
-        .withFile("Dagger.SDK/introspection.json", engineSchema(ws: self.ws).introspectionJson)
+        .withFile("Dagger.SDK/introspection.json", apiSchema.introspectionJson)
         .withExec(["dotnet", "restore"])
         .withExec(["dotnet", "build", "--no-restore"])
         .withExec(["dagger", "run", "dotnet", "test", "--no-build"])
@@ -104,7 +134,7 @@ type DotnetClientDev {
         sourcePath,
         directory.withFile(
           "Dagger.SDK/introspection.json",
-          engineSchema(ws: self.ws).introspectionJson,
+          apiSchema.introspectionJson,
         ),
       )
 

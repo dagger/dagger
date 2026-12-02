@@ -1,24 +1,60 @@
 pub description = "Toolchain to develop the Dagger Typescript SDK"
 
 type TypescriptClientDev {
-  pub nodeVersionPrevLts: String! = "22.22.0"
-  pub nodeVersionLts = "24.13.1"
-  pub bunVersion = "1.3.0"
+  pub nodeVersionPrevLts: String!
+  pub nodeVersionLts: String!
+  pub bunVersion: String!
 
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/typescript",
-      "sdk/typescript/node_modules",
-    ])
 
-  pub sourcePath: String! = "sdk/typescript"
+  pub sourcePath: String!
 
   """
-  Workspace
+  Where @dagger.io/core lives, relative to the workspace root.
   """
-  let ws: Workspace!
+  pub corePath: String!
+
+  """
+  The dev engine of the workspace
+  """
+  let engine: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(
+    workspaceDir: Directory!
+      @defaultPath(path: "/")
+      @ignorePatterns(patterns: [
+        "*",
+        "!sdk/typescript",
+        "sdk/typescript/node_modules",
+      ]),
+    sourcePath: String! = "sdk/typescript",
+    nodeVersionPrevLts: String! = "22.22.0",
+    nodeVersionLts: String! = "24.13.1",
+    bunVersion: String! = "1.3.0",
+    """
+    Where @dagger.io/core lives, relative to the workspace root.
+    """
+    corePath: String,
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self.nodeVersionPrevLts = nodeVersionPrevLts
+    self.nodeVersionLts = nodeVersionLts
+    self.bunVersion = bunVersion
+    self.corePath = corePath ?? (sourcePath + "/packages/core")
+    self.engine = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
@@ -88,7 +124,7 @@ type TypescriptClientDev {
   Test the SDK with the given version of NodeJS
   """
   pub testNodejs(nodeVersion: String!): Void {
-    daggerEngine(ws: self.ws)
+    engine
       .installClient(nodejsDevContainer(nodeVersion))
       .withWorkdir(sourcePath)
       .withEnvVariable("NODE_OPTIONS", "--import @dagger.io/mocha/register")
@@ -102,7 +138,7 @@ type TypescriptClientDev {
   Test the SDK with BunJS
   """
   pub testBunjs: Void @check {
-    daggerEngine(ws: self.ws)
+    engine
       .installClient(bunjsDevContainer)
       .withWorkdir(sourcePath)
       .withExec(["bun", "test:bun", "-i", "-g", "Automatic Provisioned CLI Binary"])
@@ -120,7 +156,7 @@ type TypescriptClientDev {
       .withExec(["yarn", "--cwd", sourcePath, "install"])
       .withFile("/usr/local/bin/codegen", codegen.binary)
       # Generating needs no engine: the introspection JSON is computed without one.
-      .withMountedFile("/schema.json", engineSchema(ws: self.ws).introspectionJson)
+      .withMountedFile("/schema.json", apiSchema.introspectionJson)
       .withExec(["codegen", "generate-library", "--lang", "typescript", "--introspection-json-path", "/schema.json", "-o", "./sdk/typescript/src/api/"])
       .withExec(["sh", "-c", "yarn --cwd " + sourcePath + " eslint --max-warnings=0 --fix ./src/api/"])
       .directory(".")
@@ -148,11 +184,6 @@ type TypescriptClientDev {
 
     null
   }
-
-  """
-  Where @dagger.io/core lives, relative to the workspace root.
-  """
-  pub corePath: String! = sourcePath + "/packages/core"
 
   """
   Regenerate @dagger.io/core's bindings from this repo's engine.
@@ -183,10 +214,9 @@ type TypescriptClientDev {
   (1.0.0-beta.25.2 did).
   """
   pub coreBindings: Changeset! @generate {
-    let engine = daggerEngine(ws: self.ws)
     let rendered = tsSdkCodegen.library(
       container: engine.installClient(nodejsBase(nodeVersionLts)),
-      introspectionJson: engineSchema(ws: self.ws).introspectionJson,
+      introspectionJson: apiSchema.introspectionJson,
     )
 
     workspaceDir

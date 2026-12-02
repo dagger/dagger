@@ -237,17 +237,35 @@ func (d DocsDev) References(
 	// +optional
 	version string,
 
-	// Workspace that engine-schema reads the engine source from (References
-	// is the only docs-dev method that reads it). Auto-injected on a direct
-	// call; dependencies don't inherit it.
-	// +optional
-	ws *dagger.Workspace,
+	// The engine's source, whose API the schema is. It is an argument here, not
+	// a field of DocsDev, so that an engine change leaves docs' other checks
+	// alone. The filter copies what engine-schema reads (source and goVersion
+	// in .dagger/modules/engine-schema/main.dang); keep it in sync.
+	// +defaultPath="/"
+	// +ignore=[
+	//   "*",
+	//   "!go.mod",
+	//   "!go.sum",
+	//   "!analytics",
+	//   "!auth",
+	//   "!cmd/codegen/introspection",
+	//   "!cmd/introspect",
+	//   "!core",
+	//   "!dagql",
+	//   "!engine",
+	//   "!internal",
+	//   "!network",
+	//   "!sdk/go",
+	//   "!util",
+	//   "!.dagger/modules/engine-dev/build-settings.toml"
+	// ]
+	engineSource *dagger.Directory,
 ) (*dagger.Changeset, error) {
 	src := d.Source
 	// 1. Generate the GraphQL schema
 	withGqlSchema := src.WithFile(
 		"docs/docs-graphql/schema.graphqls",
-		engineschema.New(ws).GraphQLSchema(engineschema.EngineSchemaGraphQLSchemaOpts{
+		engineschema.New(engineSource.AsWorkspace()).GraphQLSchema(engineschema.EngineSchemaGraphQLSchemaOpts{
 			Version: version,
 		}),
 	)

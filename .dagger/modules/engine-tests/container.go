@@ -54,14 +54,10 @@ type testEnv struct {
 
 // newTestEnv is the testEnv of the engine's tests: the test container, with a
 // client of a test engine made from engine, and the build of the test binaries
-// of the engine's source, stamped with the workspace's VCS info. With wcprof,
-// the test engine records a wcprof wall-clock profile of all its work from
-// startup (wcprofDumpURL).
+// of the engine's source. With wcprof, the test engine records a wcprof
+// wall-clock profile of all its work from startup (wcprofDumpURL).
 func (t *EngineTests) newTestEnv(ctx context.Context, engine *enginedev.EngineDev, ebpfProgs []string, wcprof bool) (*testEnv, error) {
-	settings, err := t.readBuildSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
+	settings := t.buildSettings()
 	source := t.source()
 	ctr, err := t.testContainer(ctx, engine, source, settings, ebpfProgs, wcprof)
 	if err != nil {
@@ -72,7 +68,6 @@ func (t *EngineTests) newTestEnv(ctx context.Context, engine *enginedev.EngineDe
 		build: testBuild{
 			source:    source,
 			goVersion: settings.GolangVersion,
-			vcsFlags:  vcsBuildFlags(ctx, t.Ws),
 		},
 		moduleDir: testSourcePath,
 	}, nil
@@ -108,7 +103,10 @@ func (t *EngineTests) testContainer(
 		return nil, err
 	}
 
-	devBinary := clidev.New(clidev.CLIDevOpts{Ws: t.Ws}).Binary()
+	// The CLI of the source the engine is built from, as engine-dev builds it.
+	// The source is passed explicitly: what cli-dev reads through its own
+	// default path is no part of a check's identity.
+	devBinary := clidev.New(clidev.CLIDevOpts{Source: t.Dev.CLISource()}).Binary()
 	// The test engine's image as a tarball, with the CLI beside it, for the
 	// tests that start engines of their own (_DAGGER_TESTS_ENGINE_TAR in
 	// core/integration).

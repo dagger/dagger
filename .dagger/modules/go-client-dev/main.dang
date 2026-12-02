@@ -87,39 +87,75 @@ type GoClientDev {
   """
   Workspace with all the files needed to develop the SDK
   """
-  pub workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!sdk/go",
-    "!go.mod",
-    "!go.sum",
-    "!cmd/codegen",
-    "!engine/slog",
-    "!engine/distconsts",
-    "!engine/naming",
-    "!internal/fsutil",
-    "!util/patternmatcher",
-  ])
+  pub workspaceDir: Directory!
 
   """
   Path of the Go SDK source within the workspace
   """
-  pub sourcePath: String! = "sdk/go"
+  pub sourcePath: String!
 
   """
-  Workspace
+  The dev engine of the workspace
   """
-  let ws: Workspace!
+  let engine: EngineDev!
+
+  """
+  The engine's test runner, for the workspace
+  """
+  let testRunner: EngineTests!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(
+    """
+    Workspace with all the files needed to develop the SDK
+    """
+    workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
+      "*",
+      "!sdk/go",
+      "!go.mod",
+      "!go.sum",
+      "!cmd/codegen",
+      "!engine/slog",
+      "!engine/distconsts",
+      "!engine/naming",
+      "!internal/fsutil",
+      "!util/patternmatcher",
+    ]),
+    """
+    Path of the Go SDK source within the workspace
+    """
+    sourcePath: String! = "sdk/go",
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self.engine = engineDev(ws: ws)
+    self.testRunner = engineTests(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
 
   """
   Build a container to run the go toolchain
   """
   pub devContainer: Container! {
-    let ctr = engineTests(ws: self.ws)
+    devContainerFor(engine)
+  }
+
+  # devContainer, with a client of dev's engine.
+  let devContainerFor(dev: EngineDev!): Container! {
+    let ctr = testRunner
       .goEnv(source: workspaceDir)
       .withWorkdir(sourcePath)
     # "sdk" is an arbitrary name for state persistence
-    let engine = engineDev(ws: self.ws)
-    engine.installClient(ctr, engine.service("sdk"))
+    dev.installClient(ctr, dev.service("sdk"))
   }
 
   pub source: Directory! {
@@ -134,12 +170,11 @@ type GoClientDev {
     # dagger/go's per-package build, and run from its package's directory.
     # The tests never run the go command, so they run with the dev engine's
     # client installed and no Go toolchain.
-    let engine = engineDev(ws: self.ws)
     # "sdk" is an arbitrary name for state persistence
     let client = engine
       .installClient(service: engine.service("sdk"))
       .withMountedDirectory("/app", workspaceDir)
-    engineTests(ws: self.ws).testModule(
+    testRunner.testModule(
       container: client,
       source: workspaceDir,
       module: sourcePath,
@@ -153,9 +188,14 @@ type GoClientDev {
   Introspect the API of the dev engine, as a JSON file
   """
   pub introspectionJson: File! {
+    introspect(devContainer)
+  }
+
+  # The API of the engine that ctr, a devContainer, is a client of.
+  let introspect(ctr: Container!): File! {
     # The SDK prefers the session to the engine running this exec over the dev
     # engine (see engine-dev's withoutOuterSession).
-    devContainer
+    ctr
       .withExec([
         "env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN",
         "go", "-C", "../..", "run", "./cmd/codegen", "introspect", "-o", "/schema.json",
@@ -171,7 +211,12 @@ type GoClientDev {
   """
   pub schemaCapture(
     """
-    Commit that the dev engine's dagger-engine binary must be stamped with
+    Workspace the stamped dev engine is built from
+    """
+    ws: Workspace!,
+    """
+    Commit that the dev engine's dagger-engine binary must be stamped with:
+    the dev engine recorded is built stamped with it
     """
     commit: String!,
     """
@@ -183,18 +228,18 @@ type GoClientDev {
     # workspace root, not from this module.
     script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/capture-schema.sh"),
   ): Directory! {
-    let dev = engineDev(ws: self.ws)
+    let dev = engineDev(ws: ws, vcsCommit: commit)
     let manifest = sourceManifest(dev.source)
     let source = sourceDiff(manifest, sourceRepo.commit(commit).tree)
     if (source.exitCode != 0) {
       raise "the dev engine builds from a source that differs from " + commit + ":\n" + source.stdout + source.stderr
     }
     # Service builds its engine with this same container call, so this is the
-    # image that introspectionJson queried.
+    # image that introspect queries.
     let engine = dev.container
     container
       .from(goSdkCodegenImage)
-      .withFile("/capture/schema.json", introspectionJson)
+      .withFile("/capture/schema.json", introspect(devContainerFor(dev)))
       .withFile("/capture/engine-source.sha256sum", manifest)
       .withNewFile("/capture/engine-rootfs.digest", engine.rootfs.digest + "\n")
       .withNewFile("/capture/engine-commit", commit + "\n")
@@ -249,7 +294,6 @@ type GoClientDev {
     # engine, loading what sdk/go imports through the export driver from
     # dagger/go's archives, so no go command compiles anything. Generating
     # writes only Go files, never go.mod.
-    let engine = engineDev(ws: self.ws)
     let src = engine.source
     let sdk = src.directory(sourcePath).asWorkspace
     let golang = go(version: "1.27")
@@ -268,7 +312,7 @@ type GoClientDev {
       .withDirectory("/src", src)
       .withWorkdir("/src/" + sourcePath)
     src
-      .withDirectory(sourcePath, coreCodegen.core(ctr, engineSchema(ws: self.ws).introspectionJson))
+      .withDirectory(sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
       .changes(src)
   }
 

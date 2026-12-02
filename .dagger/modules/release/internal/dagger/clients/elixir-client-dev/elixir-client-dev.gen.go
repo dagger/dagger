@@ -213,9 +213,9 @@ func (r *ElixirClientDev) AsNode() Node {
 
 // ElixirClientDevOpts contains options for Query.ElixirClientDev
 type ElixirClientDevOpts struct {
-	BaseImage string // elixir-client-dev (../../:0:0)
-
 	WorkspaceDir *Directory // elixir-client-dev (../../:0:0)
+
+	BaseImage string // elixir-client-dev (../../:0:0)
 
 	SourcePath string // elixir-client-dev (../../:0:0)
 }
@@ -224,13 +224,13 @@ func (r *Query) ElixirClientDev(ws *Workspace, opts ...ElixirClientDevOpts) *Eli
 	assertNotNil("ws", ws)
 	q := r.query.Select("elixirClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `baseImage` optional argument
-		if !querybuilder.IsZeroValue(opts[i].BaseImage) {
-			q = q.Arg("baseImage", opts[i].BaseImage)
-		}
 		// `workspaceDir` optional argument
 		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
 			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
+		}
+		// `baseImage` optional argument
+		if !querybuilder.IsZeroValue(opts[i].BaseImage) {
+			q = q.Arg("baseImage", opts[i].BaseImage)
 		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {

@@ -36,9 +36,9 @@ type Entrypoint implements ModuleEntrypoint {
           function("Deploy", typeDef.withKind(TypeDefKind.STRING_KIND))
             .withDescription("Deploys a current build of the docs.")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 283, 1))
-            .withArg("message", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 285, 2))
-            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 286, 2))
+            .withSourceMap(sourceMap("main.go", 301, 1))
+            .withArg("message", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 303, 2))
+            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 304, 2))
         )
         .withFunction(
           function("GenerateVersion", typeDef.withObject("Changeset"))
@@ -53,10 +53,10 @@ type Entrypoint implements ModuleEntrypoint {
           function("Publish", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Publish a previous deployment to production - defaults to the latest deployment on the main branch.")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 312, 1))
-            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 314, 2))
-            .withArg("deployment", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 316, 2))
-            .withArg("apiURL", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 318, 2))
+            .withSourceMap(sourceMap("main.go", 330, 1))
+            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 332, 2))
+            .withArg("deployment", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 334, 2))
+            .withArg("apiURL", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 336, 2))
         )
         .withFunction(
           function("References", typeDef.withObject("Changeset"))
@@ -64,7 +64,7 @@ type Entrypoint implements ModuleEntrypoint {
             .withSourceMap(sourceMap("main.go", 235, 1))
             .withGenerator
             .withArg("version", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Dagger version to generate API docs for", sourceMap: sourceMap("main.go", 238, 2))
-            .withArg("ws", typeDef.withObject("Workspace").withOptional(true), description: "Workspace that engine-schema reads the engine source from (References\nis the only docs-dev method that reads it). Auto-injected on a direct\ncall; dependencies don't inherit it.", sourceMap: sourceMap("main.go", 244, 2))
+            .withArg("engineSource", typeDef.withObject("Directory").withOptional(true), description: "The engine's source, whose API the schema is. It is an argument here, not\na field of DocsDev, so that an engine change leaves docs' other checks\nalone. The filter copies what engine-schema reads (source and goVersion\nin .dagger/modules/engine-schema/main.dang); keep it in sync.", defaultPath: "/", ignore: ["*", "!go.mod", "!go.sum", "!analytics", "!auth", "!cmd/codegen/introspection", "!cmd/introspect", "!core", "!dagql", "!engine", "!internal", "!network", "!sdk/go", "!util", "!.dagger/modules/engine-dev/build-settings.toml"], sourceMap: sourceMap("main.go", 262, 2))
         )
         .withFunction(
           function("RenameVersion", typeDef.withObject("Changeset"))

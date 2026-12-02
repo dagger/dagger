@@ -19,12 +19,7 @@ import (
 // List the tests of the engine's source: the name of each top-level test
 // function, one per line
 func (t *EngineTests) Tests(ctx context.Context) (string, error) {
-	settings, err := t.readBuildSettings(ctx)
-	if err != nil {
-		return "", err
-	}
-	// Unstamped: listing tests builds nothing.
-	build := testBuild{source: t.source(), goVersion: settings.GolangVersion}
+	build := testBuild{source: t.source(), goVersion: t.GolangVersion}
 	tests, err := build.tests(ctx)
 	if err != nil {
 		return "", err
@@ -161,18 +156,14 @@ func (t *EngineTests) TestModule(
 	// +optional
 	testVerbose bool,
 ) error {
-	settings, err := t.readBuildSettings(ctx)
-	if err != nil {
-		return err
-	}
+	settings := t.buildSettings()
 	runner, err := otelgotest(ctx, t.source(), settings)
 	if err != nil {
 		return err
 	}
 	module = path.Clean(module)
 	// Another module is built from its own directory, so its builds are keyed
-	// by its content alone, and unstamped: the stamped package is not in its
-	// binaries.
+	// by its content alone.
 	env := &testEnv{
 		build:     testBuild{source: source.Directory(module), goVersion: settings.GolangVersion},
 		moduleDir: path.Join(testSourcePath, module),

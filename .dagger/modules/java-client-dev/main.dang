@@ -11,26 +11,12 @@ type JavaClientDev {
   """
   Workspace with all the files needed to develop the SDK.
   """
-  workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!sdk/java/dagger-codegen-maven-plugin/",
-    "!sdk/java/dagger-java-annotation-processor/",
-    "!sdk/java/dagger-java-sdk/",
-    "!sdk/java/dagger-java-samples/pom.xml",
-    "!sdk/java/runtime/template/",
-    "!sdk/java/runtime/images/",
-    "!sdk/java/LICENSE",
-    "!sdk/java/README.md",
-    "!sdk/java/pom.xml",
-    "sdk/java/**/src/test",
-    "!sdk/java/dagger-codegen-maven-plugin/src/test/",
-    "sdk/java/**/target",
-  ])
+  workspaceDir: Directory!
 
   """
   The path of the SDK in the workspace
   """
-  sourcePath: String! = "sdk/java"
+  sourcePath: String!
 
   """
   Workspace path in the dev container
@@ -38,15 +24,55 @@ type JavaClientDev {
   let workspacePath: String! = "/src"
 
   """
-  Workspace
+  The dev engine of the workspace
   """
-  let ws: Workspace!
+  let engine: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(
+    """
+    Workspace with all the files needed to develop the SDK.
+    """
+    workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
+      "*",
+      "!sdk/java/dagger-codegen-maven-plugin/",
+      "!sdk/java/dagger-java-annotation-processor/",
+      "!sdk/java/dagger-java-sdk/",
+      "!sdk/java/dagger-java-samples/pom.xml",
+      "!sdk/java/runtime/template/",
+      "!sdk/java/runtime/images/",
+      "!sdk/java/LICENSE",
+      "!sdk/java/README.md",
+      "!sdk/java/pom.xml",
+      "sdk/java/**/src/test",
+      "!sdk/java/dagger-codegen-maven-plugin/src/test/",
+      "sdk/java/**/target",
+    ]),
+    """
+    The path of the SDK in the workspace
+    """
+    sourcePath: String! = "sdk/java",
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self.engine = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
 
   """
   Build a container to run the java toolchain
   """
   let devContainer: Container! {
-    daggerEngine(ws: self.ws)
+    engine
       .installClient(
         mavenImage
           .withDirectory(workspacePath, workspaceDir)
@@ -102,7 +128,7 @@ type JavaClientDev {
     """
     version: String!,
   ): Directory! {
-    javaSdk.libraries.dist(version, engineSchema(ws: self.ws).introspectionJson)
+    javaSdk.libraries.dist(version, apiSchema.introspectionJson)
   }
 
   """

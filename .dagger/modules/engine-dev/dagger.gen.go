@@ -54,7 +54,9 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 		ServiceBindings    []serviceBinding
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		GoSDK              *dagger.Directory
+		VCSCommit          string
+		VCSDirty           bool
 	}
 	concrete.Source = r.Source
 	concrete.EngineConfig = r.EngineConfig
@@ -64,7 +66,9 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 	concrete.ServiceBindings = r.ServiceBindings
 	concrete.ImageEntries = r.ImageEntries
 	concrete.ClientDockerConfig = r.ClientDockerConfig
-	concrete.Ws = r.Ws
+	concrete.GoSDK = r.GoSDK
+	concrete.VCSCommit = r.VCSCommit
+	concrete.VCSDirty = r.VCSDirty
 	return json.Marshal(&concrete)
 }
 
@@ -78,7 +82,9 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 		ServiceBindings    []serviceBinding
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		GoSDK              *dagger.Directory
+		VCSCommit          string
+		VCSDirty           bool
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -92,7 +98,9 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	r.ServiceBindings = concrete.ServiceBindings
 	r.ImageEntries = concrete.ImageEntries
 	r.ClientDockerConfig = concrete.ClientDockerConfig
-	r.Ws = concrete.Ws
+	r.GoSDK = concrete.GoSDK
+	r.VCSCommit = concrete.VCSCommit
+	r.VCSDirty = concrete.VCSDirty
 	return nil
 }
 
@@ -143,6 +151,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			fnName = ""
 		}
 		switch fnName {
+		case "CLISource":
+			var parent EngineDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return (*EngineDev).CLISource(&parent), nil
 		case "Container":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -485,7 +500,21 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientDockerConfig", err))
 				}
 			}
-			return New(ws, subnetNumber, clientDockerConfig), nil
+			var vcsCommit string
+			if inputArgs["vcsCommit"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["vcsCommit"]), &vcsCommit)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg vcsCommit", err))
+				}
+			}
+			var vcsDirty bool
+			if inputArgs["vcsDirty"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["vcsDirty"]), &vcsDirty)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg vcsDirty", err))
+				}
+			}
+			return New(ctx, ws, subnetNumber, clientDockerConfig, vcsCommit, vcsDirty), nil
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

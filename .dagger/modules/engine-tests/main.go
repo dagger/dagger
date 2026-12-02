@@ -15,6 +15,7 @@ import (
 )
 
 func New(
+	ctx context.Context,
 	// The workspace that holds the engine's source
 	ws *dagger.Workspace,
 	// The address range of the engine that makes the test engine's image
@@ -30,21 +31,32 @@ func New(
 	// apply to the tests: set engineTests_clientDockerConfig
 	// +optional
 	clientDockerConfig *dagger.Secret,
-) *EngineTests {
-	return &EngineTests{
-		Ws:                 ws,
-		SubnetNumber:       subnetNumber,
-		ClientDockerConfig: clientDockerConfig,
+) (*EngineTests, error) {
+	// What the tests take from the workspace is read here, so a check holds it
+	// and not the workspace.
+	settings, err := readBuildSettings(ctx, ws)
+	if err != nil {
+		return nil, err
 	}
+	return &EngineTests{
+		Dev: enginedev.New(ws, enginedev.EngineDevOpts{
+			SubnetNumber:       subnetNumber,
+			ClientDockerConfig: clientDockerConfig,
+		}),
+		GolangVersion: settings.GolangVersion,
+		AlpineVersion: settings.AlpineVersion,
+	}, nil
 }
 
 // Runs the Go tests of the engine's source in a test container, against a
 // test engine: a dev engine that engine-dev builds from the same source
 type EngineTests struct {
-	Ws                 *dagger.Workspace // +private
-	SubnetNumber       int               // +private
-	ClientDockerConfig *dagger.Secret    // +private
-	ImageEntries       bool              // +private
+	// engine-dev for the workspace, with the options of New
+	Dev *enginedev.EngineDev // +private
+	// The settings of the engine's build that New read
+	GolangVersion string // +private
+	AlpineVersion string // +private
+	ImageEntries  bool   // +private
 	// The tables of WithEngineConfig.
 	EngineConfig []engineConfigTable // +private
 }
@@ -76,25 +88,17 @@ func (t *EngineTests) WithEngineConfig(
 	return t
 }
 
-// engineDev is engine-dev for the workspace, with the options of New.
-func (t *EngineTests) engineDev() *enginedev.EngineDev {
-	return enginedev.New(t.Ws, enginedev.EngineDevOpts{
-		SubnetNumber:       t.SubnetNumber,
-		ClientDockerConfig: t.ClientDockerConfig,
-	})
-}
-
 // source is the engine's source, as engine-dev builds it: the tests are built
 // from it and run in it.
 func (t *EngineTests) source() *dagger.Directory {
-	return t.engineDev().Source()
+	return t.Dev.Source()
 }
 
 // engine is the engine that the test engine is made from (testContainer):
 // engine-dev's build of the source, with the options of WithImageEntries and
 // WithEngineConfig.
 func (t *EngineTests) engine() *enginedev.EngineDev {
-	engine := t.engineDev()
+	engine := t.Dev
 	if t.ImageEntries {
 		engine = engine.WithImageEntries()
 	}
@@ -120,9 +124,9 @@ const buildSettingsPath = "/.dagger/modules/engine-dev/build-settings.toml"
 // readBuildSettings reads the settings from the workspace: the tests are
 // built with the Go version that the workspace's engine-dev builds the engine
 // with.
-func (t *EngineTests) readBuildSettings(ctx context.Context) (buildSettings, error) {
+func readBuildSettings(ctx context.Context, ws *dagger.Workspace) (buildSettings, error) {
 	var settings buildSettings
-	contents, err := t.Ws.File(buildSettingsPath).Contents(ctx)
+	contents, err := ws.File(buildSettingsPath).Contents(ctx)
 	if err != nil {
 		return settings, err
 	}
@@ -133,6 +137,11 @@ func (t *EngineTests) readBuildSettings(ctx context.Context) (buildSettings, err
 		return settings, fmt.Errorf("%s: golangVersion and alpineVersion must be set", buildSettingsPath)
 	}
 	return settings, nil
+}
+
+// buildSettings are the settings that New read.
+func (t *EngineTests) buildSettings() buildSettings {
+	return buildSettings{GolangVersion: t.GolangVersion, AlpineVersion: t.AlpineVersion}
 }
 
 // alpineImage is the Alpine image of the build's helper containers.
@@ -146,22 +155,17 @@ func (s buildSettings) alpineImage() string {
 // for running Go code and the go command; dagger/dagger's own binaries and
 // test binaries are built with dagger/go's per-package build, not here.
 func (t *EngineTests) GoEnv(
-	ctx context.Context,
 	// The source to work in. Default: the engine's source
 	// +optional
 	source *dagger.Directory,
 	// Enable cgo
 	// +optional
 	cgo bool,
-) (*dagger.Container, error) {
-	settings, err := t.readBuildSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
+) *dagger.Container {
 	if source == nil {
 		source = t.source()
 	}
-	return goEnv(settings, source, cgo), nil
+	return goEnv(t.buildSettings(), source, cgo)
 }
 
 // goEnv is the Go environment of GoEnv, with the Go version of settings.

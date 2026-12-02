@@ -1,28 +1,50 @@
 pub description = "Develop the Dagger Elixir SDK (experimental)"
 
 type ElixirClientDev {
-  pub baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def"
+  pub baseImage: String!
 
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/elixir",
-    ])
 
-  pub sourcePath: String! = "sdk/elixir"
+  pub sourcePath: String!
 
   """
-  Workspace
+  The dev engine of the workspace
   """
-  let ws: Workspace!
+  let engine: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(
+    workspaceDir: Directory!
+      @defaultPath(path: "/")
+      @ignorePatterns(patterns: [
+        "*",
+        "!sdk/elixir",
+      ]),
+    baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def",
+    sourcePath: String! = "sdk/elixir",
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.baseImage = baseImage
+    self.sourcePath = sourcePath
+    self.engine = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
   }
 
   pub devContainer: Container! {
-    daggerEngine(ws: self.ws)
+    engine
       .installClient(
         withBase(source),
       )
@@ -49,7 +71,7 @@ type ElixirClientDev {
 
     # Generating needs no engine: the introspection JSON is computed without one.
     let gen = withCodegen(withBase(source))
-      .withMountedFile("/schema.json", engineSchema(ws: self.ws).introspectionJson)
+      .withMountedFile("/schema.json", apiSchema.introspectionJson)
       .withExec(["mix", "dagger.codegen", "generate", "--introspection", "/schema.json", "--outdir", "gen"])
       .withExec(["mix", "format", "gen/*.ex"])
       .directory("gen")
