@@ -422,11 +422,27 @@ type EngineChecks {
   """
   Generate the Typescript client library
   """
-  pub clientLibrary: Changeset! @generate {
+  pub clientLibrary(
+    # codegen's sources, an argument here so that this generator is a
+    # different one when they change: a check doesn't cover what a module it
+    # calls reads through that module's own default path. Keep in sync with
+    # source in cmd/codegen/.dagger/main.dang.
+    codegenSource: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
+      "*",
+      "!cmd/codegen",
+      "!go.mod",
+      "!go.sum",
+      "!**/*.go",
+      "!sdk/go",
+      "!**/*.graphql",
+      "!**/*.gtpl",
+      "!**/*.tmpl",
+    ]),
+  ): Changeset! @generate {
     sdk.nodejsBase(sdk.nodeVersionPrevLts)
       .withMountedDirectory(".", sdk.workspaceDir)
       .withExec(["yarn", "--cwd", sdk.sourcePath, "install"])
-      .withFile("/usr/local/bin/codegen", codegen.binary)
+      .withFile("/usr/local/bin/codegen", codegen(source: codegenSource).binary)
       # Generating needs no engine: the introspection JSON is computed without one.
       .withMountedFile("/schema.json", apiSchema.introspectionJson)
       .withExec(["codegen", "generate-library", "--lang", "typescript", "--introspection-json-path", "/schema.json", "-o", "./sdk/typescript/src/api/"])

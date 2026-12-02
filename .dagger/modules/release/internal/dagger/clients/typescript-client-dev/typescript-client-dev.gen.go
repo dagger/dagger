@@ -453,9 +453,20 @@ func (r *TypescriptClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selec
 	}
 }
 
+// TypescriptClientDevEngineChecksClientLibraryOpts contains options for TypescriptClientDevEngineChecks.ClientLibrary
+type TypescriptClientDevEngineChecksClientLibraryOpts struct {
+	CodegenSource *Directory // typescript-client-dev (../../:0:0)
+}
+
 // Generate the Typescript client library
-func (r *TypescriptClientDevEngineChecks) ClientLibrary() *Changeset { // typescript-client-dev (../../:0:0)
+func (r *TypescriptClientDevEngineChecks) ClientLibrary(opts ...TypescriptClientDevEngineChecksClientLibraryOpts) *Changeset { // typescript-client-dev (../../:0:0)
 	q := r.query.Select("clientLibrary")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `codegenSource` optional argument
+		if !querybuilder.IsZeroValue(opts[i].CodegenSource) {
+			q = q.Arg("codegenSource", opts[i].CodegenSource)
+		}
+	}
 
 	return new(Changeset).WithGraphQLQuery(q)
 }
