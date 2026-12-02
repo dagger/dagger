@@ -329,6 +329,10 @@ type DB struct {
 	// fold is the stub table of a DB that folds the spans it doesn't
 	// render (WithFold); nil for a DB that keeps every span.
 	fold *Fold
+
+	// rollUpWalks keeps the scratch of finished rollUpAncestors walks for
+	// the next ones.
+	rollUpWalks []*rollUpWalk
 }
 
 // DBOption configures a DB built by NewDB.
