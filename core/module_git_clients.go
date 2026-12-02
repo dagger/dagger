@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sync"
 
@@ -96,6 +97,39 @@ func loadedGitClients(src *ModuleSource) ([]string, error) {
 	}
 }
 
+// moduleTreeLocalClients reads the local clients that the config at
+// configPath, in the tree a module was loaded from, declares for each module
+// scope. For a module loaded through a workspace, given that workspace's
+// selected config, they are what a host workspace holds as its module clients.
+// It is empty without a config there.
+func moduleTreeLocalClients(ctx context.Context, dag *dagql.Server, src *ModuleSource, configPath string) (map[string][]string, error) {
+	read := func() (map[string][]string, error) {
+		reader := moduleTreeReader(ctx, dag, src)
+		if reader == nil {
+			return nil, nil
+		}
+		data, found, err := reader(configPath)
+		if err != nil || !found {
+			return nil, err
+		}
+		cfg, err := workspace.ParseConfigAt(ctx, data, path.Dir(configPath))
+		if err != nil {
+			return nil, nil //nolint:nilerr // deliberate: a config that does not parse declares nothing
+		}
+		return workspace.ModuleScopeLocalClients(cfg, path.Dir(configPath)), nil
+	}
+	tree, ok := moduleTree(src)
+	if !ok {
+		return read()
+	}
+	memo := currentSessionSchemaBuilderMemo(ctx)
+	id, err := tree.ID()
+	if memo == nil || err != nil {
+		return read()
+	}
+	return memo.declaredLocalClients(declaredLocalClientsKey{treeID: id.EngineResultID(), configPath: configPath}, read)
+}
+
 // moduleTree is the immutable tree a git or directory module was loaded
 // from.
 func moduleTree(src *ModuleSource) (dagql.ObjectResult[*Directory], bool) {
@@ -139,16 +173,30 @@ type declaredGitClientsKey struct {
 	moduleDir string
 }
 
-type declaredGitClientsEntry struct {
+type declaredLocalClientsKey struct {
+	treeID     uint64
+	configPath string
+}
+
+// declaredEntry holds the declarations of one key of a memo table.
+type declaredEntry[T any] struct {
 	mu       sync.Mutex
-	declared []string
+	declared T
 	loaded   bool
 }
 
 // declaredGitClients returns the declarations read for key, reading them at
 // most once while reads succeed. A failed read is retried by the next call.
 func (m *SchemaBuilderMemo) declaredGitClients(key declaredGitClientsKey, read func() ([]string, error)) ([]string, error) {
-	entry := memoEntry(m, m.gitClients, key)
+	return memoEntry(m, m.gitClients, key).get(read)
+}
+
+// declaredLocalClients is declaredGitClients for a config's local clients.
+func (m *SchemaBuilderMemo) declaredLocalClients(key declaredLocalClientsKey, read func() (map[string][]string, error)) (map[string][]string, error) {
+	return memoEntry(m, m.localClients, key).get(read)
+}
+
+func (entry *declaredEntry[T]) get(read func() (T, error)) (T, error) {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.loaded {
