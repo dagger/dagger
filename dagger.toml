@@ -19,22 +19,18 @@ docker = "unix:///var/run/docker.sock"
 
 [modules.docs]
 source = ".dagger/modules/docs-dev"
-legacy-default-path = true
 
 [modules.dotnet-client]
 source = ".dagger/modules/dotnet-client-dev"
-legacy-default-path = true
 
 [modules.elixir-client]
 source = ".dagger/modules/elixir-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
 
 [modules.engine-dev]
 source = ".dagger/modules/engine-dev"
-legacy-default-path = true
 
 [modules.engine-schema]
 source = ".dagger/modules/engine-schema"
@@ -44,11 +40,9 @@ source = ".dagger/modules/engine-tests"
 
 [modules.go-client]
 source = ".dagger/modules/go-client-dev"
-legacy-default-path = true
 
 [modules.golang]
 source = "github.com/dagger/go@v0.5.0"
-legacy-default-path = true
 
 [modules.golang.settings]
 base = "dag://dagger-dev/go-base"
@@ -91,7 +85,6 @@ version = "2.14.0"
 
 [modules.helm]
 source = "dagger.io/kubernetes/helm"
-legacy-default-path = true
 
 [modules.helm.settings]
 # The module installs the wolfi `helm` package as `helm~<version>`, and that
@@ -102,46 +95,38 @@ version = "4.0.1"
 
 [modules.java-client]
 source = ".dagger/modules/java-client-dev"
-legacy-default-path = true
 
 [modules.markdown-lint]
 source = "modules/markdownlint"
-legacy-default-path = true
 # lint fails on whatever fix would change.
 check.skip = ["fix/stale"]
 
 [modules.php-client]
 source = ".dagger/modules/php-client-dev"
-legacy-default-path = true
 
 [modules.ps-analyzer]
 source = "dagger.io/dotnet/PsScriptAnalyzer"
-legacy-default-path = true
 
 [modules.python-client]
 source = ".dagger/modules/python-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
 
 [modules.release]
 source = ".dagger/modules/release"
-legacy-default-path = true
 
 [modules.ruby-client]
 source = ".dagger/modules/ruby-client-dev"
 
 [modules.rust-client]
 source = ".dagger/modules/rust-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
 
 [modules.security]
 source = ".dagger/modules/security"
-legacy-default-path = true
 
 [modules.security.settings]
 # Paths to exclude from the source tree before scanning.
@@ -157,15 +142,12 @@ ignore = [
 
 [modules.shellcheck]
 source = "dagger.io/shellcheck"
-legacy-default-path = true
 
 [modules.test-split]
 source = ".dagger/modules/test-split"
-legacy-default-path = true
 
 [modules.typescript-client]
 source = ".dagger/modules/typescript-client-dev"
-legacy-default-path = true
 # lint-typescript fails on whatever format would change.
 check.skip = ["format/stale"]
 

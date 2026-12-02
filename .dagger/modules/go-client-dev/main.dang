@@ -223,9 +223,6 @@ type GoClientDev {
     Git repository of the commit
     """
     sourceRepo: GitRepository! @defaultPath(path: "/"),
-    # Rooted at the context directory: dagger.toml loads go-client with
-    # legacy-default-path, which resolves a relative default from the
-    # workspace root, not from this module.
     script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/capture-schema.sh"),
   ): Directory! {
     let dev = engineDev(ws: ws, vcsCommit: commit)
@@ -367,7 +364,6 @@ type GoClientDev {
     schemaCapture of an engine built from the release candidate
     """
     schemaCapture: Directory!,
-    # Rooted at the context directory, as in schemaCapture.
     script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/compare-codegen.sh"),
   ): String! {
     let commit = sourceRepo.ref(sourceTag).commit
