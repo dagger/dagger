@@ -95,6 +95,13 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
+	return reportListedArtifacts(ctx, dag, cmd, items, all || filtered || cmd.Annotations[artifactListCollection] != "")
+}
+
+// reportListedArtifacts prints the listed artifacts in the format asked for.
+// Expanded says that a collection's items are listed each by itself, not
+// collapsed where they form a product.
+func reportListedArtifacts(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, items []listedArtifact, expanded bool) error {
 	// Group by the full path. A projected type key can repeat across paths
 	// with different dimensions, so it only prints the group.
 	groups := map[string][]listedArtifact{}
@@ -108,7 +115,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	}
 	var output []listedArtifact
 	for _, group := range slices.Sorted(maps.Keys(groups)) {
-		for _, row := range artifactListRows(groups[group], all || filtered || cmd.Annotations[artifactListCollection] != "") {
+		for _, row := range artifactListRows(groups[group], expanded) {
 			item := row[0]
 			item.Coordinates = listedArtifactCoordinates(row)
 			item.DimensionKeys = nil

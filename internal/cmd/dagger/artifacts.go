@@ -484,6 +484,8 @@ type listedArtifact struct {
 	Coordinates      []struct{ Dimension, Key string }
 	Path             []string
 	DimensionKeys    []struct{ Dimension, Key string }
+	// Reason says why a check is listed, when it is listed for a change.
+	Reason string `json:"-"`
 }
 
 func (item *listedArtifact) keysFromAddress(definitions artifact.Dimensions) error {
