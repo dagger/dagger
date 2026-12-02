@@ -2265,23 +2265,11 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
 	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		// URL is empty for local repos, and a SHA alone doesn't identify the
-		// repository state it was resolved in: two checkouts at the same
-		// commit can differ in tags and remotes
-		dirDgst, err := localRepo.Directory.ContentPreferredDigest(ctx)
+		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
 		if err != nil {
 			return inst, err
 		}
-		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
-		if localRepo.Upstream.Self() != nil {
-			// The same storage can carry different authority to complete its
-			// history or reopen its remote. Keep the exact source recipe.
-			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "upstreamCapability", upstreamDigest.String())
-		}
+		dgstInputs = append(dgstInputs, localInputs...)
 	}
 	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
 		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)
@@ -2300,6 +2288,43 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 		return inst, err
 	}
 	return inst, nil
+}
+
+// localRepositoryDigestInputs is what a ref or commit of a local repository is
+// identified by besides its SHA and remotes. The URL is empty there, and a SHA
+// alone doesn't identify the repository state it was resolved in: two checkouts
+// at the same commit can differ in tags and remotes, which refs, releaseTag and
+// ancestorReleaseTag depend on.
+func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+	if local.CommittedCheckout {
+		// Its directory also differs with the checked-out branch and where
+		// HEAD is, which say nothing about another commit: take its tags alone.
+		remote, err := repo.LoadRemote(ctx)
+		if err != nil {
+			return nil, err
+		}
+		inputs := []string{"committedCheckout"}
+		for _, tag := range remote.Tags().Refs {
+			// An annotated tag's is the tag object, not only the commit.
+			inputs = append(inputs, string(tag.Digest()))
+		}
+		return inputs, nil
+	}
+	dirDgst, err := local.Directory.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputs := []string{"localRepo", dirDgst.String()}
+	if local.Upstream.Self() != nil {
+		// The same storage can carry different authority to complete its
+		// history or reopen its remote. Keep the exact source recipe.
+		upstreamDigest, err := local.Upstream.RecipeDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, "upstreamCapability", upstreamDigest.String())
+	}
+	return inputs, nil
 }
 
 type headArgs struct {
@@ -2641,9 +2666,10 @@ func (s *gitSchema) gitRefAsWorkspace(ctx context.Context, parent dagql.ObjectRe
 
 // committedGitRef is ref in its repository without the uncommitted changes of
 // the checkout it was read from. A workspace of a ref has nothing uncommitted,
-// so one made of that ref is the same workspace whatever is. It is zero where
-// the repository has no such state apart, or where the ref has another name or
-// commit in it.
+// so one made of that ref is the same workspace whatever is, and, as that
+// repository's refs are identified apart from its branches and HEAD, whatever
+// they are. It is zero where the repository has no such state apart, or where
+// the ref has another name or commit in it.
 func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) (none dagql.ObjectResult[*core.GitRef], _ error) {
 	if ref.Self().Ref == nil || ref.Self().Repo.Self() == nil {
 		return none, nil
@@ -2658,7 +2684,10 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 		return none, err
 	}
 	var committed dagql.ObjectResult[*core.GitRepository]
-	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{Field: "asGit"}); err != nil {
+	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
+		Field: "asGit",
+		Args:  []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}},
+	}); err != nil {
 		return none, fmt.Errorf("committed repository: %w", err)
 	}
 	want := ref.Self().Ref
@@ -3007,23 +3036,11 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 		dgstInputs = append(dgstInputs, "upstreamRemote", *repo.UpstreamRemote)
 	}
 	if localRepo, ok := repo.Backend.(*core.LocalGitRepository); ok {
-		// URL is empty for local repos, and a SHA alone doesn't identify the
-		// repository state it was resolved in: two checkouts at the same
-		// commit can differ in tags and remotes, which releaseTag and
-		// ancestorReleaseTag depend on
-		dirDgst, err := localRepo.Directory.ContentPreferredDigest(ctx)
+		localInputs, err := localRepositoryDigestInputs(ctx, repo, localRepo)
 		if err != nil {
 			return inst, err
 		}
-		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
-		if localRepo.Upstream.Self() != nil {
-			// Commits retain the same source authority as refs.
-			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)
-			if err != nil {
-				return inst, err
-			}
-			dgstInputs = append(dgstInputs, "upstreamCapability", upstreamDigest.String())
-		}
+		dgstInputs = append(dgstInputs, localInputs...)
 	}
 	if remoteRepo, ok := repo.Backend.(*core.RemoteGitRepository); ok {
 		dgstInputs = append(dgstInputs, "authUsername", remoteRepo.AuthUsername)

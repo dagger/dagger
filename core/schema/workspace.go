@@ -4279,23 +4279,6 @@ func (s *workspaceSchema) workspaceGitRepository(
 		// The overlay may edit .git, which the committed directory would not follow.
 		backend.Committed = dagql.ObjectResult[*core.Directory]{}
 	}
-	if backend.Committed.Self() != nil {
-		dir, err := backend.Directory.ContentPreferredDigest(ctx)
-		if err != nil {
-			return inst, err
-		}
-		committed, err := backend.Committed.ContentPreferredDigest(ctx)
-		if err != nil {
-			return inst, err
-		}
-		// With nothing uncommitted, the directory is the committed one. A ref
-		// in it would be the same ref as in this repository, and its
-		// workspace, selected from asWorkspace of this one, a recursive call.
-		if dir == committed {
-			backend.Committed = dagql.ObjectResult[*core.Directory]{}
-		}
-	}
-
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
 		return inst, err

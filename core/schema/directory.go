@@ -2169,13 +2169,21 @@ func (s *directorySchema) withGitUncommitted(
 	return core.MaterializeGitUncommittedPack(ctx, parent, pack)
 }
 
+type directoryAsGitArgs struct {
+	// CommittedCheckout is set by the engine alone, for the directory of a
+	// checkout's commit without its uncommitted changes (see
+	// core.LocalGitRepository.CommittedCheckout).
+	CommittedCheckout bool `internal:"true" default:"false"`
+}
+
 func (s *directorySchema) asGit(
 	ctx context.Context,
 	dir dagql.ObjectResult[*core.Directory],
-	_ struct{},
+	args directoryAsGitArgs,
 ) (inst dagql.Result[*core.GitRepository], _ error) {
 	backend := &core.LocalGitRepository{
-		Directory: dir,
+		Directory:         dir,
+		CommittedCheckout: args.CommittedCheckout,
 	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {

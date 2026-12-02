@@ -22,7 +22,7 @@ func TestGitCheckoutBasePersistence(t *testing.T) {
 	childDir := env.directory(t, ctx, cache, srv, "child-dir", "child-snapshot")
 	committedDir := env.directory(t, ctx, cache, srv, "committed-dir", "committed-snapshot")
 	sha := strings.Repeat("b", 40)
-	child := env.attach(t, ctx, cache, srv, "child-repo", &GitRepository{Backend: &LocalGitRepository{Directory: childDir, Committed: committedDir, CheckoutBase: &GitCheckoutBase{Parent: parent, CommitSHA: sha}}, Remote: &gitutil.Remote{}})
+	child := env.attach(t, ctx, cache, srv, "child-repo", &GitRepository{Backend: &LocalGitRepository{Directory: childDir, Committed: committedDir, CheckoutBase: &GitCheckoutBase{Parent: parent, CommitSHA: sha}, CommittedCheckout: true}, Remote: &gitutil.Remote{}})
 	childID, parentID, dirID := persistedRowID(t, cache, child), persistedRowID(t, cache, parent), persistedRowID(t, cache, childDir)
 	committedID := persistedRowID(t, cache, committedDir)
 	parentDirID := persistedRowID(t, cache, parentDir)
@@ -41,6 +41,7 @@ func TestGitCheckoutBasePersistence(t *testing.T) {
 		require.Equal(t, parentID, persistedRowID(t, cache, restored.CheckoutBase.Parent))
 		require.Equal(t, dirID, persistedRowID(t, cache, restored.Directory))
 		require.Equal(t, committedID, persistedRowID(t, cache, restored.Committed))
+		require.True(t, restored.CommittedCheckout)
 		retained := restored.CheckoutBase.Parent.Self().Repo.Self().Backend.(*LocalGitRepository).Directory
 		require.Equal(t, parentDirID, persistedRowID(t, cache, retained), "parent snapshot remains retained through exact ref/repository dependencies")
 		require.True(t, (&LocalGitRef{Ref: &gitutil.Ref{SHA: sha}, repo: restored}).incrementalCheckoutEligible())
