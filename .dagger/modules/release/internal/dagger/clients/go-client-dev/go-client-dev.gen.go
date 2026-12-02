@@ -252,7 +252,8 @@ type GoClientDevSchemaCaptureOpts struct {
 // commit stamped into its dagger-engine binary, the binary's SHA-256, the
 // digest of its root filesystem, and the manifest of the source it was built
 // from, which must have the content of the commit
-func (r *GoClientDev) SchemaCapture(commit string, opts ...GoClientDevSchemaCaptureOpts) *Directory { // go-client-dev (../../:0:0)
+func (r *GoClientDev) SchemaCapture(ws *Workspace, commit string, opts ...GoClientDevSchemaCaptureOpts) *Directory { // go-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("schemaCapture")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `sourceRepo` optional argument
@@ -264,6 +265,7 @@ func (r *GoClientDev) SchemaCapture(commit string, opts ...GoClientDevSchemaCapt
 			q = q.Arg("script", opts[i].Script)
 		}
 	}
+	q = q.Arg("ws", ws)
 	q = q.Arg("commit", commit)
 
 	return new(Directory).WithGraphQLQuery(q)

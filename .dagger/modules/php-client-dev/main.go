@@ -24,11 +24,11 @@ const (
 
 // Toolchain to develop the Dagger PHP SDK (experimental)
 type PhpClientDev struct {
-	OriginalWorkspace  *dagger.Directory // +private
-	Workspace          *dagger.Directory // +private
-	SourcePath         string            // +private
-	ClientDockerConfig *dagger.Secret    // +private
-	Ws                 *dagger.Workspace // +private
+	OriginalWorkspace *dagger.Directory // +private
+	Workspace         *dagger.Directory // +private
+	SourcePath        string            // +private
+	// The dev engine built from the workspace, for what runs one
+	Engine *enginedev.EngineDev // +private
 }
 
 // Develop the Dagger PHP SDK (experimental)
@@ -43,16 +43,17 @@ func New(
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
-	// direct call; dependencies don't inherit it, so callers must forward it.
+	// Workspace the dev engine is built from. Auto-injected on a direct call;
+	// dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PhpClientDev {
 	return &PhpClientDev{
-		Workspace:          workspaceDir,
-		OriginalWorkspace:  workspaceDir,
-		SourcePath:         sourcePath,
-		ClientDockerConfig: clientDockerConfig,
-		Ws:                 ws,
+		Workspace:         workspaceDir,
+		OriginalWorkspace: workspaceDir,
+		SourcePath:        sourcePath,
+		Engine: enginedev.New(ws, enginedev.EngineDevOpts{
+			ClientDockerConfig: clientDockerConfig,
+		}),
 	}
 }
 
@@ -94,9 +95,7 @@ func (t PhpClientDev) DevContainer(
 // installClient binds a dev engine built from the workspace to the given
 // container, and installs its CLI.
 func (t PhpClientDev) installClient(ctr *dagger.Container) *dagger.Container {
-	return enginedev.New(t.Ws, enginedev.EngineDevOpts{
-		ClientDockerConfig: t.ClientDockerConfig,
-	}).InstallClient(enginedev.EngineDevInstallClientOpts{Client: ctr})
+	return t.Engine.InstallClient(enginedev.EngineDevInstallClientOpts{Client: ctr})
 }
 
 // container is the PHP SDK workspace mounted in a container without a Dagger
@@ -189,7 +188,7 @@ func (t PhpClientDev) Libraries(
 	// +optional
 	requirement string,
 ) *dagger.Directory {
-	return phpsdk.New().Libraries().Dist(version, enginedev.New(t.Ws).IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
+	return phpsdk.New().Libraries().Dist(version, t.Engine.IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
 		Requirement: requirement,
 	})
 }

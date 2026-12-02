@@ -41,19 +41,19 @@ func (r *PhpClientDev) WithGraphQLQuery(q *querybuilder.Selection) *PhpClientDev
 }
 
 // Regenerate the PHP SDK API
-func (r *PhpClientDev) API() *Changeset { // php-client-dev (../../main.go:158:1)
+func (r *PhpClientDev) API() *Changeset { // php-client-dev (../../main.go:157:1)
 	q := r.query.Select("api")
 
 	return new(Changeset).WithGraphQLQuery(q)
 }
 
-func (r *PhpClientDev) BaseContainer() *Container { // php-client-dev (../../main.go:59:1)
+func (r *PhpClientDev) BaseContainer() *Container { // php-client-dev (../../main.go:60:1)
 	q := r.query.Select("baseContainer")
 
 	return new(Container).WithGraphQLQuery(q)
 }
 
-func (r *PhpClientDev) Changes() *Changeset { // php-client-dev (../../main.go:162:1)
+func (r *PhpClientDev) Changes() *Changeset { // php-client-dev (../../main.go:161:1)
 	q := r.query.Select("changes")
 
 	return new(Changeset).WithGraphQLQuery(q)
@@ -64,12 +64,12 @@ type PhpClientDevDevContainerOpts struct {
 	//
 	// Run composer install before returning the container
 	//
-	RunInstall bool // php-client-dev (../../main.go:89:2)
+	RunInstall bool // php-client-dev (../../main.go:90:2)
 }
 
 // Returns the PHP SDK workspace mounted in a dev container, with a client of a
 // dev engine built from the workspace, and working directory set to the SDK source
-func (r *PhpClientDev) DevContainer(opts ...PhpClientDevDevContainerOpts) *Container { // php-client-dev (../../main.go:86:1)
+func (r *PhpClientDev) DevContainer(opts ...PhpClientDevDevContainerOpts) *Container { // php-client-dev (../../main.go:87:1)
 	q := r.query.Select("devContainer")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `runInstall` optional argument
@@ -141,12 +141,12 @@ type PhpClientDevLibrariesOpts struct {
 	//
 	// The version of the library that the core client requires, if not version
 	//
-	Requirement string // php-client-dev (../../main.go:190:2)
+	Requirement string // php-client-dev (../../main.go:189:2)
 }
 
 // The packages a release publishes, built by dagger/php-sdk: dagger/, the SDK
 // library, and clients-core/, the core client generated from this workspace's API
-func (r *PhpClientDev) Libraries(version string, opts ...PhpClientDevLibrariesOpts) *Directory { // php-client-dev (../../main.go:185:1)
+func (r *PhpClientDev) Libraries(version string, opts ...PhpClientDevLibrariesOpts) *Directory { // php-client-dev (../../main.go:184:1)
 	q := r.query.Select("libraries")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `requirement` optional argument
@@ -160,14 +160,14 @@ func (r *PhpClientDev) Libraries(version string, opts ...PhpClientDevLibrariesOp
 }
 
 // Lint the PHP code with PHP CodeSniffer (https://github.com/squizlabs/PHP_CodeSniffer)
-func (r *PhpClientDev) PhpCodeSniffer() *Check { // php-client-dev (../../main.go:128:1)
+func (r *PhpClientDev) PhpCodeSniffer() *Check { // php-client-dev (../../main.go:127:1)
 	q := r.query.Select("phpCodeSniffer")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
 // Analyze the PHP code with PHPStan (https://phpstan.org)
-func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:138:1)
+func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:137:1)
 	q := r.query.Select("phpStan")
 
 	return new(Check).WithGraphQLQuery(q)
@@ -177,16 +177,16 @@ func (r *PhpClientDev) PhpStan() *Check { // php-client-dev (../../main.go:138:1
 type PhpClientDevReleaseOpts struct {
 
 	// Default: "https://github.com/dagger/dagger-php-sdk.git"
-	Dest string // php-client-dev (../../main.go:232:2)
+	Dest string // php-client-dev (../../main.go:231:2)
 
 	// Default: "https://github.com/dagger/dagger-php-clients-core.git"
-	ClientsCoreDest string // php-client-dev (../../main.go:235:2)
+	ClientsCoreDest string // php-client-dev (../../main.go:234:2)
 
-	GitHubToken *Secret // php-client-dev (../../main.go:237:2)
+	GitHubToken *Secret // php-client-dev (../../main.go:236:2)
 }
 
 // Publish the PHP SDK
-func (r *PhpClientDev) Release(ctx context.Context, sourceTag string, opts ...PhpClientDevReleaseOpts) error { // php-client-dev (../../main.go:223:1)
+func (r *PhpClientDev) Release(ctx context.Context, sourceTag string, opts ...PhpClientDevReleaseOpts) error { // php-client-dev (../../main.go:222:1)
 	if r.release != nil {
 		return nil
 	}
@@ -218,23 +218,23 @@ type PhpClientDevReleaseDryRunOpts struct {
 	//
 	//
 	// Default: "main"
-	SourceTag string // php-client-dev (../../main.go:204:2)
+	SourceTag string // php-client-dev (../../main.go:203:2)
 	//
 	// Target git remote to fake-release the library *to*
 	//
 	//
 	// Default: "https://github.com/dagger/dagger-php-sdk.git"
-	DestRemote string // php-client-dev (../../main.go:207:2)
+	DestRemote string // php-client-dev (../../main.go:206:2)
 	//
 	// Target git remote to fake-release the core client *to*
 	//
 	//
 	// Default: "https://github.com/dagger/dagger-php-clients-core.git"
-	ClientsCoreDestRemote string // php-client-dev (../../main.go:210:2)
+	ClientsCoreDestRemote string // php-client-dev (../../main.go:209:2)
 }
 
 // Test the publishing process
-func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, opts ...PhpClientDevReleaseDryRunOpts) error { // php-client-dev (../../main.go:199:1)
+func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, opts ...PhpClientDevReleaseDryRunOpts) error { // php-client-dev (../../main.go:198:1)
 	if r.releaseDryRun != nil {
 		return nil
 	}
@@ -258,21 +258,21 @@ func (r *PhpClientDev) ReleaseDryRun(ctx context.Context, opts ...PhpClientDevRe
 }
 
 // Source returns the source directory for the PHP SDK
-func (r *PhpClientDev) Source() *Directory { // php-client-dev (../../main.go:122:1)
+func (r *PhpClientDev) Source() *Directory { // php-client-dev (../../main.go:121:1)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
 }
 
 // Test the PHP SDK with PHPUnit (https://phpunit.de/)
-func (r *PhpClientDev) Test() *Check { // php-client-dev (../../main.go:149:1)
+func (r *PhpClientDev) Test() *Check { // php-client-dev (../../main.go:148:1)
 	q := r.query.Select("test")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
 // Get v1.2.3 from sdk/php/v1.2.3
-func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, error) { // php-client-dev (../../main.go:216:1)
+func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, error) { // php-client-dev (../../main.go:215:1)
 	if r.versionFromTag != nil {
 		return *r.versionFromTag, nil
 	}
@@ -285,7 +285,7 @@ func (r *PhpClientDev) VersionFromTag(ctx context.Context, tag string) (string, 
 	return response, q.Execute(ctx)
 }
 
-func (r *PhpClientDev) WithGeneratedClient() *PhpClientDev { // php-client-dev (../../main.go:166:1)
+func (r *PhpClientDev) WithGeneratedClient() *PhpClientDev { // php-client-dev (../../main.go:165:1)
 	q := r.query.Select("withGeneratedClient")
 
 	return &PhpClientDev{

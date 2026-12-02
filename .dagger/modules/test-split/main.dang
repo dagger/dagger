@@ -10,14 +10,47 @@ type TestSplit {
   """
   Enable verbose test output and engine goroutine dumps at 15 and 25 minutes
   """
-  diagnostics: Boolean! = false
+  diagnostics: Boolean!
 
-  let dumpAfter: [String!]! = if (diagnostics) { ["15m", "25m"] } else { [] }
+  let dumpAfter: [String!]! {
+    if (diagnostics) { ["15m", "25m"] } else { [] }
+  }
 
   """
-  Workspace
+  The dev engine of the workspace
   """
-  let ws: Workspace!
+  let engine: EngineDev!
+
+  """
+  hack/fastbolt-difftest, which testFastbolt runs beside the engine's source
+  """
+  let fastboltDifftest: Directory!
+
+  """
+  The released schema dump test, which testReleasedSchema also runs on the
+  release's source
+  """
+  let releasedSchemaDump: File!
+
+  # What the tests run is read here, so a check holds it and not the
+  # workspace: it is the same check for as long as that is the same.
+  new(
+    """
+    Workspace
+    """
+    ws: Workspace!,
+    """
+    Enable verbose test output and engine goroutine dumps at 15 and 25 minutes
+    """
+    diagnostics: Boolean! = false,
+  ) {
+    self.diagnostics = diagnostics
+    self.engine = engineDev(ws: ws)
+    # The include makes the read a copy identified by those files alone.
+    self.fastboltDifftest = ws.directory("hack/fastbolt-difftest", include: ["**"])
+    self.releasedSchemaDump = ws.file("core/schema/released_schema_test.go")
+    self
+  }
 
   """
   The dev engine tests run against, with the Go builds its image's entries
@@ -27,9 +60,9 @@ type TestSplit {
   """
   let devEngine(imageEntries: Boolean! = true): EngineDev! {
     if (imageEntries) {
-      engineDev(ws: self.ws).withImageEntries
+      engine.withImageEntries
     } else {
-      engineDev(ws: self.ws)
+      engine
     }
   }
 
@@ -246,8 +279,8 @@ type TestSplit {
   tests run on it. testPackages runs it.
   """
   pub testFastbolt: Void {
-    engineDev(ws: self.ws).goEnv(cgo: true)
-      .withDirectory("hack/fastbolt-difftest", self.ws.directory("hack/fastbolt-difftest"))
+    engine.goEnv(cgo: true)
+      .withDirectory("hack/fastbolt-difftest", fastboltDifftest)
       .withMountedTemp("/small", size: 1048576)
       .withEnvVariable("FASTBOLT_SMALL_FS", "/small")
       .withExec(["sh", "-ec", """
@@ -402,13 +435,13 @@ type TestSplit {
     let repo = git("https://github.com/dagger/dagger")
     let dump = "core/schema/released_schema_test.go"
     let run = ["go", "test", "./core/schema", "-run", "^TestWriteReleasedViewSDL$", "-count=1"]
-    let branch = engineDev(ws: self.ws).goEnv
+    let branch = engine.goEnv
       .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
       .withEnvVariable("RELEASED_SCHEMA_TAGS", repo.tags(patterns: ["refs/tags/v*"]).join(" "))
       .withExec(run)
     let version = branch.file("/tmp/version").contents
-    let released = engineDev(ws: self.ws)
-      .goEnv(source: repo.tag(version).tree.withFile(dump, self.ws.file(dump)))
+    let released = engine
+      .goEnv(source: repo.tag(version).tree.withFile(dump, releasedSchemaDump))
       .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
       .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
       .withExec(run)

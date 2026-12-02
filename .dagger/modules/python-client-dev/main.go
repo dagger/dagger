@@ -26,8 +26,8 @@ type PythonClientDev struct {
 	// Supported Python versions
 	SupportedVersions []string
 
-	ClientDockerConfig *dagger.Secret    // +private
-	Ws                 *dagger.Workspace // +private
+	// The dev engine built from the workspace, for what runs one
+	Engine *enginedev.EngineDev // +private
 }
 
 func New(
@@ -58,8 +58,8 @@ func New(
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
-	// direct call; dependencies don't inherit it, so callers must forward it.
+	// Workspace the dev engine is built from. Auto-injected on a direct call;
+	// dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PythonClientDev {
 	return &PythonClientDev{
@@ -75,20 +75,19 @@ func New(
 			WithDirectory("/src/sdk/python", workspaceDir.Directory(sourcePath)).
 			WithWorkdir("/src/sdk/python").
 			WithExec(uv("sync")),
-		Workspace:          workspaceDir,
-		SourcePath:         sourcePath,
-		SupportedVersions:  supportedVersions,
-		ClientDockerConfig: clientDockerConfig,
-		Ws:                 ws,
+		Workspace:         workspaceDir,
+		SourcePath:        sourcePath,
+		SupportedVersions: supportedVersions,
+		Engine: enginedev.New(ws, enginedev.EngineDevOpts{
+			ClientDockerConfig: clientDockerConfig,
+		}),
 	}
 }
 
 // Python container to develop Python SDK, with a client of a dev engine
 // built from the workspace
 func (t PythonClientDev) DevContainer() *dagger.Container {
-	return enginedev.New(t.Ws, enginedev.EngineDevOpts{
-		ClientDockerConfig: t.ClientDockerConfig,
-	}).InstallClient(enginedev.EngineDevInstallClientOpts{
+	return t.Engine.InstallClient(enginedev.EngineDevInstallClientOpts{
 		Client: t.BaseContainer,
 	})
 }
@@ -203,7 +202,7 @@ func (t PythonClientDev) ClientLibrary(_ context.Context) (*dagger.Changeset, er
 	// FIXME: workaround for Directory.changes() bug
 	src = core.NewDirectory().WithDirectory("", src)
 	genFile := ctr.
-		WithMountedFile("/schema.json", enginedev.New(t.Ws).IntrospectionJSON()).
+		WithMountedFile("/schema.json", t.Engine.IntrospectionJSON()).
 		WithWorkdir("codegen").
 		WithExec(uvRun(
 			"python", "-m", "codegen", "generate", "-i", "/schema.json", "-o", "gen.py",
@@ -307,7 +306,7 @@ func (t PythonClientDev) Libraries(
 	// The version for the distribution packages, without a leading "v"
 	version string,
 ) *dagger.Directory {
-	return pythonsdk.New().Libraries().Dist(version, enginedev.New(t.Ws).IntrospectionJSON())
+	return pythonsdk.New().Libraries().Dist(version, t.Engine.IntrospectionJSON())
 }
 
 // Libraries' sdists need uv 0.13 or later to read them. The uv 0.10 of

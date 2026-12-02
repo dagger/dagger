@@ -47,7 +47,7 @@ var functions = []functionSpec{
 	{Name: "deploy", Receiver: "DocsDev", FnName: "Deploy", Args: map[string]argumentSpec{"message": {Required: true, Default: "", Encoding: "string"}, "netlifyToken": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "generateVersion", Receiver: "DocsDev", FnName: "GenerateVersion", Args: map[string]argumentSpec{"source": {Required: false, Default: "", Encoding: "string"}, "as": {Required: false, Default: "", Encoding: "string"}, "collapsePreReleases": {Required: false, Default: "true", Encoding: "json"}, "collapsePatch": {Required: false, Default: "true", Encoding: "json"}}},
 	{Name: "publish", Receiver: "DocsDev", FnName: "Publish", Args: map[string]argumentSpec{"netlifyToken": {Required: false, Default: "", Encoding: "string"}, "deployment": {Required: false, Default: "", Encoding: "string"}, "apiURL": {Required: false, Default: "", Encoding: "string"}}},
-	{Name: "references", Receiver: "DocsDev", FnName: "References", Args: map[string]argumentSpec{"version": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "references", Receiver: "DocsDev", FnName: "References", Args: map[string]argumentSpec{"version": {Required: false, Default: "", Encoding: "string"}, "engineSource": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "renameVersion", Receiver: "DocsDev", FnName: "RenameVersion", Args: map[string]argumentSpec{"from": {Required: true, Default: "", Encoding: "string"}, "to": {Required: true, Default: "", Encoding: "string"}}},
 	{Name: "server", Receiver: "DocsDev", FnName: "Server", Args: map[string]argumentSpec{}},
 	{Name: "site", Receiver: "DocsDev", FnName: "Site", Args: map[string]argumentSpec{}},

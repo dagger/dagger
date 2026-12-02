@@ -19,6 +19,8 @@ import (
 func (cli *CliDev) Publish(
 	ctx context.Context,
 	tag string,
+	// The release's commit, which labels its artifacts. The binaries carry it
+	// only when cli-dev was also given it (vcsCommit).
 	commit string,
 
 	githubOrgName string,

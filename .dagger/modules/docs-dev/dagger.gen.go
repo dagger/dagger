@@ -188,14 +188,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
 				}
 			}
-			var ws *core.Workspace
-			if inputArgs["ws"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
+			var engineSource *core.Directory
+			if inputArgs["engineSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["engineSource"]), &engineSource)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg engineSource", err))
 				}
 			}
-			return (*DocsDev).References(&parent, version, ws)
+			return (*DocsDev).References(&parent, version, engineSource)
 		case "RenameVersion":
 			var parent DocsDev
 			err = json.Unmarshal(parentJSON, &parent)

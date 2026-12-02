@@ -26,6 +26,7 @@ type ContainerOpts = core.ContainerOpts
 type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
 type ContainerWithMountedCacheOpts = core.ContainerWithMountedCacheOpts
 type Directory = core.Directory
+type DirectoryFilterOpts = core.DirectoryFilterOpts
 type Error = core.Error
 type File = core.File
 type GitRefTreeOpts = core.GitRefTreeOpts

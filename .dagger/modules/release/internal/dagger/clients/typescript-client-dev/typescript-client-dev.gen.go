@@ -11,15 +11,15 @@ import (
 
 // TypescriptClientDevOpts contains options for Query.TypescriptClientDev
 type TypescriptClientDevOpts struct {
+	WorkspaceDir *Directory // typescript-client-dev (../../:0:0)
+
+	SourcePath string // typescript-client-dev (../../:0:0)
+
 	NodeVersionPrevLts string // typescript-client-dev (../../:0:0)
 
 	NodeVersionLts string // typescript-client-dev (../../:0:0)
 
 	BunVersion string // typescript-client-dev (../../:0:0)
-
-	WorkspaceDir *Directory // typescript-client-dev (../../:0:0)
-
-	SourcePath string // typescript-client-dev (../../:0:0)
 	//
 	// Where @dagger.io/core lives, relative to the workspace root.
 	//
@@ -30,6 +30,14 @@ func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOp
 	assertNotNil("ws", ws)
 	q := r.query.Select("typescriptClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `workspaceDir` optional argument
+		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
+			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
+		}
+		// `sourcePath` optional argument
+		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
+			q = q.Arg("sourcePath", opts[i].SourcePath)
+		}
 		// `nodeVersionPrevLts` optional argument
 		if !querybuilder.IsZeroValue(opts[i].NodeVersionPrevLts) {
 			q = q.Arg("nodeVersionPrevLts", opts[i].NodeVersionPrevLts)
@@ -41,14 +49,6 @@ func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOp
 		// `bunVersion` optional argument
 		if !querybuilder.IsZeroValue(opts[i].BunVersion) {
 			q = q.Arg("bunVersion", opts[i].BunVersion)
-		}
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
-		}
-		// `sourcePath` optional argument
-		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
-			q = q.Arg("sourcePath", opts[i].SourcePath)
 		}
 		// `corePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].CorePath) {

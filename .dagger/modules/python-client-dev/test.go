@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 
+	"dagger.io/dagger/core"
+
 	"dagger/python-client-dev/internal/dagger"
 	"dagger/python-client-dev/internal/dagger/clients/pytest"
 )
@@ -18,24 +20,25 @@ type TestForPythonVersion struct {
 
 // Run python slow tests
 // +check
-func (t *TestForPythonVersion) Slow(ctx context.Context, ws *dagger.Workspace) error {
-	return t.Run(ctx, ws, []string{"-Wd", "-l", "-m", "slow and not provision"})
+func (t *TestForPythonVersion) Slow(ctx context.Context) error {
+	return t.Run(ctx, []string{"-Wd", "-l", "-m", "slow and not provision"})
 }
 
 // Run python unit tests
 // +check
-func (t *TestForPythonVersion) Unit(ctx context.Context, ws *dagger.Workspace) error {
-	return t.Run(ctx, ws, []string{"-m", "not slow and not provision"})
+func (t *TestForPythonVersion) Unit(ctx context.Context) error {
+	return t.Run(ctx, []string{"-m", "not slow and not provision"})
 }
 
 // Run the pytest command.
 func (t *TestForPythonVersion) Run(
 	ctx context.Context,
-	ws *dagger.Workspace,
 	// Arguments to pass to pytest
 	args []string,
 ) error {
-	ctr := pytest.New(ws, pytest.PytestOpts{SourcePath: "sdk/python"}).
+	// Of pytest only its OpenTelemetry plugin is used, which reads none of the
+	// sources pytest takes from a workspace: it gets an empty one.
+	ctr := pytest.New(core.NewDirectory().AsWorkspace()).
 		InstallPytestOtel(
 			// Make the venv for this Python version before the plugin goes in:
 			// otherwise `uv run` replaces the venv, and the plugin with it.

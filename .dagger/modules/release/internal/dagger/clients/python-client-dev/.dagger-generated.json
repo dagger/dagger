@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "af8414299062a4543bd277eca270a7a25faba9aed7789b70640d079ac2e03335",
-    "python-client-dev.gen.go": "b788a42219565c57109bd4bbd30c7bb03f9ea48c6064288d452d02b76a3e75b7"
+    "python-client-dev.gen.go": "a6f12a347875d6e0101fada96aba6ce6f490c17ab41858a9b992b2307ce4b401"
   }
 }

@@ -15,25 +15,25 @@ import (
 // Helm chart versioning and publication live in release now. The former
 // helm-dev module only covers chart checks, so release owns the artifact path
 // directly instead of depending on a separate toolchain for these steps.
-func (r *Release) helmChartSource() *dagger.Directory {
-	return r.Workspace.
+func helmChartSource(ws *dagger.Workspace) *dagger.Directory {
+	return ws.
 		Directory("/", dagger.WorkspaceDirectoryOpts{Include: []string{"helm/dagger"}}).
 		Directory("helm/dagger")
 }
 
-func (r *Release) helmChart() *dagger.Container {
+func helmChart(source *dagger.Directory) *dagger.Container {
 	return wolfi.New().
 		Container(wolfi.WolfiContainerOpts{
 			Packages: []string{
 				"helm-3~3.19.2",
 			},
 		}).
-		WithDirectory("/dagger-helm", r.helmChartSource()).
+		WithDirectory("/dagger-helm", source).
 		WithWorkdir("/dagger-helm")
 }
 
 func (r *Release) helmSetVersion(ctx context.Context, version string) (*dagger.File, error) {
-	chartYaml, err := r.helmChartSource().File("Chart.yaml").Contents(ctx)
+	chartYaml, err := r.VersionFiles.File(helmChartFile).Contents(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -56,12 +56,13 @@ func (r *Release) helmSetVersion(ctx context.Context, version string) (*dagger.F
 	return core.NewFile("Chart.yaml", string(updatedChart)), nil
 }
 
-func (r *Release) helmReleaseDryRun(ctx context.Context) error {
-	return r.helmPublish(ctx, "main", nil, "", true)
+func helmReleaseDryRun(ctx context.Context, source *dagger.Directory) error {
+	return helmPublish(ctx, source, "main", nil, "", true)
 }
 
-func (r *Release) helmPublish(
+func helmPublish(
 	ctx context.Context,
+	source *dagger.Directory,
 	target string,
 	githubToken *dagger.Secret,
 	registry string,
@@ -71,7 +72,7 @@ func (r *Release) helmPublish(
 		registry = "ghcr.io/dagger"
 	}
 	version := strings.TrimPrefix(target, "helm/chart/")
-	_, err := r.helmChart().
+	_, err := helmChart(source).
 		With(func(c *dagger.Container) *dagger.Container {
 			if githubToken != nil {
 				return c.WithSecretVariable("GITHUB_TOKEN", githubToken)
