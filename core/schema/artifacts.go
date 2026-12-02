@@ -1156,6 +1156,73 @@ func artifactSchemaIncludes(ctx context.Context, include []string) []string {
 }
 
 func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	if err != nil {
+		return nil, err
+	}
+	return s.listArtifacts(ctx, parent, include, inputs)
+}
+
+// sessionArtifacts is collectArtifacts with its listing shared in a session by
+// the calls that read the same discovery inputs for the same workspace.
+func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string) (*core.Artifacts, error) {
+	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := s.artifactDiscoveryInputs(ctx, parent, artifactModuleIncludes(include))
+	if err != nil {
+		return nil, err
+	}
+	list := func(ctx context.Context) (*core.Artifacts, error) {
+		return s.listArtifacts(ctx, parent, include, inputs)
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return list(ctx)
+	}
+	clientMD, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || clientMD.SessionID == "" {
+		return list(ctx)
+	}
+	wsID, err := parent.ID()
+	if err != nil {
+		return nil, err
+	}
+	discovery, err := inputs.digest(ctx)
+	if err != nil {
+		// A module with no source has no digest, and the listing needs no key.
+		return list(ctx)
+	}
+	// As in artifactsCacheKey, a workspace identified by its content lists the
+	// same for every client that reads the same inputs.
+	var client string
+	if !parent.Self().HasContentIdentity() {
+		client = clientMD.ClientID
+	}
+	// The arbitrary cache's keys are not scoped by session, so the key is.
+	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%t:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(),
+		core.Supports(ctx, artifactDimensionViewVersion), include, discovery)
+	res, err := cache.GetOrInitArbitrary(ctx, clientMD.SessionID, key, func(ctx context.Context) (any, error) {
+		return list(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	artifacts, ok := res.Value().(*core.Artifacts)
+	if !ok {
+		return nil, fmt.Errorf("workspace artifacts: unexpected %T", res.Value())
+	}
+	return artifacts, nil
+}
+
+// listArtifacts lists the artifacts that the include patterns match, from what
+// discovery read for them (see artifactDiscoveryInputs).
+func (s *workspaceSchema) listArtifacts(ctx context.Context, parent dagql.ObjectResult[*core.Workspace], include []string, inputs *artifactDiscoveryInputs) (*core.Artifacts, error) {
 	result := &core.Artifacts{Entries: []*core.Artifact{}}
 	if include != nil {
 		result.Selector.Paths = make([]string, 0, len(include))
@@ -1164,14 +1231,6 @@ func (s *workspaceSchema) collectArtifacts(ctx context.Context, parent dagql.Obj
 		}
 	}
 	include = artifactModuleIncludes(include)
-	ctx, err := s.withWorkspaceClientContext(ctx, parent.Self())
-	if err != nil {
-		return nil, err
-	}
-	inputs, err := s.artifactDiscoveryInputs(ctx, parent, include)
-	if err != nil {
-		return nil, err
-	}
 	cfg, mods, failures, mains := inputs.cfg, inputs.mods, inputs.failures, inputs.mains
 	sdkProviders := map[string]bool{}
 	for _, sdk := range cfg.SDKs {
