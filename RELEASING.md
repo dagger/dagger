@@ -216,6 +216,7 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
 - PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags), and [🐘 packagist.org/packages/dagger/clients-core](https://packagist.org/packages/dagger/clients-core) via [github.com/dagger/dagger-php-clients-core](https://github.com/dagger/dagger-php-clients-core/tags).
 - Java libraries to [☕ io.dagger:dagger-java-sdk](https://central.sonatype.com/artifact/io.dagger/dagger-java-sdk) and [☕ io.dagger:dagger-clients-core](https://central.sonatype.com/artifact/io.dagger/dagger-clients-core), through the Central Portal for a version tag, and on each push to `main` as `<internal/version/VERSION without v>-SNAPSHOT` to the [snapshot repository](https://central.sonatype.com/repository/maven-snapshots/).
+- Ruby gems to [💎 rubygems.org/gems/dagger-sdk](https://rubygems.org/gems/dagger-sdk) and [💎 rubygems.org/gems/dagger-clients-core](https://rubygems.org/gems/dagger-clients-core), for a version tag only; `v1.0.0-beta.N` is published as `1.0.0.beta.N`.
 - Helm charts to [☸️ registry.dagger.io/dagger-helm](https://github.com/dagger/dagger/pkgs/container/dagger-helm).
 
 For a prerelease (a version with a suffix, such as `v1.0.0-beta.N`), the
@@ -246,6 +247,7 @@ W="github.com/dagger/dagger@$ENGINE_VERSION"
 dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
 dagger -W "$W" call php-client release --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
 dagger -W "$W" call java-client release --source-tag "$ENGINE_VERSION" --token env://MAVEN_CENTRAL_TOKEN --signing-key env://MAVEN_SIGNING_KEY --signing-passphrase env://MAVEN_SIGNING_PASSPHRASE
+dagger -W "$W" call ruby-client release --source-tag "$ENGINE_VERSION" --api-key env://RUBYGEMS_API_KEY
 dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN --pypi-clients-core-token env://PYPI_CLIENTS_CORE_TOKEN
 dagger -W "$W" call typescript-client release --source-tag "$ENGINE_VERSION" --npm-token env://NPM_TOKEN
 dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key env://HEX_API_KEY
