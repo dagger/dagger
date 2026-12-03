@@ -71,21 +71,25 @@ func (WorkspaceSuite) TestWorkspaceGitUncommittedUsesPackedHostDelta(ctx context
 	require.NoError(t, err, string(out))
 	require.NoError(t, os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("nested\n"), 0o644))
 
-	c := connect(ctx, t, dagger.WithWorkdir(repo))
-	got, err := testutil.QueryWithClient[struct {
-		CurrentWorkspace struct {
-			Git struct {
-				Uncommitted uncommittedChanges `json:"uncommitted"`
-			} `json:"git"`
-		} `json:"currentWorkspace"`
-	}](c, t, `{
+	uncommitted := func(ctx context.Context, t *testctx.T) uncommittedChanges {
+		t.Helper()
+		c := connect(ctx, t, dagger.WithWorkdir(repo))
+		got, err := testutil.QueryWithClient[struct {
+			CurrentWorkspace struct {
+				Git struct {
+					Uncommitted uncommittedChanges `json:"uncommitted"`
+				} `json:"git"`
+			} `json:"currentWorkspace"`
+		}](c, t, `{
   currentWorkspace {
     git { uncommitted { isEmpty diffStats { path kind addedLines removedLines } } }
   }
 }`, nil)
-	require.NoError(t, err)
+		require.NoError(t, err)
+		return got.CurrentWorkspace.Git.Uncommitted
+	}
 
-	changes := got.CurrentWorkspace.Git.Uncommitted
+	changes := uncommitted(ctx, t)
 	require.False(t, changes.IsEmpty)
 	for _, path := range []string{
 		"modified.txt", "staged.txt", "deleted.txt", "mode.txt",
@@ -96,6 +100,21 @@ func (WorkspaceSuite) TestWorkspaceGitUncommittedUsesPackedHostDelta(ctx context
 	for _, path := range []string{"skip.ignored", "unsupported.ignored", "nested/inner.txt"} {
 		require.NotContains(t, changes.paths(), path, "unexpected %s in %s", path, mustJSON(t, changes))
 	}
+	for _, path := range changes.paths() {
+		require.False(t, strings.HasPrefix(path, "nested/"), "an untracked repository is no change: %s", mustJSON(t, changes))
+	}
+
+	// With no untracked repository inside, the changes are read against the
+	// committed tree.
+	require.NoError(t, os.RemoveAll(nested))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "forced.ignored"), []byte("forced\n"), 0o644))
+	git("add", "-f", "forced.ignored")
+	t.Run("a file added although .gitignore matches it is a change", func(ctx context.Context, t *testctx.T) {
+		changes := uncommitted(ctx, t)
+		stat, found := changes.find("forced.ignored")
+		require.True(t, found, "missing forced.ignored from %s", mustJSON(t, changes))
+		require.Equal(t, "ADDED", stat.Kind)
+	})
 }
 
 // TestWithGitUncommittedIsPerClient checks that Directory.__withGitUncommitted

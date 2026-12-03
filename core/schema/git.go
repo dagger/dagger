@@ -2509,6 +2509,19 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	if err != nil {
 		return inst, err
 	}
+	// A checkout read apart from its changes already has the tree they were
+	// applied to: nothing needs cleaning. Untracked nested repositories are
+	// not changes, and Git keeps them as it cleans, so a checkout with some is
+	// cleaned by Git.
+	if local.Committed.Self() != nil {
+		nested, err := hasNestedRepositoryMarkers(ctx, srv, local)
+		if err != nil {
+			return inst, err
+		}
+		if !nested {
+			return local.Committed, nil
+		}
+	}
 	dir := &core.Directory{
 		Platform: query.Platform(),
 		Dir:      new(core.LazyAccessor[string, *core.Directory]),
@@ -2534,6 +2547,28 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	}
 	handedOff = true
 	return inst, nil
+}
+
+// hasNestedRepositoryMarkers reports whether the changes of a checkout hold the
+// markers that stand in for its untracked nested repositories, which the tree
+// they were applied to lacks. It reads them from the changes themselves.
+func hasNestedRepositoryMarkers(ctx context.Context, srv *dagql.Server, local *core.LocalGitRepository) (bool, error) {
+	committed, err := local.Committed.ID()
+	if err != nil {
+		return false, err
+	}
+	var changes dagql.ObjectResult[*core.Changeset]
+	if err := srv.Select(ctx, local.Directory, &changes, dagql.Selector{
+		Field: "changes",
+		Args:  []dagql.NamedInput{{Name: "from", Value: dagql.NewID[*core.Directory](committed)}},
+	}); err != nil {
+		return false, fmt.Errorf("changes of the checkout: %w", err)
+	}
+	paths, err := changes.Self().ComputePaths(ctx)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(paths.Added, func(p string) bool { return strings.Contains(p, "/.git/") }), nil
 }
 
 func (s *gitSchema) uncommitted(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args struct{}) (inst dagql.ObjectResult[*core.Changeset], _ error) {
