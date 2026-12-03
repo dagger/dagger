@@ -1470,24 +1470,14 @@ func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, w
 	if len(affected) == 0 {
 		return nil
 	}
-	// The rows are those a listing has for each check, with the reason added.
 	absolute, _ := cmd.Flags().GetBool("absolute")
 	listed, err := readListedArtifactsMetadata(ctx, dag, checks, absolute, true)
 	if err != nil {
 		return err
 	}
-	byKey := make(map[string]listedArtifact, len(listed))
-	for _, item := range listed {
-		byKey[checkKey(item.ModuleName, item.Path, item.Coordinates)] = item
-	}
-	rows := make([]listedArtifact, len(affected))
-	for i, v := range affected {
-		row, ok := byKey[v.Key]
-		if !ok {
-			return fmt.Errorf("check %q is not in this workspace", strings.Join(v.Item.Path, "/"))
-		}
-		row.Reason = v.Reason
-		rows[i] = row
+	rows, err := affectedRows(listed, affected)
+	if err != nil {
+		return err
 	}
 	return reportListedArtifacts(ctx, dag, ws, cmd, rows, true)
 }

@@ -138,6 +138,42 @@ func liveChecks(items []artifactExecutionItem) []liveCheck {
 	return live
 }
 
+// affectedRows are the rows of a listing that are those of the affected checks,
+// each with why its check is. A check has the row with its key.
+//
+// Older modules run the checks of a collection as one batch, whose key is that
+// of the collection's own check. A pick by key leaves that row out of the
+// listing: the batch then has the rows of its items, which are at its path and
+// have its collection keys among their own. Their names are the items' own.
+func affectedRows(listed []listedArtifact, affected []verdict) ([]listedArtifact, error) {
+	byKey := make(map[string]listedArtifact, len(listed))
+	for _, item := range listed {
+		byKey[checkKey(item.ModuleName, item.Path, item.Coordinates)] = item
+	}
+	var rows []listedArtifact
+	for _, v := range affected {
+		var own []listedArtifact
+		if row, ok := byKey[v.Key]; ok {
+			own = []listedArtifact{row}
+		} else {
+			own = slices.DeleteFunc(slices.Clone(listed), func(row listedArtifact) bool {
+				return row.ModuleName != v.Item.ModuleName || !slices.Equal(row.Path, v.Item.Path) ||
+					slices.ContainsFunc(v.Item.Coordinates, func(c struct{ Dimension, Key string }) bool {
+						return !artifact.IsStaticDimension(c.Dimension) && !slices.Contains(row.Coordinates, c)
+					})
+			})
+		}
+		if len(own) == 0 {
+			return nil, fmt.Errorf("check %q is not in this workspace", strings.Join(v.Item.Path, "/"))
+		}
+		for _, row := range own {
+			row.Reason = v.Reason
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
 // handlePair is the objects two sides plan for one check.
 type handlePair struct{ before, after string }
 
