@@ -798,7 +798,7 @@ func TestAKeptCallLeavesOneCallOfATermAUnionJoined(t *testing.T) {
 		RemoteHolding{Recipe: receiverB, Field: "receiver", ContentDigest: digest.FromString("receiver content")})
 	require.NoError(t, err)
 	cloud.egraphMu.RLock()
-	groups := len(cloud.keptCallTermsLocked(storedBundleTestEntry(cloud, test.number)))
+	groups := len(cloud.keptCallTermsLocked(storedBundleTestEntryLocked(cloud, test.number)))
 	cloud.egraphMu.RUnlock()
 	require.Equal(t, 1, groups, "B's receiver joined A's class: one term")
 

@@ -63,6 +63,13 @@ func storedBundleTestCloudIn(t *testing.T, text string, whole bool) (context.Con
 func storedBundleTestEntry(c *Cache, number uint64) *sharedResult {
 	c.egraphMu.RLock()
 	defer c.egraphMu.RUnlock()
+	return storedBundleTestEntryLocked(c, number)
+}
+
+// storedBundleTestEntryLocked is storedBundleTestEntry for a caller that holds
+// the graph lock: a second read hold waits for a writer that waits for the
+// first.
+func storedBundleTestEntryLocked(c *Cache, number uint64) *sharedResult {
 	return c.resultsByID[sharedResultID(number)]
 }
 
@@ -983,7 +990,7 @@ func TestStoredBundleIsTheCallersCopy(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, string(want), string(got))
 	cloud.egraphMu.RLock()
-	kept := storedPartTestOffers(storedBundleTestEntry(cloud, r).storedParts)
+	kept := storedPartTestOffers(storedBundleTestEntryLocked(cloud, r).storedParts)
 	cloud.egraphMu.RUnlock()
 	key, err := partAddressKey(part.Address)
 	require.NoError(t, err)
@@ -1130,7 +1137,7 @@ func TestStoredPartDependenciesGoWithTheValue(t *testing.T) {
 	_, err = cloud.MergeValues(ctx, "cache-c", fresh)
 	require.NoError(t, err)
 	cloud.egraphMu.RLock()
-	replacements := storedBundleTestEntry(cloud, r).replacements
+	replacements := storedBundleTestEntryLocked(cloud, r).replacements
 	cloud.egraphMu.RUnlock()
 	require.Equal(t, uint64(1), replacements, "replaced in place")
 	require.NotContains(t, storedPartTestDeps(cloud, r), service)
@@ -1163,7 +1170,7 @@ func TestSetStoredPartRefusesWhatItCannotDependOn(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		require.False(t, stored, tc.name)
 		cloud.egraphMu.RLock()
-		parts := storedBundleTestEntry(cloud, tc.entry).storedParts
+		parts := storedBundleTestEntryLocked(cloud, tc.entry).storedParts
 		cloud.egraphMu.RUnlock()
 		require.Empty(t, parts, tc.name)
 		require.Equal(t, deps, storedPartTestDeps(cloud, tc.entry), tc.name)
