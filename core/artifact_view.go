@@ -515,7 +515,10 @@ type artifactCollectionSnapshot struct {
 // A source can supply both a selected value and the base needed to construct
 // other values. Only aliases with the same current state share selected keys.
 type artifactViewSource struct {
-	result   dagql.AnyObjectResult
+	result dagql.AnyObjectResult
+	// recipe is result's recipe, taken before the discovery lock so that
+	// choosing among aliases never computes one under it.
+	recipe   *call.ID
 	origins  []string
 	selected map[string][]string
 	required map[string][]string
@@ -581,7 +584,9 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 	if err != nil {
 		return err
 	}
+	sourceRecipe := recipe
 	var base dagql.AnyObjectResult
+	var baseRecipe *call.ID
 	if obj, ok := dagql.UnwrapAs[*ModuleObject](result); ok && obj.CollectionBase != nil {
 		srv, err := CurrentDagqlServer(ctx)
 		if err != nil {
@@ -595,8 +600,14 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 		if err != nil {
 			return err
 		}
+		if same || filtered {
+			baseRecipe, err = base.RecipeID(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		if same {
-			result = base
+			result, sourceRecipe = base, baseRecipe
 		}
 	}
 	identity, err := artifactCollectionIdentity(receiver)
@@ -607,19 +618,26 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 	for i, key := range keys {
 		original.keys[i] = key.text
 	}
+	// Everything that reads no discovery state is computed before taking the
+	// lock: many receivers record at once, and each holds the lock only for
+	// the bookkeeping below.
+	var origin string
+	if filtered {
+		origin = artifactViewOrigin(recipe)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	original.source, err = d.recordSource(ctx, result)
+	original.source, err = d.recordSource(result, sourceRecipe)
 	if err != nil {
 		return err
 	}
 	if filtered {
 		artifactViewAddSelection(original.source.selected, dimension, selected)
 		artifactViewAddSelection(original.source.required, dimension, selected)
-		original.source.origins = append(original.source.origins, artifactViewOrigin(recipe))
+		original.source.origins = append(original.source.origins, origin)
 		if base != nil {
 			// Base keys support evaluation; they must not widen the value's selection.
-			dependency, err := d.recordSource(ctx, base)
+			dependency, err := d.recordSource(base, baseRecipe)
 			if err != nil {
 				return err
 			}
@@ -637,8 +655,8 @@ func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact
 	if err := view.addPaths(ctx, roots); err != nil {
 		return nil, err
 	}
-	// Sort references by recipe so discovery order and local handles do not
-	// change the view's cache identity.
+	// Sort references by recipe digest so discovery order and local handles
+	// do not change the view's cache identity.
 	type sourceKey struct {
 		result dagql.AnyObjectResult
 		recipe string
@@ -648,16 +666,8 @@ func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact
 		if len(source.required) == 0 {
 			continue
 		}
-		recipe, err := source.result.RecipeID(ctx)
-		if err != nil {
-			return nil, err
-		}
-		encoded, err := recipe.Encode()
-		if err != nil {
-			return nil, err
-		}
-		order = append(order, sourceKey{source.result, encoded})
-		view.state.Selections[artifactViewOrigin(recipe)] = artifactViewSelectionKeys(source.required)
+		order = append(order, sourceKey{source.result, source.recipe.Digest().String()})
+		view.state.Selections[artifactViewOrigin(source.recipe)] = artifactViewSelectionKeys(source.required)
 	}
 	slices.SortFunc(order, func(a, b sourceKey) int { return strings.Compare(a.recipe, b.recipe) })
 	for _, source := range order {
@@ -695,38 +705,24 @@ func artifactViewSelectionKeys(rules map[string][]string) []string {
 	return keys
 }
 
-// recordSource groups aliases by their current state. The caller holds d.mu.
-func (d *artifactViewDiscovery) recordSource(ctx context.Context, result dagql.AnyObjectResult) (*artifactViewSource, error) {
+// recordSource groups aliases by their current state. The caller holds d.mu
+// and passes result's recipe.
+func (d *artifactViewDiscovery) recordSource(result dagql.AnyObjectResult, recipe *call.ID) (*artifactViewSource, error) {
 	for _, source := range d.sources {
 		same, err := sameArtifactViewCollection(source.result, result)
 		if err != nil {
 			return nil, err
 		}
 		if same {
-			// Choose the same representative regardless of discovery order.
-			current, err := source.result.RecipeID(ctx)
-			if err != nil {
-				return nil, err
-			}
-			candidate, err := result.RecipeID(ctx)
-			if err != nil {
-				return nil, err
-			}
-			currentRecipe, err := current.Encode()
-			if err != nil {
-				return nil, err
-			}
-			candidateRecipe, err := candidate.Encode()
-			if err != nil {
-				return nil, err
-			}
-			if candidateRecipe < currentRecipe {
-				source.result = result
+			// Choose the same representative regardless of discovery order:
+			// the one with the lowest recipe digest.
+			if recipe.Digest() < source.recipe.Digest() {
+				source.result, source.recipe = result, recipe
 			}
 			return source, nil
 		}
 	}
-	source := &artifactViewSource{result: result, selected: map[string][]string{}, required: map[string][]string{}}
+	source := &artifactViewSource{result: result, recipe: recipe, selected: map[string][]string{}, required: map[string][]string{}}
 	d.sources = append(d.sources, source)
 	return source, nil
 }
