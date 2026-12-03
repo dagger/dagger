@@ -1002,6 +1002,56 @@ func (ChecksAffectedSuite) TestPickedByKey(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// batchWorkspace is affectedWorkspace with a module older than the per-item
+// checks of collections: it runs the checks of its collection as one batch.
+func batchWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.notes]
+source = "./notes-module"
+`).
+		WithNewFile("notes-module/dagger-module.toml", "name = \"notes\"\nengineVersion = \"v1.0.0-beta.21\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("notes-module/main.dang", `type Notes {
+  pub inputs: Directory!
+  new(ws: Workspace!) {
+    self.inputs = ws.directory("/", include: ["notes/*.md"])
+    self
+  }
+  entries: Entries! { Entries(names: ["a", "b", "c"], inputs: inputs) }
+}
+type Entries @collection {
+  pub names: [String!]! @keys
+  pub inputs: Directory!
+  entry(name: String!): Entry! @get { Entry(name: name, inputs: inputs) }
+  """Reads the notes."""
+  pub verify: Void @check { null }
+}
+type Entry {
+  pub name: String!
+  pub inputs: Directory!
+  """Reads a note."""
+  pub verify: Void @check { inputs.file("notes/" + name + ".md").contents; null }
+}`).
+		WithNewFile("notes/a.md", "a").
+		WithNewFile("notes/b.md", "b").
+		WithNewFile("notes/c.md", "c").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "notes"})
+}
+
+// Checks picked by key that run as one batch are listed each by itself, with
+// the batch's reason.
+func (ChecksAffectedSuite) TestPickedBatch(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	edited := batchWorkspace(t, c).WithNewFile("notes/a.md", "edited")
+
+	out, info := affectedList(ctx, t, edited, "--uncommitted", "--notes-entry=a", "--notes-entry=b")
+	require.Contains(t, info, "1 of 1 check is affected by 1 changed file")
+	require.Contains(t, rowOf(t, out, "notes-entry=a"), "depends on `notes/a.md`")
+	require.Contains(t, rowOf(t, out, "notes-entry=b"), "depends on `notes/a.md`")
+	require.NotContains(t, out, "notes-entry=c")
+}
+
 // The three flags each ask for a different change: asking for more than one is
 // a mistake.
 func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *testctx.T) {
