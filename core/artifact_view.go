@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/opencontainers/go-digest"
 )
 
 const artifactViewField = "__withArtifactView"
@@ -107,6 +108,110 @@ func artifactViewOrigin(id *call.ID) string {
 	return string(origin(id).Digest())
 }
 
+// artifactViewOrigins computes artifactViewOrigin for results without
+// rebuilding their recipe IDs, which costs a walk of the whole call graph each
+// time. A recipe with no view wrapper is its own origin, so its memoized recipe
+// digest answers; only a wrapped recipe is rebuilt. The zero value is ready.
+type artifactViewOrigins struct {
+	// wrapped maps a result ID to whether its recipe has a view wrapper. The
+	// recipes of one discovery share most of their calls.
+	wrapped sync.Map
+}
+
+func (o *artifactViewOrigins) of(ctx context.Context, result dagql.AnyResult) (string, error) {
+	// Deriving the digest first also rejects a cyclic recipe.
+	recipe, err := result.RecipeDigest(ctx)
+	if err != nil {
+		return "", err
+	}
+	frame, err := result.ResultCall()
+	if err != nil {
+		return "", err
+	}
+	wrapped, err := o.callIsWrapped(ctx, frame, map[*dagql.ResultCall]bool{})
+	if err != nil {
+		return "", err
+	}
+	if !wrapped {
+		return recipe.String(), nil
+	}
+	id, err := result.RecipeID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return artifactViewOrigin(id), nil
+}
+
+// callIsWrapped reports whether artifactViewOrigin has a wrapper to remove from
+// frame's recipe. It follows what artifactViewOrigin rewrites: the receiver,
+// arguments and implicit inputs, not the module. inline holds the answers for
+// calls that have no result ID of their own.
+func (o *artifactViewOrigins) callIsWrapped(ctx context.Context, frame *dagql.ResultCall, inline map[*dagql.ResultCall]bool) (bool, error) {
+	if wrapped, ok := inline[frame]; ok {
+		return wrapped, nil
+	}
+	wrapped := frame.Field == artifactViewField
+	var refs []*dagql.ResultCallRef
+	if frame.Receiver != nil {
+		refs = append(refs, frame.Receiver)
+	}
+	var literal func(*dagql.ResultCallLiteral)
+	literal = func(value *dagql.ResultCallLiteral) {
+		if value == nil {
+			return
+		}
+		if value.ResultRef != nil {
+			refs = append(refs, value.ResultRef)
+		}
+		for _, item := range value.ListItems {
+			literal(item)
+		}
+		for _, field := range value.ObjectFields {
+			literal(field.Value)
+		}
+	}
+	for _, args := range [][]*dagql.ResultCallArg{frame.Args, frame.ImplicitInputs} {
+		for _, arg := range args {
+			literal(arg.Value)
+		}
+	}
+	for _, ref := range refs {
+		if wrapped {
+			break
+		}
+		var err error
+		wrapped, err = o.refIsWrapped(ctx, ref, inline)
+		if err != nil {
+			return false, err
+		}
+	}
+	inline[frame] = wrapped
+	return wrapped, nil
+}
+
+func (o *artifactViewOrigins) refIsWrapped(ctx context.Context, ref *dagql.ResultCallRef, inline map[*dagql.ResultCall]bool) (bool, error) {
+	if ref.Call != nil {
+		return o.callIsWrapped(ctx, ref.Call, inline)
+	}
+	if wrapped, ok := o.wrapped.Load(ref.ResultID); ok {
+		return wrapped.(bool), nil
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return false, err
+	}
+	frame, err := cache.ResultCallByResultID(ctx, "", ref.ResultID)
+	if err != nil {
+		return false, err
+	}
+	wrapped, err := o.callIsWrapped(ctx, frame, inline)
+	if err != nil {
+		return false, err
+	}
+	o.wrapped.Store(ref.ResultID, wrapped)
+	return wrapped, nil
+}
+
 // Paths identify collection dimensions across calls on scoped receivers.
 // Arguments select instances within a dimension, so they are not part of a path.
 type artifactViewPath struct {
@@ -138,16 +243,16 @@ func (p artifactViewPath) matches(id *call.ID) bool {
 	return artifactViewOrigin(id) == p.Root
 }
 
-func (v *ArtifactView) addPaths(ctx context.Context, roots []*Artifact) error {
+func (v *ArtifactView) addPaths(ctx context.Context, origins *artifactViewOrigins, roots []*Artifact) error {
 	for _, root := range roots {
 		path := artifactViewPath{Dimension: root.Node.CollectionDimension.Identifier, CollectionType: root.Node.CollectionDimension.CollectionType, Route: root.Node.CollectionRoute}
 		for node := root.Node.Parent; node != nil; node = node.Parent {
 			if node.RootValue != nil {
-				id, err := node.RootValue.RecipeID(ctx)
+				origin, err := origins.of(ctx, node.RootValue)
 				if err != nil {
 					return err
 				}
-				path.Root = artifactViewOrigin(id)
+				path.Root = origin
 				break
 			}
 			name := node.Name
@@ -504,15 +609,16 @@ type artifactViewDiscovery struct {
 	mu      sync.Mutex
 	rules   []artifactViewRule
 	sources []*artifactViewSource
+	origins artifactViewOrigins
 }
 
 // A source can supply both a selected value and the base needed to construct
 // other values. Only aliases with the same current state share selected keys.
 type artifactViewSource struct {
 	result dagql.AnyObjectResult
-	// recipe is result's recipe, taken before the discovery lock so that
-	// choosing among aliases never computes one under it.
-	recipe   *call.ID
+	// recipe is result's recipe digest, taken before the discovery lock so that
+	// choosing among aliases never derives one under it.
+	recipe   digest.Digest
 	origins  []string
 	selected map[string][]string
 	required map[string][]string
@@ -536,13 +642,13 @@ func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObje
 			break
 		}
 	}
-	recipe, err := result.RecipeID(ctx)
+	value := result
+	sourceRecipe, err := result.RecipeDigest(ctx)
 	if err != nil {
 		return err
 	}
-	sourceRecipe := recipe
 	var base dagql.AnyObjectResult
-	var baseRecipe *call.ID
+	var baseRecipe digest.Digest
 	if obj, ok := dagql.UnwrapAs[*ModuleObject](result); ok && obj.CollectionBase != nil {
 		srv, err := CurrentDagqlServer(ctx)
 		if err != nil {
@@ -557,7 +663,7 @@ func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObje
 			return err
 		}
 		if same || filtered {
-			baseRecipe, err = base.RecipeID(ctx)
+			baseRecipe, err = base.RecipeDigest(ctx)
 			if err != nil {
 				return err
 			}
@@ -571,7 +677,10 @@ func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObje
 	// the bookkeeping below.
 	var origin string
 	if filtered {
-		origin = artifactViewOrigin(recipe)
+		origin, err = d.origins.of(ctx, value)
+		if err != nil {
+			return err
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -599,7 +708,7 @@ func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObje
 // defaults; each producer's own selection takes precedence.
 func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact) (*ArtifactView, error) {
 	view := &ArtifactView{state: artifactViewState{Rules: d.rules, Selections: map[string][]string{}}}
-	if err := view.addPaths(ctx, roots); err != nil {
+	if err := view.addPaths(ctx, &d.origins, roots); err != nil {
 		return nil, err
 	}
 	// Sort references by recipe digest so discovery order and local handles
@@ -613,8 +722,12 @@ func (d *artifactViewDiscovery) buildView(ctx context.Context, roots []*Artifact
 		if len(source.required) == 0 {
 			continue
 		}
-		order = append(order, sourceKey{source.result, source.recipe.Digest().String()})
-		view.state.Selections[artifactViewOrigin(source.recipe)] = artifactViewSelectionKeys(source.required)
+		order = append(order, sourceKey{source.result, source.recipe.String()})
+		origin, err := d.origins.of(ctx, source.result)
+		if err != nil {
+			return nil, err
+		}
+		view.state.Selections[origin] = artifactViewSelectionKeys(source.required)
 	}
 	slices.SortFunc(order, func(a, b sourceKey) int { return strings.Compare(a.recipe, b.recipe) })
 	for _, source := range order {
@@ -653,8 +766,8 @@ func artifactViewSelectionKeys(rules map[string][]string) []string {
 }
 
 // recordSource groups aliases by their current state. The caller holds d.mu
-// and passes result's recipe.
-func (d *artifactViewDiscovery) recordSource(result dagql.AnyObjectResult, recipe *call.ID) (*artifactViewSource, error) {
+// and passes result's recipe digest.
+func (d *artifactViewDiscovery) recordSource(result dagql.AnyObjectResult, recipe digest.Digest) (*artifactViewSource, error) {
 	for _, source := range d.sources {
 		same, err := sameArtifactViewCollection(source.result, result)
 		if err != nil {
@@ -663,7 +776,7 @@ func (d *artifactViewDiscovery) recordSource(result dagql.AnyObjectResult, recip
 		if same {
 			// Choose the same representative regardless of discovery order:
 			// the one with the lowest recipe digest.
-			if recipe.Digest() < source.recipe.Digest() {
+			if recipe < source.recipe {
 				source.result, source.recipe = result, recipe
 			}
 			return source, nil
