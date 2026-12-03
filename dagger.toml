@@ -266,7 +266,7 @@ clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./modules/git-relea
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-dev", "github.com/dagger/java-sdk@v1.6.0"]
 
 [sdks.dang.scopes.".dagger/modules/security"]
 is-module = true
@@ -370,7 +370,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/release"]
 is-module = true
-clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "./.dagger/modules/docs-dev", "./.dagger/modules/elixir-client-dev", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/go-client-dev", "./.dagger/modules/php-client-dev", "./.dagger/modules/python-client-dev", "./.dagger/modules/release/gh", "./.dagger/modules/rust-client-dev", "./.dagger/modules/typescript-client-dev", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+clients = ["./.dagger/modules/changie", "./.dagger/modules/cli-dev", "./.dagger/modules/docs-dev", "./.dagger/modules/elixir-client-dev", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/go-client-dev", "./.dagger/modules/java-client-dev", "./.dagger/modules/php-client-dev", "./.dagger/modules/python-client-dev", "./.dagger/modules/release/gh", "./.dagger/modules/rust-client-dev", "./.dagger/modules/typescript-client-dev", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 
 [sdks.go.scopes.".dagger/modules/release".settings]
 dangEntrypoint = true

@@ -56,6 +56,9 @@ type publishCheckEnv struct {
 
 	phpClientsCoreDestRemote string
 
+	mavenSigningKey *dagger.Secret
+	mavenKeys       *dagger.Container
+
 	registrySvc *dagger.Service
 	motoSvc     *dagger.Service
 	verdaccio   *dagger.Service
@@ -181,6 +184,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		{"- [x] 🧪 Elixir SDK", "release publish should publish the Elixir SDK"},
 		{"- [x] ⚙️ Rust SDK", "release publish should publish the Rust SDK"},
 		{"- [x] 🐘 PHP SDK", "release publish should publish the PHP SDK"},
+		{"- [x] ☕ Java SDK", "release publish should publish the Java SDK"},
 		{"- [x] ☸️ Helm Chart", "release publish should publish the Helm chart"},
 	}
 	if !isPrerelease {
@@ -236,6 +240,9 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := env.assertPackageRegistryRequests(ctx, isPrerelease); err != nil {
 		return err
 	}
+	if err := env.assertMavenCentralBundle(ctx); err != nil {
+		return err
+	}
 	if err := env.assertNpmVersion(ctx, isPrerelease); err != nil {
 		return err
 	}
@@ -262,7 +269,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := requireNotContains(rerunOut, "Error while publishing", "rerunning a release should complete"); err != nil {
 		return err
 	}
-	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK"} {
+	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK", "☕ Java SDK"} {
 		if err := requireContains(rerunOut, "- [x] "+sdk+" (already published", "rerunning a release should find the "+sdk+" already published"); err != nil {
 			return err
 		}
@@ -298,6 +305,7 @@ func (env *publishCheckEnv) assertNoRegistryUploadsSince(ctx context.Context, si
 		"pypi_publish": true, "pypi_publish_identical": true, "pypi_publish_conflict": true,
 		"hex_publish": true, "hex_publish_duplicate": true, "hex_docs_publish": true,
 		"cargo_publish": true, "cargo_publish_duplicate": true,
+		"central_upload": true,
 	}
 	for _, line := range strings.Split(events, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -467,6 +475,22 @@ git rev-parse HEAD
 		WithNewFile("/verdaccio/conf/config.yaml", verdaccioConfig).
 		WithExposedPort(4873, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+
+	keys := core.NewContainer().
+		From("python:3.12-alpine").
+		WithExec([]string{"apk", "add", "--no-cache", "gnupg"}).
+		WithExec([]string{"sh", "-ec", `
+export GNUPGHOME="$(mktemp -d)"
+gpg --batch --pinentry-mode loopback --passphrase publish-check --quick-gen-key "Publish Check <publish-check@dagger.invalid>" ed25519 sign never
+gpg --batch --pinentry-mode loopback --passphrase publish-check --armor --export-secret-keys > /secret.asc
+gpg --armor --export > /public.asc
+`})
+	secretKey, err := keys.File("/secret.asc").Contents(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("make the Maven signing key: %w", err)
+	}
+	env.mavenSigningKey = core.SetSecret("maven-signing-key-"+randomID(), secretKey)
+	env.mavenKeys = keys
 
 	env.certs = newReleaseCheckCerts("ca")
 	githubCert, githubKey := env.certs.newServerCerts("github.test")
@@ -649,6 +673,11 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --go-sdk-dest-remote "$GO_SDK_DEST_REMOTE" \
   --php-sdk-dest-remote "$PHP_SDK_DEST_REMOTE" \
   --php-clients-core-dest-remote "$PHP_CLIENTS_CORE_DEST_REMOTE" \
+  --maven-central-token=env://FAKE_MAVEN_CENTRAL_TOKEN \
+  --maven-signing-key=env://MAVEN_SIGNING_KEY \
+  --maven-signing-passphrase=env://MAVEN_SIGNING_PASSPHRASE \
+  --maven-central-url "http://mock:8080/central" \
+  --maven-repository-url "http://mock:8080/maven2" \
   --helm-registry "registry:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
@@ -665,6 +694,9 @@ exit "$status"
 		WithSecretVariable("FAKE_NPM_TOKEN", core.SetSecret("fake-npm-token-"+randomID(), "fake-npm-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_HEX_API_KEY", core.SetSecret("fake-hex-api-key-"+randomID(), "fake-hex-api-key"+tokenSuffix)).
 		WithSecretVariable("FAKE_CARGO_REGISTRY_TOKEN", core.SetSecret("fake-cargo-token-"+randomID(), "fake-cargo-token"+tokenSuffix)).
+		WithSecretVariable("FAKE_MAVEN_CENTRAL_TOKEN", core.SetSecret("fake-maven-central-token-"+randomID(), "fake-central-user:fake-central-pass"+tokenSuffix)).
+		WithSecretVariable("MAVEN_SIGNING_KEY", env.mavenSigningKey).
+		WithSecretVariable("MAVEN_SIGNING_PASSPHRASE", core.SetSecret("maven-signing-passphrase-"+randomID(), "publish-check")).
 		WithSecretVariable("AWS_ACCESS_KEY_ID", core.SetSecret("fake-aws-access-key-"+randomID(), "test"+tokenSuffix)).
 		WithSecretVariable("AWS_SECRET_ACCESS_KEY", core.SetSecret("fake-aws-secret-key-"+randomID(), "test"+tokenSuffix)).
 		WithEnvVariable("MODULE_REF", env.moduleRef).
@@ -1843,6 +1875,45 @@ need(any(e.get("kind") == "cargo_config" for e in events), "Cargo should fetch r
 	return nil
 }
 
+func (env *publishCheckEnv) assertMavenCentralBundle(ctx context.Context) error {
+	_, err := env.mavenKeys.
+		WithMountedCache("/records", env.mockRecords).
+		WithEnvVariable("VERSION", env.releaseVersion).
+		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
+		WithExec([]string{"python3", "-c", `
+import json, os, subprocess, zipfile
+
+def need(condition, msg):
+    if not condition:
+        raise SystemExit(msg)
+
+version = os.environ["VERSION"]
+files = [
+    f"io/dagger/{artifact}/{version}/{artifact}-{version}{suffix}"
+    for artifact in ("dagger-clients-core", "dagger-java-sdk")
+    for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
+]
+events = [json.loads(line) for line in open("/records/events.jsonl", encoding="utf-8") if line.strip()]
+uploads = [e for e in events if e.get("kind") == "central_upload"]
+need(len(uploads) == 1, f"expected one Central Portal upload, got {len(uploads)}")
+need("publishingType=AUTOMATIC" in uploads[0]["path"], f"the bundle should publish once it validates: {uploads[0]['path']}")
+bundle = zipfile.ZipFile("/records/" + uploads[0]["bundle"])
+names = sorted(n for n in bundle.namelist() if not n.endswith("/"))
+want = sorted(f + ext for f in files for ext in ("", ".asc", ".md5", ".sha1"))
+need(names == want, f"the bundle holds {names}, expected {want}")
+subprocess.run(["gpg", "--batch", "--import", "/public.asc"], check=True)
+for name in files:
+    open("/tmp/file", "wb").write(bundle.read(name))
+    open("/tmp/file.asc", "wb").write(bundle.read(name + ".asc"))
+    subprocess.run(["gpg", "--batch", "--verify", "/tmp/file.asc", "/tmp/file"], check=True)
+`}).
+		Sync(ctx)
+	if err != nil {
+		return fmt.Errorf("check the Maven Central bundle: %w", err)
+	}
+	return nil
+}
+
 func (env *publishCheckEnv) mockEvents(ctx context.Context) (string, error) {
 	events, err := core.NewContainer().
 		From("alpine:latest").
@@ -2488,6 +2559,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+import zipfile
 
 records_path = "/records/events.jsonl"
 os.makedirs(os.path.dirname(records_path), exist_ok=True)
@@ -2502,6 +2574,7 @@ published_pypi_files = {}
 published_pypi_versions = {}
 published_hex_versions = set()
 published_hex_docs = set()
+published_maven_paths = set()
 github_refs = {}
 github_releases = {}
 deleted_github_assets = set()
@@ -2799,6 +2872,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_json(404, {"message": "Not Found"})
             return
+        if self.path.startswith("/maven2/"):
+            path = self.path.removeprefix("/maven2/")
+            with state_lock:
+                found = path in published_maven_paths
+            record("maven_lookup", self, b"", {"found": found})
+            self.send_bytes(200 if found else 404, b"", "text/plain")
+            return
         if self.path == "/hex/api/users/me":
             record("hex_user_me", self, b"")
             self.send_etf(200, {
@@ -2904,6 +2984,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/netlify/api/v1/sites/docs.dagger.io/deploys/") and self.path.endswith("/restore"):
             record("netlify_restore", self, body, {"auth_header": auth_header(self)})
             self.send_json(200, {"id": "deploy-1"})
+            return
+        if self.path.startswith("/central/api/v1/publisher/upload"):
+            bundle = multipart_file(body, "bundle", self.headers.get("content-type", ""))
+            with zipfile.ZipFile(io.BytesIO(bundle)) as archive, state_lock:
+                published_maven_paths.update(archive.namelist())
+            filename = "central-bundle-" + str(time.time_ns()) + ".zip"
+            with open(os.path.join("/records", filename), "wb") as f:
+                f.write(bundle)
+            record("central_upload", self, body, {"auth_header": auth_header(self), "bundle": filename})
+            self.send_bytes(201, b"deployment-1", "text/plain")
+            return
+        if self.path.startswith("/central/api/v1/publisher/status"):
+            record("central_status", self, body)
+            self.send_json(200, {"deploymentId": "deployment-1", "deploymentState": "PUBLISHED"})
             return
         if self.path.startswith("/pypi/"):
             name = multipart_field(body, "name").lower().replace("_", "-")

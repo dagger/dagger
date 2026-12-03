@@ -18,6 +18,7 @@ import (
 	elixirclientdev "dagger/release/internal/dagger/clients/elixir-client-dev"
 	enginedev "dagger/release/internal/dagger/clients/engine-dev"
 	goclientdev "dagger/release/internal/dagger/clients/go-client-dev"
+	javaclientdev "dagger/release/internal/dagger/clients/java-client-dev"
 	"dagger/release/internal/dagger/clients/notify"
 	phpclientdev "dagger/release/internal/dagger/clients/php-client-dev"
 	pythonclientdev "dagger/release/internal/dagger/clients/python-client-dev"
@@ -151,6 +152,11 @@ func (r *Release) Publish( //nolint:gocyclo
 	goSdkDestRemote string, // +optional
 	phpSdkDestRemote string, // +optional
 	phpClientsCoreDestRemote string, // +optional
+	mavenCentralToken *dagger.Secret, // +optional
+	mavenSigningKey *dagger.Secret, // +optional
+	mavenSigningPassphrase *dagger.Secret, // +optional
+	mavenCentralURL string, // +optional
+	mavenRepositoryURL string, // +optional
 
 	awsAccessKeyID *dagger.Secret, // +optional
 	awsSecretAccessKey *dagger.Secret, // +optional
@@ -451,6 +457,31 @@ func (r *Release) Publish( //nolint:gocyclo
 			},
 		},
 		{
+			name: "☕ Java SDK",
+			path: "sdk/java/",
+			link: "https://central.sonatype.com/artifact/io.dagger/dagger-clients-core/" + strings.TrimPrefix(version, "v"),
+			release: func(ctx context.Context) error {
+				if mavenCentralToken == nil || mavenSigningKey == nil || mavenSigningPassphrase == nil {
+					return errors.New("the Java SDK needs --maven-central-token, --maven-signing-key and --maven-signing-passphrase")
+				}
+				return javaclientdev.New(r.Workspace).Release(ctx, tag, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, javaclientdev.JavaClientDevReleaseOpts{
+					URL: mavenCentralURL,
+				})
+			},
+			dryRun: func(ctx context.Context) error {
+				return checkError(ctx, javaclientdev.New(r.Workspace).ReleaseDryRun())
+			},
+			published: func(ctx context.Context) (bool, error) {
+				for _, artifact := range []string{"dagger-java-sdk", "dagger-clients-core"} {
+					ok, err := registryHasVersion(ctx, mavenPomURL(mavenRepositoryURL, artifact, strings.TrimPrefix(version, "v")))
+					if !ok || err != nil {
+						return false, err
+					}
+				}
+				return true, nil
+			},
+		},
+		{
 			name: "☸️ Helm Chart",
 			path: "helm/dagger/",
 			tag:  "helm/chart/",
@@ -471,8 +502,10 @@ func (r *Release) Publish( //nolint:gocyclo
 		if component.dev || semver.IsValid(version) {
 			// FIXME: use parallel
 			eg.Go(func() error {
+				// A component without a tag has no changelog here, and no
+				// GitHub release.
 				target := ""
-				if semver.IsValid(version) && !isPrerelease {
+				if component.tag != "" && semver.IsValid(version) && !isPrerelease {
 					target = strings.TrimSuffix(component.tag, "/") + "/" + version
 				}
 
@@ -480,7 +513,7 @@ func (r *Release) Publish( //nolint:gocyclo
 					Name:   component.name,
 					Tag:    target,
 					Link:   component.link,
-					Notify: true,
+					Notify: target != "",
 				}
 				artifacts[i] = artifact
 
@@ -518,7 +551,7 @@ func (r *Release) Publish( //nolint:gocyclo
 					return nil
 				}()
 
-				if semver.IsValid(version) && !isPrerelease {
+				if target != "" {
 					notes := changie.New(r.Workspace).LookupEntry(component.path, version)
 					repo := "https://github.com/dagger/dagger"
 					if githubHost != "" {
