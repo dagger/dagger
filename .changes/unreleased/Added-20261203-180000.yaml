@@ -3,4 +3,4 @@ body: 'Each push to `main` publishes the Java libraries `io.dagger:dagger-java-s
 time: 2026-12-03T18:00:00Z
 custom:
   Author: eunomie
-  PR: "0"
+  PR: "15330"
