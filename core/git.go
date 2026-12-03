@@ -767,6 +767,7 @@ type persistedLocalGitRepositoryPayload struct {
 	DirectoryResultID     uint64                    `json:"directoryResultID"`
 	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
 	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
+	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 }
 
@@ -896,6 +897,7 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 		payload.Local = &persistedLocalGitRepositoryPayload{
 			DirectoryResultID: dirID,
 			CommittedCheckout: backend.CommittedCheckout,
+			Edited:            backend.Edited,
 		}
 		if backend.Committed.Self() != nil {
 			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
@@ -990,7 +992,7 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if err != nil {
 			return nil, err
 		}
-		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout}
+		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited}
 		if persisted.Local.CommittedResultID != 0 {
 			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
 			if err != nil {

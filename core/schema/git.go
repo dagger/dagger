@@ -2512,8 +2512,9 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	// A checkout read apart from its changes already has the tree they were
 	// applied to: nothing needs cleaning. Untracked nested repositories are
 	// not changes, and Git keeps them as it cleans, so a checkout with some is
-	// cleaned by Git.
-	if local.Committed.Self() != nil {
+	// cleaned by Git, as is a workspace copy's, whose edits may add files Git
+	// keeps too.
+	if local.Committed.Self() != nil && !local.Edited {
 		nested, err := hasNestedRepositoryMarkers(ctx, srv, local)
 		if err != nil {
 			return inst, err

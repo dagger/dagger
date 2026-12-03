@@ -527,6 +527,45 @@ func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Contex
 
 	last := session()
 
+	// A copy of the workspace with an edit of its own, as dagger check
+	// --changed makes, has the same commit: the edit is one more uncommitted
+	// change.
+	func() {
+		c := connect(ctx, t, dagger.WithWorkdir(repo))
+		defer func() { require.NoError(t, c.Close()) }()
+		require.NoError(t, core.NewQuery(c).ModuleSource(filepath.Join(repo, "commit-lister")).AsModule().Serve(ctx))
+		type ofHead struct {
+			Head struct {
+				AsWorkspace struct {
+					Git struct {
+						Head struct{ TargetCommit struct{ ID string } }
+					}
+				}
+			}
+		}
+		commits, err := testutil.QueryWithClient[struct {
+			CurrentWorkspace struct {
+				Git         ofHead
+				WithNewFile struct{ Git ofHead }
+			}
+		}](c, t, `query { currentWorkspace {
+			git { ...commit }
+			withNewFile(path: "copy.txt", contents: "an edit of the copy's own") { git { ...commit } }
+		} }
+		fragment commit on WorkspaceGit { head { asWorkspace { git { head { targetCommit { id } } } } } }`, nil)
+		require.NoError(t, err)
+		got, err := testutil.QueryWithClient[struct {
+			CommitLister struct{ Live, Copy string }
+		}](c, t, `query($live: ID!, $copy: ID!) {
+			commitLister { live: ofCommit(commit: $live) copy: ofCommit(commit: $copy) }
+		}`, &testutil.QueryOptions{Variables: map[string]any{
+			"live": commits.CurrentWorkspace.Git.Head.AsWorkspace.Git.Head.TargetCommit.ID,
+			"copy": commits.CurrentWorkspace.WithNewFile.Git.Head.AsWorkspace.Git.Head.TargetCommit.ID,
+		}})
+		require.NoError(t, err)
+		require.Equal(t, got.CommitLister.Live, got.CommitLister.Copy, "commit of a copy of the workspace with an edit")
+	}()
+
 	// None of these changes what the commit is.
 	for _, step := range []struct {
 		after string

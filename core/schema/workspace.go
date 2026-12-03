@@ -4330,8 +4330,13 @@ func (s *workspaceSchema) workspaceGitRepository(
 		}); err != nil {
 			return inst, fmt.Errorf("workspace git directory (overlay): %w", err)
 		}
-		// The overlay may edit .git, which the committed directory would not follow.
-		backend.Committed = dagql.ObjectResult[*core.Directory]{}
+		// An overlay that edits .git may move what is committed, which the
+		// committed directory would not follow. Any other edit is one more
+		// uncommitted change, and what is committed stays the same.
+		backend.Edited = true
+		if overlayEditsGitDir(ctx, changes) {
+			backend.Committed = dagql.ObjectResult[*core.Directory]{}
+		}
 	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
@@ -4343,6 +4348,22 @@ func (s *workspaceSchema) workspaceGitRepository(
 		return inst, err
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
+}
+
+// overlayEditsGitDir reports whether a workspace's own edits touch .git. When
+// that can't be told, it says they do.
+func overlayEditsGitDir(ctx context.Context, changes dagql.ObjectResult[*core.Changeset]) bool {
+	if changes.Self().Before.Self() == nil {
+		return true
+	}
+	touched, err := changes.Self().CopyDifferences(ctx)
+	if err != nil {
+		slog.Warn("comparing a workspace's edits with .git failed; reading its repository as edited", "error", err)
+		return true
+	}
+	return slices.ContainsFunc(touched, func(p string) bool {
+		return p == ".git" || strings.HasPrefix(p, ".git/")
+	})
 }
 
 // materializeWorkspaceGitUncommitted builds a host-backed workspace repository
