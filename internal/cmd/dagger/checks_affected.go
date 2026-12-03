@@ -16,7 +16,6 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
@@ -186,7 +185,7 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 		return err
 	}
 	if len(verdicts) == 0 {
-		return reportNoChecks(ctx, dag, ws, cmd, args, change, notes)
+		return reportWithoutChange(ctx, dag, change.after, after.selection, cmd, args)
 	}
 	affected := affectedOnly(verdicts)
 	preface := affectedPreface(change, len(affected), len(verdicts), notes)
@@ -201,9 +200,9 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 				if err != nil {
 					return err
 				}
-				return listAffected(ctx, dag, cmd, ws, selection, affected, preface, true)
+				return listAffected(ctx, dag, cmd, ws, selection, affected, preface)
 			}
-			return listAffected(ctx, dag, cmd, change.after, after.selection, affected, preface, false)
+			return listAffected(ctx, dag, cmd, change.after, after.selection, affected, preface)
 		})
 	}
 	if len(affected) == 0 {
@@ -212,14 +211,10 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 	}
 	var items []artifactExecutionItem
 	if err := affectedStep(ctx, findChecksSpan, func(ctx context.Context) (err error) {
-		var missing []string
 		if len(affected) == len(verdicts) {
-			items, missing, err = findAllInLive(ctx, dag, ws, cmd, args, affected)
+			items, err = findAllInLive(ctx, dag, ws, cmd, args, affected)
 		} else {
-			items, missing, err = findInLive(ctx, dag, ws, cmd, args, affected)
-		}
-		if len(missing) > 0 {
-			preface = append(preface, missingNote(missing, ", so not run"))
+			items, err = findInLive(ctx, dag, ws, cmd, args, affected)
 		}
 		return err
 	}); err != nil {
@@ -266,27 +261,10 @@ func reportFromLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	verdicts := allAffected(liveChecks(items), reason)
 	preface := affectedPreface(change, len(verdicts), len(verdicts), notes)
 	if checksListMode {
-		return listAffected(ctx, dag, cmd, ws, checks, verdicts, preface, true)
+		return listAffected(ctx, dag, cmd, ws, checks, verdicts, preface)
 	}
 	finishArtifactPreparation(ctx, nil)
 	return runSelectedChecks(ctx, dag, items, preface)
-}
-
-// reportNoChecks is the command when the checks of the changed side were listed
-// and it has none of this selection: none is affected, though the live
-// workspace has some, such as one made by a file Git ignores. When the live
-// workspace has none either, the command reports what it reports without a
-// change.
-func reportNoChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, change *affectedChange, notes []string) error {
-	checks, items, err := listLiveChecks(ctx, dag, ws, cmd, args)
-	if err != nil {
-		return err
-	}
-	if len(items) == 0 {
-		return reportWithoutChange(ctx, dag, ws, checks, cmd, args)
-	}
-	finishArtifactPreparation(ctx, nil)
-	return reportNoneAffected(ctx, cmd, change, affectedPreface(change, 0, 0, notes))
 }
 
 // reportWithoutChange is the command when there is nothing to narrow: it
@@ -551,10 +529,10 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *semaphore.Weighted, askReads bool) (_ checkPlan, rerr error) {
 	ctx, span := Tracer().Start(ctx, buildSpan, telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
-	unique, plan := withoutDuplicates(side.items)
+	plan := make(checkPlan, len(side.items))
 	var mu sync.Mutex
 	var group errgroup.Group
-	for _, item := range unique {
+	for _, item := range side.items {
 		if err := limit.Acquire(ctx, 1); err != nil {
 			_ = group.Wait()
 			return nil, err
@@ -645,9 +623,7 @@ func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 // findInLive looks the selected checks of the changed side up in the live
 // workspace, where they run: only the paths and collection keys they are at are
 // listed there. Each runs under the address the changed side has for it.
-// missing are the addresses of those the live workspace does not have, such as
-// a check made by a file Git ignores.
-func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) (items []artifactExecutionItem, missing []string, err error) {
+func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) ([]artifactExecutionItem, error) {
 	var addresses []string
 	var addressErr error
 	var reading sync.WaitGroup
@@ -657,59 +633,45 @@ func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd
 	live, err := readSelectedLive(ctx, dag, ws, cmd, args, selected)
 	reading.Wait()
 	if err := errors.Join(err, addressErr); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	address := make(map[string]string, len(selected))
-	for i, v := range selected {
-		address[v.Key] = addresses[i]
+	items, err := matchLive(live, selected)
+	if err != nil {
+		return nil, err
 	}
-	found, lost := matchLive(live, selected)
-	for _, l := range found {
-		l.Item.URI = address[l.Key]
-		items = append(items, l.Item)
+	for i := range items {
+		items[i].URI = addresses[i]
 	}
-	for _, v := range lost {
-		missing = append(missing, address[v.Key])
-	}
-	return items, missing, nil
+	return items, nil
 }
 
 // findAllInLive is findInLive when every check of the changed side is selected:
 // the live workspace is listed whole, as without a change, and its checks keep
 // the addresses it has for them.
-func findAllInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) (items []artifactExecutionItem, missing []string, err error) {
+func findAllInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) ([]artifactExecutionItem, error) {
 	_, live, err := listLiveChecks(ctx, dag, ws, cmd, args)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	found, lost := matchLive(liveChecks(live), selected)
-	for _, l := range found {
-		items = append(items, l.Item)
-	}
-	missing, err = readAddresses(artifactPreparationContext(ctx), dag, checkIDs(lost))
-	return items, missing, err
+	return matchLive(liveChecks(live), selected)
 }
 
-// matchLive matches the selected checks with those of the live workspace by
-// their keys: found are the live checks that are selected ones, and lost the
-// selected checks the live workspace does not have.
-func matchLive(live []liveCheck, selected []verdict) (found []liveCheck, lost []verdict) {
-	byKey := make(map[string][]liveCheck, len(live))
+// matchLive finds each of the selected checks among those of the live workspace,
+// by its key.
+func matchLive(live []liveCheck, selected []verdict) ([]artifactExecutionItem, error) {
+	byKey := make(map[string]artifactExecutionItem, len(live))
 	for _, l := range live {
-		byKey[l.Key] = append(byKey[l.Key], l)
+		byKey[l.Key] = l.Item
 	}
-	taken := map[string]bool{}
-	for _, v := range selected {
-		if taken[v.Key] {
-			continue
+	items := make([]artifactExecutionItem, len(selected))
+	for i, v := range selected {
+		item, ok := byKey[v.Key]
+		if !ok {
+			return nil, fmt.Errorf("check %q is not in this workspace", strings.Join(v.Item.Path, "/"))
 		}
-		taken[v.Key] = true
-		if len(byKey[v.Key]) == 0 {
-			lost = append(lost, v)
-		}
-		found = append(found, byKey[v.Key]...)
+		items[i] = item
 	}
-	return found, lost
+	return items, nil
 }
 
 // checkIDs are the checks of the verdicts.
@@ -746,16 +708,6 @@ func readAddresses(ctx context.Context, dag *dagger.Client, ids []core.ID) ([]st
 		addresses[i] = response[fmt.Sprintf("a%d", i)].URI
 	}
 	return addresses, nil
-}
-
-// missingNote is the line that says which selected checks the live workspace
-// does not have, and what follows from that, where something does.
-func missingNote(missing []string, effect string) string {
-	shown := missing
-	if len(shown) > showPaths {
-		shown = shown[:showPaths]
-	}
-	return fmt.Sprintf("%d selected %s not in this workspace%s: %s", len(missing), plural(len(missing), "check is", "checks are"), effect, listNamed(shown, len(missing)))
 }
 
 // readCheckKeys lists the checks of a selection by what makes their keys.
@@ -1188,39 +1140,10 @@ type namedPath struct {
 
 // path is how the change names the path: a directory ends with a slash.
 func (n namedPath) path() string {
-	switch {
-	case !n.dir:
-		return n.root
-	case n.root == ".":
-		return workspaceDir
+	if n.dir {
+		return n.root + "/"
 	}
-	return n.root + "/"
-}
-
-// withoutCovered drops the paths that another named path already holds: one
-// that is named twice, and one that is in a directory that is named. The first
-// of two names of one path stays.
-func withoutCovered(paths []namedPath) []namedPath {
-	var out []namedPath
-	for i, q := range paths {
-		covered := false
-		for j, p := range paths {
-			switch {
-			case i == j:
-			case p.root == q.root:
-				covered = p.dir == q.dir && j < i
-			case p.dir:
-				covered = p.root == "." || strings.HasPrefix(q.root, p.root+"/")
-			}
-			if covered {
-				break
-			}
-		}
-		if !covered {
-			out = append(out, q)
-		}
-	}
-	return out
+	return n.root
 }
 
 // pathsChange compares the live workspace with a copy of it without the named
@@ -1246,9 +1169,6 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 		if err != nil {
 			return nil, err
 		}
-		if err := requireLiteralPath(p, root); err != nil {
-			return nil, err
-		}
 		isDir, err := pathKind(ctx, ws, p)
 		if err != nil {
 			return nil, fmt.Errorf("--%s %s: %w", changedFlag, p, err)
@@ -1257,8 +1177,7 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 	}
 	before, after := ws, ws
 	change := &affectedChange{mode: affectedChanged, askReads: local}
-	covered := withoutCovered(paths)
-	if len(covered) == 1 && covered[0].dir && covered[0].root == "." {
+	if slices.ContainsFunc(paths, func(n namedPath) bool { return n.root == "." }) {
 		// Without the workspace there is no config to plan the checks from, and
 		// each of them is a check of it. The engine is not asked to remove it.
 		change.files = []string{workspaceDir}
@@ -1266,7 +1185,7 @@ func pathsChange(ctx context.Context, ws *core.Workspace, named []string) (*affe
 		change.everything = true
 		return change, nil
 	}
-	for _, n := range covered {
+	for _, n := range paths {
 		if n.dir {
 			before = before.WithoutDirectory(n.arg)
 			after = after.WithDirectory(n.arg, ws.Directory(n.arg))
@@ -1291,27 +1210,6 @@ func pathKind(ctx context.Context, ws *core.Workspace, p string) (bool, error) {
 		return false, nil
 	}
 	return false, errors.New("no such file or directory")
-}
-
-// requireLiteralPath refuses a path that has a character the engine reads as a
-// pattern when it reads or removes the path of a workspace: *, ?, [ and \, a !
-// at its start, and a space at either end. The path is the one
-// from the workspace's root, as the engine reads it, and not as it was given
-// from the current directory. Such a path would name other files than the one it
-// is, or none, and the checks that are selected would be those of the wrong files.
-func requireLiteralPath(arg, root string) error {
-	var what string
-	switch i := strings.IndexAny(root, `*?[\`); {
-	case i >= 0:
-		what = fmt.Sprintf("has %q", root[i])
-	case strings.HasPrefix(root, "!"):
-		what = `starts with "!"`
-	case root != strings.TrimSpace(root):
-		what = "starts or ends with a space"
-	default:
-		return nil
-	}
-	return fmt.Errorf("--%s %s: the path %s %s, which the engine reads as part of a pattern, not of a name; name the directory it is in instead", changedFlag, arg, root, what)
 }
 
 // workspacePath is a path given relative to the current directory of the
@@ -1460,10 +1358,6 @@ func changedSubmodulePaths(status string) []string {
 func gitReadError(flag string, err error, shallow bool) error {
 	msg := firstLine(err.Error())
 	switch {
-	case strings.Contains(msg, `repository does not contain ref "HEAD"`):
-		return fmt.Errorf("%s needs a commit to compare with, and this checkout has none yet", flag)
-	case strings.Contains(msg, "exceeds"):
-		return fmt.Errorf("%s cannot read the changes: they are too large (%s)", flag, msg)
 	case strings.Contains(msg, "not in a git repository"):
 		return fmt.Errorf("%s needs a Git repository: %s", flag, msg)
 	case shallow:
@@ -1517,9 +1411,8 @@ func runSelectedChecks(ctx context.Context, dag *dagger.Client, items []artifact
 
 // listAffected lists the checks that are affected, each with why, in the
 // formats any listing has. checks is the selection of ws their rows are read
-// from. ofLive says it is of the live workspace, so that a check it does not
-// have is named as one that is not there.
-func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, ws *core.Workspace, checks *core.Artifacts, affected []verdict, preface []string, ofLive bool) (rerr error) {
+// from.
+func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, ws *core.Workspace, checks *core.Artifacts, affected []verdict, preface []string) (rerr error) {
 	ctx = artifactPreparationContext(ctx)
 	defer func() { finishArtifactPreparation(ctx, rerr) }()
 	for _, line := range preface {
@@ -1540,52 +1433,14 @@ func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, w
 	for _, item := range listed {
 		byKey[checkKey(item.ModuleName, item.Path, item.Coordinates)] = item
 	}
-	definitions, err := artifactDimensions(ctx, dag, checks)
-	if err != nil {
-		return err
-	}
-	rows := make([]listedArtifact, 0, len(affected))
-	var missing []string
-	for _, v := range affected {
+	rows := make([]listedArtifact, len(affected))
+	for i, v := range affected {
 		row, ok := byKey[v.Key]
 		if !ok {
-			if v.Item.URI == "" {
-				v.Item.URI = checkAddress(ctx, dag, string(v.Item.ID), v.Key)
-			}
-			if ofLive {
-				// Its address would read as one of this workspace.
-				missing = append(missing, v.Item.URI)
-				continue
-			}
-			// Listed by its address alone.
-			if row, err = affectedListing(v, definitions); err != nil {
-				return err
-			}
+			return fmt.Errorf("check %q is not in this workspace", strings.Join(v.Item.Path, "/"))
 		}
 		row.Reason = v.Reason
-		rows = append(rows, row)
-	}
-	if len(missing) > 0 {
-		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), missingNote(missing, "")); err != nil {
-			return err
-		}
+		rows[i] = row
 	}
 	return reportListedArtifacts(ctx, dag, ws, cmd, rows, true)
-}
-
-// affectedListing is the row a listing has for an affected check, made from
-// its address alone.
-func affectedListing(v verdict, definitions artifact.Dimensions) (listedArtifact, error) {
-	row := listedArtifact{URI: v.Item.URI, Path: v.Item.Path, Reason: v.Reason}
-	address, err := dagaddress.Parse(v.Item.URI)
-	if err != nil {
-		return row, err
-	}
-	for _, pair := range address.Query {
-		dimension, err := definitions.Resolve(pair.Dimension)
-		if err == nil && dimension == artifact.ModuleDimension && pair.HasKey {
-			row.ModuleName = pair.Key
-		}
-	}
-	return row, row.keysFromAddress(definitions)
 }

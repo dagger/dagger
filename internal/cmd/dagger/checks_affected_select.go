@@ -138,29 +138,6 @@ func liveChecks(items []artifactExecutionItem) []liveCheck {
 	return live
 }
 
-// notToldApart is the reason of checks a side cannot tell apart.
-const notToldApart = "it cannot be told apart from another check"
-
-// withoutDuplicates starts a side's plan from the checks it has. Checks that
-// share a key are not told apart, so none of them is given a value: the plan
-// has the reason for them, and the others are left to be built.
-func withoutDuplicates(checks []keyedCheck) ([]keyedCheck, checkPlan) {
-	count := make(map[string]int, len(checks))
-	for _, c := range checks {
-		count[c.key()]++
-	}
-	plan := make(checkPlan, len(checks))
-	var unique []keyedCheck
-	for _, c := range checks {
-		if count[c.key()] > 1 {
-			plan[c.key()] = checkValue{Item: c.ID, Error: notToldApart}
-			continue
-		}
-		unique = append(unique, c)
-	}
-	return unique, plan
-}
-
 // handlePair is the objects two sides plan for one check.
 type handlePair struct{ before, after string }
 
@@ -246,18 +223,12 @@ func compared(before, after checkValue) handlePair {
 //
 // onlyAfter is the reason of a check that only the after side has.
 func decide(live []liveCheck, before, after checkPlan, onlyAfter string) []verdict {
-	count := make(map[string]int, len(live))
-	for _, l := range live {
-		count[l.Key]++
-	}
 	verdicts := make([]verdict, len(live))
 	for i, l := range live {
 		v := verdict{Item: l.Item, Key: l.Key, Affected: true}
 		b, inBefore := before[l.Key]
 		a, inAfter := after[l.Key]
 		switch {
-		case count[l.Key] > 1:
-			v.Reason = "cannot be compared: " + notToldApart
 		case !inBefore && !inAfter:
 			v.Reason = "cannot be compared: it is in neither plan"
 		case !inBefore:
@@ -485,12 +456,6 @@ func (r *reasons) objects(d recipeDifference, fact objectFacts) {
 		// A check that could not be loaded is a check of the same type as one
 		// that could, made by another field.
 		r.add(reasonNamed, callReason(d))
-		return
-	}
-	if involvesType(d.Type, "Secret") {
-		// A pair of other types can differ by a secret on one side, and no handle
-		// to it is given out to read the other with.
-		r.add(reasonNamed, "a secret it uses changed")
 		return
 	}
 	switch baseType(d.Type) {
@@ -734,8 +699,6 @@ func valueReason(d recipeDifference) string {
 	}
 	name := "`" + authored + "`"
 	switch {
-	case d.Field && (d.KindA == "secret" || d.KindB == "secret"):
-		return fmt.Sprintf("a secret field `%s` of %s changed", d.Arg, name)
 	case d.Field:
 		// What an object holds is not given to its function by the check: it is
 		// said to change, and not to be taken or no longer taken.
@@ -744,8 +707,6 @@ func valueReason(d recipeDifference) string {
 		return fmt.Sprintf("%s now takes `%s`", name, d.Arg)
 	case d.KindB == "absent":
 		return fmt.Sprintf("%s no longer takes `%s`", name, d.Arg)
-	case d.KindA == "secret" || d.KindB == "secret":
-		return fmt.Sprintf("a secret `%s` of %s changed", d.Arg, name)
 	default:
 		return fmt.Sprintf("`%s` of %s changed", d.Arg, name)
 	}
@@ -814,17 +775,6 @@ func authoredCall(call string) (string, bool) {
 		return "", false
 	}
 	return call, true
-}
-
-// involvesType reports whether either type of a pair of objects, as a
-// difference names them, is the named one.
-func involvesType(t, name string) bool {
-	for _, half := range strings.Split(t, " / ") {
-		if strings.Trim(half, "[]!") == name {
-			return true
-		}
-	}
-	return false
 }
 
 // baseType is a type's name without its list and non-null marks.

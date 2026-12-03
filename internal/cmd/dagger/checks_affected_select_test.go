@@ -97,20 +97,6 @@ func TestDecideByWhatChecksRead(t *testing.T) {
 	require.Equal(t, []handlePair{{before: "r2", after: "r2b"}, {before: "h3", after: "h3b"}}, pendingPairs(verdicts))
 }
 
-func TestDecideChecksThatShareAKey(t *testing.T) {
-	plan := checkPlan{"twin": {Item: "i1", Error: notToldApart}, "other": {ID: "h1"}}
-	verdicts := decide(append(keyed("twin", "other"), keyed("twin")...), plan, plan, "new check")
-	require.Equal(t, "cannot be compared: it cannot be told apart from another check", verdicts[0].Reason, "two live checks of one key")
-	require.Equal(t, verdicts[0].Reason, verdicts[2].Reason)
-	require.True(t, verdicts[0].Affected)
-	require.False(t, verdicts[1].Affected, "the other check is left alone")
-
-	// A key two checks of a side share has no value: it is selected, with the reason.
-	single := decide(keyed("twin"), plan, plan, "new check")
-	require.True(t, single[0].Affected)
-	require.Equal(t, "cannot be compared: "+notToldApart, single[0].Reason)
-}
-
 func TestCheckKeyIsWhatMakesACheckTheSameCheck(t *testing.T) {
 	keys := func(module string, path string, c ...coordinate) string {
 		return checkKey(module, strings.Split(path, "/"), c)
@@ -122,18 +108,6 @@ func TestCheckKeyIsWhatMakesACheckTheSameCheck(t *testing.T) {
 	require.NotEqual(t, keys("app", "tests/check", coordinate{"case", "a"}), keys("app", "tests/check", coordinate{"case", "b"}), "an item of a collection")
 	require.Equal(t, keys("app", "tests/check", coordinate{"case", "a"}, coordinate{"os", "linux"}), keys("app", "tests/check", coordinate{"os", "linux"}, coordinate{"case", "a"}), "whatever the order of the coordinates")
 	require.NotEqual(t, keys("a", "b/c"), keys("a/b", "c"), "the module and the path do not run together")
-}
-
-func TestWithoutDuplicates(t *testing.T) {
-	checks := []keyedCheck{
-		{ID: "1", ModuleName: "app", Path: []string{"verify"}},
-		{ID: "2", ModuleName: "docs", Path: []string{"verify"}},
-		{ID: "3", ModuleName: "app", Path: []string{"verify"}},
-	}
-	unique, plan := withoutDuplicates(checks)
-	require.Equal(t, []keyedCheck{checks[1]}, unique, "only the check of its own key is left to build")
-	require.Equal(t, notToldApart, plan[checks[0].key()].Error)
-	require.NotContains(t, plan, checks[1].key())
 }
 
 func TestRemovedChecks(t *testing.T) {
@@ -374,21 +348,6 @@ func TestExplain(t *testing.T) {
 			want:    "module `app` changed in `tools/`",
 		},
 		{
-			name:   "a secret",
-			answer: recipeAnswer{Differences: []recipeDifference{{Kind: "objects", Type: "Secret!"}}},
-			want:   "a secret it uses changed",
-		},
-		{
-			name:   "a secret on one side of two types",
-			answer: recipeAnswer{Differences: []recipeDifference{{Kind: "objects", Type: "Directory! / Secret!"}}},
-			want:   "a secret it uses changed",
-		},
-		{
-			name:   "a secret on the other side of two types",
-			answer: recipeAnswer{Differences: []recipeDifference{{Kind: "objects", Type: "Secret! / Directory!"}}},
-			want:   "a secret it uses changed",
-		},
-		{
 			name:   "a workspace",
 			answer: recipeAnswer{Differences: []recipeDifference{{Kind: "objects", Type: "Workspace!", A: "w1", B: "w2"}}},
 			want:   "takes the whole workspace",
@@ -402,28 +361,12 @@ func TestExplain(t *testing.T) {
 			want: "`greeting` of `Query.app` changed",
 		},
 		{
-			name: "a secret",
-			answer: recipeAnswer{Differences: []recipeDifference{{
-				Kind: "value", Arg: "token", KindA: "secret", KindB: "secret",
-				Path: []recipeStep{{Call: "Query.app", Module: "app"}},
-			}}},
-			want: "a secret `token` of `Query.app` changed",
-		},
-		{
 			name: "a field of a module's object that is gone",
 			answer: recipeAnswer{Differences: []recipeDifference{{
 				Kind: "value", Arg: "platform", KindA: "string", KindB: "absent", Field: true,
 				Path: []recipeStep{{Call: "Query.app", Module: "app"}},
 			}}},
 			want: "field `platform` of `Query.app` changed",
-		},
-		{
-			name: "a field of a module's object that holds a secret",
-			answer: recipeAnswer{Differences: []recipeDifference{{
-				Kind: "value", Arg: "token", KindA: "secret", KindB: "secret", Field: true,
-				Path: []recipeStep{{Call: "Query.app", Module: "app"}},
-			}}},
-			want: "a secret field `token` of `Query.app` changed",
 		},
 		{
 			name: "an argument that is new",

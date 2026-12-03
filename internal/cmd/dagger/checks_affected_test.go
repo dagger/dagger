@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dagger/dagger/core/artifact"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -71,42 +70,6 @@ func TestModuleSourceDirs(t *testing.T) {
 	// one its source is in, which can be below it. A module from another
 	// repository is not in the workspace, and neither are its directories.
 	require.Equal(t, []string{"app", "app/src", "libs/deep", "libs/deep/src", "libs/under-git", "libs/util"}, app.sourceDirs())
-}
-
-func TestWithoutCovered(t *testing.T) {
-	file := func(root string) namedPath { return namedPath{arg: root, root: root} }
-	dir := func(root string) namedPath { return namedPath{arg: root, root: root, dir: true} }
-	roots := func(paths []namedPath) []string {
-		var out []string
-		for _, p := range paths {
-			out = append(out, p.path())
-		}
-		return out
-	}
-	require.Equal(t, []string{"src/"}, roots(withoutCovered([]namedPath{dir("src"), file("src/a.txt")})), "a file in a directory that is named")
-	require.Equal(t, []string{"src/"}, roots(withoutCovered([]namedPath{file("src/a.txt"), dir("src")})), "whichever is named first")
-	require.Equal(t, []string{"src/"}, roots(withoutCovered([]namedPath{dir("src"), dir("src")})), "a directory named twice")
-	require.Equal(t, []string{"src/a.txt"}, roots(withoutCovered([]namedPath{file("src/a.txt"), file("src/a.txt")})), "a file named twice")
-	require.Equal(t, []string{"src/", "srcs/a.txt"}, roots(withoutCovered([]namedPath{dir("src"), file("srcs/a.txt")})), "src does not hold srcs")
-	require.Equal(t, []string{"src/a/", "src/b.txt"}, roots(withoutCovered([]namedPath{dir("src/a"), file("src/b.txt")})), "nothing holds what only one holds")
-	require.Equal(t, []string{"./"}, roots(withoutCovered([]namedPath{file("README.md"), dir("."), dir("src")})), "the workspace holds everything")
-}
-
-func TestRequireLiteralPath(t *testing.T) {
-	for _, p := range []string{"src/a.txt", "src", "src/a b.txt", "src/a-b_c.tsx", "../x", "src/id)"} {
-		require.NoError(t, requireLiteralPath(p, p), p)
-	}
-	for _, p := range []string{"src/a*.txt", "src/[id].tsx", "src/a?.txt", `src/a\b.txt`, "*", "!input.txt", "src/ a.txt ", " src"} {
-		err := requireLiteralPath(p, p)
-		require.Error(t, err, p)
-		require.ErrorContains(t, err, "name the directory it is in instead")
-	}
-	// The engine reads the path from the workspace's root, so it is the path a
-	// name has from there that counts, as given from a directory of the workspace.
-	err := requireLiteralPath("page.tsx", "src/[id]/page.tsx")
-	require.ErrorContains(t, err, "--changed page.tsx: the path src/[id]/page.tsx has '['")
-	require.NoError(t, requireLiteralPath("a!b", "src/a!b"), "a ! is a pattern only at the start of the path")
-	require.ErrorContains(t, requireLiteralPath("!input.txt", "!input.txt"), `starts with "!"`)
 }
 
 func TestWorkspacePath(t *testing.T) {
@@ -211,8 +174,6 @@ func TestRejectChangedSubmodule(t *testing.T) {
 
 func TestGitReadError(t *testing.T) {
 	for _, tc := range []struct{ message, want string }{
-		{`repository does not contain ref "HEAD"`, "--uncommitted needs a commit to compare with, and this checkout has none yet"},
-		{"git pack exceeds limit 4294967296", "--uncommitted cannot read the changes: they are too large (git pack exceeds limit 4294967296)"},
 		{"workspace is not in a git repository", "--uncommitted needs a Git repository: workspace is not in a git repository"},
 		{"something else\nwith details", "--uncommitted cannot read the changes of this checkout: something else"},
 	} {
@@ -255,17 +216,12 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 func TestAffectedListing(t *testing.T) {
-	definitions := artifact.Dimensions{
-		{Identifier: artifact.ModuleDimension, Kind: "MODULE", Name: "module"},
-		{Identifier: "type:Check", Kind: "TYPE", Name: "check", ItemType: "Check"},
+	row := listedArtifact{
+		URI:        "dag://?module=app&name=verify",
+		ModuleName: "app",
+		Path:       []string{"verify"},
+		Reason:     "depends on `src/a.txt`",
 	}
-	row, err := affectedListing(verdict{
-		Item:   artifactExecutionItem{URI: "dag://?module=app&name=verify", Path: []string{"verify"}},
-		Reason: "depends on `src/a.txt`",
-	}, definitions)
-	require.NoError(t, err)
-	require.Equal(t, "app", row.ModuleName)
-	require.Equal(t, "depends on `src/a.txt`", row.Reason)
 
 	// The reason is a column of the table, before the link.
 	var table bytes.Buffer
