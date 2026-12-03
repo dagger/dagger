@@ -48,12 +48,10 @@ type Entrypoint implements ModuleEntrypoint {
             .withArg("githubToken", typeDef.withObject("Secret").withOptional(true), sourceMap: sourceMap("changie.go", 28, 2))
         )
         .withFunction(
-          function("GoSdkPublishCheck", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
-            .withDescription("Exercise the Go SDK publish of the committed history against a local git\ndestination.")
-            .withSourceMap(sourceMap("go_sdk_publish_check.go", 17, 1))
-            .withCheck
-            .withArg("source", typeDef.withObject("GitRepository").withOptional(true), description: "Repository whose HEAD is the candidate to publish. The check publishes a\ndisposable copy of its history, so commit IDs match the candidate's.", defaultPath: "/", sourceMap: sourceMap("go_sdk_publish_check.go", 23, 2))
-            .withArg("callback", typeDef.withObject("File").withOptional(true), description: "git-filter-repo callback that the Go SDK publish applies", defaultPath: "/.dagger/modules/go-client-dev/git-filter-callback.py", sourceMap: sourceMap("go_sdk_publish_check.go", 27, 2))
+          function("GoSdk", typeDef.withObject("GoSdk"))
+            .withDescription("The Go SDK's publish, from the workspace's committed history")
+            .withSourceMap(sourceMap("go_sdk_publish_check.go", 36, 1))
+            .withArg("ws", typeDef.withObject("Workspace"), sourceMap: sourceMap("go_sdk_publish_check.go", 36, 46))
         )
         .withFunction(
           function("HelmTargetVersion", typeDef.withObject("Changeset"))
@@ -163,6 +161,16 @@ type Entrypoint implements ModuleEntrypoint {
             .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/typescript/src/provisioning/default.ts"], sourceMap: sourceMap("generate.go", 161, 2))
         )
         .withConstructor(function("", typeDef.withObject("Release"))),
+      typeDef.withObject("GoSdk", description: "The Go SDK as its publish reads it, from the committed history of the\nworkspace's repository.", sourceMap: sourceMap("go_sdk_publish_check.go", 16, 6))
+        .withFunction(
+          function("PublishCheck", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
+            .withDescription("Exercise the Go SDK publish of the committed history against a local git\ndestination.")
+            .withSourceMap(sourceMap("go_sdk_publish_check.go", 113, 1))
+            .withCheck
+        )
+        .withField("Candidate", typeDef.withObject("GitCommit"), description: "The last commit of HEAD's first-parent history that changed sdk/go. The\ncheck publishes a disposable copy of its history, so commit IDs match\nthe candidate's. The publish keeps only sdk/go, so a later commit that\ndoesn't change it publishes the same history.", sourceMap: sourceMap("go_sdk_publish_check.go", 21, 2))
+        .withField("Version", typeDef.withObject("File"), description: "internal/version/VERSION at HEAD, the release tag", sourceMap: sourceMap("go_sdk_publish_check.go", 24, 2))
+        .withField("Callback", typeDef.withObject("File"), description: "git-filter-repo callback that the Go SDK publish applies", sourceMap: sourceMap("go_sdk_publish_check.go", 27, 2)),
       typeDef.withObject("ReleaseReport", sourceMap: sourceMap("main.go", 41, 6))
         .withFunction(
           function("Markdown", typeDef.withKind(TypeDefKind.STRING_KIND))

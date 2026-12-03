@@ -11,37 +11,122 @@ import (
 	"dagger.io/dagger/core"
 )
 
+// The Go SDK as its publish reads it, from the committed history of the
+// workspace's repository.
+type GoSdk struct {
+	// The last commit of HEAD's first-parent history that changed sdk/go. The
+	// check publishes a disposable copy of its history, so commit IDs match
+	// the candidate's. The publish keeps only sdk/go, so a later commit that
+	// doesn't change it publishes the same history.
+	Candidate *dagger.GitCommit
+
+	// internal/version/VERSION at HEAD, the release tag
+	Version *dagger.File
+
+	// git-filter-repo callback that the Go SDK publish applies
+	Callback *dagger.File
+}
+
+const (
+	goSDKPublishVersion  = "internal/version/VERSION"
+	goSDKPublishCallback = ".dagger/modules/go-client-dev/git-filter-callback.py"
+)
+
+// The Go SDK's publish, from the workspace's committed history
+func (r *Release) GoSdk(ctx context.Context, ws *dagger.Workspace) (*GoSdk, error) {
+	// HEAD's workspace is its commit alone: what is read of it doesn't change
+	// with the checkout's uncommitted changes.
+	head := ws.Git().Head().AsWorkspace()
+	ref := head.Git().Head()
+	repo := ref.AsRepository()
+	last, err := lastFirstParentChange(ctx, repo, ref, "sdk/go")
+	if err != nil {
+		return nil, err
+	}
+	return &GoSdk{
+		Candidate: repo.Commit(last),
+		Version: head.Directory("/", dagger.WorkspaceDirectoryOpts{
+			Include: []string{goSDKPublishVersion},
+		}).File(goSDKPublishVersion),
+		Callback: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+			Include: []string{goSDKPublishCallback},
+		}).File(goSDKPublishCallback),
+	}, nil
+}
+
+// lastFirstParentChange returns the commit `git log -1 --first-parent ref --
+// path` gives: the last one of ref's first-parent line whose path differs from
+// its first parent's. It reads only commits, never a tree.
+//
+// The newest commit a path-limited log lists from a commit has that commit's
+// path: the log goes on to the first parent with the same path, if one has it,
+// until a commit that changed it. So a commit changes the path from its first
+// parent exactly when the two logs start with different commits. Down the
+// first-parent line from ref, each commit before the one sought has its first
+// parent's path, so each starts with the log of ref. A commit with one parent
+// that isn't the start of that log keeps the path, so only merges need a log
+// of their own.
+func lastFirstParentChange(ctx context.Context, repo *dagger.GitRepository, ref *dagger.GitRef, path string) (string, error) {
+	newest := func(ref *dagger.GitRef) (string, error) {
+		commits, err := ref.Log(ctx, dagger.GitRefLogOpts{Paths: []string{path}, Limit: 1})
+		if err != nil || len(commits) == 0 {
+			return "", err
+		}
+		return commits[0].SHA(ctx)
+	}
+	want, err := newest(ref)
+	if err != nil {
+		return "", err
+	}
+	if want == "" {
+		return "", fmt.Errorf("no commit of HEAD's history changes %s", path)
+	}
+	cur, err := ref.CommitSHA(ctx)
+	if err != nil {
+		return "", err
+	}
+	for cur != want {
+		parents, err := repo.Commit(cur).ParentSHAs(ctx)
+		if err != nil {
+			return "", err
+		}
+		if len(parents) == 0 {
+			return "", fmt.Errorf("HEAD's first-parent line ends at %s without reaching %s", cur, want)
+		}
+		if len(parents) > 1 {
+			got, err := newest(repo.Ref(parents[0]))
+			if err != nil {
+				return "", err
+			}
+			if got != want {
+				return cur, nil
+			}
+		}
+		cur = parents[0]
+	}
+	return cur, nil
+}
+
 // Exercise the Go SDK publish of the committed history against a local git
 // destination.
 // +check
-func (r *Release) GoSdkPublishCheck(
-	ctx context.Context,
-
-	// Repository whose HEAD is the candidate to publish. The check publishes a
-	// disposable copy of its history, so commit IDs match the candidate's.
-	// +defaultPath="/"
-	source *dagger.GitRepository,
-
-	// git-filter-repo callback that the Go SDK publish applies
-	// +defaultPath="/.dagger/modules/go-client-dev/git-filter-callback.py"
-	callback *dagger.File,
-) (rerr error) {
-	candidate, err := source.Head().CommitSHA(ctx)
+func (g *GoSdk) PublishCheck(ctx context.Context) (rerr error) {
+	candidate, err := g.Candidate.SHA(ctx)
 	if err != nil {
 		return err
 	}
 
 	fixture := goSDKGitContainer().
-		WithDirectory("/src", source.Head().Tree(dagger.GitRefTreeOpts{Depth: -1})).
+		WithDirectory("/src", g.Candidate.Tree(dagger.GitCommitTreeOpts{Depth: -1})).
+		WithFile("/version", g.Version).
 		WithWorkdir("/src").
 		WithEnvVariable("CANDIDATE", candidate).
 		WithExec([]string{"sh", "-ec", `
 fail() { echo "$*" >&2; exit 1; }
 head=$(git rev-parse HEAD)
 [ "$head" = "$CANDIDATE" ] || fail "history copy is at $head, not the candidate $CANDIDATE"
-last=$(git log -1 --first-parent --format=%H HEAD -- sdk/go)
-seed=$(git rev-parse --verify -q "$last^") || fail "retained history has no parent for $last, the last sdk/go change"
-tag=$(tr -d '[:space:]' < internal/version/VERSION)
+seed=$(git rev-parse --verify -q "$CANDIDATE^") || fail "retained history has no parent for $CANDIDATE, the last sdk/go change"
+tag=$(tr -d '[:space:]' < /version)
 git checkout -q --detach
 git branch -f main "$CANDIDATE"
 git tag -f "$tag" "$CANDIDATE"
@@ -128,7 +213,7 @@ git -C /srv/dest.git config http.receivepack true
 	if err := goSDK.Release(ctx, "main", goclientdev.GoClientDevReleaseOpts{
 		SourceRepo: seedRepo,
 		DestRemote: destRemote,
-		Callback:   callback,
+		Callback:   g.Callback,
 	}); err != nil {
 		return fmt.Errorf("seed Go SDK destination from %s: %w", seed, err)
 	}
@@ -144,7 +229,7 @@ git -C /srv/dest.git config http.receivepack true
 		SourceRepo: candidateRepo,
 		SourceTag:  "main",
 		DestRemote: destRemote,
-		Callback:   callback,
+		Callback:   g.Callback,
 	}); err != nil {
 		return fmt.Errorf("dry-run Go SDK publish of main: %w", err)
 	}
@@ -152,7 +237,7 @@ git -C /srv/dest.git config http.receivepack true
 		if err := goSDK.Release(ctx, ref, goclientdev.GoClientDevReleaseOpts{
 			SourceRepo: candidateRepo,
 			DestRemote: destRemote,
-			Callback:   callback,
+			Callback:   g.Callback,
 		}); err != nil {
 			return fmt.Errorf("publish Go SDK %s: %w", ref, err)
 		}
@@ -218,7 +303,7 @@ echo "$main $replaced"
 		if err := goSDK.Release(ctx, ref, goclientdev.GoClientDevReleaseOpts{
 			SourceRepo: candidateRepo,
 			DestRemote: rerunRemote,
-			Callback:   callback,
+			Callback:   g.Callback,
 		}); err != nil {
 			return fmt.Errorf("republish Go SDK %s: %w", ref, err)
 		}

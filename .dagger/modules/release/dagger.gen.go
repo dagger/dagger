@@ -58,6 +58,34 @@ func (r *Release) UnmarshalJSON(bs []byte) error {
 	return nil
 }
 
+func (r GoSdk) MarshalJSON() ([]byte, error) {
+	var concrete struct {
+		Candidate *dagger.GitCommit
+		Version   *dagger.File
+		Callback  *dagger.File
+	}
+	concrete.Candidate = r.Candidate
+	concrete.Version = r.Version
+	concrete.Callback = r.Callback
+	return json.Marshal(&concrete)
+}
+
+func (r *GoSdk) UnmarshalJSON(bs []byte) error {
+	var concrete struct {
+		Candidate *dagger.GitCommit
+		Version   *dagger.File
+		Callback  *dagger.File
+	}
+	err := json.Unmarshal(bs, &concrete)
+	if err != nil {
+		return err
+	}
+	r.Candidate = concrete.Candidate
+	r.Version = concrete.Version
+	r.Callback = concrete.Callback
+	return nil
+}
+
 func (r ReleaseReport) MarshalJSON() ([]byte, error) {
 	var concrete struct {
 		Ref       string
@@ -171,6 +199,9 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 	_ = inputArgs
 	if parentName == "" {
 		switch fnName {
+		case "GoSdk", "goSdk":
+			parentName = "GoSdk"
+			fnName = ""
 		case "Release", "release":
 			parentName = "Release"
 			fnName = ""
@@ -186,6 +217,23 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 		}
 	}
 	switch parentName {
+	case "GoSdk":
+		if fnName == "New" {
+			fnName = ""
+		}
+		switch fnName {
+		case "":
+			return &GoSdk{}, nil
+		case "PublishCheck":
+			var parent GoSdk
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return nil, (*GoSdk).PublishCheck(&parent, ctx)
+		default:
+			return nil, fmt.Errorf("unknown function %s", fnName)
+		}
 	case "Release":
 		if fnName == "New" {
 			fnName = ""
@@ -242,27 +290,20 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*Release).GetMaintainers(&parent, ctx, githubOrgName, githubToken)
-		case "GoSdkPublishCheck":
+		case "GoSdk":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var source *core.GitRepository
-			if inputArgs["source"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
+			var ws *core.Workspace
+			if inputArgs["ws"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
 				}
 			}
-			var callback *core.File
-			if inputArgs["callback"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["callback"]), &callback)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg callback", err))
-				}
-			}
-			return nil, (*Release).GoSdkPublishCheck(&parent, ctx, source, callback)
+			return (*Release).GoSdk(&parent, ctx, ws)
 		case "HelmTargetVersion":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)
