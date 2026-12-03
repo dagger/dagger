@@ -26,10 +26,17 @@ type LocalGitRepository struct {
 	Directory dagql.ObjectResult[*Directory]
 	// Committed is Directory without its uncommitted changes, with the same
 	// Git metadata. The uncommitted changes are read against it, unless
-	// Directory holds untracked nested repositories, which it lacks. A
-	// workspace of a ref is made of it, so that it is the same whatever is
-	// uncommitted. Set only for a checkout read apart from its changes.
+	// Directory holds untracked nested repositories, which it lacks, or is
+	// Edited. A workspace of a ref is made of it, so that it is the same
+	// whatever is uncommitted. Set only for a checkout read apart from its
+	// changes.
 	Committed dagql.ObjectResult[*Directory]
+	// Edited marks the repository of a workspace copy with edits of its own,
+	// which Directory holds besides the checkout's changes. Committed still
+	// says what is committed, but the uncommitted changes are read by Git's
+	// clean: the copy's edits may add files .gitignore matches, which the
+	// checkout's own changes never hold and Git keeps.
+	Edited bool
 	// CommittedCheckout marks the repository of a Committed directory. Its
 	// only branch is the checked-out one, which is not part of what a commit
 	// is: a ref or commit of it is identified by the commit, its name, the
