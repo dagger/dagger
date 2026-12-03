@@ -29,13 +29,18 @@ type ContainerWithExecOpts = core.ContainerWithExecOpts
 type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
 type ContainerWithFileOpts = core.ContainerWithFileOpts
 type ContainerWithMountedCacheOpts = core.ContainerWithMountedCacheOpts
+type ContainerWithMountedDirectoryOpts = core.ContainerWithMountedDirectoryOpts
 type ContainerWithMountedSecretOpts = core.ContainerWithMountedSecretOpts
 type Directory = core.Directory
 type DirectoryDockerBuildOpts = core.DirectoryDockerBuildOpts
+type DirectoryExistsOpts = core.DirectoryExistsOpts
 type DirectoryFilterOpts = core.DirectoryFilterOpts
 type DirectoryWithDirectoryOpts = core.DirectoryWithDirectoryOpts
 type DirectoryWithFileOpts = core.DirectoryWithFileOpts
 type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
+
+const ExistsTypeRegularType = core.ExistsTypeRegularType
+
 type File = core.File
 type HTTPOpts = core.HTTPOpts
 type ID = core.ID
