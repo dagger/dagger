@@ -927,6 +927,81 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// groupedWorkspace is affectedWorkspace with a module that has a collection of
+// groups. The check under a group reads the note of that group and no other. The
+// module is given the Workspace and keeps none of it, so any edit changes how
+// the collection is made, whether or not a check reads what was edited.
+func groupedWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.notes]
+source = "./notes-module"
+`).
+		WithNewFile("notes-module/dagger-module.toml", "name = \"notes\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("notes-module/main.dang", `type Notes {
+  new(ws: Workspace!) { self }
+  groups: Groups! { Groups(names: ["a", "b", "c"]) }
+}
+type Groups @collection {
+  pub names: [String!]! @keys
+  group(name: String!): Group! @get { Group(name: name) }
+}
+type Group {
+  pub name: String!
+  note(ws: Workspace!): Note! { Note(name: name, inputs: ws.directory("/", include: ["notes/" + name + ".md"])) }
+}
+type Note {
+  pub name: String!
+  pub inputs: Directory!
+  """Reads a note."""
+  pub verify: Void @check { inputs.file("notes/" + name + ".md").contents; null }
+}`).
+		WithNewFile("notes/a.md", "a").
+		WithNewFile("notes/b.md", "b").
+		WithNewFile("notes/c.md", "c").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "notes"})
+}
+
+// Checks picked by a collection key are affected by what they read, as they are
+// when they are listed with the rest.
+func (ChecksAffectedSuite) TestPickedByKey(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := groupedWorkspace(t, c)
+	flags := []string{"--uncommitted", "--notes-group=a", "--notes-group=b"}
+
+	t.Run("an edit no picked check reads", func(ctx context.Context, t *testctx.T) {
+		// The note that is edited is that of a group that is not picked.
+		edited := base.WithNewFile("notes/c.md", "edited")
+		out, info := affectedList(ctx, t, edited, flags...)
+		require.NotContains(t, out, "verify")
+		require.Contains(t, info, "0 of 2 checks are affected by 1 changed file")
+
+		// The same two checks, picked by the query of an address.
+		out, info = affectedList(ctx, t, edited, "--uncommitted", "dag://?notes-group=a&notes-group=b")
+		require.NotContains(t, out, "verify")
+		require.Contains(t, info, "0 of 2 checks are affected by 1 changed file")
+	})
+
+	t.Run("an edit one picked check reads", func(ctx context.Context, t *testctx.T) {
+		edited := base.WithNewFile("notes/a.md", "edited")
+		out, info := affectedList(ctx, t, edited, flags...)
+		require.Contains(t, info, "1 of 2 checks are affected by 1 changed file")
+		require.Contains(t, rowOf(t, out, "notes-group=a"), "depends on `notes/a.md`")
+		require.NotContains(t, out, "notes-group=b")
+
+		// The one that is affected runs, and the other does not.
+		run, err := edited.
+			With(daggerNonNestedExec(append([]string{"--progress=report", "check"}, flags...)...)).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check %s\n%s", strings.Join(flags, " "), run)
+		require.Contains(t, run, "1 of 2 checks are affected by 1 changed file")
+		require.Regexp(t, `notes-group=a.*OK`, run)
+		require.NotContains(t, run, "notes-group=b")
+	})
+}
+
 // The three flags each ask for a different change: asking for more than one is
 // a mistake.
 func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *testctx.T) {

@@ -214,17 +214,10 @@ func emptyCheckPaths(ctx context.Context, dag *dagger.Client, ws *core.Workspace
 // selectsItemKeys reports whether an address, a dimension flag or a --skip
 // names a collection key, or a skip excludes items only as they are expanded.
 func selectsItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string) (bool, error) {
-	keys := artifactKeyFlags(cmd)
-	parsed, err := parseArtifactAddresses(addresses)
-	if err != nil {
-		return false, err
+	picked, err := picksItemKeys(ctx, dag, ws, cmd, addresses)
+	if err != nil || picked {
+		return picked, err
 	}
-	keyed := func(pair dagaddress.Pair) bool { return !pair.HasKey }
-	selected := slices.Clone(keys)
-	for _, address := range parsed {
-		selected = append(selected, address.Query...)
-	}
-	selected = slices.DeleteFunc(selected, keyed)
 	var skipped []dagaddress.Pair
 	for _, skip := range checksSkip {
 		address, err := dagaddress.Parse(skip)
@@ -233,26 +226,46 @@ func selectsItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace
 		}
 		skipped = append(skipped, address.Query...)
 	}
-	skipped = slices.DeleteFunc(skipped, keyed)
-	if len(selected) == 0 && len(skipped) == 0 {
-		return false, nil
-	}
-	defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, keys...)}))
+	// Only a type key removes schema paths. Other keyed skips, module keys
+	// included, exclude items as collections expand (Artifacts.withoutUri).
+	return namesKeyOutside(ctx, dag, ws, cmd, addresses, skipped, func(id string) bool {
+		return strings.HasPrefix(id, "type:")
+	})
+}
+
+// picksItemKeys reports whether an address or a dimension flag picks items by a
+// collection key.
+func picksItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string) (bool, error) {
+	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return false, err
 	}
-	// A key that doesn't resolve here counts, so the run keeps its error.
-	for _, pair := range selected {
-		id, err := defs.Resolve(pair.Dimension)
-		if err != nil || !artifact.IsStaticDimension(id) {
-			return true, nil //nolint:nilerr // an unresolved key leaves the run to report its error
-		}
+	selected := artifactKeyFlags(cmd)
+	for _, address := range parsed {
+		selected = append(selected, address.Query...)
 	}
-	// Only a type key removes schema paths. Other keyed skips, module keys
-	// included, exclude items as collections expand (Artifacts.withoutUri).
-	for _, pair := range skipped {
+	return namesKeyOutside(ctx, dag, ws, cmd, addresses, selected, artifact.IsStaticDimension)
+}
+
+// namesKeyOutside reports whether one of the pairs names a key in a dimension
+// that within does not accept. A key that doesn't resolve here counts, so the
+// run keeps its error.
+func namesKeyOutside(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, pairs []dagaddress.Pair, within func(dimension string) bool) (bool, error) {
+	pairs = slices.DeleteFunc(pairs, func(pair dagaddress.Pair) bool { return !pair.HasKey })
+	if len(pairs) == 0 {
+		return false, nil
+	}
+	parsed, err := parseArtifactAddresses(addresses)
+	if err != nil {
+		return false, err
+	}
+	defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, artifactKeyFlags(cmd)...)}))
+	if err != nil {
+		return false, err
+	}
+	for _, pair := range pairs {
 		id, err := defs.Resolve(pair.Dimension)
-		if err != nil || !strings.HasPrefix(id, "type:") {
+		if err != nil || !within(id) {
 			return true, nil //nolint:nilerr // an unresolved key leaves the run to report its error
 		}
 	}
