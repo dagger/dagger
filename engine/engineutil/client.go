@@ -629,6 +629,10 @@ func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (str
 // request named, and has no BundlePath when that leaves nothing; Refs then
 // lists the checkout's branch and tag refs, since the bundle may not carry
 // them all.
+//
+// Shallow lists the commits at which the history of a shallow clone is cut:
+// the bundle holds none of their parents. The pack of a shallow checkout is
+// never relative to haves.
 type GitCheckoutPack struct {
 	HeadSHA           string
 	HeadRef           string
@@ -640,6 +644,7 @@ type GitCheckoutPack struct {
 	HasRemoteMetadata bool
 	RelativeToHaves   bool
 	Refs              []*git.CheckoutRef
+	Shallow           []string
 }
 
 // Close releases the checkout bundle owned by pack.
@@ -766,6 +771,7 @@ func gitCheckoutPackFromMetadata(md *git.PackCheckoutMetadata) (*GitCheckoutPack
 		HasRemoteMetadata: md.HasRemoteMetadata,
 		RelativeToHaves:   md.RelativeToHaves,
 		Refs:              md.Refs,
+		Shallow:           md.Shallow,
 	}, nil
 }
 

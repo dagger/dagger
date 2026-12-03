@@ -639,28 +639,49 @@ func (ChecksAffectedSuite) TestSinceGitRefWorkspace(ctx context.Context, t *test
 	})
 }
 
-// The engine reads the changes of a checkout by packing it, and the pack
-// carries no shallow boundary, so the changes of a shallow clone cannot be read.
-// The command says that, and --changed, which reads no Git, works there.
+// A CI checkout is a shallow clone. Its changes are read as those of any
+// checkout. --since finds the merge base in the history the clone holds, and
+// once the clone is deepened, in the history it gained.
 func (ChecksAffectedSuite) TestShallowClone(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
+	// side and main each gain a commit after the base; main's changes the docs.
 	shallow := affectedWorkspace(t, c).
-		WithNewFile("README.md", "second").
+		WithExec([]string{"git", "checkout", "-q", "-b", "side"}).
+		WithNewFile("README.md", "side").
+		WithExec([]string{"git", "commit", "-a", "-m", "side"}).
+		WithExec([]string{"git", "checkout", "-q", "main"}).
+		WithNewFile("docs/readme.md", "second").
 		WithExec([]string{"git", "commit", "-a", "-m", "second"}).
-		WithExec([]string{"git", "clone", "-q", "--depth", "1", "file:///work", "/shallow"}).
+		WithExec([]string{"git", "clone", "-q", "--depth", "1", "--no-single-branch", "file:///work", "/shallow"}).
 		WithWorkdir("/shallow").
 		WithNewFile("src/a.txt", "changed")
-	for _, tc := range []struct{ flag, name string }{
-		{"--uncommitted", "--uncommitted"},
-		{"--since=HEAD", "--since"},
-	} {
-		out, err := shallow.With(daggerNonNestedExecFail("check", "-l", tc.flag)).CombinedOutput(ctx)
-		require.NoError(t, err)
-		require.Contains(t, out, tc.name+" cannot read the changes: this is a shallow clone; run `git fetch --unshallow`, or name paths with --changed", tc.flag)
+
+	for _, flag := range []string{"--uncommitted", "--since=HEAD"} {
+		out, _ := affectedList(ctx, t, shallow, flag)
+		require.Contains(t, out, "verifyApp", flag)
+		require.NotContains(t, out, "verifyDocs", flag)
+		require.Contains(t, out, "depends on `src/a.txt`", flag)
 	}
-	out, _ := affectedList(ctx, t, shallow, "--changed", "src/a.txt")
+
+	// The merge base with side is past where the clone's history is cut.
+	out, err := shallow.With(daggerNonNestedExecFail("check", "-l", "--since=origin/side")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "origin/side and HEAD have no common commit in this shallow clone")
+
+	// Read once shallow, then deepened, by one client: the second read finds
+	// the merge base in the history the clone gained, and main's commit since.
+	out, err = shallow.
+		WithEnvVariable("XDG_STATE_HOME", "/tmp").
+		WithMountedTemp("/tmp").
+		WithExec([]string{"sh", "-c", "dagger check -l --uncommitted >/dev/null && git fetch -q --unshallow && dagger check -l --since=origin/side"}, core.ContainerWithExecOpts{
+			DisableDaggerInDagger: true,
+		}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check -l --since=origin/side, deepened\n%s", out)
 	require.Contains(t, out, "verifyApp")
-	require.NotContains(t, out, "verifyDocs")
+	require.Contains(t, out, "verifyDocs")
+	require.Contains(t, out, "depends on `docs/readme.md`")
 }
 
 // With scale-out a check's object is made on a cloud engine, so a change has

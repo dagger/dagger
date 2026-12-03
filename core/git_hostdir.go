@@ -223,6 +223,10 @@ func hostGitCheckoutKeyFor(ctx context.Context, hostPath string) (hostGitCheckou
 // still cached, with the objects its refs and HEAD point at. A checkout pack
 // relative to those builds on it (see MaterializeGitCheckoutPack). The
 // returned directory must stay held while its snapshot is used.
+//
+// A reconstruction of a shallow clone is not built on: once the checkout is
+// deepened, what those objects reach in it is more history than the
+// reconstruction holds, and the pack would leave that history out.
 func HostGitCheckoutBase(ctx context.Context, dag *dagql.Server, hostPath, stateDigest string) (base dagql.ObjectResult[*Directory], snapshot bkcache.ImmutableRef, haves []string, _ error) {
 	key, err := hostGitCheckoutKeyFor(ctx, hostPath)
 	if err != nil {
@@ -246,8 +250,16 @@ func HostGitCheckoutBase(ctx context.Context, dag *dagql.Server, hostPath, state
 	if err != nil {
 		return base, nil, nil, fmt.Errorf("get git checkout base snapshot: %w", err)
 	}
+	shallow := false
 	err = MountRef(ctx, snapshot, func(root string, m *mount.Mount) error {
 		if err := checkNativeSnapshotDepth(m); err != nil {
+			return err
+		}
+		switch _, err := os.Lstat(filepath.Join(root, ".git", "shallow")); {
+		case err == nil:
+			shallow = true
+			return nil
+		case !errors.Is(err, os.ErrNotExist):
 			return err
 		}
 		refs, err := runGitEnv(ctx, root, "for-each-ref", "--format=%(objectname)")
@@ -266,6 +278,9 @@ func HostGitCheckoutBase(ctx context.Context, dag *dagql.Server, hostPath, state
 	}
 	if err != nil {
 		return base, nil, nil, fmt.Errorf("read git checkout base refs: %w", err)
+	}
+	if shallow {
+		return dagql.ObjectResult[*Directory]{}, nil, nil, nil
 	}
 	slices.Sort(haves)
 	return base, snapshot, slices.Compact(haves), nil
@@ -498,6 +513,14 @@ func reconstructGitDir(ctx context.Context, root string, pack *engineutil.GitChe
 		// HEAD is also advertised by PackCheckout and can be the only ref in
 		// a detached checkout, such as a materialized Workspace.git.directory.
 		// Fetch it explicitly so its objects exist before restoring HEAD below.
+		// The history of a shallow clone is cut where its shallow file says,
+		// written first so that the fetch checks it only down to there.
+		if len(pack.Shallow) > 0 {
+			shallow := strings.Join(pack.Shallow, "\n") + "\n"
+			if err := os.WriteFile(filepath.Join(root, ".git", "shallow"), []byte(shallow), 0o644); err != nil {
+				return fmt.Errorf("write shallow boundary: %w", err)
+			}
+		}
 		if err := fetchGitBundleRefspecs(ctx, root, pack.BundlePath, []string{"+refs/*:refs/*", "HEAD"}); err != nil {
 			return fmt.Errorf("fetch checkout pack: %w", err)
 		}

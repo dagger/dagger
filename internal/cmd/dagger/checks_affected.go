@@ -1077,7 +1077,7 @@ func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange
 	}
 	empty, err := uncommitted.IsEmpty(ctx)
 	if err != nil {
-		return nil, gitReadError("--"+uncommittedFlag, err, shallowCheckout(ctx, ws))
+		return nil, gitReadError("--"+uncommittedFlag, err)
 	}
 	if empty {
 		return &affectedChange{mode: affectedUncommitted, nothing: "No uncommitted changes."}, nil
@@ -1088,7 +1088,7 @@ func uncommittedChange(ctx context.Context, ws *core.Workspace) (*affectedChange
 	}
 	files, err := changesetPaths(ctx, uncommitted)
 	if err != nil {
-		return nil, gitReadError("--"+uncommittedFlag, err, shallowCheckout(ctx, ws))
+		return nil, gitReadError("--"+uncommittedFlag, err)
 	}
 	// The edited side is the repository's own workspace: head with the
 	// uncommitted changes, whose config and lock file are those of the tree the
@@ -1149,13 +1149,13 @@ func sinceChange(ctx context.Context, ws *core.Workspace, rev string) (*affected
 	committed := head.TargetCommit().Changes(core.GitCommitChangesOpts{Against: baseCommit})
 	files, err := changesetPaths(ctx, committed)
 	if err != nil {
-		return nil, gitReadError(flag, err, shallowCheckout(ctx, ws))
+		return nil, gitReadError(flag, err)
 	}
 	if local {
 		// A workspace given by a URL has no edits.
 		more, err := changesetPaths(ctx, repo.Uncommitted())
 		if err != nil {
-			return nil, gitReadError(flag, err, shallowCheckout(ctx, ws))
+			return nil, gitReadError(flag, err)
 		}
 		files = unionSorted(files, more)
 	}
@@ -1334,17 +1334,6 @@ func isShallowClone(ctx context.Context, dir string) bool {
 	return err == nil && shallow == "true"
 }
 
-// shallowCheckout reports whether the workspace is a checkout on this host
-// whose Git history is cut short.
-func shallowCheckout(ctx context.Context, ws *core.Workspace) bool {
-	address, err := ws.Address(ctx)
-	if err != nil {
-		return false
-	}
-	root, local := localWorkspaceRoot(address)
-	return local && isShallowClone(ctx, root)
-}
-
 // rejectChangedSubmodule refuses a checkout with a submodule that has changed.
 // The engine does not see the changes inside a submodule: it reads the
 // checkout without them, and says that nothing changed. So the host's Git is
@@ -1400,15 +1389,11 @@ func changedSubmodulePaths(status string) []string {
 }
 
 // gitReadError says in a sentence why the changes of a checkout cannot be
-// read. The engine packs a checkout without the boundary of a shallow clone, so
-// it cannot read the changes of one.
-func gitReadError(flag string, err error, shallow bool) error {
+// read.
+func gitReadError(flag string, err error) error {
 	msg := firstLine(err.Error())
-	switch {
-	case strings.Contains(msg, "not in a git repository"):
+	if strings.Contains(msg, "not in a git repository") {
 		return fmt.Errorf("%s needs a Git repository: %s", flag, msg)
-	case shallow:
-		return fmt.Errorf("%s cannot read the changes: this is a shallow clone; run `git fetch --unshallow`, or name paths with --%s", flag, changedFlag)
 	}
 	return fmt.Errorf("%s cannot read the changes of this checkout: %s", flag, msg)
 }

@@ -168,3 +168,45 @@ func TestReconstructGitDirIncrementalMatchesFull(t *testing.T) {
 	commit("c.txt", "three")
 	step("detached", base)
 }
+
+// TestReconstructGitDirShallow checks that the pack of a shallow clone
+// reconstructs a repository whose history is cut where the clone's is.
+func TestReconstructGitDirShallow(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1", "HOME="+home,
+			"GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@a", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@a")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	full := t.TempDir()
+	git(full, "init", "-q", "-b", "main")
+	for _, name := range []string{"a.txt", "b.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(full, name), []byte(name), 0o644))
+		git(full, "add", name)
+		git(full, "commit", "-qm", name)
+	}
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	git(full, "clone", "-q", "--depth", "1", "file://"+full, shallow)
+	head := git(shallow, "rev-parse", "HEAD")
+
+	pack := &engineutil.GitCheckoutPack{
+		HeadSHA:           head,
+		HeadRef:           "refs/heads/main",
+		HasRemoteMetadata: true,
+		Shallow:           []string{head},
+		BundlePath:        filepath.Join(t.TempDir(), "checkout.bundle"),
+	}
+	git(shallow, "bundle", "create", "-q", pack.BundlePath, "--branches", "--tags", "HEAD")
+	dir := t.TempDir()
+	require.NoError(t, reconstructGitDir(ctx, dir, pack, ""))
+	git(dir, "fsck", "--connectivity-only", "--no-dangling")
+	require.Equal(t, "true", git(dir, "rev-parse", "--is-shallow-repository"))
+	require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
+	require.Equal(t, git(shallow, "ls-tree", "-r", "HEAD"), git(dir, "ls-tree", "-r", "HEAD"))
+}

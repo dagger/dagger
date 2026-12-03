@@ -205,7 +205,7 @@ A check that cannot be compared is selected too, with the reason. The command ne
 
 A workspace selected by a Git ref works the same way. `--since` finds the merge base in that repository, so the repository has to hold the history back to it.
 
-`--uncommitted` and `--since` cannot read the changes of a shallow clone, which is what many CI systems check out by default. They fail and say to run `git fetch --unshallow`. `--changed` reads no Git and works in a shallow clone.
+`--uncommitted` and `--since` work in a shallow clone, which is what many CI systems check out by default. `--since` needs the merge base to be in the history the clone holds: a clone of depth 2 holds the parent of its commit, so `--since=HEAD~1` works there. When the clone does not reach the merge base, the command fails and says to fetch more history, with `git fetch --unshallow`.
 
 `--uncommitted` and `--since` cannot read the changes inside a submodule either. They fail and name the submodule that changed, in a repository that has submodules. Name the paths with `--changed` instead.
 
