@@ -1437,7 +1437,12 @@ func fetchGitCheckout(ctx context.Context, checkoutGit *gitutil.GitCLI, cloneURL
 	// TODO: maybe this should use --no-tags by default, but that's a breaking change :(
 	// also, we currently don't do any special work to ensure that the fetched
 	// tags are consistent with the GitRepository.Remote (oops)
-	args := []string{"fetch", "-u"}
+	//
+	// A source whose history is cut, such as the reconstruction of a shallow
+	// clone, cuts the checkout's at the same commits. Without --update-shallow
+	// git fetches the objects but refuses the ref, and the checkout has
+	// commits whose parents it lacks.
+	args := []string{"fetch", "-u", "--update-shallow"}
 	if depth > 0 {
 		args = append(args, fmt.Sprintf("--depth=%d", depth))
 	}
