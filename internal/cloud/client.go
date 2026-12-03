@@ -29,6 +29,9 @@ type Client struct {
 	g  *graphql.Client
 	h  *http.Client
 	ca *auth.Cloud
+	// ts gives the credentials of the requests to Dagger Cloud. Nil without
+	// credentials.
+	ts oauth2.TokenSource
 }
 
 func NewClient(
@@ -73,6 +76,7 @@ func NewClient(
 		g:  graphql.NewClient(u.JoinPath("/query").String(), httpClient),
 		h:  httpClient,
 		ca: cloudAuth,
+		ts: ts,
 	}, nil
 }
 
@@ -191,7 +195,9 @@ type ErrResponse struct {
 	Message string `json:"message"`
 }
 
-func (c *Client) Engine(ctx context.Context, req EngineRequest) (*EngineSpec, error) {
+// newEngineSpec returns the spec that a client sends to request an engine:
+// the request, with the engine version of this CLI and the trace of ctx.
+func newEngineSpec(ctx context.Context, req EngineRequest) (*EngineSpec, error) {
 	// Remote Engine version defaults to the CLI version - this guarantees the best compatibility
 	tag := engine.Tag
 	// Default to `main` when the CLI is a development version
@@ -205,9 +211,67 @@ func (c *Client) Engine(ctx context.Context, req EngineRequest) (*EngineSpec, er
 
 	req.MinimumEngineVersion = engine.MinimumEngineVersion
 	req.TraceID = trace.SpanContextFromContext(ctx).TraceID().String()
-	engineSpec := &EngineSpec{
+	return &EngineSpec{
 		Image:         "registry.dagger.io/engine:" + tag,
 		EngineRequest: req,
+	}, nil
+}
+
+// The handshake of a connection to a Cloud engine endpoint: an HTTP request
+// that the connection then upgrades to a connection to the engine. The
+// upgrade can have the engine ID and the claim ID of the client, for its
+// session metadata. Both are optional: the client does not route with them.
+const (
+	EndpointConnectPath     = "/v1/connect"
+	EndpointUpgradeProtocol = "dagger-engine"
+	EndpointEngineIDHeader  = "X-Dagger-Engine-Id"
+	EndpointClaimIDHeader   = "X-Dagger-Claim-Id"
+)
+
+// EndpointHandshake returns the handshake of a connection to the Cloud
+// engine endpoint at host. It has the engine request and the credentials
+// that Engine sends to Dagger Cloud: the endpoint asks Dagger Cloud where the
+// client goes with them. The body is built once, so all the connections of a
+// client send the same request.
+func (c *Client) EndpointHandshake(ctx context.Context, host string, body []byte) (*http.Request, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+EndpointConnectPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", EndpointUpgradeProtocol)
+	r.Header.Set("Content-Type", "application/json")
+	if c.ca != nil && c.ca.Org != nil && c.ca.Org.ID != "" {
+		r.Header.Set("X-Dagger-Org", c.ca.Org.ID)
+	}
+	if c.ts != nil {
+		token, err := c.ts.Token()
+		if err != nil {
+			return nil, fmt.Errorf("get the credentials of Dagger Cloud: %w", err)
+		}
+		token.SetAuthHeader(r)
+	}
+	return r, nil
+}
+
+// EndpointEngineRequest returns the body of the handshake of a client with a
+// Cloud engine endpoint.
+func EndpointEngineRequest(ctx context.Context, req EngineRequest) ([]byte, error) {
+	engineSpec, err := newEngineSpec(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(engineSpec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to json marshal the EngineSpec: %w", err)
+	}
+	return b, nil
+}
+
+func (c *Client) Engine(ctx context.Context, req EngineRequest) (*EngineSpec, error) {
+	engineSpec, err := newEngineSpec(ctx, req)
+	if err != nil {
+		return nil, err
 	}
 	b, err := json.Marshal(engineSpec)
 	if err != nil {
