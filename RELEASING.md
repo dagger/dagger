@@ -215,6 +215,7 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 - Elixir packages to [🧪 hex.pm/packages/dagger](https://hex.pm/packages/dagger).
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
 - PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags), and [🐘 packagist.org/packages/dagger/clients-core](https://packagist.org/packages/dagger/clients-core) via [github.com/dagger/dagger-php-clients-core](https://github.com/dagger/dagger-php-clients-core/tags).
+- Java libraries to [☕ io.dagger:dagger-java-sdk](https://central.sonatype.com/artifact/io.dagger/dagger-java-sdk) and [☕ io.dagger:dagger-clients-core](https://central.sonatype.com/artifact/io.dagger/dagger-clients-core), for a version tag only, through the Central Portal.
 - Helm charts to [☸️ registry.dagger.io/dagger-helm](https://github.com/dagger/dagger/pkgs/container/dagger-helm).
 
 For a prerelease (a version with a suffix, such as `v1.0.0-beta.N`), the
@@ -244,12 +245,19 @@ W="github.com/dagger/dagger@$ENGINE_VERSION"
 
 dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
 dagger -W "$W" call php-client release --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
+dagger -W "$W" call java-client release --source-tag "$ENGINE_VERSION" --token env://MAVEN_CENTRAL_TOKEN --signing-key env://MAVEN_SIGNING_KEY --signing-passphrase env://MAVEN_SIGNING_PASSPHRASE
 dagger -W "$W" call python-client release --source-tag "$ENGINE_VERSION" --pypi-token env://PYPI_TOKEN --pypi-clients-core-token env://PYPI_CLIENTS_CORE_TOKEN
 dagger -W "$W" call typescript-client release --source-tag "$ENGINE_VERSION" --npm-token env://NPM_TOKEN
 dagger -W "$W" call elixir-client publish --tag "$ENGINE_VERSION" --hex-api-key env://HEX_API_KEY
 dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TOKEN"
 ```
 
+- Publish the Java libraries again only when
+  `https://repo1.maven.org/maven2/io/dagger/dagger-clients-core/<version>/`
+  does not exist an hour after the tag push. Maven Central lists a version some
+  minutes after the report checks `☕ Java SDK`, and the Central Portal refuses
+  a version it already has. A Publish run that never started, or whose report
+  has no `☕ Java SDK` line, published no Java library.
 - Pass `--callback` to the Go SDK: from the CLI, its default resolves against
   the workspace root instead of the module's directory.
 - Call the Rust SDK through `dagger -c`: `dagger call` rejects it, because its

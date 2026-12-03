@@ -90,37 +90,108 @@ type JavaClientDev {
   }
 
   """
-  Check that releasing works, without actually releasing
+  The libraries a release publishes, built by dagger/java-sdk:
+  dagger-java-sdk, the SDK library, and dagger-clients-core, the core client
+  generated from this workspace's API, as a Maven repository tree
   """
-  releaseDryRun(
+  libraries(
     """
-    Git tag to fake-release
+    The version of the libraries, without a leading "v"
     """
-    sourceTag: String! = "HEAD",
-  ): Void @check {
-    let version = sourceTag.trimPrefix(sourcePath + "/v")
-    devContainer
-      .withExec(["mvn", "versions:set", "-DnewVersion=" + version])
-      .withExec(["mvn", "clean", "deploy", "-Prelease", "-Dmaven.deploy.skip=true"])
-      .withExec(["find", ".", "-name", "*.jar"])
-      .sync
-
-    null
+    version: String!,
+  ): Directory! {
+    javaSdk.libraries.dist(version, daggerEngine(ws: self.ws).introspectionJson)
   }
 
   """
-  Publish the Java SDK
+  Check that the libraries a release publishes build and compile alone
+  """
+  releaseDryRun: Void @check {
+    javaSdk.libraries.check(libraries("1.0.0-beta.99"))
+  }
 
-  Java release not yet available, call dry run release
+  """
+  Publish the libraries to Maven Central through the Central Portal, as one
+  bundle published once it validates, and wait until it is published
   """
   release(
     """
     Source git tag to release
     """
     sourceTag: String!,
+    """
+    Central Portal user token, as <username>:<password>
+    """
+    token: Secret!,
+    """
+    ASCII-armored private key that signs every file
+    """
+    signingKey: Secret!,
+    """
+    Passphrase of the signing key
+    """
+    signingPassphrase: Secret!,
+    """
+    Central Portal base URL
+    """
+    url: String! = "https://central.sonatype.com",
   ): Void {
-    releaseDryRun(sourceTag)
+    let version = sourceTag.trimPrefix("v")
+    container
+      .from("alpine:3.23")
+      .withExec(["apk", "add", "--no-cache", "curl", "gnupg", "jq", "zip"])
+      .withDirectory("/bundle", libraries(version))
+      .withSecretVariable("CENTRAL_TOKEN", token)
+      .withSecretVariable("SIGNING_KEY", signingKey)
+      .withSecretVariable("SIGNING_PASSPHRASE", signingPassphrase)
+      .withEnvVariable("CENTRAL_URL", url)
+      .withEnvVariable("VERSION", version)
+      .withNewFile("/publish.sh", publishScript)
+      .withExec(["sh", "/publish.sh"])
+      .sync
+    null
   }
+
+  """
+  Sign, checksum and zip /bundle, upload it, and wait for its final state.
+  CI passes a secret that does not exist as an empty one, so each is checked
+  before anything is uploaded. Maven Central lists a version some minutes
+  after the Portal publishes it, so a release run again in that window
+  uploads again, and the Portal refuses the version it already has.
+  """
+  let publishScript: String! = """
+set -eu
+: "${CENTRAL_TOKEN:?the Central Portal token is empty}"
+: "${SIGNING_KEY:?the signing key is empty}"
+: "${SIGNING_PASSPHRASE:?the signing passphrase is empty}"
+export GNUPGHOME="$(mktemp -d)"
+trap 'rm -rf "$GNUPGHOME" /auth' EXIT
+printf '%s\n' "$SIGNING_KEY" | gpg --batch --quiet --import
+cd /bundle
+for f in $(find . -type f); do
+  printf '%s' "$SIGNING_PASSPHRASE" | gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$f"
+  md5sum "$f" | cut -d' ' -f1 > "$f.md5"
+  sha1sum "$f" | cut -d' ' -f1 > "$f.sha1"
+done
+zip -qr /bundle.zip .
+printf 'Authorization: Bearer %s\n' "$(printf '%s' "$CENTRAL_TOKEN" | base64 | tr -d '\n')" > /auth
+id="$(curl -sS --fail-with-body -H @/auth -F "bundle=@/bundle.zip;type=application/octet-stream" "$CENTRAL_URL/api/v1/publisher/upload?publishingType=AUTOMATIC&name=dagger-java-$VERSION")"
+echo "uploaded deployment $id"
+for _ in $(seq 360); do
+  status="$(curl -sS --fail-with-body --retry 3 --retry-all-errors -X POST -H @/auth "$CENTRAL_URL/api/v1/publisher/status?id=$id")"
+  state="$(printf '%s' "$status" | jq -r .deploymentState)"
+  case "$state" in
+    PUBLISHED) echo "deployment $id published"; exit 0 ;;
+    FAILED)
+      echo "deployment $id failed: $status" >&2
+      echo "if it says io.dagger $VERSION already exists, an earlier run published it: Maven Central lists a version some minutes after it is published" >&2
+      exit 1 ;;
+  esac
+  sleep 10
+done
+echo "deployment $id still $state after an hour: see $CENTRAL_URL/publishing/deployments" >&2
+exit 1
+"""
 
   """
   Check dependencies in the Java SDK
