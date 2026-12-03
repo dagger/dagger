@@ -501,15 +501,9 @@ func (a *Artifacts) SetCollectionRoots(entries []*Artifact) {
 
 type artifactViewDiscoveryKey struct{}
 type artifactViewDiscovery struct {
-	mu        sync.Mutex
-	rules     []artifactViewRule
-	sources   []*artifactViewSource
-	originals map[string]artifactCollectionSnapshot
-}
-
-type artifactCollectionSnapshot struct {
-	source *artifactViewSource
-	keys   []string
+	mu      sync.Mutex
+	rules   []artifactViewRule
+	sources []*artifactViewSource
 }
 
 // A source can supply both a selected value and the base needed to construct
@@ -524,48 +518,10 @@ type artifactViewSource struct {
 	required map[string][]string
 }
 
-func artifactCollectionIdentity(receiver *Artifact) (string, error) {
-	path := *receiver
-	path.Path = receiver.Node.Path()
-	path.DimensionKeys = nil
-	for node := receiver.Node; node != nil; node = node.Parent {
-		if node.CollectionDimension != nil && node.CollectionKey != nil {
-			path.DimensionKeys = append(path.DimensionKeys, &ArtifactDimensionKey{Dimension: node.CollectionDimension.Identifier, Key: *node.CollectionKey})
-		}
-	}
-	return path.identity()
-}
-
-func (d *artifactViewDiscovery) validate(receiver *Artifact, keys []collectionKey) error {
-	identity, err := artifactCollectionIdentity(receiver)
-	if err != nil {
-		return err
-	}
-	original, ok := d.originals[identity]
-	if !ok {
-		return fmt.Errorf("collection filtering introduced a new path at %s", receiver.Node.PathString())
-	}
-	expected := original.keys
-	if len(original.source.selected) > 0 {
-		selected := artifactViewSelectionKeys(original.source.selected)
-		expected = slices.DeleteFunc(slices.Clone(original.keys), func(key string) bool {
-			return !slices.Contains(selected, key)
-		})
-	}
-	actual := make([]string, len(keys))
-	for i, key := range keys {
-		actual[i] = key.text
-	}
-	if !slices.Equal(expected, actual) {
-		return fmt.Errorf("collection filtering changed retained child keys at %s: expected %q, got %q", receiver.Node.PathString(), expected, actual)
-	}
-	return nil
-}
-
 // record selects the keys of node's collection value by their coordinates on
 // node's route. One value can be on several routes of one rule: it keeps the
 // keys that any of them selects. Different rules for one value intersect.
-func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, result dagql.AnyObjectResult, node *ModTreeNode, keys []collectionKey) error {
+func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObjectResult, node *ModTreeNode, keys []collectionKey) error {
 	var selected []string
 	var dimension string
 	filtered := false
@@ -610,14 +566,6 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 			result, sourceRecipe = base, baseRecipe
 		}
 	}
-	identity, err := artifactCollectionIdentity(receiver)
-	if err != nil {
-		return err
-	}
-	original := artifactCollectionSnapshot{keys: make([]string, len(keys))}
-	for i, key := range keys {
-		original.keys[i] = key.text
-	}
 	// Everything that reads no discovery state is computed before taking the
 	// lock: many receivers record at once, and each holds the lock only for
 	// the bookkeeping below.
@@ -627,14 +575,14 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	original.source, err = d.recordSource(result, sourceRecipe)
+	source, err := d.recordSource(result, sourceRecipe)
 	if err != nil {
 		return err
 	}
 	if filtered {
-		artifactViewAddSelection(original.source.selected, dimension, selected)
-		artifactViewAddSelection(original.source.required, dimension, selected)
-		original.source.origins = append(original.source.origins, origin)
+		artifactViewAddSelection(source.selected, dimension, selected)
+		artifactViewAddSelection(source.required, dimension, selected)
+		source.origins = append(source.origins, origin)
 		if base != nil {
 			// Base keys support evaluation; they must not widen the value's selection.
 			dependency, err := d.recordSource(base, baseRecipe)
@@ -644,7 +592,6 @@ func (d *artifactViewDiscovery) record(ctx context.Context, receiver *Artifact, 
 			artifactViewAddSelection(dependency.required, dimension, selected)
 		}
 	}
-	d.originals[identity] = original
 	return nil
 }
 
@@ -732,7 +679,7 @@ func (a *Artifacts) viewDiscovery() (*artifactViewDiscovery, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &artifactViewDiscovery{originals: map[string]artifactCollectionSnapshot{}}
+	d := &artifactViewDiscovery{}
 	for _, filter := range bound.Selector.Dimensions {
 		if filter.Keys == nil || artifact.IsStaticDimension(filter.Dimension) {
 			continue
