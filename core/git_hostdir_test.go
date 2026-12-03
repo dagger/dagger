@@ -170,7 +170,9 @@ func TestReconstructGitDirIncrementalMatchesFull(t *testing.T) {
 }
 
 // TestReconstructGitDirShallow checks that the pack of a shallow clone
-// reconstructs a repository whose history is cut where the clone's is.
+// reconstructs a repository whose history is cut where the clone's is, and
+// that a checkout made from it, as LocalGitRef.Tree makes one, is cut there
+// too.
 func TestReconstructGitDirShallow(t *testing.T) {
 	ctx := t.Context()
 	home := t.TempDir()
@@ -209,4 +211,9 @@ func TestReconstructGitDirShallow(t *testing.T) {
 	require.Equal(t, "true", git(dir, "rev-parse", "--is-shallow-repository"))
 	require.Equal(t, head, git(dir, "rev-parse", "HEAD"))
 	require.Equal(t, git(shallow, "ls-tree", "-r", "HEAD"), git(dir, "ls-tree", "-r", "HEAD"))
+
+	checkout := freshRetainedCheckout(t, dir, &gitutil.Ref{Name: "refs/heads/main", SHA: head})
+	git(checkout, "fsck", "--connectivity-only", "--no-dangling")
+	require.Equal(t, "true", git(checkout, "rev-parse", "--is-shallow-repository"))
+	require.Equal(t, head, git(checkout, "log", "--format=%H"))
 }
