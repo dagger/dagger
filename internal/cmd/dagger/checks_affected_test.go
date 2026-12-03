@@ -177,17 +177,8 @@ func TestGitReadError(t *testing.T) {
 		{"workspace is not in a git repository", "--uncommitted needs a Git repository: workspace is not in a git repository"},
 		{"something else\nwith details", "--uncommitted cannot read the changes of this checkout: something else"},
 	} {
-		require.EqualError(t, gitReadError("--uncommitted", errString(tc.message), false), tc.want)
+		require.EqualError(t, gitReadError("--uncommitted", errString(tc.message)), tc.want)
 	}
-
-	// Whatever the engine says, a shallow clone is the cause that the reader can
-	// act on, unless the message names another.
-	require.EqualError(t,
-		gitReadError("--since", errString("fetch checkout pack: error: Could not read 08c06781\nmore"), true),
-		"--since cannot read the changes: this is a shallow clone; run `git fetch --unshallow`, or name paths with --changed")
-	require.EqualError(t,
-		gitReadError("--uncommitted", errString("workspace is not in a git repository"), true),
-		"--uncommitted needs a Git repository: workspace is not in a git repository")
 }
 
 func TestIsShallowClone(t *testing.T) {
