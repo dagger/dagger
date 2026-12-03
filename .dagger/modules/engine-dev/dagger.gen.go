@@ -881,7 +881,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
 				}
 			}
-			return New(ctx, ws, subnetNumber, clientDockerConfig, vcsCommit, vcsDirty, source), nil
+			return New(ctx, ws, subnetNumber, clientDockerConfig, vcsCommit, vcsDirty, source)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

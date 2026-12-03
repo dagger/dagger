@@ -51,18 +51,22 @@ func New(
 	// holds it. The workspace's when unset.
 	// +optional
 	source *dagger.Directory,
-) *EngineDev {
+) (*EngineDev, error) {
 	if source == nil {
 		source = engineSource(ws)
 	}
+	goSDK, err := goSDK(ctx, ws)
+	if err != nil {
+		return nil, fmt.Errorf("the workspace's go-sdk: %w", err)
+	}
 	return &EngineDev{
-		GoSDK:              goSDK(ctx, ws),
+		GoSDK:              goSDK,
 		VCSCommit:          vcsCommit,
 		VCSDirty:           vcsDirty,
 		Source:             source,
 		SubnetNumber:       subnetNumber,
 		ClientDockerConfig: clientDockerConfig,
-	}
+	}, nil
 }
 
 // engineSource is the engine's source in ws. docs-dev's References copies this
@@ -102,20 +106,30 @@ func engineSource(ws *dagger.Workspace) *dagger.Directory {
 
 // goSDK is go-sdk's tree at the commit the workspace's module go-sdk pins
 // (dagger.toml): the go-sdk this repository's own Go modules are generated
-// with. Only the Go builds of an image's entries use it, so a workspace it
-// can't be read from, such as a tree older than the module, gives nil and
-// fails only those.
-func goSDK(ctx context.Context, ws *dagger.Workspace) *dagger.Directory {
-	source, err := ws.Module("go-sdk").Source(ctx)
-	if err == nil {
-		var dir *dagger.Directory
-		dir, err = core.NewModuleSource(source).ContextDirectory().Sync(ctx)
-		if err == nil {
-			return dir
-		}
+// with. Only the Go builds of an image's entries use it, so a workspace without
+// the module, such as a tree older than it, gives nil and fails only those. A
+// module that can't be read is an error: the engine-dev made of a nil would be
+// cached, and fail them after it can be read again.
+func goSDK(ctx context.Context, ws *dagger.Workspace) (*dagger.Directory, error) {
+	modules, err := ws.Modules(ctx)
+	if err != nil {
+		return nil, err
 	}
-	fmt.Printf("no go-sdk to make Go image entries with: the workspace's go-sdk: %v\n", err)
-	return nil
+	for _, module := range modules {
+		name, err := module.Name(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if name != "go-sdk" {
+			continue
+		}
+		source, err := module.Source(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return core.NewModuleSource(source).ContextDirectory().Sync(ctx)
+	}
+	return nil, nil
 }
 
 // builder builds the engine's source for version, stamped with dev's commit.
@@ -373,7 +387,7 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *build.Builder, c
 		return nil, nil, err
 	}
 	if dev.GoSDK == nil {
-		return nil, nil, errors.New("the workspace's go-sdk, which the Go image entries are made with, could not be read")
+		return nil, nil, errors.New("the workspace has no module go-sdk, which the Go image entries are made with")
 	}
 	goSDKVersions, err := build.ReadGoSDKVersions(ctx, dev.GoSDK)
 	if err != nil {
