@@ -157,6 +157,7 @@ func (r *Release) Publish( //nolint:gocyclo
 	mavenSigningPassphrase *dagger.Secret, // +optional
 	mavenCentralURL string, // +optional
 	mavenRepositoryURL string, // +optional
+	mavenSnapshotsURL string, // +optional
 
 	awsAccessKeyID *dagger.Secret, // +optional
 	awsSecretAccessKey *dagger.Secret, // +optional
@@ -287,6 +288,10 @@ func (r *Release) Publish( //nolint:gocyclo
 	// a checkout without the remote's branches and tags. Drop this once the
 	// pinned engine includes that change.
 	sdkSourceRepo := r.Workspace.Git().Head().AsRepository()
+	javaLink := "https://central.sonatype.com/artifact/io.dagger/dagger-clients-core/" + strings.TrimPrefix(version, "v")
+	if version == "" {
+		javaLink = "https://central.sonatype.com/repository/maven-snapshots/io/dagger/dagger-clients-core/maven-metadata.xml"
+	}
 	components := []struct {
 		name    string
 		path    string
@@ -459,8 +464,21 @@ func (r *Release) Publish( //nolint:gocyclo
 		{
 			name: "☕ Java SDK",
 			path: "sdk/java/",
-			link: "https://central.sonatype.com/artifact/io.dagger/dagger-clients-core/" + strings.TrimPrefix(version, "v"),
+			link: javaLink,
+			dev:  true,
 			release: func(ctx context.Context) error {
+				if version == "" {
+					if mavenCentralToken == nil {
+						return errors.New("the Java SDK snapshot needs --maven-central-token")
+					}
+					target, err := r.targetVersion(ctx)
+					if err != nil {
+						return err
+					}
+					return javaclientdev.New(r.Workspace).Snapshot(ctx, target, mavenCentralToken, javaclientdev.JavaClientDevSnapshotOpts{
+						URL: mavenSnapshotsURL,
+					})
+				}
 				if mavenCentralToken == nil || mavenSigningKey == nil || mavenSigningPassphrase == nil {
 					return errors.New("the Java SDK needs --maven-central-token, --maven-signing-key and --maven-signing-passphrase")
 				}
@@ -472,6 +490,9 @@ func (r *Release) Publish( //nolint:gocyclo
 				return checkError(ctx, javaclientdev.New(r.Workspace).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
+				if version == "" {
+					return false, nil
+				}
 				for _, artifact := range []string{"dagger-java-sdk", "dagger-clients-core"} {
 					ok, err := registryHasVersion(ctx, mavenPomURL(mavenRepositoryURL, artifact, strings.TrimPrefix(version, "v")))
 					if !ok || err != nil {

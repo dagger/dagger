@@ -150,10 +150,16 @@ func (r *Release) PublishWithMockEndpoints(
 	if err := requireContains(initialOut, "- [x] 🐘 PHP SDK", "initial main publish should publish the PHP SDK"); err != nil {
 		return err
 	}
+	if err := requireContains(initialOut, "- [x] ☕ Java SDK", "initial main publish should publish the Java SDK snapshot"); err != nil {
+		return err
+	}
 	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
 		return err
 	}
 	if err := env.assertInitialCLIReleaseOutputs(ctx); err != nil {
+		return err
+	}
+	if err := env.assertMavenSnapshots(ctx); err != nil {
 		return err
 	}
 
@@ -678,6 +684,7 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --maven-signing-passphrase=env://MAVEN_SIGNING_PASSPHRASE \
   --maven-central-url "http://mock:8080/central" \
   --maven-repository-url "http://mock:8080/maven2" \
+  --maven-snapshots-url "http://mock:8080/maven-snapshots/" \
   --helm-registry "registry:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
@@ -1914,6 +1921,49 @@ for name in files:
 	return nil
 }
 
+// assertMavenSnapshots checks that the main publish deployed each Java
+// library's jar, pom, sources and javadoc once, as the -SNAPSHOT of the
+// version main leads to, with the Central Portal token.
+func (env *publishCheckEnv) assertMavenSnapshots(ctx context.Context) error {
+	_, err := core.NewContainer().
+		From("python:3.12-alpine").
+		WithMountedCache("/records", env.mockRecords).
+		WithEnvVariable("VERSION", env.releaseVersion).
+		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
+		WithExec([]string{"python", "-c", `
+import base64, json, os, re
+
+def need(condition, msg):
+    if not condition:
+        raise SystemExit(msg)
+
+version = os.environ["VERSION"]
+snapshot = version + "-SNAPSHOT"
+events = [json.loads(line) for line in open("/records/events.jsonl", encoding="utf-8") if line.strip()]
+uploads = [e for e in events if e.get("kind") == "maven_snapshot_upload"]
+token = "Basic " + base64.b64encode(b"fake-central-user:fake-central-pass").decode()
+need(uploads and all(e["auth_header"] == token for e in uploads), f"the snapshot uploads should all carry the Central Portal token: {uploads}")
+# Maven names a deployed snapshot file with a timestamp and build number in
+# place of SNAPSHOT, and adds checksums and maven-metadata.xml beside it.
+files = sorted(
+    re.sub(re.escape(version) + r"-\d{8}\.\d{6}-\d+", snapshot, e["path"])
+    for e in uploads
+    if not re.search(r"(maven-metadata\.xml|\.md5|\.sha1|\.sha256|\.sha512)$", e["path"])
+)
+want = sorted(
+    f"/maven-snapshots/io/dagger/{artifact}/{snapshot}/{artifact}-{snapshot}{suffix}"
+    for artifact in ("dagger-clients-core", "dagger-java-sdk")
+    for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
+)
+need(files == want, f"the snapshot uploads are {files}, expected {want}")
+`}).
+		Sync(ctx)
+	if err != nil {
+		return fmt.Errorf("check the Maven snapshots: %w", err)
+	}
+	return nil
+}
+
 func (env *publishCheckEnv) mockEvents(ctx context.Context) (string, error) {
 	events, err := core.NewContainer().
 		From("alpine:latest").
@@ -2839,11 +2889,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_etf(self, status, data, headers=None):
         self.send_bytes(status, etf_body(data), "application/vnd.hex+erlang", headers)
 
+    # Maven sends credentials only once challenged.
+    def maven_snapshot(self, body):
+        if not auth_header(self):
+            self.send_bytes(401, b"", "text/plain", {"www-authenticate": 'Basic realm="maven-snapshots"'})
+        elif self.command == "PUT":
+            record("maven_snapshot_upload", self, body, {"auth_header": auth_header(self)})
+            self.send_bytes(201, b"", "text/plain")
+        else:
+            self.send_bytes(404, b"", "text/plain")
+
     def do_HEAD(self):
         record("head", self, b"")
         self.send_bytes(200, b"")
 
     def do_GET(self):
+        if self.path.startswith("/maven-snapshots/"):
+            self.maven_snapshot(b"")
+            return
         if self.path.startswith("/netlify/api/v1/sites/docs.dagger.io/deploys"):
             record("netlify_list_deploys", self, b"", {"auth_header": auth_header(self)})
             self.send_json(200, [{"id": "deploy-1"}])
@@ -3152,6 +3215,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.read_body()
+        if self.path.startswith("/maven-snapshots/"):
+            self.maven_snapshot(body)
+            return
         if self.path == "/cargo/api/v1/crates/new":
             record_cargo_publish(self, body)
             return

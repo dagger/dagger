@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "d85eae454f62ac5d168147326fc637f7584e57b9bc12cfd7cafff2ac0728b8c9",
-    "java-client-dev.gen.go": "1ee061a00a48a1b5f324021722a416d207afecdd6854cd7a9076ac39715f793a"
+    "java-client-dev.gen.go": "ad6de296d39849213dd8973ce73b2dc8a7e58b0b1df12485f8acfae6b8063362"
   }
 }

@@ -16,6 +16,7 @@ type JavaClientDev struct { // java-client-dev (../../:0:0)
 	id         *ID
 	name       *string
 	release    *Void
+	snapshot   *Void
 	sourcePath *string
 }
 
@@ -157,6 +158,34 @@ func (r *JavaClientDev) ReleaseDryRun() *Check { // java-client-dev (../../:0:0)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
+}
+
+// JavaClientDevSnapshotOpts contains options for JavaClientDev.Snapshot
+type JavaClientDevSnapshotOpts struct {
+	//
+	// Maven snapshot repository URL
+	//
+	URL string // java-client-dev (../../:0:0)
+}
+
+// Deploy the libraries as <version>-SNAPSHOT to a Maven snapshot repository,
+// which replaces the previous snapshot of that version
+func (r *JavaClientDev) Snapshot(ctx context.Context, version string, token *Secret, opts ...JavaClientDevSnapshotOpts) error { // java-client-dev (../../:0:0)
+	assertNotNil("token", token)
+	if r.snapshot != nil {
+		return nil
+	}
+	q := r.query.Select("snapshot")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `url` optional argument
+		if !querybuilder.IsZeroValue(opts[i].URL) {
+			q = q.Arg("url", opts[i].URL)
+		}
+	}
+	q = q.Arg("version", version)
+	q = q.Arg("token", token)
+
+	return q.Execute(ctx)
 }
 
 func (r *JavaClientDev) Source() *Directory { // java-client-dev (../../:0:0)

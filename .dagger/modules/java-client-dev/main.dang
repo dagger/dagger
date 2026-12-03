@@ -194,6 +194,57 @@ exit 1
 """
 
   """
+  Deploy the libraries as <version>-SNAPSHOT to a Maven snapshot repository,
+  which replaces the previous snapshot of that version
+  """
+  snapshot(
+    """
+    The release the snapshot leads to, without a leading "v"
+    """
+    version: String!,
+    """
+    Central Portal user token, as <username>:<password>
+    """
+    token: Secret!,
+    """
+    Maven snapshot repository URL
+    """
+    url: String! = "https://central.sonatype.com/repository/maven-snapshots/",
+  ): Void @cache(policy: FunctionCachePolicy.PerSession) {
+    let snapshot = version + "-SNAPSHOT"
+    mavenImage
+      .withDirectory("/dist", libraries(snapshot))
+      .withSecretVariable("CENTRAL_TOKEN", token)
+      .withEnvVariable("REPOSITORY_URL", url)
+      .withEnvVariable("VERSION", snapshot)
+      .withNewFile("/deploy.sh", deployScript)
+      .withExec(["sh", "/deploy.sh"])
+      .sync
+    null
+  }
+
+  """
+  Deploy each library in /dist with its sources and javadoc. Snapshots need
+  no signature, only the token, which Maven reads from the environment.
+  """
+  let deployScript: String! = """
+set -eu
+: "${CENTRAL_TOKEN:?the Central Portal token is empty}"
+export CENTRAL_USERNAME="${CENTRAL_TOKEN%%:*}" CENTRAL_PASSWORD="${CENTRAL_TOKEN#*:}"
+cat > /settings.xml <<'EOF'
+<settings><servers><server><id>snapshots</id><username>${env.CENTRAL_USERNAME}</username><password>${env.CENTRAL_PASSWORD}</password></server></servers></settings>
+EOF
+cd /dist/io/dagger
+for a in dagger-java-sdk dagger-clients-core; do
+  f="$a/$VERSION/$a-$VERSION"
+  mvn --batch-mode --no-transfer-progress --settings /settings.xml \
+    org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
+    -DrepositoryId=snapshots -Durl="$REPOSITORY_URL" \
+    -Dfile="$f.jar" -DpomFile="$f.pom" -Dsources="$f-sources.jar" -Djavadoc="$f-javadoc.jar"
+done
+"""
+
+  """
   Check dependencies in the Java SDK
   """
   checkDeps: Void {

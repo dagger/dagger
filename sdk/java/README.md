@@ -134,15 +134,30 @@ The javadoc are built in `./dagger-java-sdk/target/apidocs/index.html`
 
 ## Usage
 
-in your project's `pom.xml` add the dependency
+in your project's `pom.xml` add the dependency and the snapshot repository below it
 
 ```xml
 
 <dependency>
   <groupId>io.dagger</groupId>
   <artifactId>dagger-java-sdk</artifactId>
-  <version>0.6.2-SNAPSHOT</version>
+  <version>1.0.0-beta.32-SNAPSHOT</version>
 </dependency>
+```
+
+Each push to `main` publishes the libraries as a `-SNAPSHOT` of the next
+release, such as `1.0.0-beta.32-SNAPSHOT`. To use one, add the snapshot
+repository:
+
+```xml
+<repositories>
+  <repository>
+    <id>central-snapshots</id>
+    <url>https://central.sonatype.com/repository/maven-snapshots/</url>
+    <releases><enabled>false</enabled></releases>
+    <snapshots><enabled>true</enabled></snapshots>
+  </repository>
+</repositories>
 ```
 
 Here is a code snippet using the Dagger client
