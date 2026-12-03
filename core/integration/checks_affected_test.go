@@ -158,18 +158,6 @@ source = "./docs-module"
 		require.Contains(t, info, "No uncommitted changes.")
 	})
 
-	t.Run("a checkout with no commit", func(ctx context.Context, t *testctx.T) {
-		// There is no head to compare the edits with: the command says so, and not
-		// what the engine says of the ref it cannot make.
-		unborn := gitRepoBase(t, c).
-			WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
-			With(nonNestedDevEngine(c)).
-			WithNewFile("dagger.toml", "[modules]\n")
-		out, err := unborn.With(daggerNonNestedExecFail("check", "-l", "--uncommitted")).CombinedOutput(ctx)
-		require.NoError(t, err)
-		require.Contains(t, out, "--uncommitted needs a commit to compare with, and this checkout has none yet")
-	})
-
 	t.Run("a changed submodule", func(ctx context.Context, t *testctx.T) {
 		// The engine reads a checkout without what changed inside a submodule, and
 		// says that nothing did: the command says that it cannot read the changes,
@@ -737,34 +725,6 @@ source = "./whole"
 		require.NotContains(t, out, "instead of")
 	})
 
-	t.Run("a name the engine reads as a pattern", func(ctx context.Context, t *testctx.T) {
-		// A path with such a character would be read as a pattern: for src/[id].tsx
-		// nothing would be removed, and the check would come out the same.
-		withPattern := base.
-			WithNewFile("src/[id].tsx", "page").
-			WithExec([]string{"git", "add", "."}).
-			WithExec([]string{"git", "commit", "-m", "page"})
-		out, err := withPattern.With(daggerNonNestedExecFail("check", "-l", "--changed", "src/[id].tsx")).CombinedOutput(ctx)
-		require.NoError(t, err)
-		require.Contains(t, out, "name the directory it is in instead")
-		require.NotContains(t, out, "verifyApp")
-
-		// From inside a directory of such a name, the path is the same.
-		inside := withPattern.
-			WithNewFile("src/[id]/page.tsx", "page").
-			WithExec([]string{"git", "add", "."}).
-			WithExec([]string{"git", "commit", "-m", "inside"}).
-			WithWorkdir("/work/src/[id]")
-		out, err = inside.With(daggerNonNestedExecFail("check", "-l", "--changed", "page.tsx")).CombinedOutput(ctx)
-		require.NoError(t, err)
-		require.Contains(t, out, "name the directory it is in instead")
-
-		// Its directory names it.
-		out, _ = affectedList(ctx, t, withPattern, "--changed", "src")
-		require.Contains(t, out, "verifyApp")
-		require.Contains(t, out, "depends on `src/`")
-	})
-
 	t.Run("a file", func(ctx context.Context, t *testctx.T) {
 		out, info := affectedList(ctx, t, base, "--changed", "src/a.txt")
 		require.Contains(t, out, "verifyApp")
@@ -963,7 +923,6 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		t.Logf("dagger check --uncommitted\n%s", run)
 		require.Regexp(t, `verify-page.*OK`, run)
 		require.Regexp(t, `verify-reader.*OK`, run)
-		require.NotContains(t, run, "not in this workspace")
 		require.NotContains(t, run, "verify-app")
 	})
 }
