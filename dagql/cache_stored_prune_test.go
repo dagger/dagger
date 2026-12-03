@@ -72,7 +72,7 @@ func TestPruneDropsValuesOnlyHoldingsKeep(t *testing.T) {
 	for _, number := range []uint64{r, p} {
 		require.Equal(t, storedPruneTestState{registered: true}, storedPruneTestEntryState(cloud, number), "the entry stays for its holding, with no value")
 		cloud.egraphMu.RLock()
-		noValue := storedBundleTestEntry(cloud, number).noValueLocked()
+		noValue := storedBundleTestEntryLocked(cloud, number).noValueLocked()
 		cloud.egraphMu.RUnlock()
 		require.True(t, noValue)
 	}
@@ -225,10 +225,11 @@ func TestPoolEstimateCountsTheStoredRootsClosure(t *testing.T) {
 	_, err := cloud.AttachRemoteHolding(ctx, HolderKey{Cache: "cache-x", Number: 3}, holdingOf("holdings-only"))
 	require.NoError(t, err)
 
+	p := storedPartTestDeps(cloud, r)[0]
 	cloud.egraphMu.RLock()
 	estimate := cloud.poolEstimateLocked()
 	var sizes []int64
-	for _, number := range []uint64{r, storedPartTestDeps(cloud, r)[0]} {
+	for _, number := range []uint64{r, p} {
 		sizes = append(sizes, cloud.resultsByID[sharedResultID(number)].storedRecordBytes)
 	}
 	serviceBytes := cloud.resultsByID[sharedResultID(service)].storedRecordBytes

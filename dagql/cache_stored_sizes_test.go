@@ -749,7 +749,7 @@ func TestStoredLowerPartLeavesTheRootWhatFitsTheLimit(t *testing.T) {
 		limit += sizes[i].Bytes + sizes[i].OutputBytes
 	}
 	cloud.egraphMu.RLock()
-	limit += heldRowSizeLocked(storedBundleTestEntry(cloud, cloudOf(chain[4])))
+	limit += heldRowSizeLocked(storedBundleTestEntryLocked(cloud, cloudOf(chain[4])))
 	cloud.egraphMu.RUnlock()
 	lower, err := cloud.StoredLowerPart(ctx, cloudOf(root), now, nil, limit)
 	require.NoError(t, err)
@@ -772,7 +772,7 @@ func TestStoredLowerPartLeavesTheRootWhatFitsTheLimit(t *testing.T) {
 		heldTestHold(t, ctx, cloud, "cache-b", uint64(100+i), cloudOf(res), 0)
 	}
 	cloud.egraphMu.RLock()
-	row := heldRowSizeLocked(storedBundleTestEntry(cloud, cloudOf(chain[1])))
+	row := heldRowSizeLocked(storedBundleTestEntryLocked(cloud, cloudOf(chain[1])))
 	cloud.egraphMu.RUnlock()
 	lower, err = cloud.StoredLowerPart(ctx, cloudOf(root), now, held, limit+row)
 	require.NoError(t, err)

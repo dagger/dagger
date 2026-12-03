@@ -172,7 +172,7 @@ func TestASplitsPartsAndItsRootsMergeGiveWhatOneMergeGives(t *testing.T) {
 	require.Empty(t, unlimited.Lower, "within the limit, nothing goes ahead")
 	// R's record names T's held row, and inner's call inner's.
 	cloud.egraphMu.RLock()
-	row := heldRowSizeLocked(storedBundleTestEntry(cloud, test.top)) + heldRowSizeLocked(storedBundleTestEntry(cloud, test.number))
+	row := heldRowSizeLocked(storedBundleTestEntryLocked(cloud, test.top)) + heldRowSizeLocked(storedBundleTestEntryLocked(cloud, test.number))
 	cloud.egraphMu.RUnlock()
 	limit := size(0) + size(3) + unlimited.CallBytes + row
 	lower, err := cloud.StoredLowerPart(ctx, test.root, now, nil, limit)
@@ -251,8 +251,8 @@ func TestASplitRootsMergeSendsTheCallsOfWhatItsPartsReachHeld(t *testing.T) {
 	unlimited, err := cloud.StoredLowerPart(ctx, test.root, now, held, 1<<40)
 	require.NoError(t, err)
 	cloud.egraphMu.RLock()
-	rowTop := heldRowSizeLocked(storedBundleTestEntry(cloud, test.top))
-	rowInner := heldRowSizeLocked(storedBundleTestEntry(cloud, test.number))
+	rowTop := heldRowSizeLocked(storedBundleTestEntryLocked(cloud, test.top))
+	rowInner := heldRowSizeLocked(storedBundleTestEntryLocked(cloud, test.number))
 	cloud.egraphMu.RUnlock()
 	limit := size(0) + size(3) + unlimited.CallBytes + rowTop + rowInner
 	lower, err := cloud.StoredLowerPart(ctx, test.root, now, held, limit)

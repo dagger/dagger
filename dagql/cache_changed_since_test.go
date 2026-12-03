@@ -282,7 +282,7 @@ func TestChangedSinceAStoredBundle(t *testing.T) {
 		ctx, cloud, r, p := storedBundleTestCloud(t, "root")
 		before := changedSinceTestBuild(t, cloud, r)
 		cloud.egraphMu.RLock()
-		recipe := storedBundleTestEntry(cloud, r).recipeKeys[0]
+		recipe := storedBundleTestEntryLocked(cloud, r).recipeKeys[0]
 		cloud.egraphMu.RUnlock()
 		key := HolderKey{Cache: "cache-b", Number: 7}
 		_, err := cloud.AttachRemoteHolding(ctx, key, RemoteHolding{Recipe: recipe, Request: recipe})
