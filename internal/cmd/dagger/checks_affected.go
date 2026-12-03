@@ -494,6 +494,24 @@ func allAffected(live []liveCheck, reason string) []verdict {
 type sideChecks struct {
 	selection *core.Artifacts
 	items     []keyedCheck
+	// unpicked is, when the selection picks by a collection key, each check at
+	// the paths of the picked ones as the side lists it without the pick: its
+	// handle, by its key.
+	unpicked map[string]string
+}
+
+// toBuild is the check as its object is to be built. A check picked by a
+// collection key is made in a view of the keys picked, which an edit changes
+// whether or not the check reads what was edited. So it is built as the side
+// lists it without the pick, where the side has it so. Older modules run the
+// checks of a collection as one batch, whose key names none of its keys: a
+// batch of the picked ones is built as the batch of all of them, and is
+// affected when any of them is.
+func (s sideChecks) toBuild(item keyedCheck) keyedCheck {
+	if id, ok := s.unpicked[item.key()]; ok {
+		item.ID = id
+	}
+	return item
 }
 
 // checks are the side's checks with their keys.
@@ -521,7 +539,34 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 	if err != nil {
 		return sideChecks{}, err
 	}
-	return sideChecks{selection: selection, items: items}, nil
+	listed := sideChecks{selection: selection, items: items}
+	picked, err := picksItemKeys(ctx, dag, side, cmd, args)
+	if err != nil {
+		return sideChecks{}, err
+	}
+	// A selection with no check has no path, and a listing at no path is of the
+	// whole workspace.
+	if !picked || len(items) == 0 {
+		return listed, nil
+	}
+	paths := make([]string, len(items))
+	for i, item := range items {
+		paths[i] = strings.Join(item.Path, "/")
+	}
+	slices.Sort(paths)
+	whole, err := commandArtifactsAt(ctx, dag, side, cmd, nil, slices.Compact(paths), false)
+	if err != nil {
+		return sideChecks{}, err
+	}
+	unpicked, err := readCheckKeys(ctx, dag, whole.FilterTypes([]string{"Check"}))
+	if err != nil {
+		return sideChecks{}, err
+	}
+	listed.unpicked = make(map[string]string, len(unpicked))
+	for _, item := range unpicked {
+		listed.unpicked[item.key()] = item.ID
+	}
+	return listed, nil
 }
 
 // buildSide plans the checks of a side: it builds the object of each. No check
@@ -539,7 +584,9 @@ func buildSide(ctx context.Context, dag *dagger.Client, side sideChecks, limit *
 		}
 		group.Go(func() error {
 			defer limit.Release(1)
-			value := checkValueOf(ctx, dag, item, askReads)
+			value := checkValueOf(ctx, dag, side.toBuild(item), askReads)
+			// The engine is asked of the check as the side selected it.
+			value.Item = item.ID
 			mu.Lock()
 			plan[item.key()] = value
 			mu.Unlock()
