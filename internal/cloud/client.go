@@ -218,7 +218,9 @@ func newEngineSpec(ctx context.Context, req EngineRequest) (*EngineSpec, error) 
 }
 
 // The handshake of a connection to a Cloud engine endpoint: an HTTP request
-// that the connection then upgrades to a connection to the engine.
+// that the connection then upgrades to a connection to the engine. The
+// upgrade can have the engine ID and the claim ID of the client, for its
+// session metadata. Both are optional: the client does not route with them.
 const (
 	EndpointConnectPath     = "/v1/connect"
 	EndpointUpgradeProtocol = "dagger-engine"

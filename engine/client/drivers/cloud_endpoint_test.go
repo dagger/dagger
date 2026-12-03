@@ -228,32 +228,42 @@ func TestARefusalOfALaterConnectionFailsItsFirstRead(t *testing.T) {
 	require.ErrorContains(t, err, "the token expired")
 }
 
-// All the connections of a session go to one engine. When the endpoint puts a
-// later connection on another engine, such as after the first engine
-// stopped, the connection fails at its first read.
-func TestALaterConnectionToAnotherEngineFailsItsFirstRead(t *testing.T) {
+// The client does not depend on the engine behind the endpoint. With an
+// endpoint that sends no engine ID and no claim ID, a later connection still
+// sends its bytes without a wait for the answer of the endpoint.
+func TestALaterConnectionDoesNotWaitWhenTheEndpointSendsNoIDs(t *testing.T) {
+	const bareUpgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dagger-engine\r\n\r\n"
 	var connections atomic.Int32
 	address, roots, _ := fakeEndpoint(t, func(conn net.Conn, reader *bufio.Reader, _ *http.Request) {
 		if connections.Add(1) > 1 {
-			io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: dagger-engine\r\n"+
-				"X-Dagger-Engine-Id: engine-2\r\nX-Dagger-Claim-Id: claim-2\r\n\r\nengine:")
-			io.Copy(conn, reader)
+			// This endpoint answers a later connection only after the
+			// first bytes of the client.
+			hello := make([]byte, len("hello"))
+			if _, err := io.ReadFull(reader, hello); err != nil {
+				return
+			}
+			io.WriteString(conn, bareUpgrade+"engine:"+string(hello))
 			return
 		}
-		io.WriteString(conn, upgrade)
+		io.WriteString(conn, bareUpgrade)
 		io.Copy(conn, reader)
 	})
 	ec := testConnector(t, address, roots)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	first, err := ec.Connect(context.Background())
+	first, err := ec.Connect(ctx)
 	require.NoError(t, err)
 	defer first.Close()
+	require.Empty(t, ec.EngineID())
+	require.Empty(t, ec.ClaimID())
 
-	later, err := ec.Connect(context.Background())
+	later, err := ec.Connect(ctx)
 	require.NoError(t, err)
 	defer later.Close()
-	_, err = readWithin(t, later, 1)
-	require.ErrorContains(t, err, "from engine engine-1 to engine engine-2")
-	var permanent *PermanentError
-	require.True(t, errors.As(err, &permanent), "%v", err)
+	_, err = io.WriteString(later, "hello")
+	require.NoError(t, err)
+	got, err := readWithin(t, later, len("engine:hello"))
+	require.NoError(t, err, "the later connection waited for the answer of the endpoint")
+	require.Equal(t, "engine:hello", got)
 }

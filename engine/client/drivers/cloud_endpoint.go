@@ -37,9 +37,11 @@ func (e *PermanentError) Unwrap() error { return e.Err }
 // endpointConnector connects a client to its engine through a Cloud engine
 // endpoint (dagger-cloud://<host>), such as the engine gateway of a BYOC
 // fleet. Each connection sends the handshake of the client: its engine
-// request and its credentials. The endpoint asks Dagger Cloud where the
-// client goes, and copies the connection to the engine. There is no other
-// call to Dagger Cloud: the first connection is the request for the engine.
+// request and its credentials. The endpoint decides where the bytes of each
+// connection go, and keeps the connections of a session together: the client
+// does not know, and does not need to know, which engines serve it. There is
+// no other call to Dagger Cloud: the first connection is the request for the
+// engine.
 type endpointConnector struct {
 	client  *cloud.Client
 	host    string
@@ -49,7 +51,13 @@ type endpointConnector struct {
 	// of the system.
 	rootCAs *x509.CertPool
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// accepted is set when the endpoint accepted a connection of the
+	// client.
+	accepted bool
+	// engineID and claimID are the values of the first answer that had
+	// them, for the session metadata and its telemetry. The endpoint can
+	// send neither.
 	engineID string
 	claimID  string
 }
@@ -96,16 +104,15 @@ func (ec *endpointConnector) Connect(ctx context.Context) (_ net.Conn, rerr erro
 	if err := req.Write(conn); err != nil {
 		return nil, fmt.Errorf("send the handshake to the Cloud engine endpoint: %w", err)
 	}
-	if engineID := ec.EngineID(); engineID != "" {
-		// The client has its engine, and the endpoint knows its place. The
-		// connection does not wait for the answer of the endpoint, which
-		// would cost one round trip: the client sends its bytes at once,
-		// and the endpoint gives them to the engine. The first read gets the
-		// answer.
+	if ec.wasAccepted() {
+		// The endpoint accepted the client before. The connection does not
+		// wait for the answer of the endpoint, which would cost one round
+		// trip: the client sends its bytes at once, and the first read gets
+		// the answer.
 		if !stop() {
 			return nil, context.Cause(ctx)
 		}
-		return &upgradingConn{Conn: conn, req: req, engineID: engineID}, nil
+		return &upgradingConn{Conn: conn, req: req}, nil
 	}
 	reader := bufio.NewReader(conn)
 	res, err := http.ReadResponse(reader, req)
@@ -123,10 +130,21 @@ func (ec *endpointConnector) Connect(ctx context.Context) (_ net.Conn, rerr erro
 	}
 
 	ec.mu.Lock()
-	ec.engineID = res.Header.Get(cloud.EndpointEngineIDHeader)
-	ec.claimID = res.Header.Get(cloud.EndpointClaimIDHeader)
+	ec.accepted = true
+	if ec.engineID == "" {
+		ec.engineID = res.Header.Get(cloud.EndpointEngineIDHeader)
+	}
+	if ec.claimID == "" {
+		ec.claimID = res.Header.Get(cloud.EndpointClaimIDHeader)
+	}
 	ec.mu.Unlock()
 	return &bufferedConn{Conn: conn, reader: reader}, nil
+}
+
+func (ec *endpointConnector) wasAccepted() bool {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	return ec.accepted
 }
 
 // endpointError is the error of an answer of the endpoint that is not an
@@ -171,13 +189,10 @@ func (ec *endpointConnector) ConnectTimeout() time.Duration {
 
 // upgradingConn is a connection to the engine that the endpoint did not answer
 // yet. Its first read reads the answer of the endpoint, and fails when the
-// answer is not an upgrade to the engine of the client.
+// answer is not an upgrade.
 type upgradingConn struct {
 	net.Conn
 	req *http.Request
-	// engineID is the engine of the first connection of the client. All
-	// the connections of a session go to one engine.
-	engineID string
 
 	once   sync.Once
 	reader *bufio.Reader
@@ -193,11 +208,6 @@ func (c *upgradingConn) Read(p []byte) (int, error) {
 			c.err = fmt.Errorf("read the answer of the Cloud engine endpoint: %w", err)
 		case res.StatusCode != http.StatusSwitchingProtocols:
 			c.err = endpointError(res)
-		case res.Header.Get(cloud.EndpointEngineIDHeader) != c.engineID:
-			// The engine of the client is gone, and the endpoint placed the
-			// client again. The session cannot continue on another engine.
-			c.err = &PermanentError{Err: fmt.Errorf("the Cloud engine endpoint moved the client from engine %s to engine %s",
-				c.engineID, res.Header.Get(cloud.EndpointEngineIDHeader))}
 		default:
 			c.reader = reader
 		}
