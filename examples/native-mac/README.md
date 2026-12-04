@@ -15,7 +15,7 @@ For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records 
 
 Use the local provider on a Mac whose local accounts you trust. Cua uses a private Unix socket. Its Lume backend also exposes a control port to processes on the host. See the [local provider design](../../docs/design/native-macos.md#72-local-mac-first-use).
 
-On a supported Apple silicon Mac, Dagger can open a Cua guest without a `config.toml`. The first VM start downloads the runtime and image. The pinned Sequoia image requires an 18.4 GB download. Later runs clone the cached disk. Open a guest shell or run a command.
+On a supported Apple silicon Mac, Dagger can open a Cua guest without a `config.toml`. The first VM start downloads the runtime and image. The pinned Sequoia image requires an 19.78 GB (18.42 GiB) download. Later runs clone the cached disk. Open a guest shell or run a command.
 
 ```sh
 dagger -m core api call mac terminal
