@@ -5,12 +5,13 @@ option go_package = "github.com/dagger/dagger/engine/session/mac";
 service Machines {
   rpc Resolve(Requirements) returns (Environment);
   rpc Prepare(Preparation) returns (State);
-  // The stream owns one lease. After the ready response, closing its send
-  // side requests release. The final status reports cleanup.
+  // The stream owns one operation. An affinity holds its guest across operations.
+  // Closing the send side ends the operation. The final status reports cleanup.
   rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
   rpc Connect(stream Bytes) returns (stream Bytes);
-  // Desktop holds an exclusive lease until the client closes its send side.
+  // Desktop holds an exclusive operation until the client closes its send side.
   rpc Desktop(stream DesktopRequest) returns (stream DesktopResponse);
+  rpc ReleaseAffinity(AffinityRequest) returns (AffinityReleased);
 }
 
 message Requirements {
@@ -36,15 +37,22 @@ message LeaseRequest {
   repeated Command replay = 3;
   bool exclusive = 4;
   map<string, string> secrets = 5;
+  string affinity = 6;
 }
-message LeaseResponse { string id = 1; }
+message LeaseResponse {
+  string id = 1;
+  string secret_file = 2;
+}
 message Bytes { bytes data = 1; bool eof = 2; }
 message DesktopRequest {
   string environment = 1;
   string state = 2;
   repeated Command replay = 3;
+  string affinity = 4;
 }
 message DesktopResponse {
   uint32 port = 1;
   string id = 2;
 }
+message AffinityRequest { string affinity = 1; }
+message AffinityReleased {}

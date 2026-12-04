@@ -34,11 +34,11 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 	if m.DesktopPort == 0 {
 		return status.Error(codes.FailedPrecondition, "set desktopPort to the Screen Sharing port in the Mac configuration")
 	}
-	g, err := p.allocate(ctx, req.Environment, req.State, req.Replay, true)
+	ctx, g, release, err := p.acquireGuest(ctx, req.Environment, req.State, req.Replay, true, req.Affinity, guestInteractive)
 	if err != nil {
 		return err
 	}
-	defer func() { rerr = errors.Join(rerr, g.release(ctx)) }()
+	defer func() { rerr = errors.Join(rerr, release()) }()
 	if err := g.openTunnel(ctx, fmt.Sprintf("127.0.0.1:%d", m.DesktopPort)); err != nil {
 		return err
 	}

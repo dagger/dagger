@@ -86,15 +86,25 @@ func TestReservationSharedAndExclusive(t *testing.T) {
 	check("DDDD", "", acquireReservation, sshPoolBusy)
 	check("AAAA", "", releaseReservation, 0)
 	check("AAAA", "", releaseReservation, 0)
+	check("AAAA", "", confirmReservationRelease, sshPoolDraining)
 	check("EEEE", "env-one", acquireReservation, sshPoolBusy)
 	check("DDDD", "", acquireReservation, sshPoolBusy)
 	check("BBBB", "", releaseReservation, 0)
+	check("AAAA", "", confirmReservationRelease, 0)
 	check("DDDD", "", acquireReservation, 0)
 	check("FFFF", "env-one", acquireReservation, sshPoolBusy)
 	check("DDDD", "", releaseReservation, 0)
 	resets, err := os.ReadFile(resetLog)
 	require.NoError(t, err)
 	require.Equal(t, strings.Repeat("reset\n", 4), string(resets))
+}
+
+func TestReservationRejectsLateCancelledClaim(t *testing.T) {
+	dir := t.TempDir()
+	require.Equal(t, 0, runReservationScript(t, dir, "true", "AAAA", "", cancelReservation))
+	require.Equal(t, sshPoolQuarantined, runReservationScript(t, dir, "true", "AAAA", "", acquireReservation))
+	require.Equal(t, 0, runReservationScript(t, dir, "true", "BBBB", "", acquireReservation))
+	require.Equal(t, 0, runReservationScript(t, dir, "true", "BBBB", "", releaseReservation))
 }
 
 func TestReservationQuarantinesFailedReset(t *testing.T) {
