@@ -46,28 +46,30 @@ type machine struct {
 	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
 	Endpoints, Reset                                                  []string
 	AllowSystem, AllowRoot, AllowTerminal                             bool
+	CacheSystemSnapshots                                              bool
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
 }
 
 type Provider struct {
-	root          context.Context
-	cancel        context.CancelFunc
-	host, session string
-	configPath    string
-	config        []machine
-	configErr     error
-	tracer        trace.Tracer
-	mu            sync.Mutex
-	closed        bool
-	active        sync.WaitGroup
-	closeOnce     sync.Once
-	closeErr      error
-	machines      map[string]machine
-	snapshots     map[string]string // stopped VM name to environment
-	preparations  map[string]*preparation
-	connections   map[string]leaseSocket
-	affinities    map[string]*guestAffinity
+	root             context.Context
+	cancel           context.CancelFunc
+	host, session    string
+	configPath       string
+	config           []machine
+	configErr        error
+	tracer           trace.Tracer
+	mu               sync.Mutex
+	closed           bool
+	active           sync.WaitGroup
+	closeOnce        sync.Once
+	closeErr         error
+	collectSnapshots sync.Once
+	machines         map[string]machine
+	snapshots        map[string]snapshotRecord // stopped VM name to environment
+	preparations     map[string]*preparation
+	connections      map[string]leaseSocket
+	affinities       map[string]*guestAffinity
 }
 
 type preparation struct {
@@ -90,7 +92,7 @@ func NewProvider(ctx context.Context, host string) *Provider {
 		root: ctx, cancel: cancel, host: host, session: rand.Text(),
 		configPath: path, config: config, configErr: configErr,
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
-		machines: make(map[string]machine), snapshots: make(map[string]string),
+		machines: make(map[string]machine), snapshots: make(map[string]snapshotRecord),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
 		affinities: make(map[string]*guestAffinity),
 	}
@@ -146,7 +148,10 @@ func (p *Provider) Close() error {
 		for _, id := range affinities {
 			clean(func() error { return p.releaseAffinity(p.root, id) })
 		}
-		for id := range p.snapshots {
+		for id, snapshot := range p.snapshots {
+			if snapshot.Persistent {
+				continue
+			}
 			clean(func() error {
 				if err := (&guest{vm: id}).dispose(p.root); err != nil {
 					return fmt.Errorf("remove Mac snapshot %q: %w", id, err)
@@ -235,7 +240,7 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 			return nil, err
 		}
 		scope, rev := p.session, ""
-		if p.host != "" && m.Revision != "" && m.MacOSBuild != "" && (m.XcodeVersion == "" || m.XcodeBuild != "") {
+		if m.stableRevision(p.host) {
 			scope, rev = p.host, m.Revision
 		}
 		data, err := json.Marshal([]any{scope, m, cluster, installWorker, startWorker})
@@ -266,7 +271,7 @@ func (p *Provider) lookup(environment, state string) (machine, string, error) {
 	if state == "" {
 		return m, m.Image, nil
 	}
-	if p.snapshots[state] != environment {
+	if p.snapshots[state].Environment != environment {
 		return m, "", status.Error(codes.NotFound, "unknown prepared Mac state")
 	}
 	return m, state, nil
@@ -294,6 +299,9 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 	if err != nil {
 		return nil, err
 	}
+	if p.permitsDurablePreparation(m, r) {
+		return p.prepareDurable(ctx, m, parent, r, key)
+	}
 	for {
 		p.mu.Lock()
 		saved, ok := p.preparations[string(key)]
@@ -301,7 +309,10 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 			saved = &preparation{done: make(chan struct{})}
 			p.preparations[string(key)] = saved
 			p.mu.Unlock()
-			saved.id, saved.err = p.capture(ctx, m, parent, r)
+			saved.id, saved.err = p.capture(ctx, m, parent, r, "")
+			if saved.err == nil {
+				p.recordSnapshot(saved.id, r.Environment, false)
+			}
 			p.mu.Lock()
 			if saved.err != nil {
 				delete(p.preparations, string(key))
@@ -338,10 +349,10 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 	}
 }
 
-func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation) (_ string, rerr error) {
+func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation, name string) (_ string, rerr error) {
 	ctx, span := startSpan(ctx, "Capture Mac snapshot")
 	defer endSpan(span, &rerr)
-	g, err := m.boot(ctx, parent)
+	g, err := p.bootFromState(ctx, m, parent, name)
 	if err != nil {
 		return "", err
 	}
@@ -360,9 +371,6 @@ func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Pre
 		return "", err
 	}
 	g.gateway.close()
-	p.mu.Lock()
-	p.snapshots[g.vm] = r.Environment
-	p.mu.Unlock()
 	return g.vm, nil
 }
 
@@ -382,7 +390,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 	}
 	var g *guest
 	if m.Provider == "lume" {
-		g, err = m.boot(ctx, parent)
+		g, err = p.bootFromState(ctx, m, parent, "")
 	} else {
 		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
 	}
@@ -622,12 +630,15 @@ func (g *guest) verify(ctx context.Context) (rerr error) {
 	return nil
 }
 
-func (m machine) boot(ctx context.Context, parent string) (_ *guest, rerr error) {
+func (m machine) boot(ctx context.Context, parent string, name string) (_ *guest, rerr error) {
 	if err := requireStoppedVM(ctx, parent); err != nil {
 		return nil, err
 	}
 	g := newGuest(m)
-	g.vm = "dagger-" + g.id
+	if name == "" {
+		name = "dagger-" + g.id
+	}
+	g.vm = name
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, g.dispose(ctx))

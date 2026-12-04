@@ -161,7 +161,14 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	changed = spec
 	changed.Environment = "darwin-arm64-upgraded"
 	require.NotEqual(t, output, selectAction(second, secondInput, changed))
-	require.EqualValues(t, 3, runs.Load())
+	changed = spec
+	changed.State = "prepared-original"
+	prepared := selectAction(first, firstInput, changed)
+	require.NotEqual(t, output, prepared)
+	require.Equal(t, prepared, selectAction(second, secondInput, changed))
+	changed.State = "prepared-rebuilt"
+	require.NotEqual(t, prepared, selectAction(second, secondInput, changed))
+	require.EqualValues(t, 5, runs.Load())
 
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
@@ -169,7 +176,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	base, _, srv = open()
 	third := client(base, "third")
 	require.Equal(t, output, selectAction(third, workspace(third, srv), spec))
-	require.EqualValues(t, 3, runs.Load())
+	require.EqualValues(t, 5, runs.Load())
 }
 
 func macTestDirectory() *Directory {
