@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export DAGGER_MAC_CAS_MIB="${DAGGER_MAC_CAS_MIB:-4096}"
 mkdir build cache
 for name in runner storage scheduler worker; do
   case "$name" in

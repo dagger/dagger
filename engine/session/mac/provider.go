@@ -46,6 +46,7 @@ type machine struct {
 	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
 	Endpoints, Reset                                                  []string
 	AllowSystem, AllowRoot, AllowTerminal                             bool
+	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
 }
 
@@ -661,6 +662,9 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 	script.WriteString("cat > cluster.libsonnet <<'DAGGER_CLUSTER'\n" + cluster + "\nDAGGER_CLUSTER\n")
 	for name, val := range secrets {
 		script.WriteString("printf '%s\\n' " + quote("export "+name+"="+quote(val)) + " >> secrets\n")
+	}
+	if g.config.CASSizeMiB != 0 {
+		fmt.Fprintf(&script, "export DAGGER_MAC_CAS_MIB=%d\n", g.config.CASSizeMiB)
 	}
 	script.WriteString("export MAC_STATE=" + quote(state) + "\n" + startWorker)
 	if _, err := g.runOnLease(ctx, "/bin/sh -s", strings.NewReader(script.String())); err != nil {
