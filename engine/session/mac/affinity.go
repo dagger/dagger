@@ -109,7 +109,9 @@ func (p *Provider) acquireGuest(ctx context.Context, environment, state string, 
 
 func (a *guestAffinity) matches(environment, state string, replay []*Command) bool {
 	return a.environment == environment && a.state == state && slices.EqualFunc(a.replay, replay, func(x, y *Command) bool {
-		return x.GetRoot() == y.GetRoot() && x.GetCacheKey() == y.GetCacheKey() && slices.Equal(x.GetArgs(), y.GetArgs())
+		return x.GetRoot() == y.GetRoot() && x.GetCacheKey() == y.GetCacheKey() &&
+			x.GetFileDigest() == y.GetFileDigest() && x.GetFileHome() == y.GetFileHome() &&
+			slices.Equal(x.GetArgs(), y.GetArgs())
 	})
 }
 

@@ -181,9 +181,11 @@ func (m *Environment) GetRevision() string {
 }
 
 type Command struct {
-	Args     []string `protobuf:"bytes,1,rep,name=args,proto3" json:"args,omitempty"`
-	Root     bool     `protobuf:"varint,2,opt,name=root,proto3" json:"root,omitempty"`
-	CacheKey string   `protobuf:"bytes,3,opt,name=cache_key,json=cacheKey,proto3" json:"cache_key,omitempty"`
+	Args       []string `protobuf:"bytes,1,rep,name=args,proto3" json:"args,omitempty"`
+	Root       bool     `protobuf:"varint,2,opt,name=root,proto3" json:"root,omitempty"`
+	CacheKey   string   `protobuf:"bytes,3,opt,name=cache_key,json=cacheKey,proto3" json:"cache_key,omitempty"`
+	FileDigest string   `protobuf:"bytes,4,opt,name=file_digest,json=fileDigest,proto3" json:"file_digest,omitempty"`
+	FileHome   bool     `protobuf:"varint,5,opt,name=file_home,json=fileHome,proto3" json:"file_home,omitempty"`
 }
 
 func (m *Command) Reset()      { *m = Command{} }
@@ -239,6 +241,115 @@ func (m *Command) GetCacheKey() string {
 	return ""
 }
 
+func (m *Command) GetFileDigest() string {
+	if m != nil {
+		return m.FileDigest
+	}
+	return ""
+}
+
+func (m *Command) GetFileHome() bool {
+	if m != nil {
+		return m.FileHome
+	}
+	return false
+}
+
+type StageFileRequest struct {
+	// The first message identifies the archive. The rest contain only data.
+	Environment string `protobuf:"bytes,1,opt,name=environment,proto3" json:"environment,omitempty"`
+	Digest      string `protobuf:"bytes,2,opt,name=digest,proto3" json:"digest,omitempty"`
+	Data        []byte `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+}
+
+func (m *StageFileRequest) Reset()      { *m = StageFileRequest{} }
+func (*StageFileRequest) ProtoMessage() {}
+func (*StageFileRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{3}
+}
+func (m *StageFileRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *StageFileRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_StageFileRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *StageFileRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_StageFileRequest.Merge(m, src)
+}
+func (m *StageFileRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *StageFileRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_StageFileRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_StageFileRequest proto.InternalMessageInfo
+
+func (m *StageFileRequest) GetEnvironment() string {
+	if m != nil {
+		return m.Environment
+	}
+	return ""
+}
+
+func (m *StageFileRequest) GetDigest() string {
+	if m != nil {
+		return m.Digest
+	}
+	return ""
+}
+
+func (m *StageFileRequest) GetData() []byte {
+	if m != nil {
+		return m.Data
+	}
+	return nil
+}
+
+type StageFileResponse struct {
+}
+
+func (m *StageFileResponse) Reset()      { *m = StageFileResponse{} }
+func (*StageFileResponse) ProtoMessage() {}
+func (*StageFileResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{4}
+}
+func (m *StageFileResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *StageFileResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_StageFileResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *StageFileResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_StageFileResponse.Merge(m, src)
+}
+func (m *StageFileResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *StageFileResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_StageFileResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_StageFileResponse proto.InternalMessageInfo
+
 type Preparation struct {
 	Environment string   `protobuf:"bytes,1,opt,name=environment,proto3" json:"environment,omitempty"`
 	Parent      string   `protobuf:"bytes,2,opt,name=parent,proto3" json:"parent,omitempty"`
@@ -248,7 +359,7 @@ type Preparation struct {
 func (m *Preparation) Reset()      { *m = Preparation{} }
 func (*Preparation) ProtoMessage() {}
 func (*Preparation) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{3}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{5}
 }
 func (m *Preparation) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -306,7 +417,7 @@ type State struct {
 func (m *State) Reset()      { *m = State{} }
 func (*State) ProtoMessage() {}
 func (*State) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{4}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{6}
 }
 func (m *State) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -361,7 +472,7 @@ type LeaseRequest struct {
 func (m *LeaseRequest) Reset()      { *m = LeaseRequest{} }
 func (*LeaseRequest) ProtoMessage() {}
 func (*LeaseRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{5}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{7}
 }
 func (m *LeaseRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -440,7 +551,7 @@ type LeaseResponse struct {
 func (m *LeaseResponse) Reset()      { *m = LeaseResponse{} }
 func (*LeaseResponse) ProtoMessage() {}
 func (*LeaseResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{6}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{8}
 }
 func (m *LeaseResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -491,7 +602,7 @@ type Bytes struct {
 func (m *Bytes) Reset()      { *m = Bytes{} }
 func (*Bytes) ProtoMessage() {}
 func (*Bytes) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{7}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{9}
 }
 func (m *Bytes) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -544,7 +655,7 @@ type DesktopRequest struct {
 func (m *DesktopRequest) Reset()      { *m = DesktopRequest{} }
 func (*DesktopRequest) ProtoMessage() {}
 func (*DesktopRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{8}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{10}
 }
 func (m *DesktopRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -609,7 +720,7 @@ type DesktopResponse struct {
 func (m *DesktopResponse) Reset()      { *m = DesktopResponse{} }
 func (*DesktopResponse) ProtoMessage() {}
 func (*DesktopResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{9}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{11}
 }
 func (m *DesktopResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -659,7 +770,7 @@ type AffinityRequest struct {
 func (m *AffinityRequest) Reset()      { *m = AffinityRequest{} }
 func (*AffinityRequest) ProtoMessage() {}
 func (*AffinityRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{10}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{12}
 }
 func (m *AffinityRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -701,7 +812,7 @@ type AffinityReleased struct {
 func (m *AffinityReleased) Reset()      { *m = AffinityReleased{} }
 func (*AffinityReleased) ProtoMessage() {}
 func (*AffinityReleased) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{11}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{13}
 }
 func (m *AffinityReleased) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -734,6 +845,8 @@ func init() {
 	proto.RegisterType((*Requirements)(nil), "dagger.mac.Requirements")
 	proto.RegisterType((*Environment)(nil), "dagger.mac.Environment")
 	proto.RegisterType((*Command)(nil), "dagger.mac.Command")
+	proto.RegisterType((*StageFileRequest)(nil), "dagger.mac.StageFileRequest")
+	proto.RegisterType((*StageFileResponse)(nil), "dagger.mac.StageFileResponse")
 	proto.RegisterType((*Preparation)(nil), "dagger.mac.Preparation")
 	proto.RegisterType((*State)(nil), "dagger.mac.State")
 	proto.RegisterType((*LeaseRequest)(nil), "dagger.mac.LeaseRequest")
@@ -749,58 +862,63 @@ func init() {
 func init() { proto.RegisterFile("mac.proto", fileDescriptor_6e48e4416ef3ea5f) }
 
 var fileDescriptor_6e48e4416ef3ea5f = []byte{
-	// 810 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x55, 0xcd, 0x8e, 0x1b, 0x45,
-	0x10, 0x76, 0xdb, 0xeb, 0xb5, 0x5d, 0xf6, 0x66, 0x43, 0x83, 0xc0, 0x4c, 0xa2, 0xc9, 0x6a, 0x10,
-	0x52, 0xa4, 0x68, 0xbd, 0x28, 0x51, 0x04, 0x8a, 0x90, 0x48, 0x36, 0x24, 0x17, 0x02, 0x42, 0x13,
-	0x89, 0x03, 0x97, 0x55, 0xef, 0x4c, 0xd9, 0x1e, 0x65, 0x66, 0x7a, 0xe8, 0x6e, 0x8f, 0xe2, 0x1b,
-	0x07, 0x1e, 0x00, 0xde, 0x02, 0xc1, 0x8b, 0x70, 0x63, 0x8f, 0x39, 0xb2, 0xde, 0x0b, 0xc7, 0x3c,
-	0x02, 0xea, 0x9f, 0xb1, 0xdb, 0xd9, 0x45, 0x42, 0x1c, 0x72, 0x72, 0x57, 0xd5, 0xd7, 0x55, 0x5f,
-	0x7f, 0x5f, 0x4f, 0x1b, 0x06, 0x05, 0x4b, 0x26, 0x95, 0xe0, 0x8a, 0x53, 0x48, 0xd9, 0x6c, 0x86,
-	0x62, 0x52, 0xb0, 0x24, 0xfa, 0x89, 0xc0, 0x28, 0xc6, 0x1f, 0x16, 0x99, 0xc0, 0x02, 0x4b, 0x25,
-	0x29, 0x85, 0x1d, 0x26, 0x92, 0xf9, 0x98, 0x1c, 0x90, 0xdb, 0x83, 0xd8, 0xac, 0xe9, 0xfb, 0xb0,
-	0x3b, 0xcd, 0x59, 0xcd, 0xc5, 0xb8, 0x6d, 0xb2, 0x2e, 0xa2, 0x1f, 0xc1, 0x5e, 0xc1, 0x12, 0x2e,
-	0x4f, 0x6a, 0x14, 0x32, 0xe3, 0xe5, 0xb8, 0x63, 0xca, 0x23, 0x93, 0xfc, 0xce, 0xe6, 0x34, 0xe8,
-	0x65, 0xc2, 0x53, 0x5c, 0x83, 0x76, 0x2c, 0xc8, 0x24, 0x1d, 0x28, 0xfa, 0x9d, 0xc0, 0xf0, 0x49,
-	0x59, 0x67, 0x82, 0x97, 0x9a, 0x06, 0xbd, 0x06, 0xed, 0x2c, 0x75, 0x1c, 0xda, 0x59, 0x4a, 0x03,
-	0xe8, 0xcb, 0x92, 0x55, 0x72, 0xce, 0x95, 0xe1, 0xd0, 0x8f, 0xd7, 0xf1, 0x9a, 0x71, 0xc7, 0x63,
-	0x7c, 0x0b, 0x86, 0x96, 0xd9, 0xe9, 0x22, 0xcb, 0x53, 0x37, 0x12, 0x4c, 0xea, 0x58, 0x67, 0x34,
-	0xc0, 0xb2, 0xb2, 0x80, 0xae, 0x05, 0x98, 0x94, 0x05, 0x04, 0xd0, 0x17, 0x58, 0x67, 0x86, 0xf1,
-	0xae, 0xa9, 0xae, 0xe3, 0xe8, 0x1b, 0xe8, 0x3d, 0xe6, 0x45, 0xc1, 0xca, 0xd4, 0x0e, 0x9f, 0xc9,
-	0x31, 0x39, 0xe8, 0xd8, 0xe1, 0x33, 0x23, 0xa1, 0xe0, 0x6b, 0xa2, 0x66, 0x4d, 0x6f, 0xc0, 0x20,
-	0x61, 0xc9, 0x1c, 0x4f, 0x5e, 0xe0, 0xd2, 0x31, 0xed, 0x9b, 0xc4, 0x57, 0xb8, 0x8c, 0x6a, 0x18,
-	0x7e, 0x2b, 0xb0, 0x62, 0x82, 0x29, 0xad, 0xd8, 0x01, 0x0c, 0x71, 0xa3, 0x85, 0x53, 0xc1, 0x4f,
-	0x69, 0x43, 0x2a, 0x26, 0xb0, 0xb4, 0x33, 0x06, 0xb1, 0x8b, 0xe8, 0x21, 0xf4, 0x12, 0x4b, 0xcc,
-	0xcc, 0x18, 0xde, 0x7d, 0x77, 0xb2, 0xf1, 0x7a, 0xe2, 0x38, 0xc7, 0x0d, 0x26, 0xfa, 0x14, 0xba,
-	0xcf, 0x15, 0x53, 0x78, 0x49, 0xee, 0x10, 0xa0, 0xd2, 0xce, 0x48, 0xd5, 0xcc, 0xe8, 0xc7, 0x5e,
-	0x26, 0xfa, 0xad, 0x0d, 0xa3, 0x67, 0xc8, 0x24, 0xea, 0xab, 0x83, 0x52, 0xfd, 0x07, 0xca, 0xef,
-	0x41, 0x57, 0xea, 0x59, 0x8e, 0xb1, 0x0d, 0xe8, 0x1d, 0xd8, 0x15, 0x58, 0xe5, 0x4c, 0x6b, 0xd2,
-	0xf9, 0x37, 0xbe, 0x0e, 0x42, 0x6f, 0xc2, 0x00, 0x5f, 0x26, 0xf9, 0x42, 0x66, 0x35, 0x1a, 0x4b,
-	0xfb, 0xf1, 0x26, 0x41, 0xbf, 0x80, 0x9e, 0xc4, 0x44, 0xa0, 0x92, 0xe3, 0xae, 0xe9, 0xf5, 0xb1,
-	0xdf, 0xcb, 0x67, 0x3b, 0x79, 0x6e, 0x71, 0x4f, 0x4a, 0x25, 0x96, 0x71, 0xb3, 0x4b, 0x3b, 0xce,
-	0xa6, 0xd3, 0xac, 0xcc, 0xd4, 0xb2, 0x71, 0xbc, 0x89, 0x83, 0x07, 0x30, 0xf2, 0x37, 0xd1, 0xeb,
-	0xd0, 0xd1, 0x46, 0xda, 0x73, 0xea, 0xa5, 0x3e, 0x5f, 0xcd, 0xf2, 0xc5, 0xfa, 0x7c, 0x26, 0x78,
-	0xd0, 0xfe, 0x8c, 0x44, 0x0f, 0x61, 0xcf, 0x4d, 0x97, 0x15, 0x2f, 0xe5, 0x65, 0xb5, 0x6f, 0xc1,
-	0xd0, 0x72, 0x38, 0x99, 0x66, 0x79, 0xd3, 0x00, 0x6c, 0xea, 0x69, 0x96, 0x63, 0x74, 0x08, 0xdd,
-	0xe3, 0xa5, 0x42, 0x73, 0xb3, 0x52, 0xa6, 0x98, 0xd9, 0x3b, 0x8a, 0xcd, 0x5a, 0x53, 0x41, 0x3e,
-	0x75, 0x26, 0xe9, 0x65, 0xf4, 0x0b, 0x81, 0x6b, 0x5f, 0xa2, 0x7c, 0xa1, 0x78, 0xf5, 0x56, 0xfd,
-	0xf1, 0x05, 0xdc, 0xd9, 0x16, 0x30, 0xba, 0x0f, 0xfb, 0x6b, 0x4a, 0x4e, 0x06, 0x0a, 0x3b, 0x15,
-	0x17, 0x96, 0xcc, 0x5e, 0x6c, 0xd6, 0x4e, 0x9a, 0x76, 0x23, 0x4d, 0x74, 0x08, 0xfb, 0x8f, 0x5c,
-	0x8b, 0xe6, 0x28, 0xfe, 0x14, 0xf2, 0xc6, 0x14, 0x0a, 0xd7, 0x37, 0xf0, 0x5c, 0x8b, 0x9e, 0xde,
-	0xfd, 0xb3, 0x03, 0xfd, 0xaf, 0x59, 0x32, 0xcf, 0x4a, 0x94, 0xf4, 0x73, 0xe8, 0xc5, 0x28, 0x79,
-	0x5e, 0x23, 0x1d, 0xfb, 0x47, 0xf1, 0x9f, 0xc0, 0xe0, 0x03, 0xbf, 0xe2, 0xbf, 0x4a, 0x8f, 0x60,
-	0xe4, 0x76, 0x3f, 0xd6, 0x9f, 0xee, 0xff, 0x69, 0x71, 0x1f, 0x7a, 0xf6, 0x53, 0x47, 0xba, 0x85,
-	0xf1, 0xbe, 0xff, 0xe0, 0x1d, 0xbf, 0x60, 0x3f, 0xd0, 0x87, 0xd0, 0x35, 0x77, 0x68, 0x7b, 0xa4,
-	0x7f, 0xa9, 0x83, 0x0f, 0xaf, 0xa8, 0x58, 0xa5, 0x6f, 0x93, 0x4f, 0x08, 0xbd, 0xa7, 0xdf, 0xac,
-	0xb2, 0xc4, 0x44, 0xd1, 0xad, 0xfe, 0xe6, 0x62, 0x05, 0x97, 0x53, 0x66, 0xd3, 0x53, 0xe8, 0x39,
-	0xd7, 0x68, 0xe0, 0x23, 0xb6, 0x6f, 0x57, 0x70, 0xe3, 0xca, 0x9a, 0x37, 0xfc, 0x19, 0xec, 0x3b,
-	0x3f, 0x1a, 0x7b, 0xe8, 0xd6, 0x9e, 0x37, 0x3c, 0x0e, 0x6e, 0x5e, 0x5d, 0xb4, 0x8e, 0x1e, 0xb3,
-	0xb3, 0xf3, 0xb0, 0xf5, 0xea, 0x3c, 0x6c, 0xbd, 0x3e, 0x0f, 0xc9, 0x8f, 0xab, 0x90, 0xfc, 0xba,
-	0x0a, 0xc9, 0x1f, 0xab, 0x90, 0x9c, 0xad, 0x42, 0xf2, 0xd7, 0x2a, 0x24, 0x7f, 0xaf, 0xc2, 0xd6,
-	0xeb, 0x55, 0x48, 0x7e, 0xbe, 0x08, 0x5b, 0x67, 0x17, 0x61, 0xeb, 0xd5, 0x45, 0xd8, 0xfa, 0xfe,
-	0xce, 0x2c, 0x53, 0xf3, 0xc5, 0xe9, 0x24, 0xe1, 0xc5, 0x91, 0xed, 0xde, 0xfc, 0x60, 0x39, 0xcb,
-	0x4a, 0x3c, 0x92, 0x28, 0xf5, 0xeb, 0x7e, 0x54, 0xb0, 0xe4, 0x74, 0xd7, 0xfc, 0x53, 0xde, 0xfb,
-	0x67, 0x00, 0xfe, 0xf4, 0x4b, 0x02, 0x36, 0x07, 0x00, 0x00,
+	// 893 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x56, 0xcf, 0x6f, 0x1b, 0x45,
+	0x14, 0xf6, 0xf8, 0x47, 0xbc, 0x7e, 0x76, 0x9a, 0x74, 0x8a, 0xc0, 0x6c, 0xc3, 0x36, 0x5a, 0x84,
+	0x54, 0xa9, 0x8a, 0x83, 0x5a, 0x55, 0xa0, 0x0a, 0x89, 0x36, 0xfd, 0x21, 0x04, 0x45, 0x42, 0x1b,
+	0x89, 0x03, 0x17, 0x33, 0xd9, 0x7d, 0xb6, 0x57, 0xdd, 0xdd, 0x59, 0x76, 0xd6, 0x56, 0x7d, 0xe3,
+	0xc0, 0x91, 0x03, 0x9c, 0xf9, 0x07, 0x10, 0xfc, 0x23, 0x1c, 0x73, 0xec, 0x91, 0x38, 0x17, 0x8e,
+	0xfd, 0x13, 0xd0, 0xfc, 0xd8, 0xf5, 0x38, 0x49, 0x25, 0xe0, 0xc0, 0x29, 0x33, 0xdf, 0xfb, 0xde,
+	0xbc, 0x6f, 0xde, 0xfb, 0x76, 0x62, 0xe8, 0xa5, 0x2c, 0x1c, 0xe5, 0x05, 0x2f, 0x39, 0x85, 0x88,
+	0x4d, 0xa7, 0x58, 0x8c, 0x52, 0x16, 0xfa, 0x3f, 0x10, 0x18, 0x04, 0xf8, 0xdd, 0x3c, 0x2e, 0x30,
+	0xc5, 0xac, 0x14, 0x94, 0x42, 0x9b, 0x15, 0xe1, 0x6c, 0x48, 0xf6, 0xc9, 0xed, 0x5e, 0xa0, 0xd6,
+	0xf4, 0x6d, 0xd8, 0x9a, 0x24, 0x6c, 0xc1, 0x8b, 0x61, 0x53, 0xa1, 0x66, 0x47, 0xdf, 0x87, 0xed,
+	0x94, 0x85, 0x5c, 0x8c, 0x17, 0x58, 0x88, 0x98, 0x67, 0xc3, 0x96, 0x0a, 0x0f, 0x14, 0xf8, 0xb5,
+	0xc6, 0x24, 0xe9, 0x65, 0xc8, 0x23, 0xac, 0x49, 0x6d, 0x4d, 0x52, 0xa0, 0x21, 0xf9, 0xbf, 0x13,
+	0xe8, 0x3f, 0xcd, 0x16, 0x71, 0xc1, 0x33, 0x29, 0x83, 0x5e, 0x83, 0x66, 0x1c, 0x19, 0x0d, 0xcd,
+	0x38, 0xa2, 0x2e, 0x38, 0x22, 0x63, 0xb9, 0x98, 0xf1, 0x52, 0x69, 0x70, 0x82, 0x7a, 0x5f, 0x2b,
+	0x6e, 0x59, 0x8a, 0x6f, 0x41, 0x5f, 0x2b, 0x3b, 0x99, 0xc7, 0x49, 0x64, 0x4a, 0x82, 0x82, 0x8e,
+	0x24, 0x22, 0x09, 0x5a, 0x95, 0x26, 0x74, 0x34, 0x41, 0x41, 0x9a, 0xe0, 0x82, 0x53, 0xe0, 0x22,
+	0x56, 0x8a, 0xb7, 0x54, 0xb4, 0xde, 0xfb, 0x3f, 0x12, 0xe8, 0x3e, 0xe6, 0x69, 0xca, 0xb2, 0x48,
+	0x57, 0x9f, 0x8a, 0x21, 0xd9, 0x6f, 0xe9, 0xea, 0x53, 0xd5, 0xc3, 0x82, 0xd7, 0x4a, 0xd5, 0x9a,
+	0xde, 0x84, 0x5e, 0xc8, 0xc2, 0x19, 0x8e, 0x5f, 0xe0, 0xd2, 0x48, 0x75, 0x14, 0xf0, 0x05, 0x2e,
+	0xa5, 0x9a, 0x49, 0x9c, 0xe0, 0x38, 0x8a, 0xa7, 0x28, 0xca, 0x4a, 0xae, 0x84, 0x9e, 0x28, 0x44,
+	0x66, 0x2b, 0xc2, 0x8c, 0xa7, 0xa8, 0xc4, 0x3a, 0x81, 0x23, 0x81, 0xcf, 0x78, 0x8a, 0xfe, 0xb7,
+	0xb0, 0x7b, 0x5c, 0xb2, 0x29, 0x3e, 0x8b, 0x13, 0x94, 0xb3, 0x94, 0x09, 0xfb, 0xd0, 0xc7, 0x75,
+	0x3f, 0x4d, 0x27, 0x6d, 0x48, 0x0e, 0xd5, 0x94, 0x33, 0x43, 0xd5, 0x3b, 0x29, 0x3e, 0x62, 0x25,
+	0x53, 0x1a, 0x07, 0x81, 0x5a, 0xfb, 0x37, 0xe0, 0xba, 0x55, 0x41, 0xe4, 0x3c, 0x13, 0xe8, 0x2f,
+	0xa0, 0xff, 0x55, 0x81, 0x39, 0x2b, 0x58, 0x29, 0xe7, 0xfc, 0x8f, 0x2a, 0xe6, 0xac, 0xc0, 0xac,
+	0xae, 0xa8, 0x77, 0xf4, 0x00, 0xba, 0xa1, 0xee, 0xa6, 0x2a, 0xda, 0xbf, 0x7b, 0x63, 0xb4, 0x76,
+	0xe8, 0xc8, 0x34, 0x3a, 0xa8, 0x38, 0xfe, 0x47, 0xd0, 0x39, 0x2e, 0x59, 0x89, 0x97, 0x4c, 0xe2,
+	0x01, 0xe4, 0xd2, 0x4f, 0xa2, 0xac, 0x6a, 0x38, 0x81, 0x85, 0xf8, 0xbf, 0x35, 0x61, 0xf0, 0x1c,
+	0x99, 0xf8, 0x17, 0x4d, 0x7a, 0x0b, 0x3a, 0x42, 0xd6, 0x32, 0x8a, 0xf5, 0x86, 0xde, 0x81, 0xad,
+	0x02, 0xf3, 0x84, 0xc9, 0x41, 0xb6, 0xde, 0xa4, 0xd7, 0x50, 0xe8, 0x1e, 0xf4, 0xf0, 0x65, 0x98,
+	0xcc, 0x45, 0xbc, 0x40, 0x35, 0x59, 0x27, 0x58, 0x03, 0xf4, 0x53, 0xe8, 0x0a, 0x0c, 0x0b, 0x2c,
+	0xc5, 0xb0, 0xa3, 0xce, 0xfa, 0xc0, 0x3e, 0xcb, 0x56, 0x3b, 0x3a, 0xd6, 0xbc, 0xa7, 0x59, 0x59,
+	0x2c, 0x83, 0x2a, 0x4b, 0xfa, 0x94, 0x4d, 0x26, 0x71, 0x16, 0x97, 0xcb, 0xca, 0xa7, 0xd5, 0xde,
+	0x7d, 0x00, 0x03, 0x3b, 0x89, 0xee, 0x42, 0x4b, 0xba, 0x4f, 0xdf, 0x53, 0x2e, 0xe5, 0xfd, 0x16,
+	0x2c, 0x99, 0xd7, 0xf7, 0x53, 0x9b, 0x07, 0xcd, 0x8f, 0x89, 0xff, 0x10, 0xb6, 0x4d, 0x75, 0x3d,
+	0xee, 0x4b, 0xdd, 0xbe, 0x05, 0x7d, 0xad, 0x61, 0x2c, 0x8d, 0x68, 0x0e, 0x00, 0x0d, 0x49, 0x9f,
+	0xf8, 0x07, 0xd0, 0x39, 0x5a, 0x96, 0x28, 0x6a, 0x47, 0x91, 0xb5, 0xa3, 0xa4, 0x14, 0xe4, 0x13,
+	0x33, 0x24, 0xb9, 0xf4, 0x7f, 0x26, 0x70, 0xed, 0x09, 0x8a, 0x17, 0x25, 0xcf, 0xff, 0xd7, 0xf9,
+	0xd8, 0x0d, 0x6c, 0x6f, 0x36, 0xd0, 0xbf, 0x0f, 0x3b, 0xb5, 0x24, 0xd3, 0x06, 0x0a, 0xed, 0x9c,
+	0x17, 0x5a, 0xcc, 0x76, 0xa0, 0xd6, 0xa6, 0x35, 0xcd, 0xaa, 0x35, 0xfe, 0x01, 0xec, 0x3c, 0x32,
+	0x47, 0x54, 0x57, 0xb1, 0xab, 0x90, 0x0b, 0x55, 0x28, 0xec, 0xae, 0xe9, 0x89, 0x6c, 0x7a, 0x74,
+	0xf7, 0x97, 0x36, 0x38, 0x5f, 0xb2, 0x70, 0x16, 0x67, 0x28, 0xe8, 0x27, 0xd0, 0x0d, 0x50, 0xf0,
+	0x64, 0x81, 0x74, 0x68, 0x5f, 0xc5, 0x7e, 0xb8, 0xdd, 0x77, 0xec, 0x88, 0xfd, 0x96, 0x3e, 0x82,
+	0x81, 0xc9, 0x7e, 0x2c, 0xdf, 0x9b, 0xff, 0x72, 0xc4, 0x7d, 0xe8, 0xea, 0x4f, 0x1d, 0xe9, 0x06,
+	0xc7, 0xfa, 0xfe, 0xdd, 0xeb, 0x76, 0x40, 0x7f, 0xa0, 0x9f, 0x43, 0xaf, 0x7e, 0x36, 0xe8, 0xde,
+	0x85, 0xf8, 0xc6, 0x7b, 0xe5, 0xbe, 0xf7, 0x86, 0xa8, 0xee, 0xfa, 0x6d, 0x42, 0x1f, 0x42, 0x47,
+	0xf9, 0x71, 0x53, 0xbe, 0xfd, 0x81, 0xb8, 0xef, 0x5e, 0x11, 0xa9, 0xf2, 0x3f, 0x24, 0xf4, 0x9e,
+	0x7c, 0xb4, 0xb3, 0x0c, 0xc3, 0x92, 0x6e, 0x68, 0x55, 0x26, 0x75, 0x2f, 0x43, 0x2a, 0xe9, 0x19,
+	0x74, 0x8d, 0x03, 0xa8, 0x6b, 0x33, 0x36, 0x9d, 0xea, 0xde, 0xbc, 0x32, 0x66, 0x15, 0x7f, 0x0e,
+	0x3b, 0x66, 0xb6, 0xd5, 0xa8, 0xe9, 0x46, 0xce, 0x05, 0xbf, 0xb8, 0x7b, 0x57, 0x07, 0xb5, 0x3b,
+	0x8e, 0xd8, 0xe9, 0x99, 0xd7, 0x78, 0x75, 0xe6, 0x35, 0x5e, 0x9f, 0x79, 0xe4, 0xfb, 0x95, 0x47,
+	0x7e, 0x5d, 0x79, 0xe4, 0x8f, 0x95, 0x47, 0x4e, 0x57, 0x1e, 0xf9, 0x73, 0xe5, 0x91, 0xbf, 0x56,
+	0x5e, 0xe3, 0xf5, 0xca, 0x23, 0x3f, 0x9d, 0x7b, 0x8d, 0xd3, 0x73, 0xaf, 0xf1, 0xea, 0xdc, 0x6b,
+	0x7c, 0x73, 0x67, 0x1a, 0x97, 0xb3, 0xf9, 0xc9, 0x28, 0xe4, 0xe9, 0xa1, 0x3e, 0xbd, 0xfa, 0x83,
+	0xd9, 0x34, 0xce, 0xf0, 0x50, 0xa0, 0x90, 0xff, 0xdf, 0x0e, 0x53, 0x16, 0x9e, 0x6c, 0xa9, 0xdf,
+	0x0a, 0xf7, 0xfe, 0x1e, 0x00, 0x55, 0x48, 0xe7, 0x7e, 0x38, 0x08, 0x00, 0x00,
 }
 
 func (this *Requirements) Equal(that interface{}) bool {
@@ -906,6 +1024,63 @@ func (this *Command) Equal(that interface{}) bool {
 		return false
 	}
 	if this.CacheKey != that1.CacheKey {
+		return false
+	}
+	if this.FileDigest != that1.FileDigest {
+		return false
+	}
+	if this.FileHome != that1.FileHome {
+		return false
+	}
+	return true
+}
+func (this *StageFileRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*StageFileRequest)
+	if !ok {
+		that2, ok := that.(StageFileRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Environment != that1.Environment {
+		return false
+	}
+	if this.Digest != that1.Digest {
+		return false
+	}
+	if !bytes.Equal(this.Data, that1.Data) {
+		return false
+	}
+	return true
+}
+func (this *StageFileResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*StageFileResponse)
+	if !ok {
+		that2, ok := that.(StageFileResponse)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
 		return false
 	}
 	return true
@@ -1212,11 +1387,34 @@ func (this *Command) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 7)
+	s := make([]string, 0, 9)
 	s = append(s, "&mac.Command{")
 	s = append(s, "Args: "+fmt.Sprintf("%#v", this.Args)+",\n")
 	s = append(s, "Root: "+fmt.Sprintf("%#v", this.Root)+",\n")
 	s = append(s, "CacheKey: "+fmt.Sprintf("%#v", this.CacheKey)+",\n")
+	s = append(s, "FileDigest: "+fmt.Sprintf("%#v", this.FileDigest)+",\n")
+	s = append(s, "FileHome: "+fmt.Sprintf("%#v", this.FileHome)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *StageFileRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 7)
+	s = append(s, "&mac.StageFileRequest{")
+	s = append(s, "Environment: "+fmt.Sprintf("%#v", this.Environment)+",\n")
+	s = append(s, "Digest: "+fmt.Sprintf("%#v", this.Digest)+",\n")
+	s = append(s, "Data: "+fmt.Sprintf("%#v", this.Data)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *StageFileResponse) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 4)
+	s = append(s, "&mac.StageFileResponse{")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1366,6 +1564,7 @@ type MachinesClient interface {
 	// ResolveCache identifies a stable base without contacting or starting a guest.
 	ResolveCache(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error)
 	Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error)
+	StageFile(ctx context.Context, opts ...grpc.CallOption) (Machines_StageFileClient, error)
 	// The stream owns one operation. An affinity holds its guest across operations.
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error)
@@ -1410,8 +1609,42 @@ func (c *machinesClient) Prepare(ctx context.Context, in *Preparation, opts ...g
 	return out, nil
 }
 
+func (c *machinesClient) StageFile(ctx context.Context, opts ...grpc.CallOption) (Machines_StageFileClient, error) {
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[0], "/dagger.mac.Machines/StageFile", opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &machinesStageFileClient{stream}
+	return x, nil
+}
+
+type Machines_StageFileClient interface {
+	Send(*StageFileRequest) error
+	CloseAndRecv() (*StageFileResponse, error)
+	grpc.ClientStream
+}
+
+type machinesStageFileClient struct {
+	grpc.ClientStream
+}
+
+func (x *machinesStageFileClient) Send(m *StageFileRequest) error {
+	return x.ClientStream.SendMsg(m)
+}
+
+func (x *machinesStageFileClient) CloseAndRecv() (*StageFileResponse, error) {
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	m := new(StageFileResponse)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func (c *machinesClient) Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error) {
-	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[0], "/dagger.mac.Machines/Lease", opts...)
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[1], "/dagger.mac.Machines/Lease", opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1442,7 +1675,7 @@ func (x *machinesLeaseClient) Recv() (*LeaseResponse, error) {
 }
 
 func (c *machinesClient) Connect(ctx context.Context, opts ...grpc.CallOption) (Machines_ConnectClient, error) {
-	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[1], "/dagger.mac.Machines/Connect", opts...)
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[2], "/dagger.mac.Machines/Connect", opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1473,7 +1706,7 @@ func (x *machinesConnectClient) Recv() (*Bytes, error) {
 }
 
 func (c *machinesClient) Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error) {
-	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[2], "/dagger.mac.Machines/Desktop", opts...)
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[3], "/dagger.mac.Machines/Desktop", opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1518,6 +1751,7 @@ type MachinesServer interface {
 	// ResolveCache identifies a stable base without contacting or starting a guest.
 	ResolveCache(context.Context, *Requirements) (*Environment, error)
 	Prepare(context.Context, *Preparation) (*State, error)
+	StageFile(Machines_StageFileServer) error
 	// The stream owns one operation. An affinity holds its guest across operations.
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(Machines_LeaseServer) error
@@ -1539,6 +1773,9 @@ func (*UnimplementedMachinesServer) ResolveCache(ctx context.Context, req *Requi
 }
 func (*UnimplementedMachinesServer) Prepare(ctx context.Context, req *Preparation) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Prepare not implemented")
+}
+func (*UnimplementedMachinesServer) StageFile(srv Machines_StageFileServer) error {
+	return status.Errorf(codes.Unimplemented, "method StageFile not implemented")
 }
 func (*UnimplementedMachinesServer) Lease(srv Machines_LeaseServer) error {
 	return status.Errorf(codes.Unimplemented, "method Lease not implemented")
@@ -1609,6 +1846,32 @@ func _Machines_Prepare_Handler(srv interface{}, ctx context.Context, dec func(in
 		return srv.(MachinesServer).Prepare(ctx, req.(*Preparation))
 	}
 	return interceptor(ctx, in, info, handler)
+}
+
+func _Machines_StageFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(MachinesServer).StageFile(&machinesStageFileServer{stream})
+}
+
+type Machines_StageFileServer interface {
+	SendAndClose(*StageFileResponse) error
+	Recv() (*StageFileRequest, error)
+	grpc.ServerStream
+}
+
+type machinesStageFileServer struct {
+	grpc.ServerStream
+}
+
+func (x *machinesStageFileServer) SendAndClose(m *StageFileResponse) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func (x *machinesStageFileServer) Recv() (*StageFileRequest, error) {
+	m := new(StageFileRequest)
+	if err := x.ServerStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func _Machines_Lease_Handler(srv interface{}, stream grpc.ServerStream) error {
@@ -1729,6 +1992,11 @@ var _Machines_serviceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "StageFile",
+			Handler:       _Machines_StageFile_Handler,
+			ClientStreams: true,
+		},
 		{
 			StreamName:    "Lease",
 			Handler:       _Machines_Lease_Handler,
@@ -1890,6 +2158,23 @@ func (m *Command) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.FileHome {
+		i--
+		if m.FileHome {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x28
+	}
+	if len(m.FileDigest) > 0 {
+		i -= len(m.FileDigest)
+		copy(dAtA[i:], m.FileDigest)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.FileDigest)))
+		i--
+		dAtA[i] = 0x22
+	}
 	if len(m.CacheKey) > 0 {
 		i -= len(m.CacheKey)
 		copy(dAtA[i:], m.CacheKey)
@@ -1916,6 +2201,73 @@ func (m *Command) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 			dAtA[i] = 0xa
 		}
 	}
+	return len(dAtA) - i, nil
+}
+
+func (m *StageFileRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *StageFileRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *StageFileRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Data) > 0 {
+		i -= len(m.Data)
+		copy(dAtA[i:], m.Data)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Data)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.Digest) > 0 {
+		i -= len(m.Digest)
+		copy(dAtA[i:], m.Digest)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Digest)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Environment) > 0 {
+		i -= len(m.Environment)
+		copy(dAtA[i:], m.Environment)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Environment)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *StageFileResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *StageFileResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *StageFileResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
 	return len(dAtA) - i, nil
 }
 
@@ -2405,6 +2757,43 @@ func (m *Command) Size() (n int) {
 	if l > 0 {
 		n += 1 + l + sovMac(uint64(l))
 	}
+	l = len(m.FileDigest)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	if m.FileHome {
+		n += 2
+	}
+	return n
+}
+
+func (m *StageFileRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Environment)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	l = len(m.Digest)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	l = len(m.Data)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	return n
+}
+
+func (m *StageFileResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
 	return n
 }
 
@@ -2623,6 +3012,29 @@ func (this *Command) String() string {
 		`Args:` + fmt.Sprintf("%v", this.Args) + `,`,
 		`Root:` + fmt.Sprintf("%v", this.Root) + `,`,
 		`CacheKey:` + fmt.Sprintf("%v", this.CacheKey) + `,`,
+		`FileDigest:` + fmt.Sprintf("%v", this.FileDigest) + `,`,
+		`FileHome:` + fmt.Sprintf("%v", this.FileHome) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *StageFileRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&StageFileRequest{`,
+		`Environment:` + fmt.Sprintf("%v", this.Environment) + `,`,
+		`Digest:` + fmt.Sprintf("%v", this.Digest) + `,`,
+		`Data:` + fmt.Sprintf("%v", this.Data) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *StageFileResponse) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&StageFileResponse{`,
 		`}`,
 	}, "")
 	return s
@@ -3279,6 +3691,256 @@ func (m *Command) Unmarshal(dAtA []byte) error {
 			}
 			m.CacheKey = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FileDigest", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.FileDigest = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FileHome", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FileHome = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *StageFileRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: StageFileRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: StageFileRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Environment", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Environment = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Digest", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Digest = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Data", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Data = append(m.Data[:0], dAtA[iNdEx:postIndex]...)
+			if m.Data == nil {
+				m.Data = []byte{}
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *StageFileResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: StageFileResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: StageFileResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
 		default:
 			iNdEx = preIndex
 			skippy, err := skipMac(dAtA[iNdEx:])
