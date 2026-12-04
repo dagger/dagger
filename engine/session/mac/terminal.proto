@@ -1,0 +1,45 @@
+syntax = "proto3";
+package dagger.mac;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+import "mac.proto";
+
+service Interactive {
+  // Send start, then the workspace archive and its end marker if requested.
+  // Subsequent requests carry terminal input and window size changes.
+  rpc Terminal(stream TerminalRequest) returns (stream TerminalResponse);
+}
+
+message TerminalSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+message TerminalStart {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+  string affinity = 4;
+  repeated string args = 5;
+  TerminalSize initial_size = 6;
+  // Empty means a machine terminal with no workspace archive.
+  string workdir = 7;
+  map<string, string> env = 8;
+}
+
+message TerminalRequest {
+  oneof message {
+    TerminalStart start = 1;
+    bytes archive = 2;
+    bool archive_end = 3;
+    bytes input = 4;
+    TerminalSize resize = 5;
+  }
+}
+
+message TerminalResponse {
+  oneof message {
+    bytes output = 1;
+    int32 exit = 2;
+  }
+}

@@ -95,7 +95,10 @@ func NewProvider(ctx context.Context, host string) *Provider {
 	}
 }
 
-func (p *Provider) Register(s *grpc.Server) { RegisterMachinesServer(s, p) }
+func (p *Provider) Register(s *grpc.Server) {
+	RegisterMachinesServer(s, p)
+	RegisterInteractiveServer(s, p)
+}
 
 // begin joins an operation to the client lifecycle without racing Close.
 func (p *Provider) begin(ctx context.Context) (context.Context, func(), error) {

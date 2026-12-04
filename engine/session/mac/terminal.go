@@ -1,0 +1,278 @@
+package mac
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"path"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/creack/pty"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type Client interface {
+	MachinesClient
+	InteractiveClient
+}
+
+func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
+	ctx, span := p.startRPC(stream.Context(), "Mac terminal lease")
+	defer endSpan(span, &rerr)
+	ctx, done, err := p.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	init, err := receive(ctx, stream.Recv)
+	if err != nil {
+		return err
+	}
+	req := init.GetStart()
+	if err := validateTerminalStart(req); err != nil {
+		return err
+	}
+	if !terminalPTYAvailable {
+		return status.Error(codes.Unimplemented, "the Mac provider requires a Unix host for a terminal")
+	}
+	m, _, err := p.lookup(req.Environment, req.State)
+	if err != nil {
+		return err
+	}
+	if !m.AllowTerminal {
+		return status.Error(codes.PermissionDenied, "set allowTerminal in the Mac configuration to permit a native shell")
+	}
+	ctx, g, release, err := p.acquireGuest(ctx, req.Environment, req.State, req.Replay, true, req.Affinity, guestInteractive)
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, release()) }()
+
+	if req.Workdir != "" {
+		archive := &terminalArchive{ctx: ctx, recv: stream.Recv}
+		if err := g.stageTerminalWorkspace(ctx, archive); err != nil {
+			return err
+		}
+	}
+	return g.serveTerminal(ctx, req, stream)
+}
+
+func validateTerminalStart(req *TerminalStart) error {
+	if req == nil || !validTerminalSize(req.InitialSize) {
+		return status.Error(codes.InvalidArgument, "a Mac terminal requires an initial window size")
+	}
+	if len(req.Args) == 0 || req.Args[0] == "" || strings.HasPrefix(req.Args[0], "-") {
+		return status.Error(codes.InvalidArgument, "a Mac terminal requires a command")
+	}
+	for _, arg := range req.Args {
+		if strings.ContainsRune(arg, 0) {
+			return status.Error(codes.InvalidArgument, "Mac terminal arguments cannot contain NUL")
+		}
+	}
+	if req.Workdir == "" {
+		if len(req.Env) != 0 {
+			return status.Error(codes.InvalidArgument, "environment variables require a Mac terminal workspace")
+		}
+		return nil
+	}
+	if path.IsAbs(req.Workdir) || path.Clean(req.Workdir) != req.Workdir ||
+		req.Workdir == ".." || strings.HasPrefix(req.Workdir, "../") || strings.ContainsRune(req.Workdir, 0) {
+		return status.Error(codes.InvalidArgument, "a Mac terminal working directory must be relative to its workspace")
+	}
+	for name, value := range req.Env {
+		if !envName.MatchString(name) || strings.ContainsRune(value, 0) {
+			return status.Error(codes.InvalidArgument, "invalid Mac terminal environment variable")
+		}
+	}
+	return nil
+}
+
+func validTerminalSize(s *TerminalSize) bool {
+	return s != nil && s.Rows > 0 && s.Rows <= 65535 && s.Cols > 0 && s.Cols <= 65535
+}
+
+type terminalArchive struct {
+	ctx     context.Context
+	recv    func() (*TerminalRequest, error)
+	pending []byte
+	ended   bool
+}
+
+func (a *terminalArchive) Read(dst []byte) (int, error) {
+	for len(a.pending) == 0 && !a.ended {
+		req, err := receive(a.ctx, a.recv)
+		if errors.Is(err, io.EOF) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		switch msg := req.GetMessage().(type) {
+		case *TerminalRequest_Archive:
+			a.pending = msg.Archive
+		case *TerminalRequest_ArchiveEnd:
+			if !msg.ArchiveEnd {
+				return 0, errors.New("invalid Mac terminal archive end")
+			}
+			a.ended = true
+		default:
+			return 0, errors.New("unexpected Mac terminal workspace message")
+		}
+	}
+	if a.ended {
+		return 0, io.EOF
+	}
+	n := copy(dst, a.pending)
+	a.pending = a.pending[n:]
+	return n, nil
+}
+
+func (g *guest) stageTerminalWorkspace(ctx context.Context, archive *terminalArchive) error {
+	workspace := quote(g.dir + "/workspace")
+	// Drain stdin after tar's end-of-archive blocks so we consume the end
+	// message before the terminal starts reading its input.
+	script := "umask 077; mkdir -p " + quote(g.dir) + " && mkdir " + workspace +
+		" && /usr/bin/tar -xpf - --no-same-owner -C " + workspace + " && /bin/cat >/dev/null"
+	if _, err := g.runOnLease(ctx, "exec "+argv([]string{"/bin/sh", "-c", script}), archive); err != nil {
+		return fmt.Errorf("stage Mac terminal workspace: %w", err)
+	}
+	if !archive.ended {
+		return errors.New("incomplete Mac terminal workspace")
+	}
+	return nil
+}
+
+func (g *guest) terminalCommand(req *TerminalStart) string {
+	var script strings.Builder
+	script.WriteString("set -e\n")
+	if req.Workdir != "" {
+		script.WriteString("cd " + quote(g.dir+"/workspace") + "\nroot=$(/bin/pwd -P)\n")
+		script.WriteString("cd " + quote("./"+req.Workdir) + "\n")
+		script.WriteString("case \"$(/bin/pwd -P)/\" in \"$root\"/*) ;; *) exit 1;; esac\n")
+		for _, name := range slices.Sorted(maps.Keys(req.Env)) {
+			script.WriteString("export " + name + "=" + quote(req.Env[name]) + "\n")
+		}
+	}
+	script.WriteString("exec " + argv(req.Args))
+	return g.leaseScript("exec " + argv([]string{"/bin/sh", "-c", script.String()}))
+}
+
+func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream Interactive_TerminalServer) error {
+	processCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Retain the provider's SSH host verification and identities. Disable
+	// OpenSSH escapes so terminal input only controls the remote process.
+	options := slices.DeleteFunc(g.sshOptions(), func(opt string) bool { return opt == "-T" })
+	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req))
+	cmd := exec.CommandContext(processCtx, "ssh", options...)
+	cmd.Env = append(cmd.Environ(), "TERM=xterm-256color")
+	master, err := startTerminalPTY(cmd, req.InitialSize)
+	if err != nil {
+		return fmt.Errorf("open Mac SSH terminal: %w", err)
+	}
+	defer master.Close()
+
+	inputDone := make(chan error, 1)
+	go func() {
+		err := readTerminalInput(processCtx, stream.Recv, master)
+		inputDone <- err
+		if err != nil {
+			cancel()
+		}
+	}()
+	outputErr := sendTerminalOutput(processCtx, stream, master)
+	if outputErr != nil {
+		cancel()
+	}
+	exitErr := cmd.Wait()
+	cancel()
+	master.Close()
+	inputErr := <-inputDone
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errors.Is(inputErr, io.EOF) {
+		return status.Error(codes.Canceled, "Mac terminal input disconnected")
+	}
+	if inputErr != nil && !errors.Is(inputErr, context.Canceled) {
+		return inputErr
+	}
+	if outputErr != nil {
+		return outputErr
+	}
+	code := 0
+	if exitErr != nil {
+		var exit *exec.ExitError
+		if !errors.As(exitErr, &exit) {
+			return fmt.Errorf("wait for Mac terminal: %w", exitErr)
+		}
+		code = max(1, exit.ExitCode())
+	}
+	return send(ctx, func() error {
+		return stream.Send(&TerminalResponse{Message: &TerminalResponse_Exit{Exit: int32(code)}})
+	})
+}
+
+func readTerminalInput(ctx context.Context, recv func() (*TerminalRequest, error), master *os.File) error {
+	for {
+		req, err := receive(ctx, recv)
+		if err != nil {
+			return err
+		}
+		switch msg := req.GetMessage().(type) {
+		case *TerminalRequest_Input:
+			_, err = master.Write(msg.Input)
+		case *TerminalRequest_Resize:
+			if !validTerminalSize(msg.Resize) {
+				return status.Error(codes.InvalidArgument, "invalid Mac terminal size")
+			}
+			err = pty.Setsize(master, terminalWinsize(msg.Resize))
+		default:
+			return status.Error(codes.InvalidArgument, "unexpected Mac terminal message")
+		}
+		if isTerminalEnd(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func sendTerminalOutput(ctx context.Context, stream Interactive_TerminalServer, master *os.File) error {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := master.Read(buf)
+		if n > 0 {
+			if err := send(ctx, func() error {
+				return stream.Send(&TerminalResponse{Message: &TerminalResponse_Output{Output: buf[:n]}})
+			}); err != nil {
+				return err
+			}
+		}
+		if isTerminalEnd(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func isTerminalEnd(err error) bool {
+	// Linux reports EIO when the PTY's last slave closes.
+	return errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EIO)
+}
+
+func terminalWinsize(size *TerminalSize) *pty.Winsize {
+	return &pty.Winsize{Rows: uint16(size.Rows), Cols: uint16(size.Cols)}
+}

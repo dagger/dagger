@@ -31,9 +31,20 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("mac", s.machine).View(view).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
-		dagql.Func("withSystemExec", s.systemExec).Doc("Prepare a new machine state with an SSH command."),
-		dagql.NodeFunc("tenant", s.tenant).Doc("Create an empty workspace on this machine state."),
+		dagql.Func("withSystemExec", s.systemExec).Doc("Prepare a new machine state with an SSH command.").
+			Args(
+				dagql.Arg("args"),
+				dagql.Arg("asRoot"),
+				dagql.Arg("cacheKey").Doc("Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session."),
+			),
+		dagql.NodeFunc("tenant", s.tenant).WithInput(dagql.PerCallWhen("exclusive", dagql.PerClientInput)).
+			Doc("Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.").
+			Args(dagql.Arg("exclusive").Doc("Keep one Mac for this tenant's actions, terminal, and desktop.")),
 		dagql.NodeFunc("desktop", macDesktop).WithInput(dagql.PerClientInput).Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
+		dagql.NodeFunc("terminal", s.machineTerminal).
+			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
+			Doc("Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.").
+			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
 	}.Install(srv)
 	dagql.Fields[*core.MacTenant]{
 		dagql.Func("withDirectory", s.withDirectory).Doc("Copy a Dagger directory into the workspace."),
@@ -41,7 +52,23 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("withWorkdir", s.workdir).Doc("Set the workspace directory for subsequent operations."),
 		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for subsequent actions."),
 		dagql.Func("withSecretVariable", s.secret).Doc("Supply a secret to subsequent actions through the leased Mac."),
-		dagql.Func("withExec", s.exec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).Doc("Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory."),
+		dagql.Func("withExec", s.exec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).
+			Doc("Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.").
+			Args(
+				dagql.Arg("args"),
+				dagql.Arg("outputPaths"),
+				dagql.Arg("noCache"),
+				dagql.Arg("timeoutSeconds").Doc("Maximum command duration in seconds. Zero uses the default of 1800 seconds."),
+			),
+		dagql.NodeFunc("terminal", s.tenantTerminal).
+			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
+			Doc("Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.").
+			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
+		dagql.NodeFunc("desktop", tenantDesktop).WithInput(dagql.PerClientInput).NotReplayable("Requires the original exclusive tenant.").
+			Doc("Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900."),
+		dagql.NodeFunc("release", s.release).
+			DoNotCache("Releases a live Mac lease.").Reevaluate().NotReplayable("Requires the original exclusive tenant.").
+			Doc("Release the Mac held by this exclusive tenant after its pending actions finish."),
 		dagql.Func("directory", s.directory).Doc("Return a Dagger directory from the workspace."),
 		dagql.Func("file", s.file).Doc("Return a Dagger file from the workspace."),
 		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last action."),
@@ -63,8 +90,9 @@ func (macSchema) machine(_ context.Context, _ *core.Query, a macArgs) (*core.Mac
 	return &core.Mac{Requirements: mac.Requirements{Arch: a.Arch, Flavor: a.Flavor, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion}}, nil
 }
 func (macSchema) systemExec(_ context.Context, m *core.Mac, a struct {
-	Args   []string
-	AsRoot bool `default:"false"`
+	Args     []string
+	AsRoot   bool   `default:"false"`
+	CacheKey string `default:""`
 }) (*core.Mac, error) {
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return nil, errors.New("system command requires an executable")
@@ -75,20 +103,49 @@ func (macSchema) systemExec(_ context.Context, m *core.Mac, a struct {
 		}
 	}
 	cp := *m
-	cp.System = append(slices.Clip(m.System), &mac.Command{Args: slices.Clone(a.Args), Root: a.AsRoot})
+	cp.System = append(slices.Clip(m.System), &mac.Command{Args: slices.Clone(a.Args), Root: a.AsRoot, CacheKey: a.CacheKey})
 	return &cp, nil
 }
 func (macSchema) tenant(ctx context.Context, m dagql.ObjectResult[*core.Mac], a struct {
 	Exclusive bool `default:"false"`
-}) (*core.MacTenant, error) {
+}) (res dagql.ObjectResult[*core.MacTenant], _ error) {
 	workspace, err := macSelectDirectory(ctx, dagql.CurrentDagqlServer(ctx).Root(), "directory")
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	return &core.MacTenant{
+	tenant := &core.MacTenant{
 		Machine: m, Workspace: workspace, Exclusive: a.Exclusive, Workdir: ".",
 		Env: map[string]string{"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"},
-	}, nil
+	}
+	if a.Exclusive {
+		tenant.Affinity = rand.Text()
+	}
+	res, err = dagql.NewObjectResultForCurrentCall(ctx, dagql.CurrentDagqlServer(ctx), tenant)
+	if err != nil || !a.Exclusive {
+		return res, err
+	}
+	return core.BindMacTenantSession(ctx, res)
+}
+
+func (macSchema) machineTerminal(ctx context.Context, m dagql.ObjectResult[*core.Mac], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.Mac], error) {
+	id, err := m.ID()
+	if err != nil {
+		return m, err
+	}
+	return m, core.MacTerminal(ctx, id, m.Self(), nil, args.Cmd)
+}
+
+func (macSchema) tenantTerminal(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.MacTenant], error) {
+	id, err := t.ID()
+	if err != nil {
+		return t, err
+	}
+	return t, core.MacTerminal(ctx, id, t.Self().Machine.Self(), t.Self(), args.Cmd)
+}
+
+func (macSchema) release(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], _ struct{}) (bool, error) {
+	err := core.ReleaseMacTenant(ctx, t.Self())
+	return err == nil, err
 }
 
 func workspacePath(wd, p string) (string, error) {
@@ -197,15 +254,16 @@ func (macSchema) secret(ctx context.Context, t *core.MacTenant, a struct {
 }
 
 func (macSchema) exec(ctx context.Context, t *core.MacTenant, a struct {
-	Args        []string
-	OutputPaths []string `default:"[]"`
-	NoCache     bool     `default:"false"`
+	Args           []string
+	OutputPaths    []string `default:"[]"`
+	NoCache        bool     `default:"false"`
+	TimeoutSeconds int      `default:"0"`
 }) (*core.MacTenant, error) {
 	outputs := slices.Clone(a.OutputPaths)
 	slices.Sort(outputs)
 	action := macexec.Action{
 		Args: slices.Clone(a.Args), Outputs: outputs, Workdir: t.Workdir, Env: t.Env,
-		SkipCache: a.NoCache || t.Exclusive || len(t.Secrets) > 0,
+		SkipCache: a.NoCache || t.Exclusive || len(t.Secrets) > 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
 	if err := action.Validate(); err != nil {
 		return nil, err

@@ -49,7 +49,8 @@ const (
 
 type Service struct {
 	// MacDesktop describes the machine whose screen-sharing port this service exposes.
-	MacDesktop *Mac
+	MacDesktop         *Mac
+	MacDesktopAffinity string
 
 	// A custom hostname set by the user.
 	CustomHostname string
@@ -91,6 +92,7 @@ var _ dagql.HasDependencyResults = (*Service)(nil)
 
 type persistedServicePayload struct {
 	MacDesktop                    *Mac                          `json:"macDesktop,omitempty"`
+	MacDesktopAffinity            string                        `json:"macDesktopAffinity,omitempty"`
 	CustomHostname                string                        `json:"customHostname,omitempty"`
 	ContainerResultID             uint64                        `json:"containerResultID,omitempty"`
 	Args                          []string                      `json:"args,omitempty"`
@@ -127,6 +129,7 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 	}
 	payload := persistedServicePayload{
 		MacDesktop:                    svc.MacDesktop,
+		MacDesktopAffinity:            svc.MacDesktopAffinity,
 		CustomHostname:                svc.CustomHostname,
 		Args:                          slices.Clone(svc.Args),
 		ExperimentalPrivilegedNesting: svc.ExperimentalPrivilegedNesting,
@@ -205,6 +208,7 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 	}
 	return &Service{
 		MacDesktop:                    persisted.MacDesktop,
+		MacDesktopAffinity:            persisted.MacDesktopAffinity,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
