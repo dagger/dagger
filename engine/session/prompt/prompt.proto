@@ -45,6 +45,10 @@ message StringResponse {
 message SelectChoice {
     string id = 1;
     string label = 2;
+    // what choosing it means, as literal (already escaped) text that may span
+    // several lines; may be empty. Only AskSelect shows it: SelectRequest
+    // folds it into the label.
+    string description = 3;
 }
 
 message SelectRequest {
@@ -165,10 +169,22 @@ message AskText {
     bool multiline = 2;
 }
 
+// AskSelect asks for one of a few choices. A client predating its later
+// fields ignores them: it shows the choices by label, starting on
+// default_choice, and answers with the chosen ID, which still answers.
 message AskSelect {
     repeated SelectChoice choices = 1;
-    // Required: must name a choice.
+    // Required: must name a choice. The choice selected to begin with, which
+    // is not necessarily the one recommended.
     string default_choice = 2;
+    // the ID of the choice the asker recommends, which frontends mark; empty
+    // when none is
+    string recommended = 3;
+    // the user may answer with some text of their own instead of a choice
+    // (AskChoiceAnswer.other)
+    bool allow_other = 4;
+    // the user may attach notes to their answer (AskChoiceAnswer.notes)
+    bool allow_notes = 5;
 }
 
 message AskSecret {
@@ -184,5 +200,19 @@ message AskResponse {
         // the ID of the chosen SelectChoice
         string choice = 3;
         bytes secret = 4;
+        // an answer to an AskSelect with text of the user's own or notes;
+        // without either, a selection is answered with choice
+        AskChoiceAnswer choice_answer = 5;
     }
+}
+
+// AskChoiceAnswer answers an AskSelect: one of its choices, or (if it allows
+// other answers) some text instead, and (if it allows notes) notes.
+message AskChoiceAnswer {
+    // the ID of the chosen SelectChoice; empty when answered with other
+    string choice = 1;
+    // the user's own answer instead of a choice; empty when a choice is
+    string other = 2;
+    // notes the user attached to the answer; may be empty
+    string notes = 3;
 }
