@@ -288,13 +288,18 @@ func (r *GoClientDev) Source() *Directory { // go-client-dev (../../:0:0)
 	return new(Directory).WithGraphQLQuery(q)
 }
 
-// Check that comparing an engine source with its commit catches changed,
-// untracked and deleted engine inputs, and ignores Git metadata, modification
-// times and paths that engine-dev does not build from
-func (r *GoClientDev) SourceDiffTest() *Check { // go-client-dev (../../:0:0)
-	q := r.query.Select("sourceDiffTest")
+// The comparison of an engine's source with a commit, which schemaCapture and
+// compareCodegen rely on. Its test is on an object of its own, which holds
+// nothing: the test makes its own trees, and reads none of the workspace's.
+func (r *GoClientDev) SourceComparison(ws *Workspace) *GoClientDevSourceComparison { // go-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("sourceComparison")
+	q = q.Arg("ws", ws)
 
-	return new(Check).WithGraphQLQuery(q)
+	return &GoClientDevSourceComparison{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // Path of the Go SDK source within the workspace
@@ -415,6 +420,96 @@ func (r *GoClientDevEngineChecks) Test() *Check { // go-client-dev (../../:0:0)
 // AsNode returns this GoClientDevEngineChecks as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GoClientDevEngineChecks) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The comparison of an engine's source with a commit
+type GoClientDevSourceComparison struct { // go-client-dev (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *GoClientDevSourceComparison) WithGraphQLQuery(q *querybuilder.Selection) *GoClientDevSourceComparison {
+	return &GoClientDevSourceComparison{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// A unique identifier for this GoClientDevSourceComparison.
+func (r *GoClientDevSourceComparison) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GoClientDevSourceComparison) XXX_GraphQLType() string {
+	return "GoClientDevSourceComparison"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GoClientDevSourceComparison) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GoClientDevSourceComparison) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GoClientDevSourceComparison) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *GoClientDevSourceComparison) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = GoClientDevSourceComparison{query: selectNode(Connect().QueryBuilder(), id, "GoClientDevSourceComparison")}
+	return nil
+}
+
+// Check that comparing an engine source with its commit catches changed,
+// untracked and deleted engine inputs, and ignores Git metadata, modification
+// times and paths that engine-dev does not build from
+func (r *GoClientDevSourceComparison) Test() *Check { // go-client-dev (../../:0:0)
+	q := r.query.Select("test")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this GoClientDevSourceComparison as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GoClientDevSourceComparison) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 

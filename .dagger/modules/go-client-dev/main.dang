@@ -227,38 +227,18 @@ type GoClientDev {
   }
 
   """
-  Check that comparing an engine source with its commit catches changed,
-  untracked and deleted engine inputs, and ignores Git metadata, modification
-  times and paths that engine-dev does not build from
+  The comparison of an engine's source with a commit, which schemaCapture and
+  compareCodegen rely on. Its test is on an object of its own, which holds
+  nothing: the test makes its own trees, and reads none of the workspace's.
   """
-  pub sourceDiffTest: Void @check {
-    let commitTree = directory
-      .withNewFile(".git/HEAD", "ref: refs/heads/main\n")
-      .withNewFile("README.md", "not an engine input\n")
-      .withNewFile("core/schema.go", "package core\n")
-      .withNewFile("engine/engine.go", "package engine\n")
-      .withSymlink("schema.go", "core/link.go")
-    let clean = commitTree
-      .withoutDirectory(".git")
-      .withNewFile(".git", "gitdir: /worktrees/candidate\n")
-      .withoutFile("README.md")
-      .withTimestamps(timestamp: 1)
-    if (sourceDiff(sourceManifest(clean), commitTree).exitCode != 0) {
-      raise "a clean engine source differs from its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withNewFile("core/schema.go", "package core // dirty\n")), commitTree).exitCode == 0) {
-      raise "a changed engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withNewFile("core/untracked.go", "package core\n")), commitTree).exitCode == 0) {
-      raise "an untracked engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withoutFile("engine/engine.go")), commitTree).exitCode == 0) {
-      raise "a deleted engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withoutFile("core/link.go").withSymlink("../engine/engine.go", "core/link.go")), commitTree).exitCode == 0) {
-      raise "a retargeted engine symlink matches its commit"
-    }
-    null
+  pub sourceComparison(
+    """
+    Not read. The engine identifies what a function that takes a workspace
+    returns by what it holds, which here is nothing.
+    """
+    ws: Workspace!,
+  ): SourceComparison! {
+    SourceComparison()
   }
 
   """
@@ -488,5 +468,45 @@ type EngineChecks {
     src
       .withDirectory(goSdk.sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
       .changes(src)
+  }
+}
+
+"""
+The comparison of an engine's source with a commit
+"""
+type SourceComparison {
+  """
+  Check that comparing an engine source with its commit catches changed,
+  untracked and deleted engine inputs, and ignores Git metadata, modification
+  times and paths that engine-dev does not build from
+  """
+  pub test: Void @check {
+    let commitTree = directory
+      .withNewFile(".git/HEAD", "ref: refs/heads/main\n")
+      .withNewFile("README.md", "not an engine input\n")
+      .withNewFile("core/schema.go", "package core\n")
+      .withNewFile("engine/engine.go", "package engine\n")
+      .withSymlink("schema.go", "core/link.go")
+    let clean = commitTree
+      .withoutDirectory(".git")
+      .withNewFile(".git", "gitdir: /worktrees/candidate\n")
+      .withoutFile("README.md")
+      .withTimestamps(timestamp: 1)
+    if (sourceDiff(sourceManifest(clean), commitTree).exitCode != 0) {
+      raise "a clean engine source differs from its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withNewFile("core/schema.go", "package core // dirty\n")), commitTree).exitCode == 0) {
+      raise "a changed engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withNewFile("core/untracked.go", "package core\n")), commitTree).exitCode == 0) {
+      raise "an untracked engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withoutFile("engine/engine.go")), commitTree).exitCode == 0) {
+      raise "a deleted engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withoutFile("core/link.go").withSymlink("../engine/engine.go", "core/link.go")), commitTree).exitCode == 0) {
+      raise "a retargeted engine symlink matches its commit"
+    }
+    null
   }
 }
