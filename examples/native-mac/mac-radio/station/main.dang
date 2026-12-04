@@ -2,9 +2,9 @@
 Record a radio broadcast with the speech synthesizer on a Mac.
 """
 type MacRadio {
-  let flavor: String! = "native-demo"
+  let flavor: String! = ""
 
-  new(flavor: String! = "native-demo") {
+  new(flavor: String! = "") {
     self.flavor = flavor
     self
   }

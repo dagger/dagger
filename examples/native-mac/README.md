@@ -15,6 +15,8 @@ For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records 
 
 Put the machine entry in your user configuration at `~/.config/dagger/config.toml`, or set `DAGGER_CONFIG` to the absolute path of a separate TOML file. Only the file owner can have write permission. Use absolute paths for the SSH files. The module selects a machine by its requirements.
 
+For a call such as `dagger -m core api call mac tenant`, the CLI selects the first machine entry that meets the requirements. Put a shared SSH pool first to make it the default. An explicit `--flavor` selects its matching entry.
+
 ### Lume VM
 
 Install Lume on the CLI host. Start a macOS VM and set up the build account, authorized SSH key, and Remote Login. Use `sw_vers` in the guest to check the macOS version and build. Record the guest host key under a fixed `hostKeyAlias` because the clone can have a different IP address. Stop the prepared VM and use its name as `image`. For `withSystemExec`, set `allowSystem = true` in the machine entry and permit the build account to run `sudo -n /sbin/shutdown -h now`. The provider shuts down macOS before it captures a prepared state. Set `allowRoot = true` only for machines that permit root preparation commands.
@@ -47,6 +49,7 @@ Use this option for a dedicated Mac or a VM that you manage. Provide a trusted r
 [[machines]]
 os = "macos"
 provider = "ssh"
+trustDomain = "local-builds"
 arch = "arm64"
 flavor = "native-demo"
 macOSVersion = "15.2"
@@ -57,6 +60,8 @@ knownHostsFile = "/absolute/path/to/mac_known_hosts"
 reset = ["/usr/local/bin/reset-build-mac"]
 revision = "15.2-24C101-native-demo-v1"
 ```
+
+Set `trustDomain` on a dedicated pool to allow compatible, trusted tenants to run on the same Mac at the same time. Each action has a separate workspace. When the group finishes, the provider runs the configured reset.
 
 Set `revision` and `macOSBuild` to let the Engine reuse results across sessions from the same CLI host. Also set `xcodeBuild` when the entry has an `xcodeVersion`. Change `revision` when you change the base image or toolchain. If the identity is incomplete, results stay in the current session. Use the prototype with trusted workloads.
 
