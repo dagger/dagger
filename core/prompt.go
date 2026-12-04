@@ -55,6 +55,126 @@ type Prompt struct {
 	// Key, if set, remembers answers beyond the session (see
 	// PromptRequest.Key).
 	Key string
+	// Choices are the choices Prompt.choice offers, in order, added with
+	// Prompt.withChoice.
+	Choices []PromptOption
+}
+
+// PromptOption is one of the choices a Prompt offers.
+type PromptOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+// WithChoice returns a copy of p offering one more choice, after checking it
+// can be told apart from the others.
+func (p *Prompt) WithChoice(opt PromptOption) (*Prompt, error) {
+	if opt.ID == "" {
+		return nil, errors.New("a choice needs an ID")
+	}
+	if opt.Label == "" {
+		return nil, fmt.Errorf("choice %q needs a label", opt.ID)
+	}
+	for _, c := range p.Choices {
+		if c.ID == opt.ID {
+			return nil, fmt.Errorf("choice %q is already offered", opt.ID)
+		}
+		if opt.Recommended && c.Recommended {
+			return nil, fmt.Errorf("choice %q is already recommended: only one choice may be", c.ID)
+		}
+	}
+	cp := *p
+	cp.Choices = append(append([]PromptOption(nil), p.Choices...), opt)
+	return &cp, nil
+}
+
+// Question completes req, which sets the kind of answer wanted, into the
+// whole question p asks: its message, and how its answer is remembered. It
+// only defines the question; Query.prompt's fields ask it with Server.Prompt
+// and wait for the answer.
+func (p *Prompt) Question(req *PromptRequest) *PromptRequest {
+	req.Kind = "prompt"
+	req.Message = p.Message
+	req.Remember = true
+	req.Key = p.Key
+	return req
+}
+
+// ChoiceQuestion is the question asking for one of p's choices (see
+// Question), or an error when p offers fewer than two.
+//
+// The choice selected to begin with is the recommended one, else the first,
+// which is not recommended for it: only a recommended choice answers when
+// nobody can be asked.
+func (p *Prompt) ChoiceQuestion(allowOther, allowNotes bool) (*PromptRequest, error) {
+	if len(p.Choices) < 2 {
+		return nil, fmt.Errorf("Prompt.choice needs at least two choices, offered with Prompt.withChoice; %d are", len(p.Choices))
+	}
+	sel := &PromptSelect{
+		Default:     p.Choices[0].ID,
+		Recommended: p.Recommended(),
+		AllowOther:  allowOther,
+		AllowNotes:  allowNotes,
+	}
+	if sel.Recommended != "" {
+		sel.Default = sel.Recommended
+	}
+	for _, c := range p.Choices {
+		sel.Choices = append(sel.Choices, PromptChoice{ID: c.ID, Label: c.Label, Description: c.Description})
+	}
+	return p.Question(&PromptRequest{Select: sel}), nil
+}
+
+// Recommended is the ID of the choice recommended, or "" when none is.
+func (p *Prompt) Recommended() string {
+	for _, c := range p.Choices {
+		if c.Recommended {
+			return c.ID
+		}
+	}
+	return ""
+}
+
+// PromptChoiceAnswer is the answer to Prompt.choice (PromptAnswer in the
+// API): the choice made, or the user's own answer instead, and their notes.
+type PromptChoiceAnswer struct {
+	Choice string `field:"true" experimental:"Prompt APIs are likely to change." doc:"The ID of the choice made, or an empty string when the user answered in their own words (other)."`
+	Other  string `field:"true" experimental:"Prompt APIs are likely to change." doc:"The user's answer in their own words, instead of a choice; an empty string when they made one."`
+	Notes  string `field:"true" experimental:"Prompt APIs are likely to change." doc:"Notes the user attached to their answer; may be empty."`
+}
+
+func (PromptChoiceAnswer) Type() *ast.Type {
+	return &ast.Type{
+		NamedType: "PromptAnswer",
+		NonNull:   true,
+	}
+}
+
+func (PromptChoiceAnswer) TypeDescription() string {
+	return "The user's answer to a question with choices."
+}
+
+var _ dagql.PersistedObject = PromptChoiceAnswer{}
+var _ dagql.PersistedObjectDecoder = PromptChoiceAnswer{}
+
+type persistedPromptChoiceAnswerPayload struct {
+	Choice string `json:"choice,omitempty"`
+	Other  string `json:"other,omitempty"`
+	Notes  string `json:"notes,omitempty"`
+}
+
+func (a PromptChoiceAnswer) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	return encodePersistedObjectPayload(persistedPromptChoiceAnswerPayload(a))
+}
+
+func (PromptChoiceAnswer) DecodePersistedObject(_ context.Context, _ *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
+	var persisted persistedPromptChoiceAnswerPayload
+	if err := json.Unmarshal(payload, &persisted); err != nil {
+		return nil, fmt.Errorf("decode persisted prompt answer payload: %w", err)
+	}
+	return PromptChoiceAnswer(persisted), nil
 }
 
 func (*Prompt) Type() *ast.Type {
@@ -75,15 +195,16 @@ var _ dagql.PersistedObject = (*Prompt)(nil)
 var _ dagql.PersistedObjectDecoder = (*Prompt)(nil)
 
 type persistedPromptPayload struct {
-	Message string `json:"message"`
-	Key     string `json:"key,omitempty"`
+	Message string         `json:"message"`
+	Key     string         `json:"key,omitempty"`
+	Choices []PromptOption `json:"choices,omitempty"`
 }
 
 func (p *Prompt) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
 	if p == nil {
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted prompt: nil prompt")
 	}
-	return encodePersistedObjectPayload(persistedPromptPayload{Message: p.Message, Key: p.Key})
+	return encodePersistedObjectPayload(persistedPromptPayload{Message: p.Message, Key: p.Key, Choices: p.Choices})
 }
 
 func (*Prompt) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -91,7 +212,7 @@ func (*Prompt) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 	if err := json.Unmarshal(payload, &persisted); err != nil {
 		return nil, fmt.Errorf("decode persisted prompt payload: %w", err)
 	}
-	return &Prompt{Message: persisted.Message, Key: persisted.Key}, nil
+	return &Prompt{Message: persisted.Message, Key: persisted.Key, Choices: persisted.Choices}, nil
 }
 
 type PromptBoolean struct {

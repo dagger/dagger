@@ -79,6 +79,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	{Name: "core.LLMContent", Typed: (*LLMContent)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.LLMVariable", Typed: (*LLMVariable)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.Prompt", Typed: (*Prompt)(nil), Visitor: dagql.PersistedNoReferences{}},
+	{Name: "core.PromptChoiceAnswer", Typed: PromptChoiceAnswer{}, Visitor: dagql.PersistedNoReferences{}},
 }
 
 func init() {

@@ -148,6 +148,18 @@ func TestPersistedMetadataFamiliesSurviveRestart(t *testing.T) {
 		{"naming-term", &NamingTerm{Spelling: "gRPC", Capitalized: "Grpc"}, func(t *testing.T, restored dagql.Typed) {
 			require.Equal(t, &NamingTerm{Spelling: "gRPC", Capitalized: "Grpc"}, restored)
 		}},
+		{"prompt-choices", &Prompt{Message: "Which?", Key: "db", Choices: []PromptOption{
+			{ID: "pg", Label: "Postgres", Description: "Relational."},
+			{ID: "sqlite", Label: "SQLite", Recommended: true},
+		}}, func(t *testing.T, restored dagql.Typed) {
+			require.Equal(t, &Prompt{Message: "Which?", Key: "db", Choices: []PromptOption{
+				{ID: "pg", Label: "Postgres", Description: "Relational."},
+				{ID: "sqlite", Label: "SQLite", Recommended: true},
+			}}, restored, "the choices offered are part of the prompt")
+		}},
+		{"prompt-answer", PromptChoiceAnswer{Other: "MySQL", Notes: "what we run"}, func(t *testing.T, restored dagql.Typed) {
+			require.Equal(t, PromptChoiceAnswer{Other: "MySQL", Notes: "what we run"}, restored)
+		}},
 	}
 
 	type saved struct {
