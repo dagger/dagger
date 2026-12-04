@@ -372,6 +372,19 @@ func (db *DB) liveTraceID() TraceID {
 	return TraceID{}
 }
 
+// LiveTraceID is the trace this client's own session publishes into; see
+// liveTraceID.
+func (db *DB) LiveTraceID() TraceID {
+	return db.liveTraceID()
+}
+
+// SessionTitle is the title the engine gave the live session
+// (Query.setSessionTitle), which arrives as a rename of the primary span; ""
+// until there is one.
+func (db *DB) SessionTitle() string {
+	return db.namesFromLog[db.PrimarySpan]
+}
+
 // publishedIn reports whether any of the agent's spans belong to the given
 // trace. An invalid trace ID matches nothing: with no live session to compare
 // against, every agent is foreign.
