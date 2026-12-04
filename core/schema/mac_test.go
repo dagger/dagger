@@ -148,15 +148,31 @@ func TestMacModuleReturnRetentionKeepsSessionScope(t *testing.T) {
 }
 
 func TestMacSchemaViewsAndCodegen(t *testing.T) {
-	for _, version := range []string{"v0.18.0", "v0.21.10", "v1.0.0-beta.17", engine.IdentifierCasingVersion, "v1.0.0"} {
-		t.Run(version, func(t *testing.T) {
-			view := call.View(engine.APIViewVersion(version))
+	for _, test := range []struct {
+		version   string
+		available bool
+	}{
+		{"v0.18.0", false},
+		{"v0.21.10", false},
+		{engine.IdentifierCasingVersion, false},
+		{"v1.0.0-beta.31", false},
+		{macAPIViewVersion, true},
+		{"v1.0.0", true},
+	} {
+		t.Run(test.version, func(t *testing.T) {
+			view := call.View(engine.APIViewVersion(test.version))
 			ctx, dag := newNestingTestServer(t, view)
 
 			encoded, err := getSchemaJSON(core.TypesToIgnoreForModuleIntrospection, core.FieldsToIgnoreForModuleIntrospection, view, dag)
 			require.NoError(t, err)
 			schema := decodeSchemaResponse(t, encoded).Schema
 			mac := schemaField(schema.Query(), "mac")
+			if !test.available {
+				require.Nil(t, mac)
+				require.Nil(t, schema.Types.Get("Mac"))
+				require.Nil(t, schema.Types.Get("MacTenant"))
+				return
+			}
 			require.NotNil(t, mac)
 			require.True(t, schemaArgument(t, mac, "macOSVersion").IsOptional())
 			require.NotNil(t, schemaField(schema.Types.Get("Mac"), "desktop"))
