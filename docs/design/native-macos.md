@@ -348,7 +348,13 @@ A provider maps macOS and Xcode selectors to available images. A provider-specif
 
 On a supported Apple silicon host, a Dagger installation is sufficient to request a local Mac. The user can run `dagger -m core api call mac terminal` without provider configuration, a separate runtime installation, or a prepared VM.
 
-The CLI owns the Cua host daemon lifecycle. When execution first needs a VM, the CLI obtains a pinned Cua executable, verifies it against the release digest, and starts it on a private Unix socket. The CLI uses Cua's gRPC API for runtime setup and VM management. Cua supplies Lume. Runtime setup, image download, and boot run headlessly and report progress in the Dagger trace. Concurrent callers share initialization. Interrupted setup can be retried.
+Keep the Cua daemon for the prototype. Dagger selects the image, shares compatible VMs between tenants, and caches action results. When an action needs a VM, the CLI downloads and verifies a pinned Cua executable and starts it on a private Unix socket. Cua installs a pinned Lume release and calls Lume to pull the image, clone the base, and start the VM. Lume runs the guest using Apple’s Virtualization.framework. Concurrent callers share initialization. VM setup runs headlessly and reports progress in the Dagger trace. [Lume architecture](https://cua.ai/docs/lume)
+
+The pinned Sequoia image transfers 19.78 GB (18.42 GiB) on first use. Lume verifies individual chunks and can reuse completed chunks across attempts. Cua 0.31.13 disables this cache in its private Lume configuration. The prototype reuses a completed base, but an interrupted first pull can download the entire image again. [Cua configuration](https://github.com/trycua/cua/blob/cua-sdk-v0.31.13/libs/cua/crates/cua-vmm/src/lume/builtin.rs#L609-L645) · [Lume chunk cache](https://github.com/trycua/cua/blob/lume-v0.7.0/libs/lume/src/ContainerRegistry/ImageContainerRegistry.swift#L888-L906)
+
+Before shipping, show the compressed transfer size before the image pull starts. Enable persistent chunk caching in Dagger’s private runtime directory and report progress including bytes already available locally. Interrupt the CLI during a first pull, stop the transfer, and retry from a new CLI process. Verify from the requested chunk digests that the second pull fetches only missing chunks and boots the expected macOS build.
+
+Reconsider direct Lume integration if Cua repeatedly prevents Dagger from controlling local VM behavior through its API or configuration. Dagger could still install Lume automatically. It would then own runtime installation, the image pull and clone sequence, progress reporting, and cleanup after a failed request. Both approaches need the same image bytes on an empty host.
 
 The local provider uses public upstream macOS images. Dagger maintains a small manifest of supported images, immutable registry digests, verified macOS builds, architecture, host compatibility, and any verified Xcode version. An omitted version prefers a supported image in the host’s macOS major version, then another compatible default. A major version such as `15` selects a supported build in that series. A more specific request such as `15.2` must match the requested release. If no image satisfies all requirements, report the available versions before downloading a runtime or booting a VM. Cua currently documents public image tags for macOS 15 and 26. A major tag alone cannot establish a particular guest build. [Cua image catalog](https://cua.ai/docs/cua-sdk/reference/os-image-catalog)
 
@@ -356,7 +362,7 @@ Resolve the base from manifest metadata before the DagQL cache lookup. Include t
 
 Use the local provider on a trusted Mac. Cua exposes its control API through a private Unix socket. Its current Lume backend also exposes a host-local HTTP control port without authentication. Other accounts with access to that host must be trusted.
 
-Verify first use on an Apple silicon host with only Dagger installed. Open a guest shell, run two concurrent ordinary tenants on one VM, and repeat after a CLI restart. Check a missing exact version and a remote cache hit with no local VM. Record the fetched image digest, actual guest build, and whether a host window opened.
+Verify first use with the release CLI on an Apple silicon Mac under a standard user account with Gatekeeper enabled and an empty runtime cache. The shell must open without an administrator password or a security override. Open a guest shell, run two concurrent ordinary tenants on one VM, and repeat after a CLI restart. Check a missing exact version and a remote cache hit with no local VM. Record the fetched image digest, actual guest build, and whether a host window opened.
 
 ### 7.3 Client configuration
 
