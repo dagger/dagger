@@ -1,9 +1,9 @@
 use strict;
 use warnings;
 use Cwd qw(getcwd);
-use Errno qw(EEXIST ENOENT);
+use Errno qw(EEXIST EINTR ENOENT);
 use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
-use POSIX qw(_exit setpgid);
+use POSIX qw(WNOHANG _exit setpgid);
 use Time::HiRes qw(sleep);
 
 # Reserve each input name on the actual guest filesystem. Exclusive creation
@@ -30,6 +30,80 @@ sub reserve_input_paths {
     }
     close $manifest or die "Close Mac input paths: $!\n";
 }
+
+sub exec_command {
+    my ($secret_file, @args) = @_;
+    if (length $secret_file) {
+        exec "/bin/sh", "-c", '. "$1"; shift; exec "$@"', "mac", $secret_file, @args;
+    } else {
+        exec { $args[0] } @args;
+    }
+    die "Start Mac command: $!\n";
+}
+
+sub shared_group_is_live {
+    my ($leader) = @_;
+    open my $processes, "-|", "/bin/ps", "-axo", "pgid=,stat="
+        or die "List Mac action processes: $!\n";
+    my $live = 0;
+    while (my $line = <$processes>) {
+        my ($group, $status) = split ' ', $line;
+        next unless defined $status;
+        $live = 1 if $group == $leader && $status !~ /^Z/;
+    }
+    close $processes or die "List Mac action processes: $?\n";
+    return $live;
+}
+
+sub run_shared_command {
+    my @args = @_;
+    my $launcher = $$;
+    pipe(my $status_pipe, my $result) or die "Create Mac action status pipe: $!\n";
+    my $leader = fork();
+    defined $leader or die "Start shared Mac action supervisor: $!\n";
+    if ($leader == 0) {
+        close $status_pipe;
+        defined setpgid(0, 0) or die "Set Mac action process group: $!\n";
+        my $command = fork();
+        defined $command or die "Start shared Mac action: $!\n";
+        if ($command == 0) {
+            close $result;
+            exec_command(@args);
+        }
+        $SIG{PIPE} = 'IGNORE';
+        while (getppid() == $launcher) {
+            if ($command) {
+                my $ready = waitpid($command, WNOHANG);
+                if ($ready == $command) {
+                    my $status = $?;
+                    last if !(print {$result} "$status\n") || !close $result;
+                    $command = 0;
+                } elsif ($ready == -1 && $! != EINTR) {
+                    last;
+                }
+            }
+            sleep 0.02;
+        }
+        # The launcher can be killed by Buildbarn before it reads the status.
+        kill 'KILL', -$$;
+        _exit(1);
+    }
+    setpgid($leader, $leader);
+    close $result;
+    my $status = <$status_pipe>;
+    close $status_pipe;
+    # Keep the leader unreaped until verification so its ID cannot be reused.
+    kill 'KILL', -$leader;
+    my $live = shared_group_is_live($leader);
+    for (my $i = 0; $i < 50 && $live; ++$i) {
+        sleep 0.1;
+        $live = shared_group_is_live($leader);
+    }
+    die "Shared Mac action processes did not stop\n" if $live;
+    waitpid($leader, 0) == $leader or die "Reap shared Mac action supervisor: $!\n";
+    defined $status && $status =~ /^\d+\n$/ or die "Missing shared Mac action exit status\n";
+    return 0 + $status;
+}
 return 1 if caller;
 
 my $control = getcwd();
@@ -42,7 +116,7 @@ system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $worksp
     or die "Extract Mac workspace: $?\n";
 exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
 
-my ($workdir, $secret_file, $measure_simulator, $count) = splice @ARGV, 0, 4;
+my ($workdir, $secret_file, $mode, $count) = splice @ARGV, 0, 4;
 my @outputs = splice @ARGV, 0, $count;
 sub directory_path {
     my ($base, $relative, $create) = @_;
@@ -68,51 +142,48 @@ for my $output (@outputs) {
     directory_path($working, $1, 1) if $output =~ m{^(.+)/[^/]+$}s;
 }
 
-# Run the command in its own process group. The watcher kills that group if
-# Buildbarn kills this launcher, including during execution timeout.
-my $sampler;
-if ($measure_simulator) {
-    require "$control/simulator.pl";
-    my $baseline = DaggerMacSimulator::sample_processes();
-    $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
-}
-
-my $launcher = $$;
-my $pid = fork();
-defined $pid or die "Start Mac command: $!\n";
-if ($pid == 0) {
-    defined setpgid(0, 0) or die "Set Mac command process group: $!\n";
-    if (length $secret_file) {
-        exec "/bin/sh", "-c", '. "$1"; shift; exec "$@"', "mac", $secret_file, @ARGV;
-    } else {
-        exec { $ARGV[0] } @ARGV;
-    }
-    die "Start Mac command: $!\n";
-}
-setpgid($pid, $pid);
-my $watcher = fork();
-if (!defined $watcher) {
-    kill 'KILL', -$pid;
-    waitpid($pid, 0);
-    die "Start Mac command watcher: $!\n";
-}
-if ($watcher == 0) {
-    close STDIN;
-    close STDOUT;
-    close STDERR;
-    while (getppid() == $launcher) { sleep 0.1; }
-    kill 'KILL', -$pid;
-    _exit(0);
-}
 my $status;
-if ($sampler) {
-    $status = DaggerMacSimulator::wait_command($sampler, $pid, "$control/simulator-usage");
+if ($mode eq "shared") {
+    $status = run_shared_command($secret_file, @ARGV);
 } else {
-    waitpid($pid, 0);
-    $status = $?;
+    # The watcher kills the command group if Buildbarn kills this launcher.
+    my $sampler;
+    if ($mode eq "1") {
+        require "$control/simulator.pl";
+        my $baseline = DaggerMacSimulator::sample_processes();
+        $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
+    }
+    my $launcher = $$;
+    my $pid = fork();
+    defined $pid or die "Start Mac command: $!\n";
+    if ($pid == 0) {
+        defined setpgid(0, 0) or die "Set Mac command process group: $!\n";
+        exec_command($secret_file, @ARGV);
+    }
+    setpgid($pid, $pid);
+    my $watcher = fork();
+    if (!defined $watcher) {
+        kill 'KILL', -$pid;
+        waitpid($pid, 0);
+        die "Start Mac command watcher: $!\n";
+    }
+    if ($watcher == 0) {
+        close STDIN;
+        close STDOUT;
+        close STDERR;
+        while (getppid() == $launcher) { sleep 0.1; }
+        kill 'KILL', -$pid;
+        _exit(0);
+    }
+    if ($sampler) {
+        $status = DaggerMacSimulator::wait_command($sampler, $pid, "$control/simulator-usage");
+    } else {
+        waitpid($pid, 0);
+        $status = $?;
+    }
+    kill 'KILL', $watcher;
+    waitpid($watcher, 0);
 }
-kill 'KILL', $watcher;
-waitpid($watcher, 0);
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status != 0;
 exit 0 if !@outputs;
 
