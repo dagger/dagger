@@ -255,9 +255,9 @@ func (c snapshotCatalog) collect(ctx context.Context, before time.Time) {
 	}
 }
 
-func (p *Provider) bootFromState(ctx context.Context, m machine, parent, name string) (*guest, error) {
+func (p *Provider) bootFromState(ctx context.Context, m machine, parent, name string, onCloned func() error) (*guest, error) {
 	if !p.snapshotRecord(parent).Persistent {
-		return m.boot(ctx, parent, name)
+		return m.boot(ctx, parent, name, onCloned)
 	}
 	catalog, err := openSnapshotCatalog()
 	if err != nil {
@@ -267,7 +267,7 @@ func (p *Provider) bootFromState(ctx context.Context, m machine, parent, name st
 	if err := lockSnapshot(ctx, lock, true); err != nil {
 		return nil, err
 	}
-	g, err := m.boot(ctx, parent, name)
+	g, err := m.boot(ctx, parent, name, onCloned)
 	if unlockErr := lock.Close(); unlockErr != nil {
 		if g != nil {
 			return nil, errors.Join(unlockErr, g.dispose(ctx))

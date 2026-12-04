@@ -104,6 +104,9 @@ func (g *guest) dispose(parent context.Context) (rerr error) {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
+	if g.gateway == nil {
+		defer func() { rerr = errors.Join(rerr, closeSharedGateway(ctx, g.vm)) }()
+	}
 	// A failed clone may already have created a VM directory. Delete the
 	// allocation by its unique name, even when boot did not complete.
 	_, _ = run(ctx, nil, "lume", "stop", g.vm, "--force")

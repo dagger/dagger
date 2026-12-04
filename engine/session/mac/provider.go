@@ -70,6 +70,7 @@ type Provider struct {
 	preparations     map[string]*preparation
 	connections      map[string]leaseSocket
 	affinities       map[string]*guestAffinity
+	sharedPins       map[string]*lumeSharedRef
 }
 
 type preparation struct {
@@ -94,7 +95,7 @@ func NewProvider(ctx context.Context, host string) *Provider {
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
 		machines: make(map[string]machine), snapshots: make(map[string]snapshotRecord),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
-		affinities: make(map[string]*guestAffinity),
+		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*lumeSharedRef),
 	}
 }
 
@@ -147,6 +148,9 @@ func (p *Provider) Close() error {
 		}
 		for _, id := range affinities {
 			clean(func() error { return p.releaseAffinity(p.root, id) })
+		}
+		for _, pin := range p.sharedPins {
+			clean(func() error { return pin.release(p.root, true) })
 		}
 		for id, snapshot := range p.snapshots {
 			if snapshot.Persistent {
@@ -361,7 +365,7 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation, name string) (_ *guest, rerr error) {
 	ctx, span := startSpan(ctx, "Capture Mac snapshot")
 	defer endSpan(span, &rerr)
-	g, err := p.bootFromState(ctx, m, parent, name)
+	g, err := p.bootDedicatedLume(ctx, m, parent, name)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +403,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 	}
 	var g *guest
 	if m.Provider == "lume" {
-		g, err = p.bootFromState(ctx, m, parent, "")
+		g, err = p.bootDedicatedLume(ctx, m, parent, "")
 	} else {
 		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
 	}
@@ -479,11 +483,28 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if len(r.Secrets) > 0 {
 		use = guestSecret
 	}
-	ctx, g, release, err := p.acquireGuest(ctx, r.Environment, r.State, r.Replay, r.Exclusive || use == guestSecret, r.Affinity, use)
-	if err != nil {
-		return err
+	var g *guest
+	if p.canShareLume(ctx, r) {
+		var ref *lumeSharedRef
+		g, ref, err = p.acquireSharedLume(ctx, r.Environment, r.State)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			cleanup := g.release(ctx)
+			rerr = errors.Join(rerr, cleanup, ref.release(ctx, rerr == nil && cleanup == nil && ctx.Err() == nil))
+		}()
+		if err := stream.SetHeader(metadata.Pairs(SharedLeaseHeader, "1")); err != nil {
+			return err
+		}
+	} else {
+		var release func() error
+		ctx, g, release, err = p.acquireGuest(ctx, r.Environment, r.State, r.Replay, r.Exclusive || use == guestSecret, r.Affinity, use)
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, release()) }()
 	}
-	defer func() { rerr = errors.Join(rerr, release()) }()
 	state := r.State
 	if state == "" {
 		state = r.Environment
@@ -509,6 +530,18 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		return err
 	}
 	return waitForRelease(ctx, stream.Recv)
+}
+
+func (p *Provider) canShareLume(ctx context.Context, r *LeaseRequest) bool {
+	if r.Exclusive || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
+		return false
+	}
+	values := metadata.ValueFromIncomingContext(ctx, SafeReuseHeader)
+	if len(values) != 1 || values[0] != "1" {
+		return false
+	}
+	m, _, err := p.lookup(r.Environment, r.State)
+	return err == nil && m.Provider == "lume"
 }
 
 func (p *Provider) Connect(stream Machines_ConnectServer) error {
@@ -545,6 +578,7 @@ type guest struct {
 	tunnel                   *exec.Cmd
 	tunnelDone               chan struct{}
 	tunnelErr                error
+	shared                   bool
 }
 
 func newGuest(m machine) *guest {
@@ -640,7 +674,7 @@ func (g *guest) verify(ctx context.Context) (rerr error) {
 	return nil
 }
 
-func (m machine) boot(ctx context.Context, parent string, name string) (_ *guest, rerr error) {
+func (m machine) boot(ctx context.Context, parent, name string, onCloned func() error) (_ *guest, rerr error) {
 	if err := requireStoppedVM(ctx, parent); err != nil {
 		return nil, err
 	}
@@ -670,6 +704,11 @@ func (m machine) boot(ctx context.Context, parent string, name string) (_ *guest
 	}
 	if g.lumeAllocation != nil {
 		if err := g.lumeAllocation.cloned(); err != nil {
+			return nil, err
+		}
+	}
+	if onCloned != nil {
+		if err := onCloned(); err != nil {
 			return nil, err
 		}
 	}

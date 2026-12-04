@@ -33,6 +33,11 @@ type lumeAllocation struct {
 }
 
 func openLumeAllocationJournal() (lumeAllocationJournal, error) {
+	dir, err := openLumeStoreDirectory("mac-allocations-v1")
+	return lumeAllocationJournal(dir), err
+}
+
+func openLumeStoreDirectory(kind string) (string, error) {
 	bin, err := exec.LookPath("lume")
 	if err != nil {
 		return "", err
@@ -43,8 +48,7 @@ func openLumeAllocationJournal() (lumeAllocationJournal, error) {
 	}
 	// Keep a local Lume installation separate from remote CLI wrappers.
 	key := sha256.Sum256([]byte(bin))
-	dir, err := openPrivateMacDirectory(fmt.Sprintf("mac-allocations-v1/%x", key))
-	return lumeAllocationJournal(dir), err
+	return openPrivateMacDirectory(fmt.Sprintf("%s/%x", kind, key))
 }
 
 func (j lumeAllocationJournal) path(vm string) string {
