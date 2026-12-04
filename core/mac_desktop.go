@@ -41,7 +41,9 @@ func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService
 	if err != nil {
 		return err
 	}
-	if err = stream.Send(&mac.DesktopRequest{Environment: state.Environment, State: state.State, Replay: state.Replay}); err != nil {
+	if err = stream.Send(&mac.DesktopRequest{
+		Environment: state.Environment, State: state.State, Replay: state.Replay, Affinity: svc.MacDesktopAffinity,
+	}); err != nil {
 		return err
 	}
 	ready, err := stream.Recv()
