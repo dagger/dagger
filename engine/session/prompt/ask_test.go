@@ -101,7 +101,8 @@ func TestPromptAskFallback(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, &AskResponse{Answer: &AskResponse_Boolean{Boolean: false}}, res)
 		// Plain frontends show only the prompt: it names who asks.
-		require.Equal(t, []string{"Shall **we**?\n\n" + `(requested by agent "worker", module "keeper", function "Keeper.go")`}, h.prompts)
+		require.Equal(t, []string{"Proceed?\n\nShall **we**?\n\n" + `(requested by agent "worker", module "keeper", function "Keeper.go")`}, h.prompts,
+			"plain prompts have no title of their own: it heads the text")
 	})
 	t.Run("text", func(t *testing.T) {
 		h := &textHandler{answer: "hello"}
@@ -177,11 +178,12 @@ func TestPromptAskChoiceFallback(t *testing.T) {
 		{name: "by number", answers: []any{"1"}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 1},
 		{name: "by label", answers: []any{" postgres "}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 1},
 		{
-			name: "not a choice asks again", answers: []any{"7", "mongo", "3"},
-			want: NewChoiceAnswer("none", "", ""), wantAsked: 3, wantPrompt: `"mongo" is not one of the choices. Answer with a number from 1 to 3`,
+			name: "not a choice asks again", answers: []any{"7", "mongo", "pg", "3"},
+			want: NewChoiceAnswer("none", "", ""), wantAsked: 4, wantPrompt: `"mongo" is not one of the choices. Answer with a number from 1 to 3`,
 		},
 		{name: "other", other: true, answers: []any{"MySQL"}, want: NewChoiceAnswer("", "MySQL", ""), wantAsked: 1},
-		{name: "a number is never other", other: true, answers: []any{"9", "2"}, want: NewChoiceAnswer("sqlite", "", ""), wantAsked: 2},
+		{name: "a number past the choices is other", other: true, answers: []any{"5432"}, want: NewChoiceAnswer("", "5432", ""), wantAsked: 1},
+		{name: "an ID is other", other: true, answers: []any{"pg"}, want: NewChoiceAnswer("", "pg", ""), wantAsked: 1},
 		{name: "notes", notes: true, answers: []any{"1", "keep it small "}, want: NewChoiceAnswer("pg", "", "keep it small"), wantAsked: 2},
 		{name: "no notes", notes: true, answers: []any{"1", nil}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 2},
 	} {
@@ -198,9 +200,11 @@ func TestPromptAskChoiceFallback(t *testing.T) {
 	}
 
 	h := &textHandler{answers: []any{nil}}
-	_, err := NewPromptAttachable(h).PromptAsk(t.Context(), choiceAsk(true, false))
+	titled := choiceAsk(true, false)
+	titled.Title = "Pick a database"
+	_, err := NewPromptAttachable(h).PromptAsk(t.Context(), titled)
 	require.NoError(t, err)
-	require.Equal(t, "Which database?\n\n"+`(requested by module "keeper")`+"\n\n"+
+	require.Equal(t, "Pick a database\n\nWhich database?\n\n"+`(requested by module "keeper")`+"\n\n"+
 		"  1. Postgres\n"+
 		"     Relational.\n"+
 		"     Battle-tested.\n"+
@@ -240,6 +244,26 @@ func TestPromptAskChoiceAnswers(t *testing.T) {
 			require.Equal(t, tc.resp, res)
 		})
 	}
+}
+
+// Rewriting the remembered answers keeps what this client does not know: a
+// later client's fields, and its entries.
+func TestPromptAskRememberedKeepsUnknown(t *testing.T) {
+	dir := useTempConfig(t)
+	file := filepath.Join(dir, "prompt-answers.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"answers":{"later":{"choice":"pg","future":[1,2]},"odd":{"novel":true}}}`), 0600))
+	h := &askHandler{resp: &AskResponse{Answer: &AskResponse_Boolean{Boolean: true}}}
+	_, err := NewPromptAttachable(h).PromptAsk(t.Context(), boolAsk("mine"))
+	require.NoError(t, err)
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"answers":{"later":{"choice":"pg","future":[1,2]},"odd":{"novel":true},"mine":{"boolean":true}}}`, string(data))
+
+	// An entry this client cannot read asks.
+	odd := boolAsk("odd")
+	_, err = NewPromptAttachable(h).PromptAsk(t.Context(), odd)
+	require.NoError(t, err)
+	require.Len(t, h.asked, 2)
 }
 
 func TestPromptAskChoiceRemembered(t *testing.T) {
