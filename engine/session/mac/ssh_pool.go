@@ -51,6 +51,9 @@ if [ "$#" -gt 1 ]; then
     exit 0
 fi
 rm -f "$pool/lease/ready"
+if [ -d "$pool/lease/machine-files" ]; then
+    restore_machine_files || exit 76
+fi
 reset_and_verify || exit 76
 for workspace in "$pool"/lease/workspaces/*; do
     id=${workspace##*/}
@@ -116,6 +119,7 @@ func reservationScript(reset, verify, operation string) string {
 	return "set -eu\numask 077\npool=$1\nid=$2\nsharing=$3\nwork_prefix=$4\n" +
 		"reset_mac() {\n" + reset + "\n}\n" +
 		"verify_mac() {\n" + verify + "\n}\n" +
+		"restore_machine_files() { /usr/bin/perl -e " + quote(machineFilesScript) + " -- restore '' '' \"$pool/lease/machine-files\"; }\n" +
 		resetChecks + operation
 }
 
