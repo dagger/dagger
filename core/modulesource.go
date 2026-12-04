@@ -1274,6 +1274,15 @@ func (src *ModuleSource) AsString() string {
 	}
 }
 
+// HostPath is AsString, or the host path of a directory source that a module
+// loaded from its own tree on the host.
+func (src *ModuleSource) HostPath() string {
+	if src.Kind == ModuleSourceKindDir && src.DirSrc.OriginHostPath != "" {
+		return filepath.Join(src.DirSrc.OriginHostPath, src.SourceRootSubpath)
+	}
+	return src.AsString()
+}
+
 func (src *ModuleSource) Pin() string {
 	switch src.Kind {
 	case ModuleSourceKindLocal:

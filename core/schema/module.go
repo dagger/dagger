@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/sdk"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	dagqlintrospection "github.com/dagger/dagger/dagql/introspection"
@@ -2324,6 +2325,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	}
 
 	var src dagql.ObjectResult[*core.ModuleSource]
+	var settings []dagql.NamedInput
 	if kind == core.ModuleSourceKindGit {
 		sel := gitClientModuleSourceSelector(args.Address, args.RefPin)
 		caller, callerErr := self.Server.ModuleParent(ctx)
@@ -2365,6 +2367,13 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}
+		ws, err := self.Server.CurrentWorkspace(ctx)
+		if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
+			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
+		}
+		if settings, err = workspaceSettingsFor(ctx, self, ws, caller.Self().Source.Value.Self(), src.Self()); err != nil {
+			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
+		}
 	} else if !errors.Is(err, core.ErrNoCurrentModule) {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	} else {
@@ -2381,13 +2390,88 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		}); err != nil {
 			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 		}
+		if settings, err = workspaceSettingsFor(ctx, self, ws.Self(), nil, src.Self()); err != nil {
+			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
+		}
 	}
 
 	var mod dagql.ObjectResult[*core.Module]
-	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"}); err != nil {
+	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule", Args: settings}); err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	}
 	return void, self.ServeModule(ctx, mod, false, false)
+}
+
+// workspaceSettingsFor returns the asModule args that make the settings of
+// ws's [modules.<name>] entry for src's path (a module picks its own name), in
+// the config the CLI sees, replace the constructor args a generated client
+// passes. ws's own dagger.toml must declare the client: in the module scope of
+// the caller, or, for a client that is not a module (nil caller), in the
+// deepest scope containing ws's working directory.
+func workspaceSettingsFor(ctx context.Context, query *core.Query, ws *core.Workspace, caller, src *core.ModuleSource) ([]dagql.NamedInput, error) {
+	srcPath := src.HostPath()
+	if ws == nil || ws.HostPath() == "" || ws.ConfigFile == "" || srcPath == "" {
+		return nil, nil
+	}
+	target, _ := filepath.Rel(ws.HostPath(), srcPath)
+	target = filepath.ToSlash(target)
+	if caller != nil {
+		scopePath, _ := filepath.Rel(ws.HostPath(), caller.AsString())
+		if caller.Kind != core.ModuleSourceKindLocal || !slices.Contains(ws.ModuleClients(filepath.ToSlash(scopePath)), target) {
+			return nil, nil
+		}
+	}
+	cfg, err := workspaceEffectiveConfig(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	configDir := filepath.Dir(cleanWorkspaceRelPath(ws.ConfigFile))
+	if caller == nil && !deepestScopeListsClient(cfg, configDir, ws.Cwd, target) {
+		return nil, nil
+	}
+	var matches []string
+	for name, entry := range cfg.Modules {
+		entryPath := workspace.ResolveModuleEntrySource(configDir, entry.Source)
+		if !filepath.IsAbs(entryPath) {
+			entryPath = filepath.Join(ws.HostPath(), entryPath)
+		}
+		if workspace.IsLocalRef(entry.Source, entry.Pin) && entryPath == srcPath {
+			matches = append(matches, name)
+		}
+	}
+	// The client names a path, not an entry, so no entry sharing that path
+	// has settings that win over another's.
+	if len(matches) != 1 || len(cfg.Modules[matches[0]].Settings) == 0 {
+		return nil, nil
+	}
+	settings, err := json.Marshal(cfg.Modules[matches[0]].Settings)
+	if err != nil {
+		return nil, err
+	}
+	return []dagql.NamedInput{
+		{Name: "workspaceSettingsJson", Value: dagql.String(settings)},
+		{Name: "workspaceSettingsDigest", Value: dagql.String(core.SettingsDigest(query.SecretSalt(), string(settings)))},
+	}, nil
+}
+
+// deepestScopeListsClient reports whether the deepest SDK scope of cfg
+// containing path lists target.
+func deepestScopeListsClient(cfg *workspace.Config, configDir, path, target string) bool {
+	deepest, listing := "", map[string]bool{}
+	for _, sdk := range cfg.SDKs {
+		for key, scope := range sdk.Scopes {
+			scopePath, err := workspace.ResolveSDKManagedPath(configDir, key)
+			if err != nil || !workspacePathContains(scopePath, path) {
+				continue
+			}
+			deepest = deeperSDKModuleScope(deepest, scopePath)
+			listing[scopePath] = listing[scopePath] || slices.ContainsFunc(scope.Clients, func(client string) bool {
+				resolved, err := workspace.ResolveSDKManagedPath(configDir, client)
+				return err == nil && resolved == target
+			})
+		}
+	}
+	return listing[deepest]
 }
 
 // gitClientModuleSourceSelector selects the module source that a generated

@@ -3567,6 +3567,10 @@ func (srv *Server) ServeModule(ctx context.Context, mod dagql.ObjectResult[*core
 	if err := srv.serveModule(client, core.NewUserMod(mod), core.InstallOpts{Main: main}); err != nil {
 		return err
 	}
+	// A generated client's variant replaces an instance of the same module already served.
+	if existing, _ := client.servedMods.Lookup(mod.Self().Name()); mod.Self().WorkspaceSettings != "" && existing.GetSource().HostPath() == mod.Self().Source.Value.Self().HostPath() {
+		client.servedMods = client.servedMods.WithPrimaryMods([]core.Mod{core.NewUserMod(mod)}, nil).ClientOwned()
+	}
 	if includeDependencies {
 		for _, dep := range mod.Self().Deps.Mods() {
 			if err := srv.serveModule(client, dep, core.InstallOpts{}); err != nil {

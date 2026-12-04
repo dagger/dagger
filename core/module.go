@@ -108,6 +108,10 @@ type Module struct {
 	// for args not found in those settings. Off by default.
 	DefaultsFromDotEnv bool
 
+	// WorkspaceSettings is the JSON map of settings that replace the
+	// constructor args a generated client passes (see settingsInputs).
+	WorkspaceSettings string
+
 	// Salts the module content cache key with internal asModule options that
 	// can materially change the resulting module instance for the same source.
 	AsModuleVariantDigest string
@@ -1196,6 +1200,7 @@ type persistedModulePayload struct {
 	LegacyDefaultPath             bool                            `json:"legacyDefaultPath,omitempty"`
 	LegacyArgCustomizations       []*modules.ModuleConfigArgument `json:"legacyArgCustomizations,omitempty"`
 	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
+	WorkspaceSettings             string                          `json:"workspaceSettings,omitempty"`
 	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
 	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
 	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
@@ -1299,6 +1304,7 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.LegacyDefaultPath = mod.LegacyDefaultPath
 	persisted.LegacyArgCustomizations = mod.LegacyArgCustomizations
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
+	persisted.WorkspaceSettings = mod.WorkspaceSettings
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1424,6 +1430,7 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		LegacyDefaultPath:             persisted.LegacyDefaultPath,
 		LegacyArgCustomizations:       persisted.LegacyArgCustomizations,
 		WorkspaceConfig:               persisted.WorkspaceConfig,
+		WorkspaceSettings:             persisted.WorkspaceSettings,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,
