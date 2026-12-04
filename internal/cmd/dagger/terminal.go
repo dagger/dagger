@@ -97,7 +97,7 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 			ctx = artifactExecutionContext(ctx)
 			if target.Type == "Mac" || target.Type == "MacTenant" {
 				if execute || len(terminalCopies) != 0 || len(terminalInits) != 0 {
-					return fmt.Errorf("Mac shell requires an interactive terminal and accepts no --copy or --init options")
+					return fmt.Errorf("use an interactive terminal for Mac shell without --copy or --init")
 				}
 				return openMacArtifactTerminal(ctx, dag, target)
 			}
