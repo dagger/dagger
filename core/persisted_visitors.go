@@ -214,6 +214,7 @@ func parentAndSource[T any](sourceField string, parent, source func(*T) *uint64)
 // persistedDirectoryLazyVisitors declares the references of every Directory
 // lazy kind, mirroring decodePersistedDirectoryLazy.
 var persistedDirectoryLazyVisitors = map[string]persistedLazyVisitor{
+	persistedDirectoryLazyKindMacWorkspace: persistedMacWorkspaceVisitor,
 	persistedDirectoryLazyKindScratch: func(raw json.RawMessage, _ *persistedRefWalker) (json.RawMessage, error) {
 		if err := validateDirectoryScratchPayload(raw); err != nil {
 			return nil, err

@@ -48,6 +48,9 @@ const (
 )
 
 type Service struct {
+	// MacDesktop describes the machine whose screen-sharing port this service exposes.
+	MacDesktop *Mac
+
 	// A custom hostname set by the user.
 	CustomHostname string
 
@@ -87,6 +90,7 @@ var _ dagql.PersistedObjectDecoder = (*Service)(nil)
 var _ dagql.HasDependencyResults = (*Service)(nil)
 
 type persistedServicePayload struct {
+	MacDesktop                    *Mac                          `json:"macDesktop,omitempty"`
 	CustomHostname                string                        `json:"customHostname,omitempty"`
 	ContainerResultID             uint64                        `json:"containerResultID,omitempty"`
 	Args                          []string                      `json:"args,omitempty"`
@@ -122,6 +126,7 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted service: nil service")
 	}
 	payload := persistedServicePayload{
+		MacDesktop:                    svc.MacDesktop,
 		CustomHostname:                svc.CustomHostname,
 		Args:                          slices.Clone(svc.Args),
 		ExperimentalPrivilegedNesting: svc.ExperimentalPrivilegedNesting,
@@ -199,6 +204,7 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 		})
 	}
 	return &Service{
+		MacDesktop:                    persisted.MacDesktop,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
@@ -340,7 +346,7 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 		}
 
 		return upstream.Host, nil
-	case svc.Container.Self() != nil, // container=>container
+	case svc.MacDesktop != nil, svc.Container.Self() != nil, // container=>container
 		len(svc.HostSockets) > 0: // container=>host
 		if dig == "" {
 			return "", errors.New("service digest is empty")
@@ -351,6 +357,17 @@ func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, er
 	}
 }
 
+// DeclaredPorts reports ports known before a service starts.
+func (svc *Service) DeclaredPorts() []Port {
+	if svc.MacDesktop != nil {
+		return []Port{{Port: macDesktopPort, Protocol: NetworkProtocolTCP}}
+	}
+	if c := svc.Container.Self(); c != nil {
+		return c.Ports
+	}
+	return nil
+}
+
 func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -358,6 +375,8 @@ func (svc *Service) Ports(ctx context.Context, dig digest.Digest) ([]Port, error
 	}
 
 	switch {
+	case svc.MacDesktop != nil:
+		return svc.DeclaredPorts(), nil
 	case svc.TunnelUpstream.Self() != nil, len(svc.HostSockets) > 0:
 		svcs, err := query.Services(ctx)
 		if err != nil {
@@ -385,6 +404,14 @@ func (svc *Service) Endpoint(ctx context.Context, dig digest.Digest, port int, s
 	}
 
 	switch {
+	case svc.MacDesktop != nil:
+		host, err = svc.Hostname(ctx, dig)
+		if err != nil {
+			return "", err
+		}
+		if port == 0 {
+			port = macDesktopPort
+		}
 	case svc.Container.Self() != nil:
 		host, err = svc.Hostname(ctx, dig)
 		if err != nil {
@@ -524,6 +551,8 @@ func (svc *Service) Start(
 		return svc.startTunnel(ctx, running, opts)
 	case len(svc.HostSockets) > 0:
 		return svc.startReverseTunnel(ctx, running, dig, opts)
+	case svc.MacDesktop != nil:
+		return svc.startMacDesktop(ctx, running, dig, opts)
 	default:
 		return fmt.Errorf("unknown service type")
 	}
@@ -1227,7 +1256,10 @@ func (svc *Service) startTunnel(ctx context.Context, running *RunningService, _ 
 	if err != nil {
 		return fmt.Errorf("start upstream: %w", err)
 	}
-	const bindHost = "0.0.0.0"
+	bindHost := "0.0.0.0"
+	if svc.TunnelUpstream.Self().MacDesktop != nil {
+		bindHost = "127.0.0.1"
+	}
 	const dialHost = "127.0.0.1"
 	stopErr := errors.New("service stop called")
 	upstreamExitedErr := errors.New("upstream exited")

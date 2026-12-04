@@ -1,0 +1,141 @@
+# Native macOS example
+
+Build a resource bundle on macOS with `plutil`. The example takes a Dagger `Directory` of resources and a Dagger `File` for the property list. The first action builds the bundle. The second action reads the bundle and validates its binary property list. Export the bundle and the validation report to your CLI host.
+
+## Prerequisites
+
+- A CLI and Engine built from this branch. From the repository root, run `./hack/build`, then `./hack/with-dev bash`. Use that shell for the commands below.
+- A macOS guest or dedicated Mac with Remote Login enabled and a dedicated build account. The bundle example uses stock macOS tools. The Xcode example requires a separate environment with Xcode.
+- OpenSSH on the CLI host. The build account must accept the CLI host's SSH key and permit Unix socket forwarding. Verify the Mac's SSH host key and record it in a known hosts file.
+- Free disk space on the Mac for the worker and the build. The first action downloads and verifies the pinned Buildbarn binaries from GitHub. To install them before use, run [worker/install.sh](../../engine/session/mac/worker/install.sh) as the build account.
+
+## Configure a provider
+
+Put the machine entry in your user configuration at `~/.config/dagger/config.toml`, or set `DAGGER_CONFIG` to the absolute path of a separate TOML file. Only the file owner can have write permission. Use absolute paths for the SSH files. The module selects a machine by its requirements.
+
+### Lume VM
+
+Install Lume on the CLI host. Start a macOS VM and set up the build account, authorized SSH key, and Remote Login. Use `sw_vers` in the guest to check the macOS version and build. Record the guest host key under a fixed `hostKeyAlias` because the clone can have a different IP address. Stop the prepared VM and use its name as `image`.
+
+```toml
+[[machines]]
+os = "macos"
+provider = "lume"
+arch = "arm64"
+flavor = "native-demo"
+macOSVersion = "15.2"
+macOSBuild = "24C101"
+image = "native-demo-base"
+user = "builder"
+identityFile = "/absolute/path/to/mac_builder_key"
+knownHostsFile = "/absolute/path/to/mac_known_hosts"
+hostKeyAlias = "native-demo-base"
+revision = "15.2-24C101-native-demo-v1"
+```
+
+Lume clones the stopped VM for a lease and discards that clone on release. By default, the CLI reaches the clone over its NAT network. On a host without a route to that network, set `network = "gateway"`, put `cua-netgw` on `PATH`, and install the worker in the base VM before you stop it. Gateway mode disables guest internet access.
+
+### SSH pool
+
+Use this option for a dedicated Mac or a VM that you manage. Provide a trusted reset command on each Mac. The command must stop processes from the previous lease and restore the base state before the Mac can accept new work. The provider reserves a Mac before reset and keeps it reserved if reset or cleanup fails.
+
+```toml
+[[machines]]
+os = "macos"
+provider = "ssh"
+arch = "arm64"
+flavor = "native-demo"
+macOSVersion = "15.2"
+macOSBuild = "24C101"
+endpoints = ["builder@mac.lab.example"]
+identityFile = "/absolute/path/to/mac_builder_key"
+knownHostsFile = "/absolute/path/to/mac_known_hosts"
+reset = ["/usr/local/bin/reset-build-mac"]
+revision = "15.2-24C101-native-demo-v1"
+```
+
+Set `revision` and `macOSBuild` to let the Engine reuse results across sessions from the same CLI host. Also set `xcodeBuild` when the entry has an `xcodeVersion`. Change `revision` when you change the base image or toolchain. If the identity is incomplete, results stay in the current session. Use the prototype with trusted workloads.
+
+## Run the bundle example
+
+Run these commands from the repository root. Match `--flavor` to your machine entry.
+
+```sh
+dagger -m ./examples/native-mac api call --flavor=native-demo identity
+dagger -m ./examples/native-mac api call --flavor=native-demo identity
+```
+
+Both calls print `Darwin arm64` and the macOS version for the sample configuration. Each call runs on the Mac and prints a new UUID.
+
+```sh
+result_dir=$(mktemp -d)
+fixtures=./examples/native-mac/fixtures
+
+dagger -m ./examples/native-mac api call --flavor=native-demo \
+  --output="$result_dir/NativeInfo.bundle" bundle \
+  --resources="$fixtures/resources" --info="$fixtures/Info.plist"
+
+dagger -m ./examples/native-mac api call --flavor=native-demo \
+  --output="$result_dir/validation.txt" validation-report \
+  --resources="$fixtures/resources" --info="$fixtures/Info.plist"
+
+file "$result_dir/NativeInfo.bundle/Contents/Info.plist"
+cat "$result_dir/NativeInfo.bundle/Contents/Resources/hello.txt"
+cat "$result_dir/validation.txt"
+```
+
+Expect a binary property list, the resource text, and `NativeInfo.bundle/Contents/Info.plist: OK`. Run the export again with the same inputs and revision to use cached actions. The Engine can return cached actions without a new lease.
+
+Pinned base actions store their output and stdout in a Dagger directory snapshot. An Engine with remote caching enabled can import that snapshot. A matching CLI provider must still resolve the same environment ID. A cache hit needs no SSH connection or running VM. Secret inputs, exclusive tenants, `noCache`, and system preparation bypass persistent action reuse. Lume keeps prepared snapshots for the active client session. The SSH pool resets and replays system commands.
+
+Declare every output path that a later command uses. Buildbarn uses a private 4 GiB content store per lease and removes it on release. Each command has a 30-minute timeout.
+
+The trace shows Mac allocation, the Buildbarn cache lookup, transfers, queue time, and command time when the worker reports them. A fresh command reports user and system CPU time and the peak resident memory that Buildbarn measures. A cache hit has no new command resource readings.
+
+## Open the guest desktop
+
+Enable Screen Sharing on the Mac or in the base VM. Grant access to the account you will use in the Screen Sharing client. Set `desktopPort = 5900` in the machine entry. For Lume, stop the base VM after setup.
+
+```sh
+dagger -m core api call mac --flavor=native-demo desktop up --random
+```
+
+The command reserves a Mac for the desktop session and binds a local port on the CLI host. Use the port from the tunnel message. From another terminal on a macOS CLI host, run `open vnc://127.0.0.1:PORT`, where `PORT` is that port. Enter the guest credentials in Screen Sharing. Press Ctrl+C in the first terminal to close the tunnel and release the Mac.
+
+## Build and test with Xcode
+
+Install and select Xcode on the Mac. Complete its initial setup and install the simulator runtime you need. Set `xcodeVersion` and `xcodeBuild` in its machine entry to match `xcodebuild -version`. Change the entry's `revision` to identify the new environment.
+
+The [Xcode module](xcode/main.dang) uses the project or workspace, shared scheme, and chosen destination. The scheme defines the tests. Use this example with projects that can run without signing credentials. Keep the `.xctestrun` file with its build products. Use a compatible Mac and destination for all test calls.
+
+```sh
+source_dir=/absolute/path/to/xcode/source
+xcode_version=16.4
+destination='platform=macOS'
+result_dir=$(mktemp -d)
+products_dir="$result_dir/Products"
+
+dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
+  --output="$products_dir" build-for-testing \
+  --source="$source_dir" --project=Example.xcodeproj --scheme=Example \
+  --destination="$destination"
+
+find "$products_dir" -name '*.xctestrun'
+```
+
+Set `xctestrun` to the file path relative to `Products`. To build the project without compiling its tests, use `build` with the same source arguments.
+
+```sh
+xctestrun=Example.xctestrun
+
+dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
+  --output="$result_dir/tests.json" enumerate-tests \
+  --products="$products_dir" --xctestrun="$xctestrun" --destination="$destination"
+
+dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
+  --output="$result_dir/Tests.xcresult" test \
+  --products="$products_dir" --xctestrun="$xctestrun" --destination="$destination" \
+  --only-testing=ExampleTests/SampleTests
+```
+
+Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test action asks for exclusive use of the Mac and skips the cache. A failed command fails the call. A successful run returns an `.xcresult` directory. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)

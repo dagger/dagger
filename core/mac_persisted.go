@@ -1,0 +1,241 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/dagger/dagger/dagql"
+)
+
+func attachMacInput[T interface {
+	dagql.Typed
+	comparable
+}](input *dagql.ObjectResult[T], deps *[]dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) error {
+	var zero T
+	if input.Self() == zero {
+		return nil
+	}
+	result, err := attach(*input)
+	if err != nil {
+		return err
+	}
+	typed, ok := result.(dagql.ObjectResult[T])
+	if !ok {
+		return fmt.Errorf("attach Mac input: unexpected result %T", result)
+	}
+	*input = typed
+	*deps = append(*deps, result)
+	return nil
+}
+
+var _ dagql.HasDependencyResults = (*MacTenant)(nil)
+
+func (t *MacTenant) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	var deps []dagql.AnyResult
+	if err := attachMacInput(&t.Machine, &deps, attach); err != nil {
+		return nil, err
+	}
+	if err := attachMacInput(&t.Workspace, &deps, attach); err != nil {
+		return nil, err
+	}
+	if err := attachMacInput(&t.LastAction, &deps, attach); err != nil {
+		return nil, err
+	}
+	t.Secrets = maps.Clone(t.Secrets)
+	for _, name := range slices.Sorted(maps.Keys(t.Secrets)) {
+		secret := t.Secrets[name]
+		if err := attachMacInput(&secret, &deps, attach); err != nil {
+			return nil, err
+		}
+		t.Secrets[name] = secret
+	}
+	return deps, nil
+}
+
+type persistedMacTenant struct {
+	Machine   uint64
+	Workspace uint64
+	Last      uint64
+	Exclusive bool
+	Workdir   string
+	Env       map[string]string
+	Secrets   map[string]uint64
+}
+
+var persistedMacTenantVisitor = persistedStructVisitor("", func(p *persistedMacTenant, w *persistedRefWalker) error {
+	if err := w.child("Machine", &p.Machine); err != nil {
+		return err
+	}
+	if err := w.child("Workspace", &p.Workspace); err != nil {
+		return err
+	}
+	if err := w.child("Last", &p.Last); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.Secrets)) {
+		id := p.Secrets[name]
+		if err := w.at("Secrets").child(name, &id); err != nil {
+			return err
+		}
+		p.Secrets[name] = id
+	}
+	return nil
+})
+
+func (t *MacTenant) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	payload := persistedMacTenant{Exclusive: t.Exclusive, Workdir: t.Workdir, Env: t.Env, Secrets: make(map[string]uint64, len(t.Secrets))}
+	var err error
+	payload.Machine, err = encodePersistedObjectRef(enc, t.Machine, "Mac tenant machine")
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	payload.Workspace, err = encodePersistedObjectRef(enc, t.Workspace, "Mac tenant workspace")
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	if t.LastAction.Self() != nil {
+		payload.Last, err = encodePersistedObjectRef(enc, t.LastAction, "Mac tenant last action")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
+	for name, secret := range t.Secrets {
+		payload.Secrets[name], err = encodePersistedObjectRef(enc, secret, "Mac tenant secret")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
+	return encodePersistedObjectPayload(payload)
+}
+
+func (*MacTenant) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, raw json.RawMessage) (dagql.Typed, error) {
+	var p persistedMacTenant
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	t := &MacTenant{Exclusive: p.Exclusive, Workdir: p.Workdir, Env: p.Env, Secrets: make(map[string]dagql.ObjectResult[*Secret], len(p.Secrets))}
+	var err error
+	t.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac tenant machine")
+	if err != nil {
+		return nil, err
+	}
+	t.Workspace, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.Workspace, "Mac tenant workspace")
+	if err != nil {
+		return nil, err
+	}
+	t.LastAction, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.Last, "Mac tenant last action")
+	if err != nil {
+		return nil, err
+	}
+	for name, id := range p.Secrets {
+		t.Secrets[name], err = loadPersistedObjectResultByResultID[*Secret](ctx, dec, id, "Mac tenant secret")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+func (lazy *MacWorkspaceLazy) AttachDependencies(_ context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	var deps []dagql.AnyResult
+	if err := attachMacInput(&lazy.Parent, &deps, attach); err != nil {
+		return nil, err
+	}
+	if err := attachMacInput(&lazy.Output, &deps, attach); err != nil {
+		return nil, err
+	}
+	if err := attachMacInput(&lazy.Machine, &deps, attach); err != nil {
+		return nil, err
+	}
+	for i := range lazy.Secrets {
+		if err := attachMacInput(&lazy.Secrets[i], &deps, attach); err != nil {
+			return nil, err
+		}
+	}
+	return deps, nil
+}
+
+const persistedDirectoryLazyKindMacWorkspace = "mac.workspace"
+
+type persistedMacWorkspaceLazy struct {
+	Parent  uint64
+	Output  uint64
+	Machine uint64
+	Spec    MacWorkspaceSpec
+	Secrets []uint64
+	Paths   []string
+}
+
+var persistedMacWorkspaceVisitor = persistedLazyStructVisitor(func(p *persistedMacWorkspaceLazy, w *persistedRefWalker) error {
+	if err := w.child("Parent", &p.Parent); err != nil {
+		return err
+	}
+	if err := w.child("Output", &p.Output); err != nil {
+		return err
+	}
+	if err := w.child("Machine", &p.Machine); err != nil {
+		return err
+	}
+	return w.children("Secrets", p.Secrets)
+})
+
+func (lazy *MacWorkspaceLazy) EncodePersisted(_ context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
+	p := persistedMacWorkspaceLazy{Spec: lazy.Spec, Paths: lazy.Paths}
+	var err error
+	p.Parent, err = encodePersistedObjectRef(enc, lazy.Parent, "Mac workspace parent")
+	if err != nil {
+		return nil, err
+	}
+	if lazy.Output.Self() != nil {
+		p.Output, err = encodePersistedObjectRef(enc, lazy.Output, "Mac workspace output")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if lazy.Machine.Self() != nil {
+		p.Machine, err = encodePersistedObjectRef(enc, lazy.Machine, "Mac workspace machine")
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, secret := range lazy.Secrets {
+		id, err := encodePersistedObjectRef(enc, secret, "Mac workspace secret")
+		if err != nil {
+			return nil, err
+		}
+		p.Secrets = append(p.Secrets, id)
+	}
+	return json.Marshal(p)
+}
+
+func decodeMacWorkspaceLazy(ctx context.Context, dec *dagql.PersistDecodeContext, raw json.RawMessage) (*MacWorkspaceLazy, error) {
+	var p persistedMacWorkspaceLazy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Spec: p.Spec, Paths: p.Paths}
+	var err error
+	lazy.Parent, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.Parent, "Mac workspace parent")
+	if err != nil {
+		return nil, err
+	}
+	lazy.Output, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.Output, "Mac workspace output")
+	if err != nil {
+		return nil, err
+	}
+	lazy.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac workspace machine")
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range p.Secrets {
+		secret, err := loadPersistedObjectResultByResultID[*Secret](ctx, dec, id, "Mac workspace secret")
+		if err != nil {
+			return nil, err
+		}
+		lazy.Secrets = append(lazy.Secrets, secret)
+	}
+	return lazy, nil
+}
