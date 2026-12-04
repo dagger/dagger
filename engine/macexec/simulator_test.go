@@ -202,7 +202,11 @@ func TestBuildbarnSimulatorTelemetry(t *testing.T) {
 		if tc.fail {
 			action.Args = []string{"/bin/sh", "-c", "/bin/sleep 1; exit 7"}
 		}
-		err = execute(ctx, conn, action, "test", nil, "", input, t.TempDir(), tc.measure)
+		mode := actionBatch
+		if tc.measure {
+			mode = actionMeasured
+		}
+		err = execute(ctx, conn, action, "test", nil, "", input, t.TempDir(), mode)
 		if tc.fail {
 			require.ErrorContains(t, err, "exited 7")
 		} else {

@@ -47,7 +47,7 @@ func TestMacCommandTimeout(t *testing.T) {
 		Args:    []string{"/bin/sh", "-ec", `/usr/bin/touch "$1"; /bin/sleep 3; /usr/bin/touch "$2"`, "mac", started, completed},
 		Workdir: ".", TimeoutSeconds: 1, SkipCache: true,
 	}
-	err = execute(t.Context(), conn, action, "test", nil, "", input, t.TempDir(), false)
+	err = execute(t.Context(), conn, action, "test", nil, "", input, t.TempDir(), actionBatch)
 	require.ErrorContains(t, err, "Timeout")
 	require.FileExists(t, started)
 	time.Sleep(3 * time.Second)
@@ -107,7 +107,7 @@ func TestBuildbarn(t *testing.T) {
 		ctx := telemetry.WithMeterProvider(ctx, meters)
 		start := len(recorder.Ended())
 		dest := t.TempDir()
-		require.NoError(t, execute(ctx, conn, a, "test", nil, "", packed, dest, false))
+		require.NoError(t, execute(ctx, conn, a, "test", nil, "", packed, dest, actionBatch))
 		stdout, err := os.ReadFile(filepath.Join(dest, "stdout"))
 		require.NoError(t, err)
 		require.Equal(t, "Darwin\n", string(stdout))
