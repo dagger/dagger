@@ -75,7 +75,7 @@ func main() {
 }
 `
 
-func counterService(c *dagger.Client) *core.Service {
+func mcpCounterService(c *dagger.Client) *core.Service {
 	return core.NewQuery(c).Container().From(golangImage).
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithNewFile("/src/main.go", counterMCPServer).
@@ -109,7 +109,7 @@ func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	transcript, err := core.NewQuery(c).LLM(core.LLMOpts{Model: model}).
-		WithMCPServer("counter", counterService(c)).
+		WithMCPServer("counter", mcpCounterService(c)).
 		WithPrompt(prompt).
 		Loop().
 		Transcript(ctx)
@@ -132,7 +132,7 @@ func (LLMSuite) TestOnlyMCPTools(ctx context.Context, t *testctx.T) {
 		WithToolResult("builtin", "", true).
 		WithToolResult("counter", "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "Counted."}}))
-	service, err := counterService(c).ID(ctx)
+	service, err := mcpCounterService(c).ID(ctx)
 	require.NoError(t, err)
 	var data struct {
 		LLM struct {
