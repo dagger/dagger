@@ -79,21 +79,47 @@ func (r *Release) PublishWithMockEndpoints(
 
 	// Source tree to publish. The check commits this exact tree to a local git
 	// service and invokes release through a nested engine using that git ref.
-	// The default leaves out root paths that a release never reads, so that an
-	// edit to them alone doesn't select this check. A release that comes to
-	// read a left-out file by its path finds it missing, and fails here.
+	// The default leaves out paths that a release never reads, so that an edit
+	// to them alone doesn't select this check: the docs, apart from the file
+	// the docs module loads with; the repository's own files, such as its
+	// changelog and lint settings; and Go tests outside sdk/, whose SDKs are
+	// published with theirs. Every module the workspace lists stays: the
+	// release loads them all. A release that comes to read a left-out file by
+	// its path finds it missing, and fails here.
 	// +defaultPath="/"
 	// +ignore=[
 	//   ".git",
+	//   ".github",
+	//   "!.github/actions/call/action.yml",
 	//   "README.md",
 	//   "CODE_OF_CONDUCT.md",
+	//   "CONTRIBUTING.md",
 	//   "RELEASING.md",
+	//   "CHANGELOG.md",
+	//   ".changes",
+	//   ".changie.yaml",
+	//   ".env.gha",
+	//   ".golangci.yml",
+	//   ".markdownlint.yaml",
+	//   ".ruff.toml",
+	//   ".trivyignore",
+	//   ".probe-git",
+	//   "docs",
+	//   "!docs/nginx.conf",
 	//   "hack",
 	//   "e2e",
 	//   "evals",
 	//   "future",
 	//   "internal-docs",
-	//   "skills"
+	//   "skills",
+	//   "lib",
+	//   "core/integration",
+	//   "**/*_test.go",
+	//   "!sdk/**/*_test.go",
+	//   "sdk/CONTRIBUTING.md",
+	//   "sdk/cue",
+	//   "sdk/dotnet",
+	//   "modules/ruff"
 	// ]
 	source *dagger.Directory,
 ) (rerr error) {
