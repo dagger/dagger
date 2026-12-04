@@ -71,6 +71,14 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 			want: "non-directory ancestor",
 		},
 		{
+			name: "symlink ancestor after descendant",
+			entries: []tar.Header{
+				{Name: "out/child", Typeflag: tar.TypeReg},
+				{Name: "out", Typeflag: tar.TypeSymlink, Linkname: "outside"},
+			},
+			want: "non-directory ancestor",
+		},
+		{
 			name: "hard link target",
 			entries: []tar.Header{
 				{Name: "out", Typeflag: tar.TypeLink, Linkname: "../outside"},
