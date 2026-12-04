@@ -1,0 +1,10 @@
+kind: Fixed
+body: |-
+    A host directory no longer keeps its files' and directories' group and other
+    write bits. A checkout made under umask 002 (`0664` files, `0775`
+    directories) now reads as one made under umask 022 (`0644`, `0755`), so the
+    two get the same digest and share cached results.
+time: 2026-12-01T19:39:27.000000000Z
+custom:
+    Author: imharjot
+    PR: "15308"

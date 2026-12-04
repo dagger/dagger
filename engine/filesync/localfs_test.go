@@ -9,6 +9,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/plugins/snapshots/native"
+	"github.com/dagger/dagger/engine/client"
 	bkcontenthash "github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkcontainerd "github.com/dagger/dagger/engine/snapshots/containerd"
@@ -280,4 +281,75 @@ func TestSyncDigestIgnoresSymlinkPermissions(t *testing.T) {
 	assert.Equal(t, linuxCold, linuxWarm)
 	assert.Equal(t, macCold, linuxCold)
 	assert.Equal(t, macWarm, linuxCold)
+}
+
+// Group and other write bits come from the umask a checkout was made under:
+// git writes 0664 and 0775 under umask 002, and 0644 and 0755 under 022. The
+// client doesn't send them, so two such checkouts mirror the same modes and
+// sync to the same digest, on a cold mirror and on a warm one.
+//
+// A client older than that sends them and the mirror keeps them, so the
+// digest has to tell those trees apart.
+func TestSyncDigestIgnoresUmaskWriteBits(t *testing.T) {
+	t.Parallel()
+
+	type synced struct {
+		cold, warm        digest.Digest
+		fileMode, dirMode os.FileMode
+	}
+	syncCheckout := func(clientFS func(root string) ReadFS, fileMode, dirMode os.FileMode) synced {
+		t.Helper()
+
+		root := writeTree(t, map[string]string{"src/notes.md": "hello"})
+		assert.NilError(t, os.Chmod(filepath.Join(root, "src", "notes.md"), fileMode))
+		assert.NilError(t, os.Chmod(filepath.Join(root, "src"), dirMode))
+
+		store := testutil.NewStore(t)
+		local, err := newLocalFS(NewMirrorSharedState(t.TempDir()), "", nil, nil, nil, "")
+		assert.NilError(t, err)
+		ctx, releaseOp, err := bkcache.WithLazyLease(context.Background(), store.Leases, bkcache.MakeTemporary)
+		assert.NilError(t, err)
+		defer releaseOp(context.Background())
+
+		var got synced
+		sync := func() digest.Digest {
+			ref, dgst, err := local.Sync(ctx, clientFS(root), store.Manager, false)
+			assert.NilError(t, err)
+			defer ref.Release(context.Background())
+			mirrored := testutil.Root(t, ref)
+			file, err := os.Lstat(filepath.Join(mirrored, "src", "notes.md"))
+			assert.NilError(t, err)
+			dir, err := os.Lstat(filepath.Join(mirrored, "src"))
+			assert.NilError(t, err)
+			got.fileMode, got.dirMode = file.Mode().Perm(), dir.Mode().Perm()
+			return dgst
+		}
+		got.cold = sync()
+		got.warm = sync()
+		return got
+	}
+
+	currentClient := func(root string) ReadFS {
+		return newRemoteFS(serveFilesync(t, client.FilesyncSource{}), root, nil, nil, nil, false)
+	}
+	umask022 := syncCheckout(currentClient, 0o644, 0o755)
+	umask002 := syncCheckout(currentClient, 0o664, 0o775)
+	assert.Equal(t, umask022.fileMode, os.FileMode(0o644))
+	assert.Equal(t, umask022.dirMode, os.FileMode(0o755))
+	assert.Equal(t, umask002.fileMode, os.FileMode(0o644))
+	assert.Equal(t, umask002.dirMode, os.FileMode(0o755))
+	assert.Equal(t, umask022.cold, umask022.warm)
+	assert.Equal(t, umask002.cold, umask022.cold)
+	assert.Equal(t, umask002.warm, umask022.cold)
+
+	olderClient := func(root string) ReadFS {
+		base, err := fsutil.NewFS(root)
+		assert.NilError(t, err)
+		return readFS{base}
+	}
+	older022 := syncCheckout(olderClient, 0o644, 0o755)
+	older002 := syncCheckout(olderClient, 0o664, 0o775)
+	assert.Equal(t, older002.fileMode, os.FileMode(0o664))
+	assert.Equal(t, older002.dirMode, os.FileMode(0o775))
+	assert.Assert(t, older002.cold != older022.cold, "the mirror keeps the write bits an older client sends, so the digest must change with them")
 }
