@@ -28,9 +28,16 @@ message Environment {
   string xcode_build = 5;
   string revision = 6;
 }
-message Command { repeated string args = 1; bool root = 2; }
+message Command {
+  repeated string args = 1;
+  bool root = 2;
+  string cache_key = 3;
+}
 message Preparation { string environment = 1; string parent = 2; Command command = 3; }
-message State { string id = 1; }
+message State {
+  string id = 1;
+  bool persistent = 2;
+}
 message LeaseRequest {
   string environment = 1;
   string state = 2;
