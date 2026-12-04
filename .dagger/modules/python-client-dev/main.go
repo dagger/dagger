@@ -61,15 +61,7 @@ func New(
 	clientDockerConfig *dagger.Secret,
 ) *PythonClientDev {
 	return &PythonClientDev{
-		BaseContainer: wolfi.New().
-			Container(wolfi.WolfiContainerOpts{Packages: []string{"libgcc"}}).
-			WithEnvVariable("PYTHONUNBUFFERED", "1").
-			WithEnvVariable(
-				"PATH",
-				"/root/.local/bin:/usr/local/bin:$PATH",
-				dagger.ContainerWithEnvVariableOpts{Expand: true}).
-			With(toolsCache("uv", "ruff", "mypy")).
-			With(uvTool(workspaceDir)).
+		BaseContainer: pythonBase(workspaceDir).
 			WithDirectory("/src/sdk/python", workspaceDir.Directory(sourcePath)).
 			WithWorkdir("/src/sdk/python").
 			WithExec(uv("sync")),
@@ -78,6 +70,19 @@ func New(
 		SupportedVersions:  supportedVersions,
 		ClientDockerConfig: clientDockerConfig,
 	}
+}
+
+// A container with uv, as the workspace's SDK pins it, and no SDK yet.
+func pythonBase(workspace *dagger.Directory) *dagger.Container {
+	return wolfi.New().
+		Container(wolfi.WolfiContainerOpts{Packages: []string{"libgcc"}}).
+		WithEnvVariable("PYTHONUNBUFFERED", "1").
+		WithEnvVariable(
+			"PATH",
+			"/root/.local/bin:/usr/local/bin:$PATH",
+			dagger.ContainerWithEnvVariableOpts{Expand: true}).
+		With(toolsCache("uv", "ruff", "mypy")).
+		With(uvTool(workspace))
 }
 
 // The checks and generators that run a dev engine built from the workspace.
@@ -113,21 +118,48 @@ func installClient(dev *enginedev.EngineDev, ctr *dagger.Container) *dagger.Cont
 
 var supportedVersions = []string{"3.14", "3.13", "3.12", "3.11", "3.10"}
 
+// The lint of the documentation's Python snippets, on an object of its own that
+// holds only what that lint reads, so that an SDK change isn't a different
+// check.
+func (t PythonClientDev) DocsSnippets(
+	// The workspace the snippets are in. The object holds of it the snippets,
+	// ruff's configurations, and what installs the ruff that the SDK's lock
+	// pins.
+	ws *dagger.Workspace,
+) *DocsSnippets {
+	return &DocsSnippets{Workspace: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Include: []string{
+			"docs/current_docs/**/*.py",
+			"docs/current_docs/**/.ruff.toml",
+			".ruff.toml",
+			"sdk/python/ruff.toml",
+			"sdk/python/pyproject.toml",
+			"sdk/python/uv.lock",
+			"sdk/python/.python-version",
+			"sdk/python/codegen/pyproject.toml",
+			"sdk/python/runtime/images/uv/**",
+		},
+	})}
+}
+
+// The Python snippets in the documentation
+type DocsSnippets struct {
+	Workspace *dagger.Directory // +private
+}
+
 // Lint the Python snippets in the documentation
 // +check
-func (t PythonClientDev) LintDocsSnippets(
-	ctx context.Context,
-	// +defaultPath="/"
-	// +ignore=[
-	//  "*",
-	//  "!docs/current_docs/**/*.py",
-	//  "!docs/current_docs/**/.ruff.toml",
-	//  "!.ruff.toml"
-	// ]
-	workspace *dagger.Directory,
-) error {
-	// Preserve same file hierarchy for docs because of extend rules in .ruff.toml
-	_, err := t.WithDirectory(workspace).lint([]string{"../../docs"}).Sync(ctx)
+func (t DocsSnippets) Lint(ctx context.Context) error {
+	// The files keep their places in the tree, for the extend rules in
+	// .ruff.toml. ruff comes with the development dependencies; neither the SDK
+	// nor its codegen is installed, as the lint runs no Python of theirs.
+	_, err := pythonBase(t.Workspace).
+		WithDirectory("/src", t.Workspace).
+		WithWorkdir("/src/sdk/python").
+		WithExec(uv("sync", "--no-install-workspace")).
+		WithExec(uv("run", "--no-sync", "ruff", "check", "../../docs")).
+		WithExec(uv("run", "--no-sync", "ruff", "format", "--check", "--diff", "../../docs")).
+		Sync(ctx)
 	return err
 }
 
@@ -160,16 +192,6 @@ func (t PythonClientDev) Typecheck(
 		WithExec(uvRun("mypy", ".")).
 		Sync(ctx)
 	return err
-}
-
-// Mount a directory on the base container
-// +private
-func (t PythonClientDev) WithDirectory(
-	// The directory to add
-	source *dagger.Directory,
-) PythonClientDev {
-	t.BaseContainer = t.BaseContainer.WithDirectory("/src", source)
-	return t
 }
 
 // Test suite for python 3.10

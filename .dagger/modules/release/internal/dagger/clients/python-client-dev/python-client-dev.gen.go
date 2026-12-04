@@ -22,14 +22,6 @@ type PythonClientDev struct { // python-client-dev (../../main.go:22:6)
 	sourcePath *string
 	typecheck  *Void
 }
-type WithPythonClientDevFunc func(r *PythonClientDev) *PythonClientDev
-
-// With calls the provided function with current PythonClientDev.
-//
-// This is useful for reusability and readability by not breaking the calling chain.
-func (r *PythonClientDev) With(f WithPythonClientDevFunc) *PythonClientDev {
-	return f(r)
-}
 
 func (r *PythonClientDev) WithGraphQLQuery(q *querybuilder.Selection) *PythonClientDev {
 	return &PythonClientDev{
@@ -47,12 +39,12 @@ type PythonClientDevBuildOpts struct {
 	//
 	//
 	// Default: "0.0.0"
-	Version string // python-client-dev (../../main.go:265:2)
+	Version string // python-client-dev (../../main.go:287:2)
 }
 
 // Build the dagger-io distribution from sdk/python, for local use. Releases
 // publish Libraries instead.
-func (r *PythonClientDev) Build(opts ...PythonClientDevBuildOpts) *Container { // python-client-dev (../../main.go:262:1)
+func (r *PythonClientDev) Build(opts ...PythonClientDevBuildOpts) *Container { // python-client-dev (../../main.go:284:1)
 	q := r.query.Select("build")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `version` optional argument
@@ -66,7 +58,7 @@ func (r *PythonClientDev) Build(opts ...PythonClientDevBuildOpts) *Container { /
 
 // Python container to develop Python SDK, with a client of a dev engine
 // built from the workspace
-func (r *PythonClientDev) DevContainer(ws *Workspace) *Container { // python-client-dev (../../main.go:101:1)
+func (r *PythonClientDev) DevContainer(ws *Workspace) *Container { // python-client-dev (../../main.go:106:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("devContainer")
 	q = q.Arg("ws", ws)
@@ -75,7 +67,7 @@ func (r *PythonClientDev) DevContainer(ws *Workspace) *Container { // python-cli
 }
 
 // Preview the reference documentation
-func (r *PythonClientDev) Docs(ws *Workspace) *PythonClientDevDocs { // python-client-dev (../../main.go:338:1)
+func (r *PythonClientDev) Docs(ws *Workspace) *PythonClientDevDocs { // python-client-dev (../../main.go:360:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("docs")
 	q = q.Arg("ws", ws)
@@ -86,10 +78,24 @@ func (r *PythonClientDev) Docs(ws *Workspace) *PythonClientDevDocs { // python-c
 	}
 }
 
+// The lint of the documentation's Python snippets, on an object of its own that
+// holds only what that lint reads, so that an SDK change isn't a different
+// check.
+func (r *PythonClientDev) DocsSnippets(ws *Workspace) *PythonClientDevDocsSnippets { // python-client-dev (../../main.go:124:1)
+	assertNotNil("ws", ws)
+	q := r.query.Select("docsSnippets")
+	q = q.Arg("ws", ws)
+
+	return &PythonClientDevDocsSnippets{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // The checks and generators that run a dev engine built from the workspace.
 // They are on an object of their own, so that only they are different checks
 // after the engine changes.
-func (r *PythonClientDev) Engine(ws *Workspace) *PythonClientDevEngineChecks { // python-client-dev (../../main.go:86:1)
+func (r *PythonClientDev) Engine(ws *Workspace) *PythonClientDevEngineChecks { // python-client-dev (../../main.go:91:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("engine")
 	q = q.Arg("ws", ws)
@@ -158,7 +164,7 @@ func (r *PythonClientDev) UnmarshalJSON(bs []byte) error {
 // The distributions a release publishes, built by dagger/python-sdk:
 // dagger-io, the SDK library, and dagger-clients-core, the core client
 // generated from this workspace's API
-func (r *PythonClientDev) Libraries(ws *Workspace, version string) *Directory { // python-client-dev (../../main.go:276:1)
+func (r *PythonClientDev) Libraries(ws *Workspace, version string) *Directory { // python-client-dev (../../main.go:298:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("libraries")
 	q = q.Arg("ws", ws)
@@ -172,11 +178,11 @@ type PythonClientDevLintOpts struct {
 	//
 	// List of files or directories to check
 	//
-	Paths []string // python-client-dev (../../main.go:140:2)
+	Paths []string // python-client-dev (../../main.go:172:2)
 }
 
 // Check for linting errors
-func (r *PythonClientDev) Lint(opts ...PythonClientDevLintOpts) *Check { // python-client-dev (../../main.go:136:1)
+func (r *PythonClientDev) Lint(opts ...PythonClientDevLintOpts) *Check { // python-client-dev (../../main.go:168:1)
 	q := r.query.Select("lint")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `paths` optional argument
@@ -188,33 +194,15 @@ func (r *PythonClientDev) Lint(opts ...PythonClientDevLintOpts) *Check { // pyth
 	return new(Check).WithGraphQLQuery(q)
 }
 
-// PythonClientDevLintDocsSnippetsOpts contains options for PythonClientDev.LintDocsSnippets
-type PythonClientDevLintDocsSnippetsOpts struct {
-	Workspace *Directory // python-client-dev (../../main.go:127:2)
-}
-
-// Lint the Python snippets in the documentation
-func (r *PythonClientDev) LintDocsSnippets(opts ...PythonClientDevLintDocsSnippetsOpts) *Check { // python-client-dev (../../main.go:118:1)
-	q := r.query.Select("lintDocsSnippets")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `workspace` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Workspace) {
-			q = q.Arg("workspace", opts[i].Workspace)
-		}
-	}
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 // PythonClientDevProvisionOpts contains options for PythonClientDev.Provision
 type PythonClientDevProvisionOpts struct {
 	//
 	// _EXPERIMENTAL_DAGGER_RUNNER_HOST value
 	//
-	RunnerHost string // python-client-dev (../../main.go:355:2)
+	RunnerHost string // python-client-dev (../../main.go:377:2)
 }
 
-func (r *PythonClientDev) Provision(ws *Workspace, cliBin *File, opts ...PythonClientDevProvisionOpts) *Container { // python-client-dev (../../main.go:347:1)
+func (r *PythonClientDev) Provision(ws *Workspace, cliBin *File, opts ...PythonClientDevProvisionOpts) *Container { // python-client-dev (../../main.go:369:1)
 	assertNotNil("ws", ws)
 	assertNotNil("cliBin", cliBin)
 	q := r.query.Select("provision")
@@ -237,15 +225,15 @@ type PythonClientDevPublishOpts struct {
 	//
 	//
 	// Default: "0.0.0"
-	Version string // python-client-dev (../../main.go:300:2)
+	Version string // python-client-dev (../../main.go:322:2)
 	//
 	// The URL of the upload endpoint (empty means PyPI)
 	//
-	URL string // python-client-dev (../../main.go:303:2)
+	URL string // python-client-dev (../../main.go:325:2)
 }
 
 // Publish Libraries to PyPI
-func (r *PythonClientDev) Publish(ws *Workspace, token *Secret, clientsCoreToken *Secret, opts ...PythonClientDevPublishOpts) *Container { // python-client-dev (../../main.go:291:1)
+func (r *PythonClientDev) Publish(ws *Workspace, token *Secret, clientsCoreToken *Secret, opts ...PythonClientDevPublishOpts) *Container { // python-client-dev (../../main.go:313:1)
 	assertNotNil("ws", ws)
 	assertNotNil("token", token)
 	assertNotNil("clientsCoreToken", clientsCoreToken)
@@ -268,7 +256,7 @@ func (r *PythonClientDev) Publish(ws *Workspace, token *Secret, clientsCoreToken
 }
 
 // Test suite for python 3.10
-func (r *PythonClientDev) Python310(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:176:1)
+func (r *PythonClientDev) Python310(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:198:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("python310")
 	q = q.Arg("ws", ws)
@@ -280,7 +268,7 @@ func (r *PythonClientDev) Python310(ws *Workspace) *PythonClientDevTestForPython
 }
 
 // Test suite for python 3.11
-func (r *PythonClientDev) Python311(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:184:1)
+func (r *PythonClientDev) Python311(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:206:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("python311")
 	q = q.Arg("ws", ws)
@@ -292,7 +280,7 @@ func (r *PythonClientDev) Python311(ws *Workspace) *PythonClientDevTestForPython
 }
 
 // Test suite for python 3.12
-func (r *PythonClientDev) Python312(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:192:1)
+func (r *PythonClientDev) Python312(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:214:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("python312")
 	q = q.Arg("ws", ws)
@@ -304,7 +292,7 @@ func (r *PythonClientDev) Python312(ws *Workspace) *PythonClientDevTestForPython
 }
 
 // Test suite for python 3.13
-func (r *PythonClientDev) Python313(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:200:1)
+func (r *PythonClientDev) Python313(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:222:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("python313")
 	q = q.Arg("ws", ws)
@@ -316,7 +304,7 @@ func (r *PythonClientDev) Python313(ws *Workspace) *PythonClientDevTestForPython
 }
 
 // Test suite for python 3.14
-func (r *PythonClientDev) Python314(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:208:1)
+func (r *PythonClientDev) Python314(ws *Workspace) *PythonClientDevTestForPythonVersion { // python-client-dev (../../main.go:230:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("python314")
 	q = q.Arg("ws", ws)
@@ -329,19 +317,19 @@ func (r *PythonClientDev) Python314(ws *Workspace) *PythonClientDevTestForPython
 
 // PythonClientDevReleaseOpts contains options for PythonClientDev.Release
 type PythonClientDevReleaseOpts struct {
-	DryRun bool // python-client-dev (../../main.go:233:2)
+	DryRun bool // python-client-dev (../../main.go:255:2)
 
-	PypiRepo string // python-client-dev (../../main.go:236:2)
+	PypiRepo string // python-client-dev (../../main.go:258:2)
 
-	PypiURL string // python-client-dev (../../main.go:239:2)
+	PypiURL string // python-client-dev (../../main.go:261:2)
 
-	PypiToken *Secret // python-client-dev (../../main.go:242:2)
+	PypiToken *Secret // python-client-dev (../../main.go:264:2)
 
-	PypiClientsCoreToken *Secret // python-client-dev (../../main.go:245:2)
+	PypiClientsCoreToken *Secret // python-client-dev (../../main.go:267:2)
 }
 
 // Release the Python SDK
-func (r *PythonClientDev) Release(ctx context.Context, ws *Workspace, sourceTag string, opts ...PythonClientDevReleaseOpts) error { // python-client-dev (../../main.go:224:1)
+func (r *PythonClientDev) Release(ctx context.Context, ws *Workspace, sourceTag string, opts ...PythonClientDevReleaseOpts) error { // python-client-dev (../../main.go:246:1)
 	assertNotNil("ws", ws)
 	if r.release != nil {
 		return nil
@@ -404,11 +392,11 @@ type PythonClientDevTestPublishOpts struct {
 	//
 	//
 	// Default: "0.0.0"
-	Version string // python-client-dev (../../main.go:332:2)
+	Version string // python-client-dev (../../main.go:354:2)
 }
 
 // Test the publishing of the Python SDK client library to TestPyPI
-func (r *PythonClientDev) TestPublish(ws *Workspace, token *Secret, clientsCoreToken *Secret, opts ...PythonClientDevTestPublishOpts) *Container { // python-client-dev (../../main.go:323:1)
+func (r *PythonClientDev) TestPublish(ws *Workspace, token *Secret, clientsCoreToken *Secret, opts ...PythonClientDevTestPublishOpts) *Container { // python-client-dev (../../main.go:345:1)
 	assertNotNil("ws", ws)
 	assertNotNil("token", token)
 	assertNotNil("clientsCoreToken", clientsCoreToken)
@@ -428,7 +416,7 @@ func (r *PythonClientDev) TestPublish(ws *Workspace, token *Secret, clientsCoreT
 
 // Run the type checker (mypy)
 // FIXME: this is not included as an automated check. Should it?
-func (r *PythonClientDev) Typecheck(ctx context.Context, ws *Workspace) error { // python-client-dev (../../main.go:154:1)
+func (r *PythonClientDev) Typecheck(ctx context.Context, ws *Workspace) error { // python-client-dev (../../main.go:186:1)
 	assertNotNil("ws", ws)
 	if r.typecheck != nil {
 		return nil
@@ -437,18 +425,6 @@ func (r *PythonClientDev) Typecheck(ctx context.Context, ws *Workspace) error { 
 	q = q.Arg("ws", ws)
 
 	return q.Execute(ctx)
-}
-
-// Mount a directory on the base container
-func (r *PythonClientDev) WithDirectory(source *Directory) *PythonClientDev { // python-client-dev (../../main.go:167:1)
-	assertNotNil("source", source)
-	q := r.query.Select("withDirectory")
-	q = q.Arg("source", source)
-
-	return &PythonClientDev{
-		query:     q,
-		refetchID: r.refetchID,
-	}
 }
 
 func (r *PythonClientDev) Workspace() *Directory { // python-client-dev (../../main.go:25:2)
@@ -573,8 +549,96 @@ func (r *PythonClientDevDocs) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// The Python snippets in the documentation
+type PythonClientDevDocsSnippets struct { // python-client-dev (../../main.go:146:6)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *PythonClientDevDocsSnippets) WithGraphQLQuery(q *querybuilder.Selection) *PythonClientDevDocsSnippets {
+	return &PythonClientDevDocsSnippets{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// A unique identifier for this PythonClientDevDocsSnippets.
+func (r *PythonClientDevDocsSnippets) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *PythonClientDevDocsSnippets) XXX_GraphQLType() string {
+	return "PythonClientDevDocsSnippets"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *PythonClientDevDocsSnippets) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *PythonClientDevDocsSnippets) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *PythonClientDevDocsSnippets) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *PythonClientDevDocsSnippets) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = PythonClientDevDocsSnippets{query: selectNode(Connect().QueryBuilder(), id, "PythonClientDevDocsSnippets")}
+	return nil
+}
+
+// Lint the Python snippets in the documentation
+func (r *PythonClientDevDocsSnippets) Lint() *Check { // python-client-dev (../../main.go:152:1)
+	q := r.query.Select("lint")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this PythonClientDevDocsSnippets as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *PythonClientDevDocsSnippets) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // The Python SDK's checks and generators that run a dev engine
-type PythonClientDevEngineChecks struct { // python-client-dev (../../main.go:413:6)
+type PythonClientDevEngineChecks struct { // python-client-dev (../../main.go:435:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -594,7 +658,7 @@ func (r *PythonClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection
 }
 
 // Regenerate the core Python client library
-func (r *PythonClientDevEngineChecks) ClientLibrary() *Changeset { // python-client-dev (../../main.go:423:1)
+func (r *PythonClientDevEngineChecks) ClientLibrary() *Changeset { // python-client-dev (../../main.go:445:1)
 	q := r.query.Select("clientLibrary")
 
 	return new(Changeset).WithGraphQLQuery(q)
@@ -656,7 +720,7 @@ func (r *PythonClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
 }
 
 // Test the publishing process
-func (r *PythonClientDevEngineChecks) ReleaseDryRun() *Check { // python-client-dev (../../main.go:471:1)
+func (r *PythonClientDevEngineChecks) ReleaseDryRun() *Check { // python-client-dev (../../main.go:493:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
