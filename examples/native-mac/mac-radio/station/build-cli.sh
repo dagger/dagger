@@ -17,7 +17,12 @@ fi
 
 workspace=$(pwd -P)
 build_dir=$(/usr/bin/mktemp -d "${TMPDIR:-/private/tmp}/mac-radio-go.XXXXXXXX")
-trap '/bin/rm -rf "$build_dir"' EXIT
+cleanup() {
+    # Go keeps module cache directories read-only.
+    /usr/bin/find "$build_dir" -type d ! -perm -0200 -exec /bin/chmod u+w {} +
+    /bin/rm -rf "$build_dir"
+}
+trap cleanup EXIT
 
 # Verify the official Go 1.27.4 Darwin arm64 archive before extracting it.
 go_sha256=91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4
