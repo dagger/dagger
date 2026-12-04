@@ -47,7 +47,7 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		return nil, fmt.Errorf("expected one cloned VM, got %d", len(vms))
 	}
 	if _, err := net.ParseMAC(vms[0].MAC); err != nil {
-		return nil, fmt.Errorf("Lume clone MAC address: %w", err)
+		return nil, fmt.Errorf("invalid MAC address for Lume clone: %w", err)
 	}
 	// The network device uses a Unix datagram socket with a short path.
 	dir, err := os.MkdirTemp("/tmp", "dagger-net-")
@@ -99,7 +99,10 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		}
 		select {
 		case err := <-gw.done:
-			return nil, fmt.Errorf("cua-netgw exited before startup: %v", err)
+			if err != nil {
+				return nil, fmt.Errorf("cua-netgw exited before startup: %w", err)
+			}
+			return nil, errors.New("cua-netgw exited before startup")
 		case <-timer.C:
 			return nil, errors.New("timed out starting cua-netgw")
 		case <-ctx.Done():

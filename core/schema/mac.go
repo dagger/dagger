@@ -279,7 +279,7 @@ func (macSchema) deferredAction(ctx context.Context, src dagql.ObjectResult[*cor
 		return res, err
 	}
 	if len(spec.SecretNames) != len(a.Secrets) {
-		return res, errors.New("Mac secret names and values must match")
+		return res, errors.New("provide a value for each Mac secret name")
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	machine, err := a.Machine.Load(ctx, srv)
@@ -327,7 +327,7 @@ func (macSchema) file(ctx context.Context, t *core.MacTenant, a struct{ Path str
 
 func (macSchema) stdout(ctx context.Context, t *core.MacTenant, _ struct{}) (out dagql.String, err error) {
 	if t.LastAction.Self() == nil {
-		return "", errors.New("Mac tenant has no command output")
+		return "", errors.New("no command output for the Mac tenant")
 	}
 	err = dagql.CurrentDagqlServer(ctx).Select(ctx, t.LastAction, &out, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("stdout")}}, dagql.Selector{Field: "contents"})
 	return
