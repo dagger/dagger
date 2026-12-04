@@ -236,7 +236,8 @@ type MCP struct {
 	ownerAgent string
 	// Configured MCP servers. Their live sessions belong to the Dagger
 	// session, not to this value (see MCPSessions).
-	mcpServers map[string]*MCPServerConfig
+	mcpServers   map[string]*MCPServerConfig
+	onlyMCPTools bool
 	// Synchronize any concurrent tool call results.
 	mu *sync.Mutex
 }
@@ -583,12 +584,18 @@ func (m *MCP) withSkillsOwner(dir dagql.ObjectResult[*Directory], owner string) 
 }
 
 func (m *MCP) Tools(ctx context.Context) ([]LLMTool, error) {
+	allTools := NewLLMToolSet()
+	if m.onlyMCPTools {
+		if err := m.loadMCPTools(ctx, allTools); err != nil {
+			return nil, err
+		}
+		return allTools.Order, nil
+	}
+
 	srv, err := m.baseServer(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	allTools := NewLLMToolSet()
 
 	// The LLM acts through the methods of the objects it's bound to via
 	// LLM.withTools (hack/designs/workspace-agents.md): each eligible method becomes a tool,

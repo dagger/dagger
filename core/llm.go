@@ -1711,7 +1711,14 @@ func (llm *LLM) WithoutDefaultSystemPrompt() *LLM {
 	return llm
 }
 
-// Add an external MCP server to the LLM
+// WithOnlyMCPTools restricts the conversation to tools from attached MCP servers.
+func (llm *LLM) WithOnlyMCPTools() *LLM {
+	llm = llm.Clone()
+	llm.mcp.onlyMCPTools = true
+	return llm
+}
+
+// WithMCPServer attaches an external MCP server to the conversation.
 func (llm *LLM) WithMCPServer(name string, svc dagql.ObjectResult[*Service]) *LLM {
 	llm = llm.Clone()
 	llm.mcp = llm.mcp.WithMCPServer(&MCPServerConfig{

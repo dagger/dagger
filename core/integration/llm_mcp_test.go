@@ -4,8 +4,10 @@ package core
 
 import (
 	"context"
+	"strings"
 	"time"
 
+	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -73,13 +75,8 @@ func main() {
 }
 `
 
-// TestMCPServerSessionAcrossSteps locks in that a loop's steps share one MCP
-// session: the session the first step opens serves the second step's tool
-// call, rather than the second step dialing the server again.
-func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
-
-	srv := core.NewQuery(c).Container().From(golangImage).
+func counterService(c *dagger.Client) *core.Service {
+	return core.NewQuery(c).Container().From(golangImage).
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithNewFile("/src/main.go", counterMCPServer).
 		WithWorkdir("/src").
@@ -87,6 +84,10 @@ func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.
 		WithWorkdir("/").
 		WithDefaultArgs([]string{"counter"}).
 		AsService()
+}
+
+func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
 
 	// Two steps that each call count, then a closing reply.
 	const prompt = "Call the count tool twice, then say how it went."
@@ -108,7 +109,7 @@ func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	transcript, err := core.NewQuery(c).LLM(core.LLMOpts{Model: model}).
-		WithMCPServer("counter", srv).
+		WithMCPServer("counter", counterService(c)).
 		WithPrompt(prompt).
 		Loop().
 		Transcript(ctx)
@@ -116,4 +117,48 @@ func (LLMSuite) TestMCPServerSessionAcrossSteps(ctx context.Context, t *testctx.
 	require.Contains(t, transcript, "count=1")
 	require.Contains(t, transcript, "count=2")
 	require.Contains(t, transcript, "Counted twice.")
+}
+
+func (LLMSuite) TestOnlyMCPTools(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	const prompt = "Count the calls."
+	model := cannedRecordingModel(ctx, t, c, core.NewQuery(c).LLM().WithPrompt(prompt).
+		WithResponse([]core.LLMContentBlockInput{
+			{Kind: core.LLMContentBlockKindToolCall, CallID: "builtin", ToolName: "DangEval", Arguments: core.JSON(`{"source":"1 + 1"}`)},
+			{Kind: core.LLMContentBlockKindToolCall, CallID: "counter", ToolName: "count", Arguments: core.JSON(`{}`)},
+		}).
+		WithToolResult("builtin", "", true).
+		WithToolResult("counter", "", false).
+		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "Counted."}}))
+	service, err := counterService(c).ID(ctx)
+	require.NoError(t, err)
+	var data struct {
+		LLM struct {
+			WithMcpServer struct {
+				WithOnlyMcpTools struct {
+					WithPrompt struct {
+						Tools string
+						Loop  struct{ Transcript string }
+					}
+				}
+			}
+		}
+	}
+	require.NoError(t, c.Do(ctx, &dagger.Request{
+		Query: `query($model: String!, $service: ServiceID!, $prompt: String!) {
+			llm(model: $model) {
+				withMcpServer(name: "counter", service: $service) {
+					withOnlyMcpTools { withPrompt(prompt: $prompt) { tools loop { transcript } } }
+				}
+			}
+		}`,
+		Variables: map[string]any{"model": model, "service": service, "prompt": prompt},
+	}, &dagger.Response{Data: &data}))
+	turn := data.LLM.WithMcpServer.WithOnlyMcpTools.WithPrompt
+	require.Equal(t, 1, strings.Count(turn.Tools, "## "))
+	require.Contains(t, turn.Tools, "## count\n")
+	require.Contains(t, turn.Loop.Transcript, `tool "DangEval" is not available`)
+	require.Contains(t, turn.Loop.Transcript, "count=1")
 }

@@ -273,6 +273,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Disable the default system prompt"),
 		casedField(withMCPServerField),
 		legacyField(withMCPServerField, "withMCPServer"),
+		dagql.Func("withOnlyMcpTools", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithOnlyMCPTools(), nil
+		}).View(AfterVersion("v1.0.0-0")).
+			Doc("Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available."),
 		withLLMCallerOwner(dagql.Func("withSkills", s.withSkills)).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Install skills from a directory, adding them to the skills the model discovers with ListSkills and reads with ReadSkill. " +
