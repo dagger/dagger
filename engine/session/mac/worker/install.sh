@@ -1,9 +1,12 @@
 #!/bin/sh
 # Run on the Mac as the build user. Verified binaries can be baked into a VM.
+# Optional arguments set the destination, an offline source, and a staging directory.
 set -eu
 export LC_ALL=C
 umask 077
-dest="$HOME/Library/Caches/dagger/mac-worker-v1"
+dest="${1:-$HOME/Library/Caches/dagger/mac-worker-v1}"
+source_dir="${2:-}"
+stage_dir="${3:-}"
 mkdir -p "$dest"
 case "$(uname -m)" in arm64) arch=arm64;; x86_64) arch=amd64;; *) exit 1;; esac
 
@@ -11,13 +14,26 @@ install_binary() {
   name=$1 repo=$2 release=$3 arm=$4 intel=$5
   case "$arch" in arm64) digest=$arm;; *) digest=$intel;; esac
   target="$dest/$name"
-  if [ -x "$target" ] && [ "$(shasum -a 256 "$target" | cut -d' ' -f1)" = "$digest" ]; then return; fi
-  tmp=$(mktemp "$dest/$name.XXXXXX")
-  trap 'rm -f "$tmp"' EXIT
-  curl --fail --silent --show-error --location --retry 3 "https://github.com/buildbarn/$repo/releases/download/$release/$name.darwin_$arch" -o "$tmp"
-  [ "$(shasum -a 256 "$tmp" | cut -d' ' -f1)" = "$digest" ]
-  chmod 700 "$tmp"
-  mv "$tmp" "$target"
+  if [ ! -x "$target" ] || [ "$(shasum -a 256 "$target" | cut -d' ' -f1)" != "$digest" ]; then
+    tmp=$(mktemp "$dest/$name.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    if [ -n "$source_dir" ]; then
+      cp "$source_dir/$name" "$tmp"
+    else
+      curl --fail --silent --show-error --location --retry 3 "https://github.com/buildbarn/$repo/releases/download/$release/$name.darwin_$arch" -o "$tmp"
+    fi
+    if [ "$(shasum -a 256 "$tmp" | cut -d' ' -f1)" != "$digest" ]; then
+      printf 'SHA-256 verification failed for %s\n' "$name" >&2
+      exit 1
+    fi
+    chmod 700 "$tmp"
+    mv "$tmp" "$target"
+    trap - EXIT
+  fi
+  if [ -n "$stage_dir" ]; then
+    cp -c "$target" "$stage_dir/$name"
+    chmod 644 "$stage_dir/$name"
+  fi
 }
 
 re=20261202T030239Z-48fc8b7

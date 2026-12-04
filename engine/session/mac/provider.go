@@ -1,5 +1,5 @@
-// Package mac supplies client-owned Macs to the engine. Only the user's
-// infrastructure config or prepared local setup can introduce a machine.
+// Package mac supplies client-owned Macs to the engine from local Cua VMs,
+// registered Macs, or user infrastructure configuration.
 package mac
 
 import (
@@ -49,6 +49,9 @@ type machine struct {
 	Endpoints, Reset                                                  []string
 	AllowSystem, AllowRoot, AllowTerminal                             bool
 	CacheSystemSnapshots                                              bool
+	CPUs                                                              uint32 `json:",omitempty"`
+	Memory                                                            string `json:",omitempty"`
+	MemoryMiB                                                         uint64 `toml:"-" json:",omitempty"`
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
 }
@@ -75,7 +78,8 @@ type Provider struct {
 	preparations     map[string]*preparation
 	connections      map[string]leaseSocket
 	affinities       map[string]*guestAffinity
-	sharedPins       map[string]*lumeSharedRef
+	sharedPins       map[string]*sharedMacPoolRef
+	cua              cuaMachines
 }
 
 type preparation struct {
@@ -103,7 +107,7 @@ func newProvider(ctx context.Context, host, path string, explicit bool, dataHome
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
 		machines: make(map[string]machine), snapshots: make(map[string]snapshotRecord),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
-		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*lumeSharedRef),
+		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*sharedMacPoolRef),
 	}
 	if !explicit && configErr == nil {
 		p.useDefault = true
@@ -185,6 +189,7 @@ func (p *Provider) Close() error {
 			})
 		}
 		group.Wait()
+		p.closeErr = errors.Join(p.closeErr, p.cua.close(p.root))
 	})
 	return p.closeErr
 }
@@ -240,6 +245,10 @@ func (m machine) validate() error {
 		if len(m.Endpoints) == 0 || len(m.Reset) == 0 || m.Reset[0] == "" {
 			return errors.New("SSH pools require endpoints and a reset command on the Mac")
 		}
+	case "cua":
+		if m.Arch != "arm64" || m.Image == "" || m.Revision == "" || m.MacOSBuild == "" {
+			return errors.New("use a supported Apple silicon macOS image with Cua")
+		}
 	default:
 		return fmt.Errorf("unsupported Mac provider %q", m.Provider)
 	}
@@ -265,8 +274,25 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 		}
 		machines = []machine{m}
 	}
+	var cuaErr error
 	for _, m := range machines {
-		if m.OS != "macos" || req.Arch != "" && m.Arch != req.Arch || req.Flavor != "" && m.Flavor != req.Flavor || req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
+		if m.OS != "macos" || req.Flavor != "" && m.Flavor != req.Flavor {
+			continue
+		}
+		if m.Provider == "cua" && m.Arch == "" {
+			m.Arch = "arm64"
+		}
+		if req.Arch != "" && m.Arch != req.Arch {
+			continue
+		}
+		if m.Provider == "cua" {
+			var err error
+			m, err = m.resolveCua(ctx, req)
+			if err != nil {
+				cuaErr = err
+				continue
+			}
+		} else if req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
 			continue
 		}
 		if err := m.validate(); err != nil {
@@ -276,7 +302,14 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 		if m.stableRevision(p.host) {
 			scope, rev = p.host, m.Revision
 		}
-		data, err := json.Marshal([]any{scope, m, cluster, installWorker, startWorker})
+		if m.Provider == "cua" {
+			scope, rev = "cua", m.Revision
+		}
+		identity := []any{scope, m, cluster, installWorker, startWorker}
+		if m.Provider == "cua" {
+			identity = append(identity, configureCuaSSH)
+		}
+		data, err := json.Marshal(identity)
 		if err != nil {
 			return nil, err
 		}
@@ -291,7 +324,13 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 			MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
 		}, nil
 	}
+	if cuaErr != nil {
+		return nil, cuaErr
+	}
 	if p.useDefault {
+		if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
+			return nil, status.Errorf(codes.NotFound, "the default Cua Mac uses arch %q and flavor %q", "arm64", "default")
+		}
 		return nil, status.Errorf(codes.NotFound, "the prepared default Mac does not match arch %q, flavor %q, macOS %q, Xcode %q", req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
 	}
 	return nil, fmt.Errorf("no matching [[machines]] in %s for arch %q, flavor %q, macOS %q, Xcode %q", p.configPath, req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
@@ -299,11 +338,10 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 
 func (p *Provider) resolveDefaultMac(ctx context.Context) (machine, error) {
 	if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
-		m, err := resolveDefaultLume(ctx)
-		if errors.Is(err, errNoPreparedDefaultMac) {
-			return m, status.Error(codes.FailedPrecondition, "no prepared default Mac is registered and no stopped dagger-mac template is available")
+		if supportsCuaHost() {
+			return machine{OS: "macos", Provider: "cua", Arch: "arm64", Flavor: "default", AllowTerminal: true}, nil
 		}
-		return m, err
+		return machine{}, status.Error(codes.FailedPrecondition, "the local Cua Mac provider requires Apple silicon macOS")
 	}
 	if p.defaultErr != nil {
 		return machine{}, fmt.Errorf("read the default Mac registration: %w", p.defaultErr)
@@ -463,9 +501,12 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 		}
 	}
 	var g *guest
-	if m.Provider == "lume" {
+	switch m.Provider {
+	case "lume":
 		g, err = p.bootDedicatedLume(ctx, m, parent, "")
-	} else {
+	case "cua":
+		g, err = p.cua.boot(ctx, m)
+	default:
 		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
 	}
 	if err != nil {
@@ -545,9 +586,14 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		use = guestSecret
 	}
 	var g *guest
-	if p.canShareLume(ctx, r) {
-		var ref *lumeSharedRef
-		g, ref, err = p.acquireSharedLume(ctx, r.Environment, r.State)
+	if m, ok := p.sharedMachine(ctx, r); ok {
+		var ref *sharedMacPoolRef
+		switch m.Provider {
+		case "lume":
+			g, ref, err = p.acquireSharedLume(ctx, r.Environment, r.State)
+		case "cua":
+			g, ref, err = p.acquireSharedCua(ctx, m, r.Environment)
+		}
 		if err != nil {
 			return err
 		}
@@ -596,16 +642,16 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	return waitForRelease(ctx, stream.Recv)
 }
 
-func (p *Provider) canShareLume(ctx context.Context, r *LeaseRequest) bool {
+func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine, bool) {
 	if r.Exclusive || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
-		return false
+		return machine{}, false
 	}
 	values := metadata.ValueFromIncomingContext(ctx, SafeReuseHeader)
 	if len(values) != 1 || values[0] != "1" {
-		return false
+		return machine{}, false
 	}
 	m, _, err := p.lookup(r.Environment, r.State)
-	return err == nil && m.Provider == "lume"
+	return m, err == nil && (m.Provider == "lume" || m.Provider == "cua" && !m.AllowRoot)
 }
 
 func (p *Provider) Connect(stream Machines_ConnectServer) error {
@@ -637,6 +683,8 @@ type guest struct {
 	parent                   *guest // retained allocation for this operation
 	gateway                  *lumeGateway
 	lumeAllocation           *lumeAllocation
+	cuaAllocation            *cuaAllocation
+	cuaSSH                   *cuaSSHProxy
 	id, endpoint, vm, socket string
 	dir, localDir            string
 	tunnel                   *exec.Cmd
@@ -705,7 +753,14 @@ func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, e
 	if err != nil {
 		return "", err
 	}
-	return run(ctx, stdin, "ssh", append(opts, "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
+	return run(ctx, stdin, g.sshProgram(), append(opts, "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
+}
+
+func (g *guest) sshProgram() string {
+	if g.config.Provider == "cua" {
+		return "/usr/bin/ssh"
+	}
+	return "ssh"
 }
 func (m machine) checkSystem(cmd *Command) error {
 	if !m.AllowSystem || cmd == nil || len(cmd.Args) == 0 || cmd.Args[0] == "" {
@@ -833,7 +888,11 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 }
 
 func (g *guest) openTunnel(ctx context.Context, target string) error {
-	dir, err := os.MkdirTemp("", "dagger-mac-")
+	temp := ""
+	if g.config.Provider == "cua" {
+		temp = "/private/tmp"
+	}
+	dir, err := os.MkdirTemp(temp, "dagger-mac-")
 	if err != nil {
 		return err
 	}
@@ -873,7 +932,7 @@ func (g *guest) startTunnel(forward string) error {
 	}
 	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
 	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", g.endpoint)
-	cmd := exec.Command("ssh", opts...)
+	cmd := exec.Command(g.sshProgram(), opts...)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -889,6 +948,7 @@ func (g *guest) startTunnel(forward string) error {
 func (g *guest) release(ctx context.Context) (rerr error) {
 	ctx, span := startSpan(context.WithoutCancel(ctx), "Release Mac lease")
 	defer endSpan(span, &rerr)
+	defer g.cuaSSH.close()
 	if g.tunnel != nil {
 		_ = g.tunnel.Process.Kill()
 		<-g.tunnelDone
@@ -899,6 +959,9 @@ func (g *guest) release(ctx context.Context) (rerr error) {
 	}
 	if g.parent != nil {
 		return errors.Join(err, g.cleanupOperation(ctx))
+	}
+	if g.cuaAllocation != nil {
+		return errors.Join(err, g.cuaAllocation.dispose(ctx))
 	}
 	if g.vm != "" {
 		return errors.Join(err, g.dispose(ctx))

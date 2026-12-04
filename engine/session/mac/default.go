@@ -164,7 +164,11 @@ func (m machine) verifyRegistrationPin() error {
 	if err != nil {
 		return err
 	}
-	pin, err := pinDefaultMacKeys(m, endpoint.Host)
+	host := endpoint.Host
+	if m.HostKeyAlias != "" {
+		host = m.HostKeyAlias
+	}
+	pin, err := pinDefaultMacKeys(m, host)
 	if err != nil {
 		return err
 	}
