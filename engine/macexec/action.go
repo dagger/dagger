@@ -58,7 +58,7 @@ const (
 
 func (a Action) Validate() error {
 	if a.TimeoutSeconds < 0 || a.TimeoutSeconds > MaximumTimeoutSeconds {
-		return fmt.Errorf("Mac command timeout must be between 0 and %d seconds", MaximumTimeoutSeconds)
+		return fmt.Errorf("set the Mac command timeout between 0 and %d seconds", MaximumTimeoutSeconds)
 	}
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return errors.New("provide a command for the Mac action")
@@ -143,7 +143,7 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 	if len(lease.Secrets) > 0 {
 		secretFile = ready.GetSecretFile()
 		if secretFile == "" {
-			return errors.New("Mac provider did not supply the secret file")
+			return errors.New("provider did not supply the Mac secret file")
 		}
 	}
 	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, lease.Exclusive)
@@ -254,7 +254,7 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 		}
 		defer f.Close()
 		root := filepath.Join(dest, "outputs", filepath.FromSlash(a.Workdir))
-		entries, bytes, err := readWorkspaceOutputs(ctx, f, root, a.Outputs)
+		entries, bytes, err := readWorkspaceOutputs(ctx, f, digest.Size, root, a.Outputs)
 		if err != nil {
 			return err
 		}

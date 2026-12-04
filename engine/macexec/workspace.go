@@ -260,7 +260,7 @@ type directoryMetadata struct {
 	header *tar.Header
 }
 
-func readWorkspaceOutputs(ctx context.Context, archive io.Reader, root string, outputs []string) (_ int, _ int64, rerr error) {
+func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, root string, outputs []string) (_ int, _ int64, rerr error) {
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return 0, 0, err
 	}
@@ -269,7 +269,7 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, root string, o
 		return 0, 0, err
 	}
 	defer func() { rerr = errors.Join(rerr, dst.Close()) }()
-	tr := tar.NewReader(workspaceReader{ctx, archive})
+	tr := tar.NewReader(workspaceReader{ctx, io.LimitReader(archive, archiveBytes)})
 	var directories []directoryMetadata
 	entries := make(map[string]byte)
 	var bytes int64
@@ -309,11 +309,14 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, root string, o
 			}
 			directories = append(directories, directoryMetadata{nativeName, h})
 		case tar.TypeReg:
+			if h.Size < 0 || h.Size > archiveBytes-bytes {
+				return 0, 0, fmt.Errorf("invalid Mac output size for %q", name)
+			}
 			f, err := dst.OpenFile(nativeName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 			if err != nil {
 				return 0, 0, err
 			}
-			n, err := io.Copy(f, tr)
+			n, err := io.CopyN(f, tr, h.Size)
 			if err := errors.Join(err, f.Close()); err != nil {
 				return 0, 0, err
 			}
