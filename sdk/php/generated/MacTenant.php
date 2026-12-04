@@ -121,15 +121,6 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Release the Mac held by this exclusive tenant after its pending actions finish.
-     */
-    public function release(): bool
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('release');
-        return (bool)$this->queryLeaf($leafQueryBuilder, 'release');
-    }
-
-    /**
      * Return a Dagger directory from the workspace.
      */
     public function directory(string $path): Directory

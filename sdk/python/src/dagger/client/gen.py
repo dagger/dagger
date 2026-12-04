@@ -14522,7 +14522,7 @@ class Mac(Type):
 
     def tenant(self, *, exclusive: bool | None = False) -> "MacTenant":
         """Create an empty workspace on this machine state. An exclusive tenant
-        keeps its machine until release or session end.
+        keeps its machine until the session ends.
 
         Parameters
         ----------
@@ -14660,26 +14660,6 @@ class MacTenant(Type):
         _args: list[Arg] = []
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
-
-    async def release(self) -> bool:
-        """Release the Mac held by this exclusive tenant after its pending
-        actions finish.
-
-        Returns
-        -------
-        bool
-            The `Boolean` scalar type represents `true` or `false`.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("release", _args)
-        return await _ctx.execute(bool)
 
     async def stdout(self) -> str:
         """Return standard output from the last action.

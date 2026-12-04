@@ -38,13 +38,12 @@ List the tests in the compiled products as JSON.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub enumerateTests(products: Directory!, xctestrun: String!, destination: String!): File! {
-    let batch = testWorkspace(products)
+    testWorkspace(products)
       .withExec(testCommand(xctestrun, destination) + [
         "-enumerate-tests", "-test-enumeration-format", "json",
         "-test-enumeration-output-path", "tests.json",
       ], outputPaths: ["tests.json"], noCache: true)
-    batch.release
-    batch.file("tests.json")
+      .file("tests.json")
   }
 
   """
@@ -73,14 +72,14 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
     onlyTesting: [String!]! = [],
   ): NativeXcodeTestRun! {
     let filters = onlyTesting.map { testID => "-only-testing:" + testID }
-    let batch = testWorkspace(products)
+    let report = testWorkspace(products)
       .withFile("run-tests.py", Dagger.currentModule.source.file("run-tests.py"))
       .withExec(
         ["/usr/bin/python3", "run-tests.py"] + testCommand(xctestrun, destination) + filters,
         outputPaths: ["report"], noCache: true,
       )
-    batch.release
-    NativeXcodeTestRun(batch.directory("report"))
+      .directory("report")
+    NativeXcodeTestRun(report)
   }
 
   """

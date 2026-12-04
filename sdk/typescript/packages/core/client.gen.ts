@@ -17146,7 +17146,7 @@ export class Mac extends BaseClient {
   }
 
   /**
-   * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+   * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
    * @param opts.exclusive Keep one Mac for this tenant's actions, terminal, and desktop.
    */
   tenant = (opts?: MacTenantOpts): MacTenant => {
@@ -17223,7 +17223,6 @@ export class Mac extends BaseClient {
  */
 export class MacTenant extends BaseClient {
   private readonly _id?: ID | undefined = undefined
-  private readonly _release?: boolean | undefined = undefined
   private readonly _stdout?: string | undefined = undefined
 
   /**
@@ -17232,13 +17231,11 @@ export class MacTenant extends BaseClient {
    constructor(
     ctx?: Context,
      _id?: ID,
-     _release?: boolean,
      _stdout?: string,
    ) {
      super(ctx)
 
      this._id = _id
-     this._release = _release
      this._stdout = _stdout
    }
 
@@ -17293,24 +17290,6 @@ export class MacTenant extends BaseClient {
       { path },
     )
     return new File(ctx)
-  }
-
-  /**
-   * Release the Mac held by this exclusive tenant after its pending actions finish.
-   */
-  release = async (): Promise<boolean> => {
-    if (this._release) {
-      return this._release
-    }
-
-    const ctx = this._ctx.select(
-      "release",
-    )
-
-    const response: Awaited<boolean> = await ctx.execute()
-
-    
-    return response
   }
 
   /**

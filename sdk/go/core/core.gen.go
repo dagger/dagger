@@ -16508,7 +16508,7 @@ type MacTenantOpts struct {
 	Exclusive bool
 }
 
-// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
 func (r *Mac) Tenant(opts ...MacTenantOpts) *MacTenant {
 	q := r.query.Select("tenant")
 	refetchID := r.refetchID
@@ -16619,9 +16619,8 @@ type MacTenant struct {
 	// field again.
 	refetchID bool
 
-	id      *ID
-	release *bool
-	stdout  *string
+	id     *ID
+	stdout *string
 }
 type WithMacTenantFunc func(r *MacTenant) *MacTenant
 
@@ -16723,19 +16722,6 @@ func (r *MacTenant) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(id)
-}
-
-// Release the Mac held by this exclusive tenant after its pending actions finish.
-func (r *MacTenant) Release(ctx context.Context) (bool, error) {
-	if r.release != nil {
-		return *r.release, nil
-	}
-	q := r.query.Select("release")
-
-	var response bool
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
 }
 
 // Return standard output from the last action.
