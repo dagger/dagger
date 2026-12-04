@@ -5,7 +5,7 @@ use Errno qw(ENOENT);
 use POSIX qw(_exit setpgid);
 use Time::HiRes qw(sleep);
 
-my ($workdir, $secret_file, $count) = splice @ARGV, 0, 3;
+my ($workdir, $secret_file, $measure_simulator, $count) = splice @ARGV, 0, 4;
 my @outputs = splice @ARGV, 0, $count;
 my $control = getcwd();
 my $workspace = "$control/workspace";
@@ -39,6 +39,13 @@ for my $output (@outputs) {
 
 # Run the command in its own process group. The watcher kills that group if
 # Buildbarn kills this launcher, including during execution timeout.
+my $sampler;
+if ($measure_simulator) {
+    require "$control/simulator.pl";
+    my $baseline = DaggerMacSimulator::sample_processes();
+    $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
+}
+
 my $launcher = $$;
 my $pid = fork();
 defined $pid or die "Start Mac command: $!\n";
@@ -66,8 +73,13 @@ if ($watcher == 0) {
     kill 'KILL', -$pid;
     _exit(0);
 }
-waitpid($pid, 0);
-my $status = $?;
+my $status;
+if ($sampler) {
+    $status = DaggerMacSimulator::wait_command($sampler, $pid, "$control/simulator-usage");
+} else {
+    waitpid($pid, 0);
+    $status = $?;
+}
 kill 'KILL', $watcher;
 waitpid($watcher, 0);
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status != 0;

@@ -96,8 +96,7 @@ func WithSamplePhase(ctx context.Context, phase string) context.Context {
 	return context.WithValue(ctx, samplePhaseKey{}, phase)
 }
 
-// WorkloadReadingMeter copies only total CPU, current memory, and external
-// network byte readings to the workload export. The original meter, record
+// WorkloadReadingMeter copies selected resource readings to the workload export. The original meter, record
 // options, and metric series stay intact.
 func WorkloadReadingMeter(ctx context.Context, meter metric.Meter, scope string) metric.Meter {
 	if o, _ := ctx.Value(workloadReadingsKey{}).(*WorkloadReadings); o != nil {
@@ -140,7 +139,8 @@ func (m workloadReadingMeter) Int64Gauge(name string, opts ...metric.Int64GaugeO
 func workloadReadingName(name string) bool {
 	switch name {
 	case telemetry.CPUStatUsage, telemetry.MemoryCurrentBytes,
-		telemetryattrs.NetworkExternalRxBytes, telemetryattrs.NetworkExternalTxBytes:
+		telemetryattrs.NetworkExternalRxBytes, telemetryattrs.NetworkExternalTxBytes,
+		telemetryattrs.MacSimulatorCPUSampled, telemetryattrs.MacSimulatorPeakSumRSSSampled:
 		return true
 	}
 	return false

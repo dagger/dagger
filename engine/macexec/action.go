@@ -146,7 +146,7 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 			return errors.New("Mac provider did not supply the secret file")
 		}
 	}
-	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest)
+	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, lease.Exclusive)
 }
 
 func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, rerr error) {
@@ -166,7 +166,7 @@ func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	return stream, ready, nil
 }
 
-func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string) (rerr error) {
+func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, measureSimulator bool) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -181,16 +181,24 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 	if timeout == 0 {
 		timeout = DefaultTimeoutSeconds
 	}
-	args := []string{"/usr/bin/perl", "workspace.pl", a.Workdir, secretFile, strconv.Itoa(len(a.Outputs))}
+	sampleArg := "0"
+	if measureSimulator {
+		sampleArg = "1"
+		a.SkipCache = true
+	}
+	args := []string{"/usr/bin/perl", "workspace.pl", a.Workdir, secretFile, sampleArg, strconv.Itoa(len(a.Outputs))}
 	args = append(args, a.Outputs...)
 	args = append(args, a.Args...)
 	var outputs []string
 	if len(a.Outputs) > 0 {
 		outputs = []string{outputArchive}
 	}
+	if measureSimulator {
+		outputs = append(outputs, simulatorUsageFile)
+	}
 	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  map[string]string{"dagger.mac.state": state},
-		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "workspace.pl"}, EnvironmentVariables: a.Env}}
+		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
 	if err != nil {
@@ -200,7 +208,11 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 	if ec.Result == nil {
 		ec.ExecuteRemotely()
 	}
-	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache)
+	var simulator *simulatorUsage
+	if measureSimulator && ec.Result.Status != command.CacheHitResultStatus {
+		simulator = readSimulatorUsage(ctx, c, ec.Metadata)
+	}
+	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator)
 	scrub := func(b []byte) string {
 		s := string(b)
 		for _, v := range secrets {
@@ -219,13 +231,9 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs")
 	defer endMacSpan(span, &rerr)
-	out, err := ec.GetFlattenedOutputs()
-	if err != nil {
-		return err
-	}
 	if len(a.Outputs) > 0 {
-		node := out[outputArchive]
-		if node == nil || len(out) != 1 || node.IsEmptyDirectory || node.SymlinkTarget != "" {
+		digest, ok := ec.Metadata.OutputFileDigests[outputArchive]
+		if !ok {
 			return errors.New("Mac worker did not return the output archive")
 		}
 		f, err := os.CreateTemp(dest, "mac-output-*.tar")
@@ -237,7 +245,7 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 		if err := f.Close(); err != nil {
 			return err
 		}
-		if _, err := c.ReadBlobToFile(ctx, node.Digest, p); err != nil {
+		if _, err := c.ReadBlobToFile(ctx, digest, p); err != nil {
 			return err
 		}
 		f, err = os.Open(p)
