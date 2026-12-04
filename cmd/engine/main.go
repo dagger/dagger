@@ -471,6 +471,7 @@ func main() { //nolint:gocyclo
 		netConf, err := setupNetwork(networkContext,
 			c.GlobalString("network-name"),
 			c.GlobalString("network-cidr"),
+			c.IsSet("network-cidr"),
 		)
 		if err != nil {
 			return err
@@ -1135,6 +1136,38 @@ func attrMap(sl []string) (map[string]string, error) {
 	return m, nil
 }
 
+// containerNetworkCIDR returns the range the engine's containers take, given
+// the one it was started with, whether --network-cidr set it, and the subnets
+// the engine is attached to. A container network that overlaps one of them
+// cuts the engine off from it: the bridge takes over the subnet's addresses,
+// such as the DNS server of an engine it runs inside on the same range, so the
+// engine's lookups are answered by its own resolver, which forwards them to
+// itself. So the default range moves to the first range of its size, in its
+// private block, that overlaps none. A range set with --network-cidr is the
+// user's, and is kept. Each overlap left in place is logged.
+func containerNetworkCIDR(ctx context.Context, cidr string, set bool, attached []network.Subnet) string {
+	_, want, err := net.ParseCIDR(cidr)
+	if err != nil {
+		// BridgeFromCIDR says what's wrong with it.
+		return cidr
+	}
+	overlap, ok := network.Overlap(want, attached)
+	if !ok {
+		return cidr
+	}
+	if set {
+		bklog.G(ctx).Warnf("network cidr %s, set with --network-cidr, overlaps %s on %s, a network this engine is attached to; keeping it", cidr, overlap.Addr, overlap.Interface)
+		return cidr
+	}
+	free, ok := network.FreeCIDR(want, attached)
+	if !ok {
+		bklog.G(ctx).Warnf("network cidr %s overlaps %s on %s, a network this engine is attached to, and so does every other range of its size in its private block; keeping it", cidr, overlap.Addr, overlap.Interface)
+		return cidr
+	}
+	bklog.G(ctx).Warnf("network cidr %s overlaps %s on %s, a network this engine is attached to; using %s", cidr, overlap.Addr, overlap.Interface, free)
+	return free.String()
+}
+
 type networkConfig struct {
 	NetName       string
 	NetCIDR       string
@@ -1144,15 +1177,12 @@ type networkConfig struct {
 	FirewallPlugin bool
 }
 
-func setupNetwork(ctx context.Context, netName, netCIDR string) (*networkConfig, error) {
-	freeCIDR, err := network.FreeCIDR(netCIDR, netName+"0")
+func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet bool) (*networkConfig, error) {
+	attached, err := network.AttachedSubnets(netName + "0")
 	if err != nil {
-		return nil, fmt.Errorf("free network cidr: %w", err)
+		bklog.G(ctx).Warnf("network cidr %s not checked against the networks this engine is attached to: %s", netCIDR, err)
 	}
-	if freeCIDR != netCIDR {
-		bklog.G(ctx).Warnf("network cidr %s overlaps a network this engine is attached to; using %s", netCIDR, freeCIDR)
-		netCIDR = freeCIDR
-	}
+	netCIDR = containerNetworkCIDR(ctx, netCIDR, cidrSet, attached)
 
 	bridge, err := network.BridgeFromCIDR(netCIDR)
 	if err != nil {
