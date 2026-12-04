@@ -442,13 +442,16 @@ type EngineChecks {
     codegenSource: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
       "*",
       "!cmd/codegen",
+      "!engine/naming",
+      "!engine/slog",
+      "!internal/fsutil",
+      "!util/patternmatcher",
+      "!sdk/go",
       "!go.mod",
       "!go.sum",
-      "!**/*.go",
-      "!sdk/go",
-      "!**/*.graphql",
-      "!**/*.gtpl",
-      "!**/*.tmpl",
+      # What go.mod replaces needs a module there, if no more.
+      "!engine/distconsts/go.mod",
+      "!internal/fastbolt/go.mod",
     ]),
   ): Changeset! @generate {
     sdk.nodejsBase(sdk.nodeVersionPrevLts)
