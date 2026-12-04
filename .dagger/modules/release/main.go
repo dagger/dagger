@@ -489,7 +489,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, javaclientdev.New(ws).ReleaseDryRun())
+				return checkError(ctx, javaclientdev.New(ws).Engine(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				if version == "" {

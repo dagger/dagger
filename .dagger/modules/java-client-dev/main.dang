@@ -26,7 +26,7 @@ type JavaClientDev {
   """
   The dev engine of the workspace
   """
-  let engine: EngineDev!
+  let dev: EngineDev!
 
   """
   The API schema of the workspace's engine source
@@ -63,16 +63,30 @@ type JavaClientDev {
   ) {
     self.workspaceDir = workspaceDir
     self.sourcePath = sourcePath
-    self.engine = engineDev(ws: ws)
+    self.dev = engineDev(ws: ws)
     self.apiSchema = engineSchema(ws: ws)
     self
+  }
+
+  """
+  The checks that read the API schema of the workspace's engine source, and
+  nothing of the SDK. They are on an object of their own, so that they are the
+  same checks after the SDK changes.
+  """
+  engine(
+    """
+    Workspace the engine source is read from
+    """
+    ws: Workspace!,
+  ): EngineChecks! {
+    EngineChecks(ws: ws)
   }
 
   """
   Build a container to run the java toolchain
   """
   let devContainer: Container! {
-    engine
+    dev
       .installClient(
         mavenImage
           .withDirectory(workspacePath, workspaceDir)
@@ -129,13 +143,6 @@ type JavaClientDev {
     version: String!,
   ): Directory! {
     javaSdk.libraries.dist(version, apiSchema.introspectionJson)
-  }
-
-  """
-  Check that the libraries a release publishes build and compile alone
-  """
-  releaseDryRun: Void @check {
-    javaSdk.libraries.check(libraries("1.0.0-beta.99"))
   }
 
   """
@@ -304,5 +311,28 @@ done
     ctr
       .directory(workspacePath)
       .changes(devContainer.directory(workspacePath))
+  }
+}
+
+"""
+The checks that read the API schema of the engine source, and nothing of the
+Java SDK
+"""
+type EngineChecks {
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(ws: Workspace!) {
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Check that the libraries a release publishes build and compile alone
+  """
+  releaseDryRun: Void @check {
+    javaSdk.libraries.check(javaSdk.libraries.dist("1.0.0-beta.99", apiSchema.introspectionJson))
   }
 }
