@@ -30,7 +30,7 @@ func commandArtifactTypes(cmd *cobra.Command) []string {
 	case "agent":
 		return []string{"Expertise"}
 	case "shell":
-		return []string{"Container", "Directory"}
+		return []string{"Container", "Directory", "Mac", "MacTenant"}
 	case "call":
 		// Only while a selection is being resolved: a call names a collection
 		// item by dimension, and that item's type is the artifact it selects.

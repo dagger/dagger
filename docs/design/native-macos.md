@@ -247,6 +247,8 @@ Live processes and desktop state are not normal workspace outputs. If a desktop 
 | `mac.tenant()` | May share a machine with compatible tenants in the same trust domain. |
 | `mac.tenant(exclusive: true)` | Has one dedicated machine lease. No other Buildbarn tenant can use that machine during the lease. |
 
+A module can expose either a Mac or a Mac tenant as a shell artifact. An artifact address selects the same object as a direct API call, including its session-bound state. Use `dagger mac status` on the provider host to inspect allocations across CLI sessions. When the provider records the owning trace, the status view links a busy machine to its Dagger call through the trace ID.
+
 An exclusive tenant holds its Mac from the first live operation until the owning Dagger session ends. The provider returns the machine to the pool or stops the managed VM during session cleanup.
 
 An exclusive tenant starts from the requested, known machine state. The provider can supply a new VM, restore an existing VM, or reset a physical machine. A provider that cannot establish the requested state must reject the request.

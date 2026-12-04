@@ -2282,6 +2282,22 @@ class Artifacts(Type):
         _ctx = self._select("asGenerators", _args)
         return await _ctx.execute_object_list(Generator)
 
+    async def as_mac_tenants(self) -> list["MacTenant"]:
+        """Evaluate the selected artifacts as Mac tenants. Fail if any artifact
+        has a different type or its module failed to load.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("asMacTenants", _args)
+        return await _ctx.execute_object_list(MacTenant)
+
+    async def as_macs(self) -> list["Mac"]:
+        """Evaluate the selected artifacts as Macs. Fail if any artifact has a
+        different type or its module failed to load.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("asMacs", _args)
+        return await _ctx.execute_object_list(Mac)
+
     async def as_services(self) -> list["Service"]:
         """Convert the selection to Services. Fail if any artifact is not a
         Service; a module load failure fails with its load error. Does not

@@ -6057,6 +6057,38 @@ export class Artifacts extends BaseClient {
   }
 
   /**
+   * Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
+   */
+  asMacTenants = async (): Promise<MacTenant[]> => {
+    type asMacTenants = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("asMacTenants").select("id")
+
+    const response: Awaited<asMacTenants[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new MacTenant(ctx.copy().selectNode(r.id, "MacTenant")),
+    )
+  }
+
+  /**
+   * Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
+   */
+  asMacs = async (): Promise<Mac[]> => {
+    type asMacs = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("asMacs").select("id")
+
+    const response: Awaited<asMacs[]> = await ctx.execute()
+
+    return response.map((r) => new Mac(ctx.copy().selectNode(r.id, "Mac")))
+  }
+
+  /**
    * Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
    */
   asServices = async (): Promise<Service[]> => {

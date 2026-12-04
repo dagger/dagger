@@ -85,7 +85,10 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return err
 			}
-			terminals := all.FilterTypes([]string{"Container", "Directory", "Mac", "MacTenant"})
+			terminals, err := commandArtifactTargets(ctx, dag, cmd, all)
+			if err != nil {
+				return err
+			}
 			if terminalListMode {
 				return listArtifactSelection(ctx, dag, terminals, cmd)
 			}

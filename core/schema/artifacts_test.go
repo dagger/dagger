@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 
 	"github.com/dagger/dagger/core"
 	"github.com/stretchr/testify/require"
@@ -85,6 +86,65 @@ func TestArtifactTypedConversion(t *testing.T) {
 			require.Equal(t, tc.wantValues, evaluations)
 		})
 	}
+}
+
+func TestMacArtifactConversions(t *testing.T) {
+	ctx, srv, _, _ := resolverOutputFixture(t)
+	srv.View = call.View(macAPIViewVersion)
+	(macSchema{}).Install(srv)
+	(&artifactsSchema{}).Install(srv)
+	dagql.Fields[*core.Query]{
+		dagql.Func("directory", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
+			return &core.Directory{}, nil
+		}),
+		dagql.NodeFunc("macArtifacts", func(ctx context.Context, parent dagql.ObjectResult[*core.Query], args struct{ Mixed bool }) (*core.Artifacts, error) {
+			var machine dagql.ObjectResult[*core.Mac]
+			if err := srv.Select(ctx, parent, &machine, dagql.Selector{Field: "mac", View: srv.View}); err != nil {
+				return nil, err
+			}
+			var tenant dagql.ObjectResult[*core.MacTenant]
+			if err := srv.Select(ctx, machine, &tenant, dagql.Selector{Field: "tenant", Args: []dagql.NamedInput{{Name: "exclusive", Value: dagql.Boolean(true)}}}); err != nil {
+				return nil, err
+			}
+			entries := []*core.Artifact{
+				{TypeName: "Mac", Path: []string{"machine"}, Node: &core.ModTreeNode{RootValue: machine}},
+				{TypeName: "MacTenant", Path: []string{"tenant"}, Node: &core.ModTreeNode{RootValue: tenant}},
+			}
+			if args.Mixed {
+				// An invalid first value verifies that type validation precedes evaluation.
+				entries[0].Node = nil
+			}
+			return &core.Artifacts{Entries: entries}, nil
+		}),
+	}.Install(srv)
+
+	selection := dagql.Selector{Field: "macArtifacts", Args: []dagql.NamedInput{{Name: "mixed", Value: dagql.Boolean(false)}}}
+	var selected dagql.ObjectResult[*core.Artifacts]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &selected, selection))
+	var machines dagql.ObjectResultArray[*core.Mac]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &machines, selection,
+		dagql.Selector{Field: "filterUri", View: srv.View, Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String("dag+mac://machine")}}},
+		dagql.Selector{Field: "asMacs", View: srv.View},
+	))
+	require.Len(t, machines, 1)
+
+	var tenants dagql.ObjectResultArray[*core.MacTenant]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &tenants, selection,
+		dagql.Selector{Field: "filterUri", View: srv.View, Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String("dag+mac-tenant://tenant")}}},
+		dagql.Selector{Field: "asMacTenants", View: srv.View},
+	))
+	require.Len(t, tenants, 1)
+	require.True(t, tenants[0].Self().Exclusive)
+	require.NotEmpty(t, tenants[0].Self().Affinity)
+	original, err := selected.Self().Entries[1].BoundRoot().ID()
+	require.NoError(t, err)
+	converted, err := tenants[0].ID()
+	require.NoError(t, err)
+	require.Equal(t, original.EngineResultID(), converted.EngineResultID())
+
+	mixed := dagql.Selector{Field: "macArtifacts", Args: []dagql.NamedInput{{Name: "mixed", Value: dagql.Boolean(true)}}}
+	err = srv.Select(ctx, srv.Root(), &machines, mixed, dagql.Selector{Field: "asMacs", View: srv.View})
+	require.ErrorContains(t, err, "is a MacTenant, not mac")
 }
 
 // TestArtifactScopeMixesWorkspaceAndBoundArtifacts covers selections that mix
