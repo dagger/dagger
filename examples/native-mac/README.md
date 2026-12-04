@@ -15,7 +15,7 @@ Put the machine entry in your user configuration at `~/.config/dagger/config.tom
 
 ### Lume VM
 
-Install Lume on the CLI host. Start a macOS VM and set up the build account, authorized SSH key, and Remote Login. Use `sw_vers` in the guest to check the macOS version and build. Record the guest host key under a fixed `hostKeyAlias` because the clone can have a different IP address. Stop the prepared VM and use its name as `image`.
+Install Lume on the CLI host. Start a macOS VM and set up the build account, authorized SSH key, and Remote Login. Use `sw_vers` in the guest to check the macOS version and build. Record the guest host key under a fixed `hostKeyAlias` because the clone can have a different IP address. Stop the prepared VM and use its name as `image`. For `withSystemExec`, set `allowSystem = true` in the machine entry and permit the build account to run `sudo -n /sbin/shutdown -h now`. The provider shuts down macOS before it captures a prepared state. Set `allowRoot = true` only for machines that permit root preparation commands.
 
 ```toml
 [[machines]]
@@ -86,11 +86,29 @@ cat "$result_dir/validation.txt"
 
 Expect a binary property list, the resource text, and `NativeInfo.bundle/Contents/Info.plist: OK`. Run the export again with the same inputs and revision to use cached actions. The Engine can return cached actions without a new lease.
 
-Pinned base actions store their output and stdout in a Dagger directory snapshot. An Engine with remote caching enabled can import that snapshot. A matching CLI provider must still resolve the same environment ID. A cache hit needs no SSH connection or running VM. Secret inputs, exclusive tenants, `noCache`, and system preparation bypass persistent action reuse. Lume keeps prepared snapshots for the active client session. The SSH pool resets and replays system commands.
+Pinned base actions store their output and stdout in a Dagger directory snapshot. An Engine with remote caching enabled can import that snapshot. A matching CLI provider must still resolve the same environment ID. A cache hit needs no SSH connection or running VM. Secret inputs, exclusive tenants, and `noCache` bypass persistent action reuse. By default Lume keeps prepared snapshots for the active CLI session. To reuse a prepared Lume state across sessions, set `cacheSystemSnapshots = true` on a pinned base and give each `withSystemExec` step a `cacheKey` that identifies its external inputs. Change the key when any input changes. The SSH pool resets the machine, replays preparation, and verifies the selected toolchain.
 
-Declare every output path that a later command uses. Buildbarn uses a private 4 GiB content store per lease and removes it on release. Each command has a 30-minute timeout.
+Keep credentials out of reusable prepared snapshots. The provider can delete cached snapshots after 30 days without use. If a snapshot disappears, preparation produces a new state ID. Actions that use the new ID run again.
 
-The trace shows Mac allocation, the Buildbarn cache lookup, transfers, queue time, and command time when the worker reports them. A fresh command reports user and system CPU time and the peak resident memory that Buildbarn measures. A cache hit has no new command resource readings.
+Declare every changed path that a later command uses. A missing declared output deletes the old path. Workspace transfers preserve ordinary modes, modification times, symlink targets, hard links, and supported extended attributes. The engine filters ownership, ACLs, and privileged mode bits. Leave temporary disk space for both the input and output archives. Buildbarn uses a private content store. The default size is 4 GiB. Set `casSizeMiB` in the machine entry for larger builds. Set `timeoutSeconds` on `withExec` to change the 30-minute command timeout. The worker accepts up to two hours.
+
+The trace shows Mac allocation, the Buildbarn cache lookup, transfers, queue time, and command time when the worker reports them. A fresh command reports user and system CPU time and the peak resident memory that Buildbarn measures. A cache hit has no new command resource readings. On exclusive actions, the worker also samples simulator services and their child processes outside the command tree. The trace reports sampled CPU time and the peak sum of their resident memory. A process that exits between samples can be missed.
+
+## Open a terminal
+
+Set `allowTerminal = true` in the trusted machine entry. Run these commands in an interactive terminal.
+
+```sh
+dagger -m core api call mac --flavor=native-demo terminal
+
+dagger -m core api call mac --flavor=native-demo tenant \
+  with-directory --path=src --directory=./examples/native-mac/fixtures \
+  with-workdir --path=src terminal
+```
+
+The machine terminal opens a guest shell. The tenant terminal opens a copy of the current workspace at the selected working directory. Exiting discards changes to that copy. Secret variables are excluded from the interactive shell. An exclusive tenant that has used secrets cannot open a terminal or desktop on the same lease.
+
+An exclusive tenant keeps its Mac for subsequent actions. A module can call `tenant.desktop()` and `tenant.terminal()` on the same exclusive tenant object. Both use its Mac. A separate CLI invocation starts another session. Call `release()` after the last operation to return scarce capacity before the session ends. Session shutdown also releases the machine.
 
 ## Open the guest desktop
 
@@ -138,4 +156,16 @@ dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" 
   --only-testing=ExampleTests/SampleTests
 ```
 
-Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test action asks for exclusive use of the Mac and skips the cache. A failed command fails the call. A successful run returns an `.xcresult` directory. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
+Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test batch asks for exclusive use of the Mac and skips the cache. The `test` function fails the call if a test fails. Use `test-run` to retain diagnostics from either outcome. Export its `artifacts` directory to get the exit code, build log, and any result bundle Xcode wrote. With Xcode 16 or newer, `cases` exposes individual test identifiers and outcomes as a Dagger collection. Its `passed` check reports failures for a selected test. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
+
+
+```sh
+dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
+  --output="$result_dir/report" test-run \
+  --products="$products_dir" --xctestrun="$xctestrun" --destination="$destination" artifacts
+cat "$result_dir/report/exit-code"
+open "$result_dir/report/Tests.xcresult"
+
+dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
+  read-test-run --artifacts="$result_dir/report" cases keys
+```
