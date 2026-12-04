@@ -25,7 +25,14 @@ import (
 //
 //   - A yes/no ask or a selection is a list of choices like an approval's,
 //     starting on the request's default: ↑↓ (j/k) move, enter confirms, and
-//     y/n (yes/no) or 1-9 (a selection) answer straight away.
+//     y/n (yes/no) or 1-9 (a selection) answer straight away. A selection
+//     shows each choice's description beneath it and marks the recommended
+//     one. Where it allows them, o types an answer of one's own (also the
+//     last row, Other), and n types notes, which enter confirms with the
+//     highlighted choice; esc goes back to the choices, keeping either
+//     draft, which a later answer still carries. The keys are single
+//     letters and digits, stable whatever is asked, so a multiplexer client
+//     answers by sending keystrokes.
 //   - A text or secret ask is a one-line editor (several lines when asked
 //     for, alt+enter or ctrl+j adding one): what is typed goes in, enter
 //     submits, backspace and ctrl+u edit, ↑↓ leave for the rows. Taking
@@ -102,26 +109,97 @@ func askChoices(req *prompt.AskRequest) ([]approvalChoice, int) {
 		}
 		return choices, 1
 	case req.GetSelect() != nil:
+		sel := req.GetSelect()
 		var choices []approvalChoice
 		def := 0
-		for i, c := range req.GetSelect().GetChoices() {
+		for i, c := range sel.GetChoices() {
 			k := ""
 			if i < 9 {
 				k = strconv.Itoa(i + 1)
 			}
-			choices = append(choices, approvalChoice{key: k, label: c.GetLabel(), id: c.GetId()})
-			if c.GetId() == req.GetSelect().GetDefaultChoice() {
+			choices = append(choices, approvalChoice{
+				key:         k,
+				label:       c.GetLabel(),
+				id:          c.GetId(),
+				description: c.GetDescription(),
+				recommended: c.GetId() == sel.GetRecommended(),
+			})
+			if c.GetId() == sel.GetDefaultChoice() {
 				def = i
 			}
+		}
+		if sel.GetAllowOther() {
+			choices = append(choices, approvalChoice{key: askOtherKey, label: "Other", other: true})
 		}
 		return choices, def
 	}
 	return nil, 0
 }
 
+// The keys of a selection's other answer and notes, beside its choices' 1-9.
+const (
+	askOtherKey = "o"
+	askNotesKey = "n"
+)
+
+// askField is the field of a selection being typed into.
+type askField int
+
+const (
+	askFieldNone askField = iota
+	// askFieldOther is the answer in one's own words.
+	askFieldOther
+	// askFieldNotes are the notes attached to the answer.
+	askFieldNotes
+)
+
 // askTakesText reports whether an ask is answered by typing.
 func askTakesText(req *prompt.AskRequest) bool {
 	return req.GetText() != nil || req.GetSecret() != nil
+}
+
+// askTyping reports whether keys type into a focused ask: a text or secret
+// ask's input, or a selection's other answer or notes being edited.
+func askTyping(a *pendingApproval) bool {
+	return askTakesText(a.ask) || a.editing != askFieldNone
+}
+
+// askBuffer is what typing into a goes to.
+func askBuffer(a *pendingApproval) *[]rune {
+	switch a.editing {
+	case askFieldOther:
+		return &a.other
+	case askFieldNotes:
+		return &a.notes
+	}
+	return &a.input
+}
+
+// editAsk starts typing into one of a selection's fields, if it allows it.
+func (fe *frontendPretty) editAsk(a *pendingApproval, field askField) bool {
+	sel := a.ask.GetSelect()
+	switch {
+	case field == askFieldOther && sel.GetAllowOther():
+		a.selected = len(a.choices) - 1 // the Other row
+	case field == askFieldNotes && sel.GetAllowNotes():
+	default:
+		return false
+	}
+	a.editing = field
+	a.view.Update()
+	return true
+}
+
+// answerOther answers a selection with what was typed as one's own answer,
+// unless nothing was.
+func (fe *frontendPretty) answerOther(a *pendingApproval) {
+	other := strings.TrimSpace(string(a.other))
+	if other == "" {
+		fe.editAsk(a, askFieldOther)
+		return
+	}
+	fe.finishAsk(a, prompt.NewChoiceAnswer("", other, strings.TrimSpace(string(a.notes))))
+	a.other, a.notes = nil, nil
 }
 
 func askMultiline(req *prompt.AskRequest) bool {
@@ -155,7 +233,14 @@ func (fe *frontendPretty) pickAskChoice(a *pendingApproval, i int) {
 		fe.finishAsk(a, &prompt.AskResponse{Answer: &prompt.AskResponse_Boolean{Boolean: c.id == "yes"}})
 		return
 	}
-	fe.finishAsk(a, &prompt.AskResponse{Answer: &prompt.AskResponse_Choice{Choice: c.id}})
+	if c.other {
+		a.selected = i
+		fe.answerOther(a)
+		return
+	}
+	// Notes typed earlier go with whichever choice is made.
+	fe.finishAsk(a, prompt.NewChoiceAnswer(c.id, "", strings.TrimSpace(string(a.notes))))
+	a.other, a.notes = nil, nil
 }
 
 // submitAsk answers a text or secret ask with what was typed.
@@ -200,6 +285,18 @@ func (fe *frontendPretty) handleAskKey(a *pendingApproval, keyStr string) bool {
 		// Not an answer, but on an ask it never jumps elsewhere either, as
 		// on an approval.
 		return true
+	case askOtherKey, askNotesKey:
+		if a.ask.GetSelect() == nil {
+			break
+		}
+		field := askFieldOther
+		if keyStr == askNotesKey {
+			field = askFieldNotes
+		}
+		// Claimed even when not allowed: a selection's keys never fall
+		// through to navigation.
+		fe.editAsk(a, field)
+		return true
 	}
 	for i, c := range a.choices {
 		if c.key != "" && c.key == keyStr {
@@ -217,30 +314,47 @@ func (fe *frontendPretty) handleAskTextKey(a *pendingApproval, k uv.Key) bool {
 		return false
 	}
 	keyStr := k.String()
+	buf := askBuffer(a)
+	editing := a.editing != askFieldNone
 	switch {
+	case editing && (keyStr == "esc" || keyStr == "alt+esc" || k.Code == uv.KeyUp || k.Code == uv.KeyDown):
+		// Back to the choices, keeping the draft.
+		a.editing = askFieldNone
+		a.view.Update()
+		fe.recordKeyPress(keyStr)
+		return true
 	case keyStr == "esc" || keyStr == "alt+esc":
 		fe.restoreApprovalFocus(a)
 		fe.recordKeyPress(keyStr)
 		return true
 	case k.Code == uv.KeyEnter && (k.Mod.Contains(uv.ModShift) || k.Mod.Contains(uv.ModAlt)),
 		k.Code == 'j' && k.Mod == uv.ModCtrl:
-		if askMultiline(a.ask) {
-			a.input = append(a.input, '\n')
+		if !editing && askMultiline(a.ask) {
+			*buf = append(*buf, '\n')
 			a.view.Update()
 		}
 		return true
 	case k.Code == uv.KeyEnter && k.Mod == 0:
 		fe.recordKeyPress(keyStr)
-		fe.submitAsk(a)
+		switch a.editing {
+		case askFieldOther:
+			fe.answerOther(a)
+		case askFieldNotes:
+			// The notes go with the highlighted choice.
+			a.editing = askFieldNone
+			fe.pickAskChoice(a, a.selected)
+		default:
+			fe.submitAsk(a)
+		}
 		return true
 	case k.Code == uv.KeyBackspace:
-		if len(a.input) > 0 {
-			a.input = a.input[:len(a.input)-1]
+		if len(*buf) > 0 {
+			*buf = (*buf)[:len(*buf)-1]
 			a.view.Update()
 		}
 		return true
 	case k.Code == 'u' && k.Mod == uv.ModCtrl:
-		a.input = nil
+		*buf = nil
 		a.view.Update()
 		return true
 	case k.Code == uv.KeyLeft, k.Code == uv.KeyRight:
@@ -248,21 +362,22 @@ func (fe *frontendPretty) handleAskTextKey(a *pendingApproval, k uv.Key) bool {
 		// they would collapse or expand the row underneath.
 		return true
 	case k.Text != "" && !k.Mod.Contains(uv.ModCtrl) && !k.Mod.Contains(uv.ModAlt):
-		a.input = append(a.input, []rune(k.Text)...)
+		*buf = append(*buf, []rune(k.Text)...)
 		a.view.Update()
 		return true
 	}
 	return false
 }
 
-// pasteAsk appends pasted text to a text or secret ask, flattened to one
-// line unless it takes several.
+// pasteAsk appends pasted text to a text or secret ask, or the field of a
+// selection being typed into, flattened to one line unless it takes several.
 func (fe *frontendPretty) pasteAsk(a *pendingApproval, content string) {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
-	if !askMultiline(a.ask) {
+	if a.editing != askFieldNone || !askMultiline(a.ask) {
 		content = strings.ReplaceAll(content, "\n", " ")
 	}
-	a.input = append(a.input, []rune(content)...)
+	buf := askBuffer(a)
+	*buf = append(*buf, []rune(content)...)
 	a.view.Update()
 }
 
@@ -270,6 +385,13 @@ func (fe *frontendPretty) askKeys(a *pendingApproval) []key.Binding {
 	next := key.NewBinding(key.WithKeys(approvalJumpKey), key.WithHelp(approvalJumpKey, "next question"),
 		KeyEnabled(len(fe.approvals) > 1))
 	leave := key.NewBinding(key.WithKeys("esc", "alt+esc"), key.WithHelp("esc", "leave"))
+	if a.editing != askFieldNone {
+		return []key.Binding{
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "confirm")),
+			key.NewBinding(key.WithKeys("esc", "alt+esc"), key.WithHelp("esc", "back to choices")),
+			next,
+		}
+	}
 	if askTakesText(a.ask) {
 		return []key.Binding{
 			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "submit")),
@@ -287,6 +409,14 @@ func (fe *frontendPretty) askKeys(a *pendingApproval) []key.Binding {
 		binds = append(binds,
 			key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "yes")),
 			key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "no")))
+	}
+	if sel := a.ask.GetSelect(); sel != nil {
+		binds = append(binds,
+			key.NewBinding(key.WithKeys("1", "2", "3", "4", "5", "6", "7", "8", "9"), key.WithHelp("1-9", "pick")),
+			key.NewBinding(key.WithKeys(askOtherKey), key.WithHelp(askOtherKey, "other answer"),
+				KeyEnabled(sel.GetAllowOther())),
+			key.NewBinding(key.WithKeys(askNotesKey), key.WithHelp(askNotesKey, "add notes"),
+				KeyEnabled(sel.GetAllowNotes())))
 	}
 	return append(binds, leave, next)
 }
@@ -392,19 +522,71 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 		add(faint(hint))
 		return lines
 	}
+	cursor := out.String(" ").Reverse().String()
+	// typed is a field being typed into, its end kept in view.
+	typed := func(prefix string, value []rune) string {
+		l := string(value)
+		if width > 0 {
+			if excess := ansi.StringWidth(prefix) + ansi.StringWidth(l) + 1 - width; excess > 0 {
+				l = ansi.TruncateLeft(l, excess+1, "…")
+			}
+		}
+		return prefix + l + cursor
+	}
 	for i, c := range a.choices {
 		label := c.label
+		if c.recommended {
+			label += " " + faint("(recommended)")
+		}
+		if c.other {
+			label += "…"
+			if a.editing == askFieldOther {
+				lines = append(lines, typed(bold(CaretRightFilled+" "+c.key+"  "+c.label+": "), a.other))
+				continue
+			}
+			if len(a.other) > 0 {
+				label = c.label + ": " + string(a.other)
+			}
+		}
 		if c.key != "" {
 			label = c.key + "  " + label
 		} else {
 			label = "   " + label
 		}
 		if i == a.selected {
-			add(bold(CaretRightFilled + " " + label))
+			add(bold(CaretRightFilled+" ") + bold(label))
 		} else {
 			add("  " + label)
 		}
+		if desc := strings.TrimSpace(c.description); desc != "" {
+			for _, l := range strings.Split(desc, "\n") {
+				add("     " + faint(l))
+			}
+		}
 	}
-	add(faint("↑↓ choose · enter confirm · esc leave"))
+	sel := req.GetSelect()
+	switch {
+	case a.editing == askFieldNotes:
+		lines = append(lines, typed("  "+bold("Notes: "), a.notes))
+	case len(a.notes) > 0:
+		add("  " + faint("Notes: ") + string(a.notes))
+	}
+	var hint string
+	switch a.editing {
+	case askFieldOther:
+		hint = "enter submit · esc back to choices"
+	case askFieldNotes:
+		hint = "enter confirm · esc back to choices"
+	default:
+		hint = "↑↓ choose · enter confirm"
+		if sel.GetAllowOther() {
+			hint += " · " + askOtherKey + " other answer"
+		}
+		if sel.GetAllowNotes() {
+			hint += " · " + askNotesKey + " add notes"
+		}
+		hint += " · esc leave"
+	}
+	add(faint(hint))
 	return lines
 }
