@@ -6558,6 +6558,64 @@ type Prompt implements Node {
     """Accept several lines."""
     multiline: Boolean = false
   ): Secret! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+
+  """
+  Offer one more choice to answer with, after those already offered.
+
+  The choices are only asked for by choice: the other kinds of answer take none.
+  """
+  withChoice(
+    """What identifies the choice in the answer; unique among the choices."""
+    id: String!
+
+    """The choice, as shown to the user."""
+    label: String!
+
+    """What choosing it means, shown beneath the label."""
+    description: String = ""
+
+    """
+    Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+
+    It is the answer when nobody can be asked (the client is not interactive).
+    """
+    recommended: Boolean = false
+  ): Prompt! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """
+  Ask for one of the choices offered with withChoice; at least two are needed.
+
+  The answers are remembered per set of choices: another set of choices is another question.
+
+  When nobody can be asked (the client is not interactive), the recommended
+  choice is the answer; without one, this is an error.
+  """
+  choice(
+    """Let the user answer in their own words instead of making a choice."""
+    allowOther: Boolean = false
+
+    """Let the user attach notes to their answer."""
+    allowNotes: Boolean = false
+  ): PromptAnswer! @experimental(reason: "Prompt APIs are likely to change.") @reevaluate
+}
+
+"""The user's answer to a question with choices."""
+type PromptAnswer implements Node {
+  """A unique identifier for this PromptAnswer."""
+  id: ID!
+
+  """
+  The ID of the choice made, or an empty string when the user answered in their own words (other).
+  """
+  choice: String! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """
+  The user's answer in their own words, instead of a choice; an empty string when they made one.
+  """
+  other: String! @experimental(reason: "Prompt APIs are likely to change.")
+
+  """Notes the user attached to their answer; may be empty."""
+  notes: String! @experimental(reason: "Prompt APIs are likely to change.")
 }
 
 """The root of the DAG."""
@@ -6786,7 +6844,8 @@ type Query implements Node {
   terminal of the client running the session, which shows who asks: the agent,
   module and function, as the engine knows them.
 
-  Answers are remembered for the session, per asking module, message and kind of answer.
+  Answers are remembered for the session, per asking module, message and kind of
+  answer (and, for a choice, the choices offered).
 
   A module function that asks is never reused for another call. Calls on an
   object it returns are cached by the function call, though: a function

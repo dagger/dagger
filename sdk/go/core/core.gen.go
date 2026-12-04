@@ -18720,6 +18720,14 @@ type Prompt struct {
 	id      *ID
 	string_ *string
 }
+type WithPromptFunc func(r *Prompt) *Prompt
+
+// With calls the provided function with current Prompt.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *Prompt) With(f WithPromptFunc) *Prompt {
+	return f(r)
+}
 
 func (r *Prompt) WithGraphQLQuery(q *querybuilder.Selection) *Prompt {
 	return &Prompt{
@@ -18761,6 +18769,40 @@ func (r *Prompt) Boolean(ctx context.Context, opts ...PromptBooleanOpts) (bool, 
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// PromptChoiceOpts contains options for Prompt.Choice
+type PromptChoiceOpts struct {
+	// Let the user answer in their own words instead of making a choice.
+	AllowOther bool
+	// Let the user attach notes to their answer.
+	AllowNotes bool
+}
+
+// Ask for one of the choices offered with withChoice; at least two are needed.
+//
+// The answers are remembered per set of choices: another set of choices is another question.
+//
+// When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *Prompt) Choice(opts ...PromptChoiceOpts) *PromptAnswer {
+	q := r.query.Select("choice")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `allowOther` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllowOther) {
+			q = q.Arg("allowOther", opts[i].AllowOther)
+		}
+		// `allowNotes` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AllowNotes) {
+			q = q.Arg("allowNotes", opts[i].AllowNotes)
+		}
+	}
+
+	return &PromptAnswer{
+		query:     q,
+		refetchID: true,
+	}
 }
 
 // A unique identifier for this Prompt.
@@ -18868,9 +18910,174 @@ func (r *Prompt) String(ctx context.Context, opts ...PromptStringOpts) (string, 
 	return response, q.Execute(ctx)
 }
 
+// PromptWithChoiceOpts contains options for Prompt.WithChoice
+type PromptWithChoiceOpts struct {
+	// What choosing it means, shown beneath the label.
+	Description string
+	// Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+	//
+	// It is the answer when nobody can be asked (the client is not interactive).
+	Recommended bool
+}
+
+// Offer one more choice to answer with, after those already offered.
+//
+// The choices are only asked for by choice: the other kinds of answer take none.
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *Prompt) WithChoice(id string, label string, opts ...PromptWithChoiceOpts) *Prompt {
+	q := r.query.Select("withChoice")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `description` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Description) {
+			q = q.Arg("description", opts[i].Description)
+		}
+		// `recommended` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Recommended) {
+			q = q.Arg("recommended", opts[i].Recommended)
+		}
+	}
+	q = q.Arg("id", id)
+	q = q.Arg("label", label)
+
+	return &Prompt{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // AsNode returns this Prompt as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Prompt) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// The user's answer to a question with choices.
+type PromptAnswer struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	choice *string
+	id     *ID
+	notes  *string
+	other  *string
+}
+
+func (r *PromptAnswer) WithGraphQLQuery(q *querybuilder.Selection) *PromptAnswer {
+	return &PromptAnswer{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the PromptAnswer that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *PromptAnswer) withLoadedID(q *querybuilder.Selection, id ID) *PromptAnswer {
+	return &PromptAnswer{query: q, id: &id}
+}
+
+// The ID of the choice made, or an empty string when the user answered in their own words (other).
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *PromptAnswer) Choice(ctx context.Context) (string, error) {
+	if r.choice != nil {
+		return *r.choice, nil
+	}
+	q := r.query.Select("choice")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this PromptAnswer.
+func (r *PromptAnswer) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *PromptAnswer) XXX_GraphQLType() string {
+	return "PromptAnswer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *PromptAnswer) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *PromptAnswer) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *PromptAnswer) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Notes the user attached to their answer; may be empty.
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *PromptAnswer) Notes(ctx context.Context) (string, error) {
+	if r.notes != nil {
+		return *r.notes, nil
+	}
+	q := r.query.Select("notes")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The user's answer in their own words, instead of a choice; an empty string when they made one.
+//
+// Experimental: Prompt APIs are likely to change.
+func (r *PromptAnswer) Other(ctx context.Context) (string, error) {
+	if r.other != nil {
+		return *r.other, nil
+	}
+	q := r.query.Select("other")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this PromptAnswer as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *PromptAnswer) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -19595,7 +19802,7 @@ type PromptOpts struct {
 //
 // Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
 //
-// Answers are remembered for the session, per asking module, message and kind of answer.
+// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
 //
 // A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
 //
@@ -27489,7 +27696,7 @@ func NewNode(ctx context.Context, id ID) (Node, error) {
 //
 // Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
 //
-// Answers are remembered for the session, per asking module, message and kind of answer.
+// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
 //
 // A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
 //

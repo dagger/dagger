@@ -64,4 +64,46 @@ class Prompt extends Client\AbstractObject implements Client\IdAble, Node
         }
         return new \Dagger\Secret($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
+
+    /**
+     * Offer one more choice to answer with, after those already offered.
+     *
+     * The choices are only asked for by choice: the other kinds of answer take none.
+     */
+    public function withChoice(
+        string $id,
+        string $label,
+        ?string $description = '',
+        ?bool $recommended = false,
+    ): Prompt {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withChoice');
+        $innerQueryBuilder->setArgument('id', $id);
+        $innerQueryBuilder->setArgument('label', $label);
+        if (null !== $description) {
+        $innerQueryBuilder->setArgument('description', $description);
+        }
+        if (null !== $recommended) {
+        $innerQueryBuilder->setArgument('recommended', $recommended);
+        }
+        return new \Dagger\Prompt($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Ask for one of the choices offered with withChoice; at least two are needed.
+     *
+     * The answers are remembered per set of choices: another set of choices is another question.
+     *
+     * When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+     */
+    public function choice(?bool $allowOther = false, ?bool $allowNotes = false): PromptAnswer
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('choice');
+        if (null !== $allowOther) {
+        $innerQueryBuilder->setArgument('allowOther', $allowOther);
+        }
+        if (null !== $allowNotes) {
+        $innerQueryBuilder->setArgument('allowNotes', $allowNotes);
+        }
+        return new \Dagger\PromptAnswer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
 }

@@ -3620,6 +3620,18 @@ export type PromptBooleanOpts = {
   default?: boolean
 }
 
+export type PromptChoiceOpts = {
+  /**
+   * Let the user answer in their own words instead of making a choice.
+   */
+  allowOther?: boolean
+
+  /**
+   * Let the user attach notes to their answer.
+   */
+  allowNotes?: boolean
+}
+
 export type PromptSecretOpts = {
   /**
    * Accept several lines.
@@ -3637,6 +3649,20 @@ export type PromptStringOpts = {
    * Accept several lines.
    */
   multiline?: boolean
+}
+
+export type PromptWithChoiceOpts = {
+  /**
+   * What choosing it means, shown beneath the label.
+   */
+  description?: string
+
+  /**
+   * Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+   *
+   * It is the answer when nobody can be asked (the client is not interactive).
+   */
+  recommended?: boolean
 }
 
 export type ClientBlobOpts = {
@@ -17137,6 +17163,21 @@ export class Prompt extends BaseClient {
   }
 
   /**
+   * Ask for one of the choices offered with withChoice; at least two are needed.
+   *
+   * The answers are remembered per set of choices: another set of choices is another question.
+   *
+   * When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+   * @param opts.allowOther Let the user answer in their own words instead of making a choice.
+   * @param opts.allowNotes Let the user attach notes to their answer.
+   * @experimental
+   */
+  choice = (opts?: PromptChoiceOpts): PromptAnswer => {
+    const ctx = this._ctx.select("choice", { ...opts })
+    return new PromptAnswer(ctx)
+  }
+
+  /**
    * Ask for a secret value, masking the user's input.
    *
    * The answer is never remembered beyond the session. When nobody can be asked (the client is not interactive), this is an error.
@@ -17160,6 +17201,127 @@ export class Prompt extends BaseClient {
     }
 
     const ctx = this._ctx.select("string", { ...opts })
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Offer one more choice to answer with, after those already offered.
+   *
+   * The choices are only asked for by choice: the other kinds of answer take none.
+   * @param id What identifies the choice in the answer; unique among the choices.
+   * @param label The choice, as shown to the user.
+   * @param opts.description What choosing it means, shown beneath the label.
+   * @param opts.recommended Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+   *
+   * It is the answer when nobody can be asked (the client is not interactive).
+   * @experimental
+   */
+  withChoice = (
+    id: string,
+    label: string,
+    opts?: PromptWithChoiceOpts,
+  ): Prompt => {
+    const ctx = this._ctx.select("withChoice", { id, label, ...opts })
+    return new Prompt(ctx)
+  }
+
+  /**
+   * Call the provided function with current Prompt.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: Prompt) => Prompt) => {
+    return arg(this)
+  }
+}
+
+/**
+ * The user's answer to a question with choices.
+ */
+export class PromptAnswer extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _choice?: string = undefined
+  private readonly _notes?: string = undefined
+  private readonly _other?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _choice?: string,
+    _notes?: string,
+    _other?: string,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._choice = _choice
+    this._notes = _notes
+    this._other = _other
+  }
+
+  /**
+   * A unique identifier for this PromptAnswer.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The ID of the choice made, or an empty string when the user answered in their own words (other).
+   * @experimental
+   */
+  choice = async (): Promise<string> => {
+    if (this._choice) {
+      return this._choice
+    }
+
+    const ctx = this._ctx.select("choice")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Notes the user attached to their answer; may be empty.
+   * @experimental
+   */
+  notes = async (): Promise<string> => {
+    if (this._notes) {
+      return this._notes
+    }
+
+    const ctx = this._ctx.select("notes")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The user's answer in their own words, instead of a choice; an empty string when they made one.
+   * @experimental
+   */
+  other = async (): Promise<string> => {
+    if (this._other) {
+      return this._other
+    }
+
+    const ctx = this._ctx.select("other")
 
     const response: Awaited<string> = await ctx.execute()
 
@@ -17578,7 +17740,7 @@ export class Client extends BaseClient {
    *
    * Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
    *
-   * Answers are remembered for the session, per asking module, message and kind of answer.
+   * Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
    *
    * A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
    * @param message The question, as Markdown.

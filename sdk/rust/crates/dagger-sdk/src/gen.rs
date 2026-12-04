@@ -16278,6 +16278,25 @@ pub struct PromptSecretOpts {
     #[builder(setter(into, strip_option), default)]
     pub multiline: Option<bool>,
 }
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptWithChoiceOpts<'a> {
+    /// What choosing it means, shown beneath the label.
+    #[builder(setter(into, strip_option), default)]
+    pub description: Option<&'a str>,
+    /// Recommend this choice, which is marked so and selected to begin with. At most one choice is recommended.
+    /// It is the answer when nobody can be asked (the client is not interactive).
+    #[builder(setter(into, strip_option), default)]
+    pub recommended: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct PromptChoiceOpts {
+    /// Let the user attach notes to their answer.
+    #[builder(setter(into, strip_option), default)]
+    pub allow_notes: Option<bool>,
+    /// Let the user answer in their own words instead of making a choice.
+    #[builder(setter(into, strip_option), default)]
+    pub allow_other: Option<bool>,
+}
 impl IntoID<Id> for Prompt {
     fn into_id(
         self,
@@ -16383,8 +16402,149 @@ impl Prompt {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Offer one more choice to answer with, after those already offered.
+    /// The choices are only asked for by choice: the other kinds of answer take none.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - What identifies the choice in the answer; unique among the choices.
+    /// * `label` - The choice, as shown to the user.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_choice(&self, id: impl Into<String>, label: impl Into<String>) -> Prompt {
+        let mut query = self.selection.select("withChoice");
+        query = query.arg("id", id.into());
+        query = query.arg("label", label.into());
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Offer one more choice to answer with, after those already offered.
+    /// The choices are only asked for by choice: the other kinds of answer take none.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - What identifies the choice in the answer; unique among the choices.
+    /// * `label` - The choice, as shown to the user.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_choice_opts<'a>(
+        &self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        opts: PromptWithChoiceOpts<'a>,
+    ) -> Prompt {
+        let mut query = self.selection.select("withChoice");
+        query = query.arg("id", id.into());
+        query = query.arg("label", label.into());
+        if let Some(description) = opts.description {
+            query = query.arg("description", description);
+        }
+        if let Some(recommended) = opts.recommended {
+            query = query.arg("recommended", recommended);
+        }
+        Prompt {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask for one of the choices offered with withChoice; at least two are needed.
+    /// The answers are remembered per set of choices: another set of choices is another question.
+    /// When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn choice(&self) -> PromptAnswer {
+        let query = self.selection.select("choice");
+        PromptAnswer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Ask for one of the choices offered with withChoice; at least two are needed.
+    /// The answers are remembered per set of choices: another set of choices is another question.
+    /// When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn choice_opts(&self, opts: PromptChoiceOpts) -> PromptAnswer {
+        let mut query = self.selection.select("choice");
+        if let Some(allow_other) = opts.allow_other {
+            query = query.arg("allowOther", allow_other);
+        }
+        if let Some(allow_notes) = opts.allow_notes {
+            query = query.arg("allowNotes", allow_notes);
+        }
+        PromptAnswer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for Prompt {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct PromptAnswer {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for PromptAnswer {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for PromptAnswer {
+    fn graphql_type() -> &'static str {
+        "PromptAnswer"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl PromptAnswer {
+    /// A unique identifier for this PromptAnswer.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The ID of the choice made, or an empty string when the user answered in their own words (other).
+    pub async fn choice(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("choice");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The user's answer in their own words, instead of a choice; an empty string when they made one.
+    pub async fn other(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("other");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Notes the user attached to their answer; may be empty.
+    pub async fn notes(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("notes");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for PromptAnswer {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -17026,7 +17186,7 @@ impl Query {
     }
     /// Ask the user a question.
     /// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
-    /// Answers are remembered for the session, per asking module, message and kind of answer.
+    /// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
     /// A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
     ///
     /// # Arguments
@@ -17044,7 +17204,7 @@ impl Query {
     }
     /// Ask the user a question.
     /// Nothing is asked until an answer is selected from the returned Prompt, in the terminal of the client running the session, which shows who asks: the agent, module and function, as the engine knows them.
-    /// Answers are remembered for the session, per asking module, message and kind of answer.
+    /// Answers are remembered for the session, per asking module, message and kind of answer (and, for a choice, the choices offered).
     /// A module function that asks is never reused for another call. Calls on an object it returns are cached by the function call, though: a function returning an object built from an answer should declare a per-session (or never) cache policy, so another session gets its own.
     ///
     /// # Arguments
