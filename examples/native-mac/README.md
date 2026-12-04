@@ -40,7 +40,7 @@ examples/native-mac/register-local-mac ssh://builder@127.0.0.1:2222 \
   /absolute/path/to/guest_identity /absolute/path/to/pinned_known_hosts
 ```
 
-The helper records the verified endpoint and platform in the CLI user's private data directory. Its optional last argument is a base revision for persistent cache reuse. Change the revision when changing the guest base.
+The helper records the verified endpoint and platform in the CLI user's private data directory. Its optional last argument is a base revision for persistent cache reuse. Change the revision when changing the guest base. Put `--desktop` before the SSH URL to save the guest account password for `dagger mac desktop`. The prompt hides the password as you type.
 
 **Explicit machine settings.** For multiple flavors, exact toolchain selection, or custom permissions, use a `[[machines]]` entry in your user configuration. Its usual path on macOS is `~/Library/Application Support/dagger/config.toml`. On Linux it is `~/.config/dagger/config.toml`. You can also set `DAGGER_CONFIG` to an absolute path. Only the file owner can have write permission. An explicit override or configured macOS entries take precedence over local discovery. The CLI selects the first matching entry for the request. Put a shared SSH pool first to make it the default.
 
@@ -171,11 +171,21 @@ An exclusive tenant keeps its Mac for subsequent actions. A module can call `ten
 
 Enable Screen Sharing on the Mac or in the base VM. Grant access to the account you will use in the Screen Sharing client. The default registered Mac and the default Cua Mac use port 5900. For a Mac you configure with a machine entry, set `desktopPort = 5900` or specify the port that Screen Sharing uses. For Lume, stop the base VM after setup.
 
+On a macOS CLI host, run:
+
+```sh
+dagger mac desktop
+```
+
+Use `--flavor=native-demo` to select a configured Mac flavor. The command reserves the Mac, starts a loopback tunnel, and opens Screen Sharing. For a managed Cua Mac or a registered default Mac with a saved desktop password, paste the password into Screen Sharing. The CLI clears its password from the clipboard after 90 seconds or when the command exits. The clipboard follows the host’s Universal Clipboard settings. Enter the guest account credentials for other Macs. Press Ctrl+C to close the tunnel and release the Mac.
+
+To add a password to an existing registration, store the password for the user in the SSH endpoint in `desktop-password` in the registration directory. Give the file mode `0600`.
+
+To use a different VNC client, start a tunnel and connect to the loopback port from the tunnel message.
+
 ```sh
 dagger -m core api call mac --flavor=native-demo desktop up --random
 ```
-
-The command reserves a Mac for the desktop session and binds a local port on the CLI host. Use the port from the tunnel message. From another terminal on a macOS CLI host, run `open vnc://127.0.0.1:PORT`, where `PORT` is that port. Enter the guest credentials in Screen Sharing. Press Ctrl+C in the first terminal to close the tunnel and release the Mac.
 
 ## Build and test with Xcode
 

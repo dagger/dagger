@@ -138,8 +138,9 @@ func readBootstrapFile(dir, name string) (string, error) {
 func safeBootstrapFile(info fs.FileInfo, name string) bool {
 	uid, ok := defaultMacOwner(info)
 	mode := info.Mode()
+	private := name == "id_ed25519" || name == "desktop-password" || name == "password"
 	return ok && uid == os.Geteuid() && mode.IsRegular() && mode.Perm()&0022 == 0 &&
-		(name != "id_ed25519" || mode.Perm()&0077 == 0)
+		(!private || mode.Perm()&0077 == 0)
 }
 
 func localMacEndpoint(raw string) (*url.URL, error) {

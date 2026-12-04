@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	cuaPreparationRevision = "dagger-mac-cua-v1"
+	cuaPreparationRevision = "dagger-mac-cua-v2"
 	cuaStateDirectory      = "mac-cua-v1"
 	cuaGuestPrefix         = "dagger-"
 	cuaCleanupTimeout      = 45 * time.Second

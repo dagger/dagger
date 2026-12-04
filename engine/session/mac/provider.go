@@ -58,32 +58,33 @@ type machine struct {
 }
 
 type Provider struct {
-	root             context.Context
-	cancel           context.CancelFunc
-	host, session    string
-	configPath       string
-	config           []machine
-	configErr        error
-	idleGracePeriod  time.Duration
-	useDefault       bool
-	defaultMac       machine
-	defaultErr       error
-	tracer           trace.Tracer
-	mu               sync.Mutex
-	closed           bool
-	active           sync.WaitGroup
-	closeOnce        sync.Once
-	closeErr         error
-	collectSnapshots sync.Once
-	machines         map[string]machine
-	snapshots        map[string]snapshotRecord // stopped VM name to environment
-	preparations     map[string]*preparation
-	stagedFiles      map[stagedMacFile]string
-	connections      map[string]leaseSocket
-	affinities       map[string]*guestAffinity
-	sharedPins       map[string]*sharedMacPoolRef
-	sharedReaper     bool
-	cua              cuaMachines
+	desktopCredentials DesktopCredentialsHandler
+	root               context.Context
+	cancel             context.CancelFunc
+	host, session      string
+	configPath         string
+	config             []machine
+	configErr          error
+	idleGracePeriod    time.Duration
+	useDefault         bool
+	defaultMac         machine
+	defaultErr         error
+	tracer             trace.Tracer
+	mu                 sync.Mutex
+	closed             bool
+	active             sync.WaitGroup
+	closeOnce          sync.Once
+	closeErr           error
+	collectSnapshots   sync.Once
+	machines           map[string]machine
+	snapshots          map[string]snapshotRecord // stopped VM name to environment
+	preparations       map[string]*preparation
+	stagedFiles        map[stagedMacFile]string
+	connections        map[string]leaseSocket
+	affinities         map[string]*guestAffinity
+	sharedPins         map[string]*sharedMacPoolRef
+	sharedReaper       bool
+	cua                cuaMachines
 }
 
 type preparation struct {
@@ -99,6 +100,12 @@ type leaseSocket struct {
 
 func NewProvider(ctx context.Context, host string) *Provider {
 	return newProvider(ctx, host, userconfig.Path(), os.Getenv("DAGGER_CONFIG") != "", xdg.DataHome)
+}
+
+// WithDesktopCredentials sets a local callback before the provider is registered.
+func (p *Provider) WithDesktopCredentials(handler DesktopCredentialsHandler) *Provider {
+	p.desktopCredentials = handler
+	return p
 }
 
 func newProvider(ctx context.Context, host, path string, explicit bool, dataHome string) *Provider {
