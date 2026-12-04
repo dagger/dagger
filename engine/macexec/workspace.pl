@@ -1,9 +1,36 @@
 use strict;
 use warnings;
 use Cwd qw(getcwd);
-use Errno qw(ENOENT);
+use Errno qw(EEXIST ENOENT);
+use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use POSIX qw(_exit setpgid);
 use Time::HiRes qw(sleep);
+
+# Reserve each input name on the actual guest filesystem. Exclusive creation
+# detects aliases from its case and Unicode rules before tar could overwrite
+# a file or merge two directories. Hard links also reserve independent names.
+sub reserve_input_paths {
+    my ($manifest_path, $workspace) = @_;
+    open my $manifest, "<", $manifest_path or die "Read Mac input paths: $!\n";
+    local $/ = "\0";
+    while (my $record = <$manifest>) {
+        chop $record;
+        my ($kind, $name) = (substr($record, 0, 1), substr($record, 1));
+        my $full_path = "$workspace/$name";
+        if ($kind eq "D") {
+            next if mkdir($full_path);
+        } else {
+            if (sysopen(my $entry, $full_path, O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+                close $entry or die "Close Mac input path $name: $!\n";
+                next;
+            }
+        }
+        die "Mac input path collision at '$name' on the guest filesystem\n" if $! == EEXIST;
+        die "Create Mac input path '$name': $!\n";
+    }
+    close $manifest or die "Close Mac input paths: $!\n";
+}
+return 1 if caller;
 
 my ($workdir, $secret_file, $measure_simulator, $count) = splice @ARGV, 0, 4;
 my @outputs = splice @ARGV, 0, $count;
@@ -11,6 +38,8 @@ my $control = getcwd();
 my $workspace = "$control/workspace";
 my @tar = ("/usr/bin/tar", "--xattrs", "--no-mac-metadata", "--no-acls", "--no-fflags");
 mkdir $workspace or die "Create Mac workspace: $!\n";
+
+reserve_input_paths("$control/input.paths", $workspace);
 system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $workspace) == 0
     or die "Extract Mac workspace: $?\n";
 sub directory_path {

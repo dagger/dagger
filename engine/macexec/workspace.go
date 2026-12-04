@@ -2,6 +2,7 @@ package macexec
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -65,6 +66,11 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	if err != nil {
 		return nil, err
 	}
+	manifest, err := os.Create(filepath.Join(dir, "input.paths"))
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	paths := bufio.NewWriter(manifest)
 	hash := sha256.New()
 	// Change the version if engine-side extraction semantics change.
 	hash.Write([]byte("dagger-mac-workspace-v1\x00"))
@@ -72,14 +78,15 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	hash.Write(scriptHash[:])
 	simulatorHash := sha256.Sum256(simulatorScript)
 	hash.Write(simulatorHash[:])
-	if err := errors.Join(writeWorkspace(ctx, src, io.MultiWriter(f, hash)), f.Close()); err != nil {
+	err = writeWorkspace(ctx, src, io.MultiWriter(f, hash), paths)
+	if err := errors.Join(err, paths.Flush(), manifest.Close(), f.Close()); err != nil {
 		return nil, err
 	}
 	w.Digest = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	return w, nil
 }
 
-func writeWorkspace(ctx context.Context, root string, dst io.Writer) error {
+func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) error {
 	tw := tar.NewWriter(dst)
 	links := make(map[fileIdentity]string)
 	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
@@ -138,6 +145,15 @@ func writeWorkspace(ctx context.Context, root string, dst io.Writer) error {
 		h.PAXRecords, err = workspaceAttributes(name)
 		if err != nil {
 			return err
+		}
+		if rel != "." {
+			kind := byte('F')
+			if h.Typeflag == tar.TypeDir {
+				kind = 'D'
+			}
+			if _, err := fmt.Fprintf(paths, "%c%s\x00", kind, rel); err != nil {
+				return err
+			}
 		}
 		if err := tw.WriteHeader(h); err != nil {
 			return err
