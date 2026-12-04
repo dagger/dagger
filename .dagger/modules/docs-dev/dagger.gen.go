@@ -68,6 +68,26 @@ func (r *DocsDev) UnmarshalJSON(bs []byte) error {
 	return nil
 }
 
+func (r References) MarshalJSON() ([]byte, error) {
+	var concrete struct {
+		Source *dagger.Directory
+	}
+	concrete.Source = r.Source
+	return json.Marshal(&concrete)
+}
+
+func (r *References) UnmarshalJSON(bs []byte) error {
+	var concrete struct {
+		Source *dagger.Directory
+	}
+	err := json.Unmarshal(bs, &concrete)
+	if err != nil {
+		return err
+	}
+	r.Source = concrete.Source
+	return nil
+}
+
 func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, fnName string, inputArgs map[string][]byte) (_ any, err error) {
 	setMarshalContext(ctx)
 	_ = inputArgs
@@ -75,6 +95,9 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 		switch fnName {
 		case "DocsDev", "docsDev":
 			parentName = "DocsDev"
+			fnName = ""
+		case "References", "references":
+			parentName = "References"
 			fnName = ""
 		}
 	}
@@ -181,21 +204,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var version string
-			if inputArgs["version"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+			var ws *core.Workspace
+			if inputArgs["ws"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
 				}
 			}
-			var engineSource *core.Directory
-			if inputArgs["engineSource"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["engineSource"]), &engineSource)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg engineSource", err))
-				}
-			}
-			return (*DocsDev).References(&parent, version, engineSource)
+			return (*DocsDev).References(&parent, ws), nil
 		case "RenameVersion":
 			var parent DocsDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -252,6 +268,37 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return New(source, nginxConfig), nil
+		default:
+			return nil, fmt.Errorf("unknown function %s", fnName)
+		}
+	case "References":
+		if fnName == "New" {
+			fnName = ""
+		}
+		switch fnName {
+		case "":
+			return &References{}, nil
+		case "Generate":
+			var parent References
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var engineSource *core.Directory
+			if inputArgs["engineSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["engineSource"]), &engineSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg engineSource", err))
+				}
+			}
+			return (*References).Generate(&parent, version, engineSource)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

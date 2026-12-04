@@ -10,7 +10,7 @@ import (
 )
 
 // Dagger docs toolchain
-type DocsDev struct { // docs-dev (../../main.go:40:6)
+type DocsDev struct { // docs-dev (../../main.go:45:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -32,14 +32,14 @@ func (r *DocsDev) WithGraphQLQuery(q *querybuilder.Selection) *DocsDev {
 }
 
 // Check the docs website build
-func (r *DocsDev) Check() *Check { // docs-dev (../../main.go:214:1)
+func (r *DocsDev) Check() *Check { // docs-dev (../../main.go:219:1)
 	q := r.query.Select("check")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
 // Deploys a current build of the docs.
-func (r *DocsDev) Deploy(ctx context.Context, message string, netlifyToken *Secret) (string, error) { // docs-dev (../../main.go:306:1)
+func (r *DocsDev) Deploy(ctx context.Context, message string, netlifyToken *Secret) (string, error) { // docs-dev (../../main.go:342:1)
 	assertNotNil("netlifyToken", netlifyToken)
 	if r.deploy != nil {
 		return *r.deploy, nil
@@ -60,25 +60,25 @@ type DocsDevGenerateVersionOpts struct {
 	// Exact destination docs version. Allows a branch or commit source and
 	// replaces an existing version; collapse options are ignored when set.
 	//
-	As string // docs-dev (../../main.go:64:2)
+	As string // docs-dev (../../main.go:69:2)
 	//
 	// Collapse a trailing numeric prerelease identifier, e.g.
 	// 1.0.0-beta.10 to 1.0.0-beta.
 	//
 	//
 	// Default: true
-	CollapsePreReleases bool // docs-dev (../../main.go:69:2)
+	CollapsePreReleases bool // docs-dev (../../main.go:74:2)
 	//
 	// Collapse the patch component, e.g. 0.21.8 to 0.21.
 	//
 	//
 	// Default: true
-	CollapsePatch bool // docs-dev (../../main.go:73:2)
+	CollapsePatch bool // docs-dev (../../main.go:78:2)
 }
 
 // Generate a docs version from a Git ref. Numbered prereleases and patch
 // components are collapsed into rolling channels by default.
-func (r *DocsDev) GenerateVersion(source *GitRef, opts ...DocsDevGenerateVersionOpts) *Changeset { // docs-dev (../../main.go:56:1)
+func (r *DocsDev) GenerateVersion(source *GitRef, opts ...DocsDevGenerateVersionOpts) *Changeset { // docs-dev (../../main.go:61:1)
 	assertNotNil("source", source)
 	q := r.query.Select("generateVersion")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -157,13 +157,13 @@ func (r *DocsDev) UnmarshalJSON(bs []byte) error {
 
 // DocsDevPublishOpts contains options for DocsDev.Publish
 type DocsDevPublishOpts struct {
-	Deployment string // docs-dev (../../main.go:339:2)
+	Deployment string // docs-dev (../../main.go:375:2)
 
-	APIURL string // docs-dev (../../main.go:341:2)
+	APIURL string // docs-dev (../../main.go:377:2)
 }
 
 // Publish a previous deployment to production - defaults to the latest deployment on the main branch.
-func (r *DocsDev) Publish(ctx context.Context, netlifyToken *Secret, opts ...DocsDevPublishOpts) error { // docs-dev (../../main.go:335:1)
+func (r *DocsDev) Publish(ctx context.Context, netlifyToken *Secret, opts ...DocsDevPublishOpts) error { // docs-dev (../../main.go:371:1)
 	assertNotNil("netlifyToken", netlifyToken)
 	if r.publish != nil {
 		return nil
@@ -184,24 +184,93 @@ func (r *DocsDev) Publish(ctx context.Context, netlifyToken *Secret, opts ...Doc
 	return q.Execute(ctx)
 }
 
-// DocsDevReferencesOpts contains options for DocsDev.References
-type DocsDevReferencesOpts struct {
+// The generated API reference, on an object of its own that holds only what
+// generating it reads, so that an edit to any other page isn't a different
+// generator.
+func (r *DocsDev) References(ws *Workspace) *DocsDevReferences { // docs-dev (../../main.go:241:1)
+	assertNotNil("ws", ws)
+	q := r.query.Select("references")
+	q = q.Arg("ws", ws)
+
+	return &DocsDevReferences{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Rename an existing docs version without changing its contents.
+func (r *DocsDev) RenameVersion(from string, to string) *Changeset { // docs-dev (../../main.go:159:1)
+	q := r.query.Select("renameVersion")
+	q = q.Arg("from", from)
+	q = q.Arg("to", to)
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// Build the docs server
+func (r *DocsDev) Server() *Service { // docs-dev (../../main.go:226:1)
+	q := r.query.Select("server")
+
+	return new(Service).WithGraphQLQuery(q)
+}
+
+// Build the docs website
+func (r *DocsDev) Site() *Directory { // docs-dev (../../main.go:51:1)
+	q := r.query.Select("site")
+
+	return new(Directory).WithGraphQLQuery(q)
+}
+
+func (r *DocsDev) Source() *Directory { // docs-dev (../../main.go:46:2)
+	q := r.query.Select("source")
+
+	return new(Directory).WithGraphQLQuery(q)
+}
+
+// AsNode returns this DocsDev as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *DocsDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The generated API reference of the docs
+type DocsDevReferences struct { // docs-dev (../../main.go:265:6)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *DocsDevReferences) WithGraphQLQuery(q *querybuilder.Selection) *DocsDevReferences {
+	return &DocsDevReferences{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// DocsDevReferencesGenerateOpts contains options for DocsDevReferences.Generate
+type DocsDevReferencesGenerateOpts struct {
 	//
 	// Dagger version to generate API docs for
 	//
-	Version string // docs-dev (../../main.go:238:2)
+	Version string // docs-dev (../../main.go:274:2)
 	//
 	// The engine's source, whose API the schema is. It is an argument here, not
 	// a field of DocsDev, so that an engine change leaves docs' other checks
 	// alone. The filter copies what engine-schema reads (source and goVersion
 	// in .dagger/modules/engine-schema/main.dang); keep it in sync.
 	//
-	EngineSource *Directory // docs-dev (../../main.go:267:2)
+	EngineSource *Directory // docs-dev (../../main.go:303:2)
 }
 
 // Regenerate the GraphQL schema and API reference pages
-func (r *DocsDev) References(opts ...DocsDevReferencesOpts) *Changeset { // docs-dev (../../main.go:235:1)
-	q := r.query.Select("references")
+func (r *DocsDevReferences) Generate(opts ...DocsDevReferencesGenerateOpts) *Changeset { // docs-dev (../../main.go:271:1)
+	q := r.query.Select("generate")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `version` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Version) {
@@ -216,46 +285,77 @@ func (r *DocsDev) References(opts ...DocsDevReferencesOpts) *Changeset { // docs
 	return new(Changeset).WithGraphQLQuery(q)
 }
 
-// Rename an existing docs version without changing its contents.
-func (r *DocsDev) RenameVersion(from string, to string) *Changeset { // docs-dev (../../main.go:154:1)
-	q := r.query.Select("renameVersion")
-	q = q.Arg("from", from)
-	q = q.Arg("to", to)
+// A unique identifier for this DocsDevReferences.
+func (r *DocsDevReferences) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
 
-	return new(Changeset).WithGraphQLQuery(q)
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
 }
 
-// Build the docs server
-func (r *DocsDev) Server() *Service { // docs-dev (../../main.go:221:1)
-	q := r.query.Select("server")
-
-	return new(Service).WithGraphQLQuery(q)
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *DocsDevReferences) XXX_GraphQLType() string {
+	return "DocsDevReferences"
 }
 
-// Build the docs website
-func (r *DocsDev) Site() *Directory { // docs-dev (../../main.go:46:1)
-	q := r.query.Select("site")
-
-	return new(Directory).WithGraphQLQuery(q)
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *DocsDevReferences) XXX_GraphQLIDType() string {
+	return "ID"
 }
 
-func (r *DocsDev) Source() *Directory { // docs-dev (../../main.go:41:2)
-	q := r.query.Select("source")
-
-	return new(Directory).WithGraphQLQuery(q)
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *DocsDevReferences) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
 }
 
-// AsNode returns this DocsDev as a Node.
+func (r *DocsDevReferences) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *DocsDevReferences) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = DocsDevReferences{query: selectNode(Connect().QueryBuilder(), id, "DocsDevReferences")}
+	return nil
+}
+
+// AsNode returns this DocsDevReferences as a Node.
 // This is a local type conversion — no GraphQL call.
-func (r *DocsDev) AsNode() Node {
+func (r *DocsDevReferences) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
 // DocsDevOpts contains options for Query.DocsDev
 type DocsDevOpts struct {
-	Source *Directory // docs-dev (../../main.go:29:2)
+	//
+	// The docs, and the one file the site imports from outside them. The
+	// current docs' snippet module configs and CLI reference generator are
+	// left out: building the site reads neither.
+	//
+	Source *Directory // docs-dev (../../main.go:34:2)
 
-	NginxConfig *File // docs-dev (../../main.go:31:2)
+	NginxConfig *File // docs-dev (../../main.go:36:2)
 }
 
 // Dagger docs toolchain

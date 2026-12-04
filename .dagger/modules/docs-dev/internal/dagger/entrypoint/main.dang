@@ -25,71 +25,78 @@ type Entrypoint implements ModuleEntrypoint {
 
   pub types: [TypeDef!]! {
     [
-      typeDef.withObject("DocsDev", description: "Dagger docs toolchain", sourceMap: sourceMap("main.go", 40, 6))
+      typeDef.withObject("DocsDev", description: "Dagger docs toolchain", sourceMap: sourceMap("main.go", 45, 6))
         .withFunction(
           function("Check", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Check the docs website build")
-            .withSourceMap(sourceMap("main.go", 214, 1))
+            .withSourceMap(sourceMap("main.go", 219, 1))
             .withCheck
         )
         .withFunction(
           function("Deploy", typeDef.withKind(TypeDefKind.STRING_KIND))
             .withDescription("Deploys a current build of the docs.")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 306, 1))
-            .withArg("message", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 308, 2))
-            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 309, 2))
+            .withSourceMap(sourceMap("main.go", 342, 1))
+            .withArg("message", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 344, 2))
+            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 345, 2))
         )
         .withFunction(
           function("GenerateVersion", typeDef.withObject("Changeset"))
             .withDescription("Generate a docs version from a Git ref. Numbered prereleases and patch\ncomponents are collapsed into rolling channels by default.")
-            .withSourceMap(sourceMap("main.go", 56, 1))
-            .withArg("source", typeDef.withObject("GitRef"), description: "Git ref whose docs will populate the version, e.g.\nhttps://github.com/dagger/dagger#v1.0.0-beta.10.", sourceMap: sourceMap("main.go", 60, 2))
-            .withArg("as", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Exact destination docs version. Allows a branch or commit source and\nreplaces an existing version; collapse options are ignored when set.", sourceMap: sourceMap("main.go", 64, 2))
-            .withArg("collapsePreReleases", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Collapse a trailing numeric prerelease identifier, e.g.\n1.0.0-beta.10 to 1.0.0-beta.", defaultValue: ("true" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 69, 2))
-            .withArg("collapsePatch", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Collapse the patch component, e.g. 0.21.8 to 0.21.", defaultValue: ("true" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 73, 2))
+            .withSourceMap(sourceMap("main.go", 61, 1))
+            .withArg("source", typeDef.withObject("GitRef"), description: "Git ref whose docs will populate the version, e.g.\nhttps://github.com/dagger/dagger#v1.0.0-beta.10.", sourceMap: sourceMap("main.go", 65, 2))
+            .withArg("as", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Exact destination docs version. Allows a branch or commit source and\nreplaces an existing version; collapse options are ignored when set.", sourceMap: sourceMap("main.go", 69, 2))
+            .withArg("collapsePreReleases", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Collapse a trailing numeric prerelease identifier, e.g.\n1.0.0-beta.10 to 1.0.0-beta.", defaultValue: ("true" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 74, 2))
+            .withArg("collapsePatch", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Collapse the patch component, e.g. 0.21.8 to 0.21.", defaultValue: ("true" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 78, 2))
         )
         .withFunction(
           function("Publish", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Publish a previous deployment to production - defaults to the latest deployment on the main branch.")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 335, 1))
-            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 337, 2))
-            .withArg("deployment", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 339, 2))
-            .withArg("apiURL", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 341, 2))
+            .withSourceMap(sourceMap("main.go", 371, 1))
+            .withArg("netlifyToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 373, 2))
+            .withArg("deployment", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 375, 2))
+            .withArg("apiURL", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 377, 2))
         )
         .withFunction(
-          function("References", typeDef.withObject("Changeset"))
-            .withDescription("Regenerate the GraphQL schema and API reference pages")
-            .withSourceMap(sourceMap("main.go", 235, 1))
-            .withGenerator
-            .withArg("version", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Dagger version to generate API docs for", sourceMap: sourceMap("main.go", 238, 2))
-            .withArg("engineSource", typeDef.withObject("Directory").withOptional(true), description: "The engine's source, whose API the schema is. It is an argument here, not\na field of DocsDev, so that an engine change leaves docs' other checks\nalone. The filter copies what engine-schema reads (source and goVersion\nin .dagger/modules/engine-schema/main.dang); keep it in sync.", defaultPath: "/", ignore: ["*", "!go.mod", "!go.sum", "!analytics", "!auth", "!cmd/codegen/introspection", "!cmd/introspect", "!core", "!dagql", "!engine", "!internal", "!network", "!util", "core/integration", "dagql/idtui/viztest", "**/*_test.go", "**/testdata", "!sdk/go", "sdk/**/examples", "!.dagger/modules/engine-dev/build-settings.toml"], sourceMap: sourceMap("main.go", 267, 2))
+          function("References", typeDef.withObject("References"))
+            .withDescription("The generated API reference, on an object of its own that holds only what\ngenerating it reads, so that an edit to any other page isn't a different\ngenerator.")
+            .withSourceMap(sourceMap("main.go", 241, 1))
+            .withArg("ws", typeDef.withObject("Workspace"), description: "The workspace the docs are in. The object holds of it the schema and the\npages that References.Generate rewrites, and what the stub generator needs\nto run.", sourceMap: sourceMap("main.go", 245, 2))
         )
         .withFunction(
           function("RenameVersion", typeDef.withObject("Changeset"))
             .withDescription("Rename an existing docs version without changing its contents.")
-            .withSourceMap(sourceMap("main.go", 154, 1))
-            .withArg("from", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Existing docs version.", sourceMap: sourceMap("main.go", 157, 2))
-            .withArg("to", typeDef.withKind(TypeDefKind.STRING_KIND), description: "New docs version.", sourceMap: sourceMap("main.go", 159, 2))
+            .withSourceMap(sourceMap("main.go", 159, 1))
+            .withArg("from", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Existing docs version.", sourceMap: sourceMap("main.go", 162, 2))
+            .withArg("to", typeDef.withKind(TypeDefKind.STRING_KIND), description: "New docs version.", sourceMap: sourceMap("main.go", 164, 2))
         )
         .withFunction(
           function("Server", typeDef.withObject("Service"))
             .withDescription("Build the docs server")
-            .withSourceMap(sourceMap("main.go", 221, 1))
+            .withSourceMap(sourceMap("main.go", 226, 1))
             .withUp
         )
         .withFunction(
           function("Site", typeDef.withObject("Directory"))
             .withDescription("Build the docs website")
-            .withSourceMap(sourceMap("main.go", 46, 1))
+            .withSourceMap(sourceMap("main.go", 51, 1))
         )
-        .withField("Source", typeDef.withObject("Directory"), sourceMap: sourceMap("main.go", 41, 2))
+        .withField("Source", typeDef.withObject("Directory"), sourceMap: sourceMap("main.go", 46, 2))
         .withConstructor(
           function("", typeDef.withObject("DocsDev"))
             .withSourceMap(sourceMap("main.go", 20, 1))
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), defaultPath: "/", ignore: ["*", "**/node_modules", "!docs", "!sdk/typescript", "!CONTRIBUTING.md"], sourceMap: sourceMap("main.go", 29, 2))
-            .withArg("nginxConfig", typeDef.withObject("File").withOptional(true), defaultPath: "/docs/nginx.conf", sourceMap: sourceMap("main.go", 31, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The docs, and the one file the site imports from outside them. The\ncurrent docs' snippet module configs and CLI reference generator are\nleft out: building the site reads neither.", defaultPath: "/", ignore: ["*", "**/node_modules", "!docs", "!CONTRIBUTING.md", "docs/current_docs/**/dagger.json", "docs/current_docs/**/dagger-module.toml", "docs/current_docs/reference/cli/generate.go"], sourceMap: sourceMap("main.go", 34, 2))
+            .withArg("nginxConfig", typeDef.withObject("File").withOptional(true), defaultPath: "/docs/nginx.conf", sourceMap: sourceMap("main.go", 36, 2))
+        ),
+      typeDef.withObject("References", description: "The generated API reference of the docs", sourceMap: sourceMap("main.go", 265, 6))
+        .withFunction(
+          function("Generate", typeDef.withObject("Changeset"))
+            .withDescription("Regenerate the GraphQL schema and API reference pages")
+            .withSourceMap(sourceMap("main.go", 271, 1))
+            .withGenerator
+            .withArg("version", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Dagger version to generate API docs for", sourceMap: sourceMap("main.go", 274, 2))
+            .withArg("engineSource", typeDef.withObject("Directory").withOptional(true), description: "The engine's source, whose API the schema is. It is an argument here, not\na field of DocsDev, so that an engine change leaves docs' other checks\nalone. The filter copies what engine-schema reads (source and goVersion\nin .dagger/modules/engine-schema/main.dang); keep it in sync.", defaultPath: "/", ignore: ["*", "!go.mod", "!go.sum", "!analytics", "!auth", "!cmd/codegen/introspection", "!cmd/introspect", "!core", "!dagql", "!engine", "!internal", "!network", "!util", "core/integration", "dagql/idtui/viztest", "**/*_test.go", "**/testdata", "!sdk/go", "sdk/**/examples", "!.dagger/modules/engine-dev/build-settings.toml"], sourceMap: sourceMap("main.go", 303, 2))
         )
     ]
   }

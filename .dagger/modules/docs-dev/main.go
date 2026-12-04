@@ -18,13 +18,18 @@ import (
 )
 
 func New(
+	// The docs, and the one file the site imports from outside them. The
+	// current docs' snippet module configs and CLI reference generator are
+	// left out: building the site reads neither.
 	// +defaultPath="/"
 	// +ignore=[
 	// "*",
 	// "**/node_modules",
 	// "!docs",
-	// "!sdk/typescript",
-	// "!CONTRIBUTING.md"
+	// "!CONTRIBUTING.md",
+	// "docs/current_docs/**/dagger.json",
+	// "docs/current_docs/**/dagger-module.toml",
+	// "docs/current_docs/reference/cli/generate.go"
 	// ]
 	source *dagger.Directory,
 	// +defaultPath="/docs/nginx.conf"
@@ -230,9 +235,40 @@ func (d DocsDev) Server() *dagger.Service {
 		AsService()
 }
 
+// The generated API reference, on an object of its own that holds only what
+// generating it reads, so that an edit to any other page isn't a different
+// generator.
+func (d DocsDev) References(
+	// The workspace the docs are in. The object holds of it the schema and the
+	// pages that References.Generate rewrites, and what the stub generator needs
+	// to run.
+	ws *dagger.Workspace,
+) References {
+	return References{Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Include: []string{
+			"docs/package.json",
+			"docs/yarn.lock",
+			"docs/plugins/dagger-api-reference/**",
+			"docs/docs-graphql/schema.graphqls",
+			"docs/current_docs/reference/api/*.mdx",
+			"docs/current_docs/extending/types/*.mdx",
+			"docs/versions.json",
+			"docs/versioned_docs/*/reference/api/*.mdx",
+			"docs/versioned_docs/*/api/reference/*.mdx",
+			"docs/versioned_docs/*/extending/types/*.mdx",
+			"docs/versioned_sidebars/*.json",
+		},
+	})}
+}
+
+// The generated API reference of the docs
+type References struct {
+	Source *dagger.Directory // +private
+}
+
 // Regenerate the GraphQL schema and API reference pages
 // +generate
-func (d DocsDev) References(
+func (r References) Generate(
 	// Dagger version to generate API docs for
 	// +optional
 	version string,
@@ -266,7 +302,7 @@ func (d DocsDev) References(
 	// ]
 	engineSource *dagger.Directory,
 ) (*dagger.Changeset, error) {
-	src := d.Source
+	src := r.Source
 	// 1. Generate the GraphQL schema
 	withGqlSchema := src.WithFile(
 		"docs/docs-graphql/schema.graphqls",

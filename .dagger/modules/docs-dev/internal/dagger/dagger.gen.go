@@ -23,6 +23,8 @@ type ID = core.ID
 type Node = core.Node
 type Secret = core.Secret
 type Service = core.Service
+type Workspace = core.Workspace
+type WorkspaceDirectoryOpts = core.WorkspaceDirectoryOpts
 
 // Client borrows a shared connection. Its API contains only the bound module.
 type Client struct{ *Query }
