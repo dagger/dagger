@@ -34,8 +34,9 @@ type PromptRequest struct {
 	Secret  *PromptSecret
 
 	// Remember remembers the answer for the session, per owner, asking
-	// module, message, answer kind and Key: the same question from the same
-	// module is answered once. It also marks the calling function call as
+	// module, message, answer kind (with a selection's choices) and Key:
+	// the same question from the same module is answered once. It also
+	// marks the calling function call as
 	// depending on the answer, so its result is never reused for another
 	// call (see FunctionCall.MarkPrompted).
 	Remember bool

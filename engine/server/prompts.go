@@ -36,10 +36,12 @@ import (
 //
 // A question asked to be remembered (spec.Remember, as Query.prompt's are) is
 // answered once per session for each owner, asking module, message, kind of
-// answer and key (see promptAnswers), and, with a key, by the owner's client
-// beyond the session, under a key namespaced by the asking module (see
-// promptPersistentKey). The calling function calls are marked as depending on
-// the answer, so their results are never reused for another call.
+// answer (and, for a choice, the choices and what else may be answered, see
+// askInputIdentity) and key (see promptAnswers), and, with a key, by the
+// owner's client beyond the session, under a key namespaced by the asking
+// module (see promptPersistentKey). The calling function calls are marked as
+// depending on the answer, so their results are never reused for another
+// call.
 func (srv *Server) Prompt(ctx context.Context, spec *core.PromptRequest) (*core.PromptAnswer, error) {
 	req, err := askRequest(spec)
 	if err != nil {
@@ -167,8 +169,9 @@ func choiceIDs(sel *prompt.AskSelect) string {
 }
 
 // promptAnswerKey is what a remembered answer answers: one owner's answer to
-// one module's question, of one kind. A question without a module has an
-// empty module, which only matches questions equally without one.
+// one module's question, of one kind (for a choice, among the same choices).
+// A question without a module has an empty module, which only matches
+// questions equally without one.
 type promptAnswerKey struct {
 	owner   string // owning client ID
 	module  string // resolvedModuleLoadIdentity: source, pin and name
