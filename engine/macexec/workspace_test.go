@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -93,6 +94,42 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 			require.NoError(t, tw.Close())
 			_, _, err := readWorkspaceOutputs(t.Context(), &buf, t.TempDir(), []string{"out"})
 			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestMacWorkspaceGuestPathPreflight(t *testing.T) {
+	perl, err := exec.LookPath("perl")
+	if err != nil {
+		t.Skip("Perl is required to test the worker path preflight")
+	}
+	script, err := filepath.Abs("workspace.pl")
+	require.NoError(t, err)
+	for _, names := range [][2]string{
+		{"Readme", "README"},
+		{"café", "cafe\u0301"},
+	} {
+		t.Run(names[0], func(t *testing.T) {
+			probe := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(probe, names[0]), nil, 0600))
+			_, err := os.Lstat(filepath.Join(probe, names[1]))
+			aliases := err == nil
+			if err != nil {
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+			workspace := t.TempDir()
+			manifest := filepath.Join(t.TempDir(), "input.paths")
+			require.NoError(t, os.WriteFile(manifest, []byte("D"+names[0]+"\x00D"+names[1]+"\x00"), 0600))
+			cmd := exec.CommandContext(t.Context(), perl, "-e", `require $ARGV[0]; reserve_input_paths(@ARGV[1,2]);`, script, manifest, workspace)
+			output, err := cmd.CombinedOutput()
+			if aliases {
+				require.Error(t, err)
+				require.Contains(t, string(output), "Mac input path collision")
+			} else {
+				require.NoError(t, err, string(output))
+				require.DirExists(t, filepath.Join(workspace, names[0]))
+				require.DirExists(t, filepath.Join(workspace, names[1]))
+			}
 		})
 	}
 }

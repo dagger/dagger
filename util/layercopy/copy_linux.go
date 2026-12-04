@@ -131,7 +131,7 @@ func (c *Copier) copy(ctx context.Context, src *source, matcher *matcher, srcPat
 		if _, err := c.dest.removeForReplace(destPath, resolvedParent{}, root.Info, opts); err != nil {
 			return err
 		}
-		rel, _, err := c.dest.ensureDir(destPath, &root, opts, false)
+		rel, created, err := c.dest.ensureDir(destPath, &root, opts, false)
 		if err != nil {
 			return err
 		}
@@ -144,6 +144,10 @@ func (c *Copier) copy(ctx context.Context, src *source, matcher *matcher, srcPat
 			if err := c.copyEntry(ctx, src, matcher, ent, filepath.Join(destPath, filepath.Base(ent.Rel)), opts, matchState{}, nil, parent); err != nil {
 				return err
 			}
+		}
+		if created || (destExists && !destInfo.IsDir()) {
+			// Creating the children modified the new directory's timestamp.
+			return c.dest.applyMetadataPath(filepath.Join(c.dest.writeRoot, rel), &root, opts)
 		}
 		return nil
 	}
