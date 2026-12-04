@@ -2,6 +2,8 @@
 
 Build a resource bundle on macOS with `plutil`. The example takes a Dagger `Directory` of resources and a Dagger `File` for the property list. The first action builds the bundle. The second action reads the bundle and validates its binary property list. Export the bundle and the validation report to your CLI host.
 
+For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records a bulletin and builds an offline radio player on a Mac.
+
 ## Prerequisites
 
 - A CLI and Engine built from this branch. From the repository root, run `./hack/build`, then `./hack/with-dev bash`. Use that shell for the commands below.
