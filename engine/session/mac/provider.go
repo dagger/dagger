@@ -491,6 +491,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			return err
 		}
 		defer func() {
+			if rerr != nil || ctx.Err() != nil {
+				rerr = errors.Join(rerr, ref.fence(ctx))
+			}
 			cleanup := g.release(ctx)
 			rerr = errors.Join(rerr, cleanup, ref.release(ctx, rerr == nil && cleanup == nil && ctx.Err() == nil))
 		}()
