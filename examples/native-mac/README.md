@@ -35,6 +35,8 @@ revision = "15.2-24C101-native-demo-v1"
 
 Lume clones the stopped VM for a lease and discards that clone on release. By default, the CLI reaches the clone over its NAT network. On a host without a route to that network, set `network = "gateway"`, put `cua-netgw` on `PATH`, and install the worker in the base VM before you stop it. Gateway mode disables guest internet access.
 
+If the CLI stops without releasing a clone, the next allocation through the same Lume executable removes the abandoned clone. An active allocation has a lock. The provider waits at least five minutes before it reclaims a clone whose creation did not finish.
+
 ### SSH pool
 
 Use this option for a dedicated Mac or a VM that you manage. Provide a trusted reset command on each Mac. The command must stop processes from the previous lease and restore the base state before the Mac can accept new work. The provider reserves a Mac before reset and keeps it reserved if reset or cleanup fails.
