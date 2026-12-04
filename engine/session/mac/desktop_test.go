@@ -10,7 +10,24 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+func TestDesktopPort(t *testing.T) {
+	for _, provider := range []string{"ssh", "cua"} {
+		p := &Provider{useDefault: true}
+		port, err := p.desktopPort(machine{Provider: provider})
+		require.NoError(t, err)
+		require.Equal(t, uint16(5900), port, provider)
+	}
+	p := &Provider{}
+	_, err := p.desktopPort(machine{Provider: "lume"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	port, err := p.desktopPort(machine{Provider: "lume", DesktopPort: 5901})
+	require.NoError(t, err)
+	require.Equal(t, uint16(5901), port)
+}
 
 func desktopProbeListener(t *testing.T) (*net.UnixListener, string) {
 	t.Helper()

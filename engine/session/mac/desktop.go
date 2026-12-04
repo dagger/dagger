@@ -31,22 +31,23 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 	if err != nil {
 		return err
 	}
-	if m.DesktopPort == 0 {
-		return status.Error(codes.FailedPrecondition, "set desktopPort to the Screen Sharing port in the Mac configuration")
+	port, err := p.desktopPort(m)
+	if err != nil {
+		return err
 	}
 	ctx, g, release, err := p.acquireGuest(ctx, req.Environment, req.State, req.Replay, true, req.Affinity, guestInteractive)
 	if err != nil {
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, release()) }()
-	if err := g.openTunnel(ctx, fmt.Sprintf("127.0.0.1:%d", m.DesktopPort)); err != nil {
+	if err := g.openTunnel(ctx, fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
 		return err
 	}
 	if err := probeDesktop(ctx, g.socket); err != nil {
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
 		}
-		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v", m.DesktopPort, err)
+		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v. Check Screen Sharing in System Settings > General > Sharing on the Mac guest", port, err)
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -62,11 +63,21 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		cancel()
 		<-serveDone
 	}()
-	port := uint32(listener.Addr().(*net.TCPAddr).Port)
-	if err := send(ctx, func() error { return stream.Send(&DesktopResponse{Port: port, Id: g.id}) }); err != nil {
+	localPort := uint32(listener.Addr().(*net.TCPAddr).Port)
+	if err := send(ctx, func() error { return stream.Send(&DesktopResponse{Port: localPort, Id: g.id}) }); err != nil {
 		return err
 	}
 	return waitForRelease(ctx, stream.Recv)
+}
+
+func (p *Provider) desktopPort(m machine) (uint16, error) {
+	if m.DesktopPort != 0 {
+		return m.DesktopPort, nil
+	}
+	if p.useDefault {
+		return 5900, nil
+	}
+	return 0, status.Error(codes.FailedPrecondition, "set desktopPort to the Screen Sharing port in the Mac configuration")
 }
 
 const (
