@@ -36,6 +36,7 @@ import (
 	"github.com/dagger/dagger/engine/config"
 	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/internal/testutil"
+	"github.com/dagger/dagger/network"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -260,33 +261,47 @@ func (EngineSuite) TestSetsNameFromEnv(ctx context.Context, t *testctx.T) {
 	require.Equal(t, engineName, strings.TrimSpace(stdout))
 }
 
-// An engine nested in another engine on the address range its parent's
-// containers are on still reaches the network: it moves its own container
-// network off that range, rather than taking over its parent's addresses,
-// the parent's DNS server among them.
+// An engine started with default flags inside another engine whose containers
+// are on the default range, as a released engine run inside a default engine
+// is, still reaches the network: it moves its own container network off that
+// range, rather than take over its parent's addresses, the parent's DNS server
+// among them.
 func (EngineSuite) TestNestedOnParentNetwork(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	// The range this engine's containers are on, the nested engine's among them.
-	addr, err := core.NewQuery(c).Container().From(alpineImage).
-		WithEnvVariable("CACHEBUSTER", rand.Text()).
-		WithExec([]string{"sh", "-c", "ip -o -4 addr show scope global | awk '{print $4; exit}'"}).
-		Stdout(ctx)
+	// The parent: an engine whose containers are on the default range. The
+	// engine under test is on another range, so the parent keeps it.
+	parent := devEngineContainerAsService(devEngineContainer(c).
+		WithDefaultArgs([]string{
+			"--addr", "tcp://0.0.0.0:1234",
+			"--network-cidr", network.DefaultCIDR,
+			"--oci-cni-pool-size", "1",
+		}))
+	tunnel, err := core.NewQuery(c).Host().Tunnel(parent).Start(ctx)
 	require.NoError(t, err)
-	_, parent, err := net.ParseCIDR(strings.TrimSpace(addr))
+	t.Cleanup(func() {
+		_, _ = tunnel.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true})
+		_, _ = parent.Stop(context.WithoutCancel(ctx))
+	})
+	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
 	require.NoError(t, err)
+	onParent, err := dagger.Connect(ctx,
+		dagger.WithRunnerHost(endpoint),
+		dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = onParent.Close() })
 
-	devEngine := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
-		// A later --network-cidr overrides the nested engine's default one.
-		return ctr.
-			WithNewFile("/usr/local/bin/dagger-test-entrypoint.sh",
-				"#!/bin/sh\nexec /usr/local/bin/dagger-entrypoint.sh \"$@\" --network-cidr "+parent.String()+"\n",
-				core.ContainerWithNewFileOpts{Permissions: 0o755}).
-			WithEntrypoint([]string{"/usr/local/bin/dagger-test-entrypoint.sh"})
-	}))
+	// In one of the parent's containers, an engine on the default range: no
+	// --network-cidr. Its pool size is the tests' own, as for every nested
+	// engine.
+	nested := devEngineContainerAsService(devEngineContainer(onParent).
+		WithDefaultArgs([]string{
+			"--addr", "tcp://0.0.0.0:1234",
+			"--oci-cni-pool-size", "1",
+		}))
 
 	marker := rand.Text()
-	out, err := engineClientContainer(ctx, t, c, devEngine).
+	out, err := engineClientContainer(ctx, t, onParent, nested).
 		WithExec([]string{
 			"dagger", "core", "container",
 			"from", "--address=" + alpineImage,
