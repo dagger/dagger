@@ -20,7 +20,6 @@ type NativeMac {
   """
 Return a resource bundle with a validated binary property list.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub bundle(resources: Directory!, info: File!): Directory! {
     packageBundle(resources, info).directory("NativeInfo.bundle")
   }
@@ -28,7 +27,6 @@ Return a resource bundle with a validated binary property list.
   """
 Return the property list validation report from the bundle build.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub validationReport(resources: Directory!, info: File!): File! {
     packageBundle(resources, info).file("validation.txt")
   }

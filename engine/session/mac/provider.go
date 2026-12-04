@@ -24,6 +24,7 @@ import (
 	"github.com/adrg/xdg"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/internal/userconfig"
+	dagtel "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
@@ -255,8 +256,22 @@ func (m machine) validate() error {
 	return nil
 }
 
-func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environment, rerr error) {
-	ctx, span := p.startRPC(ctx, "Resolve Mac environment")
+func (p *Provider) Resolve(ctx context.Context, req *Requirements) (*Environment, error) {
+	return p.resolve(ctx, req, false)
+}
+
+func (p *Provider) ResolveCache(ctx context.Context, req *Requirements) (*Environment, error) {
+	return p.resolve(ctx, req, true)
+}
+
+func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly bool) (_ *Environment, rerr error) {
+	name := "Resolve Mac environment"
+	var opts []trace.SpanStartOption
+	if cacheOnly {
+		name = "Resolve Mac cache identity"
+		opts = append(opts, dagtel.Internal())
+	}
+	ctx, span := p.startRPC(ctx, name, opts...)
 	defer endSpan(span, &rerr)
 	ctx, done, err := p.begin(ctx)
 	if err != nil {
@@ -268,7 +283,7 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 	}
 	machines := p.config
 	if p.useDefault {
-		m, err := p.resolveDefaultMac(ctx)
+		m, err := p.resolveDefaultMac(ctx, cacheOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -295,34 +310,7 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 		} else if req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
 			continue
 		}
-		if err := m.validate(); err != nil {
-			return nil, err
-		}
-		scope, rev := p.session, ""
-		if m.stableRevision(p.host) {
-			scope, rev = p.host, m.Revision
-		}
-		if m.Provider == "cua" {
-			scope, rev = "cua", m.Revision
-		}
-		identity := []any{scope, m, cluster, installWorker, startWorker}
-		if m.Provider == "cua" {
-			identity = append(identity, configureCuaSSH)
-		}
-		data, err := json.Marshal(identity)
-		if err != nil {
-			return nil, err
-		}
-		id := fmt.Sprintf("%x", sha256.Sum256(data))
-		span.SetAttributes(machineAttributes(m)...)
-		span.SetAttributes(attribute.Bool("dagger.mac.stable_base", rev != ""))
-		p.mu.Lock()
-		p.machines[id] = m
-		p.mu.Unlock()
-		return &Environment{
-			Id: id, Snapshot: m.Provider == "lume", Arch: m.Arch,
-			MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
-		}, nil
+		return p.environment(ctx, m, cacheOnly)
 	}
 	if cuaErr != nil {
 		return nil, cuaErr
@@ -336,7 +324,44 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 	return nil, fmt.Errorf("no matching [[machines]] in %s for arch %q, flavor %q, macOS %q, Xcode %q", p.configPath, req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
 }
 
-func (p *Provider) resolveDefaultMac(ctx context.Context) (machine, error) {
+func (p *Provider) environment(ctx context.Context, m machine, cacheOnly bool) (*Environment, error) {
+	if err := m.validate(); err != nil {
+		return nil, err
+	}
+	scope, rev := p.session, ""
+	if m.stableRevision(p.host) {
+		scope, rev = p.host, m.Revision
+	}
+	if m.Provider == "cua" {
+		scope, rev = "cua", m.Revision
+	}
+	if cacheOnly && rev == "" {
+		return nil, status.Error(codes.FailedPrecondition, "no stable revision for the selected Mac")
+	}
+	identity := []any{scope, m, cluster, installWorker, startWorker}
+	if m.Provider == "cua" {
+		identity = append(identity, configureCuaSSH)
+	}
+	data, err := json.Marshal(identity)
+	if err != nil {
+		return nil, err
+	}
+	id := fmt.Sprintf("%x", sha256.Sum256(data))
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(machineAttributes(m)...)
+	span.SetAttributes(attribute.Bool("dagger.mac.stable_base", rev != ""))
+	if !cacheOnly {
+		p.mu.Lock()
+		p.machines[id] = m
+		p.mu.Unlock()
+	}
+	return &Environment{
+		Id: id, Snapshot: m.Provider == "lume", Arch: m.Arch,
+		MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
+	}, nil
+}
+
+func (p *Provider) resolveDefaultMac(ctx context.Context, cacheOnly bool) (machine, error) {
 	if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
 		if supportsCuaHost() {
 			return machine{OS: "macos", Provider: "cua", Arch: "arm64", Flavor: "default", AllowTerminal: true}, nil
@@ -351,6 +376,9 @@ func (p *Provider) resolveDefaultMac(ctx context.Context) (machine, error) {
 	p.mu.Unlock()
 	if m.Arch != "" {
 		return m, nil
+	}
+	if cacheOnly {
+		return machine{}, status.Error(codes.FailedPrecondition, "no registered Mac platform metadata")
 	}
 	m, err := m.probeDefaultMac(ctx)
 	if err != nil {

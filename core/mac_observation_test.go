@@ -1,0 +1,94 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/stretchr/testify/require"
+)
+
+type failedMacObservationServer struct {
+	*mockServer
+	err error
+}
+
+func (s *failedMacObservationServer) EnclosingFunctionCall(context.Context) (*FunctionCall, error) {
+	return nil, s.err
+}
+
+func TestMacObservationsReachEnclosingModule(t *testing.T) {
+	call := &FunctionCall{macObservations: &functionCallMacObservations{}}
+	ctx := ContextWithQuery(t.Context(), NewRoot(&mockServer{functionCall: call}))
+
+	// The cache callback passes observations even if the nested module
+	// returned from cache or failed.
+	nested := dagql.ObservedInput{Selector: "mac:nested", Identity: "nested"}
+	private := dagql.ObservedInput{Selector: "mac:private"}
+	require.NoError(t, noteMacObservations(ctx, []dagql.ObservedInput{nested, private}))
+
+	require.Equal(t, []dagql.ObservedInput{nested, private}, call.macObservations.snapshot())
+}
+
+func TestMacObservationRequiresEnclosingFunctionLookup(t *testing.T) {
+	lookupErr := errors.New("client lookup failed")
+	ctx := ContextWithQuery(t.Context(), NewRoot(&failedMacObservationServer{err: lookupErr}))
+	require.ErrorIs(t, ObserveMacBase(ctx, nil), lookupErr)
+	require.ErrorIs(t, ObservePrivateMac(ctx), lookupErr)
+	require.NoError(t, ObserveMacBase(t.Context(), nil))
+	require.NoError(t, ObservePrivateMac(t.Context()))
+}
+
+type observingModuleReturn struct {
+	ModType
+	err error
+}
+
+func (r observingModuleReturn) ConvertFromSDKResult(ctx context.Context, _ any) (dagql.AnyResult, error) {
+	if err := ObservePrivateMac(ctx); err != nil {
+		return nil, err
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return dagql.NewResultForCurrentCall(ctx, dagql.String("converted"))
+}
+
+func TestMacObservationsRecordedThroughModuleReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "error", err: errors.New("conversion failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newModuleOwnershipTest(t)
+			ctx := f.session("observe-module-return")
+			parent := &functionCallMacObservations{}
+			ctx = context.WithValue(ctx, macObservationRecorderKey{}, parent)
+			mod := f.module(ctx, "example", moduleOwnershipModuleOpts{})
+			fn := &ModuleFunction{
+				mod:        mod,
+				metadata:   &Function{OriginalName: "check"},
+				returnType: observingModuleReturn{err: tc.err},
+			}
+			req := &dagql.CallRequest{
+				ResultCall:            moduleObjectTestSyntheticCall("module-return", dagql.String("")),
+				ResolveObservedInputs: ResolveObservedMacInputs,
+			}
+			result, err := f.cache.GetOrInitCall(ctx, "observe-module-return", f.dag, req, func(ctx context.Context) (dagql.AnyResult, error) {
+				return fn.Call(ctx, &CallOpts{})
+			})
+			if tc.err == nil {
+				require.NoError(t, err)
+				require.Equal(t, dagql.String("converted"), result.Unwrap())
+			} else {
+				require.ErrorIs(t, err, tc.err)
+			}
+			require.Equal(t, []dagql.ObservedInput{{Selector: privateMacCacheSelector}}, req.ObservedInputs)
+			require.Empty(t, parent.snapshot())
+		})
+	}
+}

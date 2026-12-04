@@ -424,6 +424,10 @@ Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it 
 
 The action identity must include the machine-state identity, workspace input identity, command, environment, output declarations and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
 
+A module function can select one or more Macs in its body. The engine records each selector and the identity of the pinned environment that satisfied it. An enclosing module function inherits these observations, including when a child call hits the cache. Before reusing the module result, the engine asks the current client to resolve each selector from provider metadata. This check must not start a VM or contact an SSH guest. A different identity requires a new result. A change to an unselected machine does not affect the key.
+
+If the client cannot verify a stable base, the module result is private to that execution. The same rule applies to prepared machine states, exclusive leases, secrets, and interactive or uncached work in the prototype. A cached tenant action can still supply the compiled output when the engine must recreate a session-bound file handle. Modules need no special function cache annotation or machine argument.
+
 Hardware-dependent tests and commands that observe mutable external state need a conservative cache policy. Exclusive occupancy alone does not make these commands deterministic.
 
 Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, machine startup, worker setup, data transfer and execution separately.

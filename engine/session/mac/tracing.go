@@ -29,6 +29,10 @@ func (c tracingMachinesClient) Resolve(ctx context.Context, in *Requirements, op
 	return c.MachinesClient.Resolve(injectTrace(ctx), in, opts...)
 }
 
+func (c tracingMachinesClient) ResolveCache(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error) {
+	return c.MachinesClient.ResolveCache(injectTrace(ctx), in, opts...)
+}
+
 func (c tracingMachinesClient) Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error) {
 	return c.MachinesClient.Prepare(injectTrace(ctx), in, opts...)
 }
@@ -61,7 +65,7 @@ func injectTrace(ctx context.Context) context.Context {
 	return metadata.NewOutgoingContext(ctx, md)
 }
 
-func (p *Provider) startRPC(ctx context.Context, name string) (context.Context, trace.Span) {
+func (p *Provider) startRPC(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	carrier := propagation.MapCarrier{}
 	propagator := propagation.TraceContext{}
@@ -70,7 +74,8 @@ func (p *Provider) startRPC(ctx context.Context, name string) (context.Context, 
 			carrier.Set(field, vals[0])
 		}
 	}
-	return p.tracer.Start(propagator.Extract(ctx, carrier), name, trace.WithSpanKind(trace.SpanKindServer))
+	opts = append(opts, trace.WithSpanKind(trace.SpanKindServer))
+	return p.tracer.Start(propagator.Extract(ctx, carrier), name, opts...)
 }
 
 func startSpan(ctx context.Context, name string) (context.Context, trace.Span) {

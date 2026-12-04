@@ -12,7 +12,6 @@ type MacRadio {
   """
   Check out Dagger at a Git commit and build its CLI on an Apple silicon Mac.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub buildCli(commit: String! = "9cac94c55d62d5a027ffcff02b87fc9ad3c093bf"): File! {
     let revision = Dagger.git("https://github.com/dagger/dagger").commit(commit)
     let scripts = Dagger.currentModule.source
@@ -46,7 +45,6 @@ type MacRadio {
   """
   Export the original audio track.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub onAir(script: File!): File! {
     record(script).file("on-air.aiff")
   }
@@ -54,7 +52,6 @@ type MacRadio {
   """
   Build an offline radio player. Open index.html to play the broadcast.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub album(script: File!, sleeve: Directory!): Directory! {
     mix(script, sleeve).directory("album")
   }
@@ -62,7 +59,6 @@ type MacRadio {
   """
   Press the broadcast onto a read-only Mac disk image.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub press(script: File!, sleeve: Directory!): File! {
     mix(script, sleeve)
       .withExec(
