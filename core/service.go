@@ -91,7 +91,7 @@ var _ dagql.PersistedObjectDecoder = (*Service)(nil)
 var _ dagql.HasDependencyResults = (*Service)(nil)
 
 type persistedServicePayload struct {
-	MacDesktop                    *Mac                          `json:"macDesktop,omitempty"`
+	MacDesktop                    *persistedMac                 `json:"macDesktop,omitempty"`
 	MacDesktopAffinity            string                        `json:"macDesktopAffinity,omitempty"`
 	CustomHostname                string                        `json:"customHostname,omitempty"`
 	ContainerResultID             uint64                        `json:"containerResultID,omitempty"`
@@ -128,7 +128,6 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted service: nil service")
 	}
 	payload := persistedServicePayload{
-		MacDesktop:                    svc.MacDesktop,
 		MacDesktopAffinity:            svc.MacDesktopAffinity,
 		CustomHostname:                svc.CustomHostname,
 		Args:                          slices.Clone(svc.Args),
@@ -140,6 +139,13 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		ExecMeta:                      svc.ExecMeta,
 		TunnelPorts:                   slices.Clone(svc.TunnelPorts),
 		HostSockets:                   make([]persistedServiceHostSocket, 0, len(svc.HostSockets)),
+	}
+	if svc.MacDesktop != nil {
+		desktop, err := svc.MacDesktop.persisted(enc)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+		payload.MacDesktop = &desktop
 	}
 	var err error
 	if svc.Container.Self() != nil {
@@ -206,8 +212,15 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 			SourceClientID: sock.SourceClientID,
 		})
 	}
+	var desktop *Mac
+	if persisted.MacDesktop != nil {
+		desktop, err = persisted.MacDesktop.decode(ctx, dec)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &Service{
-		MacDesktop:                    persisted.MacDesktop,
+		MacDesktop:                    desktop,
 		MacDesktopAffinity:            persisted.MacDesktopAffinity,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
@@ -230,11 +243,19 @@ func (svc *Service) AttachDependencyResults(
 	_ dagql.AnyResult,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
 ) ([]dagql.AnyResult, error) {
-	_ = ctx
 	if svc == nil {
 		return nil, nil
 	}
 	var owned []dagql.AnyResult
+	if svc.MacDesktop != nil {
+		desktop := *svc.MacDesktop
+		deps, err := desktop.AttachDependencyResults(ctx, nil, attach)
+		if err != nil {
+			return nil, err
+		}
+		svc.MacDesktop = &desktop
+		owned = append(owned, deps...)
+	}
 	if svc.Container.Self() != nil {
 		container, err := attachContainerResult(attach, svc.Container, "attach service container")
 		if err != nil {

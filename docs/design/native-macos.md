@@ -89,6 +89,8 @@ extend type Query {
 }
 
 type Mac {
+  withDirectory(path: String!, directory: DirectoryID!): Mac!
+  withFile(path: String!, file: FileID!): Mac!
   withSystemExec(
     args: [String!]!
     asRoot: Boolean = false
@@ -111,6 +113,8 @@ type MacTenant {
 ```
 
 `mac()` returns a machine, not a tenant. Neither `mac()` nor `tenant()` acquires a machine at construction time.
+
+Use `Mac.withFile` or `Mac.withDirectory` to put an artifact on the guest filesystem. An absolute path names its exact location on the guest. A relative path starts in the SSH login user's home directory. For example, `mac.withFile("Desktop/hello.txt", hello).desktop()` puts the file on that user's Desktop. System commands, terminals, desktop apps, and tenants derived from the Mac see the files at their guest paths. The guest user's filesystem permissions apply. Use the methods on `MacTenant` for inputs that belong in one tenant's build workspace.
 
 `withSystemExec()` changes system state. `MacTenant.withExec()` changes workspace state. The two operations use different execution backends and have different cache rules.
 
@@ -178,6 +182,8 @@ On a cache miss, the Engine performs these steps:
 If a command or snapshot fails, the Engine does not publish a successful state. The provider must clean or quarantine the machine before reuse.
 
 System preparation uses an exclusive lease regardless of the eventual tenant's isolation mode. After preparation, compatible shared tenants can use machines that contain the new state.
+
+File copies are lazy. Group consecutive copies that use the same path base. A system command separates groups, so it sees exactly the preceding copies. For a recipe that contains only copies, replay them when a lease needs the guest. This requires no VM snapshots. On a pinned base, a native action cache key includes the ordered content digests and path bases. A hit skips upload and guest allocation. A recipe that also contains system commands follows normal snapshot or replay rules. On an SSH pool, apply copies under an exclusive reservation. Restore replaced files and remove added files before the next reservation.
 
 ### 4.2 Snapshots and replay
 

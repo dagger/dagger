@@ -1,0 +1,10 @@
+kind: Experimental
+body: |
+  Run native macOS steps on a local VM or registered SSH Mac. Use
+  `Mac.withFile` and `Mac.withDirectory` to copy Dagger artifacts to guest
+  paths that terminals, native commands, and desktop apps can read.
+  `MacTenant` provides a separate build workspace and returns output files.
+time: 2026-12-04T21:20:00Z
+custom:
+  Author: shykes
+  PR: "15333"
