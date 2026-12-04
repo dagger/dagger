@@ -10,7 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,10 +28,11 @@ import (
 )
 
 type Action struct {
-	Args, Outputs []string
-	Workdir       string
-	Env           map[string]string
-	SkipCache     bool
+	Args, Outputs  []string
+	Workdir        string
+	Env            map[string]string
+	SkipCache      bool
+	TimeoutSeconds int `json:",omitempty"`
 }
 
 // AcquireError is a provider rejection before a Mac ran the action.
@@ -49,7 +50,16 @@ func LocalPath(p string, allowRoot bool) error {
 	}
 	return nil
 }
+
+const (
+	DefaultTimeoutSeconds = 1800
+	MaximumTimeoutSeconds = 7200
+)
+
 func (a Action) Validate() error {
+	if a.TimeoutSeconds < 0 || a.TimeoutSeconds > MaximumTimeoutSeconds {
+		return fmt.Errorf("Mac command timeout must be between 0 and %d seconds", MaximumTimeoutSeconds)
+	}
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return errors.New("provide a command for the Mac action")
 	}
@@ -61,8 +71,12 @@ func (a Action) Validate() error {
 	if err := LocalPath(a.Workdir, true); err != nil {
 		return err
 	}
+	return ValidateOutputPaths(a.Outputs)
+}
+
+func ValidateOutputPaths(outputs []string) error {
 	seen := map[string]bool{}
-	for _, p := range a.Outputs {
+	for _, p := range outputs {
 		if err := LocalPath(p, false); err != nil {
 			return err
 		}
@@ -83,7 +97,7 @@ func (a Action) Validate() error {
 
 // Run holds the control stream open until all output bytes are in the engine.
 // Disconnecting before a clean release makes the provider discard or fence the Mac.
-func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src, dest string) (rerr error) {
+func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (rerr error) {
 	if err := action.Validate(); err != nil {
 		return err
 	}
@@ -125,10 +139,14 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 	if state == "" {
 		state = lease.Environment
 	}
+	secretFile := ""
 	if len(lease.Secrets) > 0 {
-		action.Args = append([]string{"/bin/sh", "-c", `. "$1"; shift; exec "$@"`, "mac", "/private/tmp/dagger-mac-" + ready.Id + "/secrets"}, action.Args...)
+		secretFile = ready.GetSecretFile()
+		if secretFile == "" {
+			return errors.New("Mac provider did not supply the secret file")
+		}
 	}
-	return execute(ctx, conn, action, state, lease.Secrets, src, dest)
+	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest)
 }
 
 func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, rerr error) {
@@ -148,10 +166,10 @@ func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	return stream, ready, nil
 }
 
-func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, src, dest string) (rerr error) {
+func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
-	c, err := rc.NewClientFromConnection(ctx, "", conn, conn, &rc.TreeSymlinkOpts{Preserved: true})
+	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
 	if err != nil {
 		return err
 	}
@@ -159,13 +177,20 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 		return errors.New("the Mac worker must support REAPI output_paths")
 	}
 	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
-	wd := a.Workdir
-	if wd == "." {
-		wd = ""
+	timeout := a.TimeoutSeconds
+	if timeout == 0 {
+		timeout = DefaultTimeoutSeconds
 	}
-	cmd := &command.Command{Args: a.Args, ExecRoot: src, WorkingDir: wd, OutputFiles: a.Outputs, Timeout: 30 * time.Minute,
+	args := []string{"/usr/bin/perl", "workspace.pl", a.Workdir, secretFile, strconv.Itoa(len(a.Outputs))}
+	args = append(args, a.Outputs...)
+	args = append(args, a.Args...)
+	var outputs []string
+	if len(a.Outputs) > 0 {
+		outputs = []string{outputArchive}
+	}
+	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  map[string]string{"dagger.mac.state": state},
-		InputSpec: &command.InputSpec{Inputs: []string{"."}, EnvironmentVariables: a.Env, SymlinkBehavior: command.PreserveSymlink}}
+		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "workspace.pl"}, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
 	if err != nil {
@@ -198,70 +223,37 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 	if err != nil {
 		return err
 	}
-	var outputBytes int64
-	for _, entry := range out {
-		if !entry.IsEmptyDirectory && entry.SymlinkTarget == "" {
-			outputBytes += entry.Digest.Size
+	if len(a.Outputs) > 0 {
+		node := out[outputArchive]
+		if node == nil || len(out) != 1 || node.IsEmptyDirectory || node.SymlinkTarget != "" {
+			return errors.New("Mac worker did not return the output archive")
 		}
-	}
-	span.SetAttributes(
-		attribute.Int("dagger.io/mac.output.entries", len(out)),
-		attribute.Int64("dagger.io/mac.output.bytes", outputBytes),
-	)
-	if err = writeOutputs(ctx, c, a, dest, out); err != nil {
-		return err
+		f, err := os.CreateTemp(dest, "mac-output-*.tar")
+		if err != nil {
+			return err
+		}
+		p := f.Name()
+		defer os.Remove(p)
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if _, err := c.ReadBlobToFile(ctx, node.Digest, p); err != nil {
+			return err
+		}
+		f, err = os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		root := filepath.Join(dest, "outputs", filepath.FromSlash(a.Workdir))
+		entries, bytes, err := readWorkspaceOutputs(ctx, f, root, a.Outputs)
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int("dagger.io/mac.output.entries", entries),
+			attribute.Int64("dagger.io/mac.output.bytes", bytes),
+		)
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
-}
-
-// Write regular nodes first and links last. The output directory is new and
-// private. A returned link can never become a parent of a local file write.
-func writeOutputs(ctx context.Context, c *rc.Client, a Action, dest string, out map[string]*rc.TreeOutput) error {
-	root := filepath.Join(dest, "outputs", filepath.FromSlash(a.Workdir))
-	if err := os.MkdirAll(root, 0755); err != nil {
-		return err
-	}
-	var links []string
-	for p, node := range out {
-		if err := LocalPath(p, false); err != nil {
-			return err
-		}
-		if !slices.ContainsFunc(a.Outputs, func(decl string) bool { return p == decl || strings.HasPrefix(p, decl+"/") }) {
-			return fmt.Errorf("undeclared Mac output %q", p)
-		}
-		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
-			if n := out[parent]; n != nil {
-				return fmt.Errorf("output %q has a non-directory ancestor", p)
-			}
-		}
-		target := filepath.Join(root, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return err
-		}
-		switch {
-		case node.SymlinkTarget != "":
-			links = append(links, p)
-		case node.IsEmptyDirectory:
-			if err := os.MkdirAll(target, 0755); err != nil {
-				return err
-			}
-		default:
-			if _, err := c.ReadBlobToFile(ctx, node.Digest, target); err != nil {
-				return err
-			}
-			mode := os.FileMode(0644)
-			if node.IsExecutable {
-				mode = 0755
-			}
-			if err := os.Chmod(target, mode); err != nil {
-				return err
-			}
-		}
-	}
-	for _, p := range links {
-		if err := os.Symlink(out[p].SymlinkTarget, filepath.Join(root, filepath.FromSlash(p))); err != nil {
-			return err
-		}
-	}
-	return nil
 }

@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/macexec"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,14 +34,21 @@ func TestMacOutputReplacements(t *testing.T) {
 	write(dst, "kept", "same", 0644)
 	write(dst, "parent/unlisted", "same", 0644)
 	require.NoError(t, os.Chmod(filepath.Join(dst, "parent"), 0700))
+	mtime := time.Unix(978307200, 5678)
+	require.NoError(t, os.Chtimes(filepath.Join(dst, "parent"), mtime, mtime))
 	require.NoError(t, os.Symlink("kept", filepath.Join(dst, "link")))
-	write(src, "out/tool", "new", 0755)
+	write(src, "out/tool", "new", 0710)
+	require.NoError(t, os.Link(filepath.Join(src, "out/tool"), filepath.Join(src, "hardlink")))
+	require.NoError(t, os.Chmod(filepath.Join(src, "out"), 0750))
+	require.NoError(t, os.Chtimes(filepath.Join(src, "out"), mtime, mtime))
+	require.NoError(t, os.Chtimes(filepath.Join(src, "out/tool"), mtime, mtime))
+	require.NoError(t, xattr.Set(filepath.Join(src, "out/tool"), "user.com.dagger.test", []byte("metadata")))
 	write(src, "dir-to-file", "new", 0644)
 	write(src, "file-to-dir/new", "new", 0644)
 	write(src, "parent/output", "new", 0644)
 	require.NoError(t, os.Symlink("out/tool", filepath.Join(src, "link")))
 
-	require.NoError(t, replaceMacOutputs(t.Context(), src, dst, []string{"out", "deleted", "dir-to-file", "file-to-dir", "parent/output", "link"}))
+	require.NoError(t, replaceMacOutputs(t.Context(), src, dst, []string{"out", "deleted", "dir-to-file", "file-to-dir", "parent/output", "link", "hardlink"}))
 	for path, want := range map[string]string{
 		"kept": "same", "out/tool": "new", "dir-to-file": "new", "file-to-dir/new": "new",
 		"parent/unlisted": "same", "parent/output": "new",
@@ -54,10 +63,22 @@ func TestMacOutputReplacements(t *testing.T) {
 	}
 	tool, err := os.Stat(filepath.Join(dst, "out/tool"))
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0755), tool.Mode().Perm())
+	require.Equal(t, os.FileMode(0710), tool.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), tool.ModTime().UnixNano())
+	bundle, err := os.Stat(filepath.Join(dst, "out"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0750), bundle.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), bundle.ModTime().UnixNano())
+	hardlink, err := os.Stat(filepath.Join(dst, "hardlink"))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(tool, hardlink))
+	attr, err := xattr.Get(filepath.Join(dst, "out/tool"), "user.com.dagger.test")
+	require.NoError(t, err)
+	require.Equal(t, []byte("metadata"), attr)
 	parent, err := os.Stat(filepath.Join(dst, "parent"))
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0700), parent.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), parent.ModTime().UnixNano())
 	target, err := os.Readlink(filepath.Join(dst, "link"))
 	require.NoError(t, err)
 	require.Equal(t, "out/tool", target)
@@ -107,7 +128,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 		return dir
 	}
 	selectAction := func(ctx context.Context, dir dagql.ObjectResult[*Directory], spec MacActionSpec) uint64 {
-		output, err := selectMacAction(ctx, dir, spec)
+		output, err := selectMacAction(ctx, dir, nil, spec)
 		require.NoError(t, err)
 		id, err := output.ID()
 		require.NoError(t, err)
