@@ -14642,6 +14642,40 @@ impl Mac {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+    pub fn with_directory(&self, path: impl Into<String>, directory: impl IntoID<Id>) -> Mac {
+        let mut query = self.selection.select("withDirectory");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "directory",
+            Box::new(move || {
+                let directory = directory.clone();
+                Box::pin(async move { directory.into_id().await.unwrap().quote() })
+            }),
+        );
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+    pub fn with_file(&self, path: impl Into<String>, file: impl IntoID<Id>) -> Mac {
+        let mut query = self.selection.select("withFile");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "file",
+            Box::new(move || {
+                let file = file.clone();
+                Box::pin(async move { file.into_id().await.unwrap().quote() })
+            }),
+        );
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Prepare a new machine state with an SSH command.
     ///
     /// # Arguments

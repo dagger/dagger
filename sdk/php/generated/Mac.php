@@ -23,6 +23,28 @@ class Mac extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+     */
+    public function withDirectory(string $path, Directory $directory): Mac
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withDirectory');
+        $innerQueryBuilder->setArgument('path', $path);
+        $innerQueryBuilder->setArgument('directory', $directory);
+        return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+     */
+    public function withFile(string $path, File $file): Mac
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withFile');
+        $innerQueryBuilder->setArgument('path', $path);
+        $innerQueryBuilder->setArgument('file', $file);
+        return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Prepare a new machine state with an SSH command.
      */
     public function withSystemExec(array $args, ?bool $asRoot = false, ?string $cacheKey = ''): Mac

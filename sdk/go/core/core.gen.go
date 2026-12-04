@@ -16548,6 +16548,32 @@ func (r *Mac) Terminal(opts ...MacTerminalOpts) *Mac {
 	}
 }
 
+// Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+func (r *Mac) WithDirectory(path string, directory *Directory) *Mac {
+	assertNotNil("directory", directory)
+	q := r.query.Select("withDirectory")
+	q = q.Arg("path", path)
+	q = q.Arg("directory", directory)
+
+	return &Mac{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+func (r *Mac) WithFile(path string, file *File) *Mac {
+	assertNotNil("file", file)
+	q := r.query.Select("withFile")
+	q = q.Arg("path", path)
+	q = q.Arg("file", file)
+
+	return &Mac{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // MacWithSystemExecOpts contains options for Mac.WithSystemExec
 type MacWithSystemExecOpts struct {
 	AsRoot bool
