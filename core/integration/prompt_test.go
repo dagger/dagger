@@ -146,6 +146,51 @@ func (PromptSuite) TestAnswers(ctx context.Context, t *testctx.T) {
 	})
 }
 
+func (PromptSuite) TestChoice(ctx context.Context, t *testctx.T) {
+	workdir := promptWorkdir(ctx, t)
+	configHome := t.TempDir()
+
+	t.Run("by number", func(ctx context.Context, t *testctx.T) {
+		s := startPromptSession(ctx, t, workdir, configHome, `asker | pick --message="Which database?" --recommend`)
+		// The plain frontend lists the choices, numbered, the recommended
+		// one marked, and takes a typed answer.
+		s.expect(`Which database?`)
+		s.expect(`(requested by module "asker", function "Asker.pick")`)
+		s.expect(`1. Postgres`)
+		s.expect(`Relational.`)
+		s.expect(`2. SQLite (recommended)`)
+		s.expect(`3. None`)
+		s.expect(`Answer with a number from 1 to 3`)
+		s.answer("1")
+		s.finish("choice=[pg] other=[] notes=[]")
+	})
+
+	t.Run("the default is the recommended choice", func(ctx context.Context, t *testctx.T) {
+		s := startPromptSession(ctx, t, workdir, configHome, `asker | pick --message="Which database?" --recommend`)
+		s.expect(`Answer with a number from 1 to 3`)
+		s.answer("")
+		s.finish("choice=[sqlite] other=[] notes=[]")
+	})
+
+	t.Run("other, with notes", func(ctx context.Context, t *testctx.T) {
+		s := startPromptSession(ctx, t, workdir, configHome, `asker | pick --message="Which database?" --other --notes`)
+		// (Not the whole line: the terminal wraps it.)
+		s.expect(`Answer with a number from 1 to 3, or with`)
+		s.answer("MySQL")
+		s.expect(`Notes for your answer, if any`)
+		s.answer("it is what we run")
+		s.finish("choice=[] other=[MySQL] notes=[it is what we run]")
+	})
+
+	t.Run("asked once a session", func(ctx context.Context, t *testctx.T) {
+		s := startPromptSession(ctx, t, workdir, configHome, `asker | pick-twice --message="Which twice?"`)
+		s.expect(`Which twice?`)
+		s.answer("3")
+		out := s.finish("picked none twice")
+		require.Equal(t, 1, strings.Count(out, `(requested by module "asker", function "Asker.pickTwice")`), "asked once:\n%s", out)
+	})
+}
+
 func (PromptSuite) TestSessionMemory(ctx context.Context, t *testctx.T) {
 	workdir := promptWorkdir(ctx, t)
 	configHome := t.TempDir()
@@ -228,5 +273,16 @@ func (PromptSuite) TestNotInteractive(ctx context.Context, t *testctx.T) {
 	t.Run("secret", func(ctx context.Context, t *testctx.T) {
 		_, err := base.With(daggerShell(`asker | token --message="Token?" --want=x`)).Stdout(ctx)
 		requireErrOut(t, err, "prompting for a secret needs an interactive client")
+	})
+
+	t.Run("choice answers the recommended one", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerShell(`asker | pick --message="Which database?" --recommend`)).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "choice=[sqlite] other=[] notes=[]")
+	})
+
+	t.Run("choice without a recommended one", func(ctx context.Context, t *testctx.T) {
+		_, err := base.With(daggerShell(`asker | pick --message="Which database?"`)).Stdout(ctx)
+		requireErrOut(t, err, "prompting for a choice needs an interactive client, or a recommended choice to answer with")
 	})
 }

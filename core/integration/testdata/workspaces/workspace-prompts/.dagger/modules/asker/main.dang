@@ -36,6 +36,33 @@ type Asker {
   }
 
   """
+  Ask for one of a few databases, SQLite recommended if recommend, maybe
+  allowing an answer of the user's own or notes, and report the answer.
+  """
+  pick(message: String!, recommend: Boolean! = false, other: Boolean! = false, notes: Boolean! = false): String! {
+    let answer = databases(message: message, recommend: recommend).choice(allowOther: other, allowNotes: notes)
+    "choice=[" + answer.choice + "] other=[" + answer.other + "] notes=[" + answer.notes + "]"
+  }
+
+  """
+  Ask for the same choice twice: the session remembers the answer, so the
+  user is asked once.
+  """
+  pickTwice(message: String!): String! {
+    let first = databases(message: message, recommend: false).choice.choice
+    let second = databases(message: message, recommend: false).choice.choice
+    if (first == second) { "picked " + first + " twice" } else { "answers differ" }
+  }
+
+  """
+  The databases to choose from.
+  """
+  databases(message: String!, recommend: Boolean!): Prompt! {
+    let p = prompt(message: message).withChoice(id: "pg", label: "Postgres", description: "Relational.")
+    p.withChoice(id: "sqlite", label: "SQLite", description: "Embedded.", recommended: recommend).withChoice(id: "none", label: "None")
+  }
+
+  """
   Ask a yes/no question that has a default.
   """
   fallback(message: String!): Boolean! {
