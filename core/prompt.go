@@ -109,6 +109,15 @@ type PromptSelect struct {
 	Choices []PromptChoice
 	// Default names the choice preselected for the user; required.
 	Default string
+	// Recommended names the choice the asker recommends, if any, which
+	// frontends mark. It need not be Default, though it usually is.
+	Recommended string
+	// AllowOther lets the user answer with text of their own instead of a
+	// choice (PromptAnswer.Other).
+	AllowOther bool
+	// AllowNotes lets the user attach notes to their answer
+	// (PromptAnswer.Notes).
+	AllowNotes bool
 	// BoolFallback, if set, lets a client predating selections answer
 	// yes/no instead: yes picks the first choice, no the second.
 	BoolFallback *[2]string
@@ -117,6 +126,9 @@ type PromptSelect struct {
 type PromptChoice struct {
 	ID    string
 	Label string
+	// Description says what choosing it means, as plain text; may be
+	// empty.
+	Description string
 }
 
 type PromptSecret struct {
@@ -127,8 +139,14 @@ type PromptSecret struct {
 type PromptAnswer struct {
 	Boolean bool
 	Text    string
-	Choice  string
-	Secret  []byte
+	// Choice is the ID of the choice made, or empty when a selection was
+	// answered with Other.
+	Choice string
+	// Other is a selection's answer in the user's own words, if it allows
+	// one; Notes, notes the user attached to it, if it allows them.
+	Other  string
+	Notes  string
+	Secret []byte
 }
 
 // ErrPromptNotInteractive is returned (wrapped) by Server.Prompt when the
