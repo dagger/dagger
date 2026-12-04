@@ -362,7 +362,7 @@ func (udp *UserDefaultPrimitive) CallInput() (*FunctionCallArgValue, error) {
 
 func (udp *UserDefaultPrimitive) Value() (any, error) {
 	switch udp.Arg.TypeDef.Self().Kind {
-	case TypeDefKindString:
+	case TypeDefKindString, TypeDefKindEnum:
 		return udp.UserInput, nil
 	case TypeDefKindList:
 		if list, ok := jsonListElements(udp.UserInput); ok {

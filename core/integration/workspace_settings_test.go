@@ -831,6 +831,45 @@ retries = 0
 	})
 }
 
+// TestWorkspaceSettingsEnumArgument covers a setting for an enum constructor
+// argument: it names a member, as a `dagger call` flag does.
+func (WorkspaceSuite) TestWorkspaceSettingsEnumArgument(ctx context.Context, t *testctx.T) {
+	workdir := newWorkspaceSettingsWorkdir(ctx, t, `[modules.greetings]
+source = "greetings"
+main = true
+
+[modules.greetings.settings]
+style = "LOUD"
+`, workspaceSettingsModuleFixture{relDir: "greetings", name: "greetings", main: `package main
+
+type Style string
+
+const (
+	Normal Style = "NORMAL"
+	Loud   Style = "LOUD"
+)
+
+type Greetings struct {
+	Style Style
+}
+
+func New(style Style) *Greetings {
+	return &Greetings{Style: style}
+}
+
+func (m *Greetings) Hello(name string) string {
+	if m.Style == Loud {
+		return "HELLO, " + name + "!"
+	}
+	return "Hello, " + name
+}
+`})
+
+	out, err := hostDaggerOutput(ctx, t, workdir, "call", "hello", "--name", "x")
+	require.NoError(t, err)
+	require.Equal(t, "HELLO, x!", strings.TrimSpace(string(out)))
+}
+
 // TestWorkspaceSettingsRemoteWorkspace covers settings discovery against a
 // remote workspace selected with -W: local module sources must resolve from
 // the cloned workspace tree instead of requiring a host path.
