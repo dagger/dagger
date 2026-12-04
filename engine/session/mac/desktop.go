@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"regexp"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -42,6 +43,9 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		return err
 	}
 	if err := probeDesktop(ctx, g.socket); err != nil {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
 		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v", m.DesktopPort, err)
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -65,10 +69,49 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 	return waitForRelease(ctx, stream.Recv)
 }
 
-var rfbBanner = regexp.MustCompile(`^RFB [0-9]{3}\.[0-9]{3}\n$`)
+const (
+	desktopReadyTimeout = 75 * time.Second
+	desktopProbeTimeout = 5 * time.Second
+	desktopProbeDelay   = 500 * time.Millisecond
+	rfbBannerPattern    = "RFB 000.000\n"
+)
+
+var errDesktopBanner = errors.New("the configured port did not return a VNC protocol banner")
 
 func probeDesktop(ctx context.Context, socket string) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ready, cancel := context.WithTimeout(ctx, desktopReadyTimeout)
+	defer cancel()
+	// SSH can accept a forwarded connection before Screen Sharing listens.
+	for {
+		err := readDesktopBanner(ready, socket)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err == nil || !retryDesktopProbe(err) {
+			return err
+		}
+		select {
+		case <-ready.Done():
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return fmt.Errorf("waiting for Screen Sharing: %w (last probe: %w)", context.Cause(ready), err)
+		case <-time.After(desktopProbeDelay):
+		}
+	}
+}
+
+func retryDesktopProbe(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var networkErr net.Error
+	return errors.As(err, &networkErr) && networkErr.Timeout()
+}
+
+func readDesktopBanner(ctx context.Context, socket string) error {
+	ctx, cancel := context.WithTimeout(ctx, desktopProbeTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
@@ -77,12 +120,26 @@ func probeDesktop(ctx context.Context, socket string) error {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	var banner [12]byte
-	if _, err := io.ReadFull(conn, banner[:]); err != nil {
-		return fmt.Errorf("enable Screen Sharing on the Mac and check SSH forwarding: %w", err)
-	}
-	if !rfbBanner.Match(banner[:]) {
-		return errors.New("the configured port did not return a VNC protocol banner")
+	var banner [len(rfbBannerPattern)]byte
+	for read := 0; read < len(banner); {
+		n, err := io.ReadAtLeast(conn, banner[read:], 1)
+		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
+		}
+		for i := read; i < read+n; i++ {
+			expected, actual := rfbBannerPattern[i], banner[i]
+			if expected == '0' {
+				if actual < '0' || actual > '9' {
+					return errDesktopBanner
+				}
+			} else if actual != expected {
+				return errDesktopBanner
+			}
+		}
+		read += n
 	}
 	return nil
 }
