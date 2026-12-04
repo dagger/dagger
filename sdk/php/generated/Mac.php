@@ -25,18 +25,21 @@ class Mac extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * Prepare a new machine state with an SSH command.
      */
-    public function withSystemExec(array $args, ?bool $asRoot = false): Mac
+    public function withSystemExec(array $args, ?bool $asRoot = false, ?string $cacheKey = ''): Mac
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withSystemExec');
         $innerQueryBuilder->setArgument('args', $args);
         if (null !== $asRoot) {
         $innerQueryBuilder->setArgument('asRoot', $asRoot);
         }
+        if (null !== $cacheKey) {
+        $innerQueryBuilder->setArgument('cacheKey', $cacheKey);
+        }
         return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Create an empty workspace on this machine state.
+     * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
      */
     public function tenant(?bool $exclusive = false): MacTenant
     {
@@ -54,5 +57,17 @@ class Mac extends Client\AbstractObject implements Client\IdAble, Node
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('desktop');
         return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+     */
+    public function terminal(?array $cmd = []): Mac
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('terminal');
+        if (null !== $cmd) {
+        $innerQueryBuilder->setArgument('cmd', $cmd);
+        }
+        return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

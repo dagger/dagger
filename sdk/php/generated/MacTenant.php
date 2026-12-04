@@ -79,8 +79,12 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
      */
-    public function withExec(array $args, ?array $outputPaths = [], ?bool $noCache = false): MacTenant
-    {
+    public function withExec(
+        array $args,
+        ?array $outputPaths = [],
+        ?bool $noCache = false,
+        ?int $timeoutSeconds = 0,
+    ): MacTenant {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
         if (null !== $outputPaths) {
@@ -89,7 +93,40 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
         if (null !== $noCache) {
         $innerQueryBuilder->setArgument('noCache', $noCache);
         }
+        if (null !== $timeoutSeconds) {
+        $innerQueryBuilder->setArgument('timeoutSeconds', $timeoutSeconds);
+        }
         return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+     */
+    public function terminal(?array $cmd = []): MacTenant
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('terminal');
+        if (null !== $cmd) {
+        $innerQueryBuilder->setArgument('cmd', $cmd);
+        }
+        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+     */
+    public function desktop(): Service
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('desktop');
+        return new \Dagger\Service($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Release the Mac held by this exclusive tenant after its pending actions finish.
+     */
+    public function release(): bool
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('release');
+        return (bool)$this->queryLeaf($leafQueryBuilder, 'release');
     }
 
     /**
