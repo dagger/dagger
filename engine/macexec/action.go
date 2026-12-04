@@ -152,11 +152,15 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 }
 
 func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, succeeded bool) error {
-	canceled := ctx.Err() != nil
-	if canceled || (shared && !succeeded) {
+	if shared && !succeeded {
 		// Run cancels the stream on return. EOF signals clean completion only
 		// when both peers agreed to the shared-lease protocol.
 		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
 	}
 	if err := stream.CloseSend(); err != nil {
 		return err
