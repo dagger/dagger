@@ -1,0 +1,204 @@
+package macexec
+
+import (
+	"context"
+	"time"
+
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	enginetel "github.com/dagger/dagger/engine/telemetry"
+	"github.com/dagger/dagger/engine/telemetryattrs"
+	"github.com/dagger/dagger/engine/wcprof"
+	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+const instrumentation = "dagger.io/engine.macexec"
+
+type callDigestKey struct{}
+
+// WithCallDigest associates a native action with the DagQL call that runs it.
+func WithCallDigest(ctx context.Context, digest string) context.Context {
+	return context.WithValue(ctx, callDigestKey{}, digest)
+}
+
+func startMacSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	if digest, _ := ctx.Value(callDigestKey{}).(string); digest != "" {
+		opts = append(opts, trace.WithAttributes(attribute.String(telemetry.DagDigestAttr, digest)))
+	}
+	return telemetry.Tracer(ctx, instrumentation).Start(ctx, name, opts...)
+}
+
+func endMacSpan(span trace.Span, err *error) {
+	if *err != nil {
+		span.SetStatus(codes.Error, "Mac operation failed")
+	}
+	span.End()
+}
+
+func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool) {
+	span := trace.SpanFromContext(ctx)
+	if !span.IsRecording() {
+		return
+	}
+	cached := result.Status == command.CacheHitResultStatus
+	request := md.EventTimes[command.EventExecuteRemotely]
+	span.SetAttributes(
+		attribute.String("dagger.io/mac.reapi.result", result.Status.String()),
+		attribute.Bool("dagger.io/mac.reapi.cache_hit", cached),
+		attribute.Bool("dagger.io/mac.reapi.cache_bypass", skipCache),
+	)
+	emitMacPhase(ctx, "Hash Mac inputs", md.EventTimes[command.EventComputeMerkleTree],
+		attribute.Int("dagger.io/mac.input.files", md.InputFiles),
+		attribute.Int64("dagger.io/mac.input.bytes", md.TotalInputBytes),
+	)
+	emitMacPhase(ctx, "Check Mac action cache", md.EventTimes[command.EventCheckActionCache], attribute.Bool(telemetry.CachedAttr, cached && request == nil))
+	emitMacPhase(ctx, "Upload Mac inputs", md.EventTimes[command.EventUploadInputs],
+		attribute.Int64("dagger.io/mac.input.uploaded_bytes", md.RealBytesUploaded),
+	)
+	if cached {
+		// The ActionResult can describe the original worker run. Do not report
+		// its timing or resources as fresh work on this cache hit.
+		return
+	}
+	if request == nil || result.Status == command.RemoteErrorResultStatus {
+		return
+	}
+	emitMacPhase(ctx, "Queue Mac command", md.EventTimes[command.EventServerQueued])
+	emitMacPhase(ctx, "Fetch Mac worker inputs", md.EventTimes[command.EventServerWorkerInputFetch])
+	recordRemoteCommand(ctx, md, result)
+	emitMacPhase(ctx, "Upload Mac worker outputs", md.EventTimes[command.EventServerWorkerOutputUpload])
+}
+
+func emitMacPhase(ctx context.Context, name string, interval *command.TimeInterval, attrs ...attribute.KeyValue) {
+	if !validInterval(interval) {
+		return
+	}
+	_, span := startMacSpan(ctx, name, trace.WithTimestamp(interval.From), trace.WithAttributes(attrs...))
+	span.End(trace.WithTimestamp(interval.To))
+}
+
+func validInterval(interval *command.TimeInterval) bool {
+	return interval != nil && !interval.From.IsZero() && !interval.To.IsZero() && !interval.To.Before(interval.From)
+}
+
+func recordRemoteCommand(ctx context.Context, md *command.Metadata, result *command.Result) {
+	interval := md.EventTimes[command.EventServerWorkerExecution]
+	if !validInterval(interval) {
+		return
+	}
+	ctx, run := startMacSpan(ctx, "exec.run",
+		telemetry.Passthrough(), trace.WithTimestamp(interval.From),
+		trace.WithAttributes(attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExec.String())),
+	)
+	_, commandSpan := startMacSpan(ctx, "Mac command execution", trace.WithTimestamp(interval.From),
+		trace.WithAttributes(
+			attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExecPhase.String()),
+			attribute.String(telemetryattrs.WcprofWorkTypeAttr, wcprof.WorkTypeUser.String()),
+			attribute.Int("process.exit.code", result.ExitCode),
+		),
+	)
+	if !result.IsOk() {
+		run.SetStatus(codes.Error, "Mac command failed")
+		commandSpan.SetStatus(codes.Error, "Mac command failed")
+	}
+	if usage, ok := buildbarnResourceUsage(md.AuxiliaryMetadata); ok {
+		recordResourceUsage(ctx, run, usage, interval.To)
+	}
+	commandSpan.End(trace.WithTimestamp(interval.To))
+	run.End(trace.WithTimestamp(interval.To))
+}
+
+func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsage, at time.Time) {
+	sc := span.SpanContext()
+	attrs := []attribute.KeyValue{
+		attribute.String(telemetry.MetricsSpanIDAttr, sc.SpanID().String()),
+		attribute.String(telemetry.MetricsTraceIDAttr, sc.TraceID().String()),
+	}
+	if digest, _ := ctx.Value(callDigestKey{}).(string); digest != "" {
+		attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, digest))
+	}
+	set := attribute.NewSet(attrs...)
+	ctx = enginetel.WithWorkloadReadingAttributes(ctx, set)
+	ctx = enginetel.WithWorkloadReadingTime(ctx, at)
+	ctx = enginetel.WithSamplePhase(ctx, "final")
+	meter := enginetel.WorkloadReadingMeter(ctx, telemetry.Meter(ctx, instrumentation), instrumentation)
+	record := func(name, unit, desc string, value int64) {
+		gauge, err := meter.Int64Gauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
+		if err == nil {
+			gauge.Record(ctx, value, metric.WithAttributeSet(set))
+		}
+	}
+	const usagePrefix = telemetryattrs.WcprofUsageAttrPrefix + "mac_process."
+	if usage.hasUser {
+		record(telemetry.CPUStatUser, telemetry.MicrosecondUnitName, "Mac command user CPU time", usage.userUS)
+		span.SetAttributes(attribute.Int64(usagePrefix+"cpu_user_us", usage.userUS))
+	}
+	if usage.hasSystem {
+		record(telemetry.CPUStatSystem, telemetry.MicrosecondUnitName, "Mac command system CPU time", usage.systemUS)
+		span.SetAttributes(attribute.Int64(usagePrefix+"cpu_system_us", usage.systemUS))
+	}
+	if usage.hasUser && usage.hasSystem {
+		record(telemetry.CPUStatUsage, telemetry.MicrosecondUnitName, "Mac command total CPU time", usage.userUS+usage.systemUS)
+	}
+	if usage.maxRSS > 0 {
+		record(telemetry.MemoryPeakBytes, "bytes", "Mac command maximum resident set size", usage.maxRSS)
+		span.SetAttributes(attribute.Int64(usagePrefix+"mem_peak_bytes", usage.maxRSS))
+	}
+}
+
+type processUsage struct {
+	userUS, systemUS, maxRSS int64
+	hasUser, hasSystem       bool
+}
+
+// Read the three fields we use from Buildbarn's POSIXResourceUsage message.
+// https://github.com/buildbarn/bb-remote-execution/blob/48fc8b7/pkg/proto/resourceusage/resourceusage.proto
+// The runner has already converted maximum resident set size to bytes.
+func buildbarnResourceUsage(metadata []*anypb.Any) (processUsage, bool) {
+	for _, item := range metadata {
+		if item.MessageName() != "buildbarn.resourceusage.POSIXResourceUsage" {
+			continue
+		}
+		return decodeResourceUsage(item.Value)
+	}
+	return processUsage{}, false
+}
+
+func decodeResourceUsage(data []byte) (usage processUsage, ok bool) {
+	for len(data) != 0 {
+		num, typ, tag := protowire.ConsumeTag(data)
+		if tag < 0 {
+			return processUsage{}, false
+		}
+		data = data[tag:]
+		n := protowire.ConsumeFieldValue(num, typ, data)
+		if n < 0 {
+			return processUsage{}, false
+		}
+		switch {
+		case (num == 1 || num == 2) && typ == protowire.BytesType:
+			value, _ := protowire.ConsumeBytes(data)
+			var duration durationpb.Duration
+			if proto.Unmarshal(value, &duration) == nil && duration.CheckValid() == nil && duration.Seconds >= 0 && duration.Nanos >= 0 {
+				us := duration.Seconds*1_000_000 + int64(duration.Nanos)/1_000
+				if num == 1 {
+					usage.userUS, usage.hasUser = us, true
+				} else {
+					usage.systemUS, usage.hasSystem = us, true
+				}
+			}
+		case num == 3 && typ == protowire.VarintType:
+			value, _ := protowire.ConsumeVarint(data)
+			usage.maxRSS = int64(value)
+		}
+		data = data[n:]
+	}
+	return usage, usage.hasUser || usage.hasSystem || usage.maxRSS > 0
+}

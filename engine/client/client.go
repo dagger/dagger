@@ -63,6 +63,7 @@ import (
 	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/session/h2c"
+	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/session/pipe"
 	"github.com/dagger/dagger/engine/session/prompt"
 	"github.com/dagger/dagger/engine/session/store"
@@ -828,6 +829,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
 	attachables := []SessionAttachable{
+		mac.NewProvider(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID),
 		SocketProvider{EnableHostNetworkAccess: true, Providers: providers},
 		secretprovider.NewSecretProvider(),
 		registryProvider,
@@ -918,7 +920,12 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 // cancelled command still needs them to persist workspace locks and finish
 // other cleanup; Close stops them after the engine acknowledges shutdown.
 func (c *Client) runSessionAttachables() {
-	c.eg.Go(func() error {
+	c.eg.Go(func() (rerr error) {
+		for _, attachable := range c.sessionSrv.Attachables {
+			if provider, ok := attachable.(*mac.Provider); ok {
+				defer func() { rerr = errors.Join(rerr, provider.Close()) }()
+			}
+		}
 		ctx, cancel, err := c.withClientCloseCancel(c.internalCtx)
 		if err != nil {
 			return err
@@ -1224,6 +1231,9 @@ func (c *Client) CloseWithContext(ctx context.Context) (rerr error) {
 			return nil
 		})
 		for _, attachable := range c.sessionSrv.Attachables {
+			if _, ok := attachable.(*mac.Provider); ok {
+				continue // Closed by runSessionAttachables on shutdown or session loss.
+			}
 			closeable, ok := attachable.(io.Closer)
 			if !ok {
 				continue
