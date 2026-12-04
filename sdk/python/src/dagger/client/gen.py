@@ -14550,6 +14550,28 @@ class Mac(Type):
         _ctx = self._select("terminal", _args)
         return Mac(_ctx)
 
+    def with_directory(self, path: str, directory: Directory) -> Self:
+        """Copy a Dagger directory into the guest filesystem. Relative paths
+        start in the login user's home directory.
+        """
+        _args = [
+            Arg("path", path),
+            Arg("directory", directory),
+        ]
+        _ctx = self._select("withDirectory", _args)
+        return Mac(_ctx)
+
+    def with_file(self, path: str, file: File) -> Self:
+        """Copy a Dagger file into the guest filesystem. Relative paths start in
+        the login user's home directory.
+        """
+        _args = [
+            Arg("path", path),
+            Arg("file", file),
+        ]
+        _ctx = self._select("withFile", _args)
+        return Mac(_ctx)
+
     def with_system_exec(
         self,
         args: list[str],

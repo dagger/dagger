@@ -17172,6 +17172,30 @@ export class Mac extends BaseClient {
   }
 
   /**
+   * Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+   */
+  withDirectory = (path: string, directory: Directory): Mac => {
+
+    const ctx = this._ctx.select(
+      "withDirectory",
+      { path, directory },
+    )
+    return new Mac(ctx)
+  }
+
+  /**
+   * Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+   */
+  withFile = (path: string, file: File): Mac => {
+
+    const ctx = this._ctx.select(
+      "withFile",
+      { path, file },
+    )
+    return new Mac(ctx)
+  }
+
+  /**
    * Prepare a new machine state with an SSH command.
    * @param opts.cacheKey Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
    */

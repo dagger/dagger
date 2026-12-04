@@ -5809,6 +5809,16 @@ type Mac implements Node {
   """A unique identifier for this Mac."""
   id: ID!
 
+  """
+  Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+  """
+  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): Mac!
+
+  """
+  Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+  """
+  withFile(path: String!, file: ID! @expectedType(name: "File")): Mac!
+
   """Prepare a new machine state with an SSH command."""
   withSystemExec(
     args: [String!]!
