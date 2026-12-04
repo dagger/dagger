@@ -62,38 +62,60 @@ func MacClient(ctx context.Context) (mac.Client, error) {
 
 // ResolveMacState resolves the caller's provider and prepares the required state.
 func ResolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, error) {
-	client, lease, _, err := resolveMacState(ctx, m)
-	return client, lease, err
+	state, err := resolveMacState(ctx, m)
+	return state.client, state.lease, err
 }
 
-func resolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, *mac.Environment, error) {
+type resolvedMacState struct {
+	client      mac.Client
+	lease       *mac.LeaseRequest
+	environment *mac.Environment
+	persistent  bool
+}
+
+func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, _ error) {
 	c, err := MacClient(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return state, err
 	}
 	env, err := c.Resolve(ctx, &m.Requirements)
 	if err != nil {
-		return nil, nil, nil, err
+		return state, err
 	}
 	if env.GetId() == "" {
-		return nil, nil, nil, errors.New("Mac provider returned an empty environment ID")
+		return state, errors.New("Mac provider returned an empty environment ID")
 	}
-	r := &mac.LeaseRequest{Environment: env.Id}
+	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env}
 	if !env.Snapshot {
-		r.Replay = m.System
-		return c, r, env, nil
+		state.lease.Replay = m.System
+		return state, nil
 	}
-	for _, cmd := range m.System {
-		state, err := c.Prepare(ctx, &mac.Preparation{Environment: env.Id, Parent: r.State, Command: cmd})
+	err = state.prepare(ctx, m.System)
+	if isUnavailableMacSnapshot(err) {
+		// A parent snapshot can disappear after resolving a preceding step.
+		err = state.prepare(ctx, m.System)
+	}
+	return state, err
+}
+
+func (s *resolvedMacState) prepare(ctx context.Context, commands []*mac.Command) error {
+	s.lease.State, s.persistent = "", false
+	for _, cmd := range commands {
+		state, err := s.client.Prepare(ctx, &mac.Preparation{Environment: s.environment.Id, Parent: s.lease.State, Command: cmd})
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		if state.GetId() == "" {
-			return nil, nil, nil, errors.New("Mac provider returned an empty state ID")
+			return errors.New("Mac provider returned an empty state ID")
 		}
-		r.State = state.Id
+		s.lease.State, s.persistent = state.Id, state.Persistent
 	}
-	return c, r, env, nil
+	return nil
+}
+
+func isUnavailableMacSnapshot(err error) bool {
+	code := status.Code(err)
+	return code == codes.NotFound || code == codes.FailedPrecondition
 }
 
 func (m *Mac) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -124,6 +146,7 @@ func (*MacTenant) TypeDescription() string {
 type MacActionSpec struct {
 	Action      macexec.Action
 	Environment string
+	State       string `json:",omitempty"`
 	Workspace   string
 	Persist     bool
 }
@@ -173,18 +196,34 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 		}
 		values[lazy.Spec.SecretNames[i]] = string(value)
 	}
-	action := lazy.Spec.Action
-	client, lease, env, err := resolveMacState(ctx, lazy.Machine.Self())
+	state, err := resolveMacState(ctx, lazy.Machine.Self())
 	if err != nil {
 		return err
 	}
-	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && lease.State == "" && len(lease.Replay) == 0 {
+	err = lazy.runResolvedAction(ctx, dir, state, values)
+	var acquireErr *macexec.AcquireError
+	if state.lease.State == "" || !errors.As(err, &acquireErr) || !isUnavailableMacSnapshot(acquireErr) {
+		return err
+	}
+	// Recheck state and compute a new action key when a snapshot disappears
+	// between preparation and acquisition.
+	state, err = resolveMacState(ctx, lazy.Machine.Self())
+	if err != nil {
+		return err
+	}
+	return lazy.runResolvedAction(ctx, dir, state, values)
+}
+
+func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Directory, state resolvedMacState, values map[string]string) error {
+	action := lazy.Spec.Action
+	lease := state.lease
+	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && len(lease.Replay) == 0 {
 		private, err := macInputIsPrivate(ctx, lazy.Parent)
 		if err != nil {
 			return err
 		}
 		if !private {
-			return dir.cachedMacAction(ctx, lazy.Parent, action, env)
+			return dir.cachedMacAction(ctx, lazy.Parent, action, state)
 		}
 	}
 
@@ -192,24 +231,7 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 	lease.Exclusive = lazy.Spec.Exclusive
 	lease.Affinity = lazy.Spec.Affinity
 	lease.Secrets = values
-	err = dir.RunMacAction(ctx, lazy.Parent, client, lease, action)
-	var acquireErr *macexec.AcquireError
-	if lease.State == "" || !errors.As(err, &acquireErr) {
-		return err
-	}
-	code := status.Code(acquireErr)
-	if code != codes.NotFound && code != codes.FailedPrecondition {
-		return err
-	}
-	// A snapshot can disappear or become unusable between preparation and acquisition.
-	client, lease, err = ResolveMacState(ctx, lazy.Machine.Self())
-	if err != nil {
-		return err
-	}
-	lease.Exclusive = lazy.Spec.Exclusive
-	lease.Affinity = lazy.Spec.Affinity
-	lease.Secrets = values
-	return dir.RunMacAction(ctx, lazy.Parent, client, lease, action)
+	return dir.RunMacAction(ctx, lazy.Parent, state.client, lease, action)
 }
 
 // ReleaseMacTenant ends an exclusive allocation and prevents fresh operations
@@ -254,13 +276,16 @@ func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a
 	return nil
 }
 
-func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, env *mac.Environment) error {
+func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state resolvedMacState) error {
 	packed, err := packMacWorkspace(ctx, input)
 	if err != nil {
 		return err
 	}
 	defer packed.Close()
-	result, err := selectMacAction(ctx, input, packed, MacActionSpec{Action: action, Environment: env.Id, Workspace: packed.Digest, Persist: env.Revision != ""})
+	result, err := selectMacAction(ctx, input, packed, MacActionSpec{
+		Action: action, Environment: state.environment.Id, State: state.lease.State,
+		Workspace: packed.Digest, Persist: state.environment.Revision != "",
+	})
 	if err != nil {
 		return err
 	}
@@ -302,7 +327,7 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Direct
 		return nil, err
 	}
 	dir := NewMacDirectory(request.workspace, nil)
-	if err := dir.runPackedMacAction(ctx, request.packed, client, &mac.LeaseRequest{Environment: spec.Environment}, spec.Action); err != nil {
+	if err := dir.runPackedMacAction(ctx, request.packed, client, &mac.LeaseRequest{Environment: spec.Environment, State: spec.State}, spec.Action); err != nil {
 		return nil, err
 	}
 	return dir, nil
