@@ -63,6 +63,9 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		cancel()
 		<-serveDone
 	}()
+	if handler := p.desktopCredentials; handler != nil {
+		handler(p.readDesktopCredentials(g))
+	}
 	localPort := uint32(listener.Addr().(*net.TCPAddr).Port)
 	if err := send(ctx, func() error { return stream.Send(&DesktopResponse{Port: localPort, Id: g.id}) }); err != nil {
 		return err

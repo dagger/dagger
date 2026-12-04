@@ -132,6 +132,8 @@ type Params struct {
 
 	WithTerminal terminal.WithTerminalFunc
 
+	DesktopCredentials mac.DesktopCredentialsHandler
+
 	AllowedLLMModules []string
 
 	PromptHandler prompt.PromptHandler
@@ -787,7 +789,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	}
 
 	attachables := []SessionAttachable{
-		mac.NewProvider(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID),
+		mac.NewProvider(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID).WithDesktopCredentials(c.Params.DesktopCredentials),
 		// sockets
 		SocketProvider{EnableHostNetworkAccess: true},
 		// secrets

@@ -223,6 +223,7 @@ func init() {
 		sessionAliasCmd,
 		scriptCmd,
 		mcpCmd,
+		newMacCommand(),
 	)
 
 	rootCmd.PersistentFlags().StringVar(&cloudOrgFlag, "org", "", "Dagger Cloud org name for Cloud-scoped commands")

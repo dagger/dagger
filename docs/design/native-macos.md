@@ -366,6 +366,10 @@ The local provider uses public upstream macOS images. Dagger maintains a small m
 
 Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and guest preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Compatible ordinary tenants share one running VM. Exclusive leases retain their own machine. The SSH pool continues to serve existing Macs independently.
 
+During preparation, give each guest its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. Enable Apple Screen Sharing with registered-user authentication. Keep the generated password in the allocation's private directory on the CLI host until the allocation is removed. A registered SSH Mac keeps its operator-selected account.
+
+On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed guest or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
+
 Stop a Dagger-managed shared guest when its last active operation releases it. By default, the idle grace period is zero. A host user can set `[mac].idleGracePeriod` to keep a guest warm between operations while a participating CLI session is open. Reuse during that interval cancels shutdown. The last participating session to close releases the guest immediately. A request that reaches the host VM limit can reclaim an idle guest before its deadline. An active operation, open terminal, desktop service, or exclusive lease keeps its guest. Retain the cached base image on disk after stopping a guest.
 
 If a CLI process dies during an operation, another participating client detects the abandoned operation and drains the guest after the other users finish. If every participating CLI process dies, the next local allocation recovers the abandoned guest from the provider's ownership records.
@@ -459,6 +463,8 @@ Engine <-> session <-> CLI <-> SSH jump host <-> guest Mac
 ```
 
 The CLI can forward the Cua control socket to a remote host. Use separate guest SSH connections and reverse tunnels for authorized Engine services. Prefer direct authenticated data connections when available, particularly for large artifacts.
+
+The default local Cua guest can resolve public DNS names and make outbound HTTPS connections. Its gateway blocks access to private networks. A registered SSH Mac uses its existing network policy. The explicit Lume `gateway` mode is a restricted network for workloads that receive their inputs through Dagger.
 
 Control access does not establish worker data access. NAT does not establish egress isolation. Test both directions through remote hosts and restrictive networks.
 
