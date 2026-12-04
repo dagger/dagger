@@ -350,11 +350,42 @@ func (pool lumeSharedPool) collect(ctx context.Context, reclaimIdle bool) (lumeS
 	return lumeSharedVM{}, nil
 }
 
+// Fence failed work before making remote cleanup calls. The operation lock
+// remains held until cleanup completes so active work can finish safely.
+func (r *lumeSharedRef) fence(ctx context.Context) error {
+	return r.update(ctx, func(_ context.Context, vm lumeSharedVM) error {
+		return r.pool.drain(vm)
+	})
+}
+
+func (pool lumeSharedPool) drain(vm lumeSharedVM) error {
+	if vm.Draining {
+		return nil
+	}
+	vm.Draining = true
+	return pool.write(vm)
+}
+
 func (r *lumeSharedRef) release(ctx context.Context, clean bool) (rerr error) {
+	defer func() { rerr = errors.Join(rerr, r.lock.Close()) }()
+	return r.update(ctx, func(ctx context.Context, vm lumeSharedVM) error {
+		if !clean {
+			if err := r.pool.drain(vm); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(r.path); err != nil {
+			return err
+		}
+		_, err := r.pool.collect(ctx, false)
+		return err
+	})
+}
+
+func (r *lumeSharedRef) update(ctx context.Context, update func(context.Context, lumeSharedVM) error) (rerr error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	lock := r.pool.lock()
-	defer func() { rerr = errors.Join(rerr, r.lock.Close()) }()
 	if err := lockSnapshot(ctx, lock, false); err != nil {
 		return err
 	}
@@ -366,15 +397,5 @@ func (r *lumeSharedRef) release(ctx context.Context, clean bool) (rerr error) {
 	if err != nil {
 		return err
 	}
-	if !clean && !vm.Draining {
-		vm.Draining = true
-		if err := r.pool.write(vm); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(r.path); err != nil {
-		return err
-	}
-	_, err = r.pool.collect(ctx, false)
-	return err
+	return update(ctx, vm)
 }
