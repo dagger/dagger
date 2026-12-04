@@ -234,7 +234,7 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 	if len(a.Outputs) > 0 {
 		digest, ok := ec.Metadata.OutputFileDigests[outputArchive]
 		if !ok {
-			return errors.New("Mac worker did not return the output archive")
+			return errors.New("worker did not return the Mac output archive")
 		}
 		f, err := os.CreateTemp(dest, "mac-output-*.tar")
 		if err != nil {
