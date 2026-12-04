@@ -1087,6 +1087,9 @@ func resolveProgressFrontend() error {
 }
 
 func Main() {
+	// Before anything can start a child or reach an engine: the token lets
+	// whoever holds it register commands the terminal runs later.
+	resumeToken = takeResumeToken(os.Getenv, os.Unsetenv)
 	runSSHAskpass()
 	installRootGlobalFlags()
 	if err := validateFlagCapabilities(rootCmd, os.Args[1:]); err != nil {

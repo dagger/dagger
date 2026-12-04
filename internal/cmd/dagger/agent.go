@@ -142,6 +142,11 @@ Use /help for everyday commands and advanced options.`,
 					agent:    agentFocus,
 					backfill: agentBackfill,
 				}
+				// Tell a terminal that supports it (OSC 7577) how to bring
+				// the session back after it restarts.
+				reporter := newResumeReporter(ctx, Frontend, resumeToken, func(ctx context.Context, traceID string) bool {
+					return resumeServable(ctx, source, traceID, cloudTraceConfigured)
+				})
 				return startInteractivePromptModeWithResume(ctx, dag, llmID, interactivePromptModeOpts{
 					restore:              restore,
 					initialAgent:         initialAgent,
@@ -151,6 +156,10 @@ Use /help for everyday commands and advanced options.`,
 							resumeTrace.Store(&traceID)
 						}
 					},
+					resumable: func(traceID string) {
+						reporter.resumable(ctx, traceID)
+					},
+					exited: reporter.exited,
 				})
 			},
 		)

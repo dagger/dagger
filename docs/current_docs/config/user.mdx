@@ -118,3 +118,9 @@ The `DAGGER_TUI_PROGRAM_STATUS` environment variable selects whether to report:
 | `off` | Never report |
 
 Only the interactive terminal UI reports, never `--progress=plain` or other non-interactive output. Inside tmux or GNU screen, the terminal's answer to the question cannot reach Dagger, so `auto` does not report there: set `DAGGER_TUI_PROGRAM_STATUS=on` to report through the multiplexer's passthrough (with tmux, `allow-passthrough` must be on).
+
+## Resuming agent sessions after a terminal restart
+
+Terminals that support the [program resume protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577) set `OSC7577_TOKEN` in the environment of the programs they start. In such a terminal, `dagger agent` tells the terminal how to bring its session back if the terminal restarts: `dagger agent --resume=<trace-id>`, in the directory the session ran in. It reports as soon as the session can be resumed, from the engine's archive or from Dagger Cloud, and withdraws the report when you leave the session yourself, with Ctrl+D, `exit` or `/exit`. A session that ends because its terminal closed keeps it, since that is when the terminal needs it.
+
+Dagger removes `OSC7577_TOKEN` from its environment as it starts, so the engine, the commands it runs and agents never see it. It does not report inside tmux or GNU screen, nor when an engine is selected for the run alone (`--engine`, `DAGGER_ENGINE` or `_EXPERIMENTAL_DAGGER_RUNNER_HOST`) without Dagger Cloud to resume from, since the resumed command could reach another engine.
