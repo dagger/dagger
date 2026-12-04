@@ -97,6 +97,12 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			),
 	}.Install(srv)
 
+	servicePorts := func(declaredDoc string) dagql.Field[*core.Service] {
+		return dagql.NodeFunc("ports", s.ports).
+			WithInput(dagql.PerCallInput).
+			Doc(`Retrieves the list of ports provided by the service.`).
+			Args(dagql.Arg("declared").Doc(declaredDoc).View(AfterVersion("v1.0.0-0")))
+	}
 	dagql.Fields[*core.Service]{
 		Syncer[*core.Service]().
 			Doc(`Forces evaluation of the pipeline in the engine.`),
@@ -110,10 +116,8 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("hostname").Doc(`The hostname to use.`),
 			),
 
-		dagql.NodeFunc("ports", s.ports).
-			WithInput(dagql.PerCallInput).
-			Doc(`Retrieves the list of ports provided by the service.`).
-			Args(dagql.Arg("declared").Doc("Return ports declared before startup.").View(AfterVersion("v1.0.0-0"))),
+		servicePorts("Return only container ports declared before startup. Other service types return an empty list.").View(BeforeVersion(macAPIViewVersion)),
+		servicePorts("Return ports declared before startup.").View(AfterVersion(macAPIViewVersion)),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
 			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").

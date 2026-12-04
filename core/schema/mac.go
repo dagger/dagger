@@ -20,10 +20,15 @@ import (
 
 type macSchema struct{}
 
+const macAPIViewVersion = "v1.0.0-beta.32"
+
 func (s macSchema) Install(srv *dagql.Server) {
+	view := AfterVersion(macAPIViewVersion)
+	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(view))
+	srv.InstallObject(dagql.NewClass[*core.MacTenant](srv).View(view))
 	dagql.Fields[*core.Query]{
 		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider"),
-		dagql.Func("mac", s.machine).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
+		dagql.Func("mac", s.machine).View(view).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
 		dagql.Func("withSystemExec", s.systemExec).Doc("Prepare a new machine state with an SSH command."),
