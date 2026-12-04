@@ -147,7 +147,7 @@ func (LLMSuite) TestOnlyMCPTools(ctx context.Context, t *testctx.T) {
 		}
 	}
 	require.NoError(t, c.Do(ctx, &dagger.Request{
-		Query: `query($model: String!, $service: ServiceID!, $prompt: String!) {
+		Query: `query($model: String!, $service: ID!, $prompt: String!) {
 			llm(model: $model) {
 				withMcpServer(name: "counter", service: $service) {
 					withOnlyMcpTools { withPrompt(prompt: $prompt) { tools loop { transcript } } }
