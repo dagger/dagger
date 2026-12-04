@@ -109,6 +109,7 @@ type MacTenant struct {
 	Workspace  dagql.ObjectResult[*Directory]
 	LastAction dagql.ObjectResult[*Directory]
 	Exclusive  bool
+	Affinity   string
 	Workdir    string
 	Env        map[string]string
 	Secrets    map[string]dagql.ObjectResult[*Secret]
@@ -129,6 +130,7 @@ type MacActionSpec struct {
 type MacWorkspaceSpec struct {
 	Action      macexec.Action
 	Exclusive   bool
+	Affinity    string
 	Nonce       string
 	SecretNames []string
 }
@@ -187,6 +189,7 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 
 	action.SkipCache = true
 	lease.Exclusive = lazy.Spec.Exclusive
+	lease.Affinity = lazy.Spec.Affinity
 	lease.Secrets = values
 	err = dir.RunMacAction(ctx, lazy.Parent, client, lease, action)
 	var acquireErr *macexec.AcquireError
@@ -203,8 +206,29 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 		return err
 	}
 	lease.Exclusive = lazy.Spec.Exclusive
+	lease.Affinity = lazy.Spec.Affinity
 	lease.Secrets = values
 	return dir.RunMacAction(ctx, lazy.Parent, client, lease, action)
+}
+
+// ReleaseMacTenant ends an exclusive allocation and prevents fresh operations
+// from reopening it. A release on a tenant action chain evaluates that chain.
+func ReleaseMacTenant(ctx context.Context, t *MacTenant) error {
+	if !t.Exclusive || t.Affinity == "" {
+		return errors.New("only an exclusive Mac tenant has a lease to release")
+	}
+	client, err := MacClient(ctx)
+	if err != nil {
+		return err
+	}
+	var evaluationErr error
+	if t.LastAction.Self() != nil {
+		_, evaluationErr = t.LastAction.Self().Snapshot.GetOrEval(ctx, t.LastAction.Result)
+	}
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+	defer cancel()
+	_, releaseErr := client.ReleaseAffinity(releaseCtx, &mac.AffinityRequest{Affinity: t.Affinity})
+	return errors.Join(evaluationErr, releaseErr)
 }
 
 type macActionInputKey struct{}
@@ -327,7 +351,7 @@ func (dir *Directory) RunMacAction(ctx context.Context, src dagql.ObjectResult[*
 // BindMacSession scopes the deferred result and its dependents to the session
 // that constructed it. An enclosing module cache hit cannot reuse private Mac
 // results from another session, even if its recipe matches.
-func BindMacSession(ctx context.Context, res dagql.ObjectResult[*Directory], private bool) (dagql.ObjectResult[*Directory], error) {
+func BindMacSession[T dagql.Typed](ctx context.Context, res dagql.ObjectResult[T], private bool) (dagql.ObjectResult[T], error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return res, err
@@ -344,6 +368,10 @@ func BindMacSession(ctx context.Context, res dagql.ObjectResult[*Directory], pri
 		return res, err
 	}
 	return res.WithSessionResourceHandle(ctx, handle)
+}
+
+func BindMacTenantSession(ctx context.Context, res dagql.ObjectResult[*MacTenant]) (dagql.ObjectResult[*MacTenant], error) {
+	return BindMacSession(ctx, res, true)
 }
 
 func macWorkspaceHandle(sessionID string) dagql.SessionResourceHandle {
