@@ -1673,6 +1673,40 @@ impl Artifacts {
             })
             .collect())
     }
+    /// Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
+    pub async fn as_macs(&self) -> Result<Vec<Mac>, DaggerError> {
+        let query = self.selection.select("asMacs");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| Mac {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("Mac"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
+    pub async fn as_mac_tenants(&self) -> Result<Vec<MacTenant>, DaggerError> {
+        let query = self.selection.select("asMacTenants");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| MacTenant {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("MacTenant"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
     /// Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
     pub async fn as_services(&self) -> Result<Vec<Service>, DaggerError> {
         let query = self.selection.select("asServices");

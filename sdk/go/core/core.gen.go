@@ -1944,6 +1944,72 @@ func (r *Artifacts) AsGenerators(ctx context.Context) ([]Generator, error) {
 	return convert(response), nil
 }
 
+// Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
+func (r *Artifacts) AsMacTenants(ctx context.Context) ([]MacTenant, error) {
+	q := r.query.Select("asMacTenants")
+
+	q = q.Select("id")
+
+	type asMacTenants struct {
+		Id ID
+	}
+
+	convert := func(fields []asMacTenants) []MacTenant {
+		out := []MacTenant{}
+
+		for i := range fields {
+			val := MacTenant{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "MacTenant")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []asMacTenants
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
+func (r *Artifacts) AsMacs(ctx context.Context) ([]Mac, error) {
+	q := r.query.Select("asMacs")
+
+	q = q.Select("id")
+
+	type asMacs struct {
+		Id ID
+	}
+
+	convert := func(fields []asMacs) []Mac {
+		out := []Mac{}
+
+		for i := range fields {
+			val := Mac{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "Mac")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []asMacs
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
 // Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
 func (r *Artifacts) AsServices(ctx context.Context) ([]Service, error) {
 	q := r.query.Select("asServices")
