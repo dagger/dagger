@@ -62,7 +62,7 @@ func (pool sharedMacPool) bootCua(ctx context.Context, m machine) (sharedMacVM, 
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cuaCleanupTimeout)
 		defer cancel()
-		_, cleanupErr := pool.collect(cleanup, false)
+		_, cleanupErr := pool.collect(cleanup, false, nil)
 		return vm, errors.Join(err, cleanupErr)
 	}
 	g.cuaSSH.close()

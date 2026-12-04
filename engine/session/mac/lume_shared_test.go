@@ -324,6 +324,15 @@ esac
 	return root
 }
 
+func setSharedMacIdleGrace(t *testing.T, root string, grace time.Duration) {
+	t.Helper()
+	path := filepath.Join(root, "machines.toml")
+	config, err := os.ReadFile(path)
+	require.NoError(t, err)
+	config = fmt.Appendf(config, "\n[mac]\nidleGracePeriod = %q\n", grace.String())
+	require.NoError(t, os.WriteFile(path, config, 0600))
+}
+
 func TestLumeSharesVMWithIndependentClients(t *testing.T) {
 	root := mockSharedLumeTools(t, "test-shared-lume")
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -361,15 +370,15 @@ func TestLumeSharesVMWithIndependentClients(t *testing.T) {
 	require.FileExists(t, filepath.Join(root, a.VM+".vm"))
 	second.request(t, sharedLumeRequest{Operation: "stop", Name: "second"})
 	require.NoFileExists(t, b.Socket)
-	require.FileExists(t, filepath.Join(root, a.VM+".vm"))
+	require.NoFileExists(t, filepath.Join(root, a.VM+".vm"))
 
 	c := first.request(t, sharedLumeRequest{Operation: "start", Name: "next"})
-	require.Equal(t, a.VM, c.VM)
+	require.NotEqual(t, a.VM, c.VM)
 	require.NotEqual(t, a.Dir, c.Dir)
 	require.NotEqual(t, b.Dir, c.Dir)
 	first.request(t, sharedLumeRequest{Operation: "stop", Name: "next"})
 	first.request(t, sharedLumeRequest{Operation: "close"})
-	require.FileExists(t, filepath.Join(root, a.VM+".vm"))
+	require.NoFileExists(t, filepath.Join(root, c.VM+".vm"))
 	second.request(t, sharedLumeRequest{Operation: "close"})
 	require.NoFileExists(t, filepath.Join(root, a.VM+".vm"))
 
@@ -387,8 +396,35 @@ func TestLumeSharesVMWithIndependentClients(t *testing.T) {
 	}
 	lume, err := os.ReadFile(filepath.Join(root, "lume.log"))
 	require.NoError(t, err)
-	require.Equal(t, 3, strings.Count(string(lume), "clone "))
-	require.Equal(t, 3, strings.Count(string(lume), "delete "))
+	require.Equal(t, 4, strings.Count(string(lume), "clone "))
+	require.Equal(t, 4, strings.Count(string(lume), "delete "))
+}
+
+func TestLumeSharedVMExpiresAfterIdleGrace(t *testing.T) {
+	root := mockSharedLumeTools(t, "test-shared-lume")
+	setSharedMacIdleGrace(t, root, time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	first := newSharedLumeClient(t, ctx)
+	second := newSharedLumeClient(t, ctx)
+	old := first.request(t, sharedLumeRequest{Operation: "start", Name: "first"})
+	first.request(t, sharedLumeRequest{Operation: "stop", Name: "first"})
+	path := filepath.Join(root, old.VM+".vm")
+	require.FileExists(t, path)
+	active := second.request(t, sharedLumeRequest{Operation: "start", Name: "second"})
+	require.Equal(t, old.VM, active.VM)
+	require.Never(t, func() bool {
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}, 1200*time.Millisecond, 25*time.Millisecond, "the previous idle deadline must not stop an active VM")
+	second.request(t, sharedLumeRequest{Operation: "stop", Name: "second"})
+	second.request(t, sharedLumeRequest{Operation: "close"})
+	require.FileExists(t, path, "the first provider still watches the VM")
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, 25*time.Millisecond, "the idle VM must stop without another acquisition")
+	first.request(t, sharedLumeRequest{Operation: "close"})
 }
 
 func TestLumeSharedVMDrainsAfterAbandonedOperation(t *testing.T) {
@@ -415,6 +451,27 @@ func TestLumeSharedVMDrainsAfterAbandonedOperation(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(root, next.VM+".vm"))
 }
 
+func TestLumeSharedVMReapsLastAbandonedOperation(t *testing.T) {
+	root := mockSharedLumeTools(t, "test-shared-lume")
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	first := newSharedLumeClient(t, ctx)
+	second := newSharedLumeClient(t, ctx)
+	a := first.request(t, sharedLumeRequest{Operation: "start", Name: "abandoned"})
+	b := second.request(t, sharedLumeRequest{Operation: "start", Name: "survivor"})
+	require.Equal(t, a.VM, b.VM)
+	second.request(t, sharedLumeRequest{Operation: "stop", Name: "survivor"})
+	path := filepath.Join(root, a.VM+".vm")
+	require.FileExists(t, path)
+	require.NoError(t, first.cmd.Process.Kill())
+	require.Error(t, first.cmd.Wait())
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, 25*time.Millisecond, "the remaining provider must reap the abandoned VM")
+	second.request(t, sharedLumeRequest{Operation: "close"})
+}
+
 func TestLumeDoesNotShareAcrossClientsWithoutOptIn(t *testing.T) {
 	mockSharedLumeTools(t, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -434,6 +491,7 @@ func TestLumeDoesNotShareAcrossClientsWithoutOptIn(t *testing.T) {
 
 func TestLumeDedicatedBootReclaimsIdleSharedVM(t *testing.T) {
 	root := mockSharedLumeTools(t, "test-shared-lume")
+	setSharedMacIdleGrace(t, root, time.Minute)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "limit-one"), nil, 0600))
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
