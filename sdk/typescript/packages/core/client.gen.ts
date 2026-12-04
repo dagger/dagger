@@ -3344,16 +3344,43 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
   }
 }
 export type MacTenantOpts = {
+  /**
+   * Keep one Mac for this tenant's actions, terminal, and desktop.
+   */
   exclusive?: boolean
+}
+
+export type MacTerminalOpts = {
+  /**
+   * Run these arguments instead of the default macOS shell.
+   */
+  cmd?: string[]
 }
 
 export type MacWithSystemExecOpts = {
   asRoot?: boolean
+
+  /**
+   * Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
+   */
+  cacheKey?: string
+}
+
+export type MacTenantTerminalOpts = {
+  /**
+   * Run these arguments instead of the default macOS shell.
+   */
+  cmd?: string[]
 }
 
 export type MacTenantWithExecOpts = {
   outputPaths?: string[]
   noCache?: boolean
+
+  /**
+   * Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+   */
+  timeoutSeconds?: number
 }
 
 export type ModuleServeOpts = {
@@ -17119,7 +17146,8 @@ export class Mac extends BaseClient {
   }
 
   /**
-   * Create an empty workspace on this machine state.
+   * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+   * @param opts.exclusive Keep one Mac for this tenant's actions, terminal, and desktop.
    */
   tenant = (opts?: MacTenantOpts): MacTenant => {
 
@@ -17131,7 +17159,21 @@ export class Mac extends BaseClient {
   }
 
   /**
+   * Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+   * @param opts.cmd Run these arguments instead of the default macOS shell.
+   */
+  terminal = (opts?: MacTerminalOpts): Mac => {
+
+    const ctx = this._ctx.select(
+      "terminal",
+      { ...opts },
+    )
+    return new Mac(ctx)
+  }
+
+  /**
    * Prepare a new machine state with an SSH command.
+   * @param opts.cacheKey Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
    */
   withSystemExec = (args: string[], opts?: MacWithSystemExecOpts): Mac => {
 
@@ -17157,6 +17199,7 @@ export class Mac extends BaseClient {
  */
 export class MacTenant extends BaseClient {
   private readonly _id?: ID | undefined = undefined
+  private readonly _release?: boolean | undefined = undefined
   private readonly _stdout?: string | undefined = undefined
 
   /**
@@ -17165,11 +17208,13 @@ export class MacTenant extends BaseClient {
    constructor(
     ctx?: Context,
      _id?: ID,
+     _release?: boolean,
      _stdout?: string,
    ) {
      super(ctx)
 
      this._id = _id
+     this._release = _release
      this._stdout = _stdout
    }
 
@@ -17189,6 +17234,17 @@ export class MacTenant extends BaseClient {
 
     
     return response
+  }
+
+  /**
+   * Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+   */
+  desktop = (): Service => {
+
+    const ctx = this._ctx.select(
+      "desktop",
+    )
+    return new Service(ctx)
   }
 
   /**
@@ -17216,6 +17272,24 @@ export class MacTenant extends BaseClient {
   }
 
   /**
+   * Release the Mac held by this exclusive tenant after its pending actions finish.
+   */
+  release = async (): Promise<boolean> => {
+    if (this._release) {
+      return this._release
+    }
+
+    const ctx = this._ctx.select(
+      "release",
+    )
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
    * Return standard output from the last action.
    */
   stdout = async (): Promise<string> => {
@@ -17231,6 +17305,19 @@ export class MacTenant extends BaseClient {
 
     
     return response
+  }
+
+  /**
+   * Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+   * @param opts.cmd Run these arguments instead of the default macOS shell.
+   */
+  terminal = (opts?: MacTenantTerminalOpts): MacTenant => {
+
+    const ctx = this._ctx.select(
+      "terminal",
+      { ...opts },
+    )
+    return new MacTenant(ctx)
   }
 
   /**
@@ -17259,6 +17346,7 @@ export class MacTenant extends BaseClient {
 
   /**
    * Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+   * @param opts.timeoutSeconds Maximum command duration in seconds. Zero uses the default of 1800 seconds.
    */
   withExec = (args: string[], opts?: MacTenantWithExecOpts): MacTenant => {
 

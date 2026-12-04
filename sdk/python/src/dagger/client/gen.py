@@ -14521,23 +14521,56 @@ class Mac(Type):
         return await _ctx.execute(str)
 
     def tenant(self, *, exclusive: bool | None = False) -> "MacTenant":
-        """Create an empty workspace on this machine state."""
+        """Create an empty workspace on this machine state. An exclusive tenant
+        keeps its machine until release or session end.
+
+        Parameters
+        ----------
+        exclusive:
+            Keep one Mac for this tenant's actions, terminal, and desktop.
+        """
         _args = [
             Arg("exclusive", exclusive, False),
         ]
         _ctx = self._select("tenant", _args)
         return MacTenant(_ctx)
 
+    def terminal(self, *, cmd: list[str] | None = None) -> Self:
+        """Open a native terminal on a temporary Mac. Return this Mac when the
+        terminal exits.
+
+        Parameters
+        ----------
+        cmd:
+            Run these arguments instead of the default macOS shell.
+        """
+        _args = [
+            Arg("cmd", [] if cmd is None else cmd, []),
+        ]
+        _ctx = self._select("terminal", _args)
+        return Mac(_ctx)
+
     def with_system_exec(
         self,
         args: list[str],
         *,
         as_root: bool | None = False,
+        cache_key: str | None = "",
     ) -> Self:
-        """Prepare a new machine state with an SSH command."""
+        """Prepare a new machine state with an SSH command.
+
+        Parameters
+        ----------
+        args:
+        as_root:
+        cache_key:
+            Identify pinned external inputs for reusing the prepared state
+            across sessions. An empty key keeps it local to the session.
+        """
         _args = [
             Arg("args", args),
             Arg("asRoot", as_root, False),
+            Arg("cacheKey", cache_key, ""),
         ]
         _ctx = self._select("withSystemExec", _args)
         return Mac(_ctx)
@@ -14553,6 +14586,14 @@ class Mac(Type):
 @typecheck
 class MacTenant(Type):
     """A native macOS workspace with declared inputs and outputs."""
+
+    def desktop(self) -> "Service":
+        """Expose the desktop of this exclusive tenant as a VNC service on TCP
+        port 5900.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("desktop", _args)
+        return Service(_ctx)
 
     def directory(self, path: str) -> Directory:
         """Return a Dagger directory from the workspace."""
@@ -14598,6 +14639,26 @@ class MacTenant(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    async def release(self) -> bool:
+        """Release the Mac held by this exclusive tenant after its pending
+        actions finish.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("release", _args)
+        return await _ctx.execute(bool)
+
     async def stdout(self) -> str:
         """Return standard output from the last action.
 
@@ -14618,6 +14679,21 @@ class MacTenant(Type):
         _args: list[Arg] = []
         _ctx = self._select("stdout", _args)
         return await _ctx.execute(str)
+
+    def terminal(self, *, cmd: list[str] | None = None) -> Self:
+        """Open a native terminal in a copy of the current workspace. Discard
+        changes to the copy on exit. Secret variables are excluded.
+
+        Parameters
+        ----------
+        cmd:
+            Run these arguments instead of the default macOS shell.
+        """
+        _args = [
+            Arg("cmd", [] if cmd is None else cmd, []),
+        ]
+        _ctx = self._select("terminal", _args)
+        return MacTenant(_ctx)
 
     def with_directory(self, path: str, directory: Directory) -> Self:
         """Copy a Dagger directory into the workspace."""
@@ -14643,14 +14719,25 @@ class MacTenant(Type):
         *,
         output_paths: list[str] | None = None,
         no_cache: bool | None = False,
+        timeout_seconds: int | None = 0,
     ) -> Self:
         """Run a native command and replace the declared paths with its outputs.
         Paths are relative to the working directory.
+
+        Parameters
+        ----------
+        args:
+        output_paths:
+        no_cache:
+        timeout_seconds:
+            Maximum command duration in seconds. Zero uses the default of 1800
+            seconds.
         """
         _args = [
             Arg("args", args),
             Arg("outputPaths", [] if output_paths is None else output_paths, []),
             Arg("noCache", no_cache, False),
+            Arg("timeoutSeconds", timeout_seconds, 0),
         ]
         _ctx = self._select("withExec", _args)
         return MacTenant(_ctx)
