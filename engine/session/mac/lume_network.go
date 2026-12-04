@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Lume can attach the VM's virtual NIC to a private user-mode network.
@@ -127,13 +132,28 @@ func (g *guest) runLume(ctx context.Context) error {
 	default:
 		return fmt.Errorf("unknown Lume network %q", g.config.Network)
 	}
-	if _, err := run(ctx, nil, "lume", args...); err != nil {
+	if output, err := run(ctx, nil, "lume", args...); err != nil {
+		if failure := lumeRunFailure(output); failure != nil {
+			return failure
+		}
 		return err
 	}
+	var bootLog string
+	if home, err := os.UserHomeDir(); err == nil {
+		// Lume names the detached log after the unique VM allocated by this call.
+		bootLog = filepath.Join(home, "Library", "Logs", "lume", g.vm+".log")
+	}
+	return g.waitForLumeSSH(ctx, bootLog)
+}
+
+func (g *guest) waitForLumeSSH(ctx context.Context, bootLog string) error {
 	wait, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	var last error
 	for wait.Err() == nil {
+		if err := lumeBootFailure(bootLog); err != nil {
+			return err
+		}
 		if g.gateway == nil {
 			raw, err := run(wait, nil, "lume", "get", g.vm, "--format", "json")
 			var details []struct {
@@ -154,4 +174,36 @@ func (g *guest) runLume(ctx context.Context) error {
 		}
 	}
 	return fmt.Errorf("wait for guest SSH: %w", errors.Join(wait.Err(), last))
+}
+
+func lumeBootFailure(bootLog string) error {
+	info, err := os.Lstat(bootLog)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil
+	}
+	file, err := os.Open(bootLog)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	// Inspect only the end of this allocation's boot log. Other log errors can
+	// describe recoverable initialization issues, so match the final failure.
+	buffer := make([]byte, min(info.Size(), 16*1024))
+	n, err := file.ReadAt(buffer, info.Size()-int64(len(buffer)))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	return lumeRunFailure(string(buffer[:n]))
+}
+
+func lumeRunFailure(output string) error {
+	if strings.Contains(output, "The maximum supported number of active virtual machines has been reached") {
+		return status.Error(codes.ResourceExhausted, "the macOS host reached its limit for active virtual machines")
+	}
+	for line := range strings.SplitSeq(output, "\n") {
+		if _, message, ok := strings.Cut(line, "ERROR: Failed to run VM error="); ok {
+			return fmt.Errorf("boot Lume Mac: %s", message)
+		}
+	}
+	return nil
 }
