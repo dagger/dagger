@@ -29,6 +29,18 @@ import (
 type Mac struct {
 	Requirements mac.Requirements
 	System       []*mac.Command
+	SystemCopies []MacSystemCopy
+}
+
+// MacSystemCopy is the overlay of consecutive copies to the same guest root.
+type MacSystemCopy struct {
+	AfterCommands int
+	Home          bool
+	Overlay       dagql.ObjectResult[*Directory]
+}
+
+func (m *Mac) HasSystemChanges() bool {
+	return len(m.System) > 0 || len(m.SystemCopies) > 0
 }
 
 func (*Mac) Type() *ast.Type         { return &ast.Type{NamedType: "Mac", NonNull: true} }
@@ -67,7 +79,10 @@ func macClientForMethod(ctx context.Context, method string) (mac.Client, error) 
 // ResolveMacState resolves the caller's provider and prepares the required state.
 func ResolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, error) {
 	state, err := resolveMacState(ctx, m)
-	return state.client, state.lease, err
+	if err == nil {
+		err = state.stageCopies(ctx)
+	}
+	return state.client, state.lease, errors.Join(err, state.closeCopies())
 }
 
 type resolvedMacState struct {
@@ -75,9 +90,15 @@ type resolvedMacState struct {
 	lease       *mac.LeaseRequest
 	environment *mac.Environment
 	persistent  bool
+	copies      []packedMacSystemCopy
 }
 
-func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, _ error) {
+func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr error) {
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, state.closeCopies())
+		}
+	}()
 	c, err := MacClient(ctx)
 	if err != nil {
 		return state, err
@@ -90,14 +111,21 @@ func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, _ err
 		return state, errors.New("Mac provider returned an empty environment ID")
 	}
 	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env}
-	if !env.Snapshot {
-		state.lease.Replay = m.System
+	commands, err := m.packSystemCommands(ctx, &state)
+	if err != nil {
+		return state, err
+	}
+	if !env.Snapshot || (len(m.System) == 0 && len(m.SystemCopies) > 0) {
+		state.lease.Replay = commands
 		return state, nil
 	}
-	err = state.prepare(ctx, m.System)
+	if err := state.stageCopies(ctx); err != nil {
+		return state, err
+	}
+	err = state.prepare(ctx, commands)
 	if isUnavailableMacSnapshot(err) {
 		// A parent snapshot can disappear after resolving a preceding step.
-		err = state.prepare(ctx, m.System)
+		err = state.prepare(ctx, commands)
 	}
 	return state, err
 }
@@ -122,15 +150,6 @@ func isUnavailableMacSnapshot(err error) bool {
 	return code == codes.NotFound || code == codes.FailedPrecondition
 }
 
-func (m *Mac) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
-	return encodePersistedObjectPayload(m)
-}
-
-func (*Mac) DecodePersistedObject(_ context.Context, _ *dagql.PersistDecodeContext, raw json.RawMessage) (dagql.Typed, error) {
-	var m Mac
-	return &m, json.Unmarshal(raw, &m)
-}
-
 type MacTenant struct {
 	Machine    dagql.ObjectResult[*Mac]
 	Workspace  dagql.ObjectResult[*Directory]
@@ -150,7 +169,8 @@ func (*MacTenant) TypeDescription() string {
 type MacActionSpec struct {
 	Action      macexec.Action
 	Environment string
-	State       string `json:",omitempty"`
+	State       string             `json:",omitempty"`
+	CopyReplay  []macCopyReplayKey `json:",omitempty"`
 	Workspace   string
 	Persist     bool
 }
@@ -211,7 +231,7 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 	if err != nil {
 		return err
 	}
-	err = lazy.runResolvedAction(ctx, dir, state, values)
+	err = lazy.runResolvedAction(ctx, dir, &state, values)
 	var acquireErr *macexec.AcquireError
 	if state.lease.State == "" || !errors.As(err, &acquireErr) || !isUnavailableMacSnapshot(acquireErr) {
 		return err
@@ -222,24 +242,37 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 	if err != nil {
 		return err
 	}
-	return lazy.runResolvedAction(ctx, dir, state, values)
+	return lazy.runResolvedAction(ctx, dir, &state, values)
 }
 
-func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Directory, state resolvedMacState, values map[string]string) error {
+func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Directory, state *resolvedMacState, values map[string]string) (rerr error) {
+	defer func() { rerr = errors.Join(rerr, state.closeCopies()) }()
 	action := lazy.Spec.Action
 	lease := state.lease
-	if len(lazy.Machine.Self().System) > 0 && !state.persistent {
+	machine := lazy.Machine.Self()
+	// Copy recipes already receive the private workspace handle when selected.
+	if len(machine.System) > 0 && !state.persistent {
 		if err := dir.requirePrivateMacWorkspace(ctx); err != nil {
 			return err
 		}
 	}
-	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && len(lease.Replay) == 0 {
+	copyOnlyReplay := len(lease.Replay) > 0 && len(machine.System) == 0 && state.environment.GetRevision() != ""
+	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && (len(lease.Replay) == 0 || copyOnlyReplay) {
 		private, err := macInputIsPrivate(ctx, lazy.Parent)
 		if err != nil {
 			return err
 		}
+		for _, group := range machine.SystemCopies {
+			if private {
+				break
+			}
+			private, err = macInputIsPrivate(ctx, group.Overlay)
+			if err != nil {
+				return err
+			}
+		}
 		if !private {
-			if err := observeResolvedMacBase(ctx, lazy.Machine.Self(), state); err != nil {
+			if err := observeResolvedMacBase(ctx, machine, *state); err != nil {
 				return err
 			}
 			return dir.cachedMacAction(ctx, lazy.Parent, action, state)
@@ -247,6 +280,9 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 	}
 
 	if err := ObservePrivateMac(ctx); err != nil {
+		return err
+	}
+	if err := state.stageCopies(ctx); err != nil {
 		return err
 	}
 	action.SkipCache = true
@@ -281,6 +317,7 @@ type macActionInputKey struct{}
 type macActionInput struct {
 	workspace dagql.ObjectResult[*Directory]
 	packed    *macexec.WorkspaceInput
+	state     *resolvedMacState
 	spec      string
 }
 
@@ -291,22 +328,43 @@ type MacActionArgs struct {
 // ValidateMacActionInput runs before a cache lookup. A caller cannot replay an
 // action solely from an environment ID and workspace digest.
 func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a MacActionArgs, _ *dagql.CallRequest) error {
-	request, ok := ctx.Value(macActionInputKey{}).(macActionInput)
-	if !ok || request.spec != a.Spec {
-		return errors.New("cached Mac action requires a materialized workspace")
-	}
-	return nil
+	_, _, err := cachedMacActionInput(ctx, a)
+	return err
 }
 
-func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state resolvedMacState) error {
+func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActionInput, spec MacActionSpec, _ error) {
+	request, ok := ctx.Value(macActionInputKey{}).(macActionInput)
+	if !ok || request.spec != a.Spec || request.state == nil || request.state.lease == nil {
+		return request, spec, errors.New("cached Mac action requires a materialized workspace")
+	}
+	if err := json.Unmarshal([]byte(a.Spec), &spec); err != nil {
+		return request, spec, err
+	}
+	lease := request.state.lease
+	keys, err := macCopyReplayKeys(lease.Replay)
+	if err != nil {
+		return request, spec, err
+	}
+	if spec.Environment != lease.Environment || spec.State != lease.State || !slices.Equal(spec.CopyReplay, keys) ||
+		lease.Exclusive || lease.Affinity != "" || len(lease.Secrets) > 0 {
+		return request, spec, errors.New("cached Mac action requires a matching shareable lease")
+	}
+	return request, spec, nil
+}
+
+func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state *resolvedMacState) error {
+	replay, err := macCopyReplayKeys(state.lease.Replay)
+	if err != nil {
+		return err
+	}
 	packed, err := packMacWorkspace(ctx, input)
 	if err != nil {
 		return err
 	}
 	defer packed.Close()
-	result, err := selectMacAction(ctx, input, packed, MacActionSpec{
+	result, err := selectMacAction(ctx, input, packed, state, MacActionSpec{
 		Action: action, Environment: state.environment.Id, State: state.lease.State,
-		Workspace: packed.Digest, Persist: state.environment.Revision != "",
+		CopyReplay: replay, Workspace: packed.Digest, Persist: state.environment.Revision != "",
 	})
 	if err != nil {
 		return err
@@ -314,14 +372,14 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 	return dir.copyMacSnapshot(ctx, result)
 }
 
-func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], packed *macexec.WorkspaceInput, spec MacActionSpec) (result dagql.ObjectResult[*Directory], _ error) {
+func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], packed *macexec.WorkspaceInput, state *resolvedMacState, spec MacActionSpec) (result dagql.ObjectResult[*Directory], _ error) {
 	config, err := json.Marshal(spec)
 	if err != nil {
 		return result, err
 	}
 	// The packed workspace is a live input on a cache miss. The call key
 	// and persisted result depend on its content, without the client's graph.
-	request := macActionInput{workspace: input, packed: packed, spec: string(config)}
+	request := macActionInput{workspace: input, packed: packed, state: state, spec: string(config)}
 	ctx = context.WithValue(ctx, macActionInputKey{}, request)
 	srv := dagql.CurrentDagqlServer(ctx)
 	err = srv.Select(ctx, srv.Root(), &result, dagql.Selector{Field: "__macAction", Args: []dagql.NamedInput{{Name: "spec", Value: dagql.String(config)}}})
@@ -330,12 +388,8 @@ func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], 
 
 // RunCachedMacAction executes a cache miss for a verified workspace digest.
 func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Directory, error) {
-	request, ok := ctx.Value(macActionInputKey{}).(macActionInput)
-	if !ok || request.spec != a.Spec {
-		return nil, errors.New("cached Mac action requires a materialized workspace")
-	}
-	var spec MacActionSpec
-	if err := json.Unmarshal([]byte(a.Spec), &spec); err != nil {
+	request, spec, err := cachedMacActionInput(ctx, a)
+	if err != nil {
 		return nil, err
 	}
 	if request.packed == nil || request.packed.Digest != spec.Workspace {
@@ -344,12 +398,16 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Direct
 	if !spec.Persist {
 		dagql.DeclinePersistence(ctx)
 	}
-	client, err := MacClient(ctx)
-	if err != nil {
+	if err := request.state.stageCopies(ctx); err != nil {
 		return nil, err
 	}
+	if len(spec.CopyReplay) > 0 {
+		// The Engine key covers the replay steps. The worker's key covers only
+		// the base environment and workspace, so do not use its action cache.
+		spec.Action.SkipCache = true
+	}
 	dir := NewMacDirectory(request.workspace, nil)
-	if err := dir.runPackedMacAction(ctx, request.packed, client, &mac.LeaseRequest{Environment: spec.Environment, State: spec.State}, spec.Action); err != nil {
+	if err := dir.runPackedMacAction(ctx, request.packed, request.state.client, request.state.lease, spec.Action); err != nil {
 		return nil, err
 	}
 	return dir, nil

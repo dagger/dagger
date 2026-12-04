@@ -469,6 +469,11 @@ var persistedContainerVisitor = persistedPayloadVisitorFunc(func(v dagql.Persist
 })
 
 var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServicePayload, w *persistedRefWalker) error {
+	if p.MacDesktop != nil {
+		if err := p.MacDesktop.visit(w.at("macDesktop")); err != nil {
+			return err
+		}
+	}
 	if err := w.child("containerResultID", &p.ContainerResultID); err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/macexec"
+	"github.com/dagger/dagger/engine/session/mac"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
@@ -128,7 +130,11 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 		return dir
 	}
 	selectAction := func(ctx context.Context, dir dagql.ObjectResult[*Directory], spec MacActionSpec) uint64 {
-		output, err := selectMacAction(ctx, dir, nil, spec)
+		lease := &mac.LeaseRequest{Environment: spec.Environment, State: spec.State}
+		for _, key := range spec.CopyReplay {
+			lease.Replay = append(lease.Replay, &mac.Command{FileDigest: key.Digest, FileHome: key.Home})
+		}
+		output, err := selectMacAction(ctx, dir, nil, &resolvedMacState{lease: lease}, spec)
 		require.NoError(t, err)
 		id, err := output.ID()
 		require.NoError(t, err)
@@ -168,15 +174,46 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.Equal(t, prepared, selectAction(second, secondInput, changed))
 	changed.State = "prepared-rebuilt"
 	require.NotEqual(t, prepared, selectAction(second, secondInput, changed))
-	require.EqualValues(t, 5, runs.Load())
+	changed = spec
+	firstFile := macCopyReplayKey{Digest: strings.Repeat("a", 64), Home: true}
+	secondFile := macCopyReplayKey{Digest: strings.Repeat("b", 64)}
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	copied := selectAction(first, firstInput, changed)
+	require.NotEqual(t, output, copied)
+	require.Equal(t, copied, selectAction(second, secondInput, changed))
+	changed.CopyReplay = []macCopyReplayKey{secondFile, firstFile}
+	require.NotEqual(t, copied, selectAction(second, secondInput, changed))
+	firstFile.Home = false
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	require.NotEqual(t, copied, selectAction(second, secondInput, changed))
+	require.EqualValues(t, 8, runs.Load())
 
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
 	require.NoError(t, cache.Close(base))
 	base, _, srv = open()
 	third := client(base, "third")
-	require.Equal(t, output, selectAction(third, workspace(third, srv), spec))
-	require.EqualValues(t, 5, runs.Load())
+	thirdInput := workspace(third, srv)
+	require.Equal(t, output, selectAction(third, thirdInput, spec))
+	firstFile.Home = true
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	require.Equal(t, copied, selectAction(third, thirdInput, changed))
+	require.EqualValues(t, 8, runs.Load())
+}
+
+func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, cmd := range []*mac.Command{
+		nil,
+		{Args: []string{"true"}},
+		{FileDigest: digest, Args: []string{"true"}},
+		{FileDigest: digest, Root: true},
+		{FileDigest: digest, CacheKey: "other-input"},
+		{FileDigest: "not-a-digest"},
+	} {
+		_, err := macCopyReplayKeys([]*mac.Command{cmd})
+		require.ErrorContains(t, err, "requires filesystem-only replay")
+	}
 }
 
 func TestMacFallbackScopesExistingWorkspaceDescendants(t *testing.T) {
