@@ -129,6 +129,44 @@ func TestPromptBroker(t *testing.T) {
 	require.Empty(t, req.PersistentKey)
 }
 
+func testChoicePrompt() *core.PromptRequest {
+	return &core.PromptRequest{
+		Kind:    "prompt",
+		Message: "Which database?",
+		Select: &core.PromptSelect{
+			Choices: []core.PromptChoice{
+				{ID: "pg", Label: "Postgres\x1b[2J", Description: "Relational.\nBattle-tested\u202e"},
+				{ID: "sqlite", Label: "SQLite", Description: "Embedded."},
+			},
+			Default:     "sqlite",
+			Recommended: "sqlite",
+			AllowOther:  true,
+			AllowNotes:  true,
+		},
+	}
+}
+
+func TestPromptBrokerChoice(t *testing.T) {
+	questions := &askPromptServer{answer: func(*prompt.AskRequest) (*prompt.AskResponse, error) {
+		return prompt.NewChoiceAnswer("", "MySQL", "it is what we run"), nil
+	}}
+	s := newApprovalTestSession(t, func(srv *grpc.Server) { prompt.RegisterPromptServer(srv, questions) })
+	answer, err := s.srv.Prompt(s.ctx(s.owner), testChoicePrompt())
+	require.NoError(t, err)
+	require.Equal(t, &core.PromptAnswer{Other: "MySQL", Notes: "it is what we run"}, answer)
+	require.Len(t, questions.asked(), 1)
+	require.Equal(t, &prompt.AskSelect{
+		Choices: []*prompt.SelectChoice{
+			{Id: "pg", Label: `Postgres\x1b[2J`, Description: "Relational.\nBattle-tested\\u202e"},
+			{Id: "sqlite", Label: "SQLite", Description: "Embedded."},
+		},
+		DefaultChoice: "sqlite",
+		Recommended:   "sqlite",
+		AllowOther:    true,
+		AllowNotes:    true,
+	}, questions.asked()[0].GetSelect(), "labels and descriptions are literal text; descriptions keep their lines")
+}
+
 func TestPromptBrokerAnswers(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -154,6 +192,24 @@ func TestPromptBrokerAnswers(t *testing.T) {
 			req:  &core.PromptRequest{Message: "token?", Secret: &core.PromptSecret{}},
 			resp: &prompt.AskResponse{Answer: &prompt.AskResponse_Secret{Secret: []byte("s3cr3t")}},
 			want: &core.PromptAnswer{Secret: []byte("s3cr3t")},
+		},
+		{
+			name: "choice with notes",
+			req:  testChoicePrompt(),
+			resp: prompt.NewChoiceAnswer("pg", "", "small"),
+			want: &core.PromptAnswer{Choice: "pg", Notes: "small"},
+		},
+		{
+			name:   "other where not allowed",
+			req:    testSelectPrompt(),
+			resp:   prompt.NewChoiceAnswer("", "D", ""),
+			errMsg: "does not match",
+		},
+		{
+			name:   "notes where not allowed",
+			req:    testSelectPrompt(),
+			resp:   prompt.NewChoiceAnswer("a", "", "hm"),
+			errMsg: "does not match",
 		},
 		{
 			name:   "a choice not offered",
@@ -189,6 +245,9 @@ func TestPromptBrokerInvalid(t *testing.T) {
 		{Message: "two things", Boolean: &core.PromptBoolean{}, Text: &core.PromptText{}},
 		{Boolean: &core.PromptBoolean{}},
 		{Message: "no default", Select: &core.PromptSelect{Choices: []core.PromptChoice{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}}},
+		{Message: "recommends no choice", Select: &core.PromptSelect{Choices: []core.PromptChoice{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}, Default: "a", Recommended: "c"}},
+		{Message: "one choice", Select: &core.PromptSelect{Choices: []core.PromptChoice{{ID: "a", Label: "A"}}, Default: "a"}},
+		{Message: "same IDs", Select: &core.PromptSelect{Choices: []core.PromptChoice{{ID: "a", Label: "A"}, {ID: "a", Label: "B"}}, Default: "a"}},
 	} {
 		_, err := s.srv.Prompt(s.ctx(s.owner), req)
 		require.Error(t, err)
@@ -244,6 +303,19 @@ func TestPromptBrokerLegacyClient(t *testing.T) {
 		require.Equal(t, "b", answer.Choice)
 		require.Len(t, legacy.selects, 1)
 		require.Equal(t, "c", legacy.selects[0].DefaultChoice)
+	})
+	t.Run("choice", func(t *testing.T) {
+		legacy := &legacyPromptServer{choice: "pg"}
+		s, ctx := setup(t, legacy)
+		answer, err := s.srv.Prompt(ctx, testChoicePrompt())
+		require.NoError(t, err)
+		require.Equal(t, &core.PromptAnswer{Choice: "pg"}, answer)
+		require.Len(t, legacy.selects, 1)
+		require.Equal(t, []*prompt.SelectChoice{
+			{Id: "pg", Label: `Postgres\x1b[2J - Relational. Battle-tested\u202e`},
+			{Id: "sqlite", Label: "SQLite (recommended) - Embedded."},
+		}, legacy.selects[0].Choices, "descriptions fold into the labels")
+		require.Equal(t, "sqlite", legacy.selects[0].DefaultChoice)
 	})
 	t.Run("select as yes/no", func(t *testing.T) {
 		for _, yes := range []bool{true, false} {
