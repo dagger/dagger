@@ -1,0 +1,50 @@
+syntax = "proto3";
+package dagger.mac;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+service Machines {
+  rpc Resolve(Requirements) returns (Environment);
+  rpc Prepare(Preparation) returns (State);
+  // The stream owns one lease. After the ready response, closing its send
+  // side requests release. The final status reports cleanup.
+  rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
+  rpc Connect(stream Bytes) returns (stream Bytes);
+  // Desktop holds an exclusive lease until the client closes its send side.
+  rpc Desktop(stream DesktopRequest) returns (stream DesktopResponse);
+}
+
+message Requirements {
+  string arch = 1;
+  string flavor = 2;
+  string macos_version = 3;
+  string xcode_version = 4;
+}
+message Environment {
+  string id = 1;
+  bool snapshot = 2;
+  string arch = 3;
+  string macos_build = 4;
+  string xcode_build = 5;
+  string revision = 6;
+}
+message Command { repeated string args = 1; bool root = 2; }
+message Preparation { string environment = 1; string parent = 2; Command command = 3; }
+message State { string id = 1; }
+message LeaseRequest {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+  bool exclusive = 4;
+  map<string, string> secrets = 5;
+}
+message LeaseResponse { string id = 1; }
+message Bytes { bytes data = 1; bool eof = 2; }
+message DesktopRequest {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+}
+message DesktopResponse {
+  uint32 port = 1;
+  string id = 2;
+}

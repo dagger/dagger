@@ -1,0 +1,88 @@
+package mac
+
+import (
+	"context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const instrumentationLibrary = "dagger.io/engine.session.mac"
+
+type tracingMachinesClient struct {
+	MachinesClient
+}
+
+// NewTracingMachinesClient carries the Engine operation's trace to the client
+// attachable. Session attachables do not have a gRPC tracing interceptor.
+func NewTracingMachinesClient(conn *grpc.ClientConn) MachinesClient {
+	return tracingMachinesClient{MachinesClient: NewMachinesClient(conn)}
+}
+
+func (c tracingMachinesClient) Resolve(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error) {
+	return c.MachinesClient.Resolve(injectTrace(ctx), in, opts...)
+}
+
+func (c tracingMachinesClient) Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error) {
+	return c.MachinesClient.Prepare(injectTrace(ctx), in, opts...)
+}
+
+func (c tracingMachinesClient) Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error) {
+	return c.MachinesClient.Lease(injectTrace(ctx), opts...)
+}
+
+func (c tracingMachinesClient) Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error) {
+	return c.MachinesClient.Desktop(injectTrace(ctx), opts...)
+}
+
+func injectTrace(ctx context.Context) context.Context {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	if len(carrier) == 0 {
+		return ctx
+	}
+	md, _ := metadata.FromOutgoingContext(ctx)
+	if md == nil {
+		md = metadata.MD{}
+	}
+	for key, value := range carrier {
+		md.Set(key, value)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
+}
+
+func (p *Provider) startRPC(ctx context.Context, name string) (context.Context, trace.Span) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	carrier := propagation.MapCarrier{}
+	propagator := propagation.TraceContext{}
+	for _, field := range propagator.Fields() {
+		if vals := md.Get(field); len(vals) == 1 {
+			carrier.Set(field, vals[0])
+		}
+	}
+	return p.tracer.Start(propagator.Extract(ctx, carrier), name, trace.WithSpanKind(trace.SpanKindServer))
+}
+
+func startSpan(ctx context.Context, name string) (context.Context, trace.Span) {
+	return trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary).Start(ctx, name)
+}
+
+// Report the status without including errors that can contain guest output.
+func endSpan(span trace.Span, err *error) {
+	if *err != nil {
+		span.SetStatus(codes.Error, status.Code(*err).String())
+	}
+	span.End()
+}
+
+func machineAttributes(m machine) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String("dagger.mac.provider", m.Provider),
+		attribute.String("dagger.mac.arch", m.Arch),
+	}
+}
