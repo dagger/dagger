@@ -71,6 +71,40 @@ defmodule Dagger.Mac do
   end
 
   @doc """
+  Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
+  """
+  @spec with_directory(t(), String.t(), Dagger.Directory.t()) :: Dagger.Mac.t()
+  def with_directory(%__MODULE__{} = mac, path, directory) do
+    query_builder =
+      mac.query_builder
+      |> QB.select("withDirectory")
+      |> QB.put_arg("path", path)
+      |> QB.put_arg("directory", Dagger.ID.id!(directory))
+
+    %Dagger.Mac{
+      query_builder: query_builder,
+      client: mac.client
+    }
+  end
+
+  @doc """
+  Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+  """
+  @spec with_file(t(), String.t(), Dagger.File.t()) :: Dagger.Mac.t()
+  def with_file(%__MODULE__{} = mac, path, file) do
+    query_builder =
+      mac.query_builder
+      |> QB.select("withFile")
+      |> QB.put_arg("path", path)
+      |> QB.put_arg("file", Dagger.ID.id!(file))
+
+    %Dagger.Mac{
+      query_builder: query_builder,
+      client: mac.client
+    }
+  end
+
+  @doc """
   Prepare a new machine state with an SSH command.
   """
   @spec with_system_exec(t(), [String.t()], [
