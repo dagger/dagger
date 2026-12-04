@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/sdk"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	dagqlintrospection "github.com/dagger/dagger/dagql/introspection"
@@ -2324,6 +2325,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	}
 
 	var src dagql.ObjectResult[*core.ModuleSource]
+	var settings []dagql.NamedInput
 	if kind == core.ModuleSourceKindGit {
 		sel := gitClientModuleSourceSelector(args.Address, args.RefPin)
 		caller, callerErr := self.Server.ModuleParent(ctx)
@@ -2365,6 +2367,13 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}
+		ws, err := self.Server.CurrentWorkspace(ctx)
+		if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
+			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
+		}
+		if settings, err = workspaceSettingsFor(ctx, ws, caller.Self().Source.Value.Self(), src.Self()); err != nil {
+			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
+		}
 	} else if !errors.Is(err, core.ErrNoCurrentModule) {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	} else {
@@ -2381,13 +2390,71 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		}); err != nil {
 			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 		}
+		if settings, err = workspaceSettingsFor(ctx, ws.Self(), nil, src.Self()); err != nil {
+			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
+		}
 	}
 
 	var mod dagql.ObjectResult[*core.Module]
-	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"}); err != nil {
+	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule", Args: settings}); err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	}
 	return void, self.ServeModule(ctx, mod, false, false)
+}
+
+// workspaceSettingsFor returns the asModule args that apply the settings of
+// the [modules.<name>] entry of ws whose source is src, as the CLI applies
+// them. The entry is matched by path, never by name: a module picks its own
+// name. A module caller gets them only when ws's scope at its host path
+// declares src as a client, since only then are its calls keyed on ws's
+// config (see core.ModuleFunction.declaredClientsDigest). The key prefers a
+// workspace bound into the context; this gate reads the session's. A nil
+// caller is a client that is not a module.
+func workspaceSettingsFor(ctx context.Context, ws *core.Workspace, caller, src *core.ModuleSource) ([]dagql.NamedInput, error) {
+	if ws == nil || ws.HostPath() == "" || ws.ConfigFile == "" {
+		return nil, nil
+	}
+	var srcPath string
+	switch src.Kind {
+	case core.ModuleSourceKindLocal:
+		srcPath = src.AsString()
+	case core.ModuleSourceKindDir:
+		if src.DirSrc.OriginHostPath == "" {
+			return nil, nil
+		}
+		srcPath = filepath.Join(src.DirSrc.OriginHostPath, src.SourceRootSubpath)
+	default:
+		return nil, nil
+	}
+	if caller != nil {
+		callerPath, _ := filepath.Rel(ws.HostPath(), caller.AsString())
+		target, _ := filepath.Rel(ws.HostPath(), srcPath)
+		if caller.Kind != core.ModuleSourceKindLocal || !slices.Contains(ws.ModuleClients(filepath.ToSlash(callerPath)), filepath.ToSlash(target)) {
+			return nil, nil
+		}
+	}
+	cfg, err := workspaceEffectiveConfig(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	configDir := filepath.Dir(cleanWorkspaceRelPath(ws.ConfigFile))
+	var matches []workspace.ModuleEntry
+	for _, entry := range cfg.Modules {
+		if !workspace.IsLocalRef(entry.Source, entry.Pin) {
+			continue
+		}
+		entryPath := workspace.ResolveModuleEntrySource(configDir, entry.Source)
+		if !filepath.IsAbs(entryPath) {
+			entryPath = filepath.Join(ws.HostPath(), entryPath)
+		}
+		if entryPath == srcPath {
+			matches = append(matches, entry)
+		}
+	}
+	if len(matches) != 1 {
+		return nil, nil
+	}
+	return BuildLegacyAsModuleArgs("", false, "", "", matches[0].Settings, cfg.DefaultsFromDotEnv, nil)
 }
 
 // gitClientModuleSourceSelector selects the module source that a generated
