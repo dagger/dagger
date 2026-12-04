@@ -99,3 +99,22 @@ Inside tmux, notifications pass through to the outer terminal only if tmux allow
 set -g allow-passthrough on  # tmux 3.3 or later
 set -g focus-events on
 ```
+
+## Agent status in the terminal
+
+Terminals that support the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), such as Rex, can show what each agent of a terminal UI session is doing: working, waiting for you, done or failed. Dagger reports its agents as `app=dagger`, the way Claude Code reports its own as `app=claude-code`:
+
+- The session itself, as the terminal's main record: its first agent's state, or waiting for you whenever an approval, a prompt or a form is pending. Its title is the session title.
+- Every other agent, such as a staff worker, as a record of its own, nested under the agent that started it.
+
+An agent is reported as `working` while it runs a turn, `blocked` while it waits for an approval (`kind=permission`) or another answer (`kind=question`, or `kind=auth` for a password or token prompt), `done` once its turn finishes and `error` if it fails. When the session ends, its records are cleared.
+
+The `DAGGER_TUI_PROGRAM_STATUS` environment variable selects whether to report:
+
+| Value | Program status |
+|---|---|
+| `auto` (default) | Ask the terminal whether it supports the protocol, and report only if it does |
+| `on` | Report without asking |
+| `off` | Never report |
+
+Only the interactive terminal UI reports, never `--progress=plain` or other non-interactive output. Inside tmux or GNU screen, the terminal's answer to the question cannot reach Dagger, so `auto` does not report there: set `DAGGER_TUI_PROGRAM_STATUS=on` to report through the multiplexer's passthrough (with tmux, `allow-passthrough` must be on).
