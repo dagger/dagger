@@ -86,6 +86,31 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Describe a Mac. Acquire capacity when a tenant action is evaluated.
+     */
+    public function mac(
+        ?string $arch = '',
+        ?string $flavor = '',
+        ?string $macOSVersion = '',
+        ?string $xcodeVersion = '',
+    ): Mac {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('mac');
+        if (null !== $arch) {
+        $innerQueryBuilder->setArgument('arch', $arch);
+        }
+        if (null !== $flavor) {
+        $innerQueryBuilder->setArgument('flavor', $flavor);
+        }
+        if (null !== $macOSVersion) {
+        $innerQueryBuilder->setArgument('macOSVersion', $macOSVersion);
+        }
+        if (null !== $xcodeVersion) {
+        $innerQueryBuilder->setArgument('xcodeVersion', $xcodeVersion);
+        }
+        return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Creates a file with the specified contents.
      */
     public function file(string $name, string $contents, ?int $permissions = 420): File
