@@ -99,6 +99,9 @@ func (g *guest) dispose(parent context.Context) (rerr error) {
 	parent, span := startSpan(context.WithoutCancel(parent), "Delete Lume Mac")
 	defer endSpan(span, &rerr)
 	defer g.gateway.close()
+	if g.lumeAllocation != nil {
+		defer func() { rerr = errors.Join(rerr, g.lumeAllocation.finish(rerr == nil)) }()
+	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
 	// A failed clone may already have created a VM directory. Delete the
