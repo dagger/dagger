@@ -365,7 +365,10 @@ func (macSchema) deferredAction(ctx context.Context, src dagql.ObjectResult[*cor
 	if err != nil {
 		return res, err
 	}
-	return core.BindMacSession(ctx, res, spec.Action.SkipCache || spec.Exclusive || len(secrets) > 0 || len(machine.Self().System) > 0)
+	preparationHasUnpinnedInputs := slices.ContainsFunc(machine.Self().System, func(cmd *mac.Command) bool {
+		return cmd.GetCacheKey() == ""
+	})
+	return core.BindMacSession(ctx, res, spec.Action.SkipCache || spec.Exclusive || len(secrets) > 0 || preparationHasUnpinnedInputs)
 }
 
 func (macSchema) directory(ctx context.Context, t *core.MacTenant, a struct{ Path string }) (dagql.ObjectResult[*core.Directory], error) {
