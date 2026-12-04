@@ -749,6 +749,11 @@ func (local *localFS) Sync( //nolint:gocyclo
 	}
 	copier = nil
 
+	// The snapshot root is synthesized by the receiver. Its mount and copy
+	// times are unrelated to the files sent by the client.
+	if err := os.Chtimes(copyRefMntPath, time.Time{}, time.Unix(0, 0)); err != nil {
+		return nil, "", fmt.Errorf("failed to set local snapshot root time: %w", err)
+	}
 	if err := copyRefMnter.Unmount(); err != nil {
 		copyRefMnter = nil
 		return nil, "", fmt.Errorf("failed to unmount: %w", err)

@@ -21,7 +21,7 @@ func hardlinkIdentity(info fs.FileInfo) (fileIdentity, bool) {
 	if !ok || st.Nlink < 2 {
 		return fileIdentity{}, false
 	}
-	return fileIdentity{uint64(st.Dev), uint64(st.Ino)}, true
+	return fileIdentity{uint64(st.Dev), st.Ino}, true
 }
 
 func attributeUnsupported(err error) bool {
