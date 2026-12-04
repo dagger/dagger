@@ -111,7 +111,8 @@ func ResolveObservedMacInputs(ctx context.Context, selectors []string) ([]string
 			var err error
 			client, err = macClientForMethod(ctx, "/dagger.mac.Machines/ResolveCache")
 			if err != nil {
-				break
+				// Empty identities let the caller run with a private cache key.
+				return identities, nil //nolint:nilerr
 			}
 		}
 		identities[i] = macCacheIdentity(ctx, client, requirements)
