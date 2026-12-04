@@ -78,7 +78,15 @@ func openSnapshotCatalog() (snapshotCatalog, error) {
 }
 
 func (c snapshotCatalog) lock(name string) *flock.Flock {
-	return flock.New(filepath.Join(string(c), name+".lock"))
+	// Never unlink a lock file while another process might hold its inode.
+	// A fixed number of lock paths keeps the catalog bounded. Use separate
+	// groups because preparing a recipe can also lock its parent snapshot.
+	kind := "state"
+	if strings.HasPrefix(name, "recipe-") {
+		kind = "recipe"
+	}
+	digest := sha256.Sum256([]byte(name))
+	return flock.New(filepath.Join(string(c), fmt.Sprintf("%s-%02x.lock", kind, digest[0])))
 }
 
 func lockSnapshot(ctx context.Context, lock *flock.Flock, readOnly bool) error {

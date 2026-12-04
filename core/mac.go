@@ -217,6 +217,11 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Directory, state resolvedMacState, values map[string]string) error {
 	action := lazy.Spec.Action
 	lease := state.lease
+	if len(lazy.Machine.Self().System) > 0 && !state.persistent {
+		if err := dir.requirePrivateMacWorkspace(ctx); err != nil {
+			return err
+		}
+	}
 	if !action.SkipCache && !lazy.Spec.Exclusive && len(values) == 0 && (lease.State == "" || state.persistent) && len(lease.Replay) == 0 {
 		private, err := macInputIsPrivate(ctx, lazy.Parent)
 		if err != nil {
@@ -398,26 +403,63 @@ func (dir *Directory) runPackedMacAction(ctx context.Context, input *macexec.Wor
 // that constructed it. An enclosing module cache hit cannot reuse private Mac
 // results from another session, even if its recipe matches.
 func BindMacSession[T dagql.Typed](ctx context.Context, res dagql.ObjectResult[T], private bool) (dagql.ObjectResult[T], error) {
-	cache, err := dagql.EngineCache(ctx)
+	handle, err := bindMacWorkspaceHandle(ctx, private)
 	if err != nil {
 		return res, err
 	}
+	return res.WithSessionResourceHandle(ctx, handle)
+}
+
+func bindMacWorkspaceHandle(ctx context.Context, private bool) (dagql.SessionResourceHandle, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return "", err
+	}
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
-		return res, err
+		return "", err
 	}
 	handle := macWorkspaceHandle(md.SessionID)
 	if private {
 		handle = dagql.SessionResourceHandle("mac-private-workspace:" + md.SessionID)
 	}
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, struct{}{}); err != nil {
+		return "", err
+	}
+	return handle, nil
+}
+
+func BindMacTenantSession(ctx context.Context, res dagql.ObjectResult[*MacTenant]) (dagql.ObjectResult[*MacTenant], error) {
+	return BindMacSession(ctx, res, true)
+}
+
+func MacPrivateWorkspaceMarker(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct {
+	Marker bool `internal:"true"`
+}) (dagql.Result[dagql.Boolean], error) {
+	res, err := dagql.NewResultForCurrentCall(ctx, dagql.Boolean(true))
+	if err != nil {
+		return res, err
+	}
+	handle, err := bindMacWorkspaceHandle(ctx, true)
+	if err != nil {
 		return res, err
 	}
 	return res.WithSessionResourceHandle(ctx, handle)
 }
 
-func BindMacTenantSession(ctx context.Context, res dagql.ObjectResult[*MacTenant]) (dagql.ObjectResult[*MacTenant], error) {
-	return BindMacSession(ctx, res, true)
+// An explicitly pinned recipe can still resolve to SSH replay or session-only
+// state. Mark that output private before it or its dependents can be retained.
+func (dir *Directory) requirePrivateMacWorkspace(ctx context.Context) error {
+	host := dir.PartHostBinding()
+	if host == nil {
+		return nil
+	}
+	srv := dagql.CurrentDagqlServer(ctx)
+	var marker dagql.Result[dagql.Typed]
+	if err := srv.Select(ctx, srv.Root(), &marker, dagql.Selector{Field: "__macPrivateWorkspace", Args: []dagql.NamedInput{{Name: "marker", Value: dagql.Boolean(true)}}}); err != nil {
+		return err
+	}
+	return host.AddDependencies(ctx, []dagql.AnyResult{marker})
 }
 
 func macWorkspaceHandle(sessionID string) dagql.SessionResourceHandle {
