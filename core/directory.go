@@ -739,6 +739,9 @@ func attachFileResult(attach func(dagql.AnyResult) (dagql.AnyResult, error), res
 
 func encodePersistedDirectoryLazy(ctx context.Context, enc *dagql.PersistEncodeContext, lazy Lazy[*Directory]) (string, json.RawMessage, error) {
 	switch lazy := lazy.(type) {
+	case *MacWorkspaceLazy:
+		payload, err := lazy.EncodePersisted(ctx, enc)
+		return persistedDirectoryLazyKindMacWorkspace, payload, err
 	case *DirectoryScratchLazy:
 		payload, err := lazy.EncodePersisted(ctx, enc)
 		return persistedDirectoryLazyKindScratch, payload, err
@@ -830,6 +833,8 @@ func encodePersistedDirectoryLazy(ctx context.Context, enc *dagql.PersistEncodeC
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func decodePersistedDirectoryLazy(ctx context.Context, dec *dagql.PersistDecodeContext, lazyKind string, payload json.RawMessage) (Lazy[*Directory], error) {
 	switch lazyKind {
+	case persistedDirectoryLazyKindMacWorkspace:
+		return decodeMacWorkspaceLazy(ctx, dec, payload)
 	case persistedDirectoryLazyKindScratch:
 		if err := validateDirectoryScratchPayload(payload); err != nil {
 			return nil, err

@@ -753,14 +753,14 @@ func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTun
 
 	svc := inst.Self()
 
-	if svc.Container.Self() == nil {
-		return nil, errors.New("tunneling to non-Container services is not supported")
+	if svc.Container.Self() == nil && svc.MacDesktop == nil {
+		return nil, errors.New("this service type does not support host tunnels")
 	}
 
 	ports := []core.PortForward{}
 
 	if args.Native {
-		for _, port := range svc.Container.Self().Ports {
+		for _, port := range svc.DeclaredPorts() {
 			frontend := port.Port
 			ports = append(ports, core.PortForward{
 				Frontend: &frontend,
@@ -775,7 +775,7 @@ func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTun
 	}
 
 	if len(ports) == 0 {
-		for _, port := range svc.Container.Self().Ports {
+		for _, port := range svc.DeclaredPorts() {
 			ports = append(ports, core.PortForward{
 				Frontend: nil, // pick a random port on the host
 				Backend:  port.Port,
