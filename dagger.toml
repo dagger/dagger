@@ -104,6 +104,10 @@ source = "modules/markdownlint"
 # lint fails on whatever fix would change.
 check.skip = ["fix/stale"]
 
+[modules.markdown-lint.settings]
+# What .markdownlintignore has markdownlint skip.
+exclude = ["**/CHANGELOG.md", "docs/versioned_docs/**"]
+
 [modules.php-client]
 source = ".dagger/modules/php-client-dev"
 

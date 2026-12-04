@@ -8,9 +8,9 @@ type MarkdownLint {
   pub version: String!
 
   """
-  The workspace's markdown files and markdownlint configurations. They are
-  read when the module is made, so that lint holds no Workspace: it is the same
-  check until they change.
+  The workspace's markdown files and markdownlint configurations, apart from
+  the excluded paths. They are read when the module is made, so that lint holds
+  no Workspace: it is the same check until they change.
   """
   pub inputs: Directory!
 
@@ -20,9 +20,17 @@ type MarkdownLint {
     The version of markdownlint to use.
     """
     version: String! = "",
+    """
+    Paths to leave out, as patterns: what the workspace's .markdownlintignore
+    has markdownlint skip, so that a change to it doesn't select lint.
+    """
+    exclude: [String!]! = [],
   ) {
     self.version = version
-    self.inputs = ws.directory("/", include: ["**/*.md", "**/.markdownlint*"])
+    self.inputs = ws.directory(
+      "/",
+      include: ["**/*.md", "**/.markdownlint*"] + exclude.map { path => "!" + path },
+    )
     self
   }
 
