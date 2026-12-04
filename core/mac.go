@@ -503,8 +503,10 @@ func (dir *Directory) withMacOutputs(ctx context.Context, input, action dagql.Ob
 	defer ref.Release(context.WithoutCancel(ctx))
 	applyCtx, apply := dagql.BeginStep(ctx, "apply Mac workspace outputs")
 	err = action.Self().Mount(applyCtx, action, func(root string) error {
-		return MountRef(applyCtx, ref, func(dest string, _ *mount.Mount) error {
-			return replaceMacOutputs(applyCtx, filepath.Join(root, "outputs"), dest, paths)
+		return macexec.WithWorkspaceOutputs(applyCtx, root, paths, func(outputs string) error {
+			return MountRef(applyCtx, ref, func(dest string, _ *mount.Mount) error {
+				return replaceMacOutputs(applyCtx, outputs, dest, paths)
+			})
 		})
 	})
 	apply.End(err)

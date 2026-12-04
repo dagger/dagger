@@ -236,32 +236,27 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 		if !ok {
 			return errors.New("worker did not return the Mac output archive")
 		}
-		f, err := os.CreateTemp(dest, "mac-output-*.tar")
-		if err != nil {
-			return err
-		}
-		p := f.Name()
-		defer os.Remove(p)
-		if err := f.Close(); err != nil {
-			return err
-		}
+		p := filepath.Join(dest, outputArchive)
 		if _, err := c.ReadBlobToFile(ctx, digest, p); err != nil {
 			return err
 		}
-		f, err = os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		root := filepath.Join(dest, "outputs", filepath.FromSlash(a.Workdir))
-		entries, bytes, err := readWorkspaceOutputs(ctx, f, digest.Size, root, a.Outputs)
+		entries, bytes, err := validateWorkspaceOutputs(ctx, p, actionOutputPaths(a))
 		if err != nil {
 			return err
 		}
 		span.SetAttributes(
 			attribute.Int("dagger.io/mac.output.entries", entries),
 			attribute.Int64("dagger.io/mac.output.bytes", bytes),
+			attribute.Int64("dagger.io/mac.output.archive.bytes", digest.Size),
 		)
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
+}
+
+func actionOutputPaths(a Action) []string {
+	paths := make([]string, len(a.Outputs))
+	for i, name := range a.Outputs {
+		paths[i] = path.Join(a.Workdir, name)
+	}
+	return paths
 }
