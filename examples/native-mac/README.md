@@ -7,18 +7,22 @@ For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records 
 ## Prerequisites
 
 - A CLI and Engine built from this branch. From the repository root, run `./hack/build`, then `./hack/with-dev bash`. Use that shell for the commands below.
-- A macOS guest or dedicated Mac with Remote Login enabled and a dedicated build account. The bundle example uses stock macOS tools. The Xcode example requires a separate environment with Xcode.
-- OpenSSH on the CLI host. The build account must accept the CLI host's SSH key and permit Unix socket forwarding. Verify the Mac's SSH host key and record it in a known hosts file.
+- An Apple silicon Mac with macOS 14 or later for the local Cua provider, or a configured Mac provider. The bundle example uses stock macOS tools. The Xcode example requires an environment with Xcode.
+- OpenSSH on the CLI host. For a Mac you configure, enable Remote Login for the build account. Authorize the CLI host's SSH key and permit Unix socket forwarding. Verify the Mac's SSH host key and record it in a known hosts file.
 - Free disk space on the Mac for the worker and the build. The first action downloads and verifies the pinned Buildbarn binaries from GitHub. To install them before use, run [worker/install.sh](../../engine/session/mac/worker/install.sh) as the build account.
 
 ## Configure a provider
 
-A prepared local Mac can serve Core calls without a Dagger `config.toml`. Once the CLI can find the guest, open its shell or run a command:
+Use the local provider on a Mac whose local accounts you trust. Cua uses a private Unix socket. Its Lume backend also exposes a control port to processes on the host. See the [local provider design](../../docs/design/native-macos.md#72-local-mac-first-use).
+
+On a supported Apple silicon Mac, Dagger can open a Cua guest without a `config.toml`. The first VM start downloads the runtime and image. The pinned Sequoia image requires an 18.4 GB download. Later runs clone the cached disk. Open a guest shell or run a command.
 
 ```sh
 dagger -m core api call mac terminal
 dagger -m core api call mac tenant with-exec --args=/usr/bin/uname,-sm stdout
 ```
+
+Cua images are available for macOS 15.3.1 (24D70) and 26.5.2 (25F84). The default is the image with the host's macOS major version when available. On other supported macOS versions, the default is 26.5.2. Use `--macos-version` to select a major version (`15` or `26`) or an exact release (`15.3.1` or `26.5.2`). For Xcode, use a configured Mac with the required Xcode version.
 
 **Local SSH guest.** Expose the dedicated guest's SSH port on loopback. Install an executable `$HOME/bin/dagger-mac-reset` in its build account. That command must stop previous jobs and restore the guest to its base state. Register the guest once from the repository root. Supply a dedicated SSH identity and the guest's verified host key for the given address and port:
 
@@ -28,8 +32,6 @@ examples/native-mac/register-local-mac ssh://builder@127.0.0.1:2222 \
 ```
 
 The helper records the verified endpoint and platform in the CLI user's private data directory. Its optional last argument is a base revision for persistent cache reuse. Change the revision when changing the guest base.
-
-**Local Lume template.** On Apple silicon, put `lume` on the CLI's `PATH` and prepare a stopped macOS template named `dagger-mac`. Enable Remote Login for the `lume` account, authorize the CLI's SSH key, and pin the verified guest host key under the name `dagger-mac` in your OpenSSH known hosts. If no local SSH guest is registered, the CLI can clone this template headlessly. The template's default network must make the clone reachable over SSH.
 
 **Explicit machine settings.** For multiple flavors, exact toolchain selection, or custom permissions, use a `[[machines]]` entry in your user configuration. Its usual path on macOS is `~/Library/Application Support/dagger/config.toml`. On Linux it is `~/.config/dagger/config.toml`. You can also set `DAGGER_CONFIG` to an absolute path. Only the file owner can have write permission. An explicit override or configured macOS entries take precedence over local discovery. The CLI selects the first matching entry for the request. Put a shared SSH pool first to make it the default.
 

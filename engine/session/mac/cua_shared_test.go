@@ -1,0 +1,95 @@
+//go:build unix
+
+package mac
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "dagger-cua-share-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	socket := filepath.Join(dir, "daemon.sock")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	name := lumeSharedPrefix + strings.Repeat("a", 26)
+	var deleted atomic.Int32
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		switch method {
+		case cuaSandboxRPC + "CancelCreateSandbox", cuaSandboxRPC + "DeleteSandbox":
+			var req CuaRPCSandboxRequest
+			if err := stream.RecvMsg(&req); err != nil {
+				return err
+			}
+			if req.Name != name {
+				return status.Error(codes.NotFound, "unknown VM")
+			}
+			if method == cuaSandboxRPC+"DeleteSandbox" {
+				deleted.Add(1)
+			}
+			return stream.SendMsg(&emptypb.Empty{})
+		}
+		return status.Error(codes.Unimplemented, method)
+	}))
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	providers := make([]*Provider, 2)
+	for i := range providers {
+		p := newProvider(t.Context(), "host", filepath.Join(dir, "config.toml"), true, dir)
+		api, err := dialCua(socket, dir)
+		require.NoError(t, err)
+		p.cua.host, p.cua.dir = &cuaBootstrap{client: api}, dir
+		t.Cleanup(func() { require.NoError(t, p.Close()) })
+		providers[i] = p
+	}
+	first, second := providers[0], providers[1]
+	key := strings.Repeat("a", 64)
+	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: &first.cua}
+	require.NoError(t, os.Mkdir(pool.dir, 0700))
+	keyDir := filepath.Join(dir, name)
+	require.NoError(t, os.Mkdir(keyDir, 0700))
+	keySigner, private, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "id_ed25519"), private, 0600))
+	hostKey := append([]byte(name+" "), ssh.MarshalAuthorizedKey(keySigner.PublicKey())...)
+	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "known_hosts"), hostKey, 0600))
+	require.NoError(t, pool.write(sharedMacVM{Name: name, Ready: true}))
+	require.NoError(t, pool.pin(first, name))
+	m := machine{OS: "macos", Provider: "cua", Arch: "arm64"}
+	g1, ref1, err := first.acquireSharedCua(t.Context(), m, key)
+	require.NoError(t, err)
+	defer g1.cuaSSH.close()
+	g2, ref2, err := second.acquireSharedCua(t.Context(), m, key)
+	require.NoError(t, err)
+	defer g2.cuaSSH.close()
+	require.Equal(t, name, g1.parent.vm)
+	require.Equal(t, name, g2.parent.vm)
+	require.NotEqual(t, g1.endpoint, g2.endpoint)
+	require.NoError(t, g2.config.verifyRegistrationPin())
+
+	require.NoError(t, ref1.fence(t.Context()))
+	require.NoError(t, ref1.release(t.Context(), false))
+	require.NoError(t, first.Close())
+	require.Zero(t, deleted.Load())
+	require.FileExists(t, g2.config.KnownHostsFile)
+
+	require.NoError(t, ref2.release(t.Context(), true))
+	require.EqualValues(t, 1, deleted.Load())
+	require.NoFileExists(t, pool.path())
+	require.NoDirExists(t, keyDir)
+}
