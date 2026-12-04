@@ -111,7 +111,7 @@ func (p *Prompt) Question(req *PromptRequest) *PromptRequest {
 // nobody can be asked.
 func (p *Prompt) ChoiceQuestion(allowOther, allowNotes bool) (*PromptRequest, error) {
 	if len(p.Choices) < 2 {
-		return nil, fmt.Errorf("Prompt.choice needs at least two choices, offered with Prompt.withChoice; %d are", len(p.Choices))
+		return nil, fmt.Errorf("asking for a choice needs at least two choices, offered with Prompt.withChoice; %d are", len(p.Choices))
 	}
 	sel := &PromptSelect{
 		Default:     p.Choices[0].ID,

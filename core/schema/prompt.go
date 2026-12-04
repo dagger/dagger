@@ -139,7 +139,7 @@ func notAsked(err error) error {
 // it offers choices: they would go unasked.
 func noChoices(p *core.Prompt, field string) error {
 	if len(p.Choices) > 0 {
-		return fmt.Errorf("Prompt.%s asks for no choice: ask for one of the choices offered with Prompt.choice", field)
+		return fmt.Errorf("this prompt offers choices, which Prompt.%s would not ask: ask for one with Prompt.choice", field)
 	}
 	return nil
 }
