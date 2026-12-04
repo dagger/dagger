@@ -271,6 +271,7 @@ func (fe *frontendPretty) approvalsChanged() {
 	fe.approvalsGen++
 	fe.updateAgentRoster()
 	fe.refreshKeymap()
+	fe.syncProgramStatus()
 	fe.Update()
 }
 

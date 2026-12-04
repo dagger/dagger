@@ -120,6 +120,9 @@ type frontendPretty struct {
 	// notifier raises desktop notifications (desktop_notify.go); nil when
 	// disabled or not on a real terminal.
 	notifier *desktopNotifier
+	// status reports the agents' program status (program_status.go); nil
+	// when disabled or not on a real terminal.
+	status *programStatus
 
 	// lifecycle channels
 	quit          chan struct{}
@@ -1392,6 +1395,7 @@ func newWithTerminalProfile(w io.Writer, db *dagui.DB, term tuist.Terminal, prof
 		}
 	}
 	term, notifier := withDesktopNotifications(term, realTerminal)
+	status := newTerminalProgramStatus(term, realTerminal)
 	tui := tuist.New(term)
 	logs := newPrettyLogs(profile, db)
 	logs.Images = images
@@ -1417,8 +1421,10 @@ func newWithTerminalProfile(w io.Writer, db *dagui.DB, term tuist.Terminal, prof
 		claims:             newRenderClaims(),
 		promptColorProfile: promptProfile,
 		notifier:           notifier,
+		status:             status,
 	}
 	tui.AddInputListener(fe.handleTerminalFocus)
+	tui.AddInputListener(fe.handleProgramStatusReply)
 	tui.AddInputListener(fe.handlePromptBackground)
 	tui.AddInputListener(fe.handleHUDKey)
 	tui.AddChild(fe)
@@ -2140,16 +2146,19 @@ func (fe *frontendPretty) HandlePrompt(ctx context.Context, title, prompt string
 
 func (fe *frontendPretty) HandleForm(ctx context.Context, form *huh.Form) error {
 	fe.notifyPrompt("", "")
-	return fe.handleForm(ctx, func() *huh.Form { return form })
+	return fe.handleForm(ctx, programBlock{}, func() *huh.Form { return form })
 }
 
 // Build on the UI goroutine when the form needs current terminal dimensions.
-func (fe *frontendPretty) handleForm(ctx context.Context, create func() *huh.Form) error {
+// block is what the form blocks the session on, for program status; its zero
+// value has it read from the form once built (see formBlock).
+func (fe *frontendPretty) handleForm(ctx context.Context, block programBlock, create func() *huh.Form) error {
 	if fe.reportOnly {
 		return ErrNonInteractive
 	}
 
 	req := fe.newPromptFormRequest(ctx, nil, nil)
+	req.block = block
 	fe.dispatch(func() {
 		req.model = create()
 		fe.enqueuePromptForm(req)
@@ -2174,6 +2183,9 @@ type promptFormRequest struct {
 	done     chan struct{}
 	err      error
 	finished bool
+	// block is what the form blocks the session on, for program status;
+	// zero until known.
+	block programBlock
 }
 
 type activePromptForm struct {
@@ -2289,10 +2301,19 @@ func (fe *frontendPretty) presentPromptForm(req *promptFormRequest) {
 			model = model.WithHeight(max(h/2, 3))
 		}
 	}
+	// A form nothing described is classified for program status from what it
+	// renders, which it only does once initialized.
+	var wrapped tea.Model = model
+	if req.block.kind == "" {
+		wrapped = &formInitHook{Model: model, onInit: func() {
+			req.block = formBlock(model)
+			fe.syncProgramStatus()
+		}}
+	}
 	active := &activePromptForm{
 		request: req,
 		model:   model,
-		wrap:    teav1.New(model),
+		wrap:    teav1.New(wrapped),
 		spacer:  &blankLine{},
 		trailer: &blankLine{when: fe.formNeedsTrailingSpace},
 	}
@@ -2330,6 +2351,7 @@ func (fe *frontendPretty) presentPromptForm(req *promptFormRequest) {
 	fe.activeForm = active
 	fe.syncHardwareCursor()
 	fe.refreshKeymap()
+	fe.syncProgramStatus()
 }
 
 // completePromptForm tears down exactly one form. Late callbacks and duplicate
@@ -2361,6 +2383,7 @@ func (fe *frontendPretty) completePromptForm(active *activePromptForm, invokeRes
 	// Ctrl+C outside a form still follows the normal interrupt handlers.
 	fe.activateNextPromptForm()
 	fe.refreshKeymap()
+	fe.syncProgramStatus()
 	fe.Update()
 }
 
@@ -3234,6 +3257,8 @@ func (fe *frontendPretty) runWithTUI(ctx context.Context, run func(context.Conte
 			fe.tui.Stop()
 			fe.termStopped = true
 			fe.ownsTerminal.Store(false)
+			// The session is over: its agents leave the terminal's board.
+			fe.endProgramStatus()
 
 			if isOutputDrainError(fe.err) {
 				return fe.err
@@ -3246,6 +3271,7 @@ func (fe *frontendPretty) runWithTUI(ctx context.Context, run func(context.Conte
 			return fe.err
 
 		case req := <-fe.backgroundReq:
+			fe.terminalStopping()
 			req.done <- fe.tui.Exec(func(in io.Reader, out io.Writer, errOut io.Writer) error {
 				req.cmd.SetStdin(in)
 				req.cmd.SetStdout(out)
@@ -3266,6 +3292,7 @@ func (fe *frontendPretty) runWithTUI(ctx context.Context, run func(context.Conte
 				}
 				return req.cmd.Run()
 			})
+			fe.terminalStarted()
 		}
 	}
 }
@@ -3278,6 +3305,24 @@ func (fe *frontendPretty) startTUI() {
 	}
 	fe.setupTUI()
 	fe.tui.Start()
+	fe.terminalStarted()
+}
+
+// terminalStarted runs each time the TUI takes the terminal: at start, and
+// back from a foreground command, which may have reported its own program
+// status over ours.
+func (fe *frontendPretty) terminalStarted() {
+	if fe.programStatusEnabled() {
+		fe.status.started()
+	}
+}
+
+// terminalStopping runs before the TUI hands the terminal to a foreground
+// command.
+func (fe *frontendPretty) terminalStopping() {
+	if fe.status != nil {
+		fe.status.stopped()
+	}
 }
 
 // setupTUI installs the keymap bar and gives the frontend input focus. It is
@@ -3651,6 +3696,7 @@ func (fe *frontendPretty) exportSpansLocked(ctx context.Context, spans []sdktrac
 	}
 	fe.updateAgentRoster()
 	fe.notifyAgentSteps()
+	fe.syncProgramStatus()
 	// Don't recalculate here — set dirty flag so Render coalesces
 	// multiple ExportSpans batches into one recalculate per frame.
 	fe.viewDirty = true
@@ -3763,6 +3809,8 @@ func (fe prettyLogExporter) Export(ctx context.Context, logs []sdklog.Record) er
 		// snapshot digest marks a step boundary, which is the cue to refresh
 		// the focused conversation's UI surfaces.
 		fe.notifyAgentSteps()
+		// The terminal's program status follows the agents too.
+		fe.syncProgramStatus()
 		fe.Update()
 	})
 	return nil
@@ -11039,7 +11087,7 @@ const (
 )
 
 func (fe *frontendPretty) handlePromptBool(ctx context.Context, title, message string, dest *bool) error {
-	return fe.handleForm(ctx, func() *huh.Form {
+	return fe.handleForm(ctx, promptBlock(true, title, message), func() *huh.Form {
 		field := NewExplicitConfirm("Yes", "No", dest).Title(title)
 		if title == "" {
 			// A self-contained question needs no separate Markdown description.
@@ -11070,7 +11118,7 @@ func (fe *frontendPretty) handlePromptString(ctx context.Context, title, message
 		),
 	)
 	// Not HandleForm: HandlePrompt has already notified with the prompt text.
-	return fe.handleForm(ctx, func() *huh.Form { return form })
+	return fe.handleForm(ctx, promptBlock(false, title, message), func() *huh.Form { return form })
 }
 
 func handleTelemetryErrorOutput(w io.Writer, to TermOutput, err error) {
