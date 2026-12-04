@@ -10,4 +10,4 @@ engineVersion = "v0.21.9"
 
 [[dependencies]]
   name = "java-sdk"
-  source = "github.com/dagger/java-sdk@v1.6.0"
+  source = "github.com/dagger/java-sdk@v1.6.1"
