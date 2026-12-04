@@ -113,7 +113,7 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 		return fmt.Errorf("read Mac lease headers: %w", err)
 	}
 	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
-	defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr)) }()
+	defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
 	conn, err := grpc.NewClient("passthrough:///mac", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
 		// A gRPC dial context ends after dialing. The tunnel lives for the action.
 		tunnelCtx, stop := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "dagger-mac-lease", ready.Id))
@@ -151,8 +151,9 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode)
 }
 
-func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared bool, actionErr error) error {
-	if ctx.Err() != nil || (shared && actionErr != nil) {
+func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, succeeded bool) error {
+	canceled := ctx.Err() != nil
+	if canceled || (shared && !succeeded) {
 		// Run cancels the stream on return. EOF signals clean completion only
 		// when both peers agreed to the shared-lease protocol.
 		return nil

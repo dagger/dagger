@@ -35,7 +35,7 @@ func TestMacLeaseSignalsCleanCompletion(t *testing.T) {
 				cancel()
 			}
 			stream := &testMacLeaseStream{receives: 1}
-			require.NoError(t, finishLease(ctx, stream, tc.shared, tc.action))
+			require.NoError(t, finishLease(ctx, stream, tc.shared, tc.action == nil))
 			require.Equal(t, tc.close, stream.closed)
 			if tc.close {
 				require.Equal(t, 2, stream.receives, "wait for provider cleanup")
