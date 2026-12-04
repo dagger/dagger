@@ -155,6 +155,20 @@ func (ep *ServiceEndpoint) ContainerService() (dagql.ObjectResult[*Service], boo
 	return dagql.ObjectResult[*Service]{}, false
 }
 
+// serviceBackend returns the service that must run before a listener accepts
+// connections. A Mac desktop also sends its login to the client at startup.
+func (ep *ServiceEndpoint) serviceBackend() (dagql.ObjectResult[*Service], bool) {
+	if ep.isMacDesktop() {
+		return ep.Socket.Service, true
+	}
+	return ep.ContainerService()
+}
+
+func (ep *ServiceEndpoint) isMacDesktop() bool {
+	svc := ep.Socket.Service.Self()
+	return ep.Socket.Kind == SocketKindServiceTCP && svc != nil && svc.MacDesktop != nil
+}
+
 // EffectiveTCPPort is the port of a TCP binding, or nil for no TCP binding.
 func (ep *ServiceEndpoint) EffectiveTCPPort() *int {
 	if ep.TCPRemoved || ep.IsUDP() {
@@ -286,6 +300,9 @@ func ServiceEndpoints(ctx context.Context, svc dagql.ObjectResult[*Service]) ([]
 			eps = append(eps, NamedEndpoint{Name: ep.Name, Endpoint: ep.Endpoint.Clone()})
 		}
 		return eps, nil
+	case self.MacDesktop != nil:
+		sock := &Socket{Kind: SocketKindServiceTCP, Service: svc, Port: macDesktopPort}
+		return []NamedEndpoint{{Name: "vnc", Endpoint: NewServiceEndpoint(sock)}}, nil
 	case self.Container.Self() != nil:
 		cache, err := dagql.EngineCache(ctx)
 		if err != nil {

@@ -1,0 +1,147 @@
+package schema
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMacTenantSelectionsStayLazy(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	result, err := dag.Query(ctx, `{
+		mac(arch: "arm64") {
+			withSystemExec(args: ["false"]) {
+				tenant {
+					withWorkdir(path: "build") {
+						withExec(args: ["false"], outputPaths: ["out"]) {
+							directory(path: ".") { id }
+							file(path: "out") { id }
+						}
+					}
+				}
+			}
+		}
+	}`, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, result)
+}
+
+func TestMacTenantNoCacheMakesNewAction(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	var tenant, regular, repeat, bypass, bypassRepeat dagql.ObjectResult[*core.MacTenant]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &tenant, dagql.Selector{Field: "mac"}, dagql.Selector{Field: "tenant"}))
+
+	args := []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}
+	require.NoError(t, dag.Select(ctx, tenant, &regular, dagql.Selector{Field: "withExec", Args: args}))
+	require.NoError(t, dag.Select(ctx, tenant, &repeat, dagql.Selector{Field: "withExec", Args: args}))
+	a, err := regular.Self().LastAction.ID()
+	require.NoError(t, err)
+	b, err := repeat.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.Equal(t, a.EngineResultID(), b.EngineResultID())
+
+	args = append(args, dagql.NamedInput{Name: "noCache", Value: dagql.Boolean(true)})
+	require.NoError(t, dag.Select(ctx, tenant, &bypass, dagql.Selector{Field: "withExec", Args: args}))
+	require.NoError(t, dag.Select(ctx, tenant, &bypassRepeat, dagql.Selector{Field: "withExec", Args: args}))
+	a, err = bypass.Self().LastAction.ID()
+	require.NoError(t, err)
+	b, err = bypassRepeat.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.NotEqual(t, a.EngineResultID(), b.EngineResultID())
+}
+
+func TestMacWorkspaceHandleIsSessionScoped(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	var file dagql.ObjectResult[*core.File]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &file,
+		dagql.Selector{Field: "mac"},
+		dagql.Selector{Field: "tenant"},
+		dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+			{Name: "outputPaths", Value: dagql.ArrayInput[dagql.String]{"artifact"}},
+		}},
+		dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("artifact")}},
+	))
+	id, err := file.ID()
+	require.NoError(t, err)
+	_, err = dag.Load(ctx, id)
+	require.NoError(t, err)
+
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "other-mac-client", SessionID: "other-mac-session"})
+	_, err = dag.Load(other, id)
+	require.Error(t, err)
+}
+
+func TestMacInternalActionArgumentsAreHidden(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	_, err := dag.Query(ctx, `{ __macAction(spec: "{}") { id } }`, nil)
+	require.ErrorContains(t, err, "cannot use internal argument")
+}
+
+func TestMacWorkspacePath(t *testing.T) {
+	for _, tc := range []struct{ workdir, path, want string }{
+		{"build", "", "build"},
+		{"build", "/", "."},
+		{"build", "//src", "src"},
+		{"build", "../src", "src"},
+		{"build", "../../src", ""},
+		{".", "a/../../b", ""},
+		{".", "file\x00name", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := workspacePath(tc.workdir, tc.path)
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMacModuleReturnRetentionKeepsSessionScope(t *testing.T) {
+	env := &persistedSchemaTestEnv{
+		dbPath:   filepath.Join(t.TempDir(), "cache.db"),
+		platform: core.Platform{OS: "linux", Architecture: "arm64"},
+	}
+	ctx, cache, dag := env.open(t)
+	results := 0
+	install := func(dag *dagql.Server) {
+		dagql.Fields[*core.Query]{
+			dagql.NodeFunc("cachedMacTenant", func(ctx context.Context, root dagql.ObjectResult[*core.Query], _ struct{}) (result dagql.ObjectResult[*core.MacTenant], err error) {
+				results++
+				err = dag.Select(ctx, root, &result,
+					dagql.Selector{Field: "mac"},
+					dagql.Selector{Field: "tenant"},
+					dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}},
+				)
+				return
+			}).IsPersistable(),
+		}.Install(dag)
+	}
+	install(dag)
+	var first dagql.ObjectResult[*core.MacTenant]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &first, dagql.Selector{Field: "cachedMacTenant"}))
+	require.True(t, dagql.HasPendingLazyEvaluation(first.Self().LastAction))
+	_, err := first.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.Equal(t, 1, results)
+
+	ctx, _, dag = env.restart(t, ctx, cache)
+	install(dag)
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "other-mac-client", SessionID: "other-mac-session"})
+	var second dagql.ObjectResult[*core.MacTenant]
+	require.NoError(t, dag.Select(other, dag.Root(), &second, dagql.Selector{Field: "cachedMacTenant"}))
+	require.True(t, dagql.HasPendingLazyEvaluation(second.Self().LastAction))
+	require.Equal(t, 2, results)
+}

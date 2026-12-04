@@ -176,7 +176,7 @@ type endpointBackends struct {
 	byName   map[string]*RunningService
 }
 
-// startEndpointBackends starts each container and module server once. On failure, release
+// startEndpointBackends starts each service and module server once. On failure, release
 // every reference acquired before the failed start.
 func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoint, opts ServiceStartOpts) (_ *endpointBackends, rerr error) {
 	ctx, cancel := opts.backendStartupContext(ctx)
@@ -198,7 +198,7 @@ func (ss *Services) startEndpointBackends(ctx context.Context, eps []NamedEndpoi
 			server := moduleSocketServer{sock.Server}
 			key, err = server.key(ctx)
 			start = func() (*RunningService, error) { return ss.Start(ctx, key, server, false) }
-		} else if backend, ok := ep.Endpoint.ContainerService(); ok {
+		} else if backend, ok := ep.Endpoint.serviceBackend(); ok {
 			key, err = backend.ContentPreferredDigest(ctx)
 			start = func() (*RunningService, error) { return ss.StartResult(ctx, backend, false) }
 		} else {

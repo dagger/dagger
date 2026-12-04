@@ -1,0 +1,92 @@
+"""
+Build Xcode projects and run batches of compiled tests on a compatible Mac.
+"""
+type NativeXcode {
+  let xcodeVersion: String!
+  let arch: String! = ""
+  let macOSVersion: String! = ""
+  let flavor: String! = ""
+
+  new(xcodeVersion: String!, arch: String! = "", macOSVersion: String! = "", flavor: String! = "") {
+    self.xcodeVersion = xcodeVersion
+    self.arch = arch
+    self.macOSVersion = macOSVersion
+    self.flavor = flavor
+    self
+  }
+
+  let machine: Mac! {
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion, flavor: flavor)
+  }
+
+  """
+Build the shared scheme and return its build products.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub build(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
+    buildProducts(source, project, scheme, destination, "build")
+  }
+
+  """
+Compile tests and return the products with the .xctestrun file.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub buildForTesting(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
+    buildProducts(source, project, scheme, destination, "build-for-testing")
+  }
+
+  """
+List the tests in the compiled products as JSON.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub enumerateTests(products: Directory!, xctestrun: String!, destination: String!): File! {
+    testWorkspace(products)
+      .withExec(testCommand(xctestrun, destination) + [
+        "-enumerate-tests", "-test-enumeration-format", "json",
+        "-test-enumeration-output-path", "tests.json",
+      ], outputPaths: ["tests.json"], noCache: true)
+      .file("tests.json")
+  }
+
+  """
+Run compiled tests and return the result bundle. An empty list runs all tests.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub test(
+    products: Directory!,
+    xctestrun: String!,
+    destination: String!,
+    onlyTesting: [String!]! = [],
+  ): Directory! {
+    let filters = onlyTesting.map { testID => "-only-testing:" + testID }
+    testWorkspace(products)
+      .withExec(testCommand(xctestrun, destination) + filters + [
+        "-resultBundlePath", "Tests.xcresult",
+      ], outputPaths: ["Tests.xcresult"], noCache: true)
+      .directory("Tests.xcresult")
+  }
+
+  let buildProducts(source: Directory!, project: String!, scheme: String!, destination: String!, action: String!): Directory! {
+    let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
+    machine.tenant
+      .withDirectory("src", source)
+      .withWorkdir("src")
+      .withExec([
+        "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
+        "-destination", destination, "-derivedDataPath", ".native-mac-build",
+        "CODE_SIGNING_ALLOWED=NO",
+      ], outputPaths: [".native-mac-build/Build/Products"])
+      .directory(".native-mac-build/Build/Products")
+  }
+
+  let testWorkspace(products: Directory!): MacTenant! {
+    machine.tenant(exclusive: true).withDirectory("products", products)
+  }
+
+  let testCommand(xctestrun: String!, destination: String!): [String!]! {
+    [
+      "/usr/bin/xcodebuild", "test-without-building", "-xctestrun", "products/" + xctestrun,
+      "-destination", destination,
+    ]
+  }
+}
