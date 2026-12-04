@@ -92,8 +92,10 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 				require.NoError(t, tw.WriteHeader(&h))
 			}
 			require.NoError(t, tw.Close())
-			_, _, err := readWorkspaceOutputs(t.Context(), &buf, t.TempDir(), []string{"out"})
+			entries, outputBytes, err := readWorkspaceOutputs(t.Context(), &buf, int64(buf.Len()), t.TempDir(), []string{"out"})
 			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, entries)
+			require.Zero(t, outputBytes)
 		})
 	}
 }
