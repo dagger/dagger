@@ -21,7 +21,7 @@ local platform = { properties: [{ name: 'dagger.mac.state', value: std.extVar('M
     schedulers: { '': { endpoint: socket('execute') } },
     executeAuthorizer: { allow: {} },
     contentAddressableStorageServer: access + {
-      contentAddressableStorage: cas(disk('cas', 4 * 1024 * 1024 * 1024) + { 'local'+: { chunkingParameters: { minChunkSizeBytes: 262144, horizonSizeBytes: 2097152 } } }, disk('mapping', 16 * 1024 * 1024)),
+      contentAddressableStorage: cas(disk('cas', std.parseInt(std.extVar('DAGGER_MAC_CAS_MIB')) * 1024 * 1024) + { 'local'+: { chunkingParameters: { minChunkSizeBytes: 262144, horizonSizeBytes: 2097152 } } }, disk('mapping', 16 * 1024 * 1024)),
       maximumChunkCount: 100000, findMissingAuthorizer: { allow: {} },
     },
     actionCache: access + { backend: disk('actions', 16 * 1024 * 1024) },
