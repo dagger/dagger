@@ -76,6 +76,60 @@ func TestPromptRememberedForSession(t *testing.T) {
 	require.EqualValues(t, 9, n.Load(), "answers do not outlive the session in the engine")
 }
 
+func choicePrompt(key string, choices ...core.PromptChoice) *core.PromptRequest {
+	return &core.PromptRequest{Kind: "prompt", Message: "Which?", Remember: true, Key: key, Select: &core.PromptSelect{
+		Choices: choices,
+		Default: choices[0].ID,
+	}}
+}
+
+// A choice is answered once a session like any question, but only among the
+// same choices: another set of choices is another question.
+func TestPromptChoiceRememberedForSession(t *testing.T) {
+	var n atomic.Int32
+	questions := &askPromptServer{answer: func(req *prompt.AskRequest) (*prompt.AskResponse, error) {
+		n.Add(1)
+		if req.GetSelect() == nil {
+			return &prompt.AskResponse{Answer: &prompt.AskResponse_Boolean{Boolean: true}}, nil
+		}
+		return prompt.NewChoiceAnswer(req.GetSelect().GetChoices()[1].GetId(), "", ""), nil
+	}}
+	s := newApprovalTestSession(t, func(srv *grpc.Server) { prompt.RegisterPromptServer(srv, questions) })
+	staff := sessionTestModuleResultWithGitSource(t, "staff", "https://github.com/org/staff", testStaffPin)
+	module := s.client("module", staff, nil, "owner")
+	a, b, c := core.PromptChoice{ID: "a", Label: "A"}, core.PromptChoice{ID: "b", Label: "B"}, core.PromptChoice{ID: "c", Label: "C"}
+
+	for range 2 {
+		answer, err := s.srv.Prompt(s.ctx(module), choicePrompt("", a, b))
+		require.NoError(t, err)
+		require.Equal(t, "b", answer.Choice)
+	}
+	require.EqualValues(t, 1, n.Load(), "the same choice is answered once a session")
+
+	described := choicePrompt("", a, b)
+	described.Select.Choices[1].Description = "the second"
+	recommended := choicePrompt("", a, b)
+	recommended.Select.Recommended = "b"
+	other := choicePrompt("", a, b)
+	other.Select.AllowOther = true
+	notes := choicePrompt("", a, b)
+	notes.Select.AllowNotes = true
+	for _, req := range []*core.PromptRequest{
+		choicePrompt("", a, b, c),
+		choicePrompt("", a, c),
+		choicePrompt("", b, a),
+		described,
+		recommended,
+		other,
+		notes,
+		{Kind: "prompt", Message: "Which?", Remember: true, Boolean: &core.PromptBoolean{}},
+	} {
+		_, err := s.srv.Prompt(s.ctx(module), req)
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, 9, n.Load(), "other choices, or other ways to answer, are other questions")
+}
+
 func TestPromptFailuresNotRemembered(t *testing.T) {
 	var n atomic.Int32
 	questions := &askPromptServer{answer: func(*prompt.AskRequest) (*prompt.AskResponse, error) {
@@ -162,6 +216,9 @@ func TestPromptPersistentKey(t *testing.T) {
 		if req.GetSecret() != nil {
 			return &prompt.AskResponse{Answer: &prompt.AskResponse_Secret{Secret: []byte("x")}}, nil
 		}
+		if sel := req.GetSelect(); sel != nil {
+			return prompt.NewChoiceAnswer(sel.GetDefaultChoice(), "", ""), nil
+		}
 		return &prompt.AskResponse{Answer: &prompt.AskResponse_Boolean{Boolean: true}}, nil
 	}}
 	s := newApprovalTestSession(t, func(srv *grpc.Server) { prompt.RegisterPromptServer(srv, questions) })
@@ -183,11 +240,20 @@ func TestPromptPersistentKey(t *testing.T) {
 		{localClient, modulePrompt("Deploy?", "deploy")},
 		{s.owner, modulePrompt("Deploy?", "deploy")},
 		{gitClient, &core.PromptRequest{Message: "Token?", Secret: &core.PromptSecret{}, Remember: true, Key: "deploy"}},
+		{gitClient, choicePrompt("deploy", core.PromptChoice{ID: "prod", Label: "Prod"}, core.PromptChoice{ID: "dev", Label: "Dev"})},
+		{gitClient, choicePrompt("deploy", core.PromptChoice{ID: "dev", Label: "Development"}, core.PromptChoice{ID: "prod", Label: "Production"})},
+		{gitClient, choicePrompt("deploy", core.PromptChoice{ID: "prod", Label: "Prod"}, core.PromptChoice{ID: "staging", Label: "Staging"})},
+		{localClient, choicePrompt("deploy", core.PromptChoice{ID: "prod", Label: "Prod"}, core.PromptChoice{ID: "dev", Label: "Dev"})},
 	} {
 		_, err := s.srv.Prompt(s.ctx(ask.client), ask.req)
 		require.NoError(t, err)
 	}
-	require.Len(t, asked, 5)
+	require.Len(t, asked, 9)
+	require.Equal(t, `prompt:v1:"choice":"https://github.com/org/staff|staff":"deploy":["dev","prod"]`, asked[5].PersistentKey,
+		"a choice's key names its set of choices")
+	require.Equal(t, asked[5].PersistentKey, asked[6].PersistentKey, "reworded or reordered, the choices are the same")
+	require.NotEqual(t, asked[5].PersistentKey, asked[7].PersistentKey, "another set of choices is another question")
+	require.Empty(t, asked[8].PersistentKey, "a local module's choice is remembered for the session only")
 	require.Equal(t, `prompt:v1:"boolean":"https://github.com/org/staff|staff":"deploy"`, asked[0].PersistentKey,
 		"a git module's key is namespaced by its source and the kind of answer")
 	require.Empty(t, asked[1].PersistentKey, "nothing is remembered beyond the session without a key")

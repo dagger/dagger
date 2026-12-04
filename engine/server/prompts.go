@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,12 +72,16 @@ func (srv *Server) Prompt(ctx context.Context, spec *core.PromptRequest) (*core.
 		markPrompted(client)
 		if req.GetSecret() == nil {
 			req.PersistentKey = promptPersistentKey(askKind(req), requester.module, spec.Key)
+			if sel := req.GetSelect(); sel != nil && req.PersistentKey != "" {
+				req.PersistentKey += ":" + choiceIDs(sel)
+			}
 		}
 		key := promptAnswerKey{
 			owner:   owner.clientID,
 			module:  resolvedModuleLoadIdentity(requester.module),
 			kind:    askKind(req),
 			message: req.GetMessage(),
+			input:   askInputIdentity(req),
 			key:     spec.Key,
 		}
 		resp, err = client.daggerSession.promptAnswers.answer(ctx, key, ask)
@@ -85,10 +91,13 @@ func (srv *Server) Prompt(ctx context.Context, spec *core.PromptRequest) (*core.
 	if err != nil {
 		return nil, err
 	}
+	choice, other, notes := prompt.ChoiceAnswerOf(resp)
 	return &core.PromptAnswer{
 		Boolean: resp.GetBoolean(),
 		Text:    resp.GetText(),
-		Choice:  resp.GetChoice(),
+		Choice:  choice,
+		Other:   other,
+		Notes:   notes,
 		Secret:  resp.GetSecret(),
 	}, nil
 }
@@ -115,11 +124,46 @@ func askKind(req *prompt.AskRequest) string {
 	case req.GetText() != nil:
 		return "string"
 	case req.GetSelect() != nil:
-		return "select"
+		return "choice"
 	case req.GetSecret() != nil:
 		return "secret"
 	}
 	return ""
+}
+
+// askInputIdentity is what, beside its message, makes a question of its kind
+// another question: for a choice, the whole set of choices offered and what
+// else may be answered. A yes/no or text question's default is not part of
+// it: the same question with another default is answered alike.
+func askInputIdentity(req *prompt.AskRequest) string {
+	sel := req.GetSelect()
+	if sel == nil {
+		return ""
+	}
+	data, err := sel.Marshal()
+	if err != nil {
+		// Never shared: an identity nothing else has.
+		return fmt.Sprintf("unmarshalable:%p", req)
+	}
+	return string(data)
+}
+
+// choiceIDs names the set of choices sel offers, for a key remembering its
+// answer beyond the session: their IDs, sorted, as a JSON list, so another
+// set of choices is another question, while rewording or reordering them
+// is not. What else may be answered is not part of it: the client only
+// answers with a remembered answer the question still allows.
+func choiceIDs(sel *prompt.AskSelect) string {
+	ids := make([]string, 0, len(sel.GetChoices()))
+	for _, c := range sel.GetChoices() {
+		ids = append(ids, c.GetId())
+	}
+	sort.Strings(ids)
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // promptAnswerKey is what a remembered answer answers: one owner's answer to
@@ -130,6 +174,7 @@ type promptAnswerKey struct {
 	module  string // resolvedModuleLoadIdentity: source, pin and name
 	kind    string
 	message string
+	input   string // askInputIdentity
 	key     string
 }
 
@@ -233,11 +278,17 @@ func askRequest(spec *core.PromptRequest) (*prompt.AskRequest, error) {
 	}
 	if s := spec.Select; s != nil {
 		inputs++
-		sel := &prompt.AskSelect{DefaultChoice: s.Default}
+		sel := &prompt.AskSelect{
+			DefaultChoice: s.Default,
+			Recommended:   s.Recommended,
+			AllowOther:    s.AllowOther,
+			AllowNotes:    s.AllowNotes,
+		}
 		for _, c := range s.Choices {
 			sel.Choices = append(sel.Choices, &prompt.SelectChoice{
-				Id:    c.ID,
-				Label: terminalSafeText(c.Label, false),
+				Id:          c.ID,
+				Label:       terminalSafeText(c.Label, false),
+				Description: terminalSafeText(c.Description, true),
 			})
 		}
 		req.Input = &prompt.AskRequest_Select{Select: sel}
@@ -321,10 +372,13 @@ func promptAskLegacy(ctx context.Context, client prompt.PromptClient, req *promp
 		}
 		return &prompt.AskResponse{Answer: &prompt.AskResponse_Text{Text: resp.GetResponse()}}, nil
 	case *prompt.AskRequest_Select:
+		// Only the choices themselves: no answer of one's own nor notes,
+		// which the user is not asked for, and their descriptions in their
+		// labels.
 		resp, err := client.PromptSelect(ctx, &prompt.SelectRequest{
 			Title:         req.GetTitle(),
 			Prompt:        text,
-			Choices:       input.Select.GetChoices(),
+			Choices:       legacyChoices(input.Select),
 			DefaultChoice: input.Select.GetDefaultChoice(),
 		})
 		if err == nil {
@@ -346,6 +400,24 @@ func promptAskLegacy(ctx context.Context, client prompt.PromptClient, req *promp
 	default:
 		return nil, core.ErrPromptNotInteractive
 	}
+}
+
+// legacyChoices are sel's choices for a client predating AskSelect, which
+// shows labels alone: each description follows its label, flattened to one
+// line, and the recommended choice says so.
+func legacyChoices(sel *prompt.AskSelect) []*prompt.SelectChoice {
+	choices := make([]*prompt.SelectChoice, 0, len(sel.GetChoices()))
+	for _, c := range sel.GetChoices() {
+		label := c.GetLabel()
+		if c.GetId() == sel.GetRecommended() {
+			label += " (recommended)"
+		}
+		if desc := strings.Join(strings.Fields(c.GetDescription()), " "); desc != "" {
+			label += " - " + desc
+		}
+		choices = append(choices, &prompt.SelectChoice{Id: c.GetId(), Label: label})
+	}
+	return choices
 }
 
 // terminalSafeText escapes what a terminal would interpret rather than show
