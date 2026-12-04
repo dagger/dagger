@@ -7,8 +7,13 @@ fail() {
     exit 1
 }
 
+save_desktop_password=false
+if [[ ${1-} == --desktop ]]; then
+    save_desktop_password=true
+    shift
+fi
 if [[ $# -lt 3 || $# -gt 4 ]]; then
-    fail "Usage: $0 ssh://USER@127.0.0.1:PORT IDENTITY_FILE KNOWN_HOSTS_FILE [REVISION]"
+    fail "Usage: $0 [--desktop] ssh://USER@127.0.0.1:PORT IDENTITY_FILE KNOWN_HOSTS_FILE [REVISION]"
 fi
 endpoint=$1
 identity=$2
@@ -52,7 +57,7 @@ stage=
 cleanup() {
     if [[ -n $stage ]]; then
         rm -f -- "$stage/id_ed25519" "$stage/known_hosts" "$stage/endpoint" \
-            "$stage/revision" "$stage/platform"
+            "$stage/revision" "$stage/platform" "$stage/desktop-password"
         rmdir -- "$stage"
     fi
     rmdir -- "$lock"
@@ -112,6 +117,19 @@ if ! LC_ALL=C awk '
     END { exit (NR != 5 || invalid) }
 ' "$stage/platform"; then
     fail "The guest returned an invalid macOS platform record."
+fi
+
+if $save_desktop_password; then
+    # Keep the password out of shell traces, including when called with bash -x.
+    set +x
+    if ! IFS= read -r -s -p "Desktop password for $user: " desktop_password </dev/tty; then
+        fail "Use a terminal to enter the desktop password."
+    fi
+    printf '\n' >&2
+    [[ -n $desktop_password && $desktop_password != *$'\r'* ]] ||
+        fail "Supply a nonempty desktop password."
+    printf '%s\n' "$desktop_password" > "$stage/desktop-password"
+    unset desktop_password
 fi
 
 mv -- "$stage" "$target"
