@@ -2,6 +2,6 @@
   "version": 1,
   "files": {
     "dagger.gen.go": "c54db1db00fc22335e41ead7eb03695795d745499280bc3de501937e95050132",
-    "elixir-client-dev.gen.go": "b4ac0112f2ca0a0ed76e10887ba1d75f4df9e1ea55286da43de0dafd029a8fbf"
+    "elixir-client-dev.gen.go": "08d3c03894308c04e512437bb03fcc10220bc141977bfa5822995222df2dc009"
   }
 }

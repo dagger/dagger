@@ -74,15 +74,22 @@ type ElixirClientDev {
   }
 
   """
-  Run dagger_codegen tests
+  The code generator, on an object of its own that holds only its project, so
+  that a change to the rest of the SDK isn't a different check of it.
   """
-  pub codegenTest: Void @check {
-    withCodegen(withBase(source))
-      .withEnvVariable("CI", "true")
-      .withExec(["mix", "test"])
-      .sync
-
-    null
+  pub codegen(
+    """
+    The workspace the SDK is in. The object holds of it the code generator's
+    project.
+    """
+    ws: Workspace!,
+  ): Codegen! {
+    Codegen(
+      # With a filter, the engine identifies the directory by its content; a
+      # read of a path alone is identified with the whole workspace.
+      source: ws.directory("/sdk/elixir/dagger_codegen", include: ["**"]),
+      baseImage: baseImage,
+    )
   }
 
   """
@@ -281,6 +288,33 @@ type EngineChecks {
   pub sdkTest: Void @check {
     sdk.devContainerFor(dev)
       .withoutFile("dagger.json")
+      .withExec(["mix", "test"])
+      .sync
+
+    null
+  }
+}
+
+"""
+The Elixir SDK's code generator, dagger_codegen
+"""
+type Codegen {
+  let source: Directory!
+
+  let baseImage: String!
+
+  """
+  Run dagger_codegen tests
+  """
+  pub test: Void @check {
+    container
+      .from(baseImage)
+      .withWorkdir("/sdk/elixir/dagger_codegen")
+      .withDirectory(".", source)
+      .withExec(["mix", "local.hex", "--force"])
+      .withExec(["mix", "local.rebar", "--force"])
+      .withExec(["mix", "deps.get"])
+      .withEnvVariable("CI", "true")
       .withExec(["mix", "test"])
       .sync
 

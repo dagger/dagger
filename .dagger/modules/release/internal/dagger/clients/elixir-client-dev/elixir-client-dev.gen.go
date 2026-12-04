@@ -36,11 +36,16 @@ func (r *ElixirClientDev) BaseImage(ctx context.Context) (string, error) { // el
 	return response, q.Execute(ctx)
 }
 
-// Run dagger_codegen tests
-func (r *ElixirClientDev) CodegenTest() *Check { // elixir-client-dev (../../:0:0)
-	q := r.query.Select("codegenTest")
+// The code generator, on an object of its own that holds only its project, so
+// that a change to the rest of the SDK isn't a different check of it.
+func (r *ElixirClientDev) Codegen(ws *Workspace) *ElixirClientDevCodegen { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("codegen")
+	q = q.Arg("ws", ws)
 
-	return new(Check).WithGraphQLQuery(q)
+	return &ElixirClientDevCodegen{
+		query: q,
+	}
 }
 
 // The SDK's dev container, with a client of a dev engine built from the
@@ -215,6 +220,81 @@ func (r *ElixirClientDev) WorkspaceDir() *Directory { // elixir-client-dev (../.
 // AsNode returns this ElixirClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *ElixirClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The Elixir SDK's code generator, dagger_codegen
+type ElixirClientDevCodegen struct { // elixir-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *ElixirClientDevCodegen) WithGraphQLQuery(q *querybuilder.Selection) *ElixirClientDevCodegen {
+	return &ElixirClientDevCodegen{
+		query: q,
+	}
+}
+
+// A unique identifier for this ElixirClientDevCodegen.
+func (r *ElixirClientDevCodegen) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ElixirClientDevCodegen) XXX_GraphQLType() string {
+	return "ElixirClientDevCodegen"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ElixirClientDevCodegen) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ElixirClientDevCodegen) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ElixirClientDevCodegen) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *ElixirClientDevCodegen) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = ElixirClientDevCodegen{query: selectNode(Connect().QueryBuilder(), id, "ElixirClientDevCodegen")}
+	return nil
+}
+
+// Run dagger_codegen tests
+func (r *ElixirClientDevCodegen) Test() *Check { // elixir-client-dev (../../:0:0)
+	q := r.query.Select("test")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this ElixirClientDevCodegen as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ElixirClientDevCodegen) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
