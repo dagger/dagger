@@ -38,6 +38,9 @@ else
 fi
 touch "$pool/lease/workspaces/$id"
 touch "$pool/lease/active/$id"
+if [ -n "$owner_trace" ]; then
+    (printf '%s\n' "$owner_trace" > "$pool/lease/active/$id") 2>/dev/null || :
+fi
 `
 
 const releaseReservation = `
@@ -89,7 +92,7 @@ test ! -L "$pool" && test -O "$pool"
 exec /usr/bin/lockf -k -t 0 "$pool/lock" /bin/sh -s -- "$pool" "$@"
 `
 	body := reservationScript(argv(g.config.Reset), g.config.verifyScript(), script)
-	output, err := g.run(ctx, argv([]string{"/bin/sh", "-c", init, "mac-reservation", reservation, g.id, shared, "/private/tmp/dagger-mac-"}), strings.NewReader(body))
+	output, err := g.run(ctx, argv([]string{"/bin/sh", "-c", init, "mac-reservation", reservation, g.id, shared, "/private/tmp/dagger-mac-", ownerTraceID(ctx)}), strings.NewReader(body))
 	traceSSHReset(ctx, output)
 	return err
 }
@@ -116,7 +119,7 @@ reset_and_verify() {
 `
 
 func reservationScript(reset, verify, operation string) string {
-	return "set -eu\numask 077\npool=$1\nid=$2\nsharing=$3\nwork_prefix=$4\n" +
+	return "set -eu\numask 077\npool=$1\nid=$2\nsharing=$3\nwork_prefix=$4\nowner_trace=${5:-}\n" +
 		"reset_mac() {\n" + reset + "\n}\n" +
 		"verify_mac() {\n" + verify + "\n}\n" +
 		"restore_machine_files() { /usr/bin/perl -e " + quote(machineFilesScript) + " -- restore '' '' \"$pool/lease/machine-files\"; }\n" +
