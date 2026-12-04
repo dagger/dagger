@@ -54,6 +54,10 @@ Correct or remove those targets to resume generation.
 
 The Go, Python, TypeScript, Java, PHP, and Ruby SDKs generate clients in ordinary projects as well as in modules. The Dang SDK generates clients in Dang modules.
 
+A generated client applies the workspace's module settings as `dagger call` does. When it serves a module that `dagger.toml` installs from a local path, the engine fills each omitted constructor argument from that module's [`settings`](../config-files/dagger-toml.mdx#modulesname). Arguments that the call passes keep their values. A client in a Dagger module gets the settings only when the calling module is itself a local module of the workspace and its scope lists the client in `clients`. Clients that address a module by Git ref, and clients in a remote workspace (`-W <git ref>`), get no settings.
+
+When a local module of the workspace has a setting that is not a number or a boolean, such as a string, a `Secret`, a `Directory` or a `File`, the engine reuses the calling module's results only within the client connection that made the call, so each `dagger` command runs them again. A scalar setting is visible to the calling module as the default value of the matching constructor argument, so keep credentials in secret settings.
+
 ## Standalone client libraries
 
 Each SDK also publishes a plain client library for the core API to its language's package registry. Use it when you don't need module-specific bindings, or in a language that has no generated clients yet.

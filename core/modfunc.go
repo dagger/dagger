@@ -41,6 +41,13 @@ const declaredClientsInput = "declaredClients"
 // outside the module's source.
 const declaredGitClientsInput = "declaredGitClients"
 
+// declaredClientsResolverInput keys a call to the client resolving its declared clients' settings.
+const declaredClientsResolverInput = "declaredClientsResolver"
+
+func init() {
+	dagql.SessionScopedInput(declaredClientsResolverInput)
+}
+
 type ModuleFunction struct {
 	mod    dagql.ObjectResult[*Module]
 	objDef *ObjectTypeDef // may be nil for special functions like the module definition function call
@@ -845,7 +852,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	clientsDigest, err := fn.declaredClientsDigest(ctx)
+	clientsDigest, err := fn.declaredClientsDigest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -909,7 +916,7 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 // declaredClientsDigest digests the local clients the current workspace
 // declares for the function's module, and theirs in turn. It is empty when
 // there are none.
-func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
+func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.CallRequest) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
@@ -966,7 +973,43 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
-	inputs := []string{declaredClientsInput}
+	// Serving a declared client applies the workspace's settings, which its own
+	// digest doesn't cover. One that is not a number or a boolean may name a
+	// secret, directory or file, which resolves under the calling client.
+	var config string
+	if err := dag.Select(ctx, wsRes, &config, dagql.Selector{
+		Field: "configRead",
+		Args:  []dagql.NamedInput{{Name: "effective", Value: dagql.Boolean(true)}},
+	}); err != nil {
+		config = "unresolved:" + StripErrorOrigins(err.Error())
+	}
+	inputs := []string{declaredClientsInput, config}
+	perClient := true
+	if cfg, err := workspace.ParseConfig([]byte(config)); err == nil {
+		perClient = false
+		for _, entry := range cfg.Modules {
+			for _, value := range entry.Settings {
+				switch value.(type) {
+				case bool, int64, float64:
+					continue
+				}
+				perClient = perClient || workspace.IsLocalRef(entry.Source, entry.Pin)
+			}
+		}
+	}
+	if perClient {
+		query, err := CurrentQuery(ctx)
+		if err != nil {
+			return "", err
+		}
+		resolver, err := query.NonModuleParentClientMetadata(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := req.SetImplicitInput(ctx, declaredClientsResolverInput, dagql.NewString(resolver.SessionID+"/"+resolver.ClientID)); err != nil {
+			return "", err
+		}
+	}
 	for _, target := range slices.Sorted(maps.Keys(targets)) {
 		var targetDigest string
 		if err := dag.Select(ctx, wsRes, &targetDigest,
