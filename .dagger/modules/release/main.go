@@ -22,6 +22,7 @@ import (
 	"dagger/release/internal/dagger/clients/notify"
 	phpclientdev "dagger/release/internal/dagger/clients/php-client-dev"
 	pythonclientdev "dagger/release/internal/dagger/clients/python-client-dev"
+	rubyclientdev "dagger/release/internal/dagger/clients/ruby-client-dev"
 	rustclientdev "dagger/release/internal/dagger/clients/rust-client-dev"
 	typescriptclientdev "dagger/release/internal/dagger/clients/typescript-client-dev"
 
@@ -158,6 +159,8 @@ func (r *Release) Publish( //nolint:gocyclo
 	mavenCentralURL string, // +optional
 	mavenRepositoryURL string, // +optional
 	mavenSnapshotsURL string, // +optional
+	rubygemsAPIKey *dagger.Secret, // +optional
+	rubygemsURL string, // +optional
 
 	awsAccessKeyID *dagger.Secret, // +optional
 	awsSecretAccessKey *dagger.Secret, // +optional
@@ -495,6 +498,30 @@ func (r *Release) Publish( //nolint:gocyclo
 				}
 				for _, artifact := range []string{"dagger-java-sdk", "dagger-clients-core"} {
 					ok, err := registryHasVersion(ctx, mavenPomURL(mavenRepositoryURL, artifact, strings.TrimPrefix(version, "v")))
+					if !ok || err != nil {
+						return false, err
+					}
+				}
+				return true, nil
+			},
+		},
+		{
+			name: "💎 Ruby SDK",
+			link: "https://rubygems.org/gems/dagger-sdk/versions/" + strings.ReplaceAll(strings.TrimPrefix(version, "v"), "-", "."),
+			release: func(ctx context.Context) error {
+				if rubygemsAPIKey == nil {
+					return errors.New("the Ruby SDK needs --rubygems-api-key")
+				}
+				return rubyclientdev.New(r.Workspace).Release(ctx, tag, rubygemsAPIKey, rubyclientdev.RubyClientDevReleaseOpts{
+					URL: rubygemsURL,
+				})
+			},
+			dryRun: func(ctx context.Context) error {
+				return checkError(ctx, rubyclientdev.New(r.Workspace).ReleaseDryRun())
+			},
+			published: func(ctx context.Context) (bool, error) {
+				for _, gem := range []string{"dagger-sdk", "dagger-clients-core"} {
+					ok, err := registryHasVersion(ctx, rubygemsVersionURL(rubygemsURL, gem, version))
 					if !ok || err != nil {
 						return false, err
 					}

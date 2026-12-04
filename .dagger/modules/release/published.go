@@ -132,6 +132,15 @@ func mavenPomURL(repositoryURL, artifact, version string) string {
 	return base + "/io/dagger/" + artifact + "/" + version + "/" + artifact + "-" + version + ".pom"
 }
 
+// RubyGems publishes v1.0.0-beta.1 as 1.0.0.beta.1: a "-" would become ".pre.".
+func rubygemsVersionURL(rubygemsURL, gem, version string) string {
+	base := strings.TrimSuffix(rubygemsURL, "/")
+	if base == "" {
+		base = "https://rubygems.org"
+	}
+	return base + "/api/v2/rubygems/" + gem + "/versions/" + strings.ReplaceAll(strings.TrimPrefix(version, "v"), "-", ".") + ".json"
+}
+
 // pypiHasFiles reports whether the PyPI JSON API at versionURL lists every
 // one of files for that version.
 func pypiHasFiles(ctx context.Context, versionURL string, files []string) (bool, error) {

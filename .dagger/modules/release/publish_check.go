@@ -191,6 +191,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		{"- [x] ⚙️ Rust SDK", "release publish should publish the Rust SDK"},
 		{"- [x] 🐘 PHP SDK", "release publish should publish the PHP SDK"},
 		{"- [x] ☕ Java SDK", "release publish should publish the Java SDK"},
+		{"- [x] 💎 Ruby SDK", "release publish should publish the Ruby SDK"},
 		{"- [x] ☸️ Helm Chart", "release publish should publish the Helm chart"},
 	}
 	if !isPrerelease {
@@ -275,7 +276,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := requireNotContains(rerunOut, "Error while publishing", "rerunning a release should complete"); err != nil {
 		return err
 	}
-	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK", "☕ Java SDK"} {
+	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK", "☕ Java SDK", "💎 Ruby SDK"} {
 		if err := requireContains(rerunOut, "- [x] "+sdk+" (already published", "rerunning a release should find the "+sdk+" already published"); err != nil {
 			return err
 		}
@@ -311,7 +312,7 @@ func (env *publishCheckEnv) assertNoRegistryUploadsSince(ctx context.Context, si
 		"pypi_publish": true, "pypi_publish_identical": true, "pypi_publish_conflict": true,
 		"hex_publish": true, "hex_publish_duplicate": true, "hex_docs_publish": true,
 		"cargo_publish": true, "cargo_publish_duplicate": true,
-		"central_upload": true,
+		"central_upload": true, "gem_push": true,
 	}
 	for _, line := range strings.Split(events, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -685,6 +686,8 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --maven-central-url "http://mock:8080/central" \
   --maven-repository-url "http://mock:8080/maven2" \
   --maven-snapshots-url "http://mock:8080/maven-snapshots/" \
+  --rubygems-api-key=env://FAKE_RUBYGEMS_API_KEY \
+  --rubygems-url "http://mock:8080/rubygems" \
   --helm-registry "registry:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
@@ -703,6 +706,7 @@ exit "$status"
 		WithSecretVariable("FAKE_CARGO_REGISTRY_TOKEN", core.SetSecret("fake-cargo-token-"+randomID(), "fake-cargo-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_MAVEN_CENTRAL_TOKEN", core.SetSecret("fake-maven-central-token-"+randomID(), "fake-central-user:fake-central-pass"+tokenSuffix)).
 		WithSecretVariable("MAVEN_SIGNING_KEY", env.mavenSigningKey).
+		WithSecretVariable("FAKE_RUBYGEMS_API_KEY", core.SetSecret("fake-rubygems-api-key-"+randomID(), "fake-rubygems-api-key"+tokenSuffix)).
 		WithSecretVariable("MAVEN_SIGNING_PASSPHRASE", core.SetSecret("maven-signing-passphrase-"+randomID(), "publish-check")).
 		WithSecretVariable("AWS_ACCESS_KEY_ID", core.SetSecret("fake-aws-access-key-"+randomID(), "test"+tokenSuffix)).
 		WithSecretVariable("AWS_SECRET_ACCESS_KEY", core.SetSecret("fake-aws-secret-key-"+randomID(), "test"+tokenSuffix)).
@@ -1874,6 +1878,13 @@ need(cargo[0].get("crate_version") == version, f"Cargo crate version mismatch: {
 need(cargo[0].get("deps_count", 0) > 0, "Cargo publish metadata should include dependencies")
 need("fake-cargo-token" in cargo[0].get("auth_header", ""), f"Cargo publish missing registry token auth: {cargo[0].get('auth_header')!r}")
 need(any(e.get("kind") == "cargo_config" for e in events), "Cargo should fetch registry config")
+
+gem_version = version.replace("-", ".")
+gems = [e for e in events if e.get("kind") == "gem_push"]
+pushed = [(e.get("gem_name"), e.get("gem_version")) for e in gems]
+need(pushed == [("dagger-sdk", gem_version), ("dagger-clients-core", gem_version)], f"expected dagger-sdk then dagger-clients-core pushed to RubyGems at {gem_version}, got {pushed}")
+for event in gems:
+    need(event.get("auth_header", "").startswith("fake-rubygems-api-key"), f"RubyGems push of {event.get('gem_name')} missing its API key")
 `}).
 		Stdout(ctx)
 	if err != nil {
@@ -2597,6 +2608,7 @@ log: { type: stdout, format: pretty, level: http }
 `
 
 const releaseMockServerScript = `import base64
+import gzip
 import http.server
 import hashlib
 import io
@@ -2625,6 +2637,7 @@ published_pypi_versions = {}
 published_hex_versions = set()
 published_hex_docs = set()
 published_maven_paths = set()
+published_gem_paths = set()
 github_refs = {}
 github_releases = {}
 deleted_github_assets = set()
@@ -2942,6 +2955,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             record("maven_lookup", self, b"", {"found": found})
             self.send_bytes(200 if found else 404, b"", "text/plain")
             return
+        if self.path.startswith("/rubygems/api/v2/rubygems/"):
+            with state_lock:
+                found = self.path in published_gem_paths
+            record("rubygems_lookup", self, b"", {"found": found})
+            self.send_json(200 if found else 404, {})
+            return
         if self.path == "/hex/api/users/me":
             record("hex_user_me", self, b"")
             self.send_etf(200, {
@@ -3047,6 +3066,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/netlify/api/v1/sites/docs.dagger.io/deploys/") and self.path.endswith("/restore"):
             record("netlify_restore", self, body, {"auth_header": auth_header(self)})
             self.send_json(200, {"id": "deploy-1"})
+            return
+        if self.path == "/rubygems/api/v1/gems":
+            with tarfile.open(fileobj=io.BytesIO(body)) as gem:
+                metadata = gzip.decompress(gem.extractfile("metadata.gz").read()).decode("utf-8")
+            name = re.search(r"^name: (\S+)$", metadata, re.M).group(1)
+            gem_version = re.search(r"^version: !ruby/object:Gem::Version\n  version: (\S+)$", metadata, re.M).group(1)
+            with state_lock:
+                published_gem_paths.add("/rubygems/api/v2/rubygems/" + name + "/versions/" + gem_version + ".json")
+            record("gem_push", self, body, {"gem_name": name, "gem_version": gem_version, "auth_header": auth_header(self)})
+            self.send_bytes(200, ("Successfully registered gem: " + name + " (" + gem_version + ")").encode("utf-8"), "text/plain")
             return
         if self.path.startswith("/central/api/v1/publisher/upload"):
             bundle = multipart_file(body, "bundle", self.headers.get("content-type", ""))

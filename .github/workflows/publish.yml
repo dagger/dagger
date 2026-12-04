@@ -67,6 +67,7 @@ jobs:
             --maven-central-token=env://MAVEN_CENTRAL_TOKEN \
             --maven-signing-key=env://MAVEN_SIGNING_KEY \
             --maven-signing-passphrase=env://MAVEN_SIGNING_PASSPHRASE \
+            --rubygems-api-key=env://RUBYGEMS_API_KEY \
             --aws-access-key-id=env://AWS_ACCESS_KEY_ID \
             --aws-secret-access-key=env://AWS_SECRET_ACCESS_KEY \
             --aws-region="$AWS_REGION" \
@@ -94,6 +95,7 @@ jobs:
           MAVEN_CENTRAL_TOKEN: ${{ secrets.RELEASE_MAVEN_CENTRAL_TOKEN }}
           MAVEN_SIGNING_KEY: ${{ secrets.RELEASE_MAVEN_SIGNING_KEY }}
           MAVEN_SIGNING_PASSPHRASE: ${{ secrets.RELEASE_MAVEN_SIGNING_PASSPHRASE }}
+          RUBYGEMS_API_KEY: ${{ secrets.RELEASE_RUBYGEMS_API_KEY }}
 
           AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_AWS_SECRET_ACCESS_KEY }}
