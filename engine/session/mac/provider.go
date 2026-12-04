@@ -139,7 +139,7 @@ func (p *Provider) Close() error {
 
 func readConfig(path string) ([]machine, error) {
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("Mac providers require an absolute path to the user configuration")
+		return nil, errors.New("use an absolute path for the Mac user configuration")
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -149,7 +149,7 @@ func readConfig(path string) ([]machine, error) {
 		return nil, fmt.Errorf("check Mac configuration: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 {
-		return nil, errors.New("Mac configuration must be a regular file writable only by its owner")
+		return nil, errors.New("use a regular Mac configuration file writable only by its owner")
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -161,7 +161,7 @@ func readConfig(path string) ([]machine, error) {
 		return nil, fmt.Errorf("check open Mac configuration: %w", err)
 	}
 	if !os.SameFile(info, opened) || opened.Mode().Perm()&022 != 0 {
-		return nil, errors.New("Mac configuration changed while opening it")
+		return nil, errors.New("detected a change to the Mac configuration while opening it")
 	}
 	var cfg struct{ Machines []machine }
 	if _, err := toml.NewDecoder(file).Decode(&cfg); err != nil {
@@ -182,7 +182,7 @@ func (m machine) validate() error {
 	switch m.Provider {
 	case "lume":
 		if m.Image == "" || strings.HasPrefix(m.Image, "-") || m.User == "" || strings.HasPrefix(m.User, "-") {
-			return errors.New("Lume requires a stopped image and SSH user")
+			return errors.New("configure a stopped image and SSH user for Lume")
 		}
 	case "ssh":
 		if len(m.Endpoints) == 0 || len(m.Reset) == 0 || m.Reset[0] == "" {
@@ -542,7 +542,7 @@ func (m machine) checkSystem(cmd *Command) error {
 	}
 	for _, arg := range cmd.Args {
 		if strings.ContainsRune(arg, 0) {
-			return errors.New("Mac system command arguments cannot contain a null byte")
+			return errors.New("invalid null byte in a Mac system command argument")
 		}
 	}
 	if cmd.Root && !m.AllowRoot {
@@ -658,7 +658,10 @@ func (g *guest) openTunnel(ctx context.Context, target string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-g.tunnelDone:
-			return fmt.Errorf("Mac SSH tunnel closed before startup: %w", g.tunnelErr)
+			if g.tunnelErr != nil {
+				return fmt.Errorf("lost the Mac SSH tunnel during startup: %w", g.tunnelErr)
+			}
+			return errors.New("lost the Mac SSH tunnel during startup")
 		case <-deadline.C:
 			return errors.New("timed out opening Mac SSH tunnel")
 		case <-time.After(50 * time.Millisecond):

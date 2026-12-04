@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -144,4 +145,50 @@ func TestMacModuleReturnRetentionKeepsSessionScope(t *testing.T) {
 	require.NoError(t, dag.Select(other, dag.Root(), &second, dagql.Selector{Field: "cachedMacTenant"}))
 	require.True(t, dagql.HasPendingLazyEvaluation(second.Self().LastAction))
 	require.Equal(t, 2, results)
+}
+
+func TestMacSchemaViewsAndCodegen(t *testing.T) {
+	for _, version := range []string{"v0.18.0", "v0.21.10", "v1.0.0-beta.17", engine.IdentifierCasingVersion, "v1.0.0"} {
+		t.Run(version, func(t *testing.T) {
+			view := call.View(engine.APIViewVersion(version))
+			ctx, dag := newNestingTestServer(t, view)
+
+			encoded, err := getSchemaJSON(core.TypesToIgnoreForModuleIntrospection, core.FieldsToIgnoreForModuleIntrospection, view, dag)
+			require.NoError(t, err)
+			schema := decodeSchemaResponse(t, encoded).Schema
+			mac := schemaField(schema.Query(), "mac")
+			require.NotNil(t, mac)
+			require.True(t, schemaArgument(t, mac, "macOSVersion").IsOptional())
+			require.NotNil(t, schemaField(schema.Types.Get("Mac"), "desktop"))
+			tenant := schema.Types.Get("MacTenant")
+			require.NotNil(t, tenant)
+			require.Equal(t, "Directory", schemaArgument(t, schemaField(tenant, "withDirectory"), "directory").Directives.ExpectedType())
+			require.Equal(t, "File", schemaArgument(t, schemaField(tenant, "withFile"), "file").Directives.ExpectedType())
+			require.Equal(t, "Secret", schemaArgument(t, schemaField(tenant, "withSecretVariable"), "secret").Directives.ExpectedType())
+			require.Nil(t, schemaField(schema.Query(), "__macAction"))
+			require.Nil(t, schemaField(schema.Types.Get("Directory"), "__macDeferredAction"))
+
+			var source dagql.ObjectResult[*core.Directory]
+			require.NoError(t, dag.Select(ctx, dag.Root(), &source, dagql.Selector{Field: "directory"}))
+			id, err := source.ID()
+			require.NoError(t, err)
+			sourceID, err := id.Encode()
+			require.NoError(t, err)
+			_, err = dag.Query(ctx, `query($source: ID!) {
+				mac(macOSVersion: "26.1") {
+					desktop { id }
+					tenant {
+						withDirectory(path: "src", directory: $source) {
+							withWorkdir(path: "src") {
+								withExec(args: ["false"]) {
+									directory(path: ".") { id }
+								}
+							}
+						}
+					}
+				}
+			}`, map[string]any{"source": sourceID})
+			require.NoError(t, err)
+		})
+	}
 }

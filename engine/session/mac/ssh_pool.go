@@ -195,7 +195,7 @@ func (m machine) reserve(ctx context.Context, environment string, exclusive bool
 					busy = true
 					continue
 				case sshPoolQuarantined:
-					failures = append(failures, fmt.Errorf("Mac quarantined after reset or verification failed: %w", err))
+					failures = append(failures, fmt.Errorf("quarantined Mac after reset or verification failed: %w", err))
 					continue
 				}
 			}
@@ -224,11 +224,11 @@ func (g *guest) releaseReservation(parent context.Context) error {
 		}
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != sshPoolBusy {
-			return fmt.Errorf("Mac quarantined after cleanup failed: %w", err)
+			return fmt.Errorf("quarantined Mac after cleanup failed: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("Mac reservation did not release: %w", ctx.Err())
+			return fmt.Errorf("timed out releasing the Mac reservation: %w", ctx.Err())
 		case <-time.After(time.Second):
 		}
 	}

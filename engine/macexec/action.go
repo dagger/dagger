@@ -51,11 +51,11 @@ func LocalPath(p string, allowRoot bool) error {
 }
 func (a Action) Validate() error {
 	if len(a.Args) == 0 || a.Args[0] == "" {
-		return errors.New("Mac action requires a command")
+		return errors.New("provide a command for the Mac action")
 	}
 	for _, arg := range a.Args {
 		if strings.ContainsRune(arg, 0) {
-			return errors.New("Mac action arguments cannot contain a null byte")
+			return errors.New("invalid null byte in a Mac action argument")
 		}
 	}
 	if err := LocalPath(a.Workdir, true); err != nil {
@@ -156,7 +156,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 		return err
 	}
 	if !c.SupportsCommandOutputPaths() {
-		return errors.New("Mac worker requires REAPI output_paths support")
+		return errors.New("the Mac worker must support REAPI output_paths")
 	}
 	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
 	wd := a.Workdir
@@ -186,7 +186,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 		return s
 	}
 	if !ec.Result.IsOk() {
-		return fmt.Errorf("Mac command exited %d (%s): %v\n%s", ec.Result.ExitCode, ec.Result.Status, ec.Result.Err, scrub(logs.Stderr()))
+		return errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, scrub(logs.Stderr())), ec.Result.Err)
 	}
 	return downloadOutputs(ctx, c, a, ec, dest, scrub(logs.Stdout()))
 }
