@@ -496,7 +496,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				if version == "" {
 					return false, nil
 				}
-				for _, artifact := range []string{"dagger-java-sdk", "dagger-clients-core"} {
+				for _, artifact := range []string{"dagger-java-sdk", "dagger-clients-core", "dagger-java-annotation-processor"} {
 					ok, err := registryHasVersion(ctx, mavenPomURL(mavenRepositoryURL, artifact, strings.TrimPrefix(version, "v")))
 					if !ok || err != nil {
 						return false, err

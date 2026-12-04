@@ -91,8 +91,10 @@ type JavaClientDev {
 
   """
   The libraries a release publishes, built by dagger/java-sdk:
-  dagger-java-sdk, the SDK library, and dagger-clients-core, the core client
-  generated from this workspace's API, as a Maven repository tree
+  dagger-java-sdk, the SDK library, dagger-clients-core, the core client
+  generated from this workspace's API, and dagger-java-annotation-processor,
+  the processor that generates a module's entrypoints, as a Maven repository
+  tree
   """
   libraries(
     """
@@ -235,7 +237,7 @@ cat > /settings.xml <<'EOF'
 <settings><servers><server><id>snapshots</id><username>${env.CENTRAL_USERNAME}</username><password>${env.CENTRAL_PASSWORD}</password></server></servers></settings>
 EOF
 cd /dist/io/dagger
-for a in dagger-java-sdk dagger-clients-core; do
+for a in *; do
   f="$a/$VERSION/$a-$VERSION"
   mvn --batch-mode --no-transfer-progress --settings /settings.xml \
     org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
