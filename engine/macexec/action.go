@@ -198,7 +198,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 	}
 	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  map[string]string{"dagger.mac.state": state},
-		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
+		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "input.paths", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
 	if err != nil {
