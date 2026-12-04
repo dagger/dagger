@@ -1,17 +1,20 @@
+#!/bin/sh
 set -eu
 mkdir build cache
 for name in runner storage scheduler worker; do
   case "$name" in
     worker)
-      for i in $(seq 1 120); do [ ! -S queue ] || break; sleep 0.1; done
+      for _ in $(seq 1 120); do [ ! -S queue ] || break; sleep 0.1; done
       ;;
   esac
   echo "(import 'cluster.libsonnet').$name" > "$name.jsonnet"
   nohup "$HOME/Library/Caches/dagger/mac-worker-v1/bb_$name" "$PWD/$name.jsonnet" </dev/null > "$name.log" 2>&1 &
   echo "$!" >> pids
 done
-for i in $(seq 1 120); do
-  for pid in $(cat pids); do kill -0 "$pid" 2>/dev/null || { cat ./*.log >&2; exit 1; }; done
+for _ in $(seq 1 120); do
+  while IFS= read -r pid; do
+    kill -0 "$pid" 2>/dev/null || { cat ./*.log >&2; exit 1; }
+  done < pids
   if [ -S api ] && [ -S runner ] && [ -S queue ]; then exit 0; fi
   sleep 0.25
 done
