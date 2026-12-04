@@ -35,7 +35,7 @@ func newMacCommand() *cobra.Command {
 	setCommandCapabilities(desktop, mayCallEngine, mayRenderPipeline)
 	desktop.Flags().StringVar(&flavor, "flavor", "", "Select a Mac flavor")
 	cmd := &cobra.Command{Use: "mac", Short: "Use a native Mac", GroupID: "toolbox"}
-	cmd.AddCommand(desktop)
+	cmd.AddCommand(desktop, newMacStatusCommand())
 	return cmd
 }
 

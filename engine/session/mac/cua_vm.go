@@ -150,6 +150,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 			return nil, errors.Join(errors.New("reserve a Cua Mac name"), err, lock.Close())
 		}
 		a.lock = lock
+		recordOwnerTrace(ctx, lock.Path())
 		c.mu.Lock()
 		c.live[a] = struct{}{}
 		c.mu.Unlock()
