@@ -37,7 +37,9 @@ hostKeyAlias = "native-demo-base"
 revision = "15.2-24C101-native-demo-v1"
 ```
 
-Lume clones the stopped VM for a lease and discards that clone on release. By default, the CLI reaches the clone over its NAT network. On a host without a route to that network, set `network = "gateway"`, put `cua-netgw` on `PATH`, and install the worker in the base VM before you stop it. Gateway mode disables guest internet access.
+Lume starts a headless clone for the first ordinary action. In the same CLI session, compatible tenants reuse that Mac and get separate workspaces. To share a pinned base or durable prepared state between concurrent CLI sessions, set the same `trustDomain` on the matching machine entries. The last session releases its clone. Exclusive tenants, actions with secrets, and system preparation use dedicated leases. Interactive access also needs exclusive use of a Mac.
+
+By default, the CLI reaches the clone over its NAT network. On a host without a route to that network, set `network = "gateway"`, put `cua-netgw` on `PATH`, and install the worker in the base VM before you stop it. Gateway mode disables guest internet access.
 
 If the CLI stops without releasing a clone, the next allocation through the same Lume executable removes the abandoned clone. An active allocation has a lock. The provider waits at least five minutes before it reclaims a clone whose creation did not finish.
 
@@ -62,6 +64,10 @@ revision = "15.2-24C101-native-demo-v1"
 ```
 
 Set `trustDomain` on a dedicated pool to allow compatible, trusted tenants to run on the same Mac at the same time. Each action has a separate workspace. When the group finishes, the provider runs the configured reset.
+
+With Lume, compatible batch actions in one CLI session can use the same VM. Set `trustDomain` and the machine revision fields to share across CLI sessions for the same local user. Use the same domain only for workloads that trust each other. Workspaces and worker processes are separate, but actions share the guest account. Use an exclusive tenant for actions that start processes in a separate process group or session. Exclusive work, secret-bearing actions, and preparation use dedicated VMs.
+
+The provider keeps a shared VM while a CLI session uses it. An interrupted or failed action prevents new work on that VM. The provider removes it after its active actions finish. If the host reaches its active VM limit, the provider can remove a shared VM with no active action and retry the allocation once.
 
 Set `revision` and `macOSBuild` to let the Engine reuse results across sessions from the same CLI host. Also set `xcodeBuild` when the entry has an `xcodeVersion`. Change `revision` when you change the base image or toolchain. If the identity is incomplete, results stay in the current session. Use the prototype with trusted workloads.
 
