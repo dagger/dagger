@@ -45,7 +45,7 @@ type machine struct {
 	Revision, Image, User, IdentityFile, KnownHostsFile, HostKeyAlias string
 	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
 	Endpoints, Reset                                                  []string
-	AllowSystem, AllowRoot                                            bool
+	AllowSystem, AllowRoot, AllowTerminal                             bool
 	DesktopPort                                                       uint16
 }
 
@@ -66,6 +66,7 @@ type Provider struct {
 	snapshots     map[string]string // stopped VM name to environment
 	preparations  map[string]*preparation
 	connections   map[string]leaseSocket
+	affinities    map[string]*guestAffinity
 }
 
 type preparation struct {
@@ -90,6 +91,7 @@ func NewProvider(ctx context.Context, host string) *Provider {
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
 		machines: make(map[string]machine), snapshots: make(map[string]string),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
+		affinities: make(map[string]*guestAffinity),
 	}
 }
 
@@ -121,15 +123,31 @@ func (p *Provider) Close() error {
 		p.active.Wait()
 		var group sync.WaitGroup
 		slots := make(chan struct{}, 4)
-		for id := range p.snapshots {
+		// Taking a copy also keeps cleanup free to update the affinity map.
+		var affinities []string
+		for id := range p.affinities {
+			affinities = append(affinities, id)
+		}
+		clean := func(cleanup func() error) {
 			slots <- struct{}{}
 			group.Go(func() {
 				defer func() { <-slots }()
-				if err := (&guest{vm: id}).dispose(p.root); err != nil {
+				if err := cleanup(); err != nil {
 					p.mu.Lock()
-					p.closeErr = errors.Join(p.closeErr, fmt.Errorf("remove Mac snapshot %q: %w", id, err))
+					p.closeErr = errors.Join(p.closeErr, err)
 					p.mu.Unlock()
 				}
+			})
+		}
+		for _, id := range affinities {
+			clean(func() error { return p.releaseAffinity(p.root, id) })
+		}
+		for id := range p.snapshots {
+			clean(func() error {
+				if err := (&guest{vm: id}).dispose(p.root); err != nil {
+					return fmt.Errorf("remove Mac snapshot %q: %w", id, err)
+				}
+				return nil
 			})
 		}
 		group.Wait()
@@ -377,6 +395,11 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 			return nil, err
 		}
 	}
+	if len(replay) > 0 {
+		if err := g.verify(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return g, nil
 }
 
@@ -431,11 +454,15 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := validateSecrets(r.Secrets); err != nil {
 		return err
 	}
-	g, err := p.allocate(ctx, r.Environment, r.State, r.Replay, r.Exclusive || len(r.Secrets) > 0)
+	use := guestBatch
+	if len(r.Secrets) > 0 {
+		use = guestSecret
+	}
+	ctx, g, release, err := p.acquireGuest(ctx, r.Environment, r.State, r.Replay, r.Exclusive || use == guestSecret, r.Affinity, use)
 	if err != nil {
 		return err
 	}
-	defer func() { rerr = errors.Join(rerr, g.release(ctx)) }()
+	defer func() { rerr = errors.Join(rerr, release()) }()
 	state := r.State
 	if state == "" {
 		state = r.Environment
@@ -453,7 +480,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		p.mu.Unlock()
 		cancel()
 	}()
-	if err := send(ctx, func() error { return stream.Send(&LeaseResponse{Id: g.id}) }); err != nil {
+	ready := &LeaseResponse{Id: g.id}
+	if use == guestSecret {
+		ready.SecretFile = g.dir + "/secrets"
+	}
+	if err := send(ctx, func() error { return stream.Send(ready) }); err != nil {
 		return err
 	}
 	return waitForRelease(ctx, stream.Recv)
@@ -485,6 +516,7 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 
 type guest struct {
 	config                   machine
+	parent                   *guest // retained allocation for this operation
 	gateway                  *lumeGateway
 	id, endpoint, vm, socket string
 	dir, localDir            string
@@ -694,6 +726,9 @@ func (g *guest) release(ctx context.Context) (rerr error) {
 	var err error
 	if g.localDir != "" {
 		err = os.RemoveAll(g.localDir)
+	}
+	if g.parent != nil {
+		return errors.Join(err, g.cleanupOperation(ctx))
 	}
 	if g.vm != "" {
 		return errors.Join(err, g.dispose(ctx))

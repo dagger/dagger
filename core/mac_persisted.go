@@ -60,6 +60,7 @@ type persistedMacTenant struct {
 	Workspace uint64
 	Last      uint64
 	Exclusive bool
+	Affinity  string `json:",omitempty"`
 	Workdir   string
 	Env       map[string]string
 	Secrets   map[string]uint64
@@ -86,7 +87,7 @@ var persistedMacTenantVisitor = persistedStructVisitor("", func(p *persistedMacT
 })
 
 func (t *MacTenant) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
-	payload := persistedMacTenant{Exclusive: t.Exclusive, Workdir: t.Workdir, Env: t.Env, Secrets: make(map[string]uint64, len(t.Secrets))}
+	payload := persistedMacTenant{Exclusive: t.Exclusive, Affinity: t.Affinity, Workdir: t.Workdir, Env: t.Env, Secrets: make(map[string]uint64, len(t.Secrets))}
 	var err error
 	payload.Machine, err = encodePersistedObjectRef(enc, t.Machine, "Mac tenant machine")
 	if err != nil {
@@ -116,7 +117,7 @@ func (*MacTenant) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
-	t := &MacTenant{Exclusive: p.Exclusive, Workdir: p.Workdir, Env: p.Env, Secrets: make(map[string]dagql.ObjectResult[*Secret], len(p.Secrets))}
+	t := &MacTenant{Exclusive: p.Exclusive, Affinity: p.Affinity, Workdir: p.Workdir, Env: p.Env, Secrets: make(map[string]dagql.ObjectResult[*Secret], len(p.Secrets))}
 	var err error
 	t.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac tenant machine")
 	if err != nil {

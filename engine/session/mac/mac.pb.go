@@ -339,6 +339,7 @@ type LeaseRequest struct {
 	Replay      []*Command        `protobuf:"bytes,3,rep,name=replay,proto3" json:"replay,omitempty"`
 	Exclusive   bool              `protobuf:"varint,4,opt,name=exclusive,proto3" json:"exclusive,omitempty"`
 	Secrets     map[string]string `protobuf:"bytes,5,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
+	Affinity    string            `protobuf:"bytes,6,opt,name=affinity,proto3" json:"affinity,omitempty"`
 }
 
 func (m *LeaseRequest) Reset()      { *m = LeaseRequest{} }
@@ -408,8 +409,16 @@ func (m *LeaseRequest) GetSecrets() map[string]string {
 	return nil
 }
 
+func (m *LeaseRequest) GetAffinity() string {
+	if m != nil {
+		return m.Affinity
+	}
+	return ""
+}
+
 type LeaseResponse struct {
-	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Id         string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	SecretFile string `protobuf:"bytes,2,opt,name=secret_file,json=secretFile,proto3" json:"secret_file,omitempty"`
 }
 
 func (m *LeaseResponse) Reset()      { *m = LeaseResponse{} }
@@ -447,6 +456,13 @@ var xxx_messageInfo_LeaseResponse proto.InternalMessageInfo
 func (m *LeaseResponse) GetId() string {
 	if m != nil {
 		return m.Id
+	}
+	return ""
+}
+
+func (m *LeaseResponse) GetSecretFile() string {
+	if m != nil {
+		return m.SecretFile
 	}
 	return ""
 }
@@ -506,6 +522,7 @@ type DesktopRequest struct {
 	Environment string     `protobuf:"bytes,1,opt,name=environment,proto3" json:"environment,omitempty"`
 	State       string     `protobuf:"bytes,2,opt,name=state,proto3" json:"state,omitempty"`
 	Replay      []*Command `protobuf:"bytes,3,rep,name=replay,proto3" json:"replay,omitempty"`
+	Affinity    string     `protobuf:"bytes,4,opt,name=affinity,proto3" json:"affinity,omitempty"`
 }
 
 func (m *DesktopRequest) Reset()      { *m = DesktopRequest{} }
@@ -561,6 +578,13 @@ func (m *DesktopRequest) GetReplay() []*Command {
 	return nil
 }
 
+func (m *DesktopRequest) GetAffinity() string {
+	if m != nil {
+		return m.Affinity
+	}
+	return ""
+}
+
 type DesktopResponse struct {
 	Port uint32 `protobuf:"varint,1,opt,name=port,proto3" json:"port,omitempty"`
 	Id   string `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
@@ -612,6 +636,84 @@ func (m *DesktopResponse) GetId() string {
 	return ""
 }
 
+type AffinityRequest struct {
+	Affinity string `protobuf:"bytes,1,opt,name=affinity,proto3" json:"affinity,omitempty"`
+}
+
+func (m *AffinityRequest) Reset()      { *m = AffinityRequest{} }
+func (*AffinityRequest) ProtoMessage() {}
+func (*AffinityRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{10}
+}
+func (m *AffinityRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AffinityRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AffinityRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AffinityRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AffinityRequest.Merge(m, src)
+}
+func (m *AffinityRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *AffinityRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_AffinityRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AffinityRequest proto.InternalMessageInfo
+
+func (m *AffinityRequest) GetAffinity() string {
+	if m != nil {
+		return m.Affinity
+	}
+	return ""
+}
+
+type AffinityReleased struct {
+}
+
+func (m *AffinityReleased) Reset()      { *m = AffinityReleased{} }
+func (*AffinityReleased) ProtoMessage() {}
+func (*AffinityReleased) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{11}
+}
+func (m *AffinityReleased) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *AffinityReleased) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_AffinityReleased.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *AffinityReleased) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_AffinityReleased.Merge(m, src)
+}
+func (m *AffinityReleased) XXX_Size() int {
+	return m.Size()
+}
+func (m *AffinityReleased) XXX_DiscardUnknown() {
+	xxx_messageInfo_AffinityReleased.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_AffinityReleased proto.InternalMessageInfo
+
 func init() {
 	proto.RegisterType((*Requirements)(nil), "dagger.mac.Requirements")
 	proto.RegisterType((*Environment)(nil), "dagger.mac.Environment")
@@ -624,56 +726,63 @@ func init() {
 	proto.RegisterType((*Bytes)(nil), "dagger.mac.Bytes")
 	proto.RegisterType((*DesktopRequest)(nil), "dagger.mac.DesktopRequest")
 	proto.RegisterType((*DesktopResponse)(nil), "dagger.mac.DesktopResponse")
+	proto.RegisterType((*AffinityRequest)(nil), "dagger.mac.AffinityRequest")
+	proto.RegisterType((*AffinityReleased)(nil), "dagger.mac.AffinityReleased")
 }
 
 func init() { proto.RegisterFile("mac.proto", fileDescriptor_6e48e4416ef3ea5f) }
 
 var fileDescriptor_6e48e4416ef3ea5f = []byte{
-	// 689 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x54, 0x4d, 0x6b, 0x13, 0x41,
-	0x18, 0xce, 0x24, 0xcd, 0xd7, 0x9b, 0xb4, 0xea, 0x28, 0x36, 0xae, 0xb2, 0x0d, 0x2b, 0x42, 0xa1,
-	0x34, 0xd5, 0x96, 0x82, 0x14, 0x41, 0xa9, 0xd6, 0x93, 0x82, 0x6c, 0xc1, 0x83, 0x17, 0x99, 0x6e,
-	0xde, 0x26, 0x4b, 0xb3, 0x3b, 0xeb, 0xcc, 0x66, 0x69, 0x6e, 0x1e, 0x3c, 0x8b, 0x3f, 0x43, 0xf0,
-	0x3f, 0x78, 0xf6, 0xd8, 0x63, 0x8f, 0x36, 0xbd, 0x78, 0xec, 0x4f, 0x90, 0xf9, 0x48, 0xb2, 0xb1,
-	0x15, 0x3c, 0x79, 0xca, 0xfb, 0xf1, 0x64, 0x9e, 0xe7, 0x79, 0xdf, 0xd9, 0x81, 0x7a, 0xc4, 0x82,
-	0x4e, 0x22, 0x78, 0xca, 0x29, 0x74, 0x59, 0xaf, 0x87, 0xa2, 0x13, 0xb1, 0xc0, 0xfb, 0x44, 0xa0,
-	0xe9, 0xe3, 0x87, 0x61, 0x28, 0x30, 0xc2, 0x38, 0x95, 0x94, 0xc2, 0x02, 0x13, 0x41, 0xbf, 0x45,
-	0xda, 0x64, 0xb5, 0xee, 0xeb, 0x98, 0xde, 0x86, 0xca, 0xe1, 0x80, 0x65, 0x5c, 0xb4, 0x8a, 0xba,
-	0x6a, 0x33, 0x7a, 0x1f, 0x16, 0x23, 0x16, 0x70, 0xf9, 0x3e, 0x43, 0x21, 0x43, 0x1e, 0xb7, 0x4a,
-	0xba, 0xdd, 0xd4, 0xc5, 0xb7, 0xa6, 0xa6, 0x40, 0xc7, 0x01, 0xef, 0xe2, 0x14, 0xb4, 0x60, 0x40,
-	0xba, 0x68, 0x41, 0xde, 0x37, 0x02, 0x8d, 0xbd, 0x38, 0x0b, 0x05, 0x8f, 0x95, 0x0c, 0xba, 0x04,
-	0xc5, 0xb0, 0x6b, 0x35, 0x14, 0xc3, 0x2e, 0x75, 0xa0, 0x26, 0x63, 0x96, 0xc8, 0x3e, 0x4f, 0xb5,
-	0x86, 0x9a, 0x3f, 0xcd, 0xa7, 0x8a, 0x4b, 0x39, 0xc5, 0x2b, 0xd0, 0x30, 0xca, 0x0e, 0x86, 0xe1,
-	0xa0, 0x6b, 0x29, 0x41, 0x97, 0x76, 0x55, 0x45, 0x01, 0x8c, 0x2a, 0x03, 0x28, 0x1b, 0x80, 0x2e,
-	0x19, 0x80, 0x03, 0x35, 0x81, 0x59, 0xa8, 0x15, 0x57, 0x74, 0x77, 0x9a, 0x7b, 0x8f, 0xa0, 0xfa,
-	0x9c, 0x47, 0x11, 0x8b, 0xbb, 0x86, 0xbc, 0x27, 0x5b, 0xa4, 0x5d, 0x32, 0xe4, 0x3d, 0x3d, 0x42,
-	0xc1, 0xa7, 0x42, 0x75, 0xec, 0x65, 0xd0, 0x78, 0x23, 0x30, 0x61, 0x82, 0xa5, 0x6a, 0x28, 0x6d,
-	0x68, 0xe0, 0xcc, 0xae, 0x35, 0x9a, 0x2f, 0xa9, 0x99, 0x27, 0x4c, 0x60, 0x6c, 0x8e, 0xa9, 0xfb,
-	0x36, 0xa3, 0xeb, 0x50, 0x0d, 0x0c, 0xb7, 0x36, 0xdc, 0xd8, 0xbc, 0xd9, 0x99, 0xad, 0xb3, 0x63,
-	0x65, 0xf9, 0x13, 0x8c, 0xb7, 0x0c, 0xe5, 0xfd, 0x94, 0xa5, 0xf8, 0xe7, 0x44, 0xbd, 0xcf, 0x45,
-	0x68, 0xbe, 0x42, 0x26, 0x51, 0x6d, 0x1f, 0x65, 0xfa, 0x0f, 0x92, 0x6e, 0x41, 0x59, 0xaa, 0xb3,
-	0xac, 0x22, 0x93, 0xd0, 0x35, 0xa8, 0x08, 0x4c, 0x06, 0x6c, 0xd4, 0x2a, 0xb5, 0x4b, 0x7f, 0xd3,
-	0x63, 0x21, 0xf4, 0x1e, 0xd4, 0xf1, 0x38, 0x18, 0x0c, 0x65, 0x98, 0xa1, 0xde, 0x4a, 0xcd, 0x9f,
-	0x15, 0xe8, 0x53, 0xa8, 0x4a, 0x0c, 0x04, 0xa6, 0xb2, 0x55, 0xd6, 0x67, 0x3d, 0xc8, 0x9f, 0x95,
-	0x57, 0xdb, 0xd9, 0x37, 0xb8, 0xbd, 0x38, 0x15, 0x23, 0x7f, 0xf2, 0x2f, 0x67, 0x07, 0x9a, 0xf9,
-	0x06, 0xbd, 0x0e, 0xa5, 0x23, 0x1c, 0x59, 0x2f, 0x2a, 0x54, 0x1e, 0x32, 0x36, 0x18, 0x4e, 0x3d,
-	0xe8, 0x64, 0xa7, 0xf8, 0x98, 0x78, 0x2b, 0xb0, 0x68, 0x19, 0x64, 0xc2, 0x63, 0x79, 0x79, 0x62,
-	0xeb, 0x50, 0xde, 0x1d, 0xa5, 0xa8, 0xf7, 0xdb, 0x65, 0x29, 0xd3, 0xad, 0xa6, 0xaf, 0x63, 0xc5,
-	0x84, 0xfc, 0xd0, 0xae, 0x5c, 0x85, 0xde, 0x10, 0x96, 0x5e, 0xa0, 0x3c, 0x4a, 0x79, 0xf2, 0x3f,
-	0x27, 0xec, 0x6d, 0xc3, 0xb5, 0x29, 0xad, 0x35, 0x42, 0x61, 0x21, 0xe1, 0xc2, 0x10, 0x2e, 0xfa,
-	0x3a, 0xb6, 0xe6, 0x8a, 0x13, 0x73, 0x9b, 0xdf, 0x8b, 0x50, 0x7b, 0xcd, 0x82, 0x7e, 0x18, 0xa3,
-	0xa4, 0x4f, 0xa0, 0xea, 0xa3, 0xe4, 0x83, 0x0c, 0x69, 0x2b, 0xcf, 0x95, 0x7f, 0x28, 0x9c, 0xe5,
-	0x7c, 0x27, 0xff, 0xed, 0x6e, 0x43, 0xd5, 0x5c, 0x75, 0xa4, 0x73, 0x98, 0xdc, 0xfd, 0x77, 0x6e,
-	0xe4, 0x1b, 0xe6, 0x82, 0x3e, 0x83, 0xb2, 0x9e, 0xff, 0x3c, 0x65, 0x7e, 0xe9, 0xce, 0x9d, 0x2b,
-	0x3a, 0xc6, 0xe3, 0x2a, 0x79, 0x48, 0xe8, 0x96, 0xfa, 0x2c, 0xe3, 0x18, 0x83, 0x94, 0xce, 0x9d,
-	0xaf, 0xb7, 0xe6, 0x5c, 0x2e, 0xe9, 0x3f, 0xbd, 0x84, 0xaa, 0x9d, 0x17, 0x75, 0xf2, 0x88, 0xf9,
-	0xdd, 0x39, 0x77, 0xaf, 0xec, 0xcd, 0xc8, 0x77, 0xd9, 0xc9, 0x99, 0x5b, 0x38, 0x3d, 0x73, 0x0b,
-	0x17, 0x67, 0x2e, 0xf9, 0x38, 0x76, 0xc9, 0xd7, 0xb1, 0x4b, 0x7e, 0x8c, 0x5d, 0x72, 0x32, 0x76,
-	0xc9, 0xcf, 0xb1, 0x4b, 0x7e, 0x8d, 0xdd, 0xc2, 0xc5, 0xd8, 0x25, 0x5f, 0xce, 0xdd, 0xc2, 0xc9,
-	0xb9, 0x5b, 0x38, 0x3d, 0x77, 0x0b, 0xef, 0xd6, 0x7a, 0x61, 0xda, 0x1f, 0x1e, 0x74, 0x02, 0x1e,
-	0x6d, 0x18, 0x82, 0xc9, 0x0f, 0xc6, 0xbd, 0x30, 0xc6, 0x0d, 0x89, 0x52, 0x3d, 0x39, 0x1b, 0x11,
-	0x0b, 0x0e, 0x2a, 0xfa, 0xf9, 0xde, 0xfa, 0x3d, 0x00, 0xe1, 0xef, 0x31, 0xe1, 0xcb, 0x05, 0x00,
-	0x00,
+	// 770 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x55, 0xcd, 0x8e, 0x1b, 0x45,
+	0x10, 0x76, 0xfb, 0xdf, 0x65, 0x6f, 0x36, 0x34, 0x88, 0x98, 0x21, 0x1a, 0xac, 0x41, 0x48, 0x91,
+	0xa2, 0xf5, 0x42, 0xa2, 0x48, 0x28, 0x42, 0x22, 0x2c, 0x24, 0xa7, 0x20, 0xa1, 0x89, 0xc4, 0x81,
+	0x4b, 0xd4, 0x3b, 0x53, 0xb6, 0x47, 0x99, 0x99, 0x1e, 0xba, 0xc7, 0xa3, 0xf8, 0xc6, 0x81, 0x23,
+	0x07, 0x78, 0x0b, 0x04, 0x2f, 0xc2, 0x71, 0x8f, 0x39, 0xb2, 0xde, 0x0b, 0xc7, 0x7d, 0x04, 0xd4,
+	0x3f, 0x33, 0x6e, 0xef, 0x2e, 0x12, 0xa7, 0x9c, 0xdc, 0x55, 0xf5, 0x75, 0xd5, 0x57, 0x5f, 0xd5,
+	0xb4, 0x61, 0x94, 0xb1, 0x68, 0x5e, 0x08, 0x5e, 0x72, 0x0a, 0x31, 0x5b, 0x2e, 0x51, 0xcc, 0x33,
+	0x16, 0x05, 0x3f, 0x13, 0x98, 0x84, 0xf8, 0xe3, 0x3a, 0x11, 0x98, 0x61, 0x5e, 0x4a, 0x4a, 0xa1,
+	0xcb, 0x44, 0xb4, 0x9a, 0x92, 0x19, 0xb9, 0x37, 0x0a, 0xf5, 0x99, 0xbe, 0x0f, 0xfd, 0x45, 0xca,
+	0x2a, 0x2e, 0xa6, 0x6d, 0xed, 0xb5, 0x16, 0xfd, 0x18, 0x0e, 0x32, 0x16, 0x71, 0xf9, 0xb2, 0x42,
+	0x21, 0x13, 0x9e, 0x4f, 0x3b, 0x3a, 0x3c, 0xd1, 0xce, 0xef, 0x8d, 0x4f, 0x81, 0x5e, 0x47, 0x3c,
+	0xc6, 0x06, 0xd4, 0x35, 0x20, 0xed, 0xb4, 0xa0, 0xe0, 0x4f, 0x02, 0xe3, 0xa7, 0x79, 0x95, 0x08,
+	0x9e, 0x2b, 0x1a, 0xf4, 0x16, 0xb4, 0x93, 0xd8, 0x72, 0x68, 0x27, 0x31, 0xf5, 0x60, 0x28, 0x73,
+	0x56, 0xc8, 0x15, 0x2f, 0x35, 0x87, 0x61, 0xd8, 0xd8, 0x0d, 0xe3, 0x8e, 0xc3, 0xf8, 0x23, 0x18,
+	0x1b, 0x66, 0xa7, 0xeb, 0x24, 0x8d, 0x6d, 0x49, 0xd0, 0xae, 0x13, 0xe5, 0x51, 0x00, 0xc3, 0xca,
+	0x00, 0x7a, 0x06, 0xa0, 0x5d, 0x06, 0xe0, 0xc1, 0x50, 0x60, 0x95, 0x68, 0xc6, 0x7d, 0x1d, 0x6d,
+	0xec, 0xe0, 0x33, 0x18, 0x7c, 0xcd, 0xb3, 0x8c, 0xe5, 0xb1, 0x29, 0xbe, 0x94, 0x53, 0x32, 0xeb,
+	0x98, 0xe2, 0x4b, 0x2d, 0xa1, 0xe0, 0x0d, 0x51, 0x7d, 0x0e, 0x2a, 0x18, 0x7f, 0x27, 0xb0, 0x60,
+	0x82, 0x95, 0x4a, 0x94, 0x19, 0x8c, 0x71, 0xd7, 0xae, 0x6d, 0xd4, 0x75, 0x29, 0xcd, 0x0b, 0x26,
+	0x30, 0x37, 0x69, 0x46, 0xa1, 0xb5, 0xe8, 0x11, 0x0c, 0x22, 0x53, 0x5b, 0x37, 0x3c, 0x7e, 0xf0,
+	0xee, 0x7c, 0x37, 0xce, 0xb9, 0xa5, 0x15, 0xd6, 0x98, 0xe0, 0x0e, 0xf4, 0x5e, 0x94, 0xac, 0xc4,
+	0xab, 0x8a, 0x06, 0x7f, 0xb4, 0x61, 0xf2, 0x1c, 0x99, 0x44, 0x35, 0x7d, 0x94, 0xe5, 0xff, 0xa0,
+	0xf4, 0x1e, 0xf4, 0xa4, 0xca, 0x65, 0x19, 0x19, 0x83, 0xde, 0x87, 0xbe, 0xc0, 0x22, 0x65, 0x9b,
+	0x69, 0x67, 0xd6, 0xf9, 0x2f, 0x3e, 0x16, 0x42, 0xef, 0xc2, 0x08, 0x5f, 0x47, 0xe9, 0x5a, 0x26,
+	0x15, 0xea, 0xa9, 0x0c, 0xc3, 0x9d, 0x83, 0x7e, 0x09, 0x03, 0x89, 0x91, 0xc0, 0x52, 0x4e, 0x7b,
+	0x3a, 0xd7, 0x27, 0x6e, 0x2e, 0x97, 0xed, 0xfc, 0x85, 0xc1, 0x3d, 0xcd, 0x4b, 0xb1, 0x09, 0xeb,
+	0x5b, 0x6a, 0x68, 0x6c, 0xb1, 0x48, 0xf2, 0xa4, 0xdc, 0xd4, 0x43, 0xab, 0x6d, 0xef, 0x31, 0x4c,
+	0xdc, 0x4b, 0xf4, 0x36, 0x74, 0x5e, 0xe1, 0xc6, 0xf6, 0xa9, 0x8e, 0xaa, 0xbf, 0x8a, 0xa5, 0xeb,
+	0xa6, 0x3f, 0x6d, 0x3c, 0x6e, 0x7f, 0x4e, 0x82, 0x27, 0x70, 0x60, 0xab, 0xcb, 0x82, 0xe7, 0xf2,
+	0x9a, 0x9a, 0x6a, 0x9d, 0x0c, 0x87, 0x97, 0x8b, 0x24, 0xad, 0x13, 0x80, 0x71, 0x3d, 0x4b, 0x52,
+	0x0c, 0x8e, 0xa0, 0x77, 0xb2, 0x29, 0x51, 0x2f, 0x47, 0xcc, 0x4a, 0xa6, 0xef, 0x4e, 0x42, 0x7d,
+	0x56, 0x54, 0x90, 0x2f, 0xec, 0xbe, 0xa8, 0x63, 0xf0, 0x1b, 0x81, 0x5b, 0xdf, 0xa0, 0x7c, 0x55,
+	0xf2, 0xe2, 0xad, 0xce, 0xc7, 0x15, 0xb0, 0xbb, 0x2f, 0x60, 0xf0, 0x08, 0x0e, 0x1b, 0x4a, 0x56,
+	0x06, 0x0a, 0xdd, 0x82, 0x0b, 0x43, 0xe6, 0x20, 0xd4, 0x67, 0x2b, 0x4d, 0xbb, 0x59, 0xb4, 0x23,
+	0x38, 0xfc, 0xca, 0xa6, 0xa8, 0x5b, 0x71, 0xab, 0x90, 0x2b, 0x55, 0x28, 0xdc, 0xde, 0xc1, 0x53,
+	0x25, 0x7a, 0xfc, 0xe0, 0x97, 0x0e, 0x0c, 0xbf, 0x65, 0xd1, 0x2a, 0xc9, 0x51, 0xd2, 0x2f, 0x60,
+	0x10, 0xa2, 0xe4, 0x69, 0x85, 0x74, 0xea, 0xb6, 0xe2, 0xbe, 0x62, 0xde, 0x1d, 0x37, 0xe2, 0x3e,
+	0x2c, 0x8f, 0x60, 0x60, 0xbe, 0x43, 0xa4, 0x7b, 0x18, 0xe7, 0xe3, 0xf4, 0xde, 0x71, 0x03, 0xe6,
+	0xeb, 0x79, 0x02, 0x3d, 0xbd, 0x00, 0xfb, 0x25, 0xdd, 0x8d, 0xf4, 0x3e, 0xb8, 0x21, 0x62, 0x64,
+	0xba, 0x47, 0x3e, 0x25, 0xf4, 0xa1, 0x7a, 0x33, 0xf2, 0x1c, 0xa3, 0x92, 0xee, 0xe5, 0xd7, 0x5b,
+	0xe1, 0x5d, 0x77, 0xe9, 0x4b, 0xcf, 0x60, 0x60, 0x25, 0xa7, 0x9e, 0x8b, 0xd8, 0x5f, 0x0d, 0xef,
+	0xc3, 0x1b, 0x63, 0x4e, 0xf1, 0xe7, 0x70, 0x68, 0xc5, 0xac, 0xb5, 0xa5, 0x7b, 0x77, 0xae, 0x0c,
+	0xc8, 0xbb, 0x7b, 0x73, 0xd0, 0x8c, 0xe3, 0x84, 0x9d, 0x9d, 0xfb, 0xad, 0x37, 0xe7, 0x7e, 0xeb,
+	0xf2, 0xdc, 0x27, 0x3f, 0x6d, 0x7d, 0xf2, 0xfb, 0xd6, 0x27, 0x7f, 0x6d, 0x7d, 0x72, 0xb6, 0xf5,
+	0xc9, 0xdf, 0x5b, 0x9f, 0xfc, 0xb3, 0xf5, 0x5b, 0x97, 0x5b, 0x9f, 0xfc, 0x7a, 0xe1, 0xb7, 0xce,
+	0x2e, 0xfc, 0xd6, 0x9b, 0x0b, 0xbf, 0xf5, 0xc3, 0xfd, 0x65, 0x52, 0xae, 0xd6, 0xa7, 0xf3, 0x88,
+	0x67, 0xc7, 0x26, 0x7b, 0xfd, 0x83, 0xf9, 0x32, 0xc9, 0xf1, 0x58, 0xa2, 0x54, 0xaf, 0xeb, 0x71,
+	0xc6, 0xa2, 0xd3, 0xbe, 0xfe, 0xa7, 0x7a, 0xf8, 0xef, 0x00, 0x08, 0xa8, 0x29, 0x75, 0xb6, 0x06,
+	0x00, 0x00,
 }
 
 func (this *Requirements) Equal(that interface{}) bool {
@@ -878,6 +987,9 @@ func (this *LeaseRequest) Equal(that interface{}) bool {
 			return false
 		}
 	}
+	if this.Affinity != that1.Affinity {
+		return false
+	}
 	return true
 }
 func (this *LeaseResponse) Equal(that interface{}) bool {
@@ -900,6 +1012,9 @@ func (this *LeaseResponse) Equal(that interface{}) bool {
 		return false
 	}
 	if this.Id != that1.Id {
+		return false
+	}
+	if this.SecretFile != that1.SecretFile {
 		return false
 	}
 	return true
@@ -964,6 +1079,9 @@ func (this *DesktopRequest) Equal(that interface{}) bool {
 			return false
 		}
 	}
+	if this.Affinity != that1.Affinity {
+		return false
+	}
 	return true
 }
 func (this *DesktopResponse) Equal(that interface{}) bool {
@@ -989,6 +1107,51 @@ func (this *DesktopResponse) Equal(that interface{}) bool {
 		return false
 	}
 	if this.Id != that1.Id {
+		return false
+	}
+	return true
+}
+func (this *AffinityRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AffinityRequest)
+	if !ok {
+		that2, ok := that.(AffinityRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Affinity != that1.Affinity {
+		return false
+	}
+	return true
+}
+func (this *AffinityReleased) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*AffinityReleased)
+	if !ok {
+		that2, ok := that.(AffinityReleased)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
 		return false
 	}
 	return true
@@ -1060,7 +1223,7 @@ func (this *LeaseRequest) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 9)
+	s := make([]string, 0, 10)
 	s = append(s, "&mac.LeaseRequest{")
 	s = append(s, "Environment: "+fmt.Sprintf("%#v", this.Environment)+",\n")
 	s = append(s, "State: "+fmt.Sprintf("%#v", this.State)+",\n")
@@ -1081,6 +1244,7 @@ func (this *LeaseRequest) GoString() string {
 	if this.Secrets != nil {
 		s = append(s, "Secrets: "+mapStringForSecrets+",\n")
 	}
+	s = append(s, "Affinity: "+fmt.Sprintf("%#v", this.Affinity)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1088,9 +1252,10 @@ func (this *LeaseResponse) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 5)
+	s := make([]string, 0, 6)
 	s = append(s, "&mac.LeaseResponse{")
 	s = append(s, "Id: "+fmt.Sprintf("%#v", this.Id)+",\n")
+	s = append(s, "SecretFile: "+fmt.Sprintf("%#v", this.SecretFile)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1109,13 +1274,14 @@ func (this *DesktopRequest) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 7)
+	s := make([]string, 0, 8)
 	s = append(s, "&mac.DesktopRequest{")
 	s = append(s, "Environment: "+fmt.Sprintf("%#v", this.Environment)+",\n")
 	s = append(s, "State: "+fmt.Sprintf("%#v", this.State)+",\n")
 	if this.Replay != nil {
 		s = append(s, "Replay: "+fmt.Sprintf("%#v", this.Replay)+",\n")
 	}
+	s = append(s, "Affinity: "+fmt.Sprintf("%#v", this.Affinity)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1127,6 +1293,25 @@ func (this *DesktopResponse) GoString() string {
 	s = append(s, "&mac.DesktopResponse{")
 	s = append(s, "Port: "+fmt.Sprintf("%#v", this.Port)+",\n")
 	s = append(s, "Id: "+fmt.Sprintf("%#v", this.Id)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AffinityRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 5)
+	s = append(s, "&mac.AffinityRequest{")
+	s = append(s, "Affinity: "+fmt.Sprintf("%#v", this.Affinity)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *AffinityReleased) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 4)
+	s = append(s, "&mac.AffinityReleased{")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1153,12 +1338,13 @@ const _ = grpc.SupportPackageIsVersion4
 type MachinesClient interface {
 	Resolve(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error)
 	Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error)
-	// The stream owns one lease. After the ready response, closing its send
-	// side requests release. The final status reports cleanup.
+	// The stream owns one operation. An affinity holds its guest across operations.
+	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error)
 	Connect(ctx context.Context, opts ...grpc.CallOption) (Machines_ConnectClient, error)
-	// Desktop holds an exclusive lease until the client closes its send side.
+	// Desktop holds an exclusive operation until the client closes its send side.
 	Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error)
+	ReleaseAffinity(ctx context.Context, in *AffinityRequest, opts ...grpc.CallOption) (*AffinityReleased, error)
 }
 
 type machinesClient struct {
@@ -1280,16 +1466,26 @@ func (x *machinesDesktopClient) Recv() (*DesktopResponse, error) {
 	return m, nil
 }
 
+func (c *machinesClient) ReleaseAffinity(ctx context.Context, in *AffinityRequest, opts ...grpc.CallOption) (*AffinityReleased, error) {
+	out := new(AffinityReleased)
+	err := c.cc.Invoke(ctx, "/dagger.mac.Machines/ReleaseAffinity", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MachinesServer is the server API for Machines service.
 type MachinesServer interface {
 	Resolve(context.Context, *Requirements) (*Environment, error)
 	Prepare(context.Context, *Preparation) (*State, error)
-	// The stream owns one lease. After the ready response, closing its send
-	// side requests release. The final status reports cleanup.
+	// The stream owns one operation. An affinity holds its guest across operations.
+	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(Machines_LeaseServer) error
 	Connect(Machines_ConnectServer) error
-	// Desktop holds an exclusive lease until the client closes its send side.
+	// Desktop holds an exclusive operation until the client closes its send side.
 	Desktop(Machines_DesktopServer) error
+	ReleaseAffinity(context.Context, *AffinityRequest) (*AffinityReleased, error)
 }
 
 // UnimplementedMachinesServer can be embedded to have forward compatible implementations.
@@ -1310,6 +1506,9 @@ func (*UnimplementedMachinesServer) Connect(srv Machines_ConnectServer) error {
 }
 func (*UnimplementedMachinesServer) Desktop(srv Machines_DesktopServer) error {
 	return status.Errorf(codes.Unimplemented, "method Desktop not implemented")
+}
+func (*UnimplementedMachinesServer) ReleaseAffinity(ctx context.Context, req *AffinityRequest) (*AffinityReleased, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReleaseAffinity not implemented")
 }
 
 func RegisterMachinesServer(s *grpc.Server, srv MachinesServer) {
@@ -1430,6 +1629,24 @@ func (x *machinesDesktopServer) Recv() (*DesktopRequest, error) {
 	return m, nil
 }
 
+func _Machines_ReleaseAffinity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AffinityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinesServer).ReleaseAffinity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/dagger.mac.Machines/ReleaseAffinity",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinesServer).ReleaseAffinity(ctx, req.(*AffinityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 var _Machines_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "dagger.mac.Machines",
 	HandlerType: (*MachinesServer)(nil),
@@ -1441,6 +1658,10 @@ var _Machines_serviceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Prepare",
 			Handler:    _Machines_Prepare_Handler,
+		},
+		{
+			MethodName: "ReleaseAffinity",
+			Handler:    _Machines_ReleaseAffinity_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
@@ -1726,6 +1947,13 @@ func (m *LeaseRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.Affinity) > 0 {
+		i -= len(m.Affinity)
+		copy(dAtA[i:], m.Affinity)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Affinity)))
+		i--
+		dAtA[i] = 0x32
+	}
 	if len(m.Secrets) > 0 {
 		for k := range m.Secrets {
 			v := m.Secrets[k]
@@ -1806,6 +2034,13 @@ func (m *LeaseResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.SecretFile) > 0 {
+		i -= len(m.SecretFile)
+		copy(dAtA[i:], m.SecretFile)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.SecretFile)))
+		i--
+		dAtA[i] = 0x12
+	}
 	if len(m.Id) > 0 {
 		i -= len(m.Id)
 		copy(dAtA[i:], m.Id)
@@ -1876,6 +2111,13 @@ func (m *DesktopRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.Affinity) > 0 {
+		i -= len(m.Affinity)
+		copy(dAtA[i:], m.Affinity)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Affinity)))
+		i--
+		dAtA[i] = 0x22
+	}
 	if len(m.Replay) > 0 {
 		for iNdEx := len(m.Replay) - 1; iNdEx >= 0; iNdEx-- {
 			{
@@ -1939,6 +2181,59 @@ func (m *DesktopResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		i--
 		dAtA[i] = 0x8
 	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AffinityRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AffinityRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AffinityRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Affinity) > 0 {
+		i -= len(m.Affinity)
+		copy(dAtA[i:], m.Affinity)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Affinity)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *AffinityReleased) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *AffinityReleased) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *AffinityReleased) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
 	return len(dAtA) - i, nil
 }
 
@@ -2093,6 +2388,10 @@ func (m *LeaseRequest) Size() (n int) {
 			n += mapEntrySize + 1 + sovMac(uint64(mapEntrySize))
 		}
 	}
+	l = len(m.Affinity)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
 	return n
 }
 
@@ -2103,6 +2402,10 @@ func (m *LeaseResponse) Size() (n int) {
 	var l int
 	_ = l
 	l = len(m.Id)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	l = len(m.SecretFile)
 	if l > 0 {
 		n += 1 + l + sovMac(uint64(l))
 	}
@@ -2145,6 +2448,10 @@ func (m *DesktopRequest) Size() (n int) {
 			n += 1 + l + sovMac(uint64(l))
 		}
 	}
+	l = len(m.Affinity)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
 	return n
 }
 
@@ -2161,6 +2468,28 @@ func (m *DesktopResponse) Size() (n int) {
 	if l > 0 {
 		n += 1 + l + sovMac(uint64(l))
 	}
+	return n
+}
+
+func (m *AffinityRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Affinity)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	return n
+}
+
+func (m *AffinityReleased) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
 	return n
 }
 
@@ -2256,6 +2585,7 @@ func (this *LeaseRequest) String() string {
 		`Replay:` + repeatedStringForReplay + `,`,
 		`Exclusive:` + fmt.Sprintf("%v", this.Exclusive) + `,`,
 		`Secrets:` + mapStringForSecrets + `,`,
+		`Affinity:` + fmt.Sprintf("%v", this.Affinity) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -2266,6 +2596,7 @@ func (this *LeaseResponse) String() string {
 	}
 	s := strings.Join([]string{`&LeaseResponse{`,
 		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
+		`SecretFile:` + fmt.Sprintf("%v", this.SecretFile) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -2294,6 +2625,7 @@ func (this *DesktopRequest) String() string {
 		`Environment:` + fmt.Sprintf("%v", this.Environment) + `,`,
 		`State:` + fmt.Sprintf("%v", this.State) + `,`,
 		`Replay:` + repeatedStringForReplay + `,`,
+		`Affinity:` + fmt.Sprintf("%v", this.Affinity) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -2305,6 +2637,25 @@ func (this *DesktopResponse) String() string {
 	s := strings.Join([]string{`&DesktopResponse{`,
 		`Port:` + fmt.Sprintf("%v", this.Port) + `,`,
 		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AffinityRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AffinityRequest{`,
+		`Affinity:` + fmt.Sprintf("%v", this.Affinity) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *AffinityReleased) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&AffinityReleased{`,
 		`}`,
 	}, "")
 	return s
@@ -3333,6 +3684,38 @@ func (m *LeaseRequest) Unmarshal(dAtA []byte) error {
 			}
 			m.Secrets[mapkey] = mapvalue
 			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Affinity", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Affinity = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipMac(dAtA[iNdEx:])
@@ -3414,6 +3797,38 @@ func (m *LeaseResponse) Unmarshal(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.Id = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SecretFile", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SecretFile = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
@@ -3667,6 +4082,38 @@ func (m *DesktopRequest) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Affinity", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Affinity = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipMac(dAtA[iNdEx:])
@@ -3768,6 +4215,138 @@ func (m *DesktopResponse) Unmarshal(dAtA []byte) error {
 			}
 			m.Id = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AffinityRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AffinityRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AffinityRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Affinity", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Affinity = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *AffinityReleased) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: AffinityReleased: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: AffinityReleased: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
 		default:
 			iNdEx = preIndex
 			skippy, err := skipMac(dAtA[iNdEx:])

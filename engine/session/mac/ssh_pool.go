@@ -21,8 +21,10 @@ const reservation = "/Users/Shared/.dagger-mac-leases"
 
 const sshPoolBusy = 75
 const sshPoolQuarantined = 76
+const sshPoolDraining = 77
 
 const acquireReservation = `
+[ ! -f "$pool/cancelled/$id" ] || exit 76
 if [ -d "$pool/lease" ]; then
     [ -f "$pool/lease/ready" ] || exit 76
     [ ! -e "$pool/lease/draining" ] || exit 75
@@ -58,6 +60,17 @@ for workspace in "$pool"/lease/workspaces/*; do
     rm -rf "$work_prefix$id"
 done
 rm -r "$pool/lease"
+`
+
+const cancelReservation = `
+mkdir -p "$pool/cancelled"
+touch "$pool/cancelled/$id"
+` + releaseReservation
+
+const confirmReservationRelease = `
+[ -f "$pool/lease/workspaces/$id" ] || exit 0
+[ -f "$pool/lease/ready" ] || exit 76
+exit 77
 `
 
 func (g *guest) updateReservation(ctx context.Context, shared, script string) (rerr error) {
@@ -156,13 +169,20 @@ func traceSSHReset(ctx context.Context, output string) {
 	}
 }
 
-func (g *guest) runOnLease(ctx context.Context, script string, input io.Reader) (string, error) {
+func (g *guest) leaseScript(script string) string {
+	if g.parent != nil {
+		return g.parent.leaseScript(script)
+	}
 	if g.vm == "" {
 		// A delayed SSH command must still own a lease when it starts.
 		active := reservation + "/lease/active/" + g.id
-		script = "test -f " + quote(active) + " && " + script
+		return "test -f " + quote(active) + " || exit 75\n" + script
 	}
-	return g.run(ctx, script, input)
+	return script
+}
+
+func (g *guest) runOnLease(ctx context.Context, script string, input io.Reader) (string, error) {
+	return g.run(ctx, g.leaseScript(script), input)
 }
 
 func (m machine) reserve(ctx context.Context, environment string, exclusive bool) (_ *guest, rerr error) {
@@ -201,7 +221,7 @@ func (m machine) reserve(ctx context.Context, environment string, exclusive bool
 			}
 			// An interrupted connection can lose the reservation reply after
 			// publishing the owner. Release only if our token is present.
-			failures = append(failures, errors.Join(err, g.releaseReservation(ctx)))
+			failures = append(failures, errors.Join(err, g.retireReservation(ctx, cancelReservation)))
 		}
 		if !busy {
 			return nil, fmt.Errorf("no available Mac in pool: %w", errors.Join(failures...))
@@ -215,10 +235,38 @@ func (m machine) reserve(ctx context.Context, environment string, exclusive bool
 }
 
 func (g *guest) releaseReservation(parent context.Context) error {
+	if err := g.retireReservation(parent, releaseReservation); err != nil {
+		return err
+	}
+	// A successful release means a verified reset completed. While shared
+	// tenants drain, other releases can still take the reservation lock.
+	if g.config.TrustDomain == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 35*time.Minute)
+	defer cancel()
+	for {
+		err := g.updateReservation(ctx, "", confirmReservationRelease)
+		if err == nil {
+			return nil
+		}
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != sshPoolDraining && exit.ExitCode() != sshPoolBusy {
+			return fmt.Errorf("verify SSH Mac release: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for shared SSH Mac cleanup: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (g *guest) retireReservation(parent context.Context, operation string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Minute)
 	defer cancel()
 	for {
-		err := g.updateReservation(ctx, "", releaseReservation)
+		err := g.updateReservation(ctx, "", operation)
 		if err == nil {
 			return nil
 		}
