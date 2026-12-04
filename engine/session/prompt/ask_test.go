@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,7 +34,9 @@ func useTempConfig(t *testing.T) string {
 // textHandler is a frontend with only plain prompts and forms, like plain and
 // dots: one-line text through HandlePrompt, the rest through forms.
 type textHandler struct {
-	answer  any
+	answer any
+	// answers, if any, answer the prompts one by one before answer does
+	answers []any
 	typed   string
 	prompts []string
 	forms   int
@@ -42,11 +45,17 @@ type textHandler struct {
 
 func (h *textHandler) HandlePrompt(_ context.Context, _, prompt string, dest any) error {
 	h.prompts = append(h.prompts, prompt)
+	answer := h.answer
+	if len(h.answers) > 0 {
+		answer, h.answers = h.answers[0], h.answers[1:]
+	}
 	switch d := dest.(type) {
 	case *bool:
-		*d = h.answer.(bool)
+		*d = answer.(bool)
 	case *string:
-		*d = h.answer.(string)
+		if answer != nil { // nil: just enter, keeping the default
+			*d = answer.(string)
+		}
 	}
 	return nil
 }
@@ -129,8 +138,143 @@ func TestPromptAskFallback(t *testing.T) {
 		}}}
 		res, err := NewPromptAttachable(h).PromptAsk(t.Context(), req)
 		require.NoError(t, err)
-		require.Equal(t, "b", res.GetChoice())
+		require.Equal(t, "b", res.GetChoice(), "just enter answers the default")
+		require.Zero(t, h.forms, "a numbered list, answered by typing")
 	})
+}
+
+func choiceAsk(allowOther, allowNotes bool) *AskRequest {
+	return &AskRequest{
+		Kind:      "prompt",
+		Message:   "Which database?",
+		Requester: &ApprovalRequester{Module: "keeper"},
+		Input: &AskRequest_Select{Select: &AskSelect{
+			Choices: []*SelectChoice{
+				{Id: "pg", Label: "Postgres", Description: "Relational.\nBattle-tested."},
+				{Id: "sqlite", Label: "SQLite", Description: "Embedded."},
+				{Id: "none", Label: "None"},
+			},
+			DefaultChoice: "sqlite",
+			Recommended:   "sqlite",
+			AllowOther:    allowOther,
+			AllowNotes:    allowNotes,
+		}},
+	}
+}
+
+func TestPromptAskChoiceFallback(t *testing.T) {
+	useTempConfig(t)
+	for _, tc := range []struct {
+		name       string
+		other      bool
+		notes      bool
+		answers    []any
+		want       *AskResponse
+		wantAsked  int
+		wantPrompt string
+	}{
+		{name: "default", answers: []any{nil}, want: NewChoiceAnswer("sqlite", "", ""), wantAsked: 1},
+		{name: "by number", answers: []any{"1"}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 1},
+		{name: "by label", answers: []any{" postgres "}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 1},
+		{
+			name: "not a choice asks again", answers: []any{"7", "mongo", "3"},
+			want: NewChoiceAnswer("none", "", ""), wantAsked: 3, wantPrompt: `"mongo" is not one of the choices. Answer with a number from 1 to 3`,
+		},
+		{name: "other", other: true, answers: []any{"MySQL"}, want: NewChoiceAnswer("", "MySQL", ""), wantAsked: 1},
+		{name: "a number is never other", other: true, answers: []any{"9", "2"}, want: NewChoiceAnswer("sqlite", "", ""), wantAsked: 2},
+		{name: "notes", notes: true, answers: []any{"1", "keep it small "}, want: NewChoiceAnswer("pg", "", "keep it small"), wantAsked: 2},
+		{name: "no notes", notes: true, answers: []any{"1", nil}, want: NewChoiceAnswer("pg", "", ""), wantAsked: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &textHandler{answers: tc.answers}
+			res, err := NewPromptAttachable(h).PromptAsk(t.Context(), choiceAsk(tc.other, tc.notes))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, res)
+			require.Len(t, h.prompts, tc.wantAsked)
+			if tc.wantPrompt != "" {
+				require.Contains(t, h.prompts, tc.wantPrompt)
+			}
+		})
+	}
+
+	h := &textHandler{answers: []any{nil}}
+	_, err := NewPromptAttachable(h).PromptAsk(t.Context(), choiceAsk(true, false))
+	require.NoError(t, err)
+	require.Equal(t, "Which database?\n\n"+`(requested by module "keeper")`+"\n\n"+
+		"  1. Postgres\n"+
+		"     Relational.\n"+
+		"     Battle-tested.\n"+
+		"  2. SQLite (recommended)\n"+
+		"     Embedded.\n"+
+		"  3. None\n"+
+		"Answer with a number from 1 to 3, or with an answer of your own", h.prompts[0])
+}
+
+func TestPromptAskChoiceAnswers(t *testing.T) {
+	useTempConfig(t)
+	for _, tc := range []struct {
+		name         string
+		other, notes bool
+		resp         *AskResponse
+		ok           bool
+	}{
+		{"a choice", false, false, NewChoiceAnswer("pg", "", ""), true},
+		{"a choice, structured", false, false, &AskResponse{Answer: &AskResponse_ChoiceAnswer{ChoiceAnswer: &AskChoiceAnswer{Choice: "pg"}}}, true},
+		{"not a choice", false, false, NewChoiceAnswer("mongo", "", ""), false},
+		{"other, not allowed", false, false, NewChoiceAnswer("", "MySQL", ""), false},
+		{"other", true, false, NewChoiceAnswer("", "MySQL", ""), true},
+		{"other and a choice", true, false, &AskResponse{Answer: &AskResponse_ChoiceAnswer{ChoiceAnswer: &AskChoiceAnswer{Choice: "pg", Other: "MySQL"}}}, false},
+		{"nothing", true, true, &AskResponse{Answer: &AskResponse_ChoiceAnswer{ChoiceAnswer: &AskChoiceAnswer{Notes: "hm"}}}, false},
+		{"notes, not allowed", false, false, NewChoiceAnswer("pg", "", "fast"), false},
+		{"notes", false, true, NewChoiceAnswer("pg", "", "fast"), true},
+		{"other with notes", true, true, NewChoiceAnswer("", "MySQL", "fast"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &askHandler{resp: tc.resp}
+			res, err := NewPromptAttachable(h).PromptAsk(t.Context(), choiceAsk(tc.other, tc.notes))
+			if !tc.ok {
+				require.Equal(t, codes.Internal, status.Code(err))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.resp, res)
+		})
+	}
+}
+
+func TestPromptAskChoiceRemembered(t *testing.T) {
+	useTempConfig(t)
+	for i, resp := range []*AskResponse{
+		NewChoiceAnswer("pg", "", ""),
+		NewChoiceAnswer("pg", "", "fast"),
+		NewChoiceAnswer("", "MySQL", "fast"),
+	} {
+		h := &askHandler{resp: resp}
+		p := NewPromptAttachable(h)
+		req := choiceAsk(true, true)
+		req.PersistentKey = "choice-" + strconv.Itoa(i)
+		for range 2 {
+			res, err := p.PromptAsk(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, resp, res)
+		}
+		require.Len(t, h.asked, 1, "a remembered answer answers without asking")
+
+		// Remembered notes or an answer of one's own only answer a question
+		// that still allows them.
+		strict := choiceAsk(false, false)
+		strict.PersistentKey = req.PersistentKey
+		h.resp = NewChoiceAnswer("none", "", "")
+		res, err := p.PromptAsk(t.Context(), strict)
+		require.NoError(t, err)
+		if resp.GetChoice() == "pg" {
+			require.Len(t, h.asked, 1, "a plain choice still answers")
+			require.Equal(t, "pg", res.GetChoice())
+		} else {
+			require.Len(t, h.asked, 2, "asked again")
+			require.Equal(t, "none", res.GetChoice())
+		}
+	}
 }
 
 func TestPromptAskHandler(t *testing.T) {
@@ -180,6 +324,9 @@ func TestPromptAskInvalid(t *testing.T) {
 		}}},
 		{Message: "no default", Input: &AskRequest_Select{Select: &AskSelect{
 			Choices: []*SelectChoice{{Id: "a", Label: "A"}, {Id: "b", Label: "B"}},
+		}}},
+		{Message: "recommends no choice", Input: &AskRequest_Select{Select: &AskSelect{
+			Choices: []*SelectChoice{{Id: "a", Label: "A"}, {Id: "b", Label: "B"}}, DefaultChoice: "a", Recommended: "c",
 		}}},
 	} {
 		_, err := NewPromptAttachable(&askHandler{}).PromptAsk(t.Context(), req)
