@@ -42,7 +42,7 @@ func endMacSpan(span trace.Span, err *error) {
 	span.End()
 }
 
-func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool) {
+func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage) {
 	span := trace.SpanFromContext(ctx)
 	if !span.IsRecording() {
 		return
@@ -73,6 +73,9 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 	emitMacPhase(ctx, "Queue Mac command", md.EventTimes[command.EventServerQueued])
 	emitMacPhase(ctx, "Fetch Mac worker inputs", md.EventTimes[command.EventServerWorkerInputFetch])
 	recordRemoteCommand(ctx, md, result)
+	if interval := md.EventTimes[command.EventServerWorkerExecution]; simulator != nil && validInterval(interval) {
+		recordSimulatorUsage(ctx, simulator, interval)
+	}
 	emitMacPhase(ctx, "Upload Mac worker outputs", md.EventTimes[command.EventServerWorkerOutputUpload])
 }
 

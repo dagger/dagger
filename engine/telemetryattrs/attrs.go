@@ -1159,3 +1159,10 @@ type EngineStopEvent struct {
 	// SavedEntries counts the entries the save wrote.
 	SavedEntries int `json:"savedEntries"`
 }
+
+const (
+	MacSimulatorScopeAttr         = "dagger.io/mac.simulator.scope"
+	MacSimulatorSamplesAttr       = "dagger.io/mac.simulator.samples"
+	MacSimulatorCPUSampled        = "dagger.io/mac.simulator.cpu.sampled"
+	MacSimulatorPeakSumRSSSampled = "dagger.io/mac.simulator.memory.rss_peak_sampled"
+)

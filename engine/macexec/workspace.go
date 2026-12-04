@@ -25,7 +25,13 @@ import (
 //go:embed workspace.pl
 var workspaceScript []byte
 
-const outputArchive = "outputs.tar"
+//go:embed simulator.pl
+var simulatorScript []byte
+
+const (
+	outputArchive      = "outputs.tar"
+	simulatorUsageFile = "simulator-usage"
+)
 
 // WorkspaceInput is a prepared workspace and its content identity. The data is
 // on disk so an action can upload a large workspace with bounded memory.
@@ -52,6 +58,9 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	if err := os.WriteFile(filepath.Join(dir, "workspace.pl"), workspaceScript, 0600); err != nil {
 		return nil, err
 	}
+	if err := os.WriteFile(filepath.Join(dir, "simulator.pl"), simulatorScript, 0600); err != nil {
+		return nil, err
+	}
 	f, err := os.Create(filepath.Join(dir, "input.tar"))
 	if err != nil {
 		return nil, err
@@ -61,6 +70,8 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	hash.Write([]byte("dagger-mac-workspace-v1\x00"))
 	scriptHash := sha256.Sum256(workspaceScript)
 	hash.Write(scriptHash[:])
+	simulatorHash := sha256.Sum256(simulatorScript)
+	hash.Write(simulatorHash[:])
 	if err := errors.Join(writeWorkspace(ctx, src, io.MultiWriter(f, hash)), f.Close()); err != nil {
 		return nil, err
 	}
