@@ -91,24 +91,30 @@ func (p PromptAttachable) PromptAsk(ctx context.Context, req *AskRequest) (*AskR
 	return resp, nil
 }
 
-// askFallback asks through a frontend's plain prompts: yes/no and one-line
-// text through HandlePrompt, the rest through a form. Must hold promptMutex.
+// askFallback asks through a frontend's plain prompts: yes/no, one-line text
+// and selections (a numbered list) through HandlePrompt, the rest through a
+// form. Must hold promptMutex.
 func (p PromptAttachable) askFallback(ctx context.Context, req *AskRequest) (*AskResponse, error) {
 	text := AskPromptText(req)
 	if note := RememberedNote(req); note != "" {
 		text += "\n" + note
 	}
+	// Plain prompts show no title (forms do), so it heads their text.
+	plain := text
+	if title := req.GetTitle(); title != "" && req.GetMessage() != "" && title != req.GetMessage() {
+		plain = title + "\n\n" + text
+	}
 	switch input := req.GetInput().(type) {
 	case *AskRequest_Boolean:
 		confirm := input.Boolean.GetDefault()
-		if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), text, &confirm); err != nil {
+		if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), plain, &confirm); err != nil {
 			return nil, err
 		}
 		return &AskResponse{Answer: &AskResponse_Boolean{Boolean: confirm}}, nil
 	case *AskRequest_Text:
 		value := input.Text.GetDefault()
 		if !input.Text.GetMultiline() {
-			if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), text, &value); err != nil {
+			if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), plain, &value); err != nil {
 				return nil, err
 			}
 			return &AskResponse{Answer: &AskResponse_Text{Text: value}}, nil
@@ -119,7 +125,7 @@ func (p PromptAttachable) askFallback(ctx context.Context, req *AskRequest) (*As
 		}
 		return &AskResponse{Answer: &AskResponse_Text{Text: value}}, nil
 	case *AskRequest_Select:
-		return p.askChoice(ctx, req.GetTitle(), text, input.Select)
+		return p.askChoice(ctx, req.GetTitle(), plain, input.Select)
 	case *AskRequest_Secret:
 		// A form, never HandlePrompt: only a form masks what is typed. One
 		// line even when several were asked for: a text area cannot mask.
@@ -175,24 +181,20 @@ func (p PromptAttachable) askChoice(ctx context.Context, title, text string, sel
 	}
 }
 
-// parseChoice reads a typed answer to sel: a choice's number, ID or label,
-// or (if sel allows it) any other text, which answers as other.
+// parseChoice reads a typed answer to sel: a choice's number or label, or
+// (if sel allows it) any other text, a number past the choices included,
+// which answers as other. IDs are never shown, so they answer nothing.
 func parseChoice(sel *AskSelect, typed string) (choice, other string, ok bool) {
 	typed = strings.TrimSpace(typed)
 	if typed == "" {
 		return "", "", false
 	}
 	choices := sel.GetChoices()
-	if n, err := strconv.Atoi(typed); err == nil {
-		// A number is never an answer of one's own: one out of range is
-		// a typo.
-		if n >= 1 && n <= len(choices) {
-			return choices[n-1].GetId(), "", true
-		}
-		return "", "", false
+	if n, err := strconv.Atoi(typed); err == nil && n >= 1 && n <= len(choices) {
+		return choices[n-1].GetId(), "", true
 	}
 	for _, c := range choices {
-		if typed == c.GetId() || strings.EqualFold(typed, c.GetLabel()) {
+		if strings.EqualFold(typed, c.GetLabel()) {
 			return c.GetId(), "", true
 		}
 	}
@@ -377,8 +379,11 @@ type rememberedAnswer struct {
 	Notes *string `json:"notes,omitempty"`
 }
 
+// rememberedAnswers is the whole file. Each answer is kept as it was
+// written, and only the one asked for decoded, so rewriting the file keeps
+// what a later client remembered in fields this one does not know.
 type rememberedAnswers struct {
-	Answers map[string]rememberedAnswer `json:"answers"`
+	Answers map[string]json.RawMessage `json:"answers"`
 }
 
 // not threadsafe, must be holding promptMutex
@@ -394,7 +399,7 @@ func loadAnswers() (*rememberedAnswers, error) {
 		}
 	}
 	if answers.Answers == nil {
-		answers.Answers = map[string]rememberedAnswer{}
+		answers.Answers = map[string]json.RawMessage{}
 	}
 	return answers, nil
 }
@@ -405,8 +410,13 @@ func loadAnswer(key string) (*AskResponse, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	a, ok := answers.Answers[key]
+	raw, ok := answers.Answers[key]
 	if !ok {
+		return nil, false, nil
+	}
+	var a rememberedAnswer
+	if err := json.Unmarshal(raw, &a); err != nil {
+		// Not an answer this client understands: ask.
 		return nil, false, nil
 	}
 	deref := func(s *string) string {
@@ -454,7 +464,11 @@ func storeAnswer(key string, resp *AskResponse) error {
 	if err != nil {
 		return err
 	}
-	answers.Answers[key] = a
+	entry, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	answers.Answers[key] = entry
 	data, err := json.MarshalIndent(answers, "", "  ")
 	if err != nil {
 		return err
