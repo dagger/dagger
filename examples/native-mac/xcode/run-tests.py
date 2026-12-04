@@ -39,7 +39,13 @@ def main(command):
         # Preserve the original bundle even when this Xcode cannot read it.
         return
     cases = {}
-    collect_cases(json.loads((report / "tests.json").read_bytes())["testNodes"], cases)
+    try:
+        collect_cases(json.loads((report / "tests.json").read_bytes())["testNodes"], cases)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        # A partial bundle can contain an incomplete test tree. Keep it for inspection.
+        with (report / "xcresulttool.log").open("a") as log:
+            print(f"Unable to read the Xcode test tree: {exc}", file=log)
+        return
     with (report / "cases.jsonl").open("w") as output:
         for identifier, results in sorted(cases.items()):
             print(json.dumps([identifier, *results]), file=output)
