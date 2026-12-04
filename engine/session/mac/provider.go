@@ -1,0 +1,699 @@
+// Package mac supplies client-owned Macs to the engine. Only the user's
+// infrastructure config can introduce an endpoint, an image or a reset hook.
+package mac
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	"github.com/dagger/dagger/internal/userconfig"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+//go:embed worker/install.sh
+var installWorker string
+
+//go:embed worker/start.sh
+var startWorker string
+
+//go:embed worker/cluster.libsonnet
+var cluster string
+
+type machine struct {
+	OS, Provider, Arch, Flavor, MacOSVersion, XcodeVersion            string
+	Revision, Image, User, IdentityFile, KnownHostsFile, HostKeyAlias string
+	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
+	Endpoints, Reset                                                  []string
+	AllowSystem, AllowRoot                                            bool
+	DesktopPort                                                       uint16
+}
+
+type Provider struct {
+	root          context.Context
+	cancel        context.CancelFunc
+	host, session string
+	configPath    string
+	config        []machine
+	configErr     error
+	tracer        trace.Tracer
+	mu            sync.Mutex
+	closed        bool
+	active        sync.WaitGroup
+	closeOnce     sync.Once
+	closeErr      error
+	machines      map[string]machine
+	snapshots     map[string]string // stopped VM name to environment
+	preparations  map[string]*preparation
+	connections   map[string]leaseSocket
+}
+
+type preparation struct {
+	done chan struct{}
+	id   string
+	err  error
+}
+
+type leaseSocket struct {
+	ctx  context.Context
+	path string
+}
+
+func NewProvider(ctx context.Context, host string) *Provider {
+	ctx, cancel := context.WithCancel(ctx)
+	path := userconfig.Path()
+	// Pin the user configuration before any module can request host services.
+	config, configErr := readConfig(path)
+	return &Provider{
+		root: ctx, cancel: cancel, host: host, session: rand.Text(),
+		configPath: path, config: config, configErr: configErr,
+		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
+		machines: make(map[string]machine), snapshots: make(map[string]string),
+		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
+	}
+}
+
+func (p *Provider) Register(s *grpc.Server) { RegisterMachinesServer(s, p) }
+
+// begin joins an operation to the client lifecycle without racing Close.
+func (p *Provider) begin(ctx context.Context) (context.Context, func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.root.Err() != nil {
+		return nil, nil, status.Error(codes.Unavailable, "Mac provider is closed")
+	}
+	p.active.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.root, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		p.active.Done()
+	}, nil
+}
+
+func (p *Provider) Close() error {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		p.mu.Unlock()
+		p.cancel()
+		p.active.Wait()
+		var group sync.WaitGroup
+		slots := make(chan struct{}, 4)
+		for id := range p.snapshots {
+			slots <- struct{}{}
+			group.Go(func() {
+				defer func() { <-slots }()
+				if err := (&guest{vm: id}).dispose(p.root); err != nil {
+					p.mu.Lock()
+					p.closeErr = errors.Join(p.closeErr, fmt.Errorf("remove Mac snapshot %q: %w", id, err))
+					p.mu.Unlock()
+				}
+			})
+		}
+		group.Wait()
+	})
+	return p.closeErr
+}
+
+func readConfig(path string) ([]machine, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("Mac providers require an absolute path to the user configuration")
+	}
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check Mac configuration: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 {
+		return nil, errors.New("Mac configuration must be a regular file writable only by its owner")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open Mac configuration: %w", err)
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("check open Mac configuration: %w", err)
+	}
+	if !os.SameFile(info, opened) || opened.Mode().Perm()&022 != 0 {
+		return nil, errors.New("Mac configuration changed while opening it")
+	}
+	var cfg struct{ Machines []machine }
+	if _, err := toml.NewDecoder(file).Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("read Mac configuration: %w", err)
+	}
+	return cfg.Machines, nil
+}
+
+func (m machine) validate() error {
+	if m.Arch != "arm64" && m.Arch != "x86_64" {
+		return errors.New("configure arch as arm64 or x86_64")
+	}
+	for _, keyPath := range []string{m.IdentityFile, m.KnownHostsFile} {
+		if keyPath != "" && !filepath.IsAbs(keyPath) {
+			return errors.New("configure absolute paths for Mac SSH keys and known hosts")
+		}
+	}
+	switch m.Provider {
+	case "lume":
+		if m.Image == "" || strings.HasPrefix(m.Image, "-") || m.User == "" || strings.HasPrefix(m.User, "-") {
+			return errors.New("Lume requires a stopped image and SSH user")
+		}
+	case "ssh":
+		if len(m.Endpoints) == 0 || len(m.Reset) == 0 || m.Reset[0] == "" {
+			return errors.New("SSH pools require endpoints and a reset command on the Mac")
+		}
+	default:
+		return fmt.Errorf("unsupported Mac provider %q", m.Provider)
+	}
+	return nil
+}
+
+func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environment, rerr error) {
+	ctx, span := p.startRPC(ctx, "Resolve Mac environment")
+	defer endSpan(span, &rerr)
+	_, done, err := p.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	if p.configErr != nil {
+		return nil, p.configErr
+	}
+	for _, m := range p.config {
+		if m.OS != "macos" || req.Arch != "" && m.Arch != req.Arch || req.Flavor != "" && m.Flavor != req.Flavor || req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
+			continue
+		}
+		if err := m.validate(); err != nil {
+			return nil, err
+		}
+		scope, rev := p.session, ""
+		if p.host != "" && m.Revision != "" && m.MacOSBuild != "" && (m.XcodeVersion == "" || m.XcodeBuild != "") {
+			scope, rev = p.host, m.Revision
+		}
+		data, err := json.Marshal([]any{scope, m, cluster, installWorker, startWorker})
+		if err != nil {
+			return nil, err
+		}
+		id := fmt.Sprintf("%x", sha256.Sum256(data))
+		span.SetAttributes(machineAttributes(m)...)
+		span.SetAttributes(attribute.Bool("dagger.mac.stable_base", rev != ""))
+		p.mu.Lock()
+		p.machines[id] = m
+		p.mu.Unlock()
+		return &Environment{
+			Id: id, Snapshot: m.Provider == "lume", Arch: m.Arch,
+			MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
+		}, nil
+	}
+	return nil, fmt.Errorf("no matching [[machines]] in %s for arch %q, flavor %q, macOS %q, Xcode %q", p.configPath, req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
+}
+
+func (p *Provider) lookup(environment, state string) (machine, string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, ok := p.machines[environment]
+	if !ok {
+		return m, "", status.Error(codes.FailedPrecondition, "unknown Mac environment")
+	}
+	if state == "" {
+		return m, m.Image, nil
+	}
+	if p.snapshots[state] != environment {
+		return m, "", status.Error(codes.NotFound, "unknown prepared Mac state")
+	}
+	return m, state, nil
+}
+
+func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr error) {
+	ctx, span := p.startRPC(ctx, "Prepare Mac state")
+	defer endSpan(span, &rerr)
+	ctx, done, err := p.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	m, parent, err := p.lookup(r.Environment, r.Parent)
+	if err != nil {
+		return nil, err
+	}
+	if m.Provider != "lume" {
+		return nil, status.Error(codes.Unimplemented, "this Mac requires reset and replay")
+	}
+	if err := m.checkSystem(r.Command); err != nil {
+		return nil, err
+	}
+	key, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		p.mu.Lock()
+		saved, ok := p.preparations[string(key)]
+		if !ok {
+			saved = &preparation{done: make(chan struct{})}
+			p.preparations[string(key)] = saved
+			p.mu.Unlock()
+			saved.id, saved.err = p.capture(ctx, m, parent, r)
+			p.mu.Lock()
+			if saved.err != nil {
+				delete(p.preparations, string(key))
+			}
+			close(saved.done)
+			p.mu.Unlock()
+			return &State{Id: saved.id}, saved.err
+		}
+		p.mu.Unlock()
+		select {
+		case <-saved.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if saved.err != nil {
+			return nil, saved.err
+		}
+		err := requireStoppedVM(ctx, saved.id)
+		code := status.Code(err)
+		if err == nil {
+			span.SetAttributes(attribute.Bool("dagger.mac.snapshot_reused", true))
+		}
+		if code != codes.NotFound && code != codes.FailedPrecondition {
+			return &State{Id: saved.id}, err
+		}
+		p.mu.Lock()
+		if p.preparations[string(key)] == saved {
+			delete(p.preparations, string(key))
+			if code == codes.NotFound {
+				delete(p.snapshots, saved.id)
+			}
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation) (_ string, rerr error) {
+	ctx, span := startSpan(ctx, "Capture Mac snapshot")
+	defer endSpan(span, &rerr)
+	g, err := m.boot(ctx, parent)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, g.dispose(ctx))
+		}
+	}()
+	if err := g.system(ctx, r.Command); err != nil {
+		return "", err
+	}
+	if err := g.verify(ctx); err != nil {
+		return "", err
+	}
+	if err := g.shutdown(ctx); err != nil {
+		return "", err
+	}
+	g.gateway.close()
+	p.mu.Lock()
+	p.snapshots[g.vm] = r.Environment
+	p.mu.Unlock()
+	return g.vm, nil
+}
+
+func (p *Provider) allocate(ctx context.Context, environment, state string, replay []*Command, exclusive bool) (_ *guest, rerr error) {
+	ctx, span := startSpan(ctx, "Acquire Mac")
+	defer endSpan(span, &rerr)
+	m, parent, err := p.lookup(environment, state)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(machineAttributes(m)...)
+	span.SetAttributes(attribute.Bool("dagger.mac.exclusive_requested", exclusive), attribute.Int("dagger.mac.replay_steps", len(replay)))
+	for _, cmd := range replay {
+		if err := m.checkSystem(cmd); err != nil {
+			return nil, err
+		}
+	}
+	var g *guest
+	if m.Provider == "lume" {
+		g, err = m.boot(ctx, parent)
+	} else {
+		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, g.release(ctx))
+		}
+	}()
+	for _, cmd := range replay {
+		if err := g.system(ctx, cmd); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+
+type streamResult[T any] struct {
+	value T
+	err   error
+}
+
+func receive[T any](ctx context.Context, recv func() (T, error)) (T, error) {
+	result := make(chan streamResult[T], 1)
+	go func() {
+		value, err := recv()
+		result <- streamResult[T]{value, err}
+	}()
+	select {
+	case r := <-result:
+		return r.value, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+func send(ctx context.Context, fn func() error) error {
+	_, err := receive(ctx, func() (struct{}, error) { return struct{}{}, fn() })
+	return err
+}
+
+func waitForRelease[T any](ctx context.Context, recv func() (T, error)) error {
+	_, err := receive(ctx, recv)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return status.Error(codes.InvalidArgument, "unexpected message on an active Mac lease")
+	}
+	return err
+}
+
+func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
+	ctx, span := p.startRPC(stream.Context(), "Mac worker lease")
+	defer endSpan(span, &rerr)
+	ctx, done, err := p.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	r, err := receive(ctx, stream.Recv)
+	if err != nil {
+		return err
+	}
+	if err := validateSecrets(r.Secrets); err != nil {
+		return err
+	}
+	g, err := p.allocate(ctx, r.Environment, r.State, r.Replay, r.Exclusive || len(r.Secrets) > 0)
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, g.release(ctx)) }()
+	state := r.State
+	if state == "" {
+		state = r.Environment
+	}
+	if err := g.start(ctx, state, r.Secrets); err != nil {
+		return err
+	}
+	connCtx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.connections[g.id] = leaseSocket{ctx: connCtx, path: g.socket}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.connections, g.id)
+		p.mu.Unlock()
+		cancel()
+	}()
+	if err := send(ctx, func() error { return stream.Send(&LeaseResponse{Id: g.id}) }); err != nil {
+		return err
+	}
+	return waitForRelease(ctx, stream.Recv)
+}
+
+func (p *Provider) Connect(stream Machines_ConnectServer) error {
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	ids := md.Get("dagger-mac-lease")
+	if len(ids) != 1 {
+		return status.Error(codes.InvalidArgument, "missing Mac lease ID")
+	}
+	p.mu.Lock()
+	socket, ok := p.connections[ids[0]]
+	p.mu.Unlock()
+	if !ok {
+		return status.Error(codes.NotFound, "unknown or released Mac lease")
+	}
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	stop := context.AfterFunc(socket.ctx, cancel)
+	defer stop()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket.path)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return send(ctx, func() error { return sshforward.Copy(ctx, conn, stream, nil) })
+}
+
+type guest struct {
+	config                   machine
+	gateway                  *lumeGateway
+	id, endpoint, vm, socket string
+	dir, localDir            string
+	tunnel                   *exec.Cmd
+	tunnelDone               chan struct{}
+	tunnelErr                error
+}
+
+func newGuest(m machine) *guest {
+	id := rand.Text()
+	return &guest{config: m, id: id, dir: "/private/tmp/dagger-mac-" + id}
+}
+
+func run(ctx context.Context, input io.Reader, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = input
+	// Keep the caller's arguments and stdin out of errors. They can contain secrets.
+	data, err := cmd.CombinedOutput()
+	if err != nil {
+		return strings.TrimSpace(string(data)), fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(data)))
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+func argv(args []string) string {
+	quoted := make([]string, len(args))
+	for i, s := range args {
+		quoted[i] = quote(s)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func (g *guest) sshOptions() []string {
+	opts := []string{"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"}
+	m := g.config
+	if m.IdentityFile != "" {
+		opts = append(opts, "-i", m.IdentityFile, "-o", "IdentitiesOnly=yes")
+	}
+	if m.HostKeyAlias != "" {
+		opts = append(opts, "-o", "HostKeyAlias="+m.HostKeyAlias)
+	}
+	if m.KnownHostsFile != "" {
+		opts = append(opts, "-o", "UserKnownHostsFile="+m.KnownHostsFile)
+	}
+	return opts
+}
+func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
+	// Client locales such as C.UTF-8 need not exist on macOS. Set the locale
+	// before running guest tools, including the worker integrity checks.
+	return run(ctx, stdin, "ssh", append(g.sshOptions(), "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
+}
+func (m machine) checkSystem(cmd *Command) error {
+	if !m.AllowSystem || cmd == nil || len(cmd.Args) == 0 || cmd.Args[0] == "" {
+		return errors.New("system preparation requires allowSystem and a command")
+	}
+	for _, arg := range cmd.Args {
+		if strings.ContainsRune(arg, 0) {
+			return errors.New("Mac system command arguments cannot contain a null byte")
+		}
+	}
+	if cmd.Root && !m.AllowRoot {
+		return errors.New("root system preparation requires allowRoot")
+	}
+	return nil
+}
+func (g *guest) system(ctx context.Context, cmd *Command) (rerr error) {
+	ctx, span := startSpan(ctx, "Run Mac system command")
+	defer endSpan(span, &rerr)
+	args := cmd.Args
+	if cmd.Root {
+		args = append([]string{"sudo", "-n", "--"}, args...)
+	}
+	_, err := g.runOnLease(ctx, argv(args), nil)
+	return err
+}
+func (m machine) verifyScript() string {
+	script := "test \"$(uname -s)\" = Darwin && test \"$(uname -m)\" = " + quote(m.Arch)
+	if v := m.MacOSVersion; v != "" {
+		script += " && test \"$(sw_vers -productVersion)\" = " + quote(v)
+	}
+	if v := m.MacOSBuild; v != "" {
+		script += " && test \"$(sw_vers -buildVersion)\" = " + quote(v)
+	}
+	if v := m.XcodeVersion; v != "" {
+		script += " && test \"$(xcodebuild -version | head -1)\" = " + quote("Xcode "+v)
+	}
+	if v := m.XcodeBuild; v != "" {
+		script += " && test \"$(xcodebuild -version | tail -1)\" = " + quote("Build version "+v)
+	}
+	return script
+}
+
+func (g *guest) verify(ctx context.Context) (rerr error) {
+	ctx, span := startSpan(ctx, "Verify Mac environment")
+	defer endSpan(span, &rerr)
+	if _, err := g.run(ctx, g.config.verifyScript(), nil); err != nil {
+		return fmt.Errorf("verify Mac architecture and toolchain: %w", err)
+	}
+	return nil
+}
+
+func (m machine) boot(ctx context.Context, parent string) (_ *guest, rerr error) {
+	if err := requireStoppedVM(ctx, parent); err != nil {
+		return nil, err
+	}
+	g := newGuest(m)
+	g.vm = "dagger-" + g.id
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, g.dispose(ctx))
+		}
+	}()
+	if err := g.clone(ctx, parent); err != nil {
+		return nil, err
+	}
+	if err := g.bootLume(ctx); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+var envName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+
+func validateSecrets(secrets map[string]string) error {
+	for name, val := range secrets {
+		if !envName.MatchString(name) || strings.ContainsRune(val, 0) {
+			return status.Error(codes.InvalidArgument, "invalid Mac secret environment variable")
+		}
+	}
+	return nil
+}
+
+func (g *guest) start(ctx context.Context, state string, secrets map[string]string) (rerr error) {
+	ctx, span := startSpan(ctx, "Start Mac worker")
+	defer endSpan(span, &rerr)
+	// Secrets travel over SSH stdin, outside the REAPI command and CAS.
+	var script strings.Builder
+	script.WriteString("set -eu\numask 077\nmkdir " + quote(g.dir) + "\ncd " + quote(g.dir) + "\n" + installWorker + "\n")
+	script.WriteString("cat > cluster.libsonnet <<'DAGGER_CLUSTER'\n" + cluster + "\nDAGGER_CLUSTER\n")
+	for name, val := range secrets {
+		script.WriteString("printf '%s\\n' " + quote("export "+name+"="+quote(val)) + " >> secrets\n")
+	}
+	script.WriteString("export MAC_STATE=" + quote(state) + "\n" + startWorker)
+	if _, err := g.runOnLease(ctx, "/bin/sh -s", strings.NewReader(script.String())); err != nil {
+		return fmt.Errorf("start Mac worker: %w", err)
+	}
+	return g.openTunnel(ctx, g.dir+"/api")
+}
+
+func (g *guest) openTunnel(ctx context.Context, target string) error {
+	dir, err := os.MkdirTemp("", "dagger-mac-")
+	if err != nil {
+		return err
+	}
+	g.localDir = dir
+	g.socket = filepath.Join(dir, "api")
+	// Darwin's per-user temporary directory can exceed the UNIX socket path limit.
+	if len(g.socket) > 95 {
+		return errors.New("temporary socket path too long; set TMPDIR to a shorter directory")
+	}
+	if err := g.startTunnel(g.socket + ":" + target); err != nil {
+		return err
+	}
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		if _, err := os.Stat(g.socket); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-g.tunnelDone:
+			return fmt.Errorf("Mac SSH tunnel closed before startup: %w", g.tunnelErr)
+		case <-deadline.C:
+			return errors.New("timed out opening Mac SSH tunnel")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+func (g *guest) startTunnel(forward string) error {
+	opts := append([]string{"-o", "ClearAllForwardings=no"}, g.sshOptions()...)
+	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", g.endpoint)
+	cmd := exec.Command("ssh", opts...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	g.tunnel = cmd
+	g.tunnelDone = make(chan struct{})
+	go func() {
+		g.tunnelErr = cmd.Wait()
+		close(g.tunnelDone)
+	}()
+	return nil
+}
+
+func (g *guest) release(ctx context.Context) (rerr error) {
+	ctx, span := startSpan(context.WithoutCancel(ctx), "Release Mac lease")
+	defer endSpan(span, &rerr)
+	if g.tunnel != nil {
+		_ = g.tunnel.Process.Kill()
+		<-g.tunnelDone
+	}
+	var err error
+	if g.localDir != "" {
+		err = os.RemoveAll(g.localDir)
+	}
+	if g.vm != "" {
+		return errors.Join(err, g.dispose(ctx))
+	}
+	return errors.Join(err, g.releaseReservation(ctx))
+}
