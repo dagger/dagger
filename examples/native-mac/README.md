@@ -158,7 +158,6 @@ dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" 
 
 Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test batch asks for exclusive use of the Mac and skips the cache. The `test` function fails the call if a test fails. Use `test-run` to retain diagnostics from either outcome. Export its `artifacts` directory to get the exit code, build log, and any result bundle Xcode wrote. With Xcode 16 or newer, `cases` exposes individual test identifiers and outcomes as a Dagger collection. Its `passed` check reports failures for a selected test. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
 
-
 ```sh
 dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
   --output="$result_dir/report" test-run \
