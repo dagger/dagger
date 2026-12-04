@@ -171,7 +171,11 @@ func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream In
 
 	// Retain the provider's SSH host verification and identities. Disable
 	// OpenSSH escapes so terminal input only controls the remote process.
-	options := slices.DeleteFunc(g.sshOptions(), func(opt string) bool { return opt == "-T" })
+	options, err := g.sshOptions()
+	if err != nil {
+		return err
+	}
+	options = slices.DeleteFunc(options, func(opt string) bool { return opt == "-T" })
 	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req))
 	cmd := exec.CommandContext(processCtx, "ssh", options...)
 	cmd.Env = append(cmd.Environ(), "TERM=xterm-256color")

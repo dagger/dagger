@@ -1,5 +1,5 @@
 // Package mac supplies client-owned Macs to the engine. Only the user's
-// infrastructure config can introduce an endpoint, an image or a reset hook.
+// infrastructure config or prepared local setup can introduce a machine.
 package mac
 
 import (
@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/adrg/xdg"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/internal/userconfig"
 	"go.opentelemetry.io/otel/attribute"
@@ -44,6 +45,7 @@ type machine struct {
 	OS, Provider, Arch, Flavor, MacOSVersion, XcodeVersion            string
 	Revision, Image, User, IdentityFile, KnownHostsFile, HostKeyAlias string
 	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
+	RegistrationPin                                                   string `toml:"-" json:",omitempty"`
 	Endpoints, Reset                                                  []string
 	AllowSystem, AllowRoot, AllowTerminal                             bool
 	CacheSystemSnapshots                                              bool
@@ -58,6 +60,9 @@ type Provider struct {
 	configPath       string
 	config           []machine
 	configErr        error
+	useDefault       bool
+	defaultMac       machine
+	defaultErr       error
 	tracer           trace.Tracer
 	mu               sync.Mutex
 	closed           bool
@@ -85,11 +90,14 @@ type leaseSocket struct {
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
+	return newProvider(ctx, host, userconfig.Path(), os.Getenv("DAGGER_CONFIG") != "", xdg.DataHome)
+}
+
+func newProvider(ctx context.Context, host, path string, explicit bool, dataHome string) *Provider {
 	ctx, cancel := context.WithCancel(ctx)
-	path := userconfig.Path()
 	// Pin the user configuration before any module can request host services.
 	config, configErr := readConfig(path)
-	return &Provider{
+	p := &Provider{
 		root: ctx, cancel: cancel, host: host, session: rand.Text(),
 		configPath: path, config: config, configErr: configErr,
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
@@ -97,6 +105,19 @@ func NewProvider(ctx context.Context, host string) *Provider {
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
 		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*lumeSharedRef),
 	}
+	if !explicit && configErr == nil {
+		p.useDefault = true
+		for _, m := range config {
+			if m.OS == "macos" {
+				p.useDefault = false
+				break
+			}
+		}
+		if p.useDefault {
+			p.defaultMac, p.defaultErr = readDefaultMac(dataHome)
+		}
+	}
+	return p
 }
 
 func (p *Provider) Register(s *grpc.Server) {
@@ -228,7 +249,7 @@ func (m machine) validate() error {
 func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environment, rerr error) {
 	ctx, span := p.startRPC(ctx, "Resolve Mac environment")
 	defer endSpan(span, &rerr)
-	_, done, err := p.begin(ctx)
+	ctx, done, err := p.begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +257,15 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 	if p.configErr != nil {
 		return nil, p.configErr
 	}
-	for _, m := range p.config {
+	machines := p.config
+	if p.useDefault {
+		m, err := p.resolveDefaultMac(ctx)
+		if err != nil {
+			return nil, err
+		}
+		machines = []machine{m}
+	}
+	for _, m := range machines {
 		if m.OS != "macos" || req.Arch != "" && m.Arch != req.Arch || req.Flavor != "" && m.Flavor != req.Flavor || req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
 			continue
 		}
@@ -262,7 +291,39 @@ func (p *Provider) Resolve(ctx context.Context, req *Requirements) (_ *Environme
 			MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
 		}, nil
 	}
+	if p.useDefault {
+		return nil, status.Errorf(codes.NotFound, "the prepared default Mac does not match arch %q, flavor %q, macOS %q, Xcode %q", req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
+	}
 	return nil, fmt.Errorf("no matching [[machines]] in %s for arch %q, flavor %q, macOS %q, Xcode %q", p.configPath, req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
+}
+
+func (p *Provider) resolveDefaultMac(ctx context.Context) (machine, error) {
+	if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
+		m, err := resolveDefaultLume(ctx)
+		if errors.Is(err, errNoPreparedDefaultMac) {
+			return m, status.Error(codes.FailedPrecondition, "no prepared default Mac is registered and no stopped dagger-mac template is available")
+		}
+		return m, err
+	}
+	if p.defaultErr != nil {
+		return machine{}, fmt.Errorf("read the default Mac registration: %w", p.defaultErr)
+	}
+	p.mu.Lock()
+	m := p.defaultMac
+	p.mu.Unlock()
+	if m.Arch != "" {
+		return m, nil
+	}
+	m, err := m.probeDefaultMac(ctx)
+	if err != nil {
+		return m, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.defaultMac.Arch == "" {
+		p.defaultMac = m
+	}
+	return p.defaultMac, nil
 }
 
 func (p *Provider) lookup(environment, state string) (machine, string, error) {
@@ -608,24 +669,43 @@ func argv(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
-func (g *guest) sshOptions() []string {
+func (g *guest) sshOptions() ([]string, error) {
 	opts := []string{"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"}
 	m := g.config
+	if m.RegistrationPin != "" {
+		if err := m.verifyRegistrationPin(); err != nil {
+			return nil, err
+		}
+		opts = append([]string{"-F", "none", "-o", "IdentityAgent=none", "-o", "GlobalKnownHostsFile=none", "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no"}, opts...)
+	}
 	if m.IdentityFile != "" {
-		opts = append(opts, "-i", m.IdentityFile, "-o", "IdentitiesOnly=yes")
+		if m.RegistrationPin != "" {
+			opts = append(opts, "-o", "IdentityFile="+bootstrapSSHPath(m.IdentityFile))
+		} else {
+			opts = append(opts, "-i", m.IdentityFile)
+		}
+		opts = append(opts, "-o", "IdentitiesOnly=yes")
 	}
 	if m.HostKeyAlias != "" {
 		opts = append(opts, "-o", "HostKeyAlias="+m.HostKeyAlias)
 	}
 	if m.KnownHostsFile != "" {
-		opts = append(opts, "-o", "UserKnownHostsFile="+m.KnownHostsFile)
+		knownHosts := m.KnownHostsFile
+		if m.RegistrationPin != "" {
+			knownHosts = bootstrapSSHPath(knownHosts)
+		}
+		opts = append(opts, "-o", "UserKnownHostsFile="+knownHosts)
 	}
-	return opts
+	return opts, nil
 }
 func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
 	// Client locales such as C.UTF-8 need not exist on macOS. Set the locale
 	// before running guest tools, including the worker integrity checks.
-	return run(ctx, stdin, "ssh", append(g.sshOptions(), "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
+	opts, err := g.sshOptions()
+	if err != nil {
+		return "", err
+	}
+	return run(ctx, stdin, "ssh", append(opts, "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
 }
 func (m machine) checkSystem(cmd *Command) error {
 	if !m.AllowSystem || cmd == nil || len(cmd.Args) == 0 || cmd.Args[0] == "" {
@@ -787,7 +867,11 @@ func (g *guest) openTunnel(ctx context.Context, target string) error {
 	}
 }
 func (g *guest) startTunnel(forward string) error {
-	opts := append([]string{"-o", "ClearAllForwardings=no"}, g.sshOptions()...)
+	opts, err := g.sshOptions()
+	if err != nil {
+		return err
+	}
+	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
 	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", g.endpoint)
 	cmd := exec.Command("ssh", opts...)
 	if err := cmd.Start(); err != nil {
