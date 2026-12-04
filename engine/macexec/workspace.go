@@ -266,23 +266,57 @@ type directoryMetadata struct {
 	header *tar.Header
 }
 
-func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, root string, outputs []string) (_ int, _ int64, rerr error) {
-	if err := os.MkdirAll(root, 0755); err != nil {
-		return 0, 0, err
+// WithWorkspaceOutputs reads the native archive from the immutable action
+// snapshot, then makes the declared paths available in a private staging
+// directory. The archive remains authoritative when an OCI snapshot transfer
+// would otherwise reduce the precision of filesystem metadata.
+func WithWorkspaceOutputs(ctx context.Context, root string, outputs []string, apply func(string) error) (rerr error) {
+	archive, size, err := openOutputArchive(filepath.Join(root, outputArchive))
+	if err != nil {
+		return err
 	}
-	dst, err := os.OpenRoot(root)
+	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
+	dest, err := os.MkdirTemp("", "dagger-mac-outputs-")
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, os.RemoveAll(dest)) }()
+	if _, _, err := readWorkspaceOutputs(ctx, archive, size, dest, outputs); err != nil {
+		return err
+	}
+	return apply(dest)
+}
+
+func openOutputArchive(name string) (*os.File, int64, error) {
+	st, err := os.Lstat(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, 0, errors.New("expected a regular Mac output archive")
+	}
+	archive, err := os.Open(name)
+	return archive, st.Size(), err
+}
+
+func validateWorkspaceOutputs(ctx context.Context, name string, outputs []string) (_ int, _ int64, rerr error) {
+	archive, size, err := openOutputArchive(name)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer func() { rerr = errors.Join(rerr, dst.Close()) }()
+	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
+	return walkWorkspaceOutputs(ctx, archive, size, outputs, nil)
+}
+
+func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, outputs []string, visit func(string, *tar.Header, io.Reader) error) (int, int64, error) {
 	tr := tar.NewReader(workspaceReader{ctx, io.LimitReader(archive, archiveBytes)})
-	var directories []directoryMetadata
 	entries := make(map[string]byte)
+	parents := make(map[string]bool)
 	var bytes int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			break
+			return len(entries), bytes, nil
 		}
 		if err != nil {
 			return 0, 0, err
@@ -297,57 +331,84 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 		if _, ok := entries[name]; ok {
 			return 0, 0, fmt.Errorf("duplicate Mac output %q", name)
 		}
-		if err := createOutputParents(dst, path.Dir(name)); err != nil {
-			return 0, 0, err
+		if parents[name] && h.Typeflag != tar.TypeDir {
+			return 0, 0, fmt.Errorf("output has a non-directory ancestor %q", name)
 		}
-		nativeName := filepath.FromSlash(name)
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if typ, ok := entries[parent]; ok && typ != tar.TypeDir {
+				return 0, 0, fmt.Errorf("output has a non-directory ancestor %q", parent)
+			}
+			parents[parent] = true
+		}
 		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := dst.Mkdir(nativeName, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
-				return 0, 0, err
-			}
-			st, err := dst.Lstat(nativeName)
-			if err != nil {
-				return 0, 0, err
-			}
-			if !st.IsDir() {
-				return 0, 0, fmt.Errorf("expected Mac output %q to be a directory", name)
-			}
-			directories = append(directories, directoryMetadata{nativeName, h})
+		case tar.TypeDir, tar.TypeSymlink:
 		case tar.TypeReg:
 			if h.Size < 0 || h.Size > archiveBytes-bytes {
 				return 0, 0, fmt.Errorf("invalid Mac output size for %q", name)
 			}
-			f, err := dst.OpenFile(nativeName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			if err != nil {
-				return 0, 0, err
-			}
-			n, err := io.CopyN(f, tr, h.Size)
-			if err := errors.Join(err, f.Close()); err != nil {
-				return 0, 0, err
-			}
-			bytes += n
-			if err := restoreOutputMetadata(dst, nativeName, h); err != nil {
-				return 0, 0, err
-			}
-		case tar.TypeSymlink:
-			if err := dst.Symlink(h.Linkname, nativeName); err != nil {
-				return 0, 0, err
-			}
-			if err := restoreOutputMetadata(dst, nativeName, h); err != nil {
-				return 0, 0, err
-			}
+			bytes += h.Size
 		case tar.TypeLink:
 			if entries[h.Linkname] != tar.TypeReg {
 				return 0, 0, fmt.Errorf("invalid hard-link target %q for Mac output %q", h.Linkname, name)
-			}
-			if err := dst.Link(filepath.FromSlash(h.Linkname), nativeName); err != nil {
-				return 0, 0, err
 			}
 		default:
 			return 0, 0, fmt.Errorf("unsupported Mac output file type at %q", name)
 		}
 		entries[name] = h.Typeflag
+		if visit != nil {
+			if err := visit(name, h, tr); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+}
+
+func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, root string, outputs []string) (_ int, _ int64, rerr error) {
+	dst, err := os.OpenRoot(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { rerr = errors.Join(rerr, dst.Close()) }()
+	var directories []directoryMetadata
+	entries, bytes, err := walkWorkspaceOutputs(ctx, archive, archiveBytes, outputs, func(name string, h *tar.Header, data io.Reader) error {
+		if err := createOutputParents(dst, path.Dir(name)); err != nil {
+			return err
+		}
+		nativeName := filepath.FromSlash(name)
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := dst.Mkdir(nativeName, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+			st, err := dst.Lstat(nativeName)
+			if err != nil {
+				return err
+			}
+			if !st.IsDir() {
+				return fmt.Errorf("expected Mac output %q to be a directory", name)
+			}
+			directories = append(directories, directoryMetadata{nativeName, h})
+			return nil
+		case tar.TypeReg:
+			f, err := dst.OpenFile(nativeName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			_, err = io.CopyN(f, data, h.Size)
+			if err := errors.Join(err, f.Close()); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if err := dst.Symlink(h.Linkname, nativeName); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			return dst.Link(filepath.FromSlash(h.Linkname), nativeName)
+		}
+		return restoreOutputMetadata(dst, nativeName, h)
+	})
+	if err != nil {
+		return 0, 0, err
 	}
 	// Apply metadata after all children have been written. A directory may be
 	// read-only, and creating a child changes the directory timestamp.
@@ -356,7 +417,7 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 			return 0, 0, err
 		}
 	}
-	return len(entries), bytes, nil
+	return entries, bytes, nil
 }
 
 // Never traverse a symlink when creating a descendant of an output node.

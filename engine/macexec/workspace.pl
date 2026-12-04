@@ -120,6 +120,7 @@ exit 0 if !@outputs;
 # ancestor before asking tar to read a declared path.
 directory_path($workspace, $workdir, 0) or die "Missing Mac working directory\n";
 chdir $working or die "Open Mac working directory: $!\n";
+my $prefix = $workdir eq "." ? "" : "$workdir/";
 open my $list, ">", "$control/outputs.list" or die "Create Mac output list: $!\n";
 for my $output (@outputs) {
     if ($output =~ m{^(.+)/[^/]+$}s) {
@@ -127,11 +128,11 @@ for my $output (@outputs) {
     }
     if (lstat($output)) {
         -f _ || -d _ || -l _ or die "Unsupported Mac output type at $output\n";
-        print {$list} "$output\0" or die "Write Mac output list: $!\n";
+        print {$list} "$prefix$output\0" or die "Write Mac output list: $!\n";
     } elsif ($! != ENOENT) {
         die "Read Mac output $output: $!\n";
     }
 }
 close $list or die "Close Mac output list: $!\n";
-system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "--null", "-T", "$control/outputs.list") == 0
+system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, "--null", "-T", "$control/outputs.list") == 0
     or die "Capture Mac outputs: $?\n";
