@@ -34,7 +34,7 @@ type Mac struct {
 func (*Mac) Type() *ast.Type         { return &ast.Type{NamedType: "Mac", NonNull: true} }
 func (*Mac) TypeDescription() string { return "An immutable native macOS machine configuration." }
 
-func MacClient(ctx context.Context) (mac.MachinesClient, error) {
+func MacClient(ctx context.Context) (mac.Client, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -61,12 +61,12 @@ func MacClient(ctx context.Context) (mac.MachinesClient, error) {
 }
 
 // ResolveMacState resolves the caller's provider and prepares the required state.
-func ResolveMacState(ctx context.Context, m *Mac) (mac.MachinesClient, *mac.LeaseRequest, error) {
+func ResolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, error) {
 	client, lease, _, err := resolveMacState(ctx, m)
 	return client, lease, err
 }
 
-func resolveMacState(ctx context.Context, m *Mac) (mac.MachinesClient, *mac.LeaseRequest, *mac.Environment, error) {
+func resolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest, *mac.Environment, error) {
 	c, err := MacClient(ctx)
 	if err != nil {
 		return nil, nil, nil, err

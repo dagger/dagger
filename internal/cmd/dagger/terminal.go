@@ -41,7 +41,7 @@ var shellCmd = &cobra.Command{
 	Annotations: map[string]string{
 		visibleAliasesAnnotation: "sh",
 	},
-	Short: "Open a terminal for a container or directory in your project",
+	Short: "Open a terminal for a container, directory, or Mac in your project",
 	Args: func(cmd *cobra.Command, args []string) error {
 		if terminalListMode {
 			for _, flag := range []string{"command", "copy", "init"} {
@@ -84,7 +84,7 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return err
 			}
-			terminals := all.FilterTypes([]string{"Container", "Directory"})
+			terminals := all.FilterTypes([]string{"Container", "Directory", "Mac", "MacTenant"})
 			if terminalListMode {
 				return listArtifactSelection(ctx, dag, terminals, cmd)
 			}
@@ -94,6 +94,12 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 			}
 			finishArtifactPreparation(ctx, nil)
 			ctx = artifactExecutionContext(ctx)
+			if target.Type == "Mac" || target.Type == "MacTenant" {
+				if execute || len(terminalCopies) != 0 || len(terminalInits) != 0 {
+					return fmt.Errorf("Mac shell requires an interactive terminal and accepts no --copy or --init options")
+				}
+				return openMacArtifactTerminal(ctx, dag, target)
+			}
 			ctr, err := shellArtifactContainer(ctx, dag, target)
 			if err != nil {
 				return err
@@ -199,6 +205,20 @@ func shellArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Art
 		Variables: map[string]any{"id": id},
 	}, &dagger.Response{Data: &result})
 	return result.Node.Items, err
+}
+
+func openMacArtifactTerminal(ctx context.Context, dag *dagger.Client, target shellArtifact) error {
+	id, err := core.Ref[*core.Artifact](core.NewQuery(dag), core.ID(target.ID)).Value().ID(ctx)
+	if err != nil {
+		return err
+	}
+	// Query the new fields only for a Mac artifact. Container shells also
+	// work with servers from before the Mac API was introduced.
+	query := `query MacTerminal($id: ID!) { node(id: $id) { ... on Mac { terminal { id } } } }`
+	if target.Type == "MacTenant" {
+		query = `query MacTenantTerminal($id: ID!) { node(id: $id) { ... on MacTenant { terminal { id } } } }`
+	}
+	return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{})
 }
 
 func shellArtifactContainer(ctx context.Context, dag *dagger.Client, target shellArtifact) (*core.Container, error) {
