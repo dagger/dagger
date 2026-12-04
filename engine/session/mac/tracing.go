@@ -37,6 +37,10 @@ func (c tracingMachinesClient) Prepare(ctx context.Context, in *Preparation, opt
 	return c.MachinesClient.Prepare(injectTrace(ctx), in, opts...)
 }
 
+func (c tracingMachinesClient) StageFile(ctx context.Context, opts ...grpc.CallOption) (Machines_StageFileClient, error) {
+	return c.MachinesClient.StageFile(injectTrace(ctx), opts...)
+}
+
 func (c tracingMachinesClient) Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error) {
 	return c.MachinesClient.Lease(injectTrace(ctx), opts...)
 }

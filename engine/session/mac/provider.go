@@ -78,6 +78,7 @@ type Provider struct {
 	machines         map[string]machine
 	snapshots        map[string]snapshotRecord // stopped VM name to environment
 	preparations     map[string]*preparation
+	stagedFiles      map[stagedMacFile]string
 	connections      map[string]leaseSocket
 	affinities       map[string]*guestAffinity
 	sharedPins       map[string]*sharedMacPoolRef
@@ -192,6 +193,9 @@ func (p *Provider) Close() error {
 			})
 		}
 		group.Wait()
+		for _, file := range p.stagedFiles {
+			p.closeErr = errors.Join(p.closeErr, os.Remove(file))
+		}
 		p.closeErr = errors.Join(p.closeErr, p.cua.close(p.root))
 	})
 	return p.closeErr
@@ -440,7 +444,7 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 	if m.Provider != "lume" {
 		return nil, status.Error(codes.Unimplemented, "this Mac requires reset and replay")
 	}
-	if err := m.checkSystem(r.Command); err != nil {
+	if err := p.checkOperation(m, r.Environment, r.Command); err != nil {
 		return nil, err
 	}
 	key, err := json.Marshal(r)
@@ -518,7 +522,7 @@ func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Pre
 			rerr = errors.Join(rerr, g.dispose(ctx))
 		}
 	}()
-	if err := g.system(ctx, r.Command); err != nil {
+	if err := p.runOperation(ctx, g, r.Environment, r.Command); err != nil {
 		return nil, err
 	}
 	if err := g.verify(ctx); err != nil {
@@ -541,7 +545,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 	span.SetAttributes(machineAttributes(m)...)
 	span.SetAttributes(attribute.Bool("dagger.mac.exclusive_requested", exclusive), attribute.Int("dagger.mac.replay_steps", len(replay)))
 	for _, cmd := range replay {
-		if err := m.checkSystem(cmd); err != nil {
+		if err := p.checkOperation(m, environment, cmd); err != nil {
 			return nil, err
 		}
 	}
@@ -563,7 +567,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 		}
 	}()
 	for _, cmd := range replay {
-		if err := g.system(ctx, cmd); err != nil {
+		if err := p.runOperation(ctx, g, environment, cmd); err != nil {
 			return nil, err
 		}
 	}

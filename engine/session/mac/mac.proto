@@ -7,6 +7,7 @@ service Machines {
   // ResolveCache identifies a stable base without contacting or starting a guest.
   rpc ResolveCache(Requirements) returns (Environment);
   rpc Prepare(Preparation) returns (State);
+  rpc StageFile(stream StageFileRequest) returns (StageFileResponse);
   // The stream owns one operation. An affinity holds its guest across operations.
   // Closing the send side ends the operation. The final status reports cleanup.
   rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
@@ -34,7 +35,16 @@ message Command {
   repeated string args = 1;
   bool root = 2;
   string cache_key = 3;
+  string file_digest = 4;
+  bool file_home = 5;
 }
+message StageFileRequest {
+  // The first message identifies the archive. The rest contain only data.
+  string environment = 1;
+  string digest = 2;
+  bytes data = 3;
+}
+message StageFileResponse {}
 message Preparation { string environment = 1; string parent = 2; Command command = 3; }
 message State {
   string id = 1;
