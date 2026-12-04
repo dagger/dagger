@@ -8,8 +8,12 @@ import (
 	"github.com/dagger/dagger/dagql"
 )
 
-func macDesktop(_ context.Context, m dagql.ObjectResult[*core.Mac], _ struct{}) (*core.Service, error) {
-	return &core.Service{MacDesktop: m.Self()}, nil
+func macDesktop(ctx context.Context, m dagql.ObjectResult[*core.Mac], _ struct{}) (dagql.ObjectResult[*core.Service], error) {
+	res, err := dagql.NewObjectResultForCurrentCall(ctx, dagql.CurrentDagqlServer(ctx), &core.Service{MacDesktop: m.Self()})
+	if err != nil {
+		return res, err
+	}
+	return core.BindMacSession(ctx, res, true)
 }
 
 func tenantDesktop(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], _ struct{}) (res dagql.ObjectResult[*core.Service], _ error) {

@@ -26,13 +26,14 @@ func TestCuaWorkerVerifiesCachedAndTransferredFiles(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "downloads")
 	// Substitute test digests and a local source, while exercising the real
 	// installer and letting it define which files are required.
-	stubCurl := `curl() {
+	stubCommands := `uname() { printf '%s\n' arm64; }
+curl() {
   for output do :; done
   printf '%s' ` + quote(contents) + ` > "$output"
   printf '%s\n' "${output##*/}" >> ` + quote(log) + `
 }
 `
-	installer := stubCurl + regexp.MustCompile(`[0-9a-f]{64}`).ReplaceAllString(installWorker, digest)
+	installer := stubCommands + regexp.MustCompile(`[0-9a-f]{64}`).ReplaceAllString(installWorker, digest)
 	binaries := regexp.MustCompile(`(?m)^install_binary (\S+) `).FindAllStringSubmatch(installer, -1)
 	require.NotEmpty(t, binaries)
 	cache := t.TempDir()

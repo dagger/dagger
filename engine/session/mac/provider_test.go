@@ -43,8 +43,14 @@ revision = %q
 	t.Cleanup(func() { require.NoError(t, first.Close()) })
 	write("two")
 	req := &Requirements{Arch: "arm64", Flavor: "desktop", MacosVersion: "15.2"}
+	proof, err := first.ResolveCache(t.Context(), req)
+	require.NoError(t, err)
+	_, _, err = first.lookup(proof.Id, "")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+
 	a, err := first.Resolve(t.Context(), req)
 	require.NoError(t, err)
+	require.Equal(t, a, proof)
 	require.True(t, a.Snapshot)
 	require.Equal(t, "arm64", a.Arch)
 	require.Equal(t, "24C101", a.MacosBuild)
@@ -60,6 +66,16 @@ revision = %q
 	c, err := second.Resolve(t.Context(), req)
 	require.NoError(t, err)
 	require.NotEqual(t, a.Id, c.Id)
+	changedProof, err := second.ResolveCache(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, c, changedProof)
+	_, err = second.ResolveCache(t.Context(), &Requirements{Flavor: "other"})
+	require.Error(t, err)
+
+	third := NewProvider(t.Context(), "")
+	t.Cleanup(func() { require.NoError(t, third.Close()) })
+	_, err = third.ResolveCache(t.Context(), req)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
 func TestConfigRejectsWritableAndRelativeFiles(t *testing.T) {

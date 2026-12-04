@@ -205,6 +205,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 				eagerDecodeResultIDs = append(eagerDecodeResultIDs, resultID)
 			}
 			c.putResultLocked(res)
+			c.rememberFrameObservedSelectors(frame)
 			c.traceImportResultLoaded(ctx, importRunID, resultID, row.CallFrameJSON)
 		}
 

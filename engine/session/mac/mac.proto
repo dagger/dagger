@@ -4,6 +4,8 @@ option go_package = "github.com/dagger/dagger/engine/session/mac";
 
 service Machines {
   rpc Resolve(Requirements) returns (Environment);
+  // ResolveCache identifies a stable base without contacting or starting a guest.
+  rpc ResolveCache(Requirements) returns (Environment);
   rpc Prepare(Preparation) returns (State);
   // The stream owns one operation. An affinity holds its guest across operations.
   // Closing the send side ends the operation. The final status reports cleanup.

@@ -120,6 +120,10 @@ printf 'x86_64\n15.2\n24C101\n\n\nend\n'
 	path := filepath.Join(data, "missing.toml")
 	p := newProvider(t.Context(), "host", path, false, data)
 	defer p.Close()
+	_, err := p.ResolveCache(t.Context(), &Requirements{Arch: "x86_64"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	_, err = os.Stat(calls)
+	require.ErrorIs(t, err, os.ErrNotExist)
 	for range 2 {
 		env, err := p.Resolve(t.Context(), &Requirements{Arch: "x86_64"})
 		require.NoError(t, err)
@@ -127,6 +131,8 @@ printf 'x86_64\n15.2\n24C101\n\n\nend\n'
 		require.Empty(t, env.Revision)
 		require.Empty(t, env.XcodeBuild)
 	}
+	_, err = p.ResolveCache(t.Context(), &Requirements{Arch: "x86_64"})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	raw, err := os.ReadFile(calls)
 	require.NoError(t, err)
 	require.Contains(t, string(raw), bootstrapHost)

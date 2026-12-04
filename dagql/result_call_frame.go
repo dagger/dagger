@@ -203,6 +203,10 @@ type ResultCall struct {
 	Module         *ResultCallModule  `json:"module,omitempty"`
 	Args           []*ResultCallArg   `json:"args,omitempty"`
 	ImplicitInputs []*ResultCallArg   `json:"implicitInputs,omitempty"`
+	// ObservedSelectors is a lookup hint. Observed inputs affect identity
+	// through ImplicitInputs, which also carry the verified values' digest.
+	ObservedSelectors *observedSelectorHint   `json:"observedSelectors,omitempty"`
+	ObservedAliases   []*observedSelectorHint `json:"observedAliases,omitempty"`
 
 	// ProfileSkip records that the wcprof OTel second source must NOT profile this
 	// call: the reflection / schema-walk class that normal telemetry already hides
@@ -264,15 +268,20 @@ func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 		return cp
 	}
 	cp := &ResultCall{
-		Kind:         frame.Kind,
-		Type:         frame.Type.clone(),
-		Field:        frame.Field,
-		SyntheticOp:  frame.SyntheticOp,
-		View:         frame.View,
-		Nth:          frame.Nth,
-		EffectIDs:    slices.Clone(frame.EffectIDs),
-		ExtraDigests: slices.Clone(frame.ExtraDigests),
-		ProfileSkip:  frame.ProfileSkip,
+		Kind:              frame.Kind,
+		Type:              frame.Type.clone(),
+		Field:             frame.Field,
+		SyntheticOp:       frame.SyntheticOp,
+		View:              frame.View,
+		Nth:               frame.Nth,
+		EffectIDs:         slices.Clone(frame.EffectIDs),
+		ExtraDigests:      slices.Clone(frame.ExtraDigests),
+		ProfileSkip:       frame.ProfileSkip,
+		ObservedSelectors: frame.ObservedSelectors.clone(),
+		ObservedAliases:   slices.Clone(frame.ObservedAliases),
+	}
+	for i, hint := range cp.ObservedAliases {
+		cp.ObservedAliases[i] = hint.clone()
 	}
 	// Register before recursing so a shared (or, defensively, cyclic) sub-DAG
 	// resolves to this same clone instead of being re-expanded into a tree.
@@ -299,18 +308,20 @@ func (frame *ResultCall) fork() *ResultCall {
 		return nil
 	}
 	return &ResultCall{
-		Kind:           frame.Kind,
-		Type:           frame.Type,
-		Field:          frame.Field,
-		SyntheticOp:    frame.SyntheticOp,
-		View:           frame.View,
-		Nth:            frame.Nth,
-		EffectIDs:      slices.Clone(frame.EffectIDs),
-		ExtraDigests:   slices.Clone(frame.ExtraDigests),
-		Receiver:       frame.Receiver,
-		Module:         frame.Module,
-		Args:           slices.Clone(frame.Args),
-		ImplicitInputs: slices.Clone(frame.ImplicitInputs),
+		Kind:              frame.Kind,
+		Type:              frame.Type,
+		Field:             frame.Field,
+		SyntheticOp:       frame.SyntheticOp,
+		View:              frame.View,
+		Nth:               frame.Nth,
+		EffectIDs:         slices.Clone(frame.EffectIDs),
+		ExtraDigests:      slices.Clone(frame.ExtraDigests),
+		Receiver:          frame.Receiver,
+		Module:            frame.Module,
+		Args:              slices.Clone(frame.Args),
+		ImplicitInputs:    slices.Clone(frame.ImplicitInputs),
+		ObservedSelectors: frame.ObservedSelectors,
+		ObservedAliases:   frame.ObservedAliases,
 		// ProfileSkip is a pure function of the recipe, so a derived (nth-element)
 		// fork inherits the producer's decision; the element's own immediate
 		// receiver is the list (not a reflection type), so recomputing here would

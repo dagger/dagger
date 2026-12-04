@@ -119,6 +119,8 @@ cat "$result_dir/validation.txt"
 
 Expect a binary property list, the resource text, and `NativeInfo.bundle/Contents/Info.plist: OK`. Run the export again with the same inputs and revision to use cached actions. The Engine can return cached actions without a new lease.
 
+Module functions can call `Dagger.mac(...)` directly. The engine checks the selected Mac environments before it reuses a module result. Parent functions inherit their children's selections. Modules can choose multiple Macs and use the default function cache policy.
+
 Pinned base actions store their output and stdout in a Dagger directory snapshot. An Engine with remote caching enabled can import that snapshot. A matching CLI provider must still resolve the same environment ID. A cache hit needs no SSH connection or running VM. Secret inputs, exclusive tenants, and `noCache` bypass persistent action reuse. By default Lume keeps prepared snapshots for the active CLI session. To reuse a prepared Lume state across sessions, set `cacheSystemSnapshots = true` on a pinned base and give each `withSystemExec` step a `cacheKey` that identifies its external inputs. Change the key when any input changes. The SSH pool resets the machine, replays preparation, and verifies the selected toolchain.
 
 Keep credentials out of reusable prepared snapshots. The provider can delete cached snapshots after 30 days without use. If a snapshot disappears, preparation produces a new state ID. Actions that use the new ID run again.
