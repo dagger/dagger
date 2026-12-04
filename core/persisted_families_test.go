@@ -106,6 +106,8 @@ func (env *persistedFamiliesTestEnv) open(t *testing.T) (context.Context, *dagql
 		dagql.NewClass(srv, dagql.ClassOpts[*Service]{}),
 		dagql.NewClass(srv, dagql.ClassOpts[*RemoteGitMirror]{}),
 		dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}),
+		dagql.NewClass(srv, dagql.ClassOpts[*Prompt]{}),
+		dagql.NewClass(srv, dagql.ClassOpts[PromptChoiceAnswer]{}),
 	} {
 		srv.InstallObject(class)
 	}
