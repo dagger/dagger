@@ -532,6 +532,30 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  Describe a Mac. Acquire capacity when a tenant action is evaluated.
+  """
+  @spec mac(t(), [
+          {:arch, String.t() | nil},
+          {:flavor, String.t() | nil},
+          {:mac_os_version, String.t() | nil},
+          {:xcode_version, String.t() | nil}
+        ]) :: Dagger.Mac.t()
+  def mac(%__MODULE__{} = client, optional_args \\ []) do
+    query_builder =
+      client.query_builder
+      |> QB.select("mac")
+      |> QB.maybe_put_arg("arch", optional_args[:arch])
+      |> QB.maybe_put_arg("flavor", optional_args[:flavor])
+      |> QB.maybe_put_arg("macOSVersion", optional_args[:mac_os_version])
+      |> QB.maybe_put_arg("xcodeVersion", optional_args[:xcode_version])
+
+    %Dagger.Mac{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Create a new module.
   """
   @spec module(t()) :: Dagger.Module.t()

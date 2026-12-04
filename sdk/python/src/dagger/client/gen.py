@@ -14483,6 +14483,213 @@ class ListTypeDef(Type):
 
 
 @typecheck
+class Mac(Type):
+    """An immutable native macOS machine configuration."""
+
+    def desktop(self) -> "Service":
+        """Expose the Mac desktop as a VNC service on TCP port 5900."""
+        _args: list[Arg] = []
+        _ctx = self._select("desktop", _args)
+        return Service(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this Mac.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def tenant(self, *, exclusive: bool | None = False) -> "MacTenant":
+        """Create an empty workspace on this machine state."""
+        _args = [
+            Arg("exclusive", exclusive, False),
+        ]
+        _ctx = self._select("tenant", _args)
+        return MacTenant(_ctx)
+
+    def with_system_exec(
+        self,
+        args: list[str],
+        *,
+        as_root: bool | None = False,
+    ) -> Self:
+        """Prepare a new machine state with an SSH command."""
+        _args = [
+            Arg("args", args),
+            Arg("asRoot", as_root, False),
+        ]
+        _ctx = self._select("withSystemExec", _args)
+        return Mac(_ctx)
+
+    def with_(self, cb: Callable[["Mac"], "Mac"]) -> "Mac":
+        """Call the provided callable with current Mac.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
+class MacTenant(Type):
+    """A native macOS workspace with declared inputs and outputs."""
+
+    def directory(self, path: str) -> Directory:
+        """Return a Dagger directory from the workspace."""
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("directory", _args)
+        return Directory(_ctx)
+
+    def file(self, path: str) -> File:
+        """Return a Dagger file from the workspace."""
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("file", _args)
+        return File(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this MacTenant.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def stdout(self) -> str:
+        """Return standard output from the last action.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("stdout", _args)
+        return await _ctx.execute(str)
+
+    def with_directory(self, path: str, directory: Directory) -> Self:
+        """Copy a Dagger directory into the workspace."""
+        _args = [
+            Arg("path", path),
+            Arg("directory", directory),
+        ]
+        _ctx = self._select("withDirectory", _args)
+        return MacTenant(_ctx)
+
+    def with_env_variable(self, name: str, value: str) -> Self:
+        """Set an environment variable for subsequent actions."""
+        _args = [
+            Arg("name", name),
+            Arg("value", value),
+        ]
+        _ctx = self._select("withEnvVariable", _args)
+        return MacTenant(_ctx)
+
+    def with_exec(
+        self,
+        args: list[str],
+        *,
+        output_paths: list[str] | None = None,
+        no_cache: bool | None = False,
+    ) -> Self:
+        """Run a native command and replace the declared paths with its outputs.
+        Paths are relative to the working directory.
+        """
+        _args = [
+            Arg("args", args),
+            Arg("outputPaths", [] if output_paths is None else output_paths, []),
+            Arg("noCache", no_cache, False),
+        ]
+        _ctx = self._select("withExec", _args)
+        return MacTenant(_ctx)
+
+    def with_file(self, path: str, file: File) -> Self:
+        """Copy a Dagger file into the workspace."""
+        _args = [
+            Arg("path", path),
+            Arg("file", file),
+        ]
+        _ctx = self._select("withFile", _args)
+        return MacTenant(_ctx)
+
+    def with_secret_variable(self, name: str, secret: "Secret") -> Self:
+        """Supply a secret to subsequent actions through the leased Mac."""
+        _args = [
+            Arg("name", name),
+            Arg("secret", secret),
+        ]
+        _ctx = self._select("withSecretVariable", _args)
+        return MacTenant(_ctx)
+
+    def with_workdir(self, path: str) -> Self:
+        """Set the workspace directory for subsequent operations."""
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withWorkdir", _args)
+        return MacTenant(_ctx)
+
+    def with_(self, cb: Callable[["MacTenant"], "MacTenant"]) -> "MacTenant":
+        """Call the provided callable with current MacTenant.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
 class Module(Type):
     """A Dagger module."""
 
@@ -17024,6 +17231,24 @@ class Query(Root):
         _ctx = self._select("llmContent", _args)
         return LLMContent(_ctx)
 
+    def mac(
+        self,
+        *,
+        arch: str | None = "",
+        flavor: str | None = "",
+        mac_os_version: str | None = "",
+        xcode_version: str | None = "",
+    ) -> Mac:
+        """Describe a Mac. Acquire capacity when a tenant action is evaluated."""
+        _args = [
+            Arg("arch", arch, ""),
+            Arg("flavor", flavor, ""),
+            Arg("macOSVersion", mac_os_version, ""),
+            Arg("xcodeVersion", xcode_version, ""),
+        ]
+        _ctx = self._select("mac", _args)
+        return Mac(_ctx)
+
     def module(self) -> Module:
         """Create a new module."""
         _args: list[Arg] = []
@@ -18051,8 +18276,7 @@ class Service(Type):
         Parameters
         ----------
         declared:
-            Return only container ports declared before startup. Other service
-            types return an empty list.
+            Return ports declared before startup.
         """
         _args = [
             Arg("declared", declared, False),
@@ -21661,6 +21885,8 @@ __all__ = [
     "LLMTokenUsage",
     "Label",
     "ListTypeDef",
+    "Mac",
+    "MacTenant",
     "Module",
     "ModuleConfigClient",
     "ModuleNaming",

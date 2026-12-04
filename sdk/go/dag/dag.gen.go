@@ -223,6 +223,13 @@ func LLMContent() *core.LLMContent {
 	return core.NewLLMContent()
 }
 
+// Describe a Mac. Acquire capacity when a tenant action is evaluated.
+//
+// Deprecated: use dagger.io/dagger/core.NewMac instead.
+func Mac(opts ...core.MacOpts) *core.Mac {
+	return core.NewMac(opts...)
+}
+
 // Create a new module.
 //
 // Deprecated: use dagger.io/dagger/core.NewModule instead.

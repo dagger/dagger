@@ -5804,6 +5804,56 @@ type ListTypeDef implements Node {
   elementTypeDef: TypeDef!
 }
 
+"""An immutable native macOS machine configuration."""
+type Mac implements Node {
+  """A unique identifier for this Mac."""
+  id: ID!
+
+  """Prepare a new machine state with an SSH command."""
+  withSystemExec(args: [String!]!, asRoot: Boolean = false): Mac!
+
+  """Create an empty workspace on this machine state."""
+  tenant(exclusive: Boolean = false): MacTenant!
+
+  """Expose the Mac desktop as a VNC service on TCP port 5900."""
+  desktop: Service!
+}
+
+"""A native macOS workspace with declared inputs and outputs."""
+type MacTenant implements Node {
+  """A unique identifier for this MacTenant."""
+  id: ID!
+
+  """Copy a Dagger directory into the workspace."""
+  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacTenant!
+
+  """Copy a Dagger file into the workspace."""
+  withFile(path: String!, file: ID! @expectedType(name: "File")): MacTenant!
+
+  """Set the workspace directory for subsequent operations."""
+  withWorkdir(path: String!): MacTenant!
+
+  """Set an environment variable for subsequent actions."""
+  withEnvVariable(name: String!, value: String!): MacTenant!
+
+  """Supply a secret to subsequent actions through the leased Mac."""
+  withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacTenant!
+
+  """
+  Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+  """
+  withExec(args: [String!]!, outputPaths: [String!] = [], noCache: Boolean = false): MacTenant! @reevaluate(when: ["noCache"])
+
+  """Return a Dagger directory from the workspace."""
+  directory(path: String!): Directory!
+
+  """Return a Dagger file from the workspace."""
+  file(path: String!): File!
+
+  """Return standard output from the last action."""
+  stdout: String!
+}
+
 """A Dagger module."""
 type Module implements Node & Syncer {
   """A unique identifier for this Module."""
@@ -6553,6 +6603,9 @@ type Query implements Node {
   """Creates an empty changeset"""
   changeset: Changeset!
 
+  """Describe a Mac. Acquire capacity when a tenant action is evaluated."""
+  mac(arch: String = "", flavor: String = "", macOSVersion: String = "", xcodeVersion: String = ""): Mac!
+
   """Creates a file with the specified contents."""
   file(
     """
@@ -7112,9 +7165,7 @@ type Service implements Node & Syncer {
 
   """Retrieves the list of ports provided by the service."""
   ports(
-    """
-    Return only container ports declared before startup. Other service types return an empty list.
-    """
+    """Return ports declared before startup."""
     declared: Boolean = false
   ): [Port!]! @reevaluate
 
