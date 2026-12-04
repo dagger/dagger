@@ -88,6 +88,34 @@ func TestConfigRejectsWritableAndRelativeFiles(t *testing.T) {
 	require.ErrorContains(t, err, "writable only by its owner")
 }
 
+func TestMacIdleGraceConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	for _, tc := range []struct {
+		config     string
+		grace      time.Duration
+		useDefault bool
+		invalid    bool
+	}{
+		{config: ""},
+		{config: "[mac]\nidleGracePeriod = \"0s\"\n", useDefault: true},
+		{config: "[mac]\nidleGracePeriod = \"30s\"\n", grace: 30 * time.Second, useDefault: true},
+		{config: "[mac]\nidleGracePeriod = \"-30s\"\n", invalid: true},
+		{config: "[mac]\nidleGracePeriod = \"soon\"\n", invalid: true},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(tc.config), 0600))
+		p := newProvider(t.Context(), "test-host", path, true, dir)
+		if tc.invalid {
+			require.ErrorContains(t, p.configErr, "mac.idleGracePeriod")
+		} else {
+			require.NoError(t, p.configErr)
+		}
+		require.Equal(t, tc.useDefault, p.useDefault)
+		require.Equal(t, tc.grace, p.idleGracePeriod)
+		require.NoError(t, p.Close())
+	}
+}
+
 func TestReservationSharedAndExclusive(t *testing.T) {
 	dir := t.TempDir()
 	resetLog := filepath.Join(dir, "resets")

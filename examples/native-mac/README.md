@@ -15,7 +15,7 @@ For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records 
 
 Use the local provider on a Mac whose local accounts you trust. Cua uses a private Unix socket. Its Lume backend also exposes a control port to processes on the host. See the [local provider design](../../docs/design/native-macos.md#72-local-mac-first-use).
 
-On a supported Apple silicon Mac, Dagger can open a Cua guest without a `config.toml`. The first VM start downloads the runtime and image. The pinned Sequoia image requires an 19.78 GB (18.42 GiB) download. Later runs clone the cached disk. Open a guest shell or run a command.
+On a supported Apple silicon Mac, Dagger can open a Cua guest without a `config.toml`. The first VM start downloads the runtime and image. The pinned Sequoia image requires a 19.78 GB (18.42 GiB) download. Later runs clone the cached disk. Open a guest shell or run a command.
 
 ```sh
 dagger -m core api call mac terminal
@@ -23,6 +23,15 @@ dagger -m core api call mac tenant with-exec --args=/usr/bin/uname,-sm stdout
 ```
 
 Cua images are available for macOS 15.3.1 (24D70) and 26.5.2 (25F84). The default is the image with the host's macOS major version when available. On other supported macOS versions, the default is 26.5.2. Use `--macos-version` to select a major version (`15` or `26`) or an exact release (`15.3.1` or `26.5.2`). For Xcode, use a configured Mac with the required Xcode version.
+
+By default, Dagger stops a shared local VM as soon as its last action finishes. The downloaded image stays on disk. For a pipeline with a series of short native actions, you can keep the VM warm between actions. Set the interval in the CLI user's `config.toml`.
+
+```toml
+[mac]
+idleGracePeriod = "30s"
+```
+
+The grace period applies to shared Cua and Lume guests. Dagger can reclaim an idle guest early if an allocation reaches the host VM limit. Closing the last participating CLI session also releases the guest immediately. An open terminal, desktop service, or exclusive tenant holds its lease until release or session end. You control the lifetime of machines in an SSH pool.
 
 **Local SSH guest.** Expose the dedicated guest's SSH port on loopback. Install an executable `$HOME/bin/dagger-mac-reset` in its build account. That command must stop previous jobs and restore the guest to its base state. Register the guest once from the repository root. Supply a dedicated SSH identity and the guest's verified host key for the given address and port:
 
@@ -55,9 +64,9 @@ hostKeyAlias = "native-demo-base"
 revision = "15.2-24C101-native-demo-v1"
 ```
 
-Lume starts a headless clone for the first ordinary action. Compatible tenants in the same CLI session reuse the VM. Each gets its own workspace and worker processes. They share the guest account. To share a pinned base or durable prepared state across concurrent CLI sessions of the same local user, set `trustDomain` on the matching machine entry. Use the same domain only for workloads that trust each other.
+Lume starts a headless clone for the first ordinary action. Compatible tenants in the same CLI session can use the same running VM. Each gets its own workspace and worker processes. They share the guest account. To share a pinned base or durable prepared state across concurrent CLI sessions of the same local user, set `trustDomain` on the matching machine entry. Use the same domain only for workloads that trust each other.
 
-The last session releases the VM. After an interrupted or failed action, the provider stops admitting work to that VM and removes it when active actions finish. When the host reaches its VM limit, the provider can remove an idle shared VM and retry once.
+After an interrupted or failed action, the provider stops admitting work to that VM and removes it when active actions finish.
 
 Exclusive tenants, secret-bearing actions, system preparation, and interactive access require dedicated leases. Use an exclusive tenant for commands that start a separate process group or session.
 
