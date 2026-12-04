@@ -243,6 +243,7 @@
                 "reference/api/object-type-def",
                 "reference/api/port",
                 "reference/api/prompt",
+                "reference/api/prompt-answer",
                 "reference/api/remote-git-mirror",
                 "reference/api/scalar-type-def",
                 "reference/api/schema",
