@@ -3,8 +3,6 @@ package schema
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1073,8 +1071,7 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 					continue
 				}
 
-				hash := sha256.Sum256([]byte(credentials.Password))
-				secretName := hex.EncodeToString(hash[:])
+				secretName := gitCredentialSecretName(remote)
 				var authToken dagql.ObjectResult[*core.Secret]
 				if err := srv.Select(authCtx, srv.Root(), &authToken,
 					dagql.Selector{
@@ -1242,6 +1239,18 @@ func gitLiveInput(input dagql.ImplicitInput) dagql.ImplicitInput {
 
 // gitRepositoryNamedInputs spells out the arguments for __gitRepository. Only
 // set arguments are included so that equivalent requests produce the same call.
+// gitCredentialSecretName names the secret made from the credentials a client
+// gives for remote. A secret's name is its cache identity (setSecret), so it
+// is named after the repository, not the token: credentials often rotate, such
+// as CI tokens that expire within the hour, and a name per token made every
+// session miss the cache for everything downstream of the checkout. Each
+// session still binds and uses its own token. Two remotes need two names,
+// since a session binds one value per name and client.
+func gitCredentialSecretName(remote *gitutil.GitURL) string {
+	path := strings.TrimSuffix(strings.Trim(remote.Path, "/"), ".git")
+	return "git-credential:" + remote.Scheme + "://" + strings.ToLower(remote.Host) + "/" + path
+}
+
 func gitRepositoryNamedInputs(remote *gitutil.GitURL, args gitArgs, serviceID, sshAuthSocketID, httpAuthTokenID, httpAuthHeaderID *call.ID) []dagql.NamedInput {
 	inputs := []dagql.NamedInput{
 		{Name: "url", Value: dagql.NewString(remote.String())},
