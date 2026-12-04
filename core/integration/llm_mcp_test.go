@@ -132,33 +132,17 @@ func (LLMSuite) TestOnlyMCPTools(ctx context.Context, t *testctx.T) {
 		WithToolResult("builtin", "", true).
 		WithToolResult("counter", "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "Counted."}}))
-	service, err := mcpCounterService(c).ID(ctx)
+	turn := core.NewQuery(c).LLM(core.LLMOpts{Model: model}).
+		WithMCPServer("counter", mcpCounterService(c)).
+		WithOnlyMCPTools().
+		WithPrompt(prompt)
+	tools, err := turn.Tools(ctx)
 	require.NoError(t, err)
-	var data struct {
-		LLM struct {
-			WithMcpServer struct {
-				WithOnlyMcpTools struct {
-					WithPrompt struct {
-						Tools string
-						Loop  struct{ Transcript string }
-					}
-				}
-			}
-		}
-	}
-	require.NoError(t, c.Do(ctx, &dagger.Request{
-		Query: `query($model: String!, $service: ID!, $prompt: String!) {
-			llm(model: $model) {
-				withMcpServer(name: "counter", service: $service) {
-					withOnlyMcpTools { withPrompt(prompt: $prompt) { tools loop { transcript } } }
-				}
-			}
-		}`,
-		Variables: map[string]any{"model": model, "service": service, "prompt": prompt},
-	}, &dagger.Response{Data: &data}))
-	turn := data.LLM.WithMcpServer.WithOnlyMcpTools.WithPrompt
-	require.Equal(t, 1, strings.Count(turn.Tools, "## "))
-	require.Contains(t, turn.Tools, "## count\n")
-	require.Contains(t, turn.Loop.Transcript, `tool "DangEval" is not available`)
-	require.Contains(t, turn.Loop.Transcript, "count=1")
+	require.Equal(t, 1, strings.Count(tools, "## "))
+	require.Contains(t, tools, "## count\n")
+
+	transcript, err := turn.Loop().Transcript(ctx)
+	require.NoError(t, err)
+	require.Contains(t, transcript, `tool "DangEval" is not available`)
+	require.Contains(t, transcript, "count=1")
 }

@@ -14985,6 +14985,16 @@ func (r *LLM) WithModel(model string, opts ...LLMWithModelOpts) *LLM {
 	}
 }
 
+// Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available.
+func (r *LLM) WithOnlyMCPTools() *LLM {
+	q := r.query.Select("withOnlyMcpTools")
+
+	return &LLM{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // LLMWithPromptOpts contains options for LLM.WithPrompt
 type LLMWithPromptOpts struct {
 	// The message's recorded provenance, when it arrived through an agent mailbox rather than from the user. Rendered to the model as an attribution header at request-build time.
