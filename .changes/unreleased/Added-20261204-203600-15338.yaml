@@ -1,0 +1,6 @@
+kind: Added
+body: '`LLM.withOnlyMcpTools` restricts a conversation to tools from its attached external MCP servers.'
+time: 2026-12-04T20:36:00Z
+custom:
+  Author: kpenfound
+  PR: "15338"
