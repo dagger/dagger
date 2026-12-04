@@ -179,6 +179,36 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.EqualValues(t, 5, runs.Load())
 }
 
+func TestMacFallbackScopesExistingWorkspaceDescendants(t *testing.T) {
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	root := &Query{}
+	srv, err := dagql.NewServer(ctx, root)
+	require.NoError(t, err)
+	dagql.Fields[*Directory]{}.Install(srv)
+	dagql.Fields[*Query]{
+		dagql.Func("workspace", func(context.Context, *Query, struct{ Part string }) (*Directory, error) {
+			return macTestDirectory(), nil
+		}).WithInput(dagql.PerClientInput),
+		dagql.NodeFunc("__macPrivateWorkspace", MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput),
+	}.Install(srv)
+	ctx = dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "client", SessionID: "session"})
+	selectDir := func(part string) (dir dagql.ObjectResult[*Directory]) {
+		t.Helper()
+		require.NoError(t, srv.Select(ctx, srv.Root(), &dir, dagql.Selector{Field: "workspace", Args: []dagql.NamedInput{{Name: "part", Value: dagql.String(part)}}}))
+		return
+	}
+	parent, child := selectDir("parent"), selectDir("child")
+	require.NoError(t, cache.AddExplicitDependency(ctx, child, parent, "workspace test dependency"))
+	handle := macWorkspaceHandle("session")
+	require.False(t, cache.RequiresSessionResourcesExcept(child, handle))
+	require.NoError(t, parent.Self().requirePrivateMacWorkspace(ctx))
+	require.True(t, cache.RequiresSessionResourcesExcept(child, handle))
+}
+
 func macTestDirectory() *Directory {
 	dir := &Directory{
 		Platform: Platform{OS: "linux", Architecture: "arm64"},

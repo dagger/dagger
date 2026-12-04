@@ -28,6 +28,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.MacTenant](srv).View(view))
 	dagql.Fields[*core.Query]{
 		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider"),
+		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput),
 		dagql.Func("mac", s.machine).View(view).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
@@ -268,7 +269,7 @@ func (macSchema) exec(ctx context.Context, t *core.MacTenant, a struct {
 	if err := action.Validate(); err != nil {
 		return nil, err
 	}
-	spec := core.MacWorkspaceSpec{Action: action, Exclusive: t.Exclusive, SecretNames: slices.Sorted(maps.Keys(t.Secrets))}
+	spec := core.MacWorkspaceSpec{Action: action, Exclusive: t.Exclusive, Affinity: t.Affinity, SecretNames: slices.Sorted(maps.Keys(t.Secrets))}
 	if action.SkipCache {
 		spec.Nonce = rand.Text()
 	}
@@ -340,6 +341,9 @@ func (macSchema) deferredAction(ctx context.Context, src dagql.ObjectResult[*cor
 	}
 	if err := spec.Action.Validate(); err != nil {
 		return res, err
+	}
+	if spec.Exclusive != (spec.Affinity != "") {
+		return res, errors.New("exclusive Mac action requires an exclusive tenant lease ID")
 	}
 	if len(spec.SecretNames) != len(a.Secrets) {
 		return res, errors.New("provide a value for each Mac secret name")
