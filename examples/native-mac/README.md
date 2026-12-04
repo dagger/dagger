@@ -13,9 +13,25 @@ For a live demo, use the [Mac Radio workspace](mac-radio/README.md). It records 
 
 ## Configure a provider
 
-Put the machine entry in your user configuration at `~/.config/dagger/config.toml`, or set `DAGGER_CONFIG` to the absolute path of a separate TOML file. Only the file owner can have write permission. Use absolute paths for the SSH files. The module selects a machine by its requirements.
+A prepared local Mac can serve Core calls without a Dagger `config.toml`. Once the CLI can find the guest, open its shell or run a command:
 
-For a call such as `dagger -m core api call mac tenant`, the CLI selects the first machine entry that meets the requirements. Put a shared SSH pool first to make it the default. An explicit `--flavor` selects its matching entry.
+```sh
+dagger -m core api call mac terminal
+dagger -m core api call mac tenant with-exec --args=/usr/bin/uname,-sm stdout
+```
+
+**Local SSH guest.** Expose the dedicated guest's SSH port on loopback. Install an executable `$HOME/bin/dagger-mac-reset` in its build account. That command must stop previous jobs and restore the guest to its base state. Register the guest once from the repository root. Supply a dedicated SSH identity and the guest's verified host key for the given address and port:
+
+```sh
+examples/native-mac/register-local-mac ssh://builder@127.0.0.1:2222 \
+  /absolute/path/to/guest_identity /absolute/path/to/pinned_known_hosts
+```
+
+The helper records the verified endpoint and platform in the CLI user's private data directory. Its optional last argument is a base revision for persistent cache reuse. Change the revision when changing the guest base.
+
+**Local Lume template.** On Apple silicon, put `lume` on the CLI's `PATH` and prepare a stopped macOS template named `dagger-mac`. Enable Remote Login for the `lume` account, authorize the CLI's SSH key, and pin the verified guest host key under the name `dagger-mac` in your OpenSSH known hosts. If no local SSH guest is registered, the CLI can clone this template headlessly. The template's default network must make the clone reachable over SSH.
+
+**Explicit machine settings.** For multiple flavors, exact toolchain selection, or custom permissions, use a `[[machines]]` entry in your user configuration. Its usual path on macOS is `~/Library/Application Support/dagger/config.toml`. On Linux it is `~/.config/dagger/config.toml`. You can also set `DAGGER_CONFIG` to an absolute path. Only the file owner can have write permission. An explicit override or configured macOS entries take precedence over local discovery. The CLI selects the first matching entry for the request. Put a shared SSH pool first to make it the default.
 
 ### Lume VM
 
