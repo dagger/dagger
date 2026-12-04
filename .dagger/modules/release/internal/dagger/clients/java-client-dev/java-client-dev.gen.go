@@ -100,8 +100,10 @@ func (r *JavaClientDev) UnmarshalJSON(bs []byte) error {
 }
 
 // The libraries a release publishes, built by dagger/java-sdk:
-// dagger-java-sdk, the SDK library, and dagger-clients-core, the core client
-// generated from this workspace's API, as a Maven repository tree
+// dagger-java-sdk, the SDK library, dagger-clients-core, the core client
+// generated from this workspace's API, and dagger-java-annotation-processor,
+// the processor that generates a module's entrypoints, as a Maven repository
+// tree
 func (r *JavaClientDev) Libraries(version string) *Directory { // java-client-dev (../../:0:0)
 	q := r.query.Select("libraries")
 	q = q.Arg("version", version)
