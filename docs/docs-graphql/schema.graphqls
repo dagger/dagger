@@ -5810,13 +5810,36 @@ type Mac implements Node {
   id: ID!
 
   """Prepare a new machine state with an SSH command."""
-  withSystemExec(args: [String!]!, asRoot: Boolean = false): Mac!
+  withSystemExec(
+    args: [String!]!
 
-  """Create an empty workspace on this machine state."""
-  tenant(exclusive: Boolean = false): MacTenant!
+    asRoot: Boolean = false
+
+    """
+    Identify pinned external inputs for reusing the prepared state across
+    sessions. An empty key keeps it local to the session.
+    """
+    cacheKey: String = ""
+  ): Mac!
+
+  """
+  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+  """
+  tenant(
+    """Keep one Mac for this tenant's actions, terminal, and desktop."""
+    exclusive: Boolean = false
+  ): MacTenant! @reevaluate(when: ["exclusive"])
 
   """Expose the Mac desktop as a VNC service on TCP port 5900."""
   desktop: Service!
+
+  """
+  Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+  """
+  terminal(
+    """Run these arguments instead of the default macOS shell."""
+    cmd: [String!] = []
+  ): Mac! @reevaluate
 }
 
 """A native macOS workspace with declared inputs and outputs."""
@@ -5842,7 +5865,37 @@ type MacTenant implements Node {
   """
   Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
   """
-  withExec(args: [String!]!, outputPaths: [String!] = [], noCache: Boolean = false): MacTenant! @reevaluate(when: ["noCache"])
+  withExec(
+    args: [String!]!
+
+    outputPaths: [String!] = []
+
+    noCache: Boolean = false
+
+    """
+    Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+    """
+    timeoutSeconds: Int = 0
+  ): MacTenant! @reevaluate(when: ["noCache"])
+
+  """
+  Open a native terminal in a copy of the current workspace. Discard changes to
+  the copy on exit. Secret variables are excluded.
+  """
+  terminal(
+    """Run these arguments instead of the default macOS shell."""
+    cmd: [String!] = []
+  ): MacTenant! @reevaluate
+
+  """
+  Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+  """
+  desktop: Service!
+
+  """
+  Release the Mac held by this exclusive tenant after its pending actions finish.
+  """
+  release: Boolean! @reevaluate
 
   """Return a Dagger directory from the workspace."""
   directory(path: String!): Directory!

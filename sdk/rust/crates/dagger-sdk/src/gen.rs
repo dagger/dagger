@@ -14594,14 +14594,24 @@ pub struct Mac {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct MacWithSystemExecOpts {
+pub struct MacWithSystemExecOpts<'a> {
     #[builder(setter(into, strip_option), default)]
     pub as_root: Option<bool>,
+    /// Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
+    #[builder(setter(into, strip_option), default)]
+    pub cache_key: Option<&'a str>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct MacTenantOpts {
+    /// Keep one Mac for this tenant's actions, terminal, and desktop.
     #[builder(setter(into, strip_option), default)]
     pub exclusive: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacTerminalOpts<'a> {
+    /// Run these arguments instead of the default macOS shell.
+    #[builder(setter(into, strip_option), default)]
+    pub cmd: Option<Vec<&'a str>>,
 }
 impl IntoID<Id> for Mac {
     fn into_id(
@@ -14654,10 +14664,10 @@ impl Mac {
     /// # Arguments
     ///
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn with_system_exec_opts(
+    pub fn with_system_exec_opts<'a>(
         &self,
         args: Vec<impl Into<String>>,
-        opts: MacWithSystemExecOpts,
+        opts: MacWithSystemExecOpts<'a>,
     ) -> Mac {
         let mut query = self.selection.select("withSystemExec");
         query = query.arg(
@@ -14667,13 +14677,16 @@ impl Mac {
         if let Some(as_root) = opts.as_root {
             query = query.arg("asRoot", as_root);
         }
+        if let Some(cache_key) = opts.cache_key {
+            query = query.arg("cacheKey", cache_key);
+        }
         Mac {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty workspace on this machine state.
+    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
     ///
     /// # Arguments
     ///
@@ -14686,7 +14699,7 @@ impl Mac {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty workspace on this machine state.
+    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
     ///
     /// # Arguments
     ///
@@ -14706,6 +14719,35 @@ impl Mac {
     pub fn desktop(&self) -> Service {
         let query = self.selection.select("desktop");
         Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal(&self) -> Mac {
+        let query = self.selection.select("terminal");
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal_opts<'a>(&self, opts: MacTerminalOpts<'a>) -> Mac {
+        let mut query = self.selection.select("terminal");
+        if let Some(cmd) = opts.cmd {
+            query = query.arg("cmd", cmd);
+        }
+        Mac {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -14731,6 +14773,15 @@ pub struct MacTenantWithExecOpts<'a> {
     pub no_cache: Option<bool>,
     #[builder(setter(into, strip_option), default)]
     pub output_paths: Option<Vec<&'a str>>,
+    /// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+    #[builder(setter(into, strip_option), default)]
+    pub timeout_seconds: Option<isize>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacTenantTerminalOpts<'a> {
+    /// Run these arguments instead of the default macOS shell.
+    #[builder(setter(into, strip_option), default)]
+    pub cmd: Option<Vec<&'a str>>,
 }
 impl IntoID<Id> for MacTenant {
     fn into_id(
@@ -14879,11 +14930,57 @@ impl MacTenant {
         if let Some(no_cache) = opts.no_cache {
             query = query.arg("noCache", no_cache);
         }
+        if let Some(timeout_seconds) = opts.timeout_seconds {
+            query = query.arg("timeoutSeconds", timeout_seconds);
+        }
         MacTenant {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
+    }
+    /// Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal(&self) -> MacTenant {
+        let query = self.selection.select("terminal");
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn terminal_opts<'a>(&self, opts: MacTenantTerminalOpts<'a>) -> MacTenant {
+        let mut query = self.selection.select("terminal");
+        if let Some(cmd) = opts.cmd {
+            query = query.arg("cmd", cmd);
+        }
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+    pub fn desktop(&self) -> Service {
+        let query = self.selection.select("desktop");
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Release the Mac held by this exclusive tenant after its pending actions finish.
+    pub async fn release(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("release");
+        query.execute(self.graphql_client.clone()).await
     }
     /// Return a Dagger directory from the workspace.
     pub fn directory(&self, path: impl Into<String>) -> Directory {

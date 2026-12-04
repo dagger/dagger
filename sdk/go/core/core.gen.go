@@ -16504,28 +16504,55 @@ func (r *Mac) MarshalJSON() ([]byte, error) {
 
 // MacTenantOpts contains options for Mac.Tenant
 type MacTenantOpts struct {
+	// Keep one Mac for this tenant's actions, terminal, and desktop.
 	Exclusive bool
 }
 
-// Create an empty workspace on this machine state.
+// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
 func (r *Mac) Tenant(opts ...MacTenantOpts) *MacTenant {
 	q := r.query.Select("tenant")
+	refetchID := r.refetchID
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `exclusive` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Exclusive) {
 			q = q.Arg("exclusive", opts[i].Exclusive)
+			refetchID = true
 		}
 	}
 
 	return &MacTenant{
 		query:     q,
-		refetchID: r.refetchID,
+		refetchID: refetchID,
+	}
+}
+
+// MacTerminalOpts contains options for Mac.Terminal
+type MacTerminalOpts struct {
+	// Run these arguments instead of the default macOS shell.
+	Cmd []string
+}
+
+// Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+func (r *Mac) Terminal(opts ...MacTerminalOpts) *Mac {
+	q := r.query.Select("terminal")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `cmd` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Cmd) {
+			q = q.Arg("cmd", opts[i].Cmd)
+		}
+	}
+
+	return &Mac{
+		query:     q,
+		refetchID: true,
 	}
 }
 
 // MacWithSystemExecOpts contains options for Mac.WithSystemExec
 type MacWithSystemExecOpts struct {
 	AsRoot bool
+	// Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
+	CacheKey string
 }
 
 // Prepare a new machine state with an SSH command.
@@ -16535,6 +16562,10 @@ func (r *Mac) WithSystemExec(args []string, opts ...MacWithSystemExecOpts) *Mac 
 		// `asRoot` optional argument
 		if !querybuilder.IsZeroValue(opts[i].AsRoot) {
 			q = q.Arg("asRoot", opts[i].AsRoot)
+		}
+		// `cacheKey` optional argument
+		if !querybuilder.IsZeroValue(opts[i].CacheKey) {
+			q = q.Arg("cacheKey", opts[i].CacheKey)
 		}
 	}
 	q = q.Arg("args", args)
@@ -16562,8 +16593,9 @@ type MacTenant struct {
 	// field again.
 	refetchID bool
 
-	id     *ID
-	stdout *string
+	id      *ID
+	release *bool
+	stdout  *string
 }
 type WithMacTenantFunc func(r *MacTenant) *MacTenant
 
@@ -16587,6 +16619,16 @@ func (r *MacTenant) WithGraphQLQuery(q *querybuilder.Selection) *MacTenant {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *MacTenant) withLoadedID(q *querybuilder.Selection, id ID) *MacTenant {
 	return &MacTenant{query: q, id: &id}
+}
+
+// Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+func (r *MacTenant) Desktop() *Service {
+	q := r.query.Select("desktop")
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // Return a Dagger directory from the workspace.
@@ -16657,6 +16699,19 @@ func (r *MacTenant) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// Release the Mac held by this exclusive tenant after its pending actions finish.
+func (r *MacTenant) Release(ctx context.Context) (bool, error) {
+	if r.release != nil {
+		return *r.release, nil
+	}
+	q := r.query.Select("release")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
 // Return standard output from the last action.
 func (r *MacTenant) Stdout(ctx context.Context) (string, error) {
 	if r.stdout != nil {
@@ -16668,6 +16723,28 @@ func (r *MacTenant) Stdout(ctx context.Context) (string, error) {
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// MacTenantTerminalOpts contains options for MacTenant.Terminal
+type MacTenantTerminalOpts struct {
+	// Run these arguments instead of the default macOS shell.
+	Cmd []string
+}
+
+// Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+func (r *MacTenant) Terminal(opts ...MacTenantTerminalOpts) *MacTenant {
+	q := r.query.Select("terminal")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `cmd` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Cmd) {
+			q = q.Arg("cmd", opts[i].Cmd)
+		}
+	}
+
+	return &MacTenant{
+		query:     q,
+		refetchID: true,
+	}
 }
 
 // Copy a Dagger directory into the workspace.
@@ -16700,6 +16777,8 @@ type MacTenantWithExecOpts struct {
 	OutputPaths []string
 
 	NoCache bool
+	// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+	TimeoutSeconds int
 }
 
 // Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
@@ -16715,6 +16794,10 @@ func (r *MacTenant) WithExec(args []string, opts ...MacTenantWithExecOpts) *MacT
 		if !querybuilder.IsZeroValue(opts[i].NoCache) {
 			q = q.Arg("noCache", opts[i].NoCache)
 			refetchID = true
+		}
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
 		}
 	}
 	q = q.Arg("args", args)

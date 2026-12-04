@@ -41,7 +41,7 @@ defmodule Dagger.Mac do
   end
 
   @doc """
-  Create an empty workspace on this machine state.
+  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
   """
   @spec tenant(t(), [{:exclusive, boolean() | nil}]) :: Dagger.MacTenant.t()
   def tenant(%__MODULE__{} = mac, optional_args \\ []) do
@@ -57,15 +57,33 @@ defmodule Dagger.Mac do
   end
 
   @doc """
+  Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
+  """
+  @spec terminal(t(), [{:cmd, [String.t()]}]) :: Dagger.Mac.t()
+  def terminal(%__MODULE__{} = mac, optional_args \\ []) do
+    query_builder =
+      mac.query_builder |> QB.select("terminal") |> QB.maybe_put_arg("cmd", optional_args[:cmd])
+
+    %Dagger.Mac{
+      query_builder: query_builder,
+      client: mac.client
+    }
+  end
+
+  @doc """
   Prepare a new machine state with an SSH command.
   """
-  @spec with_system_exec(t(), [String.t()], [{:as_root, boolean() | nil}]) :: Dagger.Mac.t()
+  @spec with_system_exec(t(), [String.t()], [
+          {:as_root, boolean() | nil},
+          {:cache_key, String.t() | nil}
+        ]) :: Dagger.Mac.t()
   def with_system_exec(%__MODULE__{} = mac, args, optional_args \\ []) do
     query_builder =
       mac.query_builder
       |> QB.select("withSystemExec")
       |> QB.put_arg("args", args)
       |> QB.maybe_put_arg("asRoot", optional_args[:as_root])
+      |> QB.maybe_put_arg("cacheKey", optional_args[:cache_key])
 
     %Dagger.Mac{
       query_builder: query_builder,

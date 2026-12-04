@@ -16,6 +16,20 @@ defmodule Dagger.MacTenant do
   @type t() :: %__MODULE__{}
 
   @doc """
+  Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+  """
+  @spec desktop(t()) :: Dagger.Service.t()
+  def desktop(%__MODULE__{} = mac_tenant) do
+    query_builder =
+      mac_tenant.query_builder |> QB.select("desktop")
+
+    %Dagger.Service{
+      query_builder: query_builder,
+      client: mac_tenant.client
+    }
+  end
+
+  @doc """
   Return a Dagger directory from the workspace.
   """
   @spec directory(t(), String.t()) :: Dagger.Directory.t()
@@ -55,6 +69,17 @@ defmodule Dagger.MacTenant do
   end
 
   @doc """
+  Release the Mac held by this exclusive tenant after its pending actions finish.
+  """
+  @spec release(t()) :: {:ok, boolean()} | {:error, term()}
+  def release(%__MODULE__{} = mac_tenant) do
+    query_builder =
+      mac_tenant.query_builder |> QB.select("release")
+
+    Client.execute(mac_tenant.client, query_builder)
+  end
+
+  @doc """
   Return standard output from the last action.
   """
   @spec stdout(t()) :: {:ok, String.t()} | {:error, term()}
@@ -63,6 +88,22 @@ defmodule Dagger.MacTenant do
       mac_tenant.query_builder |> QB.select("stdout")
 
     Client.execute(mac_tenant.client, query_builder)
+  end
+
+  @doc """
+  Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+  """
+  @spec terminal(t(), [{:cmd, [String.t()]}]) :: Dagger.MacTenant.t()
+  def terminal(%__MODULE__{} = mac_tenant, optional_args \\ []) do
+    query_builder =
+      mac_tenant.query_builder
+      |> QB.select("terminal")
+      |> QB.maybe_put_arg("cmd", optional_args[:cmd])
+
+    %Dagger.MacTenant{
+      query_builder: query_builder,
+      client: mac_tenant.client
+    }
   end
 
   @doc """
@@ -102,8 +143,11 @@ defmodule Dagger.MacTenant do
   @doc """
   Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
   """
-  @spec with_exec(t(), [String.t()], [{:output_paths, [String.t()]}, {:no_cache, boolean() | nil}]) ::
-          Dagger.MacTenant.t()
+  @spec with_exec(t(), [String.t()], [
+          {:output_paths, [String.t()]},
+          {:no_cache, boolean() | nil},
+          {:timeout_seconds, integer() | nil}
+        ]) :: Dagger.MacTenant.t()
   def with_exec(%__MODULE__{} = mac_tenant, args, optional_args \\ []) do
     query_builder =
       mac_tenant.query_builder
@@ -111,6 +155,7 @@ defmodule Dagger.MacTenant do
       |> QB.put_arg("args", args)
       |> QB.maybe_put_arg("outputPaths", optional_args[:output_paths])
       |> QB.maybe_put_arg("noCache", optional_args[:no_cache])
+      |> QB.maybe_put_arg("timeoutSeconds", optional_args[:timeout_seconds])
 
     %Dagger.MacTenant{
       query_builder: query_builder,
