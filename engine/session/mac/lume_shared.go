@@ -214,6 +214,7 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 		g.cuaSSH.close()
 		return nil, nil, err
 	}
+	recordOwnerTrace(ctx, ref.path)
 	ref.operation, ref.grace = true, p.idleGracePeriod
 	return g, ref, nil
 }

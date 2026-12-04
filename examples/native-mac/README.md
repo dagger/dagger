@@ -171,6 +171,34 @@ The machine terminal opens a guest shell. The tenant terminal opens a copy of th
 
 An exclusive tenant keeps its Mac for subsequent actions. A module can call `tenant.desktop()` and `tenant.terminal()` on the same exclusive tenant object. Both use its Mac. A separate CLI invocation starts another session. The Mac returns to the provider when the session ends.
 
+## Select a Mac artifact in the shell
+
+If your module exposes a Mac tenant named `dev`, open its workspace with `dagger shell dev`. List the available interactive shells or select an artifact by type:
+
+```sh
+dagger shell --list
+dagger shell --mac-tenant=dev
+dagger shell --mac=machine
+```
+
+The last example assumes the module exposes a Mac named `machine`. A Mac opens its guest shell. A Mac tenant opens its workspace with its configured environment and working directory. The Mac shell supports interactive use. The `--command`, `--copy`, and `--init` flags apply to container-based shells.
+
+In the Artifacts API, filter a collection by `Mac` or `MacTenant`, then call `asMacs` or `asMacTenants`. Each conversion requires every selected item to have the requested type. An exclusive tenant keeps its original session and reservation.
+
+## Inspect Mac reservations
+
+Run these commands on the CLI host that provides the Macs:
+
+```sh
+dagger mac status
+dagger mac status --watch
+dagger mac status --json
+```
+
+The table shows managed VM allocations and configured SSH pool endpoints. For a busy Mac, use `dagger trace <TRACE>` to inspect the call holding it. A shared VM can show several traces. The active count comes from operation locks on shared VMs and reservation records on SSH Macs. An idle deadline shows how long a shared guest can stay warm.
+
+Status reads the local provider records and checks SSH reservations with the configured login. It does not start a VM or acquire a lease. An unreachable endpoint appears as `unknown`. A stale record can outlive its VM. Older records and dedicated Lume records may lack an owner trace.
+
 ## Open the guest desktop
 
 Enable Screen Sharing on the Mac or in the base VM. Grant access to the account you will use in the Screen Sharing client. The default registered Mac and the default Cua Mac use port 5900. For a Mac you configure with a machine entry, set `desktopPort = 5900` or specify the port that Screen Sharing uses. For Lume, stop the base VM after setup.
