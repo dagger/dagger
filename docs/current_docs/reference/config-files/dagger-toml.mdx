@@ -93,6 +93,8 @@ Dagger rewrites it to `main` the next time it edits the configuration.
 
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
+A [generated client](../client-libraries/index.mdx#generated-clients) applies `settings` as `dagger call` does. When it serves a module installed here from a local path, the engine fills each omitted constructor argument from that module's `settings`.
+
 ## `[sdks.<name>]`
 
 ```toml
