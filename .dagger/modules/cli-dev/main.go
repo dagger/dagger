@@ -37,7 +37,7 @@ func New(
 	//   "!install.sh",
 	//   "!install.ps1",
 	//   "!**/*.sql",
-	//   "!core/prompts/*.md", "!core/sdk/sdkmeta/sdks.json", "!engine/session/mac/worker/**"
+	//   "!core/prompts/*.md", "!core/sdk/sdkmeta/sdks.json", "!engine/session/mac/worker/**", "!engine/macexec/*.pl"
 	// ]
 	source *dagger.Directory,
 
