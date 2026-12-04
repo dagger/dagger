@@ -4,9 +4,12 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	telemetry "github.com/dagger/otel-go"
+	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -23,6 +26,32 @@ func TestDeclaredOutputs(t *testing.T) {
 	}
 	require.NoError(t, (Action{Args: []string{"true"}, Workdir: "[src]", Outputs: []string{"file*"}}).Validate())
 	require.Error(t, (Action{Args: []string{"true", "a\u0000b"}, Workdir: "."}).Validate())
+}
+
+func TestMacCommandTimeout(t *testing.T) {
+	addr := os.Getenv("DAGGER_TEST_MAC_REAPI")
+	if addr == "" {
+		t.Skip("set DAGGER_TEST_MAC_REAPI to a private Buildbarn socket with state test")
+	}
+	conn, err := grpc.NewClient("unix:"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	input, err := PrepareWorkspace(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	defer input.Close()
+	markers := t.TempDir()
+	started := filepath.Join(markers, "started")
+	completed := filepath.Join(markers, "completed")
+	action := Action{
+		Args:    []string{"/bin/sh", "-ec", `/usr/bin/touch "$1"; /bin/sleep 3; /usr/bin/touch "$2"`, "mac", started, completed},
+		Workdir: ".", TimeoutSeconds: 1, SkipCache: true,
+	}
+	err = execute(t.Context(), conn, action, "test", nil, "", input, t.TempDir())
+	require.ErrorContains(t, err, "Timeout")
+	require.FileExists(t, started)
+	time.Sleep(3 * time.Second)
+	require.NoFileExists(t, completed)
 }
 
 func TestBuildbarn(t *testing.T) {
@@ -42,15 +71,43 @@ func TestBuildbarn(t *testing.T) {
 	src := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(src, "src"), 0755))
 	input := "arm build " + rand.Text() + "\n"
-	require.NoError(t, os.WriteFile(filepath.Join(src, "src", "input"), []byte(input), 0644))
-	a := Action{Args: []string{"/bin/sh", "-ec", `mkdir -p bundle/empty; cat input > bundle/tool; chmod +x bundle/tool; ln -s tool bundle/link; uname -s`}, Workdir: "src", Outputs: []string{"bundle"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}}
+	inputPath := filepath.Join(src, "src", "input")
+	require.NoError(t, os.WriteFile(inputPath, []byte(input), 0640))
+	wantTime := time.Unix(978307200, 0)
+	require.NoError(t, os.Chtimes(inputPath, wantTime, wantTime))
+	require.NoError(t, os.Link(inputPath, filepath.Join(src, "src", "shared")))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "src", "omitted"), nil, 0600))
+	attr := "com.dagger.test"
+	if runtime.GOOS == "linux" {
+		attr = "user." + attr
+	}
+	require.NoError(t, xattr.Set(inputPath, attr, []byte("metadata")))
+	a := Action{Args: []string{"/bin/sh", "-ec", `
+		test "$(stat -f %Lp input)" = 640
+		test "$(stat -f %m input)" = 978307200
+		test input -ef shared
+		test "$(xattr -p com.dagger.test input)" = metadata
+		mkdir -p bundle/empty
+		cp -p input bundle/tool
+		chmod 0710 bundle/tool
+		chmod 0750 bundle
+		ln bundle/tool hardlink
+		ln -s tool bundle/link
+		touch -t 200101010000 bundle
+		ln -s nonexistent direct-link
+		rm omitted
+		uname -s
+	`}, Workdir: "src", Outputs: []string{"bundle", "hardlink", "direct-link", "omitted"}, Env: map[string]string{"PATH": "/usr/bin:/bin", "TZ": "UTC"}}
+	packed, err := PrepareWorkspace(ctx, src)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, packed.Close()) })
 	for attempt := range 2 {
 		reader := sdkmetric.NewManualReader()
 		meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 		ctx := telemetry.WithMeterProvider(ctx, meters)
 		start := len(recorder.Ended())
 		dest := t.TempDir()
-		require.NoError(t, execute(ctx, conn, a, "test", nil, src, dest))
+		require.NoError(t, execute(ctx, conn, a, "test", nil, "", packed, dest))
 		stdout, err := os.ReadFile(filepath.Join(dest, "stdout"))
 		require.NoError(t, err)
 		require.Equal(t, "Darwin\n", string(stdout))
@@ -63,7 +120,23 @@ func TestBuildbarn(t *testing.T) {
 		require.Equal(t, input, string(b))
 		st, err := os.Stat(filepath.Join(root, "tool"))
 		require.NoError(t, err)
-		require.NotZero(t, st.Mode()&0111)
+		require.Equal(t, os.FileMode(0710), st.Mode().Perm())
+		require.Equal(t, wantTime.Unix(), st.ModTime().Unix())
+		bundle, err := os.Stat(root)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0750), bundle.Mode().Perm())
+		require.Equal(t, wantTime.Unix(), bundle.ModTime().Unix())
+		hardlink, err := os.Stat(filepath.Join(filepath.Dir(root), "hardlink"))
+		require.NoError(t, err)
+		require.True(t, os.SameFile(st, hardlink))
+		gotAttr, err := xattr.Get(filepath.Join(root, "tool"), attr)
+		require.NoError(t, err)
+		require.Equal(t, "metadata", string(gotAttr))
+		directLink, err := os.Readlink(filepath.Join(filepath.Dir(root), "direct-link"))
+		require.NoError(t, err)
+		require.Equal(t, "nonexistent", directLink)
+		_, err = os.Lstat(filepath.Join(filepath.Dir(root), "omitted"))
+		require.ErrorIs(t, err, os.ErrNotExist)
 		require.DirExists(t, filepath.Join(root, "empty"))
 		spans := make(map[string]sdktrace.ReadOnlySpan)
 		for _, span := range recorder.Ended()[start:] {
