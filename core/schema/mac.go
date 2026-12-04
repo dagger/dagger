@@ -32,6 +32,8 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.FuncWithDynamicInputs("mac", s.machine, s.observeMachine).View(view).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
+		dagql.Func("withDirectory", s.machineWithDirectory).Doc("Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory."),
+		dagql.Func("withFile", s.machineWithFile).Doc("Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory."),
 		dagql.FuncWithDynamicInputs("withSystemExec", s.systemExec, observePrivateMac[*core.Mac]).Doc("Prepare a new machine state with an SSH command.").
 			Args(
 				dagql.Arg("args"),
@@ -126,7 +128,7 @@ type macTenantArgs struct {
 }
 
 func (macSchema) observeTenant(ctx context.Context, m dagql.ObjectResult[*core.Mac], a macTenantArgs, _ *dagql.CallRequest) error {
-	if a.Exclusive || len(m.Self().System) > 0 {
+	if a.Exclusive || m.Self().HasSystemChanges() {
 		return core.ObservePrivateMac(ctx)
 	}
 	return core.ObserveMacBase(ctx, &m.Self().Requirements)
@@ -199,32 +201,75 @@ func macSelectDirectory(ctx context.Context, src dagql.AnyObjectResult, field st
 	return
 }
 
-func (macSchema) withDirectory(ctx context.Context, t *core.MacTenant, a struct {
+type macDirectoryArgs struct {
 	Path      string
 	Directory core.DirectoryID
-}) (*core.MacTenant, error) {
-	p, err := workspacePath(t.Workdir, a.Path)
+}
+
+func (a macDirectoryArgs) stage(ctx context.Context, workspace dagql.ObjectResult[*core.Directory], wd string) (dagql.ObjectResult[*core.Directory], error) {
+	p, err := workspacePath(wd, a.Path)
+	if err != nil {
+		return workspace, err
+	}
+	return macSelectDirectory(ctx, workspace, "withDirectory", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.Directory})
+}
+
+type macFileArgs struct {
+	Path string
+	File core.FileID
+}
+
+func (a macFileArgs) stage(ctx context.Context, workspace dagql.ObjectResult[*core.Directory], wd string) (dagql.ObjectResult[*core.Directory], error) {
+	p, err := workspacePath(wd, a.Path)
+	if err != nil {
+		return workspace, err
+	}
+	if p == "." {
+		return workspace, errors.New("file requires a destination name")
+	}
+	return macSelectDirectory(ctx, workspace, "withFile", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.File})
+}
+
+// A group uses one destination root. Keep distinct roots and commands in order.
+func stageMacSystemCopy(ctx context.Context, m *core.Mac, dest string, stage func(context.Context, dagql.ObjectResult[*core.Directory], string) (dagql.ObjectResult[*core.Directory], error)) (*core.Mac, error) {
+	cp := *m
+	cp.SystemCopies = slices.Clone(m.SystemCopies)
+	home := !path.IsAbs(dest)
+	if n := len(cp.SystemCopies); n == 0 || cp.SystemCopies[n-1].AfterCommands != len(m.System) || cp.SystemCopies[n-1].Home != home {
+		overlay, err := macSelectDirectory(ctx, dagql.CurrentDagqlServer(ctx).Root(), "directory")
+		if err != nil {
+			return nil, err
+		}
+		cp.SystemCopies = append(cp.SystemCopies, core.MacSystemCopy{AfterCommands: len(m.System), Home: home, Overlay: overlay})
+	}
+	group := &cp.SystemCopies[len(cp.SystemCopies)-1]
+	var err error
+	group.Overlay, err = stage(ctx, group.Overlay, ".")
 	if err != nil {
 		return nil, err
 	}
+	return &cp, nil
+}
+
+func (macSchema) machineWithDirectory(ctx context.Context, m *core.Mac, a macDirectoryArgs) (*core.Mac, error) {
+	return stageMacSystemCopy(ctx, m, a.Path, a.stage)
+}
+
+func (macSchema) machineWithFile(ctx context.Context, m *core.Mac, a macFileArgs) (*core.Mac, error) {
+	return stageMacSystemCopy(ctx, m, a.Path, a.stage)
+}
+
+func (macSchema) withDirectory(ctx context.Context, t *core.MacTenant, a macDirectoryArgs) (*core.MacTenant, error) {
 	cp := *t
-	cp.Workspace, err = macSelectDirectory(ctx, t.Workspace, "withDirectory", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.Directory})
+	var err error
+	cp.Workspace, err = a.stage(ctx, t.Workspace, t.Workdir)
 	return &cp, err
 }
 
-func (macSchema) withFile(ctx context.Context, t *core.MacTenant, a struct {
-	Path string
-	File core.FileID
-}) (*core.MacTenant, error) {
-	p, err := workspacePath(t.Workdir, a.Path)
-	if err != nil {
-		return nil, err
-	}
-	if p == "." {
-		return nil, errors.New("file requires a destination name")
-	}
+func (macSchema) withFile(ctx context.Context, t *core.MacTenant, a macFileArgs) (*core.MacTenant, error) {
 	cp := *t
-	cp.Workspace, err = macSelectDirectory(ctx, t.Workspace, "withFile", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.File})
+	var err error
+	cp.Workspace, err = a.stage(ctx, t.Workspace, t.Workdir)
 	return &cp, err
 }
 
@@ -296,7 +341,7 @@ type macExecArgs struct {
 func (macSchema) observeExec(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], a macExecArgs, _ *dagql.CallRequest) error {
 	tenant := t.Self()
 	machine := tenant.Machine.Self()
-	if a.NoCache || tenant.Exclusive || len(tenant.Secrets) > 0 || len(machine.System) > 0 {
+	if a.NoCache || tenant.Exclusive || len(tenant.Secrets) > 0 || machine.HasSystemChanges() {
 		return core.ObservePrivateMac(ctx)
 	}
 	return core.ObserveMacBase(ctx, &machine.Requirements)
@@ -412,7 +457,7 @@ func (macSchema) deferredAction(ctx context.Context, src dagql.ObjectResult[*cor
 	if err != nil {
 		return res, err
 	}
-	preparationHasUnpinnedInputs := slices.ContainsFunc(machine.Self().System, func(cmd *mac.Command) bool {
+	preparationHasUnpinnedInputs := len(machine.Self().SystemCopies) > 0 || slices.ContainsFunc(machine.Self().System, func(cmd *mac.Command) bool {
 		return cmd.GetCacheKey() == ""
 	})
 	return core.BindMacSession(ctx, res, spec.Action.SkipCache || spec.Exclusive || len(secrets) > 0 || preparationHasUnpinnedInputs)

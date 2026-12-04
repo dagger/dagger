@@ -92,6 +92,11 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	return w, nil
 }
 
+// WriteInputArchive writes a canonical tar archive of the files under root.
+func WriteInputArchive(ctx context.Context, root string, dst io.Writer) error {
+	return writeWorkspace(ctx, root, dst, io.Discard)
+}
+
 func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) error {
 	tw := tar.NewWriter(dst)
 	links := make(map[fileIdentity]string)

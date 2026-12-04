@@ -98,6 +98,19 @@ Set `trustDomain` on a dedicated pool to allow compatible, trusted tenants to ru
 
 Set `revision` and `macOSBuild` to let the Engine reuse results across sessions from the same CLI host. Also set `xcodeBuild` when the entry has an `xcodeVersion`. Change `revision` when you change the base image or toolchain. If the identity is incomplete, results stay in the current session. Use the prototype with trusted workloads.
 
+## Put files on the Mac
+
+From a directory containing `hello.txt` and a `src` directory, put both on the guest Desktop and open it in a VNC client.
+
+```sh
+dagger -m core api call mac \
+  with-file --path=Desktop/hello.txt --file=./hello.txt \
+  with-directory --path=Desktop/src --directory=./src \
+  desktop up
+```
+
+Relative paths start in the guest login user's home directory. An absolute path such as `/private/tmp/src` names that exact guest directory. Copies take effect in call order. The Mac terminal, desktop, system commands, and native tenant commands all see them. Use `tenant.withFile` and `tenant.withDirectory` for files inside one tenant's build workspace.
+
 ## Run the bundle example
 
 Run these commands from the repository root. Match `--flavor` to your machine entry.
@@ -156,7 +169,7 @@ An exclusive tenant keeps its Mac for subsequent actions. A module can call `ten
 
 ## Open the guest desktop
 
-Enable Screen Sharing on the Mac or in the base VM. Grant access to the account you will use in the Screen Sharing client. Set `desktopPort = 5900` in the machine entry. For Lume, stop the base VM after setup.
+Enable Screen Sharing on the Mac or in the base VM. Grant access to the account you will use in the Screen Sharing client. The default registered Mac and the default Cua Mac use port 5900. For a Mac you configure with a machine entry, set `desktopPort = 5900` or specify the port that Screen Sharing uses. For Lume, stop the base VM after setup.
 
 ```sh
 dagger -m core api call mac --flavor=native-demo desktop up --random

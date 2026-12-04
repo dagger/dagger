@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/session/mac"
 )
 
 func attachMacInput[T interface {
@@ -29,6 +30,86 @@ func attachMacInput[T interface {
 	*input = typed
 	*deps = append(*deps, result)
 	return nil
+}
+
+var _ dagql.HasDependencyResults = (*Mac)(nil)
+
+func (m *Mac) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	var deps []dagql.AnyResult
+	m.SystemCopies = slices.Clone(m.SystemCopies)
+	for i := range m.SystemCopies {
+		if err := attachMacInput(&m.SystemCopies[i].Overlay, &deps, attach); err != nil {
+			return nil, err
+		}
+	}
+	return deps, nil
+}
+
+type persistedMac struct {
+	Requirements mac.Requirements
+	System       []*mac.Command
+	SystemCopies []persistedMacSystemCopy `json:",omitempty"`
+}
+
+type persistedMacSystemCopy struct {
+	AfterCommands int
+	Home          bool
+	Overlay       uint64
+}
+
+func (p *persistedMac) visit(w *persistedRefWalker) error {
+	for i := range p.SystemCopies {
+		if err := w.at("SystemCopies").index(i).child("Overlay", &p.SystemCopies[i].Overlay); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var persistedMacVisitor = persistedStructVisitor("", (*persistedMac).visit)
+
+func (m *Mac) persisted(enc *dagql.PersistEncodeContext) (persistedMac, error) {
+	p := persistedMac{Requirements: m.Requirements, System: m.System}
+	for _, group := range m.SystemCopies {
+		overlay, err := encodePersistedObjectRef(enc, group.Overlay, "Mac filesystem copy overlay")
+		if err != nil {
+			return persistedMac{}, err
+		}
+		p.SystemCopies = append(p.SystemCopies, persistedMacSystemCopy{AfterCommands: group.AfterCommands, Home: group.Home, Overlay: overlay})
+	}
+	return p, nil
+}
+
+func (m *Mac) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	p, err := m.persisted(enc)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(p)
+}
+
+func (*Mac) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, raw json.RawMessage) (dagql.Typed, error) {
+	var p persistedMac
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	m, err := p.decode(ctx, dec)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (p *persistedMac) decode(ctx context.Context, dec *dagql.PersistDecodeContext) (*Mac, error) {
+	m := &Mac{Requirements: p.Requirements, System: p.System}
+	for _, group := range p.SystemCopies {
+		overlay, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, group.Overlay, "Mac filesystem copy overlay")
+		if err != nil {
+			return nil, err
+		}
+		m.SystemCopies = append(m.SystemCopies, MacSystemCopy{AfterCommands: group.AfterCommands, Home: group.Home, Overlay: overlay})
+	}
+	return m, nil
 }
 
 var _ dagql.HasDependencyResults = (*MacTenant)(nil)

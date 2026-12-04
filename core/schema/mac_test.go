@@ -33,6 +33,96 @@ func TestMacTenantSelectionsStayLazy(t *testing.T) {
 	require.NotEmpty(t, result)
 }
 
+func TestMacSystemCopyRecipe(t *testing.T) {
+	env := &persistedSchemaTestEnv{
+		dbPath:   filepath.Join(t.TempDir(), "cache.db"),
+		platform: core.Platform{OS: "linux", Architecture: "arm64"},
+	}
+	ctx, cache, dag := env.open(t)
+	root := dag.Root()
+	var base, withFile, withBoth, prepared, final dagql.ObjectResult[*core.Mac]
+	var source dagql.ObjectResult[*core.Directory]
+	var file dagql.ObjectResult[*core.File]
+	require.NoError(t, dag.Select(ctx, root, &source, dagql.Selector{Field: "directory"},
+		dagql.Selector{Field: "withNewFile", Args: []dagql.NamedInput{
+			macPathArg("input.txt"), {Name: "contents", Value: dagql.String("input")},
+		}},
+	))
+	require.NoError(t, dag.Select(ctx, source, &file, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("input.txt")}}))
+	fileID, err := file.ID()
+	require.NoError(t, err)
+	sourceID, err := source.ID()
+	require.NoError(t, err)
+	withFileAt := func(dest string) dagql.Selector {
+		return dagql.Selector{Field: "withFile", Args: []dagql.NamedInput{
+			macPathArg(dest), {Name: "file", Value: dagql.NewID[*core.File](fileID)},
+		}}
+	}
+	require.NoError(t, dag.Select(ctx, root, &base, dagql.Selector{Field: "mac"}))
+	require.NoError(t, dag.Select(ctx, base, &withFile, withFileAt("copies/input.txt")))
+	require.NoError(t, dag.Select(ctx, withFile, &withBoth, dagql.Selector{Field: "withDirectory", Args: []dagql.NamedInput{
+		macPathArg("source"), {Name: "directory", Value: dagql.NewID[*core.Directory](sourceID)},
+	}}))
+	require.NoError(t, dag.Select(ctx, withBoth, &prepared,
+		dagql.Selector{Field: "withSystemExec", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"false"}},
+		}},
+		withFileAt("after-command.txt"),
+	))
+	require.NoError(t, dag.Select(ctx, prepared, &final, withFileAt("/private/tmp/input.txt")))
+	require.Empty(t, base.Self().SystemCopies)
+	require.Len(t, withFile.Self().SystemCopies, 1)
+	require.IsType(t, &core.DirectoryWithFileLazy{}, withFile.Self().SystemCopies[0].Overlay.Self().Lazy)
+
+	check := func(machine *core.Mac) {
+		t.Helper()
+		require.Len(t, machine.System, 1)
+		require.Len(t, machine.SystemCopies, 3)
+		group := machine.SystemCopies[0]
+		require.True(t, group.Home)
+		require.Zero(t, group.AfterCommands)
+		directoryCopy, ok := group.Overlay.Self().Lazy.(*core.DirectoryWithDirectoryLazy)
+		require.True(t, ok)
+		require.Equal(t, "source", directoryCopy.DestDir)
+		fileCopy, ok := directoryCopy.Parent.Self().Lazy.(*core.DirectoryWithFileLazy)
+		require.True(t, ok)
+		require.Equal(t, "copies/input.txt", fileCopy.DestPath)
+		require.True(t, machine.SystemCopies[1].Home)
+		require.Equal(t, 1, machine.SystemCopies[1].AfterCommands)
+		require.False(t, machine.SystemCopies[2].Home)
+		require.Equal(t, 1, machine.SystemCopies[2].AfterCommands)
+		absoluteCopy, ok := machine.SystemCopies[2].Overlay.Self().Lazy.(*core.DirectoryWithFileLazy)
+		require.True(t, ok)
+		require.Equal(t, "private/tmp/input.txt", absoluteCopy.DestPath)
+	}
+	check(final.Self())
+
+	// Retain both a Mac and a desktop configuration through a persistable return.
+	dagql.Fields[*core.Query]{
+		dagql.NodeFunc("cachedMacWithInputs", func(context.Context, dagql.ObjectResult[*core.Query], struct{}) (dagql.ObjectResult[*core.Mac], error) {
+			return final, nil
+		}).IsPersistable(),
+		dagql.Func("cachedMacDesktopWithInputs", func(context.Context, *core.Query, struct{}) (*core.Service, error) {
+			return &core.Service{MacDesktop: final.Self()}, nil
+		}).IsPersistable(),
+	}.Install(dag)
+	var persisted dagql.ObjectResult[*core.Mac]
+	require.NoError(t, dag.Select(ctx, root, &persisted, dagql.Selector{Field: "cachedMacWithInputs"}))
+	persistedID, err := persisted.ID()
+	require.NoError(t, err)
+	var desktop dagql.ObjectResult[*core.Service]
+	require.NoError(t, dag.Select(ctx, root, &desktop, dagql.Selector{Field: "cachedMacDesktopWithInputs"}))
+	desktopID, err := desktop.ID()
+	require.NoError(t, err)
+	ctx, _, dag = env.restart(t, ctx, cache)
+	loaded, err := dag.Load(ctx, persistedID)
+	require.NoError(t, err)
+	check(loaded.(dagql.ObjectResult[*core.Mac]).Self())
+	loadedDesktop, err := dag.Load(ctx, desktopID)
+	require.NoError(t, err)
+	check(loadedDesktop.(dagql.ObjectResult[*core.Service]).Self().MacDesktop)
+}
+
 func TestMacTenantNoCacheMakesNewAction(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, dag := env.open(t)
@@ -203,6 +293,8 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			macType := schema.Types.Get("Mac")
 			require.NotNil(t, schemaField(macType, "desktop"))
 			require.NotNil(t, schemaField(macType, "terminal"))
+			require.Equal(t, "Directory", schemaArgument(t, schemaField(macType, "withDirectory"), "directory").Directives.ExpectedType())
+			require.Equal(t, "File", schemaArgument(t, schemaField(macType, "withFile"), "file").Directives.ExpectedType())
 			systemExec := schemaField(macType, "withSystemExec")
 			require.Len(t, systemExec.Args, 3)
 			require.Equal(t, "args", systemExec.Args[0].Name)

@@ -83,7 +83,7 @@ func macBaseCacheSelector(requirements *mac.Requirements) (string, error) {
 }
 
 func observeResolvedMacBase(ctx context.Context, machine *Mac, state resolvedMacState) error {
-	if len(machine.System) != 0 || state.environment.GetRevision() == "" {
+	if machine.HasSystemChanges() || state.environment.GetRevision() == "" {
 		return ObservePrivateMac(ctx)
 	}
 	return observeMacBase(ctx, &machine.Requirements, state.environment.GetId())
