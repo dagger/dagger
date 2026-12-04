@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +56,12 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		return nil, fmt.Errorf("invalid MAC address for Lume clone: %w", err)
 	}
 	// The network device uses a Unix datagram socket with a short path.
-	dir, err := os.MkdirTemp("/tmp", "dagger-net-")
+	dir := sharedGatewayDir(vm)
+	if dir == "" {
+		dir, err = os.MkdirTemp("/tmp", "dagger-net-")
+	} else {
+		err = os.Mkdir(dir, 0700)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -92,10 +98,21 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		return nil, err
 	}
 	gw.process = exec.Command("cua-netgw", "-config", configPath)
+	if sharedGatewayDir(vm) != "" {
+		// Shared VMs and their gateway can survive the first provider's exit.
+		if err := detachSharedGateway(gw.process); err != nil {
+			return nil, err
+		}
+	}
 	if err = gw.process.Start(); err != nil {
 		return nil, fmt.Errorf("start cua-netgw: %w", err)
 	}
 	go func() { gw.done <- gw.process.Wait(); close(gw.done) }()
+	if sharedGatewayDir(vm) != "" {
+		if err := os.WriteFile(filepath.Join(dir, "owner"), []byte(strconv.Itoa(gw.process.Process.Pid)), 0600); err != nil {
+			return nil, err
+		}
+	}
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	for {
@@ -115,6 +132,67 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+func sharedGatewayDir(vm string) string {
+	id, shared := strings.CutPrefix(vm, lumeSharedPrefix)
+	if shared && affinityID.MatchString(id) {
+		return filepath.Join("/tmp", "dagger-net-"+id)
+	}
+	return ""
+}
+
+// The independent provider which releases a VM may not own its child process.
+// Check the PID and VM-specific command line before signaling that process.
+func closeSharedGateway(ctx context.Context, vm string) error {
+	dir := sharedGatewayDir(vm)
+	if dir == "" {
+		return nil
+	}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		return fmt.Errorf("invalid shared Lume network directory %q", dir)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "owner"))
+	if errors.Is(err, os.ErrNotExist) {
+		// Recover if the first provider died just after starting the gateway.
+		raw, err = os.ReadFile(filepath.Join(dir, "ready"))
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		if err := stopSharedGateway(ctx, dir, string(raw)); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+func stopSharedGateway(ctx context.Context, dir, rawPID string) error {
+	pid, err := strconv.Atoi(strings.TrimSpace(rawPID))
+	if err != nil || pid < 2 {
+		return errors.New("invalid PID in shared Lume network directory")
+	}
+	command, err := run(ctx, nil, "/bin/ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=")
+	if err != nil {
+		// ps returns no rows when the process has already exited.
+		if sharedGatewayExited(pid) {
+			return nil
+		}
+		return err
+	}
+	bin, found := strings.CutSuffix(strings.TrimSpace(command), " -config "+filepath.Join(dir, "gateway.json"))
+	if !found || filepath.Base(bin) != "cua-netgw" {
+		return nil
+	}
+	return killSharedGateway(pid)
 }
 
 func (g *guest) runLume(ctx context.Context) error {

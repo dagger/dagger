@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -194,14 +195,17 @@ func (p *Provider) releaseAffinity(ctx context.Context, affinity string) error {
 	return a.closeErr
 }
 
-// Stop the Buildbarn processes owned by this operation. The allocation stays
-// fenced to the tenant until disposal or a verified SSH reset. The worker's
-// PID can have been reused after it exits, so also check its operation path.
+// Stop the Buildbarn processes owned by this operation. The worker's PID can
+// have been reused after it exits, so also check its operation path.
 func (g *guest) cleanupOperation(parent context.Context) error {
 	const script = `
 set -eu
 dir=$1
-[ -d "$dir" ] || exit 0
+shared=$2
+if [ ! -d "$dir" ]; then
+  [ "$shared" != true ]
+  exit
+fi
 signal_workers() {
   [ -f "$dir/pids" ] || return 0
   while IFS= read -r pid; do
@@ -209,17 +213,28 @@ signal_workers() {
     [ "$pid" -gt 1 ] || continue
     command=$(/bin/ps -ww -p "$pid" -o command=) || continue
     case "$command" in
-      *" $dir/"*.jsonnet) kill "-$1" "$pid" 2>/dev/null || true ;;
+      *" $dir/"*.jsonnet)
+        if [ "$1" = check ]; then return 1; fi
+        kill "-$1" "$pid" 2>/dev/null || true
+        ;;
     esac
   done < "$dir/pids"
 }
 signal_workers TERM
 sleep 0.1
 signal_workers KILL
+if [ "$shared" = true ]; then
+  [ "$(wc -l < "$dir/pids" | tr -d ' ')" = 4 ]
+  for _ in $(seq 1 20); do
+    if signal_workers check; then break; fi
+    sleep 0.1
+  done
+  signal_workers check
+fi
 rm -rf -- "$dir"
 `
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
 	defer cancel()
-	_, err := g.runOnLease(ctx, argv([]string{"/bin/sh", "-s", "--", g.dir}), strings.NewReader(script))
+	_, err := g.runOnLease(ctx, argv([]string{"/bin/sh", "-s", "--", g.dir, strconv.FormatBool(g.shared)}), strings.NewReader(script))
 	return err
 }
