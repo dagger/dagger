@@ -58,6 +58,29 @@ func TestMacTenantNoCacheMakesNewAction(t *testing.T) {
 	require.NotEqual(t, a.EngineResultID(), b.EngineResultID())
 }
 
+func TestMacExclusiveActionsUseTheirTenantLease(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	var m dagql.ObjectResult[*core.Mac]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &m, dagql.Selector{Field: "mac"}))
+	var first, second dagql.ObjectResult[*core.MacTenant]
+	selector := dagql.Selector{Field: "tenant", Args: []dagql.NamedInput{{Name: "exclusive", Value: dagql.Boolean(true)}}}
+	require.NoError(t, dag.Select(ctx, m, &first, selector))
+	require.NoError(t, dag.Select(ctx, m, &second, selector))
+	require.NotEmpty(t, first.Self().Affinity)
+	require.NotEmpty(t, second.Self().Affinity)
+	require.NotEqual(t, first.Self().Affinity, second.Self().Affinity)
+
+	var chain dagql.ObjectResult[*core.MacTenant]
+	args := []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}
+	for _, tenant := range []dagql.ObjectResult[*core.MacTenant]{first, second} {
+		require.NoError(t, dag.Select(ctx, tenant, &chain, dagql.Selector{Field: "withExec", Args: args}))
+		require.Equal(t, tenant.Self().Affinity, chain.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec.Affinity)
+	}
+	require.NoError(t, dag.Select(ctx, chain, &chain, dagql.Selector{Field: "withExec", Args: args}))
+	require.Equal(t, second.Self().Affinity, chain.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec.Affinity)
+}
+
 func TestMacWorkspaceHandleIsSessionScoped(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, dag := env.open(t)
@@ -85,6 +108,8 @@ func TestMacInternalActionArgumentsAreHidden(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, dag := env.open(t)
 	_, err := dag.Query(ctx, `{ __macAction(spec: "{}") { id } }`, nil)
+	require.ErrorContains(t, err, "cannot use internal argument")
+	_, err = dag.Query(ctx, `{ __macPrivateWorkspace(marker: true) }`, nil)
 	require.ErrorContains(t, err, "cannot use internal argument")
 }
 
