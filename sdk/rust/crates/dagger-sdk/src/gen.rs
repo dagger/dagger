@@ -14588,6 +14588,337 @@ impl Node for ListTypeDef {
     }
 }
 #[derive(Clone)]
+pub struct Mac {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacWithSystemExecOpts {
+    #[builder(setter(into, strip_option), default)]
+    pub as_root: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacTenantOpts {
+    #[builder(setter(into, strip_option), default)]
+    pub exclusive: Option<bool>,
+}
+impl IntoID<Id> for Mac {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for Mac {
+    fn graphql_type() -> &'static str {
+        "Mac"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl Mac {
+    /// A unique identifier for this Mac.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Prepare a new machine state with an SSH command.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec(&self, args: Vec<impl Into<String>>) -> Mac {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Prepare a new machine state with an SSH command.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec_opts(
+        &self,
+        args: Vec<impl Into<String>>,
+        opts: MacWithSystemExecOpts,
+    ) -> Mac {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        if let Some(as_root) = opts.as_root {
+            query = query.arg("asRoot", as_root);
+        }
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Create an empty workspace on this machine state.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn tenant(&self) -> MacTenant {
+        let query = self.selection.select("tenant");
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Create an empty workspace on this machine state.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn tenant_opts(&self, opts: MacTenantOpts) -> MacTenant {
+        let mut query = self.selection.select("tenant");
+        if let Some(exclusive) = opts.exclusive {
+            query = query.arg("exclusive", exclusive);
+        }
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Expose the Mac desktop as a VNC service on TCP port 5900.
+    pub fn desktop(&self) -> Service {
+        let query = self.selection.select("desktop");
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for Mac {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct MacTenant {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacTenantWithExecOpts<'a> {
+    #[builder(setter(into, strip_option), default)]
+    pub no_cache: Option<bool>,
+    #[builder(setter(into, strip_option), default)]
+    pub output_paths: Option<Vec<&'a str>>,
+}
+impl IntoID<Id> for MacTenant {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for MacTenant {
+    fn graphql_type() -> &'static str {
+        "MacTenant"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl MacTenant {
+    /// A unique identifier for this MacTenant.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Copy a Dagger directory into the workspace.
+    pub fn with_directory(&self, path: impl Into<String>, directory: impl IntoID<Id>) -> MacTenant {
+        let mut query = self.selection.select("withDirectory");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "directory",
+            Box::new(move || {
+                let directory = directory.clone();
+                Box::pin(async move { directory.into_id().await.unwrap().quote() })
+            }),
+        );
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Copy a Dagger file into the workspace.
+    pub fn with_file(&self, path: impl Into<String>, file: impl IntoID<Id>) -> MacTenant {
+        let mut query = self.selection.select("withFile");
+        query = query.arg("path", path.into());
+        query = query.arg_lazy(
+            "file",
+            Box::new(move || {
+                let file = file.clone();
+                Box::pin(async move { file.into_id().await.unwrap().quote() })
+            }),
+        );
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set the workspace directory for subsequent operations.
+    pub fn with_workdir(&self, path: impl Into<String>) -> MacTenant {
+        let mut query = self.selection.select("withWorkdir");
+        query = query.arg("path", path.into());
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set an environment variable for subsequent actions.
+    pub fn with_env_variable(
+        &self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> MacTenant {
+        let mut query = self.selection.select("withEnvVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("value", value.into());
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Supply a secret to subsequent actions through the leased Mac.
+    pub fn with_secret_variable(
+        &self,
+        name: impl Into<String>,
+        secret: impl IntoID<Id>,
+    ) -> MacTenant {
+        let mut query = self.selection.select("withSecretVariable");
+        query = query.arg("name", name.into());
+        query = query.arg_lazy(
+            "secret",
+            Box::new(move || {
+                let secret = secret.clone();
+                Box::pin(async move { secret.into_id().await.unwrap().quote() })
+            }),
+        );
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_exec(&self, args: Vec<impl Into<String>>) -> MacTenant {
+        let mut query = self.selection.select("withExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_exec_opts<'a>(
+        &self,
+        args: Vec<impl Into<String>>,
+        opts: MacTenantWithExecOpts<'a>,
+    ) -> MacTenant {
+        let mut query = self.selection.select("withExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        if let Some(output_paths) = opts.output_paths {
+            query = query.arg("outputPaths", output_paths);
+        }
+        if let Some(no_cache) = opts.no_cache {
+            query = query.arg("noCache", no_cache);
+        }
+        MacTenant {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Return a Dagger directory from the workspace.
+    pub fn directory(&self, path: impl Into<String>) -> Directory {
+        let mut query = self.selection.select("directory");
+        query = query.arg("path", path.into());
+        Directory {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Return a Dagger file from the workspace.
+    pub fn file(&self, path: impl Into<String>) -> File {
+        let mut query = self.selection.select("file");
+        query = query.arg("path", path.into());
+        File {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Return standard output from the last action.
+    pub async fn stdout(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("stdout");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for MacTenant {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct Module {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -16258,6 +16589,17 @@ pub struct Query {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct QueryMacOpts<'a> {
+    #[builder(setter(into, strip_option), default)]
+    pub arch: Option<&'a str>,
+    #[builder(setter(into, strip_option), default)]
+    pub flavor: Option<&'a str>,
+    #[builder(setter(into, strip_option), default)]
+    pub mac_os_version: Option<&'a str>,
+    #[builder(setter(into, strip_option), default)]
+    pub xcode_version: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct QueryFileOpts {
     /// Permissions of the new file. Example: 0600
     #[builder(setter(into, strip_option), default)]
@@ -16503,6 +16845,44 @@ impl Query {
     pub fn changeset(&self) -> Changeset {
         let query = self.selection.select("changeset");
         Changeset {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Describe a Mac. Acquire capacity when a tenant action is evaluated.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn mac(&self) -> Mac {
+        let query = self.selection.select("mac");
+        Mac {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Describe a Mac. Acquire capacity when a tenant action is evaluated.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn mac_opts<'a>(&self, opts: QueryMacOpts<'a>) -> Mac {
+        let mut query = self.selection.select("mac");
+        if let Some(arch) = opts.arch {
+            query = query.arg("arch", arch);
+        }
+        if let Some(flavor) = opts.flavor {
+            query = query.arg("flavor", flavor);
+        }
+        if let Some(mac_os_version) = opts.mac_os_version {
+            query = query.arg("macOSVersion", mac_os_version);
+        }
+        if let Some(xcode_version) = opts.xcode_version {
+            query = query.arg("xcodeVersion", xcode_version);
+        }
+        Mac {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -17781,7 +18161,7 @@ pub struct Service {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ServicePortsOpts {
-    /// Return only container ports declared before startup. Other service types return an empty list.
+    /// Return ports declared before startup.
     #[builder(setter(into, strip_option), default)]
     pub declared: Option<bool>,
 }

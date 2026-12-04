@@ -3368,6 +3368,19 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
       return name as LLMMessageRole
   }
 }
+export type MacTenantOpts = {
+  exclusive?: boolean
+}
+
+export type MacWithSystemExecOpts = {
+  asRoot?: boolean
+}
+
+export type MacTenantWithExecOpts = {
+  outputPaths?: string[]
+  noCache?: boolean
+}
+
 export type ModuleServeOpts = {
   /**
    * Expose the dependencies of this module to the client
@@ -3763,6 +3776,13 @@ export type ClientLLMOpts = {
   provider?: string
 }
 
+export type ClientMacOpts = {
+  arch?: string
+  flavor?: string
+  macOSVersion?: string
+  xcodeVersion?: string
+}
+
 export type ClientModuleSourceOpts = {
   /**
    * Version query for a Git module source.
@@ -3946,7 +3966,7 @@ export type ServiceEndpointOpts = {
 
 export type ServicePortsOpts = {
   /**
-   * Return only container ports declared before startup. Other service types return an empty list.
+   * Return ports declared before startup.
    */
   declared?: boolean
 }
@@ -15275,6 +15295,191 @@ export class ListTypeDef extends BaseClient {
 }
 
 /**
+ * An immutable native macOS machine configuration.
+ */
+export class Mac extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this Mac.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Expose the Mac desktop as a VNC service on TCP port 5900.
+   */
+  desktop = (): Service => {
+    const ctx = this._ctx.select("desktop")
+    return new Service(ctx)
+  }
+
+  /**
+   * Create an empty workspace on this machine state.
+   */
+  tenant = (opts?: MacTenantOpts): MacTenant => {
+    const ctx = this._ctx.select("tenant", { ...opts })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Prepare a new machine state with an SSH command.
+   */
+  withSystemExec = (args: string[], opts?: MacWithSystemExecOpts): Mac => {
+    const ctx = this._ctx.select("withSystemExec", { args, ...opts })
+    return new Mac(ctx)
+  }
+
+  /**
+   * Call the provided function with current Mac.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: Mac) => Mac) => {
+    return arg(this)
+  }
+}
+
+/**
+ * A native macOS workspace with declared inputs and outputs.
+ */
+export class MacTenant extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _stdout?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
+    super(ctx)
+
+    this._id = _id
+    this._stdout = _stdout
+  }
+
+  /**
+   * A unique identifier for this MacTenant.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Return a Dagger directory from the workspace.
+   */
+  directory = (path: string): Directory => {
+    const ctx = this._ctx.select("directory", { path })
+    return new Directory(ctx)
+  }
+
+  /**
+   * Return a Dagger file from the workspace.
+   */
+  file = (path: string): File => {
+    const ctx = this._ctx.select("file", { path })
+    return new File(ctx)
+  }
+
+  /**
+   * Return standard output from the last action.
+   */
+  stdout = async (): Promise<string> => {
+    if (this._stdout) {
+      return this._stdout
+    }
+
+    const ctx = this._ctx.select("stdout")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Copy a Dagger directory into the workspace.
+   */
+  withDirectory = (path: string, directory: Directory): MacTenant => {
+    const ctx = this._ctx.select("withDirectory", { path, directory })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Set an environment variable for subsequent actions.
+   */
+  withEnvVariable = (name: string, value: string): MacTenant => {
+    const ctx = this._ctx.select("withEnvVariable", { name, value })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+   */
+  withExec = (args: string[], opts?: MacTenantWithExecOpts): MacTenant => {
+    const ctx = this._ctx.select("withExec", { args, ...opts })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Copy a Dagger file into the workspace.
+   */
+  withFile = (path: string, file: File): MacTenant => {
+    const ctx = this._ctx.select("withFile", { path, file })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Supply a secret to subsequent actions through the leased Mac.
+   */
+  withSecretVariable = (name: string, secret: Secret): MacTenant => {
+    const ctx = this._ctx.select("withSecretVariable", { name, secret })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Set the workspace directory for subsequent operations.
+   */
+  withWorkdir = (path: string): MacTenant => {
+    const ctx = this._ctx.select("withWorkdir", { path })
+    return new MacTenant(ctx)
+  }
+
+  /**
+   * Call the provided function with current MacTenant.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: MacTenant) => MacTenant) => {
+    return arg(this)
+  }
+}
+
+/**
  * A Dagger module.
  */
 export class Module_ extends BaseClient {
@@ -17395,6 +17600,14 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Describe a Mac. Acquire capacity when a tenant action is evaluated.
+   */
+  mac = (opts?: ClientMacOpts): Mac => {
+    const ctx = this._ctx.select("mac", { ...opts })
+    return new Mac(ctx)
+  }
+
+  /**
    * Create a new module.
    */
   module_ = (): Module_ => {
@@ -18209,7 +18422,7 @@ export class Service extends BaseClient {
 
   /**
    * Retrieves the list of ports provided by the service.
-   * @param opts.declared Return only container ports declared before startup. Other service types return an empty list.
+   * @param opts.declared Return ports declared before startup.
    */
   ports = async (opts?: ServicePortsOpts): Promise<Port[]> => {
     type ports = {
