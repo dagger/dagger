@@ -255,8 +255,13 @@ func (d DocsDev) References(
 	//   "!engine",
 	//   "!internal",
 	//   "!network",
-	//   "!sdk/go",
 	//   "!util",
+	//   "core/integration",
+	//   "dagql/idtui/viztest",
+	//   "**/*_test.go",
+	//   "**/testdata",
+	//   "!sdk/go",
+	//   "sdk/**/examples",
 	//   "!.dagger/modules/engine-dev/build-settings.toml"
 	// ]
 	engineSource *dagger.Directory,

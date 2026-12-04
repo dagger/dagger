@@ -395,15 +395,16 @@ type EngineLab {
   ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
     # NOTE: engine-tests' test() and testProfile() are +cache="session" on its
     # side, so an identical re-run in one session may be served from the
-    # session cache; any workspace edit changes the engine source and forces
-    # a real re-run.
+    # session cache; an edit to what the engine is built from or to the tests
+    # forces a real re-run.
     let tests = engineTests(ws: source)
+    let testSource = tests.testSource(ws: source)
     if (wcprofCapture == "") {
-      tests.test(pkg: pkg, run: run, testVerbose: testVerbose)
+      tests.test(pkg: pkg, run: run, testVerbose: testVerbose, testSource: testSource)
       print("tests passed")
       return self
     }
-    let profiled = tests.testProfile(pkg: pkg, run: run, testVerbose: testVerbose)
+    let profiled = tests.testProfile(pkg: pkg, run: run, testVerbose: testVerbose, testSource: testSource)
     let status = profiled.{{exitCode, output}}
     # The dump is the same session-cached testProfile result, so reading it
     # does not re-run the tests.

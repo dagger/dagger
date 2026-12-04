@@ -88,8 +88,8 @@ func (t *EngineTests) WithEngineConfig(
 	return t
 }
 
-// source is the engine's source, as engine-dev builds it: the tests are built
-// from it and run in it.
+// source is the engine's source, as engine-dev builds it: without the tests,
+// which run in a source of their own (TestSource).
 func (t *EngineTests) source() *dagger.Directory {
 	return t.Dev.Source()
 }
@@ -155,16 +155,14 @@ func (s buildSettings) alpineImage() string {
 // for running Go code and the go command; dagger/dagger's own binaries and
 // test binaries are built with dagger/go's per-package build, not here.
 func (t *EngineTests) GoEnv(
-	// The source to work in. Default: the engine's source
-	// +optional
+	// The source to work in. Default: the workspace's, with its tests
+	// +defaultPath="/"
+	// +ignore=["*", "!go.mod", "!go.sum", "!dagger.toml", "!core", "!engine", "!util", "!network", "!dagql", "!analytics", "!auth", "!cmd", "!internal", "!sdk", "!.dagger/modules"]
 	source *dagger.Directory,
 	// Enable cgo
 	// +optional
 	cgo bool,
 ) *dagger.Container {
-	if source == nil {
-		source = t.source()
-	}
 	return goEnv(t.buildSettings(), source, cgo)
 }
 

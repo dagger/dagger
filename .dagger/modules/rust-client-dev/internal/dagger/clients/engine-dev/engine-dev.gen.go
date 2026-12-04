@@ -11,7 +11,7 @@ import (
 
 // Builds the engine and the CLI from the workspace's source, and runs them:
 // the engine container, an engine service, and client containers of it
-type EngineDev struct { // engine-dev (../../main.go:139:6)
+type EngineDev struct { // engine-dev (../../main.go:148:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -57,21 +57,21 @@ type EngineDevContainerOpts struct {
 	// The platform to build for. Default: the platform of the engine that
 	// runs this build
 	//
-	Platform Platform // engine-dev (../../main.go:229:2)
+	Platform Platform // engine-dev (../../main.go:238:2)
 	//
 	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
 	// only)
 	//
-	GPUSupport bool // engine-dev (../../main.go:233:2)
+	GPUSupport bool // engine-dev (../../main.go:242:2)
 	//
 	// The release version to build as, such as v1.0.0. Default: a
 	// development build of the commit
 	//
-	Version string // engine-dev (../../main.go:237:2)
+	Version string // engine-dev (../../main.go:246:2)
 }
 
 // Build the engine container
-func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // engine-dev (../../main.go:223:1)
+func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // engine-dev (../../main.go:232:1)
 	q := r.query.Select("container")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `platform` optional argument
@@ -102,7 +102,7 @@ func (r *EngineDev) EngineConstants() *Changeset { // engine-dev (../../settings
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
-func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:955:1)
+func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:964:1)
 	q := r.query.Select("exportDriver")
 
 	return new(File).WithGraphQLQuery(q)
@@ -172,7 +172,7 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 // makes the same blobs for every result its commit leaves alone, and a host
 // that holds one image pulls only what the next one changed. ReleaseDryRun
 // checks it.
-func (r *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error { // engine-dev (../../main.go:647:1)
+func (r *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error { // engine-dev (../../main.go:656:1)
 	if r.imageEntriesAfterPrune != nil {
 		return nil
 	}
@@ -186,18 +186,18 @@ type EngineDevInstallClientOpts struct {
 	//
 	// The client container to configure. Default: a new Wolfi container
 	//
-	Client *Container // engine-dev (../../main.go:892:2)
+	Client *Container // engine-dev (../../main.go:901:2)
 	//
 	// The engine service to bind. Default: a new one, as Service creates it
 	// with no argument
 	//
-	Service *Service // engine-dev (../../main.go:896:2)
+	Service *Service // engine-dev (../../main.go:905:2)
 }
 
 // Configure a client container to use an engine service: bind the service,
 // install the CLI built from the same source, and set the variables by which
 // the CLI finds the engine and the client libraries find the CLI
-func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:888:1)
+func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:897:1)
 	q := r.query.Select("installClient")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `client` optional argument
@@ -259,7 +259,7 @@ func (r *EngineDev) LoadToDocker(docker *Socket, opts ...EngineDevLoadToDockerOp
 }
 
 // The default address range of Service, such as 10.90.0.0/16
-func (r *EngineDev) NetworkCidr(ctx context.Context) (string, error) { // engine-dev (../../main.go:166:1)
+func (r *EngineDev) NetworkCidr(ctx context.Context) (string, error) { // engine-dev (../../main.go:175:1)
 	if r.networkCidr != nil {
 		return *r.networkCidr, nil
 	}
@@ -278,24 +278,24 @@ type EngineDevPublishOpts struct {
 	//
 	//
 	// Default: "ghcr.io/dagger/engine"
-	Image string // engine-dev (../../main.go:1050:2)
+	Image string // engine-dev (../../main.go:1059:2)
 	//
 	// Build the images without pushing them
 	//
-	DryRun bool // engine-dev (../../main.go:1056:2)
+	DryRun bool // engine-dev (../../main.go:1065:2)
 	//
 	// The username to log in to the registry with
 	//
-	RegistryUsername string // engine-dev (../../main.go:1060:2)
+	RegistryUsername string // engine-dev (../../main.go:1069:2)
 	//
 	// The password to log in to the registry with
 	//
-	RegistryPassword *Secret // engine-dev (../../main.go:1063:2)
+	RegistryPassword *Secret // engine-dev (../../main.go:1072:2)
 }
 
 // Publish all engine images to a registry. The images' engine and CLI carry a
 // commit only when engine-dev was given one (vcsCommit).
-func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:1045:1)
+func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:1054:1)
 	if r.publish != nil {
 		return nil
 	}
@@ -327,7 +327,7 @@ func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDev
 // being pushed, with only the engine and the CLI carrying the commit; the
 // entries can be made again after a prune; and the build steps that have
 // built to different bytes before build to the same bytes twice.
-func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:990:1)
+func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:999:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
@@ -338,7 +338,7 @@ func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:990:1)
 // client payloads. Two engines that each build the image then hold the same
 // image, and the cache can serve what one built on it to the other.
 // ReleaseDryRun checks it.
-func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev (../../main.go:687:1)
+func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev (../../main.go:696:1)
 	if r.reproducibleBuild != nil {
 		return nil
 	}
@@ -352,47 +352,47 @@ type EngineDevServiceOpts struct {
 	//
 	// A name for this engine, added to the name of its state volume
 	//
-	Name string // engine-dev (../../main.go:790:2)
+	Name string // engine-dev (../../main.go:799:2)
 	//
 	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
 	// only)
 	//
-	GPUSupport bool // engine-dev (../../main.go:794:2)
+	GPUSupport bool // engine-dev (../../main.go:803:2)
 	//
 	// Keep the engine's state between runs, in one volume for every engine
 	// started with this option. Default: a new, empty volume
 	//
-	SharedCache bool // engine-dev (../../main.go:798:2)
+	SharedCache bool // engine-dev (../../main.go:807:2)
 	//
 	// Serve the engine's metrics on port 9090
 	//
-	Metrics bool // engine-dev (../../main.go:801:2)
+	Metrics bool // engine-dev (../../main.go:810:2)
 	//
 	// The address range the engine gives its containers, such as
 	// 10.88.0.0/16. Default: NetworkCidr
 	//
-	NetworkCidr string // engine-dev (../../main.go:805:2)
+	NetworkCidr string // engine-dev (../../main.go:814:2)
 	//
 	// Serve the engine's debug endpoints, such as pprof, on port 6060
 	//
-	DebugEndpoint bool // engine-dev (../../main.go:808:2)
+	DebugEndpoint bool // engine-dev (../../main.go:817:2)
 	//
 	// Record a wall-clock profile (wcprof) of all the engine's work, from its
 	// start, and serve it at /debug/wcprof/dump on port 6060
 	//
-	Wcprof bool // engine-dev (../../main.go:812:2)
+	Wcprof bool // engine-dev (../../main.go:821:2)
 	//
 	// A volume to mount at /run in the engine, which then also listens on
 	// the unix socket /run/dagger-engine.sock. A container that mounts the
 	// same volume at /run reaches the engine by that socket.
 	//
-	SocketVolume *CacheVolume // engine-dev (../../main.go:817:2)
+	SocketVolume *CacheVolume // engine-dev (../../main.go:826:2)
 }
 
 // Create an engine service: the engine container, with the services of
 // WithServiceBinding bound to it, that listens on TCP port 1234.
 // InstallClient connects a client container to it.
-func (r *EngineDev) Service(opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:786:1)
+func (r *EngineDev) Service(opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:795:1)
 	q := r.query.Select("service")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `name` optional argument
@@ -433,14 +433,14 @@ func (r *EngineDev) Service(opts ...EngineDevServiceOpts) *Service { // engine-d
 }
 
 // The source the engine is built from
-func (r *EngineDev) Source() *Directory { // engine-dev (../../main.go:141:2)
+func (r *EngineDev) Source() *Directory { // engine-dev (../../main.go:150:2)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
 }
 
 // Enable eBPF programs in the engine
-func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (../../main.go:171:1)
+func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (../../main.go:180:1)
 	q := r.query.Select("withEbpfProgs")
 	q = q.Arg("names", names)
 
@@ -452,7 +452,7 @@ func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (..
 
 // Add a table to the engine's configuration file, engine.toml. A table added
 // again replaces the first.
-func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // engine-dev (../../main.go:181:1)
+func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // engine-dev (../../main.go:190:1)
 	q := r.query.Select("withEngineConfig")
 	q = q.Arg("key", key)
 	q = q.Arg("value", value)
@@ -464,7 +464,7 @@ func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // e
 }
 
 // Set an environment variable in the engine container
-func (r *EngineDev) WithEnvVariable(name string, value string) *EngineDev { // engine-dev (../../main.go:192:1)
+func (r *EngineDev) WithEnvVariable(name string, value string) *EngineDev { // engine-dev (../../main.go:201:1)
 	q := r.query.Select("withEnvVariable")
 	q = q.Arg("name", name)
 	q = q.Arg("value", value)
@@ -478,7 +478,7 @@ func (r *EngineDev) WithEnvVariable(name string, value string) *EngineDev { // e
 // Build the engine with the Go builds its image's entries ship, as a release
 // does. An engine of the image's own build makes them (imageEntries). An
 // engine built without ships only the client payloads in its entries.
-func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go:217:1)
+func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go:226:1)
 	q := r.query.Select("withImageEntries")
 
 	return &EngineDev{
@@ -489,7 +489,7 @@ func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go
 
 // Bind a service to the engine service that Service creates. The engine
 // reaches it by its alias, as it reaches a registry it pulls from.
-func (r *EngineDev) WithServiceBinding(alias string, service *Service) *EngineDev { // engine-dev (../../main.go:204:1)
+func (r *EngineDev) WithServiceBinding(alias string, service *Service) *EngineDev { // engine-dev (../../main.go:213:1)
 	assertNotNil("service", service)
 	q := r.query.Select("withServiceBinding")
 	q = q.Arg("alias", alias)

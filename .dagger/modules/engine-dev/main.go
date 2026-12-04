@@ -52,42 +52,51 @@ func New(
 		return nil, fmt.Errorf("the workspace's go-sdk: %w", err)
 	}
 	return &EngineDev{
-		GoSDK:     goSDK,
-		VCSCommit: vcsCommit,
-		VCSDirty:  vcsDirty,
-		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
-			// No .git: tests run their clients inside this source, and a .git
-			// there would make every client a workspace client sharing one
-			// dagger.lock. CI's remote workspace has no .git either. Stamped
-			// binaries get their VCS info from vcsCommit instead.
-			Exclude: []string{
-				"*",
-				"!dagger.json",
-				"!**/dagger.json",
-				"!dagger.toml",
-				"!**/dagger.toml",
-				"!**/go.*",
-				"!**/*.dang",
-				"!core",
-				"!engine",
-				"!util",
-				"!network",
-				"!dagql",
-				"!analytics",
-				"!auth",
-				"!cmd",
-				"!internal",
-				"!sdk",
-				"sdk/**/examples",
-				"!cmd",
-				"!modules",
-				"!.dagger",
-				"!.changes",
-			},
-		}),
+		GoSDK:              goSDK,
+		VCSCommit:          vcsCommit,
+		VCSDirty:           vcsDirty,
+		Source:             ws.Directory("/", dagger.WorkspaceDirectoryOpts{Exclude: engineSourceExclude}),
 		SubnetNumber:       subnetNumber,
 		ClientDockerConfig: clientDockerConfig,
 	}, nil
+}
+
+// engineSourceExclude filters a repository down to what the engine, its CLI and
+// the built-in SDKs' files are built from, so that a check that holds the
+// engine's source is the same check after an edit to anything else. The tests
+// run in a source of their own (engine-tests' testSourceExclude).
+// go-client-dev's engineSourceExclude copies this filter; keep them in sync.
+//
+// No .git: tests run their clients inside the source they run in, and a .git
+// there would make every client a workspace client sharing one dagger.lock.
+// CI's remote workspace has no .git either. Stamped binaries get their VCS
+// info from vcsCommit instead.
+var engineSourceExclude = []string{
+	"*",
+	"!go.mod",
+	"!go.sum",
+	"!core",
+	"!engine",
+	"!util",
+	"!network",
+	"!dagql",
+	"!analytics",
+	"!auth",
+	"!cmd",
+	"!internal",
+	// Tests, their data and their fixtures, which no build reads.
+	"core/integration",
+	"dagql/idtui/viztest",
+	"**/*_test.go",
+	"**/testdata",
+	// cmd/codegen embeds this directory whole. (With /**: a negated directory
+	// that no pattern excluded does not bring its files back.)
+	"!cmd/codegen/generator/typescript/templates/src/**",
+	// The SDKs built into the engine's image, whole.
+	"!sdk/go",
+	"!sdk/python",
+	"!sdk/typescript",
+	"sdk/**/examples",
 }
 
 // goSDK is go-sdk's tree at the commit the workspace's module go-sdk pins

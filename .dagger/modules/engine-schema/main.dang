@@ -11,8 +11,14 @@ type EngineSchema {
   cmd/introspect imports. A directory is selected whole, so each file that
   a package embeds is there. If cmd/introspect imports a package from a
   directory that is not in this list, the build stops, and the directory
-  must be added. docs-dev's References copies this list, with the settings
-  file that goVersion is read from: keep the two in sync.
+  must be added.
+
+  The tests and their data are left out, as in engine-dev's
+  engineSourceExclude, so that an edit to a test is not a change to the
+  schema's source. sdk/go stays whole, tests included: the package at its
+  root embeds the _test.go files of its engineconn directory. docs-dev's
+  References copies this list and the exclusions, with the settings file
+  that goVersion is read from: keep the two in sync.
   """
   let source: Directory!
 
@@ -43,6 +49,13 @@ type EngineSchema {
       "network",
       "sdk/go",
       "util",
+    ], exclude: [
+      "core/integration",
+      "dagql/idtui/viztest",
+      "**/*_test.go",
+      "**/testdata",
+      "!sdk/go",
+      "sdk/**/examples",
     ])
     let settings = TOML.decode(ws.file("/.dagger/modules/engine-dev/build-settings.toml").contents) :: {{golangVersion: String!}}!
     self.goVersion = settings.golangVersion

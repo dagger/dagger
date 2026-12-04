@@ -16,10 +16,69 @@ import (
 	"dagger/engine-tests/internal/dagger"
 )
 
-// List the tests of the engine's source: the name of each top-level test
-// function, one per line
-func (t *EngineTests) Tests(ctx context.Context) (string, error) {
-	build := testBuild{source: t.source(), goVersion: t.GolangVersion}
+// testSourceExclude filters a repository down to the source the engine's tests
+// run in: the engine's source with its tests (engine-dev's
+// engineSourceExclude), the SDKs that tests mount, the repository's
+// dagger.toml, which tests parse, and the modules TestCachePersistence builds
+// the engine through: engine-dev and the modules beside it that its generated
+// clients serve.
+//
+// The test functions take that source as an argument rather than EngineTests
+// holding it, so that only what runs tests is a different check after an edit
+// to one.
+var testSourceExclude = []string{
+	"*",
+	"!go.mod",
+	"!go.sum",
+	"!dagger.toml",
+	"!core",
+	"!engine",
+	"!util",
+	"!network",
+	"!dagql",
+	"!analytics",
+	"!auth",
+	"!cmd",
+	"!internal",
+	"!sdk/go",
+	"!sdk/python",
+	"!sdk/typescript",
+	"!sdk/elixir",
+	"!sdk/java",
+	"!sdk/php",
+	"!.dagger/modules/cli-dev",
+	"!.dagger/modules/cni-plugins",
+	"!.dagger/modules/engine-dev",
+	"!.dagger/modules/python-client-payload",
+	"!.dagger/modules/qemu",
+	"!.dagger/modules/sshfs",
+	"!.dagger/modules/tini",
+	"sdk/**/examples",
+}
+
+// The source the engine's tests run in, read from a workspace. A caller whose
+// result should depend on the tests passes it to test, test-profile or
+// test-telemetry.
+func (t *EngineTests) TestSource(ws *dagger.Workspace) *dagger.Directory {
+	return ws.Directory("/", dagger.WorkspaceDirectoryOpts{Exclude: testSourceExclude})
+}
+
+// filterTestSource is source filtered as TestSource filters a workspace: a
+// default testSource holds more than the tests run in.
+func filterTestSource(source *dagger.Directory) *dagger.Directory {
+	return source.Filter(dagger.DirectoryFilterOpts{Exclude: testSourceExclude})
+}
+
+// List the tests of a source: the name of each top-level test function, one
+// per line
+func (t *EngineTests) Tests(
+	ctx context.Context,
+	// The source whose tests are listed. The workspace's when unset.
+	// +defaultPath="/"
+	// +ignore=["*", "!go.mod", "!go.sum", "!dagger.toml", "!core", "!engine", "!util", "!network", "!dagql", "!analytics", "!auth", "!cmd", "!internal", "!sdk", "!.dagger/modules"]
+	testSource *dagger.Directory,
+) (string, error) {
+	build := testBuild{source: filterTestSource(testSource), goVersion: t.GolangVersion}
 	tests, err := build.tests(ctx)
 	if err != nil {
 		return "", err
@@ -94,6 +153,11 @@ func (t *EngineTests) Test(
 	// engine's goroutines, as Go durations
 	// +optional
 	dumpAfter []string,
+	// The source whose tests run, and which they run in. The workspace's when
+	// unset, whatever source the test engine is built from.
+	// +defaultPath="/"
+	// +ignore=["*", "!go.mod", "!go.sum", "!dagger.toml", "!core", "!engine", "!util", "!network", "!dagql", "!analytics", "!auth", "!cmd", "!internal", "!sdk", "!.dagger/modules"]
+	testSource *dagger.Directory,
 ) error {
 	dumpTimes := make([]time.Duration, len(dumpAfter))
 	for i, after := range dumpAfter {
@@ -103,7 +167,7 @@ func (t *EngineTests) Test(
 		}
 		dumpTimes[i] = duration
 	}
-	env, err := t.newTestEnv(ctx, t.engine(), ebpfProgs, false)
+	env, err := t.newTestEnv(ctx, t.engine(), filterTestSource(testSource), ebpfProgs, false)
 	if err != nil {
 		return err
 	}
@@ -251,8 +315,13 @@ func (t *EngineTests) TestProfile(
 	// Enable the given eBPF programs in the test engine
 	// +optional
 	ebpfProgs []string,
+	// The source whose tests run, and which they run in. The workspace's when
+	// unset, whatever source the test engine is built from.
+	// +defaultPath="/"
+	// +ignore=["*", "!go.mod", "!go.sum", "!dagger.toml", "!core", "!engine", "!util", "!network", "!dagql", "!analytics", "!auth", "!cmd", "!internal", "!sdk", "!.dagger/modules"]
+	testSource *dagger.Directory,
 ) (*TestProfileResult, error) {
-	env, err := t.newTestEnv(ctx, t.engine(), ebpfProgs, true)
+	env, err := t.newTestEnv(ctx, t.engine(), filterTestSource(testSource), ebpfProgs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -360,11 +429,16 @@ func (t *EngineTests) TestTelemetry(
 	// Enable the given eBPF programs in the test engine
 	// +optional
 	ebpfProgs []string,
+	// The source whose tests run, and which they run in. The workspace's when
+	// unset, whatever source the test engine is built from.
+	// +defaultPath="/"
+	// +ignore=["*", "!go.mod", "!go.sum", "!dagger.toml", "!core", "!engine", "!util", "!network", "!dagql", "!analytics", "!auth", "!cmd", "!internal", "!sdk", "!.dagger/modules"]
+	testSource *dagger.Directory,
 ) (*dagger.Changeset, error) {
 	// Goldens compare a warmed cache with the following CLI invocation.
 	// Keep warmup results available after its session closes.
 	engine := t.engine().WithEngineConfig("worker.oci", "gc = false")
-	env, err := t.newTestEnv(ctx, engine, ebpfProgs, false)
+	env, err := t.newTestEnv(ctx, engine, filterTestSource(testSource), ebpfProgs, false)
 	if err != nil {
 		return nil, err
 	}

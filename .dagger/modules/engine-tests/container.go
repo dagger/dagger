@@ -54,11 +54,10 @@ type testEnv struct {
 
 // newTestEnv is the testEnv of the engine's tests: the test container, with a
 // client of a test engine made from engine, and the build of the test binaries
-// of the engine's source. With wcprof, the test engine records a wcprof
-// wall-clock profile of all its work from startup (wcprofDumpURL).
-func (t *EngineTests) newTestEnv(ctx context.Context, engine *enginedev.EngineDev, ebpfProgs []string, wcprof bool) (*testEnv, error) {
+// of source, the source the tests run in. With wcprof, the test engine records
+// a wcprof wall-clock profile of all its work from startup (wcprofDumpURL).
+func (t *EngineTests) newTestEnv(ctx context.Context, engine *enginedev.EngineDev, source *dagger.Directory, ebpfProgs []string, wcprof bool) (*testEnv, error) {
 	settings := t.buildSettings()
-	source := t.source()
 	ctr, err := t.testContainer(ctx, engine, source, settings, ebpfProgs, wcprof)
 	if err != nil {
 		return nil, err

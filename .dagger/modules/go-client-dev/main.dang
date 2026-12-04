@@ -16,16 +16,12 @@ let withBoundedGoBuilds(ctr: Container!): Container! {
     .withEnvVariable("GOFLAGS", "-p=" + goBuildJobs)
 }
 
-# Mirrors the exclude patterns of engine-dev's New. If the two lists drift,
-# sourceDiff reports a clean workspace as differing from its commit.
+# Mirrors engine-dev's engineSourceExclude. If the two lists drift, sourceDiff
+# reports a clean workspace as differing from its commit.
 let engineSourceExclude = [
   "*",
-  "!dagger.json",
-  "!**/dagger.json",
-  "!dagger.toml",
-  "!**/dagger.toml",
-  "!**/go.*",
-  "!**/*.dang",
+  "!go.mod",
+  "!go.sum",
   "!core",
   "!engine",
   "!util",
@@ -35,12 +31,15 @@ let engineSourceExclude = [
   "!auth",
   "!cmd",
   "!internal",
-  "!sdk",
+  "core/integration",
+  "dagql/idtui/viztest",
+  "**/*_test.go",
+  "**/testdata",
+  "!cmd/codegen/generator/typescript/templates/src/**",
+  "!sdk/go",
+  "!sdk/python",
+  "!sdk/typescript",
   "sdk/**/examples",
-  "!cmd",
-  "!modules",
-  "!.dagger",
-  "!.changes",
 ]
 
 # Host syncs and checkouts set metadata such as modification times

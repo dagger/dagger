@@ -254,7 +254,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dumpAfter", err))
 				}
 			}
-			return nil, (*EngineTests).Test(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, update, ebpfProgs, ebpf, dumpAfter)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return nil, (*EngineTests).Test(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, update, ebpfProgs, ebpf, dumpAfter, testSource)
 		case "TestModule":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -394,7 +401,28 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
 				}
 			}
-			return (*EngineTests).TestProfile(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).TestProfile(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs, testSource)
+		case "TestSource":
+			var parent EngineTests
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var ws *core.Workspace
+			if inputArgs["ws"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
+				}
+			}
+			return (*EngineTests).TestSource(&parent, ws), nil
 		case "TestTelemetry":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -478,14 +506,28 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
 				}
 			}
-			return (*EngineTests).TestTelemetry(&parent, ctx, run, skip, update, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).TestTelemetry(&parent, ctx, run, skip, update, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs, testSource)
 		case "Tests":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*EngineTests).Tests(&parent, ctx)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).Tests(&parent, ctx, testSource)
 		case "WithEngineConfig":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
