@@ -177,7 +177,7 @@ func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream In
 	}
 	options = slices.DeleteFunc(options, func(opt string) bool { return opt == "-T" })
 	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req))
-	cmd := exec.CommandContext(processCtx, "ssh", options...)
+	cmd := exec.CommandContext(processCtx, g.sshProgram(), options...)
 	cmd.Env = append(cmd.Environ(), "TERM=xterm-256color")
 	master, err := startTerminalPTY(cmd, req.InitialSize)
 	if err != nil {

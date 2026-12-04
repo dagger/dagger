@@ -138,11 +138,6 @@ printf 'x86_64\n15.2\n24C101\n\n\nend\n'
 func TestDefaultMacRequiresSafeRegistration(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	data := t.TempDir()
-	path := filepath.Join(data, "missing.toml")
-	p := newProvider(t.Context(), "host", path, false, data)
-	defer p.Close()
-	_, err := p.Resolve(t.Context(), &Requirements{})
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 
 	for _, raw := range []string{
 		"ssh://dagger@localhost:22",
@@ -162,7 +157,7 @@ func TestDefaultMacRequiresSafeRegistration(t *testing.T) {
 
 	dir := registerTestMac(t, data)
 	require.NoError(t, os.Chmod(dir, 0755))
-	_, err = readDefaultMac(data)
+	_, err := readDefaultMac(data)
 	require.ErrorContains(t, err, "unsafe path")
 	require.NoError(t, os.Chmod(dir, 0700))
 	key := filepath.Join(dir, "id_ed25519")
@@ -175,6 +170,33 @@ func TestDefaultMacRequiresSafeRegistration(t *testing.T) {
 	require.NoError(t, os.Symlink(platform+".new", platform))
 	_, err = readDefaultMac(data)
 	require.ErrorContains(t, err, "regular user-owned file")
+}
+
+func TestDefaultCuaResolveLeavesRuntimeStopped(t *testing.T) {
+	if !supportsCuaHost() {
+		t.Skip("Cua Mac requires Apple silicon macOS")
+	}
+	data := t.TempDir()
+	path := filepath.Join(data, "missing.toml")
+	first := newProvider(t.Context(), "first client", path, false, data)
+	defer first.Close()
+	second := newProvider(t.Context(), "second client", path, false, data)
+	defer second.Close()
+	env, err := first.Resolve(t.Context(), &Requirements{})
+	if status.Code(err) == codes.NotFound && strings.Contains(err.Error(), "supports host") {
+		t.Skip("Cua requires a newer host macOS version")
+	}
+	require.NoError(t, err)
+	require.Equal(t, cuaPreparationRevision, env.Revision)
+	require.NotEmpty(t, env.MacosBuild)
+	other, err := second.Resolve(t.Context(), &Requirements{Arch: "arm64"})
+	require.NoError(t, err)
+	require.Equal(t, env.Id, other.Id)
+	_, err = first.Resolve(t.Context(), &Requirements{MacosVersion: "99.9"})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.ErrorContains(t, err, "available")
+	require.Nil(t, first.cua.host)
+	require.Nil(t, second.cua.host)
 }
 
 func TestRegisteredMacSSHOptions(t *testing.T) {

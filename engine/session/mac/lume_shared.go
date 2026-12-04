@@ -24,26 +24,28 @@ const lumeSharedStore = "mac-shared-v1"
 
 var sharedKeyPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
-type lumeSharedPool struct {
+type sharedMacPool struct {
 	dir string
 	key string
+	cua *cuaMachines
 }
 
-type lumeSharedVM struct {
+type sharedMacVM struct {
 	Name     string
 	Endpoint string
 	Cloned   bool
+	Ready    bool
 	Draining bool
 }
 
-type lumeSharedRef struct {
-	pool lumeSharedPool
+type sharedMacPoolRef struct {
+	pool sharedMacPool
 	name string
 	path string
 	lock *flock.Flock
 }
 
-func (p *Provider) acquireSharedLume(ctx context.Context, environment, state string) (*guest, *lumeSharedRef, error) {
+func (p *Provider) acquireSharedLume(ctx context.Context, environment, state string) (*guest, *sharedMacPoolRef, error) {
 	m, parent, err := p.lookup(environment, state)
 	if err != nil {
 		return nil, nil, err
@@ -57,7 +59,7 @@ func (p *Provider) acquireSharedLume(ctx context.Context, environment, state str
 		scope = "domain:" + m.TrustDomain
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(environment+"\x00"+state+"\x00"+scope)))
-	pool := lumeSharedPool{dir: dir, key: key}
+	pool := sharedMacPool{dir: dir, key: key}
 	reapSharedLume(ctx, dir, false)
 	retried := false
 	for {
@@ -66,7 +68,7 @@ func (p *Provider) acquireSharedLume(ctx context.Context, environment, state str
 			retried = true
 			continue
 		}
-		if !errors.Is(err, errLumeSharedDraining) {
+		if !errors.Is(err, errSharedMacDraining) {
 			return g, ref, err
 		}
 		select {
@@ -77,7 +79,7 @@ func (p *Provider) acquireSharedLume(ctx context.Context, environment, state str
 	}
 }
 
-var errLumeSharedDraining = errors.New("shared Lume Mac is draining")
+var errSharedMacDraining = errors.New("shared Mac is draining")
 
 func (p *Provider) bootDedicatedLume(ctx context.Context, m machine, parent, name string) (*guest, error) {
 	dir, openErr := openLumeStoreDirectory(lumeSharedStore)
@@ -101,7 +103,11 @@ func (p *Provider) bootDedicatedLume(ctx context.Context, m machine, parent, nam
 }
 
 func reapSharedLume(ctx context.Context, dir string, reclaimIdle bool) bool {
-	entries, err := os.ReadDir(dir)
+	return (sharedMacPool{dir: dir}).reapAll(ctx, reclaimIdle)
+}
+
+func (pool sharedMacPool) reapAll(ctx context.Context, reclaimIdle bool) bool {
+	entries, err := os.ReadDir(pool.dir)
 	if err != nil {
 		return false
 	}
@@ -113,7 +119,7 @@ func reapSharedLume(ctx context.Context, dir string, reclaimIdle bool) bool {
 		if !ok || !entry.Type().IsRegular() || !sharedKeyPattern.MatchString(key) {
 			continue
 		}
-		pool := lumeSharedPool{dir: dir, key: key}
+		pool.key = key
 		if pool.reap(ctx, reclaimIdle) && reclaimIdle {
 			return true
 		}
@@ -121,17 +127,17 @@ func reapSharedLume(ctx context.Context, dir string, reclaimIdle bool) bool {
 	return false
 }
 
-func (pool lumeSharedPool) lock() *flock.Flock {
+func (pool sharedMacPool) lock() *flock.Flock {
 	// Fixed lock paths preserve the inode used by other clients.
 	return flock.New(filepath.Join(pool.dir, "pool-"+pool.key[:2]+".lock"))
 }
 
-func (pool lumeSharedPool) path() string {
+func (pool sharedMacPool) path() string {
 	return filepath.Join(pool.dir, pool.key+".json")
 }
 
-func (pool lumeSharedPool) read() (lumeSharedVM, error) {
-	var vm lumeSharedVM
+func (pool sharedMacPool) read() (sharedMacVM, error) {
+	var vm sharedMacVM
 	data, err := os.ReadFile(pool.path())
 	if err != nil {
 		return vm, err
@@ -140,13 +146,16 @@ func (pool lumeSharedPool) read() (lumeSharedVM, error) {
 		return vm, err
 	}
 	id, ok := strings.CutPrefix(vm.Name, lumeSharedPrefix)
+	if pool.cua != nil && id == strings.ToLower(id) {
+		id = strings.ToUpper(id)
+	}
 	if !ok || !affinityID.MatchString(id) {
-		return vm, errors.New("invalid VM name in the shared Lume registry")
+		return vm, errors.New("invalid VM name in the shared Mac registry")
 	}
 	return vm, nil
 }
 
-func (pool lumeSharedPool) write(vm lumeSharedVM) error {
+func (pool sharedMacPool) write(vm sharedMacVM) error {
 	// The pool lock serializes writers, including those replacing an
 	// incomplete temporary file left by a terminated owner.
 	data, err := json.Marshal(vm)
@@ -160,7 +169,7 @@ func (pool lumeSharedPool) write(vm lumeSharedVM) error {
 	return os.Rename(tmp, pool.path())
 }
 
-func (pool lumeSharedPool) acquire(ctx context.Context, p *Provider, m machine, parent string) (_ *guest, _ *lumeSharedRef, rerr error) {
+func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, parent string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
 	lock := pool.lock()
 	if err := lockSnapshot(ctx, lock, false); err != nil {
 		return nil, nil, err
@@ -176,8 +185,8 @@ func (pool lumeSharedPool) acquire(ctx context.Context, p *Provider, m machine, 
 			return nil, nil, err
 		}
 	}
-	if vm.Draining || vm.Endpoint == "" {
-		return nil, nil, errLumeSharedDraining
+	if vm.Draining || (!vm.Ready && vm.Endpoint == "") {
+		return nil, nil, errSharedMacDraining
 	}
 	if err := pool.pin(p, vm.Name); err != nil {
 		return nil, nil, err
@@ -186,15 +195,24 @@ func (pool lumeSharedPool) acquire(ctx context.Context, p *Provider, m machine, 
 	g.parent = &guest{config: m, vm: vm.Name}
 	g.endpoint = vm.Endpoint
 	g.shared = true
+	if pool.cua != nil {
+		if err := g.connectCuaSSH(pool.cua.dir, vm.Name); err != nil {
+			return nil, nil, errors.Join(err, pool.drain(vm))
+		}
+	}
 	ref, err := pool.ref(vm.Name, "op-"+g.id)
 	if err != nil {
+		g.cuaSSH.close()
 		return nil, nil, err
 	}
 	return g, ref, nil
 }
 
-func (pool lumeSharedPool) boot(ctx context.Context, p *Provider, m machine, parent string) (lumeSharedVM, error) {
-	vm := lumeSharedVM{Name: lumeSharedPrefix + rand.Text()}
+func (pool sharedMacPool) boot(ctx context.Context, p *Provider, m machine, parent string) (sharedMacVM, error) {
+	if pool.cua != nil {
+		return pool.bootCua(ctx, m)
+	}
+	vm := sharedMacVM{Name: lumeSharedPrefix + rand.Text()}
 	exists, err := vmExists(ctx, vm.Name)
 	if err != nil {
 		return vm, err
@@ -225,7 +243,7 @@ func (pool lumeSharedPool) boot(ctx context.Context, p *Provider, m machine, par
 	return vm, nil
 }
 
-func (pool lumeSharedPool) ref(name, id string) (*lumeSharedRef, error) {
+func (pool sharedMacPool) ref(name, id string) (*sharedMacPoolRef, error) {
 	dir := filepath.Join(pool.dir, name)
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
@@ -239,10 +257,10 @@ func (pool lumeSharedPool) ref(name, id string) (*lumeSharedRef, error) {
 	if !ok {
 		return nil, errors.New("cannot take shared Lume reference lock")
 	}
-	return &lumeSharedRef{pool: pool, name: name, path: path, lock: lock}, nil
+	return &sharedMacPoolRef{pool: pool, name: name, path: path, lock: lock}, nil
 }
 
-func (pool lumeSharedPool) pin(p *Provider, name string) error {
+func (pool sharedMacPool) pin(p *Provider, name string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	prev := p.sharedPins[pool.key]
@@ -263,7 +281,7 @@ func (pool lumeSharedPool) pin(p *Provider, name string) error {
 	return nil
 }
 
-func (pool lumeSharedPool) reap(ctx context.Context, reclaimIdle bool) bool {
+func (pool sharedMacPool) reap(ctx context.Context, reclaimIdle bool) bool {
 	lock := pool.lock()
 	if ok, err := lock.TryLock(); err != nil || !ok {
 		return false
@@ -276,15 +294,15 @@ func (pool lumeSharedPool) reap(ctx context.Context, reclaimIdle bool) bool {
 // collect runs with the pool lock held. A dead operation makes its VM
 // ineligible immediately. Live operations may finish, but idle pins cannot
 // prevent disposal of a draining VM.
-func (pool lumeSharedPool) collect(ctx context.Context, reclaimIdle bool) (lumeSharedVM, error) {
+func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool) (sharedMacVM, error) {
 	vm, err := pool.read()
 	if errors.Is(err, fs.ErrNotExist) {
-		return lumeSharedVM{}, nil
+		return sharedMacVM{}, nil
 	}
 	if err != nil {
 		return vm, err
 	}
-	if !vm.Cloned {
+	if !vm.Cloned && pool.cua == nil {
 		info, err := os.Stat(pool.path())
 		if err != nil {
 			return vm, err
@@ -305,7 +323,7 @@ func (pool lumeSharedPool) collect(ctx context.Context, reclaimIdle bool) (lumeS
 			id = strings.TrimPrefix(entry.Name(), "pin-")
 		}
 		if !affinityID.MatchString(id) || !entry.Type().IsRegular() {
-			return vm, fmt.Errorf("invalid shared Lume reference %q", entry.Name())
+			return vm, fmt.Errorf("invalid shared Mac reference %q", entry.Name())
 		}
 		path := filepath.Join(dir, entry.Name())
 		lock := flock.New(path)
@@ -341,24 +359,28 @@ func (pool lumeSharedPool) collect(ctx context.Context, reclaimIdle bool) (lumeS
 			return vm, err
 		}
 	}
-	if err := (&guest{vm: vm.Name}).dispose(ctx); err != nil {
+	dispose := func(ctx context.Context) error { return (&guest{vm: vm.Name}).dispose(ctx) }
+	if pool.cua != nil {
+		dispose = func(ctx context.Context) error { return pool.cua.disposeShared(ctx, vm.Name) }
+	}
+	if err := dispose(ctx); err != nil {
 		return vm, err
 	}
 	if err := errors.Join(os.RemoveAll(dir), os.Remove(pool.path())); err != nil {
 		return vm, err
 	}
-	return lumeSharedVM{}, nil
+	return sharedMacVM{}, nil
 }
 
 // Fence failed work before making remote cleanup calls. The operation lock
 // remains held until cleanup completes so active work can finish safely.
-func (r *lumeSharedRef) fence(ctx context.Context) error {
-	return r.update(ctx, func(_ context.Context, vm lumeSharedVM) error {
+func (r *sharedMacPoolRef) fence(ctx context.Context) error {
+	return r.update(ctx, func(_ context.Context, vm sharedMacVM) error {
 		return r.pool.drain(vm)
 	})
 }
 
-func (pool lumeSharedPool) drain(vm lumeSharedVM) error {
+func (pool sharedMacPool) drain(vm sharedMacVM) error {
 	if vm.Draining {
 		return nil
 	}
@@ -366,9 +388,9 @@ func (pool lumeSharedPool) drain(vm lumeSharedVM) error {
 	return pool.write(vm)
 }
 
-func (r *lumeSharedRef) release(ctx context.Context, clean bool) (rerr error) {
+func (r *sharedMacPoolRef) release(ctx context.Context, clean bool) (rerr error) {
 	defer func() { rerr = errors.Join(rerr, r.lock.Close()) }()
-	return r.update(ctx, func(ctx context.Context, vm lumeSharedVM) error {
+	return r.update(ctx, func(ctx context.Context, vm sharedMacVM) error {
 		if !clean {
 			if err := r.pool.drain(vm); err != nil {
 				return err
@@ -382,7 +404,7 @@ func (r *lumeSharedRef) release(ctx context.Context, clean bool) (rerr error) {
 	})
 }
 
-func (r *lumeSharedRef) update(ctx context.Context, update func(context.Context, lumeSharedVM) error) (rerr error) {
+func (r *sharedMacPoolRef) update(ctx context.Context, update func(context.Context, sharedMacVM) error) (rerr error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	lock := r.pool.lock()
