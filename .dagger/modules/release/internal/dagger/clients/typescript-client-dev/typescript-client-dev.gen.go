@@ -124,6 +124,18 @@ func (r *TypescriptClientDev) BunjsDevContainer() *Container { // typescript-cli
 	return new(Container).WithGraphQLQuery(q)
 }
 
+// The core package's release rehearsal, on an object of its own that holds only
+// that package, so that a change to the rest of the SDK isn't a different check.
+func (r *TypescriptClientDev) CorePackage(ws *Workspace) *TypescriptClientDevCorePackage { // typescript-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("corePackage")
+	q = q.Arg("ws", ws)
+
+	return &TypescriptClientDevCorePackage{
+		query: q,
+	}
+}
+
 // Where @dagger.io/core lives, relative to the workspace root.
 func (r *TypescriptClientDev) CorePath(ctx context.Context) (string, error) { // typescript-client-dev (../../:0:0)
 	if r.corePath != nil {
@@ -385,13 +397,6 @@ func (r *TypescriptClientDev) ReleaseCore(ctx context.Context, sourceTag string,
 	return q.Execute(ctx)
 }
 
-// Rehearse a core release with no side effects.
-func (r *TypescriptClientDev) ReleaseCoreDryRun() *Check { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("releaseCoreDryRun")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 func (r *TypescriptClientDev) Source() *Directory { // typescript-client-dev (../../:0:0)
 	q := r.query.Select("source")
 
@@ -432,6 +437,81 @@ func (r *TypescriptClientDev) WorkspaceDir() *Directory { // typescript-client-d
 // AsNode returns this TypescriptClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *TypescriptClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// @dagger.io/core, as a release publishes it
+type TypescriptClientDevCorePackage struct { // typescript-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *TypescriptClientDevCorePackage) WithGraphQLQuery(q *querybuilder.Selection) *TypescriptClientDevCorePackage {
+	return &TypescriptClientDevCorePackage{
+		query: q,
+	}
+}
+
+// A unique identifier for this TypescriptClientDevCorePackage.
+func (r *TypescriptClientDevCorePackage) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *TypescriptClientDevCorePackage) XXX_GraphQLType() string {
+	return "TypescriptClientDevCorePackage"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *TypescriptClientDevCorePackage) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *TypescriptClientDevCorePackage) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *TypescriptClientDevCorePackage) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *TypescriptClientDevCorePackage) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = TypescriptClientDevCorePackage{query: selectNode(Connect().QueryBuilder(), id, "TypescriptClientDevCorePackage")}
+	return nil
+}
+
+// Rehearse a core release with no side effects.
+func (r *TypescriptClientDevCorePackage) ReleaseDryRun() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("releaseDryRun")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this TypescriptClientDevCorePackage as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *TypescriptClientDevCorePackage) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 

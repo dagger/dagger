@@ -392,7 +392,7 @@ func (r *Release) Publish( //nolint:gocyclo
 				})
 			},
 			dryRun: func(ctx context.Context) error {
-				return checkError(ctx, typescriptclientdev.New().ReleaseCoreDryRun())
+				return checkError(ctx, typescriptclientdev.New().CorePackage(ws).ReleaseDryRun())
 			},
 			published: func(ctx context.Context) (bool, error) {
 				npmVersion := strings.TrimPrefix(version, "v")

@@ -144,15 +144,20 @@ type TypescriptClientDev {
   }
 
   """
-  Rehearse a core release with no side effects.
+  The core package's release rehearsal, on an object of its own that holds only
+  that package, so that a change to the rest of the SDK isn't a different check.
   """
-  pub releaseCoreDryRun: Void @check {
-    releaseCore(
-      dryRun: true,
-      sourceTag: "HEAD",
-      npmToken: null,
-      npmRegistryURL: "",
-    )
+  pub corePackage(
+    """
+    The workspace the SDK is in. The object holds of it the core package, all
+    that its release reads.
+    """
+    ws: Workspace!,
+  ): CorePackage! {
+    CorePackage(sdk: TypescriptClientDev(
+      workspaceDir: ws.directory("/", include: ["sdk/typescript/packages/core/**"]),
+      nodeVersionLts: nodeVersionLts,
+    ))
   }
 
   """
@@ -517,5 +522,25 @@ type DocsSnippets {
       .sync
 
     null
+  }
+}
+
+"""
+@dagger.io/core, as a release publishes it
+"""
+type CorePackage {
+  # The module with the core package alone as its workspace
+  let sdk: TypescriptClientDev!
+
+  """
+  Rehearse a core release with no side effects.
+  """
+  pub releaseDryRun: Void @check {
+    sdk.releaseCore(
+      dryRun: true,
+      sourceTag: "HEAD",
+      npmToken: null,
+      npmRegistryURL: "",
+    )
   }
 }
