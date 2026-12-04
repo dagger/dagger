@@ -60,7 +60,7 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
     onlyTesting: [String!]! = [],
   ): Directory! {
     let run = testRun(products, xctestrun, destination, onlyTesting)
-    run.requireSuccess
+    checkXcodeExit(run.exitCode)
     run.bundle
   }
 
@@ -133,13 +133,13 @@ type NativeXcodeTestRun {
   log: File! { artifacts.file("xcodebuild.log") }
 
   requireSuccess: Void @check {
-    if (exitCode != 0) {
-      raise "xcodebuild exited with status " + toString(exitCode) + ". Read log or export artifacts for the result bundle."
-    }
-    null
+    checkXcodeExit(exitCode)
   }
 
   cases: NativeXcodeCases! {
+    if (!artifacts.entries.contains("cases.jsonl")) {
+      raise "Xcode did not produce individual test results. Export artifacts to inspect the log and any result bundle."
+    }
     NativeXcodeCases(artifacts.file("cases.jsonl"))
   }
 }
@@ -183,4 +183,11 @@ type NativeXcodeCase {
     }
     null
   }
+}
+
+let checkXcodeExit(code: Int!): Void {
+  if (code != 0) {
+    raise "xcodebuild exited with status " + toString(code) + ". Read log or export artifacts for the result bundle."
+  }
+  null
 }
