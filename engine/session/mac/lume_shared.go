@@ -31,18 +31,21 @@ type sharedMacPool struct {
 }
 
 type sharedMacVM struct {
-	Name     string
-	Endpoint string
-	Cloned   bool
-	Ready    bool
-	Draining bool
+	Name      string
+	Endpoint  string
+	Cloned    bool
+	Ready     bool
+	Draining  bool
+	IdleUntil time.Time `json:",omitzero"`
 }
 
 type sharedMacPoolRef struct {
-	pool sharedMacPool
-	name string
-	path string
-	lock *flock.Flock
+	pool      sharedMacPool
+	name      string
+	path      string
+	lock      *flock.Flock
+	operation bool
+	grace     time.Duration
 }
 
 func (p *Provider) acquireSharedLume(ctx context.Context, environment, state string) (*guest, *sharedMacPoolRef, error) {
@@ -175,7 +178,7 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 		return nil, nil, err
 	}
 	defer func() { rerr = errors.Join(rerr, lock.Close()) }()
-	vm, err := pool.collect(ctx, false)
+	vm, err := pool.collect(ctx, false, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -191,6 +194,12 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 	if err := pool.pin(p, vm.Name); err != nil {
 		return nil, nil, err
 	}
+	if !vm.IdleUntil.IsZero() {
+		vm.IdleUntil = time.Time{}
+		if err := pool.write(vm); err != nil {
+			return nil, nil, err
+		}
+	}
 	g := newGuest(m)
 	g.parent = &guest{config: m, vm: vm.Name}
 	g.endpoint = vm.Endpoint
@@ -205,6 +214,7 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 		g.cuaSSH.close()
 		return nil, nil, err
 	}
+	ref.operation, ref.grace = true, p.idleGracePeriod
 	return g, ref, nil
 }
 
@@ -231,7 +241,7 @@ func (pool sharedMacPool) boot(ctx context.Context, p *Provider, m machine, pare
 		// bootFromState has attempted cleanup. Keep the journal in case a
 		// canceled clone outlives the command which started it.
 		if vm.Cloned {
-			_, cleanup := pool.collect(ctx, false)
+			_, cleanup := pool.collect(ctx, false, nil)
 			err = errors.Join(err, cleanup)
 		}
 		return vm, err
@@ -278,7 +288,77 @@ func (pool sharedMacPool) pin(p *Provider, name string) error {
 		return err
 	}
 	p.sharedPins[pool.key] = pin
+	if !p.closed && !p.sharedReaper {
+		p.sharedReaper = true
+		p.active.Go(p.reapSharedIdle)
+	}
 	return nil
+}
+
+func (p *Provider) reapSharedIdle() {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	const abandonedCheckPeriod = 2 * time.Second
+	nextAbandonedCheck := time.Now().Add(abandonedCheckPeriod)
+	for {
+		var checkOperations bool
+		select {
+		case <-p.root.Done():
+			return
+		case now := <-ticker.C:
+			checkOperations = !now.Before(nextAbandonedCheck)
+			if checkOperations {
+				nextAbandonedCheck = now.Add(abandonedCheckPeriod)
+			}
+		}
+		p.mu.Lock()
+		if len(p.sharedPins) == 0 {
+			p.sharedReaper = false
+			p.mu.Unlock()
+			return
+		}
+		pins := make([]*sharedMacPoolRef, 0, len(p.sharedPins))
+		for _, pin := range p.sharedPins {
+			pins = append(pins, pin)
+		}
+		p.mu.Unlock()
+		for _, pin := range pins {
+			if p.root.Err() != nil {
+				return
+			}
+			if !pin.reapIdle(p.root, checkOperations) {
+				continue
+			}
+			p.mu.Lock()
+			if p.sharedPins[pin.pool.key] == pin {
+				_ = pin.lock.Close()
+				delete(p.sharedPins, pin.pool.key)
+			}
+			p.mu.Unlock()
+		}
+	}
+}
+
+// reapIdle reports when this pin's generation is gone. A different client may
+// have set its deadline, so each live pin watches the journal.
+func (r *sharedMacPoolRef) reapIdle(ctx context.Context, checkOperations bool) bool {
+	lock := r.pool.lock()
+	defer lock.Close()
+	if ok, err := lock.TryLock(); err != nil || !ok {
+		return false
+	}
+	vm, err := r.pool.read()
+	if errors.Is(err, fs.ErrNotExist) || err == nil && vm.Name != r.name {
+		return true
+	}
+	if err != nil || vm.IdleUntil.After(time.Now()) && !vm.Draining {
+		return false
+	}
+	if vm.IdleUntil.IsZero() && !checkOperations {
+		return false
+	}
+	vm, err = r.pool.collect(ctx, false, nil)
+	return err == nil && vm.Name == ""
 }
 
 func (pool sharedMacPool) reap(ctx context.Context, reclaimIdle bool) bool {
@@ -287,14 +367,14 @@ func (pool sharedMacPool) reap(ctx context.Context, reclaimIdle bool) bool {
 		return false
 	}
 	defer lock.Close()
-	vm, err := pool.collect(ctx, reclaimIdle)
+	vm, err := pool.collect(ctx, reclaimIdle, nil)
 	return err == nil && vm.Name == ""
 }
 
 // collect runs with the pool lock held. A dead operation makes its VM
 // ineligible immediately. Live operations may finish, but idle pins cannot
 // prevent disposal of a draining VM.
-func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool) (sharedMacVM, error) {
+func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool, releasedGrace *time.Duration) (sharedMacVM, error) {
 	vm, err := pool.read()
 	if errors.Is(err, fs.ErrNotExist) {
 		return sharedMacVM{}, nil
@@ -312,52 +392,26 @@ func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool) (shared
 		}
 	}
 	dir := filepath.Join(pool.dir, vm.Name)
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	pins, ops, err := pool.scanReferences(&vm, dir)
+	if err != nil || ops != 0 {
 		return vm, err
 	}
-	var pins, ops int
-	for _, entry := range entries {
-		id, operation := strings.CutPrefix(entry.Name(), "op-")
-		if !operation {
-			id = strings.TrimPrefix(entry.Name(), "pin-")
-		}
-		if !affinityID.MatchString(id) || !entry.Type().IsRegular() {
-			return vm, fmt.Errorf("invalid shared Mac reference %q", entry.Name())
-		}
-		path := filepath.Join(dir, entry.Name())
-		lock := flock.New(path)
-		free, err := lock.TryLock()
-		if err != nil {
-			return vm, err
-		}
-		if free {
-			// Record draining before removing the evidence of a dead action.
-			if operation && !vm.Draining {
-				vm.Draining = true
-				if err := pool.write(vm); err != nil {
-					return vm, errors.Join(err, lock.Close())
-				}
+	if !vm.Draining && !reclaimIdle && pins != 0 {
+		now := time.Now()
+		if releasedGrace != nil {
+			vm.IdleUntil = now.Add(*releasedGrace)
+			if *releasedGrace > 0 {
+				return vm, pool.write(vm)
 			}
-			if err := errors.Join(os.Remove(path), lock.Close()); err != nil {
-				return vm, err
-			}
-		} else if operation {
-			ops++
-		} else {
-			pins++
 		}
-	}
-	if ops != 0 || (!vm.Draining && !reclaimIdle && pins != 0) {
-		return vm, nil
+		if vm.IdleUntil.After(now) {
+			return vm, nil
+		}
 	}
 	// Persist the fence before stopping a VM. Even partial disposal cannot
 	// leave a reusable generation behind.
-	if !vm.Draining {
-		vm.Draining = true
-		if err := pool.write(vm); err != nil {
-			return vm, err
-		}
+	if err := pool.drain(vm); err != nil {
+		return vm, err
 	}
 	dispose := func(ctx context.Context) error { return (&guest{vm: vm.Name}).dispose(ctx) }
 	if pool.cua != nil {
@@ -370,6 +424,45 @@ func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool) (shared
 		return vm, err
 	}
 	return sharedMacVM{}, nil
+}
+
+func (pool sharedMacPool) scanReferences(vm *sharedMacVM, dir string) (pins, ops int, rerr error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, err
+	}
+	for _, entry := range entries {
+		id, operation := strings.CutPrefix(entry.Name(), "op-")
+		if !operation {
+			id = strings.TrimPrefix(entry.Name(), "pin-")
+		}
+		if !affinityID.MatchString(id) || !entry.Type().IsRegular() {
+			return 0, 0, fmt.Errorf("invalid shared Mac reference %q", entry.Name())
+		}
+		path := filepath.Join(dir, entry.Name())
+		lock := flock.New(path)
+		free, err := lock.TryLock()
+		if err != nil {
+			return 0, 0, err
+		}
+		if free {
+			// Record draining before removing the evidence of a dead action.
+			if operation && !vm.Draining {
+				vm.Draining = true
+				if err := pool.write(*vm); err != nil {
+					return 0, 0, errors.Join(err, lock.Close())
+				}
+			}
+			if err := errors.Join(os.Remove(path), lock.Close()); err != nil {
+				return 0, 0, err
+			}
+		} else if operation {
+			ops++
+		} else {
+			pins++
+		}
+	}
+	return pins, ops, nil
 }
 
 // Fence failed work before making remote cleanup calls. The operation lock
@@ -399,7 +492,11 @@ func (r *sharedMacPoolRef) release(ctx context.Context, clean bool) (rerr error)
 		if err := os.Remove(r.path); err != nil {
 			return err
 		}
-		_, err := r.pool.collect(ctx, false)
+		var grace *time.Duration
+		if clean && r.operation {
+			grace = &r.grace
+		}
+		_, err := r.pool.collect(ctx, false, grace)
 		return err
 	})
 }

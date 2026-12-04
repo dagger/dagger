@@ -64,6 +64,7 @@ type Provider struct {
 	configPath       string
 	config           []machine
 	configErr        error
+	idleGracePeriod  time.Duration
 	useDefault       bool
 	defaultMac       machine
 	defaultErr       error
@@ -80,6 +81,7 @@ type Provider struct {
 	connections      map[string]leaseSocket
 	affinities       map[string]*guestAffinity
 	sharedPins       map[string]*sharedMacPoolRef
+	sharedReaper     bool
 	cua              cuaMachines
 }
 
@@ -104,15 +106,15 @@ func newProvider(ctx context.Context, host, path string, explicit bool, dataHome
 	config, configErr := readConfig(path)
 	p := &Provider{
 		root: ctx, cancel: cancel, host: host, session: rand.Text(),
-		configPath: path, config: config, configErr: configErr,
+		configPath: path, config: config.Machines, configErr: configErr, idleGracePeriod: config.idleGracePeriod,
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
 		machines: make(map[string]machine), snapshots: make(map[string]snapshotRecord),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
 		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*sharedMacPoolRef),
 	}
-	if !explicit && configErr == nil {
+	if (!explicit || config.Mac.IdleGracePeriod != nil && len(config.Machines) == 0) && configErr == nil {
 		p.useDefault = true
-		for _, m := range config {
+		for _, m := range config.Machines {
 			if m.OS == "macos" {
 				p.useDefault = false
 				break
@@ -195,37 +197,52 @@ func (p *Provider) Close() error {
 	return p.closeErr
 }
 
-func readConfig(path string) ([]machine, error) {
+type providerConfig struct {
+	Machines []machine
+	Mac      struct {
+		IdleGracePeriod *string
+	}
+	idleGracePeriod time.Duration
+}
+
+func readConfig(path string) (providerConfig, error) {
+	var cfg providerConfig
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("use an absolute path for the Mac user configuration")
+		return cfg, errors.New("use an absolute path for the Mac user configuration")
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return cfg, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("check Mac configuration: %w", err)
+		return cfg, fmt.Errorf("check Mac configuration: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 {
-		return nil, errors.New("use a regular Mac configuration file writable only by its owner")
+		return cfg, errors.New("use a regular Mac configuration file writable only by its owner")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open Mac configuration: %w", err)
+		return cfg, fmt.Errorf("open Mac configuration: %w", err)
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("check open Mac configuration: %w", err)
+		return cfg, fmt.Errorf("check open Mac configuration: %w", err)
 	}
 	if !os.SameFile(info, opened) || opened.Mode().Perm()&022 != 0 {
-		return nil, errors.New("detected a change to the Mac configuration while opening it")
+		return cfg, errors.New("detected a change to the Mac configuration while opening it")
 	}
-	var cfg struct{ Machines []machine }
 	if _, err := toml.NewDecoder(file).Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("read Mac configuration: %w", err)
+		return cfg, fmt.Errorf("read Mac configuration: %w", err)
 	}
-	return cfg.Machines, nil
+	if cfg.Mac.IdleGracePeriod != nil {
+		grace, err := time.ParseDuration(*cfg.Mac.IdleGracePeriod)
+		if err != nil || grace < 0 {
+			return cfg, errors.New("configure mac.idleGracePeriod as a non-negative duration, such as \"30s\"")
+		}
+		cfg.idleGracePeriod = grace
+	}
+	return cfg, nil
 }
 
 func (m machine) validate() error {

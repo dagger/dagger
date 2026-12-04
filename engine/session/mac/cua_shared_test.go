@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
@@ -68,7 +69,7 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "id_ed25519"), private, 0600))
 	hostKey := append([]byte(name+" "), ssh.MarshalAuthorizedKey(keySigner.PublicKey())...)
 	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "known_hosts"), hostKey, 0600))
-	require.NoError(t, pool.write(sharedMacVM{Name: name, Ready: true}))
+	require.NoError(t, pool.write(sharedMacVM{Name: name, Ready: true, IdleUntil: time.Now().Add(time.Minute)}))
 	require.NoError(t, pool.pin(first, name))
 	m := machine{OS: "macos", Provider: "cua", Arch: "arm64"}
 	g1, ref1, err := first.acquireSharedCua(t.Context(), m, key)
@@ -82,8 +83,7 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	require.NotEqual(t, g1.endpoint, g2.endpoint)
 	require.NoError(t, g2.config.verifyRegistrationPin())
 
-	require.NoError(t, ref1.fence(t.Context()))
-	require.NoError(t, ref1.release(t.Context(), false))
+	require.NoError(t, ref1.release(t.Context(), true))
 	require.NoError(t, first.Close())
 	require.Zero(t, deleted.Load())
 	require.FileExists(t, g2.config.KnownHostsFile)
