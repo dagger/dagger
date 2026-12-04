@@ -137,6 +137,19 @@ func (r *TypescriptClientDev) CorePath(ctx context.Context) (string, error) { //
 	return response, q.Execute(ctx)
 }
 
+// The lint of the documentation's TypeScript snippets, on an object of its own
+// that holds only what that lint reads, so that an SDK change isn't a different
+// check.
+func (r *TypescriptClientDev) DocsSnippets(ws *Workspace) *TypescriptClientDevDocsSnippets { // typescript-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("docsSnippets")
+	q = q.Arg("ws", ws)
+
+	return &TypescriptClientDevDocsSnippets{
+		query: q,
+	}
+}
+
 // The checks and generators that run a dev engine built from the workspace.
 // They are on an object of their own, so that only they are different checks
 // after the engine changes.
@@ -217,24 +230,6 @@ func (r *TypescriptClientDev) IsSemver(ctx context.Context, version string) (boo
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
-}
-
-// TypescriptClientDevLintDocsSnippetsOpts contains options for TypescriptClientDev.LintDocsSnippets
-type TypescriptClientDevLintDocsSnippetsOpts struct {
-	DocsWorkspace *Directory // typescript-client-dev (../../:0:0)
-}
-
-// Check the formatting of Typescript docs snippets
-func (r *TypescriptClientDev) LintDocsSnippets(opts ...TypescriptClientDevLintDocsSnippetsOpts) *Check { // typescript-client-dev (../../:0:0)
-	q := r.query.Select("lintDocsSnippets")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `docsWorkspace` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DocsWorkspace) {
-			q = q.Arg("docsWorkspace", opts[i].DocsWorkspace)
-		}
-	}
-
-	return new(Check).WithGraphQLQuery(q)
 }
 
 // Check the formatting of the SDK
@@ -437,6 +432,81 @@ func (r *TypescriptClientDev) WorkspaceDir() *Directory { // typescript-client-d
 // AsNode returns this TypescriptClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *TypescriptClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The TypeScript snippets in the documentation
+type TypescriptClientDevDocsSnippets struct { // typescript-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *TypescriptClientDevDocsSnippets) WithGraphQLQuery(q *querybuilder.Selection) *TypescriptClientDevDocsSnippets {
+	return &TypescriptClientDevDocsSnippets{
+		query: q,
+	}
+}
+
+// A unique identifier for this TypescriptClientDevDocsSnippets.
+func (r *TypescriptClientDevDocsSnippets) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *TypescriptClientDevDocsSnippets) XXX_GraphQLType() string {
+	return "TypescriptClientDevDocsSnippets"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *TypescriptClientDevDocsSnippets) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *TypescriptClientDevDocsSnippets) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *TypescriptClientDevDocsSnippets) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *TypescriptClientDevDocsSnippets) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = TypescriptClientDevDocsSnippets{query: selectNode(Connect().QueryBuilder(), id, "TypescriptClientDevDocsSnippets")}
+	return nil
+}
+
+// Check the formatting of Typescript docs snippets
+func (r *TypescriptClientDevDocsSnippets) Lint() *Check { // typescript-client-dev (../../:0:0)
+	q := r.query.Select("lint")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this TypescriptClientDevDocsSnippets as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *TypescriptClientDevDocsSnippets) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 

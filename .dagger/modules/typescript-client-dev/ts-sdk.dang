@@ -94,27 +94,34 @@ type TypescriptClientDev {
   }
 
   """
-  Check the formatting of Typescript docs snippets
+  The lint of the documentation's TypeScript snippets, on an object of its own
+  that holds only what that lint reads, so that an SDK change isn't a different
+  check.
   """
-  pub lintDocsSnippets(
-    docsWorkspace: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-      "*",
-      "!**/*.mts",
-      "!**/*.mjs",
-      "!**/*.ts",
-      "!**/*.js",
-      "!**/*prettier*",
-      "!**/*eslint*",
-    ]),
-  ): Void @check {
-    let path = "docs/current_docs"
-    nodejsDevContainer
-      # Add docs snippets on top of the already-mounted SDK source
-      .withDirectory(".", docsWorkspace)
-      .withExec(["yarn", "--cwd", sourcePath, "docs:lint"])
-      .sync
-
-    null
+  pub docsSnippets(
+    """
+    The workspace the snippets are in. The object holds of it the snippets and
+    their linter configurations, and the SDK's files that install and configure
+    the linter.
+    """
+    ws: Workspace!,
+  ): DocsSnippets! {
+    DocsSnippets(sdk: TypescriptClientDev(
+      workspaceDir: ws.directory("/", include: [
+        # docs:lint lints the .ts files, with the configuration it names for
+        # ESLint and whatever Prettier's configurations are beside them
+        "docs/current_docs/**/*.ts",
+        "docs/current_docs/**/.prettierrc*",
+        "docs/current_docs/**/prettier.config.*",
+        "sdk/typescript/package.json",
+        "sdk/typescript/yarn.lock",
+        "sdk/typescript/eslint.config.js",
+        "sdk/typescript/eslint-docs.config.js",
+        # What docs/current_docs/.prettierrc names
+        "sdk/typescript/.prettierrc.cjs",
+      ]),
+      nodeVersionPrevLts: nodeVersionPrevLts,
+    ))
   }
 
   """
@@ -491,5 +498,24 @@ type EngineChecks {
     sdk.workspaceDir
       .withDirectory(sdk.corePath, rendered)
       .changes(sdk.workspaceDir)
+  }
+}
+
+"""
+The TypeScript snippets in the documentation
+"""
+type DocsSnippets {
+  # The module as the lint reads it
+  let sdk: TypescriptClientDev!
+
+  """
+  Check the formatting of Typescript docs snippets
+  """
+  pub lint: Void @check {
+    sdk.nodejsDevContainer
+      .withExec(["yarn", "--cwd", sdk.sourcePath, "docs:lint"])
+      .sync
+
+    null
   }
 }
