@@ -35,6 +35,32 @@ defmodule Dagger.Prompt do
   end
 
   @doc """
+  Ask for one of the choices offered with withChoice; at least two are needed.
+
+  The answers are remembered per set of choices: another set of choices is another question.
+
+  When nobody can be asked (the client is not interactive), the recommended choice is the answer; without one, this is an error.
+
+  > #### Experimental {: .warning}
+  >
+  > "Prompt APIs are likely to change."
+  """
+  @spec choice(t(), [{:allow_other, boolean() | nil}, {:allow_notes, boolean() | nil}]) ::
+          Dagger.PromptAnswer.t()
+  def choice(%__MODULE__{} = prompt, optional_args \\ []) do
+    query_builder =
+      prompt.query_builder
+      |> QB.select("choice")
+      |> QB.maybe_put_arg("allowOther", optional_args[:allow_other])
+      |> QB.maybe_put_arg("allowNotes", optional_args[:allow_notes])
+
+    %Dagger.PromptAnswer{
+      query_builder: query_builder,
+      client: prompt.client
+    }
+  end
+
+  @doc """
   A unique identifier for this Prompt.
   """
   @spec id(t()) :: {:ok, String.t()} | {:error, term()}
@@ -84,6 +110,34 @@ defmodule Dagger.Prompt do
       |> QB.maybe_put_arg("multiline", optional_args[:multiline])
 
     Client.execute(prompt.client, query_builder)
+  end
+
+  @doc """
+  Offer one more choice to answer with, after those already offered.
+
+  The choices are only asked for by choice: the other kinds of answer take none.
+
+  > #### Experimental {: .warning}
+  >
+  > "Prompt APIs are likely to change."
+  """
+  @spec with_choice(t(), String.t(), String.t(), [
+          {:description, String.t() | nil},
+          {:recommended, boolean() | nil}
+        ]) :: Dagger.Prompt.t()
+  def with_choice(%__MODULE__{} = prompt, id, label, optional_args \\ []) do
+    query_builder =
+      prompt.query_builder
+      |> QB.select("withChoice")
+      |> QB.put_arg("id", id)
+      |> QB.put_arg("label", label)
+      |> QB.maybe_put_arg("description", optional_args[:description])
+      |> QB.maybe_put_arg("recommended", optional_args[:recommended])
+
+    %Dagger.Prompt{
+      query_builder: query_builder,
+      client: prompt.client
+    }
   end
 end
 
