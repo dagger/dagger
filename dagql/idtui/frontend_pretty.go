@@ -122,6 +122,9 @@ type frontendPretty struct {
 	// status reports the agents' program status (program_status.go); nil
 	// when disabled or not on a real terminal.
 	status *programStatus
+	// resume reports how to resume the program (program_resume.go); nil
+	// when not on a real terminal.
+	resume *programResume
 
 	// lifecycle channels
 	quit          chan struct{}
@@ -1390,6 +1393,7 @@ func newWithTerminalProfile(w io.Writer, db *dagui.DB, term tuist.Terminal, prof
 	}
 	term, notifier := withDesktopNotifications(term, realTerminal)
 	status := newTerminalProgramStatus(term, realTerminal)
+	resume := newTerminalProgramResume(term.WriteString, realTerminal)
 	tui := tuist.New(term)
 	logs := newPrettyLogs(profile, db)
 	logs.Images = images
@@ -1416,6 +1420,7 @@ func newWithTerminalProfile(w io.Writer, db *dagui.DB, term tuist.Terminal, prof
 		promptColorProfile: promptProfile,
 		notifier:           notifier,
 		status:             status,
+		resume:             resume,
 	}
 	tui.AddInputListener(fe.handleTerminalFocus)
 	tui.AddInputListener(fe.handleProgramStatusReply)
@@ -3253,6 +3258,7 @@ func (fe *frontendPretty) runWithTUI(ctx context.Context, run func(context.Conte
 			fe.ownsTerminal.Store(false)
 			// The session is over: its agents leave the terminal's board.
 			fe.endProgramStatus()
+			fe.withdrawProgramResumeOnExit()
 
 			if isOutputDrainError(fe.err) {
 				return fe.err
@@ -3304,10 +3310,13 @@ func (fe *frontendPretty) startTUI() {
 
 // terminalStarted runs each time the TUI takes the terminal: at start, and
 // back from a foreground command, which may have reported its own program
-// status over ours.
+// status or resume command over ours.
 func (fe *frontendPretty) terminalStarted() {
 	if fe.programStatusEnabled() {
 		fe.status.started()
+	}
+	if fe.programResumeEnabled() {
+		fe.resume.started()
 	}
 }
 
