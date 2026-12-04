@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  Generated clients now apply workspace settings to omitted constructor arguments, as the CLI does.
+time: 2026-12-04T15:07:59Z
+custom:
+  Author: eunomie
+  PR: "15334"
