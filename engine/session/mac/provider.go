@@ -153,7 +153,7 @@ func (p *Provider) Close() error {
 				continue
 			}
 			clean(func() error {
-				if err := (&guest{vm: id}).dispose(p.root); err != nil {
+				if err := (&guest{vm: id, lumeAllocation: snapshot.Allocation}).dispose(p.root); err != nil {
 					return fmt.Errorf("remove Mac snapshot %q: %w", id, err)
 				}
 				return nil
@@ -309,9 +309,11 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 			saved = &preparation{done: make(chan struct{})}
 			p.preparations[string(key)] = saved
 			p.mu.Unlock()
-			saved.id, saved.err = p.capture(ctx, m, parent, r, "")
+			var g *guest
+			g, saved.err = p.capture(ctx, m, parent, r, "")
 			if saved.err == nil {
-				p.recordSnapshot(saved.id, r.Environment, false)
+				saved.id = g.vm
+				p.recordSnapshot(saved.id, snapshotRecord{Environment: r.Environment, Allocation: g.lumeAllocation})
 			}
 			p.mu.Lock()
 			if saved.err != nil {
@@ -338,23 +340,30 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 		if code != codes.NotFound && code != codes.FailedPrecondition {
 			return &State{Id: saved.id}, err
 		}
+		var discarded *lumeAllocation
 		p.mu.Lock()
 		if p.preparations[string(key)] == saved {
 			delete(p.preparations, string(key))
 			if code == codes.NotFound {
+				discarded = p.snapshots[saved.id].Allocation
 				delete(p.snapshots, saved.id)
 			}
 		}
 		p.mu.Unlock()
+		if discarded != nil {
+			if err := discarded.finish(true); err != nil {
+				return nil, err
+			}
+		}
 	}
 }
 
-func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation, name string) (_ string, rerr error) {
+func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Preparation, name string) (_ *guest, rerr error) {
 	ctx, span := startSpan(ctx, "Capture Mac snapshot")
 	defer endSpan(span, &rerr)
 	g, err := p.bootFromState(ctx, m, parent, name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer func() {
 		if rerr != nil {
@@ -362,16 +371,16 @@ func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Pre
 		}
 	}()
 	if err := g.system(ctx, r.Command); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := g.verify(ctx); err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := g.shutdown(ctx); err != nil {
-		return "", err
+		return nil, err
 	}
 	g.gateway.close()
-	return g.vm, nil
+	return g, nil
 }
 
 func (p *Provider) allocate(ctx context.Context, environment, state string, replay []*Command, exclusive bool) (_ *guest, rerr error) {
@@ -530,6 +539,7 @@ type guest struct {
 	config                   machine
 	parent                   *guest // retained allocation for this operation
 	gateway                  *lumeGateway
+	lumeAllocation           *lumeAllocation
 	id, endpoint, vm, socket string
 	dir, localDir            string
 	tunnel                   *exec.Cmd
@@ -635,8 +645,17 @@ func (m machine) boot(ctx context.Context, parent string, name string) (_ *guest
 		return nil, err
 	}
 	g := newGuest(m)
+	journal, err := openLumeAllocationJournal()
+	if err != nil {
+		return nil, err
+	}
+	journal.reap(ctx)
 	if name == "" {
-		name = "dagger-" + g.id
+		g.lumeAllocation, err = journal.begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		name = g.lumeAllocation.vm
 	}
 	g.vm = name
 	defer func() {
@@ -644,8 +663,15 @@ func (m machine) boot(ctx context.Context, parent string, name string) (_ *guest
 			rerr = errors.Join(rerr, g.dispose(ctx))
 		}
 	}()
-	if err := g.clone(ctx, parent); err != nil {
+	cloneCtx, cancel := context.WithTimeout(ctx, unsettledLumeCloneAge)
+	defer cancel()
+	if err := g.clone(cloneCtx, parent); err != nil {
 		return nil, err
+	}
+	if g.lumeAllocation != nil {
+		if err := g.lumeAllocation.cloned(); err != nil {
+			return nil, err
+		}
 	}
 	if err := g.bootLume(ctx); err != nil {
 		return nil, err

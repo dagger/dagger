@@ -19,9 +19,9 @@ func TestDurablePreparationRequiresPinnedBaseAndParent(t *testing.T) {
 	m.CacheSystemSnapshots = true
 	require.True(t, p.permitsDurablePreparation(m, request))
 	request.Parent = "parent"
-	p.recordSnapshot(request.Parent, request.Environment, false)
+	p.recordSnapshot(request.Parent, snapshotRecord{Environment: request.Environment})
 	require.False(t, p.permitsDurablePreparation(m, request))
-	p.recordSnapshot(request.Parent, request.Environment, true)
+	p.recordSnapshot(request.Parent, snapshotRecord{Environment: request.Environment, Persistent: true})
 	require.True(t, p.permitsDurablePreparation(m, request))
 	request.Command.CacheKey = ""
 	require.False(t, p.permitsDurablePreparation(m, request))

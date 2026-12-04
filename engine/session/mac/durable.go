@@ -26,6 +26,7 @@ const durableStateIdleTime = 30 * 24 * time.Hour
 type snapshotRecord struct {
 	Environment string
 	Persistent  bool
+	Allocation  *lumeAllocation
 }
 
 type durableState struct {
@@ -52,18 +53,23 @@ func (p *Provider) snapshotRecord(id string) snapshotRecord {
 	return p.snapshots[id]
 }
 
-func (p *Provider) recordSnapshot(id, environment string, persistent bool) {
+func (p *Provider) recordSnapshot(id string, record snapshotRecord) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.snapshots[id] = snapshotRecord{Environment: environment, Persistent: persistent}
+	p.snapshots[id] = record
 }
 
 func openSnapshotCatalog() (snapshotCatalog, error) {
+	dir, err := openPrivateMacDirectory("mac-snapshots-v1")
+	return snapshotCatalog(dir), err
+}
+
+func openPrivateMacDirectory(name string) (string, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(cache, "dagger", "mac-snapshots-v1")
+	dir := filepath.Join(cache, "dagger", name)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
@@ -72,9 +78,9 @@ func openSnapshotCatalog() (snapshotCatalog, error) {
 		return "", err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return "", fmt.Errorf("Mac snapshot catalog must be a private directory: %s", dir)
+		return "", fmt.Errorf("use a private directory for the Mac provider: %s", dir)
 	}
-	return snapshotCatalog(dir), nil
+	return dir, nil
 }
 
 func (c snapshotCatalog) lock(name string) *flock.Flock {
@@ -161,7 +167,7 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 				if err := os.Chtimes(catalog.path(key), now, now); err != nil {
 					return nil, err
 				}
-				p.recordSnapshot(previous.ID, r.Environment, true)
+				p.recordSnapshot(previous.ID, snapshotRecord{Environment: r.Environment, Persistent: true})
 				trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("dagger.mac.snapshot_reused", true))
 				return &State{Id: previous.ID, Persistent: true}, nil
 			}
@@ -177,6 +183,13 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 	}
 
 	state := durableState{ID: durableVMNamePrefix + rand.Text()}
+	exists, err := vmExists(ctx, state.ID)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, errors.New("generated Lume snapshot name already exists")
+	}
 	// Journal before cloning. A later client can clean up the incomplete
 	// allocation if this process stops before committing the snapshot.
 	if err := catalog.write(key, state); err != nil {
@@ -190,7 +203,7 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 	if err := catalog.write(key, state); err != nil {
 		return nil, errors.Join(err, catalog.evict(ctx, key, state))
 	}
-	p.recordSnapshot(state.ID, r.Environment, true)
+	p.recordSnapshot(state.ID, snapshotRecord{Environment: r.Environment, Persistent: true})
 	return &State{Id: state.ID, Persistent: true}, nil
 }
 

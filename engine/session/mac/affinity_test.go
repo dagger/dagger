@@ -19,7 +19,8 @@ func TestReleaseUnusedAffinityPreventsLaterAcquisition(t *testing.T) {
 		_, err := p.ReleaseAffinity(ctx, &AffinityRequest{Affinity: id})
 		require.NoError(t, err)
 	}
-	_, _, _, err := p.acquireGuest(ctx, "env", "", nil, true, id, guestBatch)
+	opCtx, _, _, err := p.acquireGuest(ctx, "env", "", nil, true, id, guestBatch)
+	require.Nil(t, opCtx)
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "lease was released")
 }
