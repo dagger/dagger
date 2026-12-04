@@ -1,18 +1,17 @@
 package core
 
 import (
-	"archive/tar"
 	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkgwpb "github.com/dagger/dagger/internal/buildkit/frontend/gateway/pb"
 )
@@ -59,10 +58,17 @@ func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTena
 		}
 	})
 
+	var workspace *macexec.WorkspaceInput
 	if tenant != nil {
-		if _, err := tenant.Workspace.Self().Snapshot.GetOrEval(ctx, tenant.Workspace.Result); err != nil {
+		workspace, err = packMacWorkspace(ctx, tenant.Workspace)
+		if err != nil {
 			return err
 		}
+		defer func() {
+			if workspace != nil {
+				rerr = errors.Join(rerr, workspace.Close())
+			}
+		}()
 	}
 	client, lease, err := ResolveMacState(ctx, machine)
 	if err != nil {
@@ -82,12 +88,15 @@ func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTena
 	if err := stream.Send(&mac.TerminalRequest{Message: &mac.TerminalRequest_Start{Start: start}}); err != nil {
 		return fmt.Errorf("start Mac terminal: %w", macTerminalSendError(stream, err))
 	}
-	if tenant != nil {
-		err := tenant.Workspace.Self().Mount(ctx, tenant.Workspace, func(root string) error {
-			return sendMacTerminalArchive(stream, root)
-		})
-		if err != nil {
-			return fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, err))
+	if workspace != nil {
+		sendErr := sendMacTerminalArchive(stream, workspace)
+		closeErr := workspace.Close()
+		workspace = nil
+		if sendErr != nil {
+			return errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
 
@@ -156,13 +165,9 @@ func (w macTerminalArchiveWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func sendMacTerminalArchive(stream mac.Interactive_TerminalClient, root string) error {
+func sendMacTerminalArchive(stream mac.Interactive_TerminalClient, workspace *macexec.WorkspaceInput) error {
 	buffer := bufio.NewWriterSize(macTerminalArchiveWriter{stream}, 32*1024)
-	archive := tar.NewWriter(buffer)
-	if err := archive.AddFS(os.DirFS(root)); err != nil {
-		return err
-	}
-	if err := archive.Close(); err != nil {
+	if err := workspace.WriteArchive(buffer); err != nil {
 		return err
 	}
 	if err := buffer.Flush(); err != nil {

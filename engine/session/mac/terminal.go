@@ -136,11 +136,11 @@ func (a *terminalArchive) Read(dst []byte) (int, error) {
 }
 
 func (g *guest) stageTerminalWorkspace(ctx context.Context, archive *terminalArchive) error {
-	workspace := quote(g.dir + "/workspace")
 	// Drain stdin after tar's end-of-archive blocks so we consume the end
 	// message before the terminal starts reading its input.
-	script := "umask 077; mkdir -p " + quote(g.dir) + " && mkdir " + workspace +
-		" && /usr/bin/tar -xpf - --no-same-owner -C " + workspace + " && /bin/cat >/dev/null"
+	script := "umask 077; mkdir -p " + quote(g.dir) + " && cd " + quote(g.dir) +
+		" && /usr/bin/tar -xpf - --no-same-owner -- input.tar input.paths workspace.pl" +
+		" && /bin/cat >/dev/null && /usr/bin/perl workspace.pl --stage-only"
 	if _, err := g.runOnLease(ctx, "exec "+argv([]string{"/bin/sh", "-c", script}), archive); err != nil {
 		return fmt.Errorf("stage Mac terminal workspace: %w", err)
 	}

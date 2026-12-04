@@ -43,6 +43,12 @@ type WorkspaceInput struct {
 
 func (w *WorkspaceInput) Close() error { return os.RemoveAll(w.dir) }
 
+// WriteArchive sends the prepared workspace files over a non-REAPI transport.
+func (w *WorkspaceInput) WriteArchive(dst io.Writer) error {
+	archive := tar.NewWriter(dst)
+	return errors.Join(archive.AddFS(os.DirFS(w.dir)), archive.Close())
+}
+
 func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr error) {
 	ctx, span := startMacSpan(ctx, "Pack Mac workspace")
 	defer endMacSpan(span, &rerr)
@@ -305,7 +311,7 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 				return 0, 0, err
 			}
 			if !st.IsDir() {
-				return 0, 0, fmt.Errorf("Mac output %q is not a directory", name)
+				return 0, 0, fmt.Errorf("expected Mac output %q to be a directory", name)
 			}
 			directories = append(directories, directoryMetadata{nativeName, h})
 		case tar.TypeReg:
@@ -369,7 +375,7 @@ func createOutputParents(dst *os.Root, parent string) error {
 		} else if err != nil {
 			return err
 		} else if !st.IsDir() {
-			return fmt.Errorf("Mac output has a non-directory ancestor %q", cur)
+			return fmt.Errorf("output has a non-directory ancestor %q", cur)
 		}
 	}
 	return nil

@@ -32,8 +32,6 @@ sub reserve_input_paths {
 }
 return 1 if caller;
 
-my ($workdir, $secret_file, $measure_simulator, $count) = splice @ARGV, 0, 4;
-my @outputs = splice @ARGV, 0, $count;
 my $control = getcwd();
 my $workspace = "$control/workspace";
 my @tar = ("/usr/bin/tar", "--xattrs", "--no-mac-metadata", "--no-acls", "--no-fflags");
@@ -42,6 +40,10 @@ mkdir $workspace or die "Create Mac workspace: $!\n";
 reserve_input_paths("$control/input.paths", $workspace);
 system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $workspace) == 0
     or die "Extract Mac workspace: $?\n";
+exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
+
+my ($workdir, $secret_file, $measure_simulator, $count) = splice @ARGV, 0, 4;
+my @outputs = splice @ARGV, 0, $count;
 sub directory_path {
     my ($base, $relative, $create) = @_;
     lstat($base) && -d _ && !-l _ or die "Invalid Mac workspace directory $base\n";
