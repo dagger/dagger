@@ -1,0 +1,46 @@
+"""
+Test SDK provisioning on a prepared Mac.
+"""
+type MacSdkProvision {
+  """
+  Download the selected CLI and connect to its engine from Go, Python, Node, and Bun.
+  The Mac must have Go, uv, Node, Yarn, and Bun. Use toolPath to add directories
+  on the Mac to PATH. A docker-image:// runner also requires a running Docker
+  daemon. A tcp:// runner uses an engine that is already running.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub run(
+    source: Directory! @ignorePatterns(patterns: [
+      "*", "!sdk/go", "!sdk/python", "!sdk/typescript",
+      "**/.git", "**/.venv", "**/__pycache__", "**/.pytest_cache",
+      "**/node_modules", "sdk/typescript/dist",
+    ]),
+    cliURL: String!,
+    checksumsURL: String!,
+    runnerHost: String!,
+    arch: String! = "x86_64",
+    macOSVersion: String! = "",
+    flavor: String! = "",
+    toolPath: String! = "",
+    dockerHost: String! = "",
+  ): String! {
+    if (!runnerHost.hasPrefix("docker-image://") and !runnerHost.hasPrefix("tcp://")) {
+      raise "The runner host must start with docker-image:// or tcp://."
+    }
+    let sdkSource = source.filter(
+      include: ["sdk/go/**", "sdk/python/**", "sdk/typescript/**"],
+      exclude: [
+        "**/.git", "**/.venv", "**/__pycache__", "**/.pytest_cache",
+        "**/node_modules", "sdk/typescript/dist",
+      ],
+    )
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion, flavor: flavor)
+      .tenant(exclusive: true)
+      .withDirectory("src", sdkSource)
+      .withFile("run.sh", Dagger.currentModule.source.file("run.sh"))
+      .withExec([
+        "/bin/bash", "run.sh", cliURL, checksumsURL, runnerHost, toolPath, dockerHost,
+      ], noCache: true, timeoutSeconds: 3600)
+      .stdout
+  }
+}

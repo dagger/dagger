@@ -239,3 +239,16 @@ open "$result_dir/report/Tests.xcresult"
 dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
   read-test-run --artifacts="$result_dir/report" cases keys
 ```
+
+## Run the release SDK provisioning tests
+
+From the repository root, run the same Go, Python, Node, and Bun tests as the publish workflow. Select a prepared Mac with Go, uv, Node 22, Yarn, and Bun on its command search path. Supply the CLI archive for that Mac's architecture, the checksums file from the same publish, and the matching engine.
+
+```sh
+dagger -m ./.dagger/modules/mac-sdk-provision api call run \
+  --source=. --flavor=release-tests --arch=x86_64 \
+  --cli-url="$CLI_ARCHIVE_URL" --checksums-url="$CHECKSUMS_URL" \
+  --runner-host="docker-image://$ENGINE_IMAGE"
+```
+
+The Intel publish job uses its disposable GitHub Mac as the SSH worker. An SSH pool can run the same module from another CLI host. Use `--tool-path` for tool directories on the Mac. To test SDK download and connection against an existing engine, use a `tcp://` endpoint reachable from the Mac. The image case also exercises engine provisioning and requires a Docker daemon on the worker.
