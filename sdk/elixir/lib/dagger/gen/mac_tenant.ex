@@ -69,17 +69,6 @@ defmodule Dagger.MacTenant do
   end
 
   @doc """
-  Release the Mac held by this exclusive tenant after its pending actions finish.
-  """
-  @spec release(t()) :: {:ok, boolean()} | {:error, term()}
-  def release(%__MODULE__{} = mac_tenant) do
-    query_builder =
-      mac_tenant.query_builder |> QB.select("release")
-
-    Client.execute(mac_tenant.client, query_builder)
-  end
-
-  @doc """
   Return standard output from the last action.
   """
   @spec stdout(t()) :: {:ok, String.t()} | {:error, term()}

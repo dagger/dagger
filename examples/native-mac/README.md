@@ -31,7 +31,7 @@ By default, Dagger stops a shared local VM as soon as its last action finishes. 
 idleGracePeriod = "30s"
 ```
 
-The grace period applies to shared Cua and Lume guests. Dagger can reclaim an idle guest early if an allocation reaches the host VM limit. Closing the last participating CLI session also releases the guest immediately. An open terminal, desktop service, or exclusive tenant holds its lease until release or session end. You control the lifetime of machines in an SSH pool.
+The grace period applies to shared Cua and Lume guests. Dagger can reclaim an idle guest early if an allocation reaches the host VM limit. Closing the last participating CLI session also releases the guest immediately. An exclusive tenant holds its lease until the session ends. You control the lifetime of machines in an SSH pool.
 
 **Local SSH guest.** Expose the dedicated guest's SSH port on loopback. Install an executable `$HOME/bin/dagger-mac-reset` in its build account. That command must stop previous jobs and restore the guest to its base state. Register the guest once from the repository root. Supply a dedicated SSH identity and the guest's verified host key for the given address and port:
 
@@ -76,7 +76,9 @@ If the CLI stops without releasing a clone, the next allocation through the same
 
 ### SSH pool
 
-Use this option for a dedicated Mac or a VM that you manage. Provide a trusted reset command on each Mac. The command must stop processes from the previous lease and restore the base state before the Mac can accept new work. The provider reserves a Mac before reset and keeps it reserved if reset or cleanup fails.
+Use this option for a dedicated Mac or a VM that you manage. One Mac is enough. Enable Remote Login for the build account and permit SSH local Unix socket forwarding. Check that the CLI host can log in with the configured identity and verified host key without a prompt. Use `uname -m`, `sw_vers -productVersion`, and `sw_vers -buildVersion` to get the values for the machine entry.
+
+Install a trusted reset command on each Mac. The command must stop processes from the previous lease and restore the base state before it returns. It runs over SSH as the build account and must return success over the same connection. The provider reserves a Mac before reset and keeps it reserved if reset or cleanup fails.
 
 ```toml
 [[machines]]
@@ -97,6 +99,8 @@ revision = "15.2-24C101-native-demo-v1"
 Set `trustDomain` on a dedicated pool to allow compatible, trusted tenants to run on the same Mac at the same time. Each action has a separate workspace. When the group finishes, the provider runs the configured reset.
 
 Set `revision` and `macOSBuild` to let the Engine reuse results across sessions from the same CLI host. Also set `xcodeBuild` when the entry has an `xcodeVersion`. Change `revision` when you change the base image or toolchain. If the identity is incomplete, results stay in the current session. Use the prototype with trusted workloads.
+
+Run the `identity` command in [Run the bundle example](#run-the-bundle-example) to check the SSH connection, reset command, and worker. The command skips the cache.
 
 ## Put files on the Mac
 
@@ -165,7 +169,7 @@ dagger -m core api call mac --flavor=native-demo tenant \
 
 The machine terminal opens a guest shell. The tenant terminal opens a copy of the current workspace at the selected working directory. Exiting discards changes to that copy. Secret variables are excluded from the interactive shell. An exclusive tenant that has used secrets cannot open a terminal or desktop on the same lease.
 
-An exclusive tenant keeps its Mac for subsequent actions. A module can call `tenant.desktop()` and `tenant.terminal()` on the same exclusive tenant object. Both use its Mac. A separate CLI invocation starts another session. Call `release()` after the last operation to return scarce capacity before the session ends. Session shutdown also releases the machine.
+An exclusive tenant keeps its Mac for subsequent actions. A module can call `tenant.desktop()` and `tenant.terminal()` on the same exclusive tenant object. Both use its Mac. A separate CLI invocation starts another session. The Mac returns to the provider when the session ends.
 
 ## Open the guest desktop
 

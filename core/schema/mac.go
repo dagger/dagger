@@ -41,7 +41,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("cacheKey").Doc("Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session."),
 			),
 		dagql.NodeFuncWithDynamicInputs("tenant", s.tenant, s.observeTenant).WithInput(dagql.PerCallWhen("exclusive", dagql.PerClientInput)).
-			Doc("Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.").
+			Doc("Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.").
 			Args(dagql.Arg("exclusive").Doc("Keep one Mac for this tenant's actions, terminal, and desktop.")),
 		dagql.NodeFuncWithDynamicInputs("desktop", macDesktop, observePrivateMac[*core.Mac]).WithInput(dagql.PerClientInput).Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
 		dagql.NodeFunc("terminal", s.machineTerminal).
@@ -69,9 +69,6 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
 		dagql.NodeFuncWithDynamicInputs("desktop", tenantDesktop, observePrivateMac[*core.MacTenant]).WithInput(dagql.PerClientInput).NotReplayable("Requires the original exclusive tenant.").
 			Doc("Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900."),
-		dagql.NodeFunc("release", s.release).
-			DoNotCache("Releases a live Mac lease.").Reevaluate().NotReplayable("Requires the original exclusive tenant.").
-			Doc("Release the Mac held by this exclusive tenant after its pending actions finish."),
 		dagql.Func("directory", s.directory).Doc("Return a Dagger directory from the workspace."),
 		dagql.Func("file", s.file).Doc("Return a Dagger file from the workspace."),
 		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last action."),
@@ -173,14 +170,6 @@ func (macSchema) tenantTerminal(ctx context.Context, t dagql.ObjectResult[*core.
 		return t, err
 	}
 	return t, core.MacTerminal(ctx, id, t.Self().Machine.Self(), t.Self(), args.Cmd)
-}
-
-func (macSchema) release(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], _ struct{}) (bool, error) {
-	if err := core.ObservePrivateMac(ctx); err != nil {
-		return false, err
-	}
-	err := core.ReleaseMacTenant(ctx, t.Self())
-	return err == nil, err
 }
 
 func workspacePath(wd, p string) (string, error) {

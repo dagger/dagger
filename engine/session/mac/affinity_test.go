@@ -10,22 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestReleaseUnusedAffinityPreventsLaterAcquisition(t *testing.T) {
-	ctx := t.Context()
-	p := NewProvider(ctx, "host")
-	t.Cleanup(func() { require.NoError(t, p.Close()) })
-	id := rand.Text()
-	for range 2 {
-		_, err := p.ReleaseAffinity(ctx, &AffinityRequest{Affinity: id})
-		require.NoError(t, err)
-	}
-	opCtx, _, _, err := p.acquireGuest(ctx, "env", "", nil, true, id, guestBatch)
-	require.Nil(t, opCtx)
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
-	require.ErrorContains(t, err, "lease was released")
-}
-
-func TestReleaseAffinityCancelsAndWaitsForOperations(t *testing.T) {
+func TestProviderCloseCancelsAndWaitsForAffinityOperations(t *testing.T) {
 	ctx := t.Context()
 	p := NewProvider(ctx, "host")
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
@@ -37,11 +22,11 @@ func TestReleaseAffinityCancelsAndWaitsForOperations(t *testing.T) {
 	p.affinities[id] = a
 	require.NoError(t, p.admitAffinityOperation(a, guestBatch))
 	finished := make(chan error, 1)
-	go func() { finished <- p.releaseAffinity(ctx, id) }()
+	go func() { finished <- p.Close() }()
 	<-life.Done()
 	select {
 	case <-finished:
-		t.Error("release finished while an operation was active")
+		t.Error("provider closed while an affinity operation was active")
 	default:
 	}
 	a.operations.Done()

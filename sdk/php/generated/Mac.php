@@ -61,7 +61,7 @@ class Mac extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+     * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
      */
     public function tenant(?bool $exclusive = false): MacTenant
     {

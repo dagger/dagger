@@ -304,7 +304,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 			require.NotNil(t, tenant)
 			require.NotNil(t, schemaField(tenant, "terminal"))
 			require.NotNil(t, schemaField(tenant, "desktop"))
-			require.NotNil(t, schemaField(tenant, "release"))
+			require.Nil(t, schemaField(tenant, "release"))
 			exec := schemaField(tenant, "withExec")
 			require.Len(t, exec.Args, 4)
 			require.Equal(t, "args", exec.Args[0].Name)

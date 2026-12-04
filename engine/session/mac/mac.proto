@@ -14,7 +14,6 @@ service Machines {
   rpc Connect(stream Bytes) returns (stream Bytes);
   // Desktop holds an exclusive operation until the client closes its send side.
   rpc Desktop(stream DesktopRequest) returns (stream DesktopResponse);
-  rpc ReleaseAffinity(AffinityRequest) returns (AffinityReleased);
 }
 
 message Requirements {
@@ -73,5 +72,3 @@ message DesktopResponse {
   uint32 port = 1;
   string id = 2;
 }
-message AffinityRequest { string affinity = 1; }
-message AffinityReleased {}

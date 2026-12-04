@@ -41,7 +41,7 @@ defmodule Dagger.Mac do
   end
 
   @doc """
-  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
   """
   @spec tenant(t(), [{:exclusive, boolean() | nil}]) :: Dagger.MacTenant.t()
   def tenant(%__MODULE__{} = mac, optional_args \\ []) do
