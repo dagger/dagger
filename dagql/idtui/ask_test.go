@@ -183,6 +183,133 @@ func TestAskSelect(t *testing.T) {
 	}
 }
 
+func testChoiceAsk(allowOther, allowNotes bool) *prompt.AskSelect {
+	return &prompt.AskSelect{
+		Choices: []*prompt.SelectChoice{
+			{Id: "pg", Label: "Postgres", Description: "Relational.\nBattle-tested."},
+			{Id: "sqlite", Label: "SQLite", Description: "Embedded."},
+			{Id: "none", Label: "None"},
+		},
+		DefaultChoice: "sqlite",
+		Recommended:   "sqlite",
+		AllowOther:    allowOther,
+		AllowNotes:    allowNotes,
+	}
+}
+
+func TestAskChoiceRenders(t *testing.T) {
+	fe := approvalTestFrontend(t)
+	a, _ := startAsk(t, fe, t.Context(), testAsk(approvalPushID, testChoiceAsk(true, true)))
+	pressKeys(fe, "a")
+	require.True(t, fe.tui.IsFocused(a.view))
+	frame := fe.tui.Step()
+	pg := lineIndex(t, frame, "1  Postgres")
+	require.Contains(t, frame[pg+1], "Relational.", "descriptions show beneath their choice")
+	require.Contains(t, frame[pg+2], "Battle-tested.", "keeping their lines")
+	text := frameText(frame)
+	require.Contains(t, text, "▶ 2  SQLite (recommended)", "the recommended choice is marked and selected")
+	require.Contains(t, text, "3  None")
+	require.NotContains(t, text, "None (recommended)")
+	require.Contains(t, text, "o  Other…", "an answer of one's own is the last row")
+	require.Contains(t, text, "o other answer · n add notes")
+
+	// Without them, neither is offered.
+	fe = approvalTestFrontend(t)
+	sel := testChoiceAsk(false, false)
+	sel.Recommended = ""
+	sel.DefaultChoice = "pg"
+	b, _ := startAsk(t, fe, t.Context(), testAsk(approvalPushID, sel))
+	pressKeys(fe, "a")
+	require.True(t, fe.tui.IsFocused(b.view))
+	text = frameText(fe.tui.Step())
+	require.Contains(t, text, "▶ 1  Postgres")
+	require.NotContains(t, text, "recommended")
+	require.NotContains(t, text, "o  Other")
+	require.NotContains(t, text, "add notes")
+	pressKeys(fe, "o", "n")
+	require.Equal(t, askFieldNone, b.editing, "o and n type nothing where not allowed")
+	require.False(t, b.finished)
+}
+
+func TestAskChoiceAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		other, notes bool
+		keys         []string
+		text         []string // typed after keys, then enter
+		want         *prompt.AskResponse
+	}{
+		{name: "the recommended choice", keys: []string{"enter"}, want: prompt.NewChoiceAnswer("sqlite", "", "")},
+		{name: "by digit", keys: []string{"1"}, want: prompt.NewChoiceAnswer("pg", "", "")},
+		{name: "by moving", keys: []string{"j", "enter"}, want: prompt.NewChoiceAnswer("none", "", "")},
+		{name: "digits past the choices do nothing", keys: []string{"7", "enter"}, want: prompt.NewChoiceAnswer("sqlite", "", "")},
+		{name: "other", other: true, keys: []string{"o"}, text: []string{"MySQL"}, want: prompt.NewChoiceAnswer("", "MySQL", "")},
+		{name: "other by its row", other: true, keys: []string{"j", "j", "enter"}, text: []string{"MySQL"}, want: prompt.NewChoiceAnswer("", "MySQL", "")},
+		{name: "notes confirm the highlighted choice", notes: true, keys: []string{"k", "n"}, text: []string{"keep it small"}, want: prompt.NewChoiceAnswer("pg", "", "keep it small")},
+		{name: "notes kept for a digit", notes: true, keys: []string{"n", "f", "a", "s", "t", "esc", "3"}, want: prompt.NewChoiceAnswer("none", "", "fast")},
+		{name: "notes with other", other: true, notes: true, keys: []string{"n", "o", "k", "esc", "o"}, text: []string{"MySQL"}, want: prompt.NewChoiceAnswer("", "MySQL", "ok")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := approvalTestFrontend(t)
+			a, results := startAsk(t, fe, t.Context(), testAsk(approvalPushID, testChoiceAsk(tc.other, tc.notes)))
+			pressKeys(fe, "a")
+			require.True(t, fe.tui.IsFocused(a.view))
+			pressKeys(fe, tc.keys...)
+			for _, s := range tc.text {
+				typeText(fe, s)
+				pressKeys(fe, "enter")
+			}
+			res := awaitAsk(t, fe, results)
+			require.NoError(t, res.err)
+			require.Equal(t, tc.want, res.resp)
+		})
+	}
+}
+
+func TestAskChoiceEditing(t *testing.T) {
+	fe := approvalTestFrontend(t)
+	a, results := startAsk(t, fe, t.Context(), testAsk(approvalPushID, testChoiceAsk(true, true)))
+	pressKeys(fe, "k", "k")
+	require.True(t, fe.tui.IsFocused(a.view))
+
+	// Typing other: letters that navigate or answer elsewhere are text.
+	pressKeys(fe, "o")
+	frame := typeText(fe, "jk1n")
+	require.Contains(t, frameText(frame), "▶ o  Other: jk1n")
+	require.Contains(t, frameText(frame), "enter submit · esc back to choices")
+	require.False(t, a.finished)
+	pressKeys(fe, "esc")
+	require.Equal(t, askFieldNone, a.editing, "esc goes back to the choices")
+	require.True(t, fe.tui.IsFocused(a.view), "staying on the ask")
+	require.Contains(t, frameText(fe.tui.Step()), "o  Other: jk1n", "keeping the draft")
+
+	// Empty other text is no answer.
+	pressKeys(fe, "o", "ctrl+u", "enter")
+	require.False(t, a.finished)
+	require.Equal(t, askFieldOther, a.editing)
+
+	// Notes show beneath the choices.
+	pressKeys(fe, "down")
+	require.Equal(t, askFieldNone, a.editing, "↓ goes back to the choices too")
+	pressKeys(fe, "n")
+	fe.tui.Inject(uv.PasteEvent{Content: "line\nbreak"})
+	frame = fe.tui.Step()
+	require.Contains(t, frameText(frame), "Notes: line break", "a paste is one line")
+	pressKeys(fe, "esc", "esc")
+	require.False(t, a.finished, "esc from the choices leaves the ask unanswered")
+	require.Same(t, fe.spanTrees[approvalToolID], fe.tui.Focused())
+
+	// Coming back starts on the choices, with the notes kept.
+	pressKeys(fe, "j")
+	require.True(t, fe.tui.IsFocused(a.view))
+	require.Equal(t, askFieldNone, a.editing)
+	require.Contains(t, frameText(fe.tui.Step()), "Notes: line break")
+	pressKeys(fe, "2")
+	res := awaitAsk(t, fe, results)
+	require.NoError(t, res.err)
+	require.Equal(t, prompt.NewChoiceAnswer("sqlite", "", "line break"), res.resp)
+}
+
 func TestAskText(t *testing.T) {
 	fe := approvalTestFrontend(t)
 	a, results := startAsk(t, fe, t.Context(), testAsk(approvalPushID, &prompt.AskText{Default: "v1"}))
