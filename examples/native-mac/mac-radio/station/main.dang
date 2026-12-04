@@ -1,0 +1,59 @@
+"""
+Record a radio broadcast with the speech synthesizer on a Mac.
+"""
+type MacRadio {
+  let flavor: String! = "native-demo"
+
+  new(flavor: String! = "native-demo") {
+    self.flavor = flavor
+    self
+  }
+
+  let record(script: File!): MacTenant! {
+    Dagger.mac(flavor: flavor).tenant
+      .withFile("broadcast.txt", script)
+      .withExec(
+        ["/usr/bin/say", "-f", "broadcast.txt", "-o", "on-air.aiff"],
+        outputPaths: ["on-air.aiff"],
+      )
+  }
+
+  """
+  Export the original audio track.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub onAir(script: File!): File! {
+    record(script).file("on-air.aiff")
+  }
+
+  """
+  Build an offline radio player. Open index.html to play the broadcast.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub album(script: File!, sleeve: Directory!): Directory! {
+    mix(script, sleeve).directory("album")
+  }
+
+  """
+  Press the broadcast onto a read-only Mac disk image.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub press(script: File!, sleeve: Directory!): File! {
+    mix(script, sleeve)
+      .withExec(
+        ["/usr/bin/hdiutil", "create", "-srcfolder", "album", "-volname", "Mac Radio",
+          "-format", "UDZO", "-fs", "HFS+", "MacRadio.dmg"],
+        outputPaths: ["MacRadio.dmg"],
+      )
+      .file("MacRadio.dmg")
+  }
+
+  let mix(script: File!, sleeve: Directory!): MacTenant! {
+    record(script)
+      .withDirectory("album", sleeve)
+      .withExec(
+        ["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", "on-air.aiff", "album/on-air.m4a"],
+        outputPaths: ["album"],
+      )
+  }
+}
