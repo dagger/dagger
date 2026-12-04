@@ -266,6 +266,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 				eagerDecodeResultIDs = append(eagerDecodeResultIDs, resultID)
 			}
 			c.putResultLocked(res)
+			c.rememberFrameObservedSelectors(frame)
 			// What the database holds of the record is the record as it is
 			// installed now: anything the restore changes of it from here
 			// on moves the count, and the next save compares the record with

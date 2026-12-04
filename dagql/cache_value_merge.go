@@ -3563,6 +3563,7 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	// and the body worker derives the recipe of every frame it compresses.
 	rec.Call.knowRecipeDigest(row.plan.recipe)
 	res.storeResultCall(rec.Call)
+	c.rememberFrameObservedSelectors(rec.Call)
 	// The record's frame has taken none of the content digests spans taught
 	// the entry before it arrived (an entry known only through holdings,
 	// say): they go on it too. A prune took those taught for the value it

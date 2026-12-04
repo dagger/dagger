@@ -1884,6 +1884,13 @@ func (s *containerSchema) withExecDynamicInputs(
 	if !core.IsModuleProcessExec(fnCall, env) {
 		return nil
 	}
+	// The function must run to record its current inputs. A cached exec
+	// would skip the module code that reports them.
+	if nonce := fnCall.ExecNonce(); nonce != "" {
+		if err := req.SetImplicitInput(ctx, dagql.PerCallInput.Name, dagql.NewString(nonce)); err != nil {
+			return err
+		}
+	}
 	mod, err := core.ModuleProcessModule(ctx)
 	if err != nil || mod.Self() == nil {
 		return err

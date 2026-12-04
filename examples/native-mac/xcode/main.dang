@@ -22,7 +22,6 @@ type NativeXcode {
   """
 Build the shared scheme and return its build products.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub build(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
     buildProducts(source, project, scheme, destination, "build")
   }
@@ -30,7 +29,6 @@ Build the shared scheme and return its build products.
   """
 Compile tests and return the products with the .xctestrun file.
   """
-  @cache(policy: FunctionCachePolicy.PER_SESSION)
   pub buildForTesting(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
     buildProducts(source, project, scheme, destination, "build-for-testing")
   }

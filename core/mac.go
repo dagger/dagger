@@ -35,6 +35,10 @@ func (*Mac) Type() *ast.Type         { return &ast.Type{NamedType: "Mac", NonNul
 func (*Mac) TypeDescription() string { return "An immutable native macOS machine configuration." }
 
 func MacClient(ctx context.Context) (mac.Client, error) {
+	return macClientForMethod(ctx, "/dagger.mac.Machines/Resolve")
+}
+
+func macClientForMethod(ctx context.Context, method string) (mac.Client, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -54,7 +58,7 @@ func MacClient(ctx context.Context) (mac.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !caller.Supports("/dagger.mac.Machines/Resolve") {
+	if !caller.Supports(method) {
 		return nil, errors.New("this Dagger client does not supply Mac machines")
 	}
 	return mac.NewTracingMachinesClient(caller.Conn()), nil
@@ -180,7 +184,14 @@ func (lazy *MacWorkspaceLazy) Evaluate(ctx context.Context, dir *Directory) erro
 	})
 }
 
-func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory) error {
+func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory) (rerr error) {
+	defer func() {
+		if rerr != nil {
+			if err := ObservePrivateMac(ctx); err != nil {
+				rerr = errors.Join(rerr, err)
+			}
+		}
+	}()
 	// Materialize independent inputs before reserving a Mac or preparing state.
 	if _, err := lazy.Parent.Self().Snapshot.GetOrEval(ctx, lazy.Parent.Result); err != nil {
 		return err
@@ -228,10 +239,16 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 			return err
 		}
 		if !private {
+			if err := observeResolvedMacBase(ctx, lazy.Machine.Self(), state); err != nil {
+				return err
+			}
 			return dir.cachedMacAction(ctx, lazy.Parent, action, state)
 		}
 	}
 
+	if err := ObservePrivateMac(ctx); err != nil {
+		return err
+	}
 	action.SkipCache = true
 	lease.Exclusive = lazy.Spec.Exclusive
 	lease.Affinity = lazy.Spec.Affinity
@@ -403,6 +420,11 @@ func (dir *Directory) runPackedMacAction(ctx context.Context, input *macexec.Wor
 // that constructed it. An enclosing module cache hit cannot reuse private Mac
 // results from another session, even if its recipe matches.
 func BindMacSession[T dagql.Typed](ctx context.Context, res dagql.ObjectResult[T], private bool) (dagql.ObjectResult[T], error) {
+	if private {
+		if err := ObservePrivateMac(ctx); err != nil {
+			return res, err
+		}
+	}
 	handle, err := bindMacWorkspaceHandle(ctx, private)
 	if err != nil {
 		return res, err

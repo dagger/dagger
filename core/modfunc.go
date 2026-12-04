@@ -695,6 +695,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	view call.View,
 	req *dagql.CallRequest,
 ) error {
+	req.ResolveObservedInputs = ResolveObservedMacInputs
+	req.OnObservedInputs = noteMacObservations
+
 	// The agent spawn is composing is deliberately NOT stamped here: it is a
 	// fresh random handle per spawn, so recording it would make every module
 	// call made during composition (tool constructors, helpers) miss the cache
@@ -1080,6 +1083,12 @@ func (fn *ModuleFunction) loadFunctionRuntime(ctx context.Context) (_ ModuleRunt
 }
 
 func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.AnyResult, rerr error) {
+	observations := &functionCallMacObservations{}
+	ctx = context.WithValue(ctx, macObservationRecorderKey{}, observations)
+	defer func() {
+		dagql.RecordObservedInputs(ctx, observations.snapshot()...)
+	}()
+
 	mod := fn.mod.Self()
 
 	lg := bklog.G(ctx).WithField("module", mod.Name()).WithField("function", fn.metadata.Name)
@@ -1130,6 +1139,8 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		Parent:    parentJSON,
 		InputArgs: callInputs,
 	})
+	fnCall.macObservations = observations
+	fnCall.execNonce = dagql.ObservedCallNonce(ctx)
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
 	if fn.objDef != nil {

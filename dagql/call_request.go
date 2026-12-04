@@ -13,6 +13,21 @@ type CallRequest struct {
 	DoNotCache     bool
 	IsPersistable  bool
 
+	// ResolveObservedInputs enables cache keys for inputs discovered during a
+	// resolver execution. It resolves selectors in order for this caller.
+	// Cache lookup uses the observed input identities in the call's key.
+	ResolveObservedInputs func(context.Context, []string) ([]string, error)
+	// OnObservedInputs receives the inputs used by this call, including on a
+	// cache hit or a resolver error after it recorded inputs.
+	OnObservedInputs func(context.Context, []ObservedInput) error
+	// ObservedInputs reports the inputs of the result returned to this caller.
+	// The completion hook can use it to record observations for its caller.
+	ObservedInputs []ObservedInput
+	// EffectiveResultCall records the final qualified request for an observed
+	// cache call. Its identity may differ from the original planned call.
+	EffectiveResultCall *ResultCall
+	observations        *observedCall
+
 	// ListItem marks a read of item Nth of the receiver, a cache-backed list
 	// whose value holds the item inline. Such a read is answered only by the
 	// item the receiver recorded for that position (listLinks):
@@ -69,15 +84,17 @@ func (req *CallRequest) Clone() *CallRequest {
 		frame = &ResultCall{}
 	}
 	return &CallRequest{
-		ResultCall:           frame,
-		ConcurrencyKey:       req.ConcurrencyKey,
-		TTL:                  req.TTL,
-		DoNotCache:           req.DoNotCache,
-		IsPersistable:        req.IsPersistable,
-		ListItem:             req.ListItem,
-		DeduplicateTelemetry: req.DeduplicateTelemetry,
-		PassthroughTelemetry: req.PassthroughTelemetry,
-		ReceiverTypeName:     req.ReceiverTypeName,
+		ResultCall:            frame,
+		ConcurrencyKey:        req.ConcurrencyKey,
+		TTL:                   req.TTL,
+		DoNotCache:            req.DoNotCache,
+		IsPersistable:         req.IsPersistable,
+		ResolveObservedInputs: req.ResolveObservedInputs,
+		OnObservedInputs:      req.OnObservedInputs,
+		ListItem:              req.ListItem,
+		DeduplicateTelemetry:  req.DeduplicateTelemetry,
+		PassthroughTelemetry:  req.PassthroughTelemetry,
+		ReceiverTypeName:      req.ReceiverTypeName,
 		// CacheEvidence is deliberately NOT carried over: it is per-invocation
 		// state owned by the one AroundFunc-wrapped invocation that allocated
 		// it; a cloned request is a different (or internal) invocation and

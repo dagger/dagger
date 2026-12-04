@@ -151,7 +151,14 @@ func aroundFuncTelemetry(
 			repeat := req.DoNotCache && !req.DeduplicateTelemetry
 			if !dagql.ShouldEmitTelemetry(ctx, seenKeys, callDigest.String(), repeat) {
 				recordCallPayloads(ctx, payloadKeys, callDigest.String(), req.ResultCall)
-				return ctx, dagql.NoopDone
+				if req.ResolveObservedInputs == nil {
+					return ctx, dagql.NoopDone
+				}
+				return ctx, func(dagql.AnyResult, bool, *error) {
+					if frame, digest := effectiveCallPayload(ctx, req); frame != nil && digest != callDigest.String() {
+						recordCallPayloads(ctx, payloadKeys, digest, frame)
+					}
+				}
 			}
 		}
 	}
@@ -255,7 +262,19 @@ func aroundFuncTelemetry(
 		)
 
 		defer telemetry.EndWithCause(span, err)
-		span.SetAttributes(callEndAttrs(ctx, span, req, res, cached)...)
+		frame, digest := effectiveCallPayload(ctx, req)
+		attrs := callEndAttrs(ctx, span, req, frame, res, cached)
+		if frame != nil && digest != callDigest.String() {
+			rootClaimed, rootRepair := claimCallPayload(payloadKeys, digest)
+			callAttr, callOnSpan := callPayloadAttr(ctx, spanName, frame)
+			if !callOnSpan {
+				// Replace the start payload when the final frame uses the log lane.
+				callAttr = attribute.String(telemetry.DagCallAttr, "")
+			}
+			attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, digest), callAttr)
+			recordCallPayloadsForSpan(ctx, payloadKeys, digest, frame, rootClaimed, rootRepair, callOnSpan && span.IsRecording())
+		}
+		span.SetAttributes(attrs...)
 		logResult(ctx, res, req.ResultCall)
 	}
 }
@@ -318,7 +337,11 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 	initCacheEvidence(span, req)
 	return ctx, func(res dagql.AnyResult, cached bool, err *error) {
 		defer telemetry.EndWithCause(span, err)
-		end := callEndAttrs(ctx, span, req, res, cached)
+		frame, digest := effectiveCallPayload(ctx, req)
+		end := callEndAttrs(ctx, span, req, frame, res, cached)
+		if frame != nil && digest != callDigest.String() {
+			end = append(end, attribute.String(telemetry.DagDigestAttr, digest))
+		}
 		for i, attr := range end {
 			if attr.Key == telemetry.DagOutputAttr {
 				end[i] = attribute.String(telemetryattrs.CacheRecipeAttr, attr.Value.AsString())
@@ -332,6 +355,19 @@ func hiddenCallEvidence(ctx context.Context, req *dagql.CallRequest) (context.Co
 // report, apart from its shown calls' keys (hiddenCallEvidence).
 func hiddenCallSeenKey(callDigest string) string {
 	return "hidden:" + callDigest
+}
+
+func effectiveCallPayload(ctx context.Context, req *dagql.CallRequest) (*dagql.ResultCall, string) {
+	frame := req.EffectiveResultCall
+	if frame == nil {
+		return nil, ""
+	}
+	digest, err := frame.RecipeDigest(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to derive effective call digest", "field", frame.Field, "err", err)
+		return nil, ""
+	}
+	return frame, digest.String()
 }
 
 // isUIInternal reports whether a call's span is internal machinery rather
@@ -772,14 +808,25 @@ func normalizeRef(ref string) string {
 // go on the span in one call: each SetAttributes that outgrows the span's
 // attribute slice copies the whole slice. 16 holds a typical call's status
 // and cache evidence.
-func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, res dagql.AnyResult, cached bool) []attribute.KeyValue {
+func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, frame *dagql.ResultCall, res dagql.AnyResult, cached bool) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 16)
-	attrs = appendStatusAttrs(ctx, attrs, res, cached, req.ResultCall)
-	if span.IsRecording() {
-		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
+	reportOutput := frame != nil || req.ResolveObservedInputs == nil
+	output := res
+	if frame == nil {
+		frame = req.ResultCall
+		// Without a qualified frame there is no reusable observed result
+		// to associate with the recipe shown at span start.
+		if !reportOutput {
+			output = nil
+			cached = cached && !dagql.HasPendingLazyComputation(res)
+		}
+	}
+	attrs = appendStatusAttrs(ctx, attrs, output, cached, frame)
+	if span.IsRecording() && reportOutput {
+		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, frame, output)
 	}
 	attrs = appendPendingAttrs(attrs, res)
-	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
+	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, output)
 	return appendFollowsFromInputsAttr(attrs, req)
 }
 
