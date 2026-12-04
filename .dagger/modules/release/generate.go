@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 
@@ -30,18 +31,15 @@ const (
 	javaRuntimeMavenImage = javaSDKPath + "/runtime/images/maven"
 )
 
-// javaVersionFiles is what bumping the Java SDK's version reads.
-func javaVersionFiles() []string {
+// javaPoms are the POMs that bumping the Java SDK's version sets it in.
+func javaPoms() []string {
 	return []string{
-		javaSDKPath + "/dagger-codegen-maven-plugin/",
-		javaSDKPath + "/dagger-java-annotation-processor/",
-		javaSDKPath + "/dagger-java-sdk/",
+		javaSDKPath + "/dagger-codegen-maven-plugin/pom.xml",
+		javaSDKPath + "/dagger-java-annotation-processor/pom.xml",
+		javaSDKPath + "/dagger-java-sdk/pom.xml",
 		javaSDKPath + "/dagger-java-samples/pom.xml",
-		javaSDKPath + "/runtime/template/",
-		javaSDKPath + "/runtime/images/",
-		javaSDKPath + "/LICENSE",
-		javaSDKPath + "/README.md",
 		javaSDKPath + "/pom.xml",
+		javaSDKPath + "/runtime/template/pom.xml",
 	}
 }
 
@@ -240,7 +238,8 @@ func (r *Release) RustSdkTargetVersion(
 	// +ignore=[
 	//   "*",
 	//   "!internal/version/VERSION",
-	//   "!sdk/rust/crates/**",
+	//   "!sdk/rust/crates/*/Cargo.toml",
+	//   "!sdk/rust/crates/dagger-sdk/src/core/version.rs",
 	//   "!sdk/rust/Cargo.toml",
 	//   "!sdk/rust/Cargo.lock"
 	// ]
@@ -274,11 +273,21 @@ func (r *Release) RustSdkTargetVersion(
 		rustCargoTomlFile,
 		rustCargoLockFile,
 	)
+	manifests, err := before.Glob(ctx, rustCratesDir+"/*/Cargo.toml")
+	if err != nil {
+		return nil, err
+	}
+	// Cargo loads a crate only if it has a target, whose source setting the
+	// version doesn't read: an empty library stands in for each crate's.
+	workspace := before
+	for _, manifest := range manifests {
+		workspace = workspace.WithNewFile(path.Dir(manifest)+"/src/lib.rs", "")
+	}
 	base := core.NewContainer().
 		From(image+"@"+imageDigest).
 		WithEnvVariable("CARGO_HOME", "/root/.cargo").
 		WithMountedCache("/root/.cargo", core.NewCacheVolume("rust-cargo-"+image)).
-		WithMountedDirectory("/src", before).
+		WithMountedDirectory("/src", workspace).
 		WithWorkdir("/src/sdk/rust").
 		// cargo-edit goes in the container's own filesystem, and the step that
 		// uses it runs without the cache volume: a cache volume's contents can
@@ -305,14 +314,12 @@ func (r *Release) JavaSdkTargetVersion(
 	// +ignore=[
 	//   "*",
 	//   "!internal/version/VERSION",
-	//   "!sdk/java/dagger-codegen-maven-plugin/**",
-	//   "!sdk/java/dagger-java-annotation-processor/**",
-	//   "!sdk/java/dagger-java-sdk/**",
+	//   "!sdk/java/dagger-codegen-maven-plugin/pom.xml",
+	//   "!sdk/java/dagger-java-annotation-processor/pom.xml",
+	//   "!sdk/java/dagger-java-sdk/pom.xml",
 	//   "!sdk/java/dagger-java-samples/pom.xml",
-	//   "!sdk/java/runtime/template/**",
+	//   "!sdk/java/runtime/template/pom.xml",
 	//   "!sdk/java/runtime/images/**",
-	//   "!sdk/java/LICENSE",
-	//   "!sdk/java/README.md",
 	//   "!sdk/java/pom.xml"
 	// ]
 	source *dagger.Directory,
@@ -323,15 +330,8 @@ func (r *Release) JavaSdkTargetVersion(
 	if err != nil {
 		return nil, err
 	}
-	poms := []string{
-		javaSDKPath + "/dagger-codegen-maven-plugin/pom.xml",
-		javaSDKPath + "/dagger-java-annotation-processor/pom.xml",
-		javaSDKPath + "/dagger-java-sdk/pom.xml",
-		javaSDKPath + "/dagger-java-samples/pom.xml",
-		javaSDKPath + "/pom.xml",
-		javaSDKPath + "/runtime/template/pom.xml",
-	}
-	before := releaseSource(source, javaVersionFiles()...)
+	poms := javaPoms()
+	before := releaseSource(source, append(javaPoms(), javaRuntimeMavenImage)...)
 	mavenImage := releaseSource(source, javaRuntimeMavenImage).
 		Directory(javaRuntimeMavenImage).
 		DockerBuild()

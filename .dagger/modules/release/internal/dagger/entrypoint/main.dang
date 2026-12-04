@@ -29,16 +29,16 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("DocsTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate docs files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 67, 1))
+            .withSourceMap(sourceMap("generate.go", 65, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!docs/current_docs/partials/version.js"], sourceMap: sourceMap("generate.go", 77, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!docs/current_docs/partials/version.js"], sourceMap: sourceMap("generate.go", 75, 2))
         )
         .withFunction(
           function("ElixirSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate Elixir SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 203, 1))
+            .withSourceMap(sourceMap("generate.go", 201, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/elixir/lib/dagger/core/version.ex"], sourceMap: sourceMap("generate.go", 213, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/elixir/lib/dagger/core/version.ex"], sourceMap: sourceMap("generate.go", 211, 2))
         )
         .withFunction(
           function("GetMaintainers", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)))
@@ -56,16 +56,16 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("HelmTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate Helm chart files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 95, 1))
+            .withSourceMap(sourceMap("generate.go", 93, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!helm/dagger/Chart.yaml"], sourceMap: sourceMap("generate.go", 105, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!helm/dagger/Chart.yaml"], sourceMap: sourceMap("generate.go", 103, 2))
         )
         .withFunction(
           function("JavaSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate Java SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 300, 1))
+            .withSourceMap(sourceMap("generate.go", 309, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/java/dagger-codegen-maven-plugin/**", "!sdk/java/dagger-java-annotation-processor/**", "!sdk/java/dagger-java-sdk/**", "!sdk/java/dagger-java-samples/pom.xml", "!sdk/java/runtime/template/**", "!sdk/java/runtime/images/**", "!sdk/java/LICENSE", "!sdk/java/README.md", "!sdk/java/pom.xml"], sourceMap: sourceMap("generate.go", 318, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/java/dagger-codegen-maven-plugin/pom.xml", "!sdk/java/dagger-java-annotation-processor/pom.xml", "!sdk/java/dagger-java-sdk/pom.xml", "!sdk/java/dagger-java-samples/pom.xml", "!sdk/java/runtime/template/pom.xml", "!sdk/java/runtime/images/**", "!sdk/java/pom.xml"], sourceMap: sourceMap("generate.go", 325, 2))
         )
         .withFunction(
           function("Notify", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
@@ -80,9 +80,9 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("PhpSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate PHP SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 178, 1))
+            .withSourceMap(sourceMap("generate.go", 176, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/php/src/Connection/version.php"], sourceMap: sourceMap("generate.go", 188, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/php/src/Connection/version.php"], sourceMap: sourceMap("generate.go", 186, 2))
         )
         .withFunction(
           function("Publish", typeDef.withObject("ReleaseReport"))
@@ -142,23 +142,23 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("PythonSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate Python SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 126, 1))
+            .withSourceMap(sourceMap("generate.go", 124, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/python/src/dagger/_engine/_version.py"], sourceMap: sourceMap("generate.go", 136, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/python/src/dagger/_engine/_version.py"], sourceMap: sourceMap("generate.go", 134, 2))
         )
         .withFunction(
           function("RustSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate Rust SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 235, 1))
+            .withSourceMap(sourceMap("generate.go", 233, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/rust/crates/**", "!sdk/rust/Cargo.toml", "!sdk/rust/Cargo.lock"], sourceMap: sourceMap("generate.go", 247, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/rust/crates/*/Cargo.toml", "!sdk/rust/crates/dagger-sdk/src/core/version.rs", "!sdk/rust/Cargo.toml", "!sdk/rust/Cargo.lock"], sourceMap: sourceMap("generate.go", 246, 2))
         )
         .withFunction(
           function("TypescriptSdkTargetVersion", typeDef.withObject("Changeset"))
             .withDescription("Regenerate TypeScript SDK files that reference the target Dagger Engine version.")
-            .withSourceMap(sourceMap("generate.go", 151, 1))
+            .withSourceMap(sourceMap("generate.go", 149, 1))
             .withGenerator
-            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/typescript/src/provisioning/default.ts"], sourceMap: sourceMap("generate.go", 161, 2))
+            .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The files this generator reads, and the release version.", defaultPath: "/", ignore: ["*", "!internal/version/VERSION", "!sdk/typescript/src/provisioning/default.ts"], sourceMap: sourceMap("generate.go", 159, 2))
         )
         .withConstructor(function("", typeDef.withObject("Release"))),
       typeDef.withObject("GoSdk", description: "The Go SDK as its publish reads it, from the committed history of the\nworkspace's repository.", sourceMap: sourceMap("go_sdk_publish_check.go", 16, 6))
