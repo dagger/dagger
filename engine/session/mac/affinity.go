@@ -156,23 +156,6 @@ func bindAffinityContext(ctx, life context.Context) (context.Context, func()) {
 	}
 }
 
-// ReleaseAffinity also closes a tenant that has not acquired capacity. Retain
-// the closed record until the session ends, so a stale ID cannot reopen it.
-func (p *Provider) ReleaseAffinity(ctx context.Context, request *AffinityRequest) (*AffinityReleased, error) {
-	ctx, done, err := p.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
-	if !affinityID.MatchString(request.GetAffinity()) {
-		return nil, status.Error(codes.InvalidArgument, "invalid exclusive Mac tenant lease ID")
-	}
-	if err := p.releaseAffinity(ctx, request.Affinity); err != nil {
-		return nil, err
-	}
-	return &AffinityReleased{}, nil
-}
-
 func (p *Provider) releaseAffinity(ctx context.Context, affinity string) error {
 	p.mu.Lock()
 	a := p.affinities[affinity]

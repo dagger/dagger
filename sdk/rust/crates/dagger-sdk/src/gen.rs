@@ -14720,7 +14720,7 @@ impl Mac {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
     ///
     /// # Arguments
     ///
@@ -14733,7 +14733,7 @@ impl Mac {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+    /// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
     ///
     /// # Arguments
     ///
@@ -15010,11 +15010,6 @@ impl MacTenant {
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
-    }
-    /// Release the Mac held by this exclusive tenant after its pending actions finish.
-    pub async fn release(&self) -> Result<bool, DaggerError> {
-        let query = self.selection.select("release");
-        query.execute(self.graphql_client.clone()).await
     }
     /// Return a Dagger directory from the workspace.
     pub fn directory(&self, path: impl Into<String>) -> Directory {

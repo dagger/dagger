@@ -5833,7 +5833,7 @@ type Mac implements Node {
   ): Mac!
 
   """
-  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until release or session end.
+  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
   """
   tenant(
     """Keep one Mac for this tenant's actions, terminal, and desktop."""
@@ -5901,11 +5901,6 @@ type MacTenant implements Node {
   Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
   """
   desktop: Service!
-
-  """
-  Release the Mac held by this exclusive tenant after its pending actions finish.
-  """
-  release: Boolean! @reevaluate
 
   """Return a Dagger directory from the workspace."""
   directory(path: String!): Directory!

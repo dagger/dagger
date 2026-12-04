@@ -292,26 +292,6 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 	return dir.RunMacAction(ctx, lazy.Parent, state.client, lease, action)
 }
 
-// ReleaseMacTenant ends an exclusive allocation and prevents fresh operations
-// from reopening it. A release on a tenant action chain evaluates that chain.
-func ReleaseMacTenant(ctx context.Context, t *MacTenant) error {
-	if !t.Exclusive || t.Affinity == "" {
-		return errors.New("only an exclusive Mac tenant has a lease to release")
-	}
-	client, err := MacClient(ctx)
-	if err != nil {
-		return err
-	}
-	var evaluationErr error
-	if t.LastAction.Self() != nil {
-		_, evaluationErr = t.LastAction.Self().Snapshot.GetOrEval(ctx, t.LastAction.Result)
-	}
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
-	defer cancel()
-	_, releaseErr := client.ReleaseAffinity(releaseCtx, &mac.AffinityRequest{Affinity: t.Affinity})
-	return errors.Join(evaluationErr, releaseErr)
-}
-
 type macActionInputKey struct{}
 
 type macActionInput struct {
