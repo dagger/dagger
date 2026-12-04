@@ -245,7 +245,23 @@ func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run f
 }
 
 func (fe *frontendPlain) HandlePrompt(ctx context.Context, _, prompt string, dest any) error {
-	return interact.NewInteraction(prompt).Resolve(dest)
+	return resolveInteraction(prompt, dest)
+}
+
+// resolveInteraction asks prompt on the terminal, answered into dest. Only
+// its last line is the prompt proper: go-interact puts a terminal in raw mode
+// while it reads, where the other lines would print as a staircase (a bare
+// newline does not return to the first column), so they are printed before.
+func resolveInteraction(prompt string, dest any) error {
+	prompt = strings.TrimRight(prompt, "\n")
+	interaction := interact.NewInteraction(prompt)
+	if i := strings.LastIndex(prompt, "\n"); i >= 0 {
+		if _, err := fmt.Fprintln(interaction.Output, prompt[:i]); err != nil {
+			return err
+		}
+		interaction.Prompt = prompt[i+1:]
+	}
+	return interaction.Resolve(dest)
 }
 
 func (fe *frontendPlain) HandleForm(ctx context.Context, form *huh.Form) error {
