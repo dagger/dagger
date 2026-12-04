@@ -9,6 +9,31 @@ type MacRadio {
     self
   }
 
+  """
+  Check out Dagger at a Git commit and build its CLI on an Apple silicon Mac.
+  """
+  @cache(policy: FunctionCachePolicy.PER_SESSION)
+  pub buildCli(commit: String! = "9cac94c55d62d5a027ffcff02b87fc9ad3c093bf"): File! {
+    let revision = Dagger.git("https://github.com/dagger/dagger").commit(commit)
+    let scripts = Dagger.currentModule.source
+    let inputs = Dagger.container
+      .from("golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34")
+      .withMountedDirectory("/inputs/source", revision.tree(discardGitDir: true))
+      .withFile("/prepare-build.sh", scripts.file("prepare-build.sh"))
+      .withExec(["/bin/sh", "/prepare-build.sh"])
+      .file("/build-inputs.tar.gz")
+    let goArchive = Dagger.http("https://dl.google.com/go/go1.27.4.darwin-arm64.tar.gz",
+      checksum: "sha256:91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4")
+
+    Dagger.mac(arch: "arm64", flavor: flavor).tenant
+      .withFile("go.tar.gz", goArchive)
+      .withFile("build-inputs.tar.gz", inputs)
+      .withFile("build-cli.sh", scripts.file("build-cli.sh"))
+      .withExec(["/bin/sh", "build-cli.sh", revision.sha],
+        outputPaths: ["dagger"], timeoutSeconds: 3600)
+      .file("dagger")
+  }
+
   let record(script: File!): MacTenant! {
     Dagger.mac(flavor: flavor).tenant
       .withFile("broadcast.txt", script)
