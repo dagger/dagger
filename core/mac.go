@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
@@ -235,6 +236,7 @@ type macActionInputKey struct{}
 
 type macActionInput struct {
 	workspace dagql.ObjectResult[*Directory]
+	packed    *macexec.WorkspaceInput
 	spec      string
 }
 
@@ -253,27 +255,26 @@ func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a
 }
 
 func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, env *mac.Environment) error {
-	hashCtx, step := dagql.BeginStep(ctx, "hash Mac workspace")
-	workspaceDigest, err := input.Self().Digest(hashCtx, input)
-	step.End(err)
+	packed, err := packMacWorkspace(ctx, input)
 	if err != nil {
 		return err
 	}
-	result, err := selectMacAction(ctx, input, MacActionSpec{Action: action, Environment: env.Id, Workspace: workspaceDigest, Persist: env.Revision != ""})
+	defer packed.Close()
+	result, err := selectMacAction(ctx, input, packed, MacActionSpec{Action: action, Environment: env.Id, Workspace: packed.Digest, Persist: env.Revision != ""})
 	if err != nil {
 		return err
 	}
 	return dir.copyMacSnapshot(ctx, result)
 }
 
-func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], spec MacActionSpec) (result dagql.ObjectResult[*Directory], _ error) {
+func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], packed *macexec.WorkspaceInput, spec MacActionSpec) (result dagql.ObjectResult[*Directory], _ error) {
 	config, err := json.Marshal(spec)
 	if err != nil {
 		return result, err
 	}
-	// The workspace snapshot is a live input on a cache miss. The call key
+	// The packed workspace is a live input on a cache miss. The call key
 	// and persisted result depend on its content, without the client's graph.
-	request := macActionInput{workspace: input, spec: string(config)}
+	request := macActionInput{workspace: input, packed: packed, spec: string(config)}
 	ctx = context.WithValue(ctx, macActionInputKey{}, request)
 	srv := dagql.CurrentDagqlServer(ctx)
 	err = srv.Select(ctx, srv.Root(), &result, dagql.Selector{Field: "__macAction", Args: []dagql.NamedInput{{Name: "spec", Value: dagql.String(config)}}})
@@ -290,6 +291,9 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Direct
 	if err := json.Unmarshal([]byte(a.Spec), &spec); err != nil {
 		return nil, err
 	}
+	if request.packed == nil || request.packed.Digest != spec.Workspace {
+		return nil, errors.New("cached Mac action requires the matching workspace contents")
+	}
 	if !spec.Persist {
 		dagql.DeclinePersistence(ctx)
 	}
@@ -298,7 +302,7 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Direct
 		return nil, err
 	}
 	dir := NewMacDirectory(request.workspace, nil)
-	if err := dir.RunMacAction(ctx, request.workspace, client, &mac.LeaseRequest{Environment: spec.Environment}, spec.Action); err != nil {
+	if err := dir.runPackedMacAction(ctx, request.packed, client, &mac.LeaseRequest{Environment: spec.Environment}, spec.Action); err != nil {
 		return nil, err
 	}
 	return dir, nil
@@ -315,7 +319,26 @@ func NewMacDirectory(input dagql.ObjectResult[*Directory], lazy Lazy[*Directory]
 	return dir
 }
 
+func packMacWorkspace(ctx context.Context, src dagql.ObjectResult[*Directory]) (packed *macexec.WorkspaceInput, _ error) {
+	ctx, step := dagql.BeginStep(ctx, "pack Mac workspace")
+	err := src.Self().Mount(ctx, src, func(input string) (err error) {
+		packed, err = macexec.PrepareWorkspace(ctx, input)
+		return err
+	})
+	step.End(err)
+	return packed, err
+}
+
 func (dir *Directory) RunMacAction(ctx context.Context, src dagql.ObjectResult[*Directory], client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action) error {
+	packed, err := packMacWorkspace(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer packed.Close()
+	return dir.runPackedMacAction(ctx, packed, client, lease, action)
+}
+
+func (dir *Directory) runPackedMacAction(ctx context.Context, input *macexec.WorkspaceInput, client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action) error {
 	if call := dagql.CurrentCall(ctx); call != nil {
 		if digest, err := call.RecipeDigest(ctx); err == nil {
 			ctx = macexec.WithCallDigest(ctx, string(digest))
@@ -330,10 +353,8 @@ func (dir *Directory) RunMacAction(ctx context.Context, src dagql.ObjectResult[*
 		return err
 	}
 	defer ref.Release(context.WithoutCancel(ctx))
-	err = src.Self().Mount(ctx, src, func(input string) error {
-		return MountRef(ctx, ref, func(output string, _ *mount.Mount) error {
-			return macexec.Run(ctx, client, lease, action, input, output)
-		})
+	err = MountRef(ctx, ref, func(output string, _ *mount.Mount) error {
+		return macexec.Run(ctx, client, lease, action, input, output)
 	})
 	if err != nil {
 		return err
@@ -454,22 +475,27 @@ func (dir *Directory) copyMacSnapshot(ctx context.Context, source dagql.ObjectRe
 }
 
 func replaceMacOutputs(ctx context.Context, source, target string, paths []string) (rerr error) {
-	copier, err := layercopy.NewCopier(layercopy.Mount{Root: target})
+	if err := macexec.ValidateOutputPaths(paths); err != nil {
+		return err
+	}
+	// Snapshot existing ancestors before any output changes them. Creating or
+	// deleting a declared child must not change an undeclared directory's time.
+	root, err := os.Lstat(target)
 	if err != nil {
 		return err
 	}
-	defer func() { rerr = errors.Join(rerr, copier.Close()) }()
+	parents := map[string]time.Time{"": root.ModTime()}
 	for _, name := range paths {
 		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := macexec.LocalPath(name, false); err != nil {
 			return err
 		}
 		parent := ""
 		parts := strings.Split(name, "/")
 		for _, part := range parts[:len(parts)-1] {
 			parent = filepath.Join(parent, part)
+			if _, ok := parents[parent]; ok {
+				continue
+			}
 			info, err := os.Lstat(filepath.Join(target, parent))
 			if errors.Is(err, fs.ErrNotExist) {
 				break
@@ -480,6 +506,30 @@ func replaceMacOutputs(ctx context.Context, source, target string, paths []strin
 			if !info.IsDir() {
 				return fmt.Errorf("Mac output %q has a non-directory workspace ancestor %q", name, parent)
 			}
+			parents[parent] = info.ModTime()
+		}
+	}
+	copier, err := layercopy.NewCopier(layercopy.Mount{Root: target})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		rerr = errors.Join(rerr, copier.Close())
+		if rerr != nil {
+			return
+		}
+		for name, mtime := range parents {
+			p := filepath.Join(target, name)
+			info, err := os.Lstat(p)
+			if err == nil && !info.ModTime().Equal(mtime) {
+				err = os.Chtimes(p, time.Time{}, mtime)
+			}
+			rerr = errors.Join(rerr, err)
+		}
+	}()
+	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := os.RemoveAll(filepath.Join(target, name)); err != nil {
 			return err
