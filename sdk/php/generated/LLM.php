@@ -337,6 +337,15 @@ class LLM extends Client\AbstractObject implements Client\IdAble, Node, Syncer
     }
 
     /**
+     * Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available.
+     */
+    public function withOnlyMcpTools(): LLM
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withOnlyMcpTools');
+        return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Install skills from a directory, adding them to the skills the model discovers with ListSkills and reads with ReadSkill. Each skill is a directory containing a SKILL.md with name and description frontmatter, discovered anywhere in the tree. Installed skills take precedence over skills discovered in the workspace, but cannot shadow the engine's built-in skills.
      */
     public function withSkills(Directory $directory): LLM

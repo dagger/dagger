@@ -14319,6 +14319,14 @@ export class LLM extends BaseClient {
   }
 
   /**
+   * Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available.
+   */
+  withOnlyMcpTools = (): LLM => {
+    const ctx = this._ctx.select("withOnlyMcpTools")
+    return new LLM(ctx)
+  }
+
+  /**
    * Queue a user prompt, to be sent to the model on the next step or loop.
    * @param prompt The prompt to send
    * @param opts.origin The message's recorded provenance, when it arrived through an agent mailbox rather than from the user. Rendered to the model as an attribution header at request-build time.

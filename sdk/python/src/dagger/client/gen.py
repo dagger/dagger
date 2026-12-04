@@ -13358,6 +13358,15 @@ class LLM(Type):
         _ctx = self._select("withModel", _args)
         return LLM(_ctx)
 
+    def with_only_mcp_tools(self) -> Self:
+        """Restrict this conversation to tools from external MCP servers attached
+        with withMcpServer. Built-in tools, workspace tools, skills, and tools
+        bound with withTools are not available.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("withOnlyMcpTools", _args)
+        return LLM(_ctx)
+
     def with_prompt(
         self,
         prompt: str,

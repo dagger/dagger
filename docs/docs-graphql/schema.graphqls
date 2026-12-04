@@ -5334,6 +5334,13 @@ type LLM implements Node & Syncer {
   ): LLM!
 
   """
+  Restrict this conversation to tools from external MCP servers attached with
+  withMcpServer. Built-in tools, workspace tools, skills, and tools bound with
+  withTools are not available.
+  """
+  withOnlyMcpTools: LLM!
+
+  """
   Install skills from a directory, adding them to the skills the model discovers
   with ListSkills and reads with ReadSkill. Each skill is a directory containing
   a SKILL.md with name and description frontmatter, discovered anywhere in the

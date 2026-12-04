@@ -13698,6 +13698,15 @@ impl Llm {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available.
+    pub fn with_only_mcp_tools(&self) -> Llm {
+        let query = self.selection.select("withOnlyMcpTools");
+        Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Install skills from a directory, adding them to the skills the model discovers with ListSkills and reads with ReadSkill. Each skill is a directory containing a SKILL.md with name and description frontmatter, discovered anywhere in the tree. Installed skills take precedence over skills discovered in the workspace, but cannot shadow the engine's built-in skills.
     ///
     /// # Arguments

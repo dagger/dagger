@@ -467,6 +467,20 @@ defmodule Dagger.LLM do
   end
 
   @doc """
+  Restrict this conversation to tools from external MCP servers attached with withMcpServer. Built-in tools, workspace tools, skills, and tools bound with withTools are not available.
+  """
+  @spec with_only_mcp_tools(t()) :: Dagger.LLM.t()
+  def with_only_mcp_tools(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withOnlyMcpTools")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
   Queue a user prompt, to be sent to the model on the next step or loop.
   """
   @spec with_prompt(t(), String.t(), [{:origin, Dagger.LLMMessageOriginInput.t() | nil}]) ::
