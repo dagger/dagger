@@ -639,3 +639,15 @@ func TestBuildModuleConfigKeepsOnlyADeclaredInclude(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(out), "include")
 }
+
+func TestCheckWorkspaceSettings(t *testing.T) {
+	salt := []byte("engine-salt")
+	ctx := core.ContextWithQuery(t.Context(), core.NewRoot(&transferTestServer{salt: salt}))
+	settings := `{"jobs":8}`
+	require.NoError(t, checkWorkspaceSettings(ctx, "", ""))
+	require.NoError(t, checkWorkspaceSettings(ctx, settings, core.SettingsDigest(salt, settings)))
+	// A replayed recipe carries the redacted settings with the real digest.
+	require.Error(t, checkWorkspaceSettings(ctx, "***", core.SettingsDigest(salt, settings)))
+	require.Error(t, checkWorkspaceSettings(ctx, settings, ""))
+	require.Error(t, checkWorkspaceSettings(ctx, settings, core.SettingsDigest([]byte("other-salt"), settings)))
+}
