@@ -1,0 +1,40 @@
+"""Test SDK downloads of the published Dagger CLI on macOS 15."""
+type MacSdkProvision {
+  """Run the provisioning tests for go, python, or typescript (Node and Bun)."""
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub test(
+    ws: Workspace!,
+    sdk: String!,
+    artifacts: String! = "https://dl.dagger.io/dagger/main/head",
+    version: String! = "head",
+    runnerHost: String! = "docker-image://registry.dagger.io/engine:main",
+    arch: String! = "arm64",
+    """Base64-encoded Docker context for a disposable daemon reachable from the guest."""
+    dockerContext: Secret,
+  ): Void {
+    if (!["go", "python", "typescript"].contains(sdk)) { raise "Use go, python, or typescript." }
+    if (!["amd64", "arm64"].contains(arch)) { raise "Use amd64 or arm64." }
+
+    let guestArch = if (arch == "amd64") { "x86_64" } else { arch }
+    let mac = Dagger.mac(arch: guestArch, macOSVersion: "15")
+    let src = ws.directory("sdk/" + sdk, exclude: [".venv", "node_modules", "dist", "**/__pycache__", "**/.pytest_cache"])
+    let guest = withSdkTools(mac, arch, sdk)
+      .withDirectory("src", src)
+      .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_URL", artifacts + "/dagger_" + version + "_darwin_" + arch + ".tar.gz")
+      .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL", artifacts + "/checksums.txt")
+      .withEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", runnerHost)
+      .withFile("test.sh", Dagger.currentModule.source.file("test.sh"))
+
+    if (runnerHost.hasPrefix("docker-image://")) {
+      let dockerArch = if (arch == "arm64") { "aarch64" } else { "x86_64" }
+      let cli = Dagger.http("https://download.docker.com/mac/static/stable/" + dockerArch + "/docker-28.5.1.tgz")
+      guest = guest.withFile(".sdk-tools/bin/docker", cli.extract(stripComponents: 1).file("docker"))
+    }
+    if (dockerContext != null) {
+      guest = guest.withSecretVariable("PROVISION_DOCKER_CONTEXT", dockerContext)
+    }
+    guest.withExec(["/bin/bash", "test.sh", sdk],
+      noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).sync
+    null
+  }
+}

@@ -1,0 +1,38 @@
+let withSdkTools(mac: MacContainer!, arch: String!, sdk: String!): MacContainer! {
+  if (sdk == "go") {
+    let goToolchain = Dagger.http("https://dl.google.com/go/go1.23.12.darwin-" + arch + ".tar.gz")
+      .extract(stripComponents: 1)
+    let tools = Dagger.directory()
+      .withDirectory("go", goToolchain)
+      .withSymlink("../go/bin/go", "bin/go")
+      .withSymlink("../go/bin/gofmt", "bin/gofmt")
+    return mac.withDirectory(".sdk-tools", tools).withEnvVariable("GOTOOLCHAIN", "auto")
+  }
+
+  let arm = arch == "arm64"
+  if (sdk == "python") {
+    let uvArch = if (arm) { "aarch64" } else { "x86_64" }
+    let uv = Dagger.http("https://github.com/astral-sh/uv/releases/download/0.10.3/uv-" + uvArch + "-apple-darwin.tar.gz")
+      .extract(stripComponents: 1, include: ["uv", "uvx"])
+    return mac.withDirectory(".sdk-tools/bin", uv)
+  }
+
+  let nodeArch = if (arm) { "arm64" } else { "x64" }
+  let bunArch = if (arm) { "aarch64" } else { "x64-baseline" }
+  let node = Dagger.http("https://nodejs.org/dist/v22.22.0/node-v22.22.0-darwin-" + nodeArch + ".tar.xz")
+    .extract(stripComponents: 1)
+  let yarn = Dagger.http("https://registry.npmjs.org/yarn/-/yarn-1.22.22.tgz")
+    .extract(stripComponents: 1)
+  let bun = Dagger.http("https://github.com/oven-sh/bun/releases/download/bun-v1.3.0/bun-darwin-" + bunArch + ".zip")
+    .extract(stripComponents: 1)
+  let tools = Dagger.directory()
+    .withDirectory("node", node)
+    .withDirectory("yarn", yarn)
+    .withDirectory("bin", bun)
+    .withSymlink("../node/bin/node", "bin/node")
+    .withSymlink("../node/bin/npm", "bin/npm")
+    .withSymlink("../node/bin/npx", "bin/npx")
+    .withSymlink("../yarn/bin/yarn.js", "bin/yarn")
+    .withSymlink("../yarn/bin/yarn.js", "bin/yarnpkg")
+  mac.withDirectory(".sdk-tools", tools)
+}
