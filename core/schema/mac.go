@@ -45,11 +45,11 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
 			Args(
 				dagql.Arg("args").Doc("The executable and its arguments."),
-				dagql.Arg("discardContainerChanges").Doc("Discard container changes from this command."),
-				dagql.Arg("discardMachineChanges").Doc("Discard machine changes from this command."),
-				dagql.Arg("asRoot").Doc("Run the command as root. The Mac provider must permit root execution."),
 				dagql.Arg("noCache").Doc("Run the command without reusing a cached result."),
 				dagql.Arg("timeoutSeconds").Doc("Maximum command duration in seconds. Zero uses the default of 1800 seconds."),
+				dagql.Arg("asRoot").Doc("Run the command as root. The Mac provider must permit root execution."),
+				dagql.Arg("discardMachineChanges").Doc("Discard machine changes from this command."),
+				dagql.Arg("discardContainerChanges").Doc("Discard container changes from this command."),
 			),
 		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).Doc("Evaluate pending commands and return this Mac container."),
 		dagql.NodeFunc("terminal", s.terminal).

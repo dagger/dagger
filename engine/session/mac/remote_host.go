@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
@@ -95,6 +96,15 @@ func startProviderSSH(cmd *exec.Cmd) (net.Conn, error) {
 
 // ServeVMHost serves exactly one SSH session without opening a listening port.
 func ServeVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer) error {
+	// A partition can leave SSH waiting without sending EOF. An idle healthy
+	// gRPC client answers these HTTP/2 pings even with no active viewer.
+	return serveVMHost(ctx, hostID, in, out, &http2.Server{
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	})
+}
+
+func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer, transport *http2.Server) error {
 	provider := NewProvider(ctx, hostID)
 	server := grpc.NewServer()
 	RegisterMachinesServer(server, sshHostedMachines{provider})
@@ -107,7 +117,7 @@ func ServeVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 	defer stop()
 	go func() { _, _ = io.Copy(peer, in); _ = peer.Close() }()
 	go func() { _, _ = io.Copy(out, peer); _ = peer.Close() }()
-	(&http2.Server{}).ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server})
+	transport.ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server})
 	return provider.Close()
 }
 
@@ -174,8 +184,12 @@ func forwardMacStream[Request, Response any](server grpc.ServerStream, open func
 	}
 	if sshDesktop, ok := server.(*remoteDesktopStream); ok && sshDesktop.credentials != nil {
 		users, passwords := headers.Get(desktopSSHUser), headers.Get(desktopSSHPass)
-		if len(users) == 1 && len(passwords) == 1 {
-			sshDesktop.credentials(users[0], []byte(passwords[0]), nil)
+		if len(users) == 1 && len(passwords) <= 1 {
+			var password []byte
+			if len(passwords) == 1 {
+				password = []byte(passwords[0])
+			}
+			sshDesktop.credentials(users[0], password, nil)
 		}
 	}
 	if err := server.SendHeader(macForwardHeaders(headers)); err != nil {
@@ -235,7 +249,7 @@ func (s *remoteDesktopStream) SendMsg(msg any) error {
 		return errors.New("invalid remote desktop port")
 	}
 	port := strconv.FormatUint(uint64(ready.Port), 10)
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return err
 	}
@@ -243,7 +257,7 @@ func (s *remoteDesktopStream) SendMsg(msg any) error {
 	context.AfterFunc(ctx, func() { _ = listener.Close() })
 	go func() {
 		for {
-			viewer, err := listener.Accept()
+			viewer, err := listener.AcceptTCP()
 			if err != nil {
 				return
 			}
@@ -253,15 +267,24 @@ func (s *remoteDesktopStream) SendMsg(msg any) error {
 				if err != nil {
 					return
 				}
-				cmd.Stdin, cmd.Stdout = viewer, viewer
-				cancel := context.AfterFunc(ctx, func() { _ = viewer.Close() })
-				defer cancel()
-				_ = cmd.Run()
+				_ = runSSHDesktopViewer(cmd, viewer)
 			}()
 		}
 	}()
 	ready.Port = uint32(listener.Addr().(*net.TCPAddr).Port)
 	return s.Machines_DesktopServer.Send(ready)
+}
+
+func runSSHDesktopViewer(cmd *exec.Cmd, viewer *net.TCPConn) error {
+	// Give SSH the socket directly. Copying from a net.Conn through exec.Cmd
+	// can leave Wait blocked on a viewer that never closes its write side.
+	socket, err := viewer.File()
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+	cmd.Stdin, cmd.Stdout = socket, socket
+	return cmd.Run()
 }
 
 func sshVMHostForward(ctx context.Context, host, port string) (*exec.Cmd, error) {
@@ -295,7 +318,12 @@ func (p sshHostedMachines) Desktop(stream Machines_DesktopServer) error {
 
 func (s sshHostedDesktop) desktopLogin(user string, password []byte, err error) {
 	defer clear(password)
-	if err == nil && user != "" && len(password) > 0 {
-		_ = s.SetHeader(metadata.Pairs(desktopSSHUser, user, desktopSSHPass, string(password)))
+	if user == "" {
+		return
 	}
+	headers := metadata.Pairs(desktopSSHUser, user)
+	if err == nil && len(password) > 0 {
+		headers.Set(desktopSSHPass, string(password))
+	}
+	_ = s.SetHeader(headers)
 }

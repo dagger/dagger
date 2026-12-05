@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -75,10 +76,111 @@ revision="test"
 }
 
 func TestRemoteVMHostHeadersAndTarget(t *testing.T) {
-	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", "authorization", "secret", desktopSSHPass, "private", "traceparent", "trace"))
+	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", "authorization", "secret", desktopSSHUser, "username", desktopSSHPass, "private", "traceparent", "trace"))
 	require.Equal(t, metadata.Pairs("dagger-mac-lease", "id", "traceparent", "trace"), md)
 	for _, invalid := range []string{"-Fconfig", "user@host command", "host\nother", "ssh://user@host"} {
 		_, err := sshVMHostCommand(t.Context(), invalid, "dagger", "internal-mac-provider")
 		require.Error(t, err)
 	}
+}
+
+func TestSSHDesktopViewerClosesAfterSSHExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a Unix process")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer listener.Close()
+	viewer, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer viewer.Close()
+	conn, err := listener.AcceptTCP()
+	require.NoError(t, err)
+	defer conn.Close()
+	finished := make(chan error, 1)
+	go func() {
+		err := runSSHDesktopViewer(exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1"), conn)
+		_ = conn.Close()
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		require.Equal(t, 1, exit.ExitCode())
+	case <-ctx.Done():
+		t.Fatal("SSH exited but the desktop viewer did not close")
+	}
+	require.NoError(t, viewer.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err = viewer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestRemoteVMHostClosesAfterMissedPing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	require.NoError(t, client.SetDeadline(time.Now().Add(4*time.Second)))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveVMHost(ctx, "test-vm-host", peer, peer, &http2.Server{
+			ReadIdleTimeout: 100 * time.Millisecond,
+			PingTimeout:     500 * time.Millisecond,
+		})
+	}()
+	reader := http2.NewFramer(nil, client)
+	writer := http2.NewFramer(client, nil)
+	handshake := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(client, http2.ClientPreface)
+		if err == nil {
+			err = writer.WriteSettings()
+		}
+		if err == nil {
+			err = writer.WriteSettingsAck()
+		}
+		handshake <- err
+	}()
+	readPing := func() *http2.PingFrame {
+		t.Helper()
+		for {
+			frame, err := reader.ReadFrame()
+			require.NoError(t, err)
+			if ping, ok := frame.(*http2.PingFrame); ok {
+				return ping
+			}
+		}
+	}
+	firstPing := readPing()
+	require.NoError(t, <-handshake)
+	require.NoError(t, writer.WritePing(true, firstPing.Data))
+	readPing()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("VM host did not close the unresponsive SSH transport")
+	}
+}
+
+type desktopCredentialTestStream struct {
+	Machines_DesktopServer
+	headers metadata.MD
+}
+
+func (s *desktopCredentialTestStream) SetHeader(headers metadata.MD) error {
+	s.headers = headers
+	return nil
+}
+
+func TestSSHDesktopUsernameWithoutPassword(t *testing.T) {
+	s := &desktopCredentialTestStream{}
+	sshHostedDesktop{s}.desktopLogin("builder", nil, os.ErrNotExist)
+	require.Equal(t, metadata.Pairs(desktopSSHUser, "builder"), s.headers)
+	require.Empty(t, macForwardHeaders(s.headers))
 }
