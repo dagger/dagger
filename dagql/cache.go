@@ -486,7 +486,11 @@ type persistedEdge struct {
 // that holds no result of its own has no row. An older store holds a row for
 // each item, and at the second level of a list of lists those rows hold the
 // items of the wrong positions, so older stores are wiped on import.
-const cachePersistenceSchemaVersion = "29"
+//
+// 30: a module source holds its .env user defaults as a session secret's
+// handle, never the lines (core.ModuleSource.UserDefaults). Older stores
+// hold sources with the lines in them, so they are wiped on import.
+const cachePersistenceSchemaVersion = "30"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
