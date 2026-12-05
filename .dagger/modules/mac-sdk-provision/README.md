@@ -1,15 +1,19 @@
 # Test SDK provisioning on macOS
 
-Run the Go, Python, Node, and Bun provisioning tests from the repository root. Use a CLI and engine with the MacContainer API. Set `TEST_ENGINE` to an engine URL reachable from the guest.
+The `mac-provision` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. Each check runs one SDK suite in a fresh macOS 15 Apple silicon guest. The SDK downloads the Darwin CLI, verifies its published checksum, and opens a real engine session. Node and Bun run the same TypeScript tests under different runtimes.
+
+From the repository root, list the checks, set the engine URL that the **guest** can reach, and run one check.
 
 ```sh
-dagger -m mac-sdk-provision api call test --runner-host="$TEST_ENGINE"
+dagger --env mac-provision check --module mac-sdk-provision --list
+dagger --env mac-provision module settings --global mac-sdk-provision runner-host "$TEST_ENGINE"
+dagger --env mac-provision check --module mac-sdk-provision --name node
 ```
 
-One macOS 15 Apple silicon guest runs all four suites. Each SDK downloads the Darwin CLI, verifies its published checksum, and opens a real engine session. The default CLI comes from main. Use `--version` for a main commit SHA or release tag.
+Use a CLI and engine with the MacContainer API. The `--global` setting is local to your account and keyed to this workspace. To run all four checks on a single Mac host, use `dagger --env mac-provision check --module mac-sdk-provision --parallel 1`. The default CLI comes from main. Set the module's `version` to select a main commit SHA or release tag.
 
 ## Release job
 
 Set the repository variable `MAC_PROVISION_RUNNER` to the label of an ephemeral runner with a Mac-capable CLI, engine, and provider. Give each job its own disposable Linux Docker daemon reachable from the guest with mutual TLS. Set the runner environment variable `MAC_PROVISION_CONTEXT_FILE` to an absolute path outside the checkout containing the base64-encoded Docker context export. Only the runner account should be able to read it.
 
-The published CLI uses that context to start the release engine image. The runner removes the daemon and its credentials when the job ends. The hosted Intel job stays active.
+The release job runs the four Dagger checks one at a time. The published CLI uses the runner's Docker context to start the release engine image. The runner removes the daemon and its credentials when the job ends. The hosted Intel job stays active.

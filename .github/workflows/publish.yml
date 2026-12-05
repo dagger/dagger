@@ -199,10 +199,13 @@ jobs:
           ENGINE_IMAGE: ${{ vars.RELEASE_DAGGER_ENGINE_IMAGE }}
         shell: bash
         run: |
-          dagger -m mac-sdk-provision api call test --version="$VERSION" \
-            --release-base="https://$RELEASE_FQDN/dagger" \
-            --runner-host="docker-image://$ENGINE_IMAGE:$VERSION" \
-            --docker-context="file://${MAC_PROVISION_CONTEXT_FILE:?missing runner Docker context}"
+          set -euo pipefail
+          : "${MAC_PROVISION_CONTEXT_FILE:?missing runner Docker context}"
+          dagger --env mac-provision module settings mac-sdk-provision version "$VERSION"
+          dagger --env mac-provision module settings mac-sdk-provision release-base "https://$RELEASE_FQDN/dagger"
+          dagger --env mac-provision module settings mac-sdk-provision runner-host "docker-image://$ENGINE_IMAGE:$VERSION"
+          dagger --env mac-provision module settings mac-sdk-provision docker-context "file://$MAC_PROVISION_CONTEXT_FILE"
+          dagger --env mac-provision check --parallel 1 mac-sdk-provision
 
   # TODO: daggerize provisioning tests
   test-provision-macos:
