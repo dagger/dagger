@@ -29,7 +29,9 @@ func WithCallDigest(ctx context.Context, digest string) context.Context {
 }
 
 func startMacSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	if digest, _ := ctx.Value(callDigestKey{}).(string); digest != "" {
+	// The public origin's digest belongs to the resource readings. Adding
+	// it to a worker phase makes the UI render that phase as the public call.
+	if digest, _ := ctx.Value(callDigestKey{}).(string); digest != "" && !PublicCallSpan(ctx).IsValid() {
 		opts = append(opts, trace.WithAttributes(attribute.String(telemetry.DagDigestAttr, digest)))
 	}
 	return telemetry.Tracer(ctx, instrumentation).Start(ctx, name, opts...)
