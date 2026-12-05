@@ -52,8 +52,9 @@ const (
 
 type Service struct {
 	// MacDesktop describes the machine whose screen-sharing port this service exposes.
-	MacDesktop         *Mac
-	MacDesktopAffinity string
+	MacDesktop          *Mac
+	MacDesktopAffinity  string
+	MacDesktopContainer dagql.ObjectResult[*MacContainer]
 
 	// A custom hostname set by the user.
 	CustomHostname string
@@ -107,6 +108,7 @@ var _ dagql.HasDependencyResults = (*Service)(nil)
 type persistedServicePayload struct {
 	MacDesktop                    *persistedMac                 `json:"macDesktop,omitempty"`
 	MacDesktopAffinity            string                        `json:"macDesktopAffinity,omitempty"`
+	MacDesktopContainerResultID   uint64                        `json:"macDesktopContainerResultID,omitempty"`
 	CustomHostname                string                        `json:"customHostname,omitempty"`
 	ContainerResultID             uint64                        `json:"containerResultID,omitempty"`
 	Args                          []string                      `json:"args,omitempty"`
@@ -166,6 +168,12 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		payload.MacDesktop = &desktop
 	}
 	var err error
+	if svc.MacDesktopContainer.Self() != nil {
+		payload.MacDesktopContainerResultID, err = encodePersistedObjectRef(enc, svc.MacDesktopContainer, "Mac desktop container")
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
 	if svc.Container.Self() != nil {
 		payload.ContainerResultID, err = encodePersistedObjectRef(enc, svc.Container, "service container")
 		if err != nil {
@@ -245,7 +253,7 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 			return nil, err
 		}
 	}
-		var endpoints []NamedEndpoint
+	var endpoints []NamedEndpoint
 	for _, ep := range persisted.Endpoints {
 		decoded, err := decodeServiceEndpointPayload(ctx, dec, ep.Endpoint)
 		if err != nil {
@@ -253,11 +261,16 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 		}
 		endpoints = append(endpoints, NamedEndpoint{Name: ep.Name, Endpoint: decoded})
 	}
+	desktopContainer, err := loadPersistedObjectResultByResultID[*MacContainer](ctx, dec, persisted.MacDesktopContainerResultID, "Mac desktop container")
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		Composite:                     persisted.Composite,
 		Endpoints:                     endpoints,
 		MacDesktop:                    desktop,
 		MacDesktopAffinity:            persisted.MacDesktopAffinity,
+		MacDesktopContainer:           desktopContainer,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),
@@ -292,6 +305,9 @@ func (svc *Service) AttachDependencyResults(
 		}
 		svc.MacDesktop = &desktop
 		owned = append(owned, deps...)
+	}
+	if err := attachMacInput(&svc.MacDesktopContainer, &owned, attach); err != nil {
+		return nil, err
 	}
 	if svc.Container.Self() != nil {
 		container, err := attachContainerResult(attach, svc.Container, "attach service container")

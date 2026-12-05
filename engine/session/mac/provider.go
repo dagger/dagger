@@ -55,6 +55,7 @@ type machine struct {
 	MemoryMiB                                                         uint64 `toml:"-" json:",omitempty"`
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
+	managedDefault, privateAction                                     bool
 }
 
 type Provider struct {
@@ -311,15 +312,24 @@ func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly boo
 	}
 	machines := p.config
 	if p.useDefault {
-		m, err := p.resolveDefaultMac(ctx, cacheOnly)
-		if err != nil {
-			return nil, err
+		if req.GetPrivateMachine() && supportsCuaHost() {
+			machines = []machine{managedDefaultMac()}
+		} else {
+			m, err := p.resolveDefaultMac(ctx, cacheOnly)
+			if err != nil {
+				return nil, err
+			}
+			machines = []machine{m}
 		}
-		machines = []machine{m}
 	}
 	var cuaErr error
+	var directSSH bool
 	for _, m := range machines {
 		if m.OS != "macos" || req.Flavor != "" && m.Flavor != req.Flavor {
+			continue
+		}
+		if req.GetPrivateMachine() && m.Provider == "ssh" {
+			directSSH = true
 			continue
 		}
 		if m.Provider == "cua" && m.Arch == "" {
@@ -342,6 +352,9 @@ func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly boo
 	}
 	if cuaErr != nil {
 		return nil, cuaErr
+	}
+	if directSSH {
+		return nil, status.Error(codes.FailedPrecondition, "MacContainer requires a disposable VM. Configure a Cua or Lume VM host instead of a direct SSH execution guest")
 	}
 	if p.useDefault {
 		if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
@@ -368,7 +381,7 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly bool) (
 	}
 	identity := []any{scope, m, cluster, installWorker, startWorker}
 	if m.Provider == "cua" {
-		identity = append(identity, configureCuaSSH)
+		identity = append(identity, configureCuaSSH, m.managedDefault)
 	}
 	data, err := json.Marshal(identity)
 	if err != nil {
@@ -386,13 +399,18 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly bool) (
 	return &Environment{
 		Id: id, Snapshot: m.Provider == "lume", Arch: m.Arch,
 		MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
+		CaptureMachine: m.supportsActionCapture(p.host), PrivateMachine: m.Provider == "cua" || m.Provider == "lume",
 	}, nil
+}
+
+func managedDefaultMac() machine {
+	return machine{OS: "macos", Provider: "cua", Arch: "arm64", Flavor: "default", AllowTerminal: true, managedDefault: true}
 }
 
 func (p *Provider) resolveDefaultMac(ctx context.Context, cacheOnly bool) (machine, error) {
 	if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
 		if supportsCuaHost() {
-			return machine{OS: "macos", Provider: "cua", Arch: "arm64", Flavor: "default", AllowTerminal: true}, nil
+			return managedDefaultMac(), nil
 		}
 		return machine{}, status.Error(codes.FailedPrecondition, "the local Cua Mac provider requires Apple silicon macOS")
 	}
@@ -422,18 +440,28 @@ func (p *Provider) resolveDefaultMac(ctx context.Context, cacheOnly bool) (machi
 
 func (p *Provider) lookup(environment, state string) (machine, string, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	m, ok := p.machines[environment]
+	record, found := p.snapshots[state]
+	p.mu.Unlock()
 	if !ok {
 		return m, "", status.Error(codes.FailedPrecondition, "unknown Mac environment")
 	}
 	if state == "" {
 		return m, m.Image, nil
 	}
-	if p.snapshots[state].Environment != environment {
-		return m, "", status.Error(codes.NotFound, "unknown prepared Mac state")
+	if found && record.Environment == environment {
+		return m, state, nil
 	}
-	return m, state, nil
+	if m.supportsActionCapture(p.host) {
+		ok, err := capturedActionState(m.Provider, environment, state)
+		if err != nil {
+			return m, "", err
+		}
+		if ok {
+			return m, state, nil
+		}
+	}
+	return m, "", status.Error(codes.NotFound, "unknown prepared Mac state")
 }
 
 func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr error) {
@@ -543,12 +571,24 @@ func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Pre
 }
 
 func (p *Provider) allocate(ctx context.Context, environment, state string, replay []*Command, exclusive bool) (_ *guest, rerr error) {
+	return p.allocateMachine(ctx, environment, state, replay, exclusive, false)
+}
+
+func (p *Provider) allocateMachine(ctx context.Context, environment, state string, replay []*Command, exclusive, private bool) (_ *guest, rerr error) {
 	ctx, span := startSpan(ctx, "Acquire Mac")
 	defer endSpan(span, &rerr)
 	m, parent, err := p.lookup(environment, state)
 	if err != nil {
 		return nil, err
 	}
+	if state != "" && p.snapshotRecord(state).Environment == "" {
+		lock, err := lockCapturedActionState(ctx, m.Provider, environment, state)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Close()
+	}
+	m.privateAction = private
 	span.SetAttributes(machineAttributes(m)...)
 	span.SetAttributes(attribute.Bool("dagger.mac.exclusive_requested", exclusive), attribute.Int("dagger.mac.replay_steps", len(replay)))
 	for _, cmd := range replay {
@@ -561,7 +601,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 	case "lume":
 		g, err = p.bootDedicatedLume(ctx, m, parent, "")
 	case "cua":
-		g, err = p.cua.boot(ctx, m)
+		g, err = p.cua.bootFromActionState(ctx, m, state)
 	default:
 		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
 	}
@@ -637,11 +677,18 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := validateSecrets(r.Secrets); err != nil {
 		return err
 	}
+	if r.PrivateMachine || r.CaptureMachine || r.Root {
+		if err := p.checkPrivateLease(r); err != nil {
+			return err
+		}
+	}
 	use := guestBatch
 	if len(r.Secrets) > 0 {
 		use = guestSecret
 	}
 	var g *guest
+	var releaseGuest func() error
+	var released bool
 	if m, ok := p.sharedMachine(ctx, r); ok {
 		var ref *sharedMacPoolRef
 		switch m.Provider {
@@ -664,18 +711,34 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			return err
 		}
 	} else {
-		var release func() error
-		ctx, g, release, err = p.acquireGuest(ctx, r.Environment, r.State, r.Replay, r.Exclusive || use == guestSecret, r.Affinity, use)
+		if r.PrivateMachine || r.CaptureMachine || r.Root {
+			g, err = p.allocateMachine(ctx, r.Environment, r.State, r.Replay, true, true)
+			releaseGuest = func() error { return g.release(ctx) }
+		} else {
+			ctx, g, releaseGuest, err = p.acquireGuest(ctx, r.Environment, r.State, r.Replay, r.Exclusive || use == guestSecret, r.Affinity, use)
+		}
 		if err != nil {
 			return err
 		}
-		defer func() { rerr = errors.Join(rerr, release()) }()
+		defer func() {
+			if !released {
+				rerr = errors.Join(rerr, releaseGuest())
+			}
+		}()
 	}
 	state := r.State
 	if state == "" {
 		state = r.Environment
 	}
+	if g.config.usesScopedCuaRoot() {
+		if err := g.configureActionRoot(ctx, r.Root); err != nil {
+			return err
+		}
+	}
 	if err := g.start(ctx, state, r.Secrets); err != nil {
+		return err
+	}
+	if err := advertisePrivateLease(ctx, stream, g, r); err != nil {
 		return err
 	}
 	connCtx, cancel := context.WithCancel(ctx)
@@ -695,11 +758,17 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := send(ctx, func() error { return stream.Send(ready) }); err != nil {
 		return err
 	}
+	if r.CaptureMachine {
+		return p.commitMachineState(ctx, stream, g, r, func() error {
+			released = true
+			return releaseGuest()
+		})
+	}
 	return waitForRelease(ctx, stream.Recv)
 }
 
 func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine, bool) {
-	if r.Exclusive || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
+	if r.Exclusive || r.PrivateMachine || r.CaptureMachine || r.Root || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
 		return machine{}, false
 	}
 	values := metadata.ValueFromIncomingContext(ctx, SafeReuseHeader)

@@ -64,7 +64,13 @@ func requireStoppedVM(ctx context.Context, name string) error {
 	return nil
 }
 
-func (g *guest) shutdown(ctx context.Context) (rerr error) {
+func (g *guest) shutdown(ctx context.Context) error {
+	return g.shutdownForSnapshot(ctx, func(ctx context.Context) (bool, error) {
+		return stoppedVM(ctx, g.vm)
+	})
+}
+
+func (g *guest) shutdownForSnapshot(ctx context.Context, stoppedVM func(context.Context) (bool, error)) (rerr error) {
 	ctx, span := startSpan(ctx, "Shut down Mac for snapshot")
 	defer endSpan(span, &rerr)
 	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -80,7 +86,7 @@ func (g *guest) shutdown(ctx context.Context) (rerr error) {
 		}
 	}
 	for {
-		stopped, err := stoppedVM(wait, g.vm)
+		stopped, err := stoppedVM(wait)
 		if err != nil {
 			return fmt.Errorf("verify Mac shutdown: %w", err)
 		}

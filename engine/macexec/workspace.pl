@@ -1,8 +1,9 @@
 use strict;
 use warnings;
 use Cwd qw(getcwd);
-use Errno qw(EEXIST EINTR ENOENT);
+use Errno qw(EEXIST EINTR ENOENT ENOTEMPTY);
 use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
+use File::Path qw(remove_tree);
 use POSIX qw(WNOHANG _exit setpgid);
 use Time::HiRes qw(sleep);
 
@@ -108,6 +109,41 @@ return 1 if caller;
 
 my $control = getcwd();
 my $workspace = "$control/workspace";
+my ($worker_uid, $worker_gid) = (stat($control))[4, 5];
+my ($container_root, $container_dir);
+if (@ARGV >= 2 && $ARGV[0] eq "--container-root") {
+    shift @ARGV;
+    $container_root = shift @ARGV;
+    $container_root =~ m{^(/private/tmp/dagger-mac-container-[0-9a-f]{32})/container$}
+        or die "Invalid Mac container workspace root\n";
+    $container_dir = $1;
+    if (mkdir($container_dir, 0700)) {
+        if ($> == 0) {
+            defined $worker_uid && chown($worker_uid, $worker_gid, $container_dir) == 1
+                or die "Set Mac container parent owner: $!\n";
+        }
+    } else {
+        $! == EEXIST && lstat($container_dir) && -d _ && !-l _
+            or die "Create Mac container directory: $!\n";
+    }
+    $workspace = $container_root;
+}
+sub remove_container_workspace {
+    return unless defined $container_root;
+    chdir $control or die "Open Mac action control directory: $!\n";
+    remove_tree($container_root, {error => \my $errors});
+    die "Remove Mac container workspace\n" if @$errors || lstat($container_root);
+    # A sibling of the workspace is part of the guest's filesystem.
+    rmdir $container_dir or $! == ENOTEMPTY || $! == EEXIST || $! == ENOENT
+        or die "Remove empty Mac container parent: $!\n";
+}
+sub publish_workspace_archive {
+    my $archive = "$control/outputs.tar";
+    if ($> == 0) {
+        defined $worker_uid && chown($worker_uid, $worker_gid, $archive) == 1 or die "Set Mac archive owner: $!\n";
+    }
+}
+
 my @tar = ("/usr/bin/tar", "--xattrs", "--no-mac-metadata", "--no-acls", "--no-fflags");
 mkdir $workspace or die "Create Mac workspace: $!\n";
 
@@ -117,7 +153,8 @@ system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $worksp
 exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
 
 my ($workdir, $secret_file, $mode, $count) = splice @ARGV, 0, 4;
-my @outputs = splice @ARGV, 0, $count;
+my $full_workspace = $count eq "all";
+my @outputs = $full_workspace ? () : splice @ARGV, 0, $count;
 sub directory_path {
     my ($base, $relative, $create) = @_;
     lstat($base) && -d _ && !-l _ or die "Invalid Mac workspace directory $base\n";
@@ -134,7 +171,8 @@ sub directory_path {
     }
     return $base;
 }
-my $working = directory_path($workspace, $workdir, 0) or die "Missing Mac working directory\n";
+my $working = $container_root && $workdir =~ m{^/} ? $workdir : directory_path($workspace, $workdir, 0);
+defined $working or die "Missing Mac working directory\n";
 chdir $working or die "Open Mac working directory: $!\n";
 
 # Buildbarn normally prepares the parents of the declared outputs.
@@ -185,7 +223,18 @@ if ($mode eq "shared") {
     waitpid($watcher, 0);
 }
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status != 0;
-exit 0 if !@outputs;
+if ($full_workspace) {
+    lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
+    system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, ".") == 0
+        or die "Capture Mac workspace: $?\n";
+    publish_workspace_archive();
+    remove_container_workspace();
+    exit 0;
+}
+if (!@outputs) {
+    remove_container_workspace();
+    exit 0;
+}
 
 # Use lstat so a dangling symlink is an output, and reject any symlink
 # ancestor before asking tar to read a declared path.

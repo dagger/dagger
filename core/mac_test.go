@@ -130,7 +130,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 		return dir
 	}
 	selectAction := func(ctx context.Context, dir dagql.ObjectResult[*Directory], spec MacActionSpec) uint64 {
-		lease := &mac.LeaseRequest{Environment: spec.Environment, State: spec.State}
+		lease := &mac.LeaseRequest{Environment: spec.Environment, State: spec.State, PrivateMachine: spec.PrivateMachine}
 		for _, key := range spec.CopyReplay {
 			lease.Replay = append(lease.Replay, &mac.Command{FileDigest: key.Digest, FileHome: key.Home})
 		}
@@ -188,6 +188,14 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.NotEqual(t, copied, selectAction(second, secondInput, changed))
 	require.EqualValues(t, 8, runs.Load())
 
+	containerSpec := spec
+	containerSpec.PrivateMachine = true
+	containerSpec.Action.FullWorkspace = true
+	containerSpec.Action.Root = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container"
+	containerOutput := selectAction(first, firstInput, containerSpec)
+	require.NotEqual(t, output, containerOutput)
+	require.Equal(t, containerOutput, selectAction(second, secondInput, containerSpec))
+
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
 	require.NoError(t, cache.Close(base))
@@ -198,7 +206,8 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	firstFile.Home = true
 	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
 	require.Equal(t, copied, selectAction(third, thirdInput, changed))
-	require.EqualValues(t, 8, runs.Load())
+	require.Equal(t, containerOutput, selectAction(third, thirdInput, containerSpec))
+	require.EqualValues(t, 9, runs.Load())
 }
 
 func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {

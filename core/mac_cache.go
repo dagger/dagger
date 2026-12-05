@@ -71,7 +71,7 @@ func resolveMacBaseIdentity(ctx context.Context, requirements *mac.Requirements)
 
 func macCacheIdentity(ctx context.Context, client mac.Client, requirements *mac.Requirements) string {
 	env, err := client.ResolveCache(ctx, requirements)
-	if err != nil || env.GetRevision() == "" {
+	if err != nil || env.GetRevision() == "" || requirements.GetPrivateMachine() && !env.GetPrivateMachine() {
 		return ""
 	}
 	return env.GetId()

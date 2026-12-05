@@ -25,8 +25,8 @@ func TestArtifactPreviewFlagsAreIndependent(t *testing.T) {
 
 func TestArtifactPreviewMacShells(t *testing.T) {
 	const input = `[
- {"Module":"app","Path":["app","machine"],"LocalPath":["machine"],"Type":"Mac","Items":[{"Keys":[]}]},
- {"Module":"app","Path":["app","workspace"],"LocalPath":["workspace"],"Type":"MacTenant","Items":[{"Keys":[]}]},
+ {"Module":"app","Path":["app","machine"],"LocalPath":["machine"],"Type":"MacContainer","Items":[{"Keys":[]}]},
+ {"Module":"app","Path":["app","workspace"],"LocalPath":["workspace"],"Type":"MacContainer","Items":[{"Keys":[]}]},
  {"Module":"app","Path":["app","check"],"LocalPath":["check"],"Type":"Check","Items":[{"Keys":[]}]}
  ]`
 	preview := func(selectors ...string) string {
@@ -38,12 +38,12 @@ func TestArtifactPreviewMacShells(t *testing.T) {
 		return strings.TrimSpace(links.String())
 	}
 	links := strings.Split(preview(), "\n")
-	require.ElementsMatch(t, []string{"dag+mac://app/machine", "dag+mac-tenant://app/workspace"}, links)
+	require.ElementsMatch(t, []string{"dag+mac-container://app/machine", "dag+mac-container://app/workspace"}, links)
 	for _, link := range links {
 		require.Equal(t, link, preview(link))
 	}
-	require.Equal(t, "dag+mac://app/machine", preview("--mac=app/machine"))
-	require.Equal(t, "dag+mac-tenant://app/workspace", preview("--mac-tenant=app/workspace"))
+	require.Equal(t, "dag+mac-container://app/machine", preview("--mac-container=app/machine"))
+	require.Equal(t, "dag+mac-container://app/workspace", preview("--mac-container=app/workspace"))
 }
 
 func TestArtifactPreviewCanonicalTable(t *testing.T) {

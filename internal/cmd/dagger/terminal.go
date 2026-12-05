@@ -97,7 +97,7 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 			}
 			finishArtifactPreparation(ctx, nil)
 			ctx = artifactExecutionContext(ctx)
-			if target.Type == "Mac" || target.Type == "MacTenant" {
+			if target.Type == "MacContainer" {
 				if execute || len(terminalCopies) != 0 || len(terminalInits) != 0 {
 					return fmt.Errorf("use an interactive terminal for Mac shell without --copy or --init")
 				}
@@ -217,10 +217,7 @@ func openMacArtifactTerminal(ctx context.Context, dag *dagger.Client, target she
 	}
 	// Query the new fields only for a Mac artifact. Container shells also
 	// work with servers from before the Mac API was introduced.
-	query := `query MacTerminal($id: ID!) { node(id: $id) { ... on Mac { terminal { id } } } }`
-	if target.Type == "MacTenant" {
-		query = `query MacTenantTerminal($id: ID!) { node(id: $id) { ... on MacTenant { terminal { id } } } }`
-	}
+	query := `query MacTerminal($id: ID!) { node(id: $id) { ... on MacContainer { terminal { id } } } }`
 	return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{})
 }
 

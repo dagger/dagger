@@ -830,8 +830,12 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return nil, errors.New("the registry auth provider does not serve credentials")
 	}
 	providers := newHostProviders(gitProvider, registryAuth)
+	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials)
+	if err != nil {
+		return nil, err
+	}
 	attachables := []SessionAttachable{
-		mac.NewProvider(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID).WithDesktopCredentials(c.Params.DesktopCredentials),
+		macProvider,
 		SocketProvider{EnableHostNetworkAccess: true, Providers: providers},
 		secretprovider.NewSecretProvider(),
 		registryProvider,

@@ -292,6 +292,18 @@ func WithWorkspaceOutputs(ctx context.Context, root string, outputs []string, ap
 	return apply(dest)
 }
 
+// ExtractFullWorkspace materializes all files in a validated workspace archive.
+// The destination must be a new, empty snapshot.
+func ExtractFullWorkspace(ctx context.Context, root, dest string) (rerr error) {
+	archive, size, err := openOutputArchive(filepath.Join(root, outputArchive))
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
+	_, _, err = readWorkspaceOutputs(ctx, archive, size, dest, []string{"."})
+	return err
+}
+
 func openOutputArchive(name string) (*os.File, int64, error) {
 	st, err := os.Lstat(name)
 	if err != nil {
@@ -318,6 +330,7 @@ func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 	entries := make(map[string]byte)
 	parents := make(map[string]bool)
 	var bytes int64
+	fullWorkspace := slices.Equal(outputs, []string{"."})
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -327,10 +340,19 @@ func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 			return 0, 0, err
 		}
 		name := strings.TrimSuffix(h.Name, "/")
-		if err := LocalPath(name, false); err != nil {
+		if fullWorkspace {
+			name = strings.TrimPrefix(name, "./")
+			if h.Typeflag == tar.TypeLink {
+				h.Linkname = strings.TrimPrefix(h.Linkname, "./")
+			}
+			if name == "." && h.Typeflag != tar.TypeDir {
+				return 0, 0, errors.New("the Mac workspace root must be a directory")
+			}
+		}
+		if err := LocalPath(name, fullWorkspace); err != nil {
 			return 0, 0, err
 		}
-		if !slices.ContainsFunc(outputs, func(decl string) bool { return name == decl || strings.HasPrefix(name, decl+"/") }) {
+		if !slices.ContainsFunc(outputs, func(decl string) bool { return decl == "." || name == decl || strings.HasPrefix(name, decl+"/") }) {
 			return 0, 0, fmt.Errorf("undeclared Mac output %q", name)
 		}
 		if _, ok := entries[name]; ok {
@@ -382,8 +404,10 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 		nativeName := filepath.FromSlash(name)
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := dst.Mkdir(nativeName, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
-				return err
+			if name != "." {
+				if err := dst.Mkdir(nativeName, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
+					return err
+				}
 			}
 			st, err := dst.Lstat(nativeName)
 			if err != nil {

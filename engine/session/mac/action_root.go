@@ -1,0 +1,51 @@
+package mac
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+const scopedRootRule = "/private/etc/sudoers.d/dagger-mac-action"
+
+func (m machine) allowsPrivateRoot() bool {
+	return m.AllowRoot || m.Provider == "cua" && m.managedDefault
+}
+
+func (m machine) usesScopedCuaRoot() bool {
+	return m.Provider == "cua" && m.privateAction && m.allowsPrivateRoot()
+}
+
+func (g *guest) configureActionRoot(ctx context.Context, root bool) error {
+	noRoot := "test ! -e " + quote(scopedRootRule) + " && test ! -L " + quote(scopedRootRule) +
+		" && ! /usr/bin/sudo -n -- /usr/bin/true >/dev/null 2>&1"
+	if _, err := g.runOnLease(ctx, noRoot, nil); err != nil {
+		return fmt.Errorf("verify the private Mac action does not inherit unrestricted passwordless sudo: %w", err)
+	}
+	if !root {
+		return nil
+	}
+	password, err := readBootstrapFile(g.cuaAllocation.keyDir, "password")
+	if err != nil {
+		return err
+	}
+	// The account stays in the admin group, with a random guest password.
+	// Authenticate as that account only over the provider's pinned SSH
+	// connection. Action processes never receive that password.
+	script := "set -eu\numask 077\nprintf '%s\\n' " +
+		quote(cuaGuestUser+" ALL=(ALL) NOPASSWD: ALL") + " > " + quote(scopedRootRule) +
+		"\n/bin/chmod 0440 " + quote(scopedRootRule) + "\n/usr/sbin/visudo -c >/dev/null"
+	cmd := argv([]string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script})
+	if _, err := g.runOnLease(ctx, cmd, strings.NewReader(password)); err != nil {
+		return fmt.Errorf("enable root for the private Mac action: %w", err)
+	}
+	return nil
+}
+
+func (g *guest) revokeActionRoot(ctx context.Context) error {
+	cmd := "set -eu\n/usr/bin/sudo -n -- /bin/rm -f " + quote(scopedRootRule) + "\n/usr/bin/sudo -K"
+	if _, err := g.runOnLease(ctx, cmd, nil); err != nil {
+		return fmt.Errorf("remove temporary private Mac root permission: %w", err)
+	}
+	return g.configureActionRoot(ctx, false)
+}
