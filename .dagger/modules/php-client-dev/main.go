@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"dagger/php-client-dev/internal/dagger"
 	enginedev "dagger/php-client-dev/internal/dagger/clients/engine-dev"
 	gitreleaser "dagger/php-client-dev/internal/dagger/clients/git-releaser"
+	phpsdk "dagger/php-client-dev/internal/dagger/clients/php-sdk"
 
 	"dagger.io/dagger/core"
 )
@@ -177,29 +180,36 @@ func (t *PhpClientDev) WithGeneratedClient() *PhpClientDev {
 	return t
 }
 
+// The packages a release publishes, built by dagger/php-sdk: dagger/, the SDK
+// library, and clients-core/, the core client generated from this workspace's API
+func (t PhpClientDev) Libraries(
+	// The version of the packages, without a leading "v"
+	version string,
+	// The version of the library that the core client requires, if not version
+	// +optional
+	requirement string,
+) *dagger.Directory {
+	return phpsdk.New().Libraries().Dist(version, enginedev.New(t.Ws).IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
+		Requirement: requirement,
+	})
+}
+
 // Test the publishing process
+// +cache="session"
 func (t PhpClientDev) ReleaseDryRun(
 	ctx context.Context,
-	// Source git repository to fake-release
-	// +defaultPath="/"
-	sourceRepo *dagger.GitRepository,
-	// Source git tag to fake-release
-	// +default="HEAD"
+	// Tag to fake-release: names the version and the destination tag. The
+	// content is the workspace's, which must be at that tag.
+	// +default="main"
 	sourceTag string,
-	// Target git remote to fake-release *to*
+	// Target git remote to fake-release the library *to*
 	// +default="https://github.com/dagger/dagger-php-sdk.git"
 	destRemote string,
+	// Target git remote to fake-release the core client *to*
+	// +default="https://github.com/dagger/dagger-php-clients-core.git"
+	clientsCoreDestRemote string,
 ) error {
-	return gitreleaser.New().DryRun(
-		ctx,
-		sourceRepo,
-		sourceTag,
-		destRemote,
-		gitreleaser.GitReleaserDryRunOpts{
-			DestTag:    t.VersionFromTag(sourceTag),
-			SourcePath: "sdk/php/",
-		},
-	)
+	return t.release(ctx, sourceTag, destRemote, clientsCoreDestRemote, nil, true)
 }
 
 // Get v1.2.3 from sdk/php/v1.2.3
@@ -209,31 +219,77 @@ func (t PhpClientDev) VersionFromTag(tag string) string {
 }
 
 // Publish the PHP SDK
+// +cache="session"
 func (t PhpClientDev) Release(
 	ctx context.Context,
 
-	// The source git repository to release
-	// +defaultPath="/"
-	sourceRepo *dagger.GitRepository,
-
-	// The source git tag to release
+	// Tag to release: names the version and the destination tag. The content
+	// is the workspace's, which must be at that tag.
 	sourceTag string,
 
 	// +optional
 	// +default="https://github.com/dagger/dagger-php-sdk.git"
 	dest string,
 	// +optional
+	// +default="https://github.com/dagger/dagger-php-clients-core.git"
+	clientsCoreDest string,
+	// +optional
 	githubToken *dagger.Secret,
 ) error {
-	return gitreleaser.New().Release(
-		ctx,
-		sourceRepo,
-		sourceTag,
-		dest,
-		gitreleaser.GitReleaserReleaseOpts{
-			DestTag:     t.VersionFromTag(sourceTag),
-			SourcePath:  "sdk/php/",
-			GitHubToken: githubToken,
-		},
-	)
+	return t.release(ctx, sourceTag, dest, clientsCoreDest, githubToken, false)
+}
+
+func (t PhpClientDev) release(
+	ctx context.Context,
+	sourceTag, dest, clientsCoreDest string,
+	githubToken *dagger.Secret,
+	dryRun bool,
+) error {
+	tag := t.VersionFromTag(sourceTag)
+	version, requirement := strings.TrimPrefix(tag, "v"), ""
+	if tag == "main" {
+		contents, err := t.Source().File("src/Connection/version.php").Contents(ctx)
+		if err != nil {
+			return err
+		}
+		match := regexp.MustCompile(`return '(.+)';`).FindStringSubmatch(contents)
+		if match == nil {
+			return fmt.Errorf("no version in src/Connection/version.php")
+		}
+		version, requirement = match[1], "dev-main"
+	}
+	libraries := t.Libraries(version, requirement)
+	if dryRun {
+		if err := phpsdk.New().Libraries().Check(ctx, libraries); err != nil {
+			return err
+		}
+	}
+
+	// The library goes first: the core client requires it.
+	for _, pkg := range []struct{ name, dest string }{
+		{"dagger", dest},
+		{"clients-core", clientsCoreDest},
+	} {
+		err := gitreleaser.New().ReleaseTree(
+			ctx,
+			libraries.Directory(pkg.name),
+			pkg.dest,
+			tag,
+			fmt.Sprintf("dagger/%s %s", pkg.name, tag),
+			gitreleaser.GitReleaserReleaseTreeOpts{
+				GitHubToken: githubToken,
+				DryRun:      dryRun,
+			},
+		)
+		// Without credentials, GitHub answers this for a repository that does
+		// not exist, or is private. Drop this once dagger-php-clients-core exists.
+		var execErr *dagger.ExecError
+		if dryRun && pkg.name == "clients-core" && errors.As(err, &execErr) && strings.Contains(execErr.Stderr, "could not read Username") {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("dagger/%s: %w", pkg.name, err)
+		}
+	}
+	return nil
 }

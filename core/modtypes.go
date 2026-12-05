@@ -24,12 +24,17 @@ type CollectedContent struct {
 	// to store intermediate values.
 	hasher *hashutil.Hasher
 
+	// moduleDigests are the implementation identities of the modules whose
+	// object types were collected, so that each is scoped once.
+	moduleDigests map[*Module]digest.Digest
+
 	digest digest.Digest
 }
 
 func NewCollectedContent() *CollectedContent {
 	return &CollectedContent{
-		hasher: hashutil.NewHasher(),
+		hasher:        hashutil.NewHasher(),
+		moduleDigests: map[*Module]digest.Digest{},
 	}
 }
 
@@ -40,6 +45,27 @@ func (content *CollectedContent) Digest() digest.Digest {
 	}
 	content.digest = digest.Digest(content.hasher.DigestAndClose())
 	return content.digest
+}
+
+// CollectObjectType hashes which type an object is of, which its fields don't
+// say: a module installed under two names names its types twice, and types of
+// two modules can share a name. The cache takes results with one content digest
+// for each other, so both the name and the module's implementation count.
+func (content *CollectedContent) CollectObjectType(ctx context.Context, mod dagql.ObjectResult[*Module], typeName string) error {
+	dgst, ok := content.moduleDigests[mod.Self()]
+	if !ok {
+		scoped, err := ImplementationScopedModule(ctx, mod)
+		if err != nil {
+			return fmt.Errorf("collect object type %q: %w", typeName, err)
+		}
+		dgst, err = scoped.ContentPreferredDigest(ctx)
+		if err != nil {
+			return fmt.Errorf("collect object type %q: module digest: %w", typeName, err)
+		}
+		content.moduleDigests[mod.Self()] = dgst
+	}
+	content.hasher.WithString(typeName).WithString(dgst.String()).WithDelim()
+	return nil
 }
 
 // CollectID collects an ID, indicating whether it came from an unknown field.

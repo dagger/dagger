@@ -1,0 +1,6 @@
+kind: Added
+body: 'The Ruby SDK is published to RubyGems with each release, as `dagger-sdk` and `dagger-clients-core`.'
+time: 2026-12-03T22:00:00Z
+custom:
+  Author: eunomie
+  PR: "15331"

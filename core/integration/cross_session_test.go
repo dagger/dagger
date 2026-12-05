@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -32,6 +33,104 @@ import (
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 )
+
+// The cache takes results with equal content for one another, so it must not
+// compare objects by their fields alone. They may be of two types, as when one
+// module is installed under two names, or of the same-named types of two
+// modules, and behave differently.
+func (ModuleSuite) TestCrossSessionObjectIdentity(ctx context.Context, t *testctx.T) {
+	config := func(name string, deps ...string) string {
+		out := fmt.Sprintf("name = %q\nengineVersion = \"v1.0.0-beta.30\"\n\n[runtime]\n  source = \"dang\"\n", name)
+		for i := 0; i < len(deps); i += 2 {
+			out += fmt.Sprintf("\n[[dependencies]]\n  name = %q\n  source = %q\n", deps[i], deps[i+1])
+		}
+		return out
+	}
+	// The objects hold the same content in both modules.
+	dep := func(hello string) string {
+		return fmt.Sprintf(`type Dep {
+  source: Directory!
+  new(ws: Workspace!) {
+    self.source = ws.directory("/", include: ["data.txt"])
+    self
+  }
+  hello: String! { %q }
+  with(dir: Directory!): Directory! { dir.withDirectory("dep", source) }
+}
+`, hello)
+	}
+	user := `interface Duck {
+  hello: String!
+}
+
+type User {
+  greet(duck: Duck!): String! { duck.hello }
+}
+`
+
+	t.Run("one module under two names", func(ctx context.Context, t *testctx.T) {
+		// Both modules run in one session, as checks do.
+		c := connect(ctx, t)
+		base := goGitBase(t, c).
+			WithNewFile("dagger.toml", "[modules.one]\nsource = \"one\"\n\n[modules.two]\nsource = \"two\"\n").
+			WithNewFile("data.txt", rand.Text()).
+			WithNewFile("dep/dagger-module.toml", config("dep")).
+			WithNewFile("dep/main.dang", dep("hello"))
+		for _, name := range []string{"one", "two"} {
+			typ := strings.ToUpper(name[:1]) + name[1:]
+			base = base.
+				WithNewFile(name+"/dagger-module.toml", config(name, "dep-"+name, "../dep")).
+				WithNewFile(name+"/main.dang", fmt.Sprintf(`type %s {
+  let ws: Workspace!
+  new(ws: Workspace!) {
+    self.ws = ws
+    self
+  }
+  run: Void @check {
+    dep%s(ws: self.ws).with(directory.withNewFile("x", %q)).sync
+    null
+  }
+}
+`, typ, typ, name))
+		}
+		out, err := base.With(daggerExec("check", "--progress=report")).CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Regexp(t, `one/run.*OK`, out)
+		require.Regexp(t, `two/run.*OK`, out)
+	})
+
+	t.Run("two modules under one name", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		base := goGitBase(t, c).
+			WithNewFile("data.txt", rand.Text()).
+			WithNewFile("user/dagger-module.toml", config("user")).
+			WithNewFile("user/main.dang", user)
+		for _, name := range []string{"one", "two"} {
+			typ := strings.ToUpper(name[:1]) + name[1:]
+			base = base.
+				WithNewFile("dep-"+name+"/dagger-module.toml", config("dep")).
+				WithNewFile("dep-"+name+"/main.dang", dep(name)).
+				WithNewFile(name+"/dagger-module.toml", config(name, "dep", "../dep-"+name, "user", "../user")).
+				WithNewFile(name+"/main.dang", fmt.Sprintf(`type %s {
+  let ws: Workspace!
+  new(ws: Workspace!) {
+    self.ws = ws
+    self
+  }
+  run: String! { user.greet(duck: dep(ws: self.ws)) }
+}
+`, typ))
+		}
+		for _, name := range []string{"one", "two"} {
+			out, err := base.
+				WithEnvVariable("CACHEBUSTER", rand.Text()).
+				With(daggerCallAt("./"+name, "run")).
+				Stdout(ctx)
+			require.NoError(t, err, name)
+			require.Equal(t, name, strings.TrimSpace(out))
+		}
+	})
+}
 
 // TODO: add more tests for longer chains of cache hits that then diverge (i.e. constructor + some function cache hit, then diverge)
 func (ModuleSuite) TestCrossSessionFunctionCaching(ctx context.Context, t *testctx.T) {

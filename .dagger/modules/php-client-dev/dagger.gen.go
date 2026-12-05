@@ -131,6 +131,27 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*PhpClientDev).DevContainer(&parent, runInstall), nil
+		case "Libraries":
+			var parent PhpClientDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var version string
+			if inputArgs["version"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
+				}
+			}
+			var requirement string
+			if inputArgs["requirement"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["requirement"]), &requirement)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg requirement", err))
+				}
+			}
+			return (*PhpClientDev).Libraries(&parent, version, requirement), nil
 		case "PhpCodeSniffer":
 			var parent PhpClientDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -151,13 +172,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var sourceRepo *core.GitRepository
-			if inputArgs["sourceRepo"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["sourceRepo"]), &sourceRepo)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg sourceRepo", err))
-				}
-			}
 			var sourceTag string
 			if inputArgs["sourceTag"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["sourceTag"]), &sourceTag)
@@ -172,6 +186,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dest", err))
 				}
 			}
+			var clientsCoreDest string
+			if inputArgs["clientsCoreDest"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["clientsCoreDest"]), &clientsCoreDest)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientsCoreDest", err))
+				}
+			}
 			var githubToken *core.Secret
 			if inputArgs["githubToken"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["githubToken"]), &githubToken)
@@ -179,19 +200,12 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg githubToken", err))
 				}
 			}
-			return nil, (*PhpClientDev).Release(&parent, ctx, sourceRepo, sourceTag, dest, githubToken)
+			return nil, (*PhpClientDev).Release(&parent, ctx, sourceTag, dest, clientsCoreDest, githubToken)
 		case "ReleaseDryRun":
 			var parent PhpClientDev
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var sourceRepo *core.GitRepository
-			if inputArgs["sourceRepo"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["sourceRepo"]), &sourceRepo)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg sourceRepo", err))
-				}
 			}
 			var sourceTag string
 			if inputArgs["sourceTag"] != nil {
@@ -207,7 +221,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg destRemote", err))
 				}
 			}
-			return nil, (*PhpClientDev).ReleaseDryRun(&parent, ctx, sourceRepo, sourceTag, destRemote)
+			var clientsCoreDestRemote string
+			if inputArgs["clientsCoreDestRemote"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["clientsCoreDestRemote"]), &clientsCoreDestRemote)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientsCoreDestRemote", err))
+				}
+			}
+			return nil, (*PhpClientDev).ReleaseDryRun(&parent, ctx, sourceTag, destRemote, clientsCoreDestRemote)
 		case "Source":
 			var parent PhpClientDev
 			err = json.Unmarshal(parentJSON, &parent)

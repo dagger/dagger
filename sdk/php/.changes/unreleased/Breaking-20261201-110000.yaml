@@ -1,0 +1,17 @@
+kind: Breaking
+body: |
+  `dagger/dagger` no longer bundles the generated API.
+
+  With `dagger/dagger` alone, `Dagger::connect()` fails with "Missing code generated dagger client". Install `dagger/clients-core`, which requires `dagger/dagger` at the same version. For a prerelease, name both packages, because Composer reads stability flags from the root project only:
+
+  ```sh
+  composer require dagger/dagger:^1.0@beta dagger/clients-core:^1.0@beta
+  ```
+
+  PHP namespaces do not change. These classes are removed: the `*Id` classes other than `Id` and `Client\AbstractId`, `AgentGroup`, `ChangesetDiffStatEntry`, `ChangesetDiffStatKind`, `CurrentModuleAsSDK`, `CurrentModuleAsSDKClient`, `CurrentModuleAsSDKModule`, `PhpSdk`, `TerminalCopy`, `Command\EntrypointCommand`, `Service\DecodesValue` and `Service\FindsSrcDirectory`, and so are the `Client` methods of the built-in runtime module, `with`, `sourceDir`, `codegen`, `codegenBase` and `moduleRuntime`.
+
+  `dagger/dagger` is now built by dagger/php-sdk and no longer ships `runtime/`, `scripts/` and `tests/`.
+time: 2026-12-01T11:00:00Z
+custom:
+  Author: eunomie
+  PR: "15315"

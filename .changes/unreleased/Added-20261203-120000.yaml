@@ -1,0 +1,6 @@
+kind: Added
+body: 'The Java SDK is published to Maven Central with each release, as `io.dagger:dagger-java-sdk` and `io.dagger:dagger-clients-core`.'
+time: 2026-12-03T12:00:00Z
+custom:
+  Author: eunomie
+  PR: "15327"

@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
+type Directory = core.Directory
 type File = core.File
 type GitRefTreeOpts = core.GitRefTreeOpts
 type GitRepository = core.GitRepository

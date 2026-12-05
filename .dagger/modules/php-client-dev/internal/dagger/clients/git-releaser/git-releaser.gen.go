@@ -9,16 +9,17 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
-type GitReleaser struct { // git-releaser (../../main.go:15:6)
+type GitReleaser struct { // git-releaser (../../main.go:16:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
 	// field again.
 	refetchID bool
 
-	dryRun  *Void
-	id      *ID
-	release *Void
+	dryRun      *Void
+	id          *ID
+	release     *Void
+	releaseTree *Void
 }
 
 func (r *GitReleaser) WithGraphQLQuery(q *querybuilder.Selection) *GitReleaser {
@@ -32,16 +33,16 @@ func (r *GitReleaser) WithGraphQLQuery(q *querybuilder.Selection) *GitReleaser {
 
 // GitReleaserDryRunOpts contains options for GitReleaser.DryRun
 type GitReleaserDryRunOpts struct {
-	DestTag string // git-releaser (../../main.go:37:2)
+	DestTag string // git-releaser (../../main.go:38:2)
 
-	SourcePath string // git-releaser (../../main.go:38:2)
+	SourcePath string // git-releaser (../../main.go:39:2)
 
-	Callback *File // git-releaser (../../main.go:39:2)
+	Callback *File // git-releaser (../../main.go:40:2)
 }
 
 // Execute a dry-run release,
 // to verify that a release is possible without actually completing it
-func (r *GitReleaser) DryRun(ctx context.Context, sourceRepo *GitRepository, sourceTag string, destRemote string, opts ...GitReleaserDryRunOpts) error { // git-releaser (../../main.go:31:1)
+func (r *GitReleaser) DryRun(ctx context.Context, sourceRepo *GitRepository, sourceTag string, destRemote string, opts ...GitReleaserDryRunOpts) error { // git-releaser (../../main.go:32:1)
 	assertNotNil("sourceRepo", sourceRepo)
 	if r.dryRun != nil {
 		return nil
@@ -128,28 +129,28 @@ type GitReleaserReleaseOpts struct {
 	//
 	// Remote tag to release to
 	//
-	DestTag string // git-releaser (../../main.go:65:2)
+	DestTag string // git-releaser (../../main.go:66:2)
 	//
 	// Optionally publish only a subdirectory
 	//
-	SourcePath string // git-releaser (../../main.go:67:2)
+	SourcePath string // git-releaser (../../main.go:68:2)
 	//
 	// Python script executed by git-filter-repo
 	// See https://github.com/newren/git-filter-repo/blob/main/Documentation/converting-from-filter-branch.md#cheat-sheet-additional-conversion-examples
 	//
-	Callback *File // git-releaser (../../main.go:70:2)
+	Callback *File // git-releaser (../../main.go:71:2)
 	//
 	// Github authentication token
 	//
-	GitHubToken *Secret // git-releaser (../../main.go:72:2)
+	GitHubToken *Secret // git-releaser (../../main.go:73:2)
 	//
 	// Execute a dry run without actually releasing
 	//
-	DryRun bool // git-releaser (../../main.go:74:2)
+	DryRun bool // git-releaser (../../main.go:75:2)
 }
 
 // Execute a source release from a git repository
-func (r *GitReleaser) Release(ctx context.Context, sourceRepo *GitRepository, sourceTag string, destRemote string, opts ...GitReleaserReleaseOpts) error { // git-releaser (../../main.go:56:1)
+func (r *GitReleaser) Release(ctx context.Context, sourceRepo *GitRepository, sourceTag string, destRemote string, opts ...GitReleaserReleaseOpts) error { // git-releaser (../../main.go:57:1)
 	assertNotNil("sourceRepo", sourceRepo)
 	if r.release != nil {
 		return nil
@@ -184,6 +185,44 @@ func (r *GitReleaser) Release(ctx context.Context, sourceRepo *GitRepository, so
 	return q.Execute(ctx)
 }
 
+// GitReleaserReleaseTreeOpts contains options for GitReleaser.ReleaseTree
+type GitReleaserReleaseTreeOpts struct {
+	//
+	// Github authentication token
+	//
+	GitHubToken *Secret // git-releaser (../../main.go:192:2)
+	//
+	// Execute a dry run without actually releasing
+	//
+	DryRun bool // git-releaser (../../main.go:194:2)
+}
+
+// Publish a directory as the whole content of a git repository, whose history
+// and tags are never rewritten
+func (r *GitReleaser) ReleaseTree(ctx context.Context, tree *Directory, destRemote string, destTag string, message string, opts ...GitReleaserReleaseTreeOpts) error { // git-releaser (../../main.go:181:1)
+	assertNotNil("tree", tree)
+	if r.releaseTree != nil {
+		return nil
+	}
+	q := r.query.Select("releaseTree")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `githubToken` optional argument
+		if !querybuilder.IsZeroValue(opts[i].GitHubToken) {
+			q = q.Arg("githubToken", opts[i].GitHubToken)
+		}
+		// `dryRun` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DryRun) {
+			q = q.Arg("dryRun", opts[i].DryRun)
+		}
+	}
+	q = q.Arg("tree", tree)
+	q = q.Arg("destRemote", destRemote)
+	q = q.Arg("destTag", destTag)
+	q = q.Arg("message", message)
+
+	return q.Execute(ctx)
+}
+
 // AsNode returns this GitReleaser as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *GitReleaser) AsNode() Node {
@@ -194,10 +233,10 @@ func (r *GitReleaser) AsNode() Node {
 type GitReleaserOpts struct {
 
 	// Default: "3.22.1"
-	AlpineVersion string // git-releaser (../../main.go:22:2)
+	AlpineVersion string // git-releaser (../../main.go:23:2)
 }
 
-func (r *Query) GitReleaser(opts ...GitReleaserOpts) *GitReleaser { // git-releaser (../../main.go:19:1)
+func (r *Query) GitReleaser(opts ...GitReleaserOpts) *GitReleaser { // git-releaser (../../main.go:20:1)
 	q := r.query.Select("gitReleaser")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `alpineVersion` optional argument

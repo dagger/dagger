@@ -490,6 +490,69 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg phpSdkDestRemote", err))
 				}
 			}
+			var phpClientsCoreDestRemote string
+			if inputArgs["phpClientsCoreDestRemote"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["phpClientsCoreDestRemote"]), &phpClientsCoreDestRemote)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg phpClientsCoreDestRemote", err))
+				}
+			}
+			var mavenCentralToken *core.Secret
+			if inputArgs["mavenCentralToken"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenCentralToken"]), &mavenCentralToken)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenCentralToken", err))
+				}
+			}
+			var mavenSigningKey *core.Secret
+			if inputArgs["mavenSigningKey"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenSigningKey"]), &mavenSigningKey)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenSigningKey", err))
+				}
+			}
+			var mavenSigningPassphrase *core.Secret
+			if inputArgs["mavenSigningPassphrase"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenSigningPassphrase"]), &mavenSigningPassphrase)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenSigningPassphrase", err))
+				}
+			}
+			var mavenCentralUrl string
+			if inputArgs["mavenCentralURL"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenCentralURL"]), &mavenCentralUrl)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenCentralURL", err))
+				}
+			}
+			var mavenRepositoryUrl string
+			if inputArgs["mavenRepositoryURL"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenRepositoryURL"]), &mavenRepositoryUrl)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenRepositoryURL", err))
+				}
+			}
+			var mavenSnapshotsUrl string
+			if inputArgs["mavenSnapshotsURL"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["mavenSnapshotsURL"]), &mavenSnapshotsUrl)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg mavenSnapshotsURL", err))
+				}
+			}
+			var rubygemsApikey *core.Secret
+			if inputArgs["rubygemsAPIKey"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["rubygemsAPIKey"]), &rubygemsApikey)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg rubygemsAPIKey", err))
+				}
+			}
+			var rubygemsUrl string
+			if inputArgs["rubygemsURL"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["rubygemsURL"]), &rubygemsUrl)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg rubygemsURL", err))
+				}
+			}
 			var awsAccessKeyId *core.Secret
 			if inputArgs["awsAccessKeyID"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["awsAccessKeyID"]), &awsAccessKeyId)
@@ -553,7 +616,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg discordWebhook", err))
 				}
 			}
-			return (*Release).Publish(&parent, ctx, tag, commit, dryRun, registryImage, registryUsername, registryPassword, githubToken, githubOrgName, githubHost, githubCaCert, netlifyToken, netlifyApiurl, pypiToken, pypiClientsCoreToken, pypiRepo, pypiUrl, npmToken, npmRegistryUrl, hexApikey, hexApiurl, cargoRegistryToken, cargoRegistryIndex, goSdkDestRemote, phpSdkDestRemote, awsAccessKeyId, awsSecretAccessKey, awsRegion, awsBucket, awsCloudfrontDistribution, awsEndpointUrl, artefactsFqdn, helmRegistry, discordWebhook)
+			return (*Release).Publish(&parent, ctx, tag, commit, dryRun, registryImage, registryUsername, registryPassword, githubToken, githubOrgName, githubHost, githubCaCert, netlifyToken, netlifyApiurl, pypiToken, pypiClientsCoreToken, pypiRepo, pypiUrl, npmToken, npmRegistryUrl, hexApikey, hexApiurl, cargoRegistryToken, cargoRegistryIndex, goSdkDestRemote, phpSdkDestRemote, phpClientsCoreDestRemote, mavenCentralToken, mavenSigningKey, mavenSigningPassphrase, mavenCentralUrl, mavenRepositoryUrl, mavenSnapshotsUrl, rubygemsApikey, rubygemsUrl, awsAccessKeyId, awsSecretAccessKey, awsRegion, awsBucket, awsCloudfrontDistribution, awsEndpointUrl, artefactsFqdn, helmRegistry, discordWebhook)
 		case "PublishWithMockEndpoints":
 			var parent Release
 			err = json.Unmarshal(parentJSON, &parent)

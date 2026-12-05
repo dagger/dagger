@@ -54,6 +54,11 @@ type publishCheckEnv struct {
 	goSDKDestRemote  string
 	phpSDKDestRemote string
 
+	phpClientsCoreDestRemote string
+
+	mavenSigningKey *dagger.Secret
+	mavenKeys       *dagger.Container
+
 	registrySvc *dagger.Service
 	motoSvc     *dagger.Service
 	verdaccio   *dagger.Service
@@ -145,10 +150,16 @@ func (r *Release) PublishWithMockEndpoints(
 	if err := requireContains(initialOut, "- [x] 🐘 PHP SDK", "initial main publish should publish the PHP SDK"); err != nil {
 		return err
 	}
+	if err := requireContains(initialOut, "- [x] ☕ Java SDK", "initial main publish should publish the Java SDK snapshot"); err != nil {
+		return err
+	}
 	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
 		return err
 	}
 	if err := env.assertInitialCLIReleaseOutputs(ctx); err != nil {
+		return err
+	}
+	if err := env.assertMavenSnapshots(ctx); err != nil {
 		return err
 	}
 
@@ -179,6 +190,8 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		{"- [x] 🧪 Elixir SDK", "release publish should publish the Elixir SDK"},
 		{"- [x] ⚙️ Rust SDK", "release publish should publish the Rust SDK"},
 		{"- [x] 🐘 PHP SDK", "release publish should publish the PHP SDK"},
+		{"- [x] ☕ Java SDK", "release publish should publish the Java SDK"},
+		{"- [x] 💎 Ruby SDK", "release publish should publish the Ruby SDK"},
 		{"- [x] ☸️ Helm Chart", "release publish should publish the Helm chart"},
 	}
 	if !isPrerelease {
@@ -234,6 +247,9 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := env.assertPackageRegistryRequests(ctx, isPrerelease); err != nil {
 		return err
 	}
+	if err := env.assertMavenCentralBundle(ctx); err != nil {
+		return err
+	}
 	if err := env.assertNpmVersion(ctx, isPrerelease); err != nil {
 		return err
 	}
@@ -241,6 +257,11 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		return err
 	}
 	if err := env.assertSDKTags(ctx); err != nil {
+		return err
+	}
+
+	phpRefs, err := env.phpRefs(ctx)
+	if err != nil {
 		return err
 	}
 
@@ -255,7 +276,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := requireNotContains(rerunOut, "Error while publishing", "rerunning a release should complete"); err != nil {
 		return err
 	}
-	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK"} {
+	for _, sdk := range []string{"🐍 Python SDK", "⬢ TypeScript SDK", "🧪 Elixir SDK", "⚙️ Rust SDK", "☕ Java SDK", "💎 Ruby SDK"} {
 		if err := requireContains(rerunOut, "- [x] "+sdk+" (already published", "rerunning a release should find the "+sdk+" already published"); err != nil {
 			return err
 		}
@@ -263,7 +284,21 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	if err := env.assertNoRegistryUploadsSince(ctx, rerunStart); err != nil {
 		return err
 	}
+	rerunPHPRefs, err := env.phpRefs(ctx)
+	if err != nil {
+		return err
+	}
+	if rerunPHPRefs != phpRefs {
+		return fmt.Errorf("rerunning a release should push nothing to the PHP repositories:\nbefore:\n%s\nafter:\n%s", phpRefs, rerunPHPRefs)
+	}
 	return nil
+}
+
+func (env *publishCheckEnv) phpRefs(ctx context.Context) (string, error) {
+	return env.gitStdout(ctx, `
+git ls-remote "$PHP_SDK_DEST_REMOTE"
+git ls-remote "$PHP_CLIENTS_CORE_DEST_REMOTE"
+`)
 }
 
 // assertNoRegistryUploadsSince checks that no package registry upload was
@@ -277,6 +312,7 @@ func (env *publishCheckEnv) assertNoRegistryUploadsSince(ctx context.Context, si
 		"pypi_publish": true, "pypi_publish_identical": true, "pypi_publish_conflict": true,
 		"hex_publish": true, "hex_publish_duplicate": true, "hex_docs_publish": true,
 		"cargo_publish": true, "cargo_publish_duplicate": true,
+		"central_upload": true, "gem_push": true,
 	}
 	for _, line := range strings.Split(events, "\n") {
 		if strings.TrimSpace(line) == "" {
@@ -378,13 +414,23 @@ git commit -m "initial release source"
 
 mkdir -p /root/srv
 git clone --no-local --bare . /root/srv/repo
-for repo in repo go-sdk.git php-sdk.git; do
+for repo in repo go-sdk.git php-sdk.git php-clients-core.git; do
 	if [ "$repo" != "repo" ]; then
 		git init --bare "/root/srv/$repo"
 	fi
 	git -C "/root/srv/$repo" config http.receivepack true
 	git -C "/root/srv/$repo" update-server-info
 done
+
+git clone /root/srv/php-sdk.git /root/php-sdk
+cd /root/php-sdk
+for dir in runtime scripts tests; do
+	mkdir "$dir"
+	touch "$dir/file"
+done
+git add -A
+git commit -m "earlier PHP SDK"
+git push origin HEAD:main
 `).
 		WithExec([]string{"sh", "/root/create-release-repo.sh"})
 
@@ -395,6 +441,7 @@ done
 	env.repoURL += "/repo"
 	env.goSDKDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/go-sdk.git"
 	env.phpSDKDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/php-sdk.git"
+	env.phpClientsCoreDestRemote = strings.TrimSuffix(env.repoURL, "/repo") + "/php-clients-core.git"
 	env.gitHost, err = serviceHost(env.repoURL)
 	if err != nil {
 		return nil, err
@@ -435,6 +482,22 @@ git rev-parse HEAD
 		WithNewFile("/verdaccio/conf/config.yaml", verdaccioConfig).
 		WithExposedPort(4873, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+
+	keys := core.NewContainer().
+		From("python:3.12-alpine").
+		WithExec([]string{"apk", "add", "--no-cache", "gnupg"}).
+		WithExec([]string{"sh", "-ec", `
+export GNUPGHOME="$(mktemp -d)"
+gpg --batch --pinentry-mode loopback --passphrase publish-check --quick-gen-key "Publish Check <publish-check@dagger.invalid>" ed25519 sign never
+gpg --batch --pinentry-mode loopback --passphrase publish-check --armor --export-secret-keys > /secret.asc
+gpg --armor --export > /public.asc
+`})
+	secretKey, err := keys.File("/secret.asc").Contents(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("make the Maven signing key: %w", err)
+	}
+	env.mavenSigningKey = core.SetSecret("maven-signing-key-"+randomID(), secretKey)
+	env.mavenKeys = keys
 
 	env.certs = newReleaseCheckCerts("ca")
 	githubCert, githubKey := env.certs.newServerCerts("github.test")
@@ -616,6 +679,15 @@ func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagge
   --artefacts-fqdn "mock:8080" \
   --go-sdk-dest-remote "$GO_SDK_DEST_REMOTE" \
   --php-sdk-dest-remote "$PHP_SDK_DEST_REMOTE" \
+  --php-clients-core-dest-remote "$PHP_CLIENTS_CORE_DEST_REMOTE" \
+  --maven-central-token=env://FAKE_MAVEN_CENTRAL_TOKEN \
+  --maven-signing-key=env://MAVEN_SIGNING_KEY \
+  --maven-signing-passphrase=env://MAVEN_SIGNING_PASSPHRASE \
+  --maven-central-url "http://mock:8080/central" \
+  --maven-repository-url "http://mock:8080/maven2" \
+  --maven-snapshots-url "http://mock:8080/maven-snapshots/" \
+  --rubygems-api-key=env://FAKE_RUBYGEMS_API_KEY \
+  --rubygems-url "http://mock:8080/rubygems" \
   --helm-registry "registry:5000/dagger" \
   markdown > /tmp/publish.log 2>&1
 status=$?
@@ -632,6 +704,10 @@ exit "$status"
 		WithSecretVariable("FAKE_NPM_TOKEN", core.SetSecret("fake-npm-token-"+randomID(), "fake-npm-token"+tokenSuffix)).
 		WithSecretVariable("FAKE_HEX_API_KEY", core.SetSecret("fake-hex-api-key-"+randomID(), "fake-hex-api-key"+tokenSuffix)).
 		WithSecretVariable("FAKE_CARGO_REGISTRY_TOKEN", core.SetSecret("fake-cargo-token-"+randomID(), "fake-cargo-token"+tokenSuffix)).
+		WithSecretVariable("FAKE_MAVEN_CENTRAL_TOKEN", core.SetSecret("fake-maven-central-token-"+randomID(), "fake-central-user:fake-central-pass"+tokenSuffix)).
+		WithSecretVariable("MAVEN_SIGNING_KEY", env.mavenSigningKey).
+		WithSecretVariable("FAKE_RUBYGEMS_API_KEY", core.SetSecret("fake-rubygems-api-key-"+randomID(), "fake-rubygems-api-key"+tokenSuffix)).
+		WithSecretVariable("MAVEN_SIGNING_PASSPHRASE", core.SetSecret("maven-signing-passphrase-"+randomID(), "publish-check")).
 		WithSecretVariable("AWS_ACCESS_KEY_ID", core.SetSecret("fake-aws-access-key-"+randomID(), "test"+tokenSuffix)).
 		WithSecretVariable("AWS_SECRET_ACCESS_KEY", core.SetSecret("fake-aws-secret-key-"+randomID(), "test"+tokenSuffix)).
 		WithEnvVariable("MODULE_REF", env.moduleRef).
@@ -641,6 +717,7 @@ exit "$status"
 		WithEnvVariable("AWS_CLOUDFRONT_DISTRIBUTION", env.awsCloudfrontDistribution).
 		WithEnvVariable("GO_SDK_DEST_REMOTE", env.goSDKDestRemote).
 		WithEnvVariable("PHP_SDK_DEST_REMOTE", env.phpSDKDestRemote).
+		WithEnvVariable("PHP_CLIENTS_CORE_DEST_REMOTE", env.phpClientsCoreDestRemote).
 		WithEnvVariable("PUBLISH_RUN_CACHE_BUSTER", randomID()).
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
@@ -660,6 +737,7 @@ func (env *publishCheckEnv) gitStdout(ctx context.Context, script string) (strin
 		WithEnvVariable("RELEASE_COMMIT", env.commit).
 		WithEnvVariable("GO_SDK_DEST_REMOTE", env.goSDKDestRemote).
 		WithEnvVariable("PHP_SDK_DEST_REMOTE", env.phpSDKDestRemote).
+		WithEnvVariable("PHP_CLIENTS_CORE_DEST_REMOTE", env.phpClientsCoreDestRemote).
 		WithEnvVariable("GIT_CACHE_BUSTER", randomID()).
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
@@ -1800,10 +1878,99 @@ need(cargo[0].get("crate_version") == version, f"Cargo crate version mismatch: {
 need(cargo[0].get("deps_count", 0) > 0, "Cargo publish metadata should include dependencies")
 need("fake-cargo-token" in cargo[0].get("auth_header", ""), f"Cargo publish missing registry token auth: {cargo[0].get('auth_header')!r}")
 need(any(e.get("kind") == "cargo_config" for e in events), "Cargo should fetch registry config")
+
+gem_version = version.replace("-", ".")
+gems = [e for e in events if e.get("kind") == "gem_push"]
+pushed = [(e.get("gem_name"), e.get("gem_version")) for e in gems]
+need(pushed == [("dagger-sdk", gem_version), ("dagger-clients-core", gem_version)], f"expected dagger-sdk then dagger-clients-core pushed to RubyGems at {gem_version}, got {pushed}")
+for event in gems:
+    need(event.get("auth_header", "").startswith("fake-rubygems-api-key"), f"RubyGems push of {event.get('gem_name')} missing its API key")
 `}).
 		Stdout(ctx)
 	if err != nil {
 		return fmt.Errorf("check package registry requests: %w", err)
+	}
+	return nil
+}
+
+func (env *publishCheckEnv) assertMavenCentralBundle(ctx context.Context) error {
+	_, err := env.mavenKeys.
+		WithMountedCache("/records", env.mockRecords).
+		WithEnvVariable("VERSION", env.releaseVersion).
+		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
+		WithExec([]string{"python3", "-c", `
+import json, os, subprocess, zipfile
+
+def need(condition, msg):
+    if not condition:
+        raise SystemExit(msg)
+
+version = os.environ["VERSION"]
+files = [
+    f"io/dagger/{artifact}/{version}/{artifact}-{version}{suffix}"
+    for artifact in ("dagger-clients-core", "dagger-java-sdk")
+    for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
+]
+events = [json.loads(line) for line in open("/records/events.jsonl", encoding="utf-8") if line.strip()]
+uploads = [e for e in events if e.get("kind") == "central_upload"]
+need(len(uploads) == 1, f"expected one Central Portal upload, got {len(uploads)}")
+need("publishingType=AUTOMATIC" in uploads[0]["path"], f"the bundle should publish once it validates: {uploads[0]['path']}")
+bundle = zipfile.ZipFile("/records/" + uploads[0]["bundle"])
+names = sorted(n for n in bundle.namelist() if not n.endswith("/"))
+want = sorted(f + ext for f in files for ext in ("", ".asc", ".md5", ".sha1"))
+need(names == want, f"the bundle holds {names}, expected {want}")
+subprocess.run(["gpg", "--batch", "--import", "/public.asc"], check=True)
+for name in files:
+    open("/tmp/file", "wb").write(bundle.read(name))
+    open("/tmp/file.asc", "wb").write(bundle.read(name + ".asc"))
+    subprocess.run(["gpg", "--batch", "--verify", "/tmp/file.asc", "/tmp/file"], check=True)
+`}).
+		Sync(ctx)
+	if err != nil {
+		return fmt.Errorf("check the Maven Central bundle: %w", err)
+	}
+	return nil
+}
+
+// assertMavenSnapshots checks that the main publish deployed each Java
+// library's jar, pom, sources and javadoc once, as the -SNAPSHOT of the
+// version main leads to, with the Central Portal token.
+func (env *publishCheckEnv) assertMavenSnapshots(ctx context.Context) error {
+	_, err := core.NewContainer().
+		From("python:3.12-alpine").
+		WithMountedCache("/records", env.mockRecords).
+		WithEnvVariable("VERSION", env.releaseVersion).
+		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
+		WithExec([]string{"python", "-c", `
+import base64, json, os, re
+
+def need(condition, msg):
+    if not condition:
+        raise SystemExit(msg)
+
+version = os.environ["VERSION"]
+snapshot = version + "-SNAPSHOT"
+events = [json.loads(line) for line in open("/records/events.jsonl", encoding="utf-8") if line.strip()]
+uploads = [e for e in events if e.get("kind") == "maven_snapshot_upload"]
+token = "Basic " + base64.b64encode(b"fake-central-user:fake-central-pass").decode()
+need(uploads and all(e["auth_header"] == token for e in uploads), f"the snapshot uploads should all carry the Central Portal token: {uploads}")
+# Maven names a deployed snapshot file with a timestamp and build number in
+# place of SNAPSHOT, and adds checksums and maven-metadata.xml beside it.
+files = sorted(
+    re.sub(re.escape(version) + r"-\d{8}\.\d{6}-\d+", snapshot, e["path"])
+    for e in uploads
+    if not re.search(r"(maven-metadata\.xml|\.md5|\.sha1|\.sha256|\.sha512)$", e["path"])
+)
+want = sorted(
+    f"/maven-snapshots/io/dagger/{artifact}/{snapshot}/{artifact}-{snapshot}{suffix}"
+    for artifact in ("dagger-clients-core", "dagger-java-sdk")
+    for suffix in ("-javadoc.jar", "-sources.jar", ".jar", ".pom")
+)
+need(files == want, f"the snapshot uploads are {files}, expected {want}")
+`}).
+		Sync(ctx)
+	if err != nil {
+		return fmt.Errorf("check the Maven snapshots: %w", err)
 	}
 	return nil
 }
@@ -2162,10 +2329,20 @@ fi
 git clone "$PHP_SDK_DEST_REMOTE" php-sdk
 git -C php-sdk checkout "$RELEASE_TAG"
 test -f php-sdk/composer.json
-test -d php-sdk/generated
 test -f php-sdk/src/Connection/version.php
-test ! -d php-sdk/sdk
+for path in generated runtime scripts tests sdk; do
+	test ! -e "php-sdk/$path"
+done
+git -C php-sdk log --format=%s origin/main | grep -Fx "earlier PHP SDK"
+git -C php-sdk log --format=%s "$RELEASE_TAG" | grep -Fx "earlier PHP SDK"
 grep -F "return '`+env.releaseVersion+`';" php-sdk/src/Connection/version.php
+
+git clone "$PHP_CLIENTS_CORE_DEST_REMOTE" php-clients-core
+grep -F '"dagger/dagger": "dev-main"' php-clients-core/composer.json
+git -C php-clients-core checkout "$RELEASE_TAG"
+test -f php-clients-core/generated/Client.php
+test ! -e php-clients-core/src
+grep -F '"dagger/dagger": "`+env.releaseVersion+`"' php-clients-core/composer.json
 `); err != nil {
 		return fmt.Errorf("check SDK mirror contents: %w", err)
 	}
@@ -2431,6 +2608,7 @@ log: { type: stdout, format: pretty, level: http }
 `
 
 const releaseMockServerScript = `import base64
+import gzip
 import http.server
 import hashlib
 import io
@@ -2443,6 +2621,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+import zipfile
 
 records_path = "/records/events.jsonl"
 os.makedirs(os.path.dirname(records_path), exist_ok=True)
@@ -2457,6 +2636,8 @@ published_pypi_files = {}
 published_pypi_versions = {}
 published_hex_versions = set()
 published_hex_docs = set()
+published_maven_paths = set()
+published_gem_paths = set()
 github_refs = {}
 github_releases = {}
 deleted_github_assets = set()
@@ -2721,11 +2902,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_etf(self, status, data, headers=None):
         self.send_bytes(status, etf_body(data), "application/vnd.hex+erlang", headers)
 
+    # Maven sends credentials only once challenged.
+    def maven_snapshot(self, body):
+        if not auth_header(self):
+            self.send_bytes(401, b"", "text/plain", {"www-authenticate": 'Basic realm="maven-snapshots"'})
+        elif self.command == "PUT":
+            record("maven_snapshot_upload", self, body, {"auth_header": auth_header(self)})
+            self.send_bytes(201, b"", "text/plain")
+        else:
+            self.send_bytes(404, b"", "text/plain")
+
     def do_HEAD(self):
         record("head", self, b"")
         self.send_bytes(200, b"")
 
     def do_GET(self):
+        if self.path.startswith("/maven-snapshots/"):
+            self.maven_snapshot(b"")
+            return
         if self.path.startswith("/netlify/api/v1/sites/docs.dagger.io/deploys"):
             record("netlify_list_deploys", self, b"", {"auth_header": auth_header(self)})
             self.send_json(200, [{"id": "deploy-1"}])
@@ -2753,6 +2947,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json(200, {"version": version, "has_docs": has_docs})
             else:
                 self.send_json(404, {"message": "Not Found"})
+            return
+        if self.path.startswith("/maven2/"):
+            path = self.path.removeprefix("/maven2/")
+            with state_lock:
+                found = path in published_maven_paths
+            record("maven_lookup", self, b"", {"found": found})
+            self.send_bytes(200 if found else 404, b"", "text/plain")
+            return
+        if self.path.startswith("/rubygems/api/v2/rubygems/"):
+            with state_lock:
+                found = self.path in published_gem_paths
+            record("rubygems_lookup", self, b"", {"found": found})
+            self.send_json(200 if found else 404, {})
             return
         if self.path == "/hex/api/users/me":
             record("hex_user_me", self, b"")
@@ -2859,6 +3066,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/netlify/api/v1/sites/docs.dagger.io/deploys/") and self.path.endswith("/restore"):
             record("netlify_restore", self, body, {"auth_header": auth_header(self)})
             self.send_json(200, {"id": "deploy-1"})
+            return
+        if self.path == "/rubygems/api/v1/gems":
+            with tarfile.open(fileobj=io.BytesIO(body)) as gem:
+                metadata = gzip.decompress(gem.extractfile("metadata.gz").read()).decode("utf-8")
+            name = re.search(r"^name: (\S+)$", metadata, re.M).group(1)
+            gem_version = re.search(r"^version: !ruby/object:Gem::Version\n  version: (\S+)$", metadata, re.M).group(1)
+            with state_lock:
+                published_gem_paths.add("/rubygems/api/v2/rubygems/" + name + "/versions/" + gem_version + ".json")
+            record("gem_push", self, body, {"gem_name": name, "gem_version": gem_version, "auth_header": auth_header(self)})
+            self.send_bytes(200, ("Successfully registered gem: " + name + " (" + gem_version + ")").encode("utf-8"), "text/plain")
+            return
+        if self.path.startswith("/central/api/v1/publisher/upload"):
+            bundle = multipart_file(body, "bundle", self.headers.get("content-type", ""))
+            with zipfile.ZipFile(io.BytesIO(bundle)) as archive, state_lock:
+                published_maven_paths.update(archive.namelist())
+            filename = "central-bundle-" + str(time.time_ns()) + ".zip"
+            with open(os.path.join("/records", filename), "wb") as f:
+                f.write(bundle)
+            record("central_upload", self, body, {"auth_header": auth_header(self), "bundle": filename})
+            self.send_bytes(201, b"deployment-1", "text/plain")
+            return
+        if self.path.startswith("/central/api/v1/publisher/status"):
+            record("central_status", self, body)
+            self.send_json(200, {"deploymentId": "deployment-1", "deploymentState": "PUBLISHED"})
             return
         if self.path.startswith("/pypi/"):
             name = multipart_field(body, "name").lower().replace("_", "-")
@@ -3013,6 +3244,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.read_body()
+        if self.path.startswith("/maven-snapshots/"):
+            self.maven_snapshot(body)
+            return
         if self.path == "/cargo/api/v1/crates/new":
             record_cargo_publish(self, body)
             return
