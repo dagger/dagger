@@ -2,6 +2,8 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -88,6 +90,18 @@ func TestMacContainerAbsoluteCopiesFollowWorkspaceBoundary(t *testing.T) {
 func TestMacContainerSyncEvaluatesWhenDiscardingBothChanges(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
+	_, err := srv.Query(ctx, `{
+		mac {
+			withExec(args: ["true"], discardMachineChanges: true, discardContainerChanges: true) {
+				sync { id }
+			}
+		}
+	}`, nil)
+	require.ErrorContains(t, err, "Mac machines require an attached client")
+}
+
+func installMacSyncTestWorkspace(srv *dagql.Server) {
 	// This fixture has no Engine, so supply an already evaluated empty workspace.
 	dagql.Fields[*core.Query]{dagql.Func("directory", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
 		dir := &core.Directory{
@@ -98,12 +112,46 @@ func TestMacContainerSyncEvaluatesWhenDiscardingBothChanges(t *testing.T) {
 		dir.SetSnapshot(nil)
 		return dir, nil
 	})}.Install(srv)
-	_, err := srv.Query(ctx, `{
-		mac {
-			withExec(args: ["true"], discardMachineChanges: true, discardContainerChanges: true) {
-				sync { id }
-			}
-		}
-	}`, nil)
-	require.ErrorContains(t, err, "Mac machines require an attached client")
+}
+
+type failingMacCopySource struct{ core.LazyState }
+
+func (*failingMacCopySource) Evaluate(context.Context, *core.Directory) error {
+	return errors.New("Mac copy source failed")
+}
+
+func (*failingMacCopySource) AttachDependencies(context.Context, func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	return nil, nil
+}
+
+func (*failingMacCopySource) EncodePersisted(context.Context, *dagql.PersistEncodeContext) (json.RawMessage, error) {
+	return nil, errors.New("test copy source is not persistable")
+}
+
+func TestMacContainerSyncEvaluatesAbsoluteCopySource(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
+	dagql.Fields[*core.Query]{dagql.Func("failingMacInput", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
+		return &core.Directory{
+			Dir:      new(core.LazyAccessor[string, *core.Directory]),
+			Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
+			Lazy:     &failingMacCopySource{core.NewLazyState()},
+		}, nil
+	})}.Install(srv)
+
+	var source dagql.ObjectResult[*core.Directory]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &source, dagql.Selector{Field: "failingMacInput"}))
+	id, err := source.ID()
+	require.NoError(t, err)
+	var staged, synced dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &staged,
+		dagql.Selector{Field: "mac"},
+		dagql.Selector{Field: "withDirectory", Args: []dagql.NamedInput{
+			macPathArg("/Users/dagger/Desktop/files"), {Name: "directory", Value: dagql.NewID[*core.Directory](id)},
+		}},
+	))
+	require.True(t, dagql.HasPendingLazyEvaluation(source))
+	err = srv.Select(ctx, staged, &synced, dagql.Selector{Field: "sync"})
+	require.ErrorContains(t, err, "Mac copy source failed")
 }

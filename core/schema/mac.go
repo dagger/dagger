@@ -128,7 +128,7 @@ func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.Mac
 }
 
 func (macSchema) sync(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ struct{}) (dagql.ObjectResult[*core.MacContainer], error) {
-	return c, core.EvaluateMacContainer(ctx, c.Self())
+	return c, core.SyncMacContainer(ctx, c.Self())
 }
 
 func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.MacContainer], error) {

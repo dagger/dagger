@@ -13,6 +13,8 @@ dagger -m core api call mac terminal
 
 `mac()` returns a `MacContainer`. An ordinary command runs as the guest build user and preserves both container and machine changes. Use `asRoot: true` to run with UID 0 in a guest whose provider permits it. Set `discardMachineChanges: true` for a build that only needs its container files. Set `discardContainerChanges: true` to keep the original container files. Both switches preserve the command's exit status and stdout. You can omit both to retain a tool installed outside the container and a binary built inside it from one command.
 
+For a command that uses `withSecretVariable`, set `discardMachineChanges: true`. The prototype rejects a secret-bearing disk snapshot because a command can copy its secret anywhere on the disk.
+
 Each operation starts from its input state. A fresh private guest may take time to boot. The trace reports allocation, transfer and execution. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
 
 ## Use a remote VM host
