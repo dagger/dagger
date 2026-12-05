@@ -3368,44 +3368,38 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
       return name as LLMMessageRole
   }
 }
-export type MacTenantOpts = {
-  /**
-   * Keep one Mac for this tenant's actions, terminal, and desktop.
-   */
-  exclusive?: boolean
-}
-
-export type MacTerminalOpts = {
+export type MacContainerTerminalOpts = {
   /**
    * Run these arguments instead of the default macOS shell.
    */
   cmd?: string[]
 }
 
-export type MacWithSystemExecOpts = {
-  asRoot?: boolean
-
+export type MacContainerWithExecOpts = {
   /**
-   * Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
+   * Run the command without reusing a cached result.
    */
-  cacheKey?: string
-}
-
-export type MacTenantTerminalOpts = {
-  /**
-   * Run these arguments instead of the default macOS shell.
-   */
-  cmd?: string[]
-}
-
-export type MacTenantWithExecOpts = {
-  outputPaths?: string[]
   noCache?: boolean
 
   /**
    * Maximum command duration in seconds. Zero uses the default of 1800 seconds.
    */
   timeoutSeconds?: number
+
+  /**
+   * Run the command as root. The Mac provider must permit root execution.
+   */
+  asRoot?: boolean
+
+  /**
+   * Discard machine changes from this command.
+   */
+  discardMachineChanges?: boolean
+
+  /**
+   * Discard container changes from this command.
+   */
+  discardContainerChanges?: boolean
 }
 
 export type ModuleServeOpts = {
@@ -3805,7 +3799,6 @@ export type ClientLLMOpts = {
 
 export type ClientMacOpts = {
   arch?: string
-  flavor?: string
   macOSVersion?: string
   xcodeVersion?: string
 }
@@ -6057,35 +6050,20 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
+   * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
    */
-  asMacTenants = async (): Promise<MacTenant[]> => {
-    type asMacTenants = {
+  asMacContainers = async (): Promise<MacContainer[]> => {
+    type asMacContainers = {
       id: ID
     }
 
-    const ctx = this._ctx.select("asMacTenants").select("id")
+    const ctx = this._ctx.select("asMacContainers").select("id")
 
-    const response: Awaited<asMacTenants[]> = await ctx.execute()
+    const response: Awaited<asMacContainers[]> = await ctx.execute()
 
     return response.map(
-      (r) => new MacTenant(ctx.copy().selectNode(r.id, "MacTenant")),
+      (r) => new MacContainer(ctx.copy().selectNode(r.id, "MacContainer")),
     )
-  }
-
-  /**
-   * Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
-   */
-  asMacs = async (): Promise<Mac[]> => {
-    type asMacs = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select("asMacs").select("id")
-
-    const response: Awaited<asMacs[]> = await ctx.execute()
-
-    return response.map((r) => new Mac(ctx.copy().selectNode(r.id, "Mac")))
   }
 
   /**
@@ -15354,22 +15332,24 @@ export class ListTypeDef extends BaseClient {
 }
 
 /**
- * An immutable native macOS machine configuration.
+ * A native macOS container with its own machine state and working directory.
  */
-export class Mac extends BaseClient {
+export class MacContainer extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _stdout?: string = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
    */
-  constructor(ctx?: Context, _id?: ID) {
+  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
     super(ctx)
 
     this._id = _id
+    this._stdout = _stdout
   }
 
   /**
-   * A unique identifier for this Mac.
+   * A unique identifier for this MacContainer.
    */
   id = async (): Promise<ID> => {
     if (this._id) {
@@ -15392,100 +15372,7 @@ export class Mac extends BaseClient {
   }
 
   /**
-   * Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
-   * @param opts.exclusive Keep one Mac for this tenant's actions, terminal, and desktop.
-   */
-  tenant = (opts?: MacTenantOpts): MacTenant => {
-    const ctx = this._ctx.select("tenant", { ...opts })
-    return new MacTenant(ctx)
-  }
-
-  /**
-   * Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
-   * @param opts.cmd Run these arguments instead of the default macOS shell.
-   */
-  terminal = (opts?: MacTerminalOpts): Mac => {
-    const ctx = this._ctx.select("terminal", { ...opts })
-    return new Mac(ctx)
-  }
-
-  /**
-   * Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
-   */
-  withDirectory = (path: string, directory: Directory): Mac => {
-    const ctx = this._ctx.select("withDirectory", { path, directory })
-    return new Mac(ctx)
-  }
-
-  /**
-   * Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
-   */
-  withFile = (path: string, file: File): Mac => {
-    const ctx = this._ctx.select("withFile", { path, file })
-    return new Mac(ctx)
-  }
-
-  /**
-   * Prepare a new machine state with an SSH command.
-   * @param opts.cacheKey Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
-   */
-  withSystemExec = (args: string[], opts?: MacWithSystemExecOpts): Mac => {
-    const ctx = this._ctx.select("withSystemExec", { args, ...opts })
-    return new Mac(ctx)
-  }
-
-  /**
-   * Call the provided function with current Mac.
-   *
-   * This is useful for reusability and readability by not breaking the calling chain.
-   */
-  with = (arg: (param: Mac) => Mac) => {
-    return arg(this)
-  }
-}
-
-/**
- * A native macOS workspace with declared inputs and outputs.
- */
-export class MacTenant extends BaseClient {
-  private readonly _id?: ID = undefined
-  private readonly _stdout?: string = undefined
-
-  /**
-   * Constructor is used for internal usage only, do not create object from it.
-   */
-  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
-    super(ctx)
-
-    this._id = _id
-    this._stdout = _stdout
-  }
-
-  /**
-   * A unique identifier for this MacTenant.
-   */
-  id = async (): Promise<ID> => {
-    if (this._id) {
-      return this._id
-    }
-
-    const ctx = this._ctx.select("id")
-
-    const response: Awaited<ID> = await ctx.execute()
-
-    return response
-  }
-
-  /**
-   * Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
-   */
-  desktop = (): Service => {
-    const ctx = this._ctx.select("desktop")
-    return new Service(ctx)
-  }
-
-  /**
-   * Return a Dagger directory from the workspace.
+   * Return a directory from a path on the Mac.
    */
   directory = (path: string): Directory => {
     const ctx = this._ctx.select("directory", { path })
@@ -15493,7 +15380,7 @@ export class MacTenant extends BaseClient {
   }
 
   /**
-   * Return a Dagger file from the workspace.
+   * Return a file from a path on the Mac.
    */
   file = (path: string): File => {
     const ctx = this._ctx.select("file", { path })
@@ -15501,7 +15388,7 @@ export class MacTenant extends BaseClient {
   }
 
   /**
-   * Return standard output from the last action.
+   * Return standard output from the last command.
    */
   stdout = async (): Promise<string> => {
     if (this._stdout) {
@@ -15516,69 +15403,85 @@ export class MacTenant extends BaseClient {
   }
 
   /**
-   * Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+   * Evaluate pending commands and return this Mac container.
+   */
+  sync = (): MacContainer => {
+    const ctx = this._ctx.select("sync")
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
    * @param opts.cmd Run these arguments instead of the default macOS shell.
    */
-  terminal = (opts?: MacTenantTerminalOpts): MacTenant => {
+  terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
     const ctx = this._ctx.select("terminal", { ...opts })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Copy a Dagger directory into the workspace.
+   * Copy a directory to a path on the Mac.
    */
-  withDirectory = (path: string, directory: Directory): MacTenant => {
+  withDirectory = (path: string, directory: Directory): MacContainer => {
     const ctx = this._ctx.select("withDirectory", { path, directory })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Set an environment variable for subsequent actions.
+   * Set an environment variable for later commands.
    */
-  withEnvVariable = (name: string, value: string): MacTenant => {
+  withEnvVariable = (name: string, value: string): MacContainer => {
     const ctx = this._ctx.select("withEnvVariable", { name, value })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+   * Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+   * @param args The executable and its arguments.
+   * @param opts.noCache Run the command without reusing a cached result.
    * @param opts.timeoutSeconds Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+   * @param opts.asRoot Run the command as root. The Mac provider must permit root execution.
+   * @param opts.discardMachineChanges Discard machine changes from this command.
+   * @param opts.discardContainerChanges Discard container changes from this command.
    */
-  withExec = (args: string[], opts?: MacTenantWithExecOpts): MacTenant => {
+  withExec = (
+    args: string[],
+    opts?: MacContainerWithExecOpts,
+  ): MacContainer => {
     const ctx = this._ctx.select("withExec", { args, ...opts })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Copy a Dagger file into the workspace.
+   * Copy a file to a path on the Mac.
    */
-  withFile = (path: string, file: File): MacTenant => {
+  withFile = (path: string, file: File): MacContainer => {
     const ctx = this._ctx.select("withFile", { path, file })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Supply a secret to subsequent actions through the leased Mac.
+   * Supply a secret variable to later commands.
    */
-  withSecretVariable = (name: string, secret: Secret): MacTenant => {
+  withSecretVariable = (name: string, secret: Secret): MacContainer => {
     const ctx = this._ctx.select("withSecretVariable", { name, secret })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Set the workspace directory for subsequent operations.
+   * Set the working directory for later operations. The initial working directory is the container root.
    */
-  withWorkdir = (path: string): MacTenant => {
+  withWorkdir = (path: string): MacContainer => {
     const ctx = this._ctx.select("withWorkdir", { path })
-    return new MacTenant(ctx)
+    return new MacContainer(ctx)
   }
 
   /**
-   * Call the provided function with current MacTenant.
+   * Call the provided function with current MacContainer.
    *
    * This is useful for reusability and readability by not breaking the calling chain.
    */
-  with = (arg: (param: MacTenant) => MacTenant) => {
+  with = (arg: (param: MacContainer) => MacContainer) => {
     return arg(this)
   }
 }
@@ -17704,11 +17607,11 @@ export class Client extends BaseClient {
   }
 
   /**
-   * Describe a Mac. Acquire capacity when a tenant action is evaluated.
+   * Create a Mac container. Acquire a Mac when an action is evaluated.
    */
-  mac = (opts?: ClientMacOpts): Mac => {
+  mac = (opts?: ClientMacOpts): MacContainer => {
     const ctx = this._ctx.select("mac", { ...opts })
-    return new Mac(ctx)
+    return new MacContainer(ctx)
   }
 
   /**

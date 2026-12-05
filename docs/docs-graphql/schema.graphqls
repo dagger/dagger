@@ -692,14 +692,9 @@ type Artifacts implements Node {
   asChangesets: [Changeset!]!
 
   """
-  Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
+  Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
   """
-  asMacs: [Mac!]!
-
-  """
-  Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
-  """
-  asMacTenants: [MacTenant!]!
+  asMacContainers: [MacContainer!]!
 
   """
   Convert the selection to Services. Fail if any artifact is not a Service; a
@@ -5814,111 +5809,76 @@ type ListTypeDef implements Node {
   elementTypeDef: TypeDef!
 }
 
-"""An immutable native macOS machine configuration."""
-type Mac implements Node {
-  """A unique identifier for this Mac."""
+"""
+A native macOS container with its own machine state and working directory.
+"""
+type MacContainer implements Node {
+  """A unique identifier for this MacContainer."""
   id: ID!
 
-  """
-  Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
-  """
-  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): Mac!
+  """Copy a directory to a path on the Mac."""
+  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacContainer!
+
+  """Copy a file to a path on the Mac."""
+  withFile(path: String!, file: ID! @expectedType(name: "File")): MacContainer!
 
   """
-  Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
+  Set the working directory for later operations. The initial working directory is the container root.
   """
-  withFile(path: String!, file: ID! @expectedType(name: "File")): Mac!
+  withWorkdir(path: String!): MacContainer!
 
-  """Prepare a new machine state with an SSH command."""
-  withSystemExec(
-    args: [String!]!
+  """Set an environment variable for later commands."""
+  withEnvVariable(name: String!, value: String!): MacContainer!
 
-    asRoot: Boolean = false
-
-    """
-    Identify pinned external inputs for reusing the prepared state across
-    sessions. An empty key keeps it local to the session.
-    """
-    cacheKey: String = ""
-  ): Mac!
+  """Supply a secret variable to later commands."""
+  withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!
 
   """
-  Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
-  """
-  tenant(
-    """Keep one Mac for this tenant's actions, terminal, and desktop."""
-    exclusive: Boolean = false
-  ): MacTenant! @reevaluate(when: ["exclusive"])
-
-  """Expose the Mac desktop as a VNC service on TCP port 5900."""
-  desktop: Service!
-
-  """
-  Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
-  """
-  terminal(
-    """Run these arguments instead of the default macOS shell."""
-    cmd: [String!] = []
-  ): Mac! @reevaluate
-}
-
-"""A native macOS workspace with declared inputs and outputs."""
-type MacTenant implements Node {
-  """A unique identifier for this MacTenant."""
-  id: ID!
-
-  """Copy a Dagger directory into the workspace."""
-  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacTenant!
-
-  """Copy a Dagger file into the workspace."""
-  withFile(path: String!, file: ID! @expectedType(name: "File")): MacTenant!
-
-  """Set the workspace directory for subsequent operations."""
-  withWorkdir(path: String!): MacTenant!
-
-  """Set an environment variable for subsequent actions."""
-  withEnvVariable(name: String!, value: String!): MacTenant!
-
-  """Supply a secret to subsequent actions through the leased Mac."""
-  withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacTenant!
-
-  """
-  Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+  Run a command on a Mac. Keep container and machine changes unless requested otherwise.
   """
   withExec(
+    """The executable and its arguments."""
     args: [String!]!
 
-    outputPaths: [String!] = []
-
+    """Run the command without reusing a cached result."""
     noCache: Boolean = false
 
     """
     Maximum command duration in seconds. Zero uses the default of 1800 seconds.
     """
     timeoutSeconds: Int = 0
-  ): MacTenant! @reevaluate(when: ["noCache"])
+
+    """Run the command as root. The Mac provider must permit root execution."""
+    asRoot: Boolean = false
+
+    """Discard machine changes from this command."""
+    discardMachineChanges: Boolean = false
+
+    """Discard container changes from this command."""
+    discardContainerChanges: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  """Evaluate pending commands and return this Mac container."""
+  sync: MacContainer!
 
   """
-  Open a native terminal in a copy of the current workspace. Discard changes to
-  the copy on exit. Secret variables are excluded.
+  Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
   """
   terminal(
     """Run these arguments instead of the default macOS shell."""
     cmd: [String!] = []
-  ): MacTenant! @reevaluate
+  ): MacContainer! @reevaluate
 
-  """
-  Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
-  """
+  """Expose the Mac desktop as a VNC service on TCP port 5900."""
   desktop: Service!
 
-  """Return a Dagger directory from the workspace."""
+  """Return a directory from a path on the Mac."""
   directory(path: String!): Directory!
 
-  """Return a Dagger file from the workspace."""
+  """Return a file from a path on the Mac."""
   file(path: String!): File!
 
-  """Return standard output from the last action."""
+  """Return standard output from the last command."""
   stdout: String!
 }
 
@@ -6671,8 +6631,8 @@ type Query implements Node {
   """Creates an empty changeset"""
   changeset: Changeset!
 
-  """Describe a Mac. Acquire capacity when a tenant action is evaluated."""
-  mac(arch: String = "", flavor: String = "", macOSVersion: String = "", xcodeVersion: String = ""): Mac!
+  """Create a Mac container. Acquire a Mac when an action is evaluated."""
+  mac(arch: String = "", macOSVersion: String = "", xcodeVersion: String = ""): MacContainer!
 
   """Creates a file with the specified contents."""
   file(

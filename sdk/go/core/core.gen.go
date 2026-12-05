@@ -1944,61 +1944,28 @@ func (r *Artifacts) AsGenerators(ctx context.Context) ([]Generator, error) {
 	return convert(response), nil
 }
 
-// Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
-func (r *Artifacts) AsMacTenants(ctx context.Context) ([]MacTenant, error) {
-	q := r.query.Select("asMacTenants")
+// Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+func (r *Artifacts) AsMacContainers(ctx context.Context) ([]MacContainer, error) {
+	q := r.query.Select("asMacContainers")
 
 	q = q.Select("id")
 
-	type asMacTenants struct {
+	type asMacContainers struct {
 		Id ID
 	}
 
-	convert := func(fields []asMacTenants) []MacTenant {
-		out := []MacTenant{}
+	convert := func(fields []asMacContainers) []MacContainer {
+		out := []MacContainer{}
 
 		for i := range fields {
-			val := MacTenant{id: &fields[i].Id}
-			val.query = selectNode(q.Root(), fields[i].Id, "MacTenant")
+			val := MacContainer{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "MacContainer")
 			out = append(out, val)
 		}
 
 		return out
 	}
-	var response []asMacTenants
-
-	q = q.Bind(&response)
-
-	err := q.Execute(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return convert(response), nil
-}
-
-// Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
-func (r *Artifacts) AsMacs(ctx context.Context) ([]Mac, error) {
-	q := r.query.Select("asMacs")
-
-	q = q.Select("id")
-
-	type asMacs struct {
-		Id ID
-	}
-
-	convert := func(fields []asMacs) []Mac {
-		out := []Mac{}
-
-		for i := range fields {
-			val := Mac{id: &fields[i].Id}
-			val.query = selectNode(q.Root(), fields[i].Id, "Mac")
-			out = append(out, val)
-		}
-
-		return out
-	}
-	var response []asMacs
+	var response []asMacContainers
 
 	q = q.Bind(&response)
 
@@ -16478,207 +16445,8 @@ func (r *ListTypeDef) AsNode() Node {
 	}
 }
 
-// An immutable native macOS machine configuration.
-type Mac struct {
-	query *querybuilder.Selection
-	// refetchID is set when this object is built through a field marked
-	// @reevaluate: it fetches its ID on every use, so each use evaluates that
-	// field again.
-	refetchID bool
-
-	id *ID
-}
-type WithMacFunc func(r *Mac) *Mac
-
-// With calls the provided function with current Mac.
-//
-// This is useful for reusability and readability by not breaking the calling chain.
-func (r *Mac) With(f WithMacFunc) *Mac {
-	return f(r)
-}
-
-func (r *Mac) WithGraphQLQuery(q *querybuilder.Selection) *Mac {
-	return &Mac{
-		query: q,
-		// The query's origin is unknown: it may go through a field that
-		// must be reevaluated.
-		refetchID: true,
-	}
-}
-
-// withLoadedID is the Mac that q, a query of the node whose
-// ID is id, selects, knowing that ID (Loaded).
-func (r *Mac) withLoadedID(q *querybuilder.Selection, id ID) *Mac {
-	return &Mac{query: q, id: &id}
-}
-
-// Expose the Mac desktop as a VNC service on TCP port 5900.
-func (r *Mac) Desktop() *Service {
-	q := r.query.Select("desktop")
-
-	return &Service{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-// A unique identifier for this Mac.
-func (r *Mac) ID(ctx context.Context) (ID, error) {
-	if r.id != nil {
-		return *r.id, nil
-	}
-	q := r.query.Select("id")
-
-	var response ID
-
-	q = q.Bind(&response)
-	if r.refetchID {
-		return response, q.Execute(ctx)
-	}
-	return memoizedID(ctx, r.query, func() (ID, error) {
-		err := q.Execute(ctx)
-		return response, err
-	})
-}
-
-// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
-func (r *Mac) XXX_GraphQLType() string {
-	return "Mac"
-}
-
-// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
-func (r *Mac) XXX_GraphQLIDType() string {
-	return "ID"
-}
-
-// XXX_GraphQLID is an internal function. It returns the underlying type ID
-func (r *Mac) XXX_GraphQLID(ctx context.Context) (string, error) {
-	id, err := r.ID(ctx)
-	if err != nil {
-		return "", err
-	}
-	return string(id), nil
-}
-
-func (r *Mac) MarshalJSON() ([]byte, error) {
-	id, err := r.ID(marshalCtx)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(id)
-}
-
-// MacTenantOpts contains options for Mac.Tenant
-type MacTenantOpts struct {
-	// Keep one Mac for this tenant's actions, terminal, and desktop.
-	Exclusive bool
-}
-
-// Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.
-func (r *Mac) Tenant(opts ...MacTenantOpts) *MacTenant {
-	q := r.query.Select("tenant")
-	refetchID := r.refetchID
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `exclusive` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Exclusive) {
-			q = q.Arg("exclusive", opts[i].Exclusive)
-			refetchID = true
-		}
-	}
-
-	return &MacTenant{
-		query:     q,
-		refetchID: refetchID,
-	}
-}
-
-// MacTerminalOpts contains options for Mac.Terminal
-type MacTerminalOpts struct {
-	// Run these arguments instead of the default macOS shell.
-	Cmd []string
-}
-
-// Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.
-func (r *Mac) Terminal(opts ...MacTerminalOpts) *Mac {
-	q := r.query.Select("terminal")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `cmd` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Cmd) {
-			q = q.Arg("cmd", opts[i].Cmd)
-		}
-	}
-
-	return &Mac{
-		query:     q,
-		refetchID: true,
-	}
-}
-
-// Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory.
-func (r *Mac) WithDirectory(path string, directory *Directory) *Mac {
-	assertNotNil("directory", directory)
-	q := r.query.Select("withDirectory")
-	q = q.Arg("path", path)
-	q = q.Arg("directory", directory)
-
-	return &Mac{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-// Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory.
-func (r *Mac) WithFile(path string, file *File) *Mac {
-	assertNotNil("file", file)
-	q := r.query.Select("withFile")
-	q = q.Arg("path", path)
-	q = q.Arg("file", file)
-
-	return &Mac{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-// MacWithSystemExecOpts contains options for Mac.WithSystemExec
-type MacWithSystemExecOpts struct {
-	AsRoot bool
-	// Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session.
-	CacheKey string
-}
-
-// Prepare a new machine state with an SSH command.
-func (r *Mac) WithSystemExec(args []string, opts ...MacWithSystemExecOpts) *Mac {
-	q := r.query.Select("withSystemExec")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `asRoot` optional argument
-		if !querybuilder.IsZeroValue(opts[i].AsRoot) {
-			q = q.Arg("asRoot", opts[i].AsRoot)
-		}
-		// `cacheKey` optional argument
-		if !querybuilder.IsZeroValue(opts[i].CacheKey) {
-			q = q.Arg("cacheKey", opts[i].CacheKey)
-		}
-	}
-	q = q.Arg("args", args)
-
-	return &Mac{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-// AsNode returns this Mac as a Node.
-// This is a local type conversion — no GraphQL call.
-func (r *Mac) AsNode() Node {
-	return &NodeClient{
-		query:     r.query,
-		refetchID: r.refetchID,
-	}
-}
-
-// A native macOS workspace with declared inputs and outputs.
-type MacTenant struct {
+// A native macOS container with its own machine state and working directory.
+type MacContainer struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -16688,17 +16456,17 @@ type MacTenant struct {
 	id     *ID
 	stdout *string
 }
-type WithMacTenantFunc func(r *MacTenant) *MacTenant
+type WithMacContainerFunc func(r *MacContainer) *MacContainer
 
-// With calls the provided function with current MacTenant.
+// With calls the provided function with current MacContainer.
 //
 // This is useful for reusability and readability by not breaking the calling chain.
-func (r *MacTenant) With(f WithMacTenantFunc) *MacTenant {
+func (r *MacContainer) With(f WithMacContainerFunc) *MacContainer {
 	return f(r)
 }
 
-func (r *MacTenant) WithGraphQLQuery(q *querybuilder.Selection) *MacTenant {
-	return &MacTenant{
+func (r *MacContainer) WithGraphQLQuery(q *querybuilder.Selection) *MacContainer {
+	return &MacContainer{
 		query: q,
 		// The query's origin is unknown: it may go through a field that
 		// must be reevaluated.
@@ -16706,14 +16474,14 @@ func (r *MacTenant) WithGraphQLQuery(q *querybuilder.Selection) *MacTenant {
 	}
 }
 
-// withLoadedID is the MacTenant that q, a query of the node whose
+// withLoadedID is the MacContainer that q, a query of the node whose
 // ID is id, selects, knowing that ID (Loaded).
-func (r *MacTenant) withLoadedID(q *querybuilder.Selection, id ID) *MacTenant {
-	return &MacTenant{query: q, id: &id}
+func (r *MacContainer) withLoadedID(q *querybuilder.Selection, id ID) *MacContainer {
+	return &MacContainer{query: q, id: &id}
 }
 
-// Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
-func (r *MacTenant) Desktop() *Service {
+// Expose the Mac desktop as a VNC service on TCP port 5900.
+func (r *MacContainer) Desktop() *Service {
 	q := r.query.Select("desktop")
 
 	return &Service{
@@ -16722,8 +16490,8 @@ func (r *MacTenant) Desktop() *Service {
 	}
 }
 
-// Return a Dagger directory from the workspace.
-func (r *MacTenant) Directory(path string) *Directory {
+// Return a directory from a path on the Mac.
+func (r *MacContainer) Directory(path string) *Directory {
 	q := r.query.Select("directory")
 	q = q.Arg("path", path)
 
@@ -16733,8 +16501,8 @@ func (r *MacTenant) Directory(path string) *Directory {
 	}
 }
 
-// Return a Dagger file from the workspace.
-func (r *MacTenant) File(path string) *File {
+// Return a file from a path on the Mac.
+func (r *MacContainer) File(path string) *File {
 	q := r.query.Select("file")
 	q = q.Arg("path", path)
 
@@ -16744,8 +16512,8 @@ func (r *MacTenant) File(path string) *File {
 	}
 }
 
-// A unique identifier for this MacTenant.
-func (r *MacTenant) ID(ctx context.Context) (ID, error) {
+// A unique identifier for this MacContainer.
+func (r *MacContainer) ID(ctx context.Context) (ID, error) {
 	if r.id != nil {
 		return *r.id, nil
 	}
@@ -16764,17 +16532,17 @@ func (r *MacTenant) ID(ctx context.Context) (ID, error) {
 }
 
 // XXX_GraphQLType is an internal function. It returns the native GraphQL type name
-func (r *MacTenant) XXX_GraphQLType() string {
-	return "MacTenant"
+func (r *MacContainer) XXX_GraphQLType() string {
+	return "MacContainer"
 }
 
 // XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
-func (r *MacTenant) XXX_GraphQLIDType() string {
+func (r *MacContainer) XXX_GraphQLIDType() string {
 	return "ID"
 }
 
 // XXX_GraphQLID is an internal function. It returns the underlying type ID
-func (r *MacTenant) XXX_GraphQLID(ctx context.Context) (string, error) {
+func (r *MacContainer) XXX_GraphQLID(ctx context.Context) (string, error) {
 	id, err := r.ID(ctx)
 	if err != nil {
 		return "", err
@@ -16782,7 +16550,7 @@ func (r *MacTenant) XXX_GraphQLID(ctx context.Context) (string, error) {
 	return string(id), nil
 }
 
-func (r *MacTenant) MarshalJSON() ([]byte, error) {
+func (r *MacContainer) MarshalJSON() ([]byte, error) {
 	id, err := r.ID(marshalCtx)
 	if err != nil {
 		return nil, err
@@ -16790,8 +16558,8 @@ func (r *MacTenant) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Return standard output from the last action.
-func (r *MacTenant) Stdout(ctx context.Context) (string, error) {
+// Return standard output from the last command.
+func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
 	if r.stdout != nil {
 		return *r.stdout, nil
 	}
@@ -16803,14 +16571,24 @@ func (r *MacTenant) Stdout(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// MacTenantTerminalOpts contains options for MacTenant.Terminal
-type MacTenantTerminalOpts struct {
+// Evaluate pending commands and return this Mac container.
+func (r *MacContainer) Sync() *MacContainer {
+	q := r.query.Select("sync")
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerTerminalOpts contains options for MacContainer.Terminal
+type MacContainerTerminalOpts struct {
 	// Run these arguments instead of the default macOS shell.
 	Cmd []string
 }
 
-// Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
-func (r *MacTenant) Terminal(opts ...MacTenantTerminalOpts) *MacTenant {
+// Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer {
 	q := r.query.Select("terminal")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `cmd` optional argument
@@ -16819,55 +16597,56 @@ func (r *MacTenant) Terminal(opts ...MacTenantTerminalOpts) *MacTenant {
 		}
 	}
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: true,
 	}
 }
 
-// Copy a Dagger directory into the workspace.
-func (r *MacTenant) WithDirectory(path string, directory *Directory) *MacTenant {
+// Copy a directory to a path on the Mac.
+func (r *MacContainer) WithDirectory(path string, directory *Directory) *MacContainer {
 	assertNotNil("directory", directory)
 	q := r.query.Select("withDirectory")
 	q = q.Arg("path", path)
 	q = q.Arg("directory", directory)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
 }
 
-// Set an environment variable for subsequent actions.
-func (r *MacTenant) WithEnvVariable(name string, value string) *MacTenant {
+// Set an environment variable for later commands.
+func (r *MacContainer) WithEnvVariable(name string, value string) *MacContainer {
 	q := r.query.Select("withEnvVariable")
 	q = q.Arg("name", name)
 	q = q.Arg("value", value)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
 }
 
-// MacTenantWithExecOpts contains options for MacTenant.WithExec
-type MacTenantWithExecOpts struct {
-	OutputPaths []string
-
+// MacContainerWithExecOpts contains options for MacContainer.WithExec
+type MacContainerWithExecOpts struct {
+	// Run the command without reusing a cached result.
 	NoCache bool
 	// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
 	TimeoutSeconds int
+	// Run the command as root. The Mac provider must permit root execution.
+	AsRoot bool
+	// Discard machine changes from this command.
+	DiscardMachineChanges bool
+	// Discard container changes from this command.
+	DiscardContainerChanges bool
 }
 
-// Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
-func (r *MacTenant) WithExec(args []string, opts ...MacTenantWithExecOpts) *MacTenant {
+// Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts) *MacContainer {
 	q := r.query.Select("withExec")
 	refetchID := r.refetchID
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `outputPaths` optional argument
-		if !querybuilder.IsZeroValue(opts[i].OutputPaths) {
-			q = q.Arg("outputPaths", opts[i].OutputPaths)
-		}
 		// `noCache` optional argument
 		if !querybuilder.IsZeroValue(opts[i].NoCache) {
 			q = q.Arg("noCache", opts[i].NoCache)
@@ -16877,55 +16656,67 @@ func (r *MacTenant) WithExec(args []string, opts ...MacTenantWithExecOpts) *MacT
 		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
 			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
 		}
+		// `asRoot` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AsRoot) {
+			q = q.Arg("asRoot", opts[i].AsRoot)
+		}
+		// `discardMachineChanges` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DiscardMachineChanges) {
+			q = q.Arg("discardMachineChanges", opts[i].DiscardMachineChanges)
+		}
+		// `discardContainerChanges` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DiscardContainerChanges) {
+			q = q.Arg("discardContainerChanges", opts[i].DiscardContainerChanges)
+		}
 	}
 	q = q.Arg("args", args)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: refetchID,
 	}
 }
 
-// Copy a Dagger file into the workspace.
-func (r *MacTenant) WithFile(path string, file *File) *MacTenant {
+// Copy a file to a path on the Mac.
+func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
 	assertNotNil("file", file)
 	q := r.query.Select("withFile")
 	q = q.Arg("path", path)
 	q = q.Arg("file", file)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
 }
 
-// Supply a secret to subsequent actions through the leased Mac.
-func (r *MacTenant) WithSecretVariable(name string, secret *Secret) *MacTenant {
+// Supply a secret variable to later commands.
+func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacContainer {
 	assertNotNil("secret", secret)
 	q := r.query.Select("withSecretVariable")
 	q = q.Arg("name", name)
 	q = q.Arg("secret", secret)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
 }
 
-// Set the workspace directory for subsequent operations.
-func (r *MacTenant) WithWorkdir(path string) *MacTenant {
+// Set the working directory for later operations. The initial working directory is the container root.
+func (r *MacContainer) WithWorkdir(path string) *MacContainer {
 	q := r.query.Select("withWorkdir")
 	q = q.Arg("path", path)
 
-	return &MacTenant{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
 }
 
-// AsNode returns this MacTenant as a Node.
+// AsNode returns this MacContainer as a Node.
 // This is a local type conversion — no GraphQL call.
-func (r *MacTenant) AsNode() Node {
+func (r *MacContainer) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -19837,24 +19628,18 @@ func (r *Query) LLMContent() *LLMContent {
 type MacOpts struct {
 	Arch string
 
-	Flavor string
-
 	MacOSVersion string
 
 	XcodeVersion string
 }
 
-// Describe a Mac. Acquire capacity when a tenant action is evaluated.
-func (r *Query) Mac(opts ...MacOpts) *Mac {
+// Create a Mac container. Acquire a Mac when an action is evaluated.
+func (r *Query) Mac(opts ...MacOpts) *MacContainer {
 	q := r.query.Select("mac")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `arch` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Arch) {
 			q = q.Arg("arch", opts[i].Arch)
-		}
-		// `flavor` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Flavor) {
-			q = q.Arg("flavor", opts[i].Flavor)
 		}
 		// `macOSVersion` optional argument
 		if !querybuilder.IsZeroValue(opts[i].MacOSVersion) {
@@ -19866,7 +19651,7 @@ func (r *Query) Mac(opts ...MacOpts) *Mac {
 		}
 	}
 
-	return &Mac{
+	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
 	}
@@ -27814,8 +27599,8 @@ func NewLLMContent() *LLMContent {
 	return root.LLMContent()
 }
 
-// Describe a Mac. Acquire capacity when a tenant action is evaluated.
-func NewMac(opts ...MacOpts) *Mac {
+// Create a Mac container. Acquire a Mac when an action is evaluated.
+func Mac(opts ...MacOpts) *MacContainer {
 	root := initRoot()
 	return root.Mac(opts...)
 }
