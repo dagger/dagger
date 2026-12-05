@@ -95,9 +95,10 @@ type preparation struct {
 }
 
 type leaseSocket struct {
-	ctx   context.Context
-	path  string
-	debug *failureTerminalLease
+	ctx    context.Context
+	path   string
+	debug  *failureTerminalLease
+	output *guest
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
@@ -748,7 +749,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	}
 	connCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
-	p.connections[g.id] = leaseSocket{ctx: connCtx, path: g.socket, debug: debug}
+	socket := leaseSocket{ctx: connCtx, path: g.socket, debug: debug}
+	if allowsLiveOutput(r) {
+		socket.output = g
+	}
+	p.connections[g.id] = socket
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
@@ -810,6 +815,15 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 	defer cancel()
 	stop := context.AfterFunc(socket.ctx, cancel)
 	defer stop()
+	if channels := md.Get(OutputChannelHeader); len(channels) != 0 {
+		if len(channels) != 1 || channels[0] != "stdout" && channels[0] != "stderr" {
+			return status.Error(codes.InvalidArgument, "invalid Mac command output channel")
+		}
+		if socket.output == nil {
+			return status.Error(codes.FailedPrecondition, "live output requires a private Mac action without secrets")
+		}
+		return socket.output.watchOutput(ctx, channels[0], stream)
+	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket.path)
 	if err != nil {
 		return err
