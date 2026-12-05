@@ -108,6 +108,25 @@ func ValidateOutputPaths(outputs []string) error {
 	return nil
 }
 
+type failureShellKey struct{}
+
+type failureShellFunc func(context.Context, mac.InteractiveClient, string, Action, error) error
+
+// WithFailureShell opens an interactive shell on the original failed
+// workspace before the provider disposes of it.
+func WithFailureShell(ctx context.Context, shell func(context.Context, mac.InteractiveClient, string, Action, error) error) context.Context {
+	return context.WithValue(ctx, failureShellKey{}, failureShellFunc(shell))
+}
+
+type macCommandFailure struct {
+	error
+	workspaceHeld bool
+}
+
+func (err *macCommandFailure) Unwrap() error { return err.error }
+
+const failureMarker = "failure-shell-exit"
+
 // Run holds the control stream open until all output bytes are in the engine.
 // Disconnecting before a clean release makes the provider discard or fence the Mac.
 func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) error {
@@ -122,6 +141,21 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	shell, _ := ctx.Value(failureShellKey{}).(failureShellFunc)
+	interactive, canOpenTerminal := client.(mac.InteractiveClient)
+	var shellUnavailable error
+	if shell != nil {
+		switch {
+		case len(lease.GetSecrets()) != 0:
+			shellUnavailable = errors.New("cannot open a Mac failure shell for a command that uses secrets")
+		case !canOpenTerminal || !lease.GetPrivateMachine() || !mac.ValidContainerRoot(action.Root):
+			shellUnavailable = errors.New("cannot open a failure shell without a private Mac container workspace")
+		}
+	}
+	wantsShell := shell != nil && shellUnavailable == nil
+	if wantsShell {
+		ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugWorkspaceHeader, action.Root)
+	}
 	stream, ready, err := acquireLease(ctx, client, lease)
 	if err != nil {
 		return nil, fmt.Errorf("acquire Mac: %w", err)
@@ -182,7 +216,27 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if lease.GetPrivateMachine() || lease.GetCaptureMachine() || lease.GetRoot() {
 		action.SkipCache = true
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot()); err != nil {
+	canHold := wantsShell && slices.Equal(header.Get(mac.DebugWorkspaceHeader), []string{action.Root})
+	if wantsShell && !canHold {
+		shellUnavailable = errors.New("the Mac provider did not offer a failure shell for this workspace")
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot(), canHold); err != nil {
+		var failed *macCommandFailure
+		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
+			switch {
+			case shellUnavailable != nil:
+				err = errors.Join(err, shellUnavailable)
+			case !failed.workspaceHeld:
+				err = errors.Join(err, errors.New("the failed Mac workspace is not available for a shell"))
+			default:
+				err = errors.Join(err, shell(ctx, interactive, ready.GetId(), action, err))
+			}
+		}
+		if lease.GetCaptureMachine() {
+			// EOF before the capture request tells the provider to dispose of
+			// this guest. Wait for cleanup when the client is still connected.
+			err = errors.Join(err, finishLease(ctx, stream, false, false))
+		}
 		return nil, err
 	}
 	if !lease.GetCaptureMachine() {
@@ -266,10 +320,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false)
+	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false, false)
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot bool) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -296,6 +350,9 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if a.Root != "" {
 		args = append(args, "--container-root", a.Root)
 	}
+	if holdFailure {
+		args = append(args, "--hold-failure")
+	}
 	args = append(args, a.Workdir, secretFile, string(mode), outputCount)
 	args = append(args, a.Outputs...)
 	if asRoot {
@@ -308,6 +365,9 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	}
 	if measureSimulator {
 		outputs = append(outputs, simulatorUsageFile)
+	}
+	if holdFailure {
+		outputs = append(outputs, failureMarker)
 	}
 	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  map[string]string{"dagger.mac.state": state},
@@ -336,9 +396,27 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		return s
 	}
 	if !ec.Result.IsOk() {
-		return errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, scrub(logs.Stderr())), ec.Result.Err)
+		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, scrub(logs.Stderr())), ec.Result.Err)
+		if ec.Result.Status == command.NonZeroExitResultStatus {
+			return &macCommandFailure{
+				error: failure, workspaceHeld: holdFailure && verifiedFailureMarker(ctx, c, ec.Metadata, ec.Result.ExitCode),
+			}
+		}
+		return failure
 	}
 	return downloadOutputs(ctx, c, a, ec, dest, scrub(logs.Stdout()))
+}
+
+func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
+	want := strconv.Itoa(status) + "\n"
+	digest, ok := md.OutputFileDigests[failureMarker]
+	if !ok || digest.Size != int64(len(want)) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, _, err := client.ReadBlob(ctx, digest)
+	return err == nil && string(data) == want
 }
 
 func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string) (rerr error) {

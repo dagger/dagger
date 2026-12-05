@@ -12,4 +12,9 @@ const (
 	RootLeaseHeader = "dagger-mac-root"
 	// PrivateMachineHeader confirms that the action owns a disposable VM.
 	PrivateMachineHeader = "dagger-mac-private-machine"
+	// DebugWorkspaceHeader requests a held terminal for this workspace, then
+	// acknowledges the workspace root if the provider can offer it.
+	DebugWorkspaceHeader = "dagger-mac-debug-workspace"
+	// DebugLeaseHeader selects the live failed lease on the terminal RPC.
+	DebugLeaseHeader = "dagger-mac-debug-lease"
 )

@@ -156,6 +156,8 @@ reserve_input_paths("$control/input.paths", $workspace);
 system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $workspace) == 0
     or die "Extract Mac workspace: $?\n";
 exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
+my $hold_failure = defined $container_root && @ARGV && $ARGV[0] eq "--hold-failure";
+shift @ARGV if $hold_failure;
 
 my ($workdir, $secret_file, $mode, $count) = splice @ARGV, 0, 4;
 my $full_workspace = $count eq "all";
@@ -229,7 +231,15 @@ if ($mode eq "shared" || $mode eq "private") {
     waitpid($watcher, 0);
 }
 publish_control_file($sample_dest) if $sampler && -f $sample_dest;
-exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status != 0;
+if ($status != 0) {
+    my $exit_code = $status & 127 ? 128 + ($status & 127) : $status >> 8;
+    if ($hold_failure && open(my $marker, ">", "$control/failure-shell-exit")) {
+        print {$marker} "$exit_code\n";
+        close $marker;
+        publish_control_file("$control/failure-shell-exit");
+    }
+    exit($exit_code);
+}
 if ($full_workspace) {
     lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
     system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, ".") == 0
