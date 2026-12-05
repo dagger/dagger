@@ -86,6 +86,11 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 		return err
 	}
 	p.mu.Lock()
+	socket := p.connections[g.id]
+	if socket.debug != nil && socket.debug.done != nil {
+		p.mu.Unlock()
+		return status.Error(codes.FailedPrecondition, "cannot capture a Mac after opening its failure shell")
+	}
 	delete(p.connections, g.id)
 	p.mu.Unlock()
 	if g.tunnel != nil {

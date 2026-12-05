@@ -9,18 +9,98 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkgwpb "github.com/dagger/dagger/internal/buildkit/frontend/gateway/pb"
+	"google.golang.org/grpc/metadata"
 )
 
 func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string) (rerr error) {
 	if len(args) == 0 {
 		args = []string{"/bin/zsh"}
 	}
-	if args[0] == "" || strings.HasPrefix(args[0], "-") {
+	if err := validateMacTerminalCommand(args); err != nil {
+		return err
+	}
+	// Evaluate before opening the terminal. A pending command can itself open
+	// a failure shell, and the CLI can attach to only one terminal at a time.
+	if err := EvaluateMacContainer(ctx, container); err != nil {
+		return err
+	}
+	machine, err := MacContainerMachine(ctx, container)
+	if err != nil {
+		return err
+	}
+	workspace, err := packMacWorkspace(ctx, container.Workspace)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if workspace != nil {
+			rerr = errors.Join(rerr, workspace.Close())
+		}
+	}()
+	client, lease, err := ResolveMacState(ctx, machine)
+	if err != nil {
+		return err
+	}
+	return relayMacTerminal(ctx, id, nil, func(ctx context.Context, size *mac.TerminalSize) (mac.Interactive_TerminalClient, error) {
+		start := &mac.TerminalStart{
+			Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
+			Args: args, InitialSize: size,
+			WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
+		}
+		stream, err := openMacTerminalStream(ctx, client, start)
+		if err != nil {
+			return nil, err
+		}
+		sendErr := sendMacTerminalArchive(stream, workspace)
+		closeErr := workspace.Close()
+		workspace = nil
+		if sendErr != nil {
+			return nil, errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
+		}
+		return stream, closeErr
+	})
+}
+
+func macFailureShell(ctx context.Context, client mac.InteractiveClient, leaseID string, action macexec.Action, execErr error, args []string) error {
+	if len(args) == 0 {
+		args = []string{"/bin/sh"}
+	}
+	if err := validateMacTerminalCommand(args); err != nil {
+		return err
+	}
+	curCall := dagql.CurrentCall(ctx)
+	if curCall == nil {
+		return errors.New("cannot open a Mac failure shell without a current call")
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return err
+	}
+	id, err := cache.RecipeIDForCall(ctx, curCall)
+	if err != nil {
+		return err
+	}
+	return relayMacTerminal(ctx, id, execErr, func(ctx context.Context, size *mac.TerminalSize) (mac.Interactive_TerminalClient, error) {
+		return openMacFailureShell(ctx, client, leaseID, action, args, size)
+	})
+}
+
+func openMacFailureShell(ctx context.Context, client mac.InteractiveClient, leaseID string, action macexec.Action, args []string, size *mac.TerminalSize) (mac.Interactive_TerminalClient, error) {
+	ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugLeaseHeader, leaseID)
+	return openMacTerminalStream(ctx, client, &mac.TerminalStart{
+		Args: args, InitialSize: size,
+		WorkspaceRoot: action.Root, Workdir: action.Workdir, Env: action.Env,
+	})
+}
+
+func validateMacTerminalCommand(args []string) error {
+	if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 		return errors.New("a Mac terminal requires a command")
 	}
 	for _, arg := range args {
@@ -28,7 +108,27 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 			return errors.New("Mac terminal arguments cannot contain NUL")
 		}
 	}
-	term, _, err := prepTerminal(ctx, id, nil)
+	return nil
+}
+
+func openMacTerminalStream(ctx context.Context, client mac.InteractiveClient, start *mac.TerminalStart) (mac.Interactive_TerminalClient, error) {
+	stream, err := client.Terminal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := stream.Send(&mac.TerminalRequest{Message: &mac.TerminalRequest_Start{Start: start}}); err != nil {
+		return nil, fmt.Errorf("start Mac terminal: %w", macTerminalSendError(stream, err))
+	}
+	return stream, nil
+}
+
+func relayMacTerminal(
+	ctx context.Context,
+	id *call.ID,
+	execErr error,
+	open func(context.Context, *mac.TerminalSize) (mac.Interactive_TerminalClient, error),
+) (rerr error) {
+	term, _, err := prepTerminal(ctx, id, execErr)
 	if err != nil {
 		return err
 	}
@@ -54,49 +154,9 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 		case <-ctx.Done():
 		}
 	})
-
-	if err := EvaluateMacContainer(ctx, container); err != nil {
-		return err
-	}
-	machine, err := MacContainerMachine(ctx, container)
+	stream, err := open(ctx, size)
 	if err != nil {
 		return err
-	}
-	workspace, err := packMacWorkspace(ctx, container.Workspace)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if workspace != nil {
-			rerr = errors.Join(rerr, workspace.Close())
-		}
-	}()
-	client, lease, err := ResolveMacState(ctx, machine)
-	if err != nil {
-		return err
-	}
-	stream, err := client.Terminal(ctx)
-	if err != nil {
-		return err
-	}
-	start := &mac.TerminalStart{
-		Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
-		Args: args, InitialSize: size,
-		WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
-	}
-	if err := stream.Send(&mac.TerminalRequest{Message: &mac.TerminalRequest_Start{Start: start}}); err != nil {
-		return fmt.Errorf("start Mac terminal: %w", macTerminalSendError(stream, err))
-	}
-	if workspace != nil {
-		sendErr := sendMacTerminalArchive(stream, workspace)
-		closeErr := workspace.Close()
-		workspace = nil
-		if sendErr != nil {
-			return errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
-		}
-		if closeErr != nil {
-			return closeErr
-		}
 	}
 
 	var sendMu sync.Mutex

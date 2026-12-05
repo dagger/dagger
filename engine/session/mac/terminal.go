@@ -15,6 +15,7 @@ import (
 
 	"github.com/creack/pty"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -43,6 +44,9 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	if !terminalPTYAvailable {
 		return status.Error(codes.Unimplemented, "the Mac provider requires a Unix host for a terminal")
 	}
+	if ids := metadata.ValueFromIncomingContext(ctx, DebugLeaseHeader); len(ids) != 0 {
+		return p.serveFailureTerminal(ctx, ids, req, stream)
+	}
 	m, _, err := p.lookup(req.Environment, req.State)
 	if err != nil {
 		return err
@@ -68,7 +72,7 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 			return err
 		}
 	}
-	return g.serveTerminal(ctx, req, stream)
+	return g.serveTerminal(ctx, req, stream, false)
 }
 
 func validateTerminalStart(req *TerminalStart) error {
@@ -167,7 +171,7 @@ func (g *guest) stageInteractiveWorkspace(ctx context.Context, archive *terminal
 	return nil
 }
 
-func (g *guest) terminalCommand(req *TerminalStart) string {
+func (g *guest) terminalCommand(req *TerminalStart, asRoot bool) string {
 	var script strings.Builder
 	script.WriteString("set -e\n")
 	if req.Workdir != "" {
@@ -187,10 +191,14 @@ func (g *guest) terminalCommand(req *TerminalStart) string {
 		}
 	}
 	script.WriteString("exec " + argv(req.Args))
-	return g.leaseScript("exec " + argv([]string{"/bin/sh", "-c", script.String()}))
+	command := []string{"/bin/sh", "-c", script.String()}
+	if asRoot {
+		command = append([]string{"/usr/bin/sudo", "-n", "--"}, command...)
+	}
+	return g.leaseScript("exec " + argv(command))
 }
 
-func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream Interactive_TerminalServer) error {
+func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream Interactive_TerminalServer, asRoot bool) error {
 	processCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -201,7 +209,7 @@ func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream In
 		return err
 	}
 	options = slices.DeleteFunc(options, func(opt string) bool { return opt == "-T" })
-	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req))
+	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req, asRoot))
 	cmd := exec.CommandContext(processCtx, g.sshProgram(), options...)
 	cmd.Env = append(cmd.Environ(), "TERM=xterm-256color")
 	master, err := startTerminalPTY(cmd, req.InitialSize)
