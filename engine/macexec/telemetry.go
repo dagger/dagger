@@ -67,16 +67,22 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 		// its timing or resources as fresh work on this cache hit.
 		return
 	}
-	if request == nil || result.Status == command.RemoteErrorResultStatus {
+	if result.Status == command.RemoteErrorResultStatus {
 		return
 	}
-	emitMacPhase(ctx, "Queue Mac command", md.EventTimes[command.EventServerQueued])
-	emitMacPhase(ctx, "Fetch Mac worker inputs", md.EventTimes[command.EventServerWorkerInputFetch])
-	recordRemoteCommand(ctx, md, result)
-	if interval := md.EventTimes[command.EventServerWorkerExecution]; simulator != nil && validInterval(interval) {
-		recordSimulatorUsage(ctx, simulator, interval)
+	worker := placeWorkerPhases(request, workerPhases{
+		queue:  md.EventTimes[command.EventServerQueued],
+		fetch:  md.EventTimes[command.EventServerWorkerInputFetch],
+		exec:   md.EventTimes[command.EventServerWorkerExecution],
+		upload: md.EventTimes[command.EventServerWorkerOutputUpload],
+	})
+	emitMacPhase(ctx, "Queue Mac command", worker.queue)
+	emitMacPhase(ctx, "Fetch Mac worker inputs", worker.fetch)
+	recordRemoteCommand(ctx, worker.exec, md, result)
+	if simulator != nil && worker.exec != nil {
+		recordSimulatorUsage(ctx, simulator, worker.exec)
 	}
-	emitMacPhase(ctx, "Upload Mac worker outputs", md.EventTimes[command.EventServerWorkerOutputUpload])
+	emitMacPhase(ctx, "Upload Mac worker outputs", worker.upload)
 }
 
 func emitMacPhase(ctx context.Context, name string, interval *command.TimeInterval, attrs ...attribute.KeyValue) {
@@ -91,8 +97,7 @@ func validInterval(interval *command.TimeInterval) bool {
 	return interval != nil && !interval.From.IsZero() && !interval.To.IsZero() && !interval.To.Before(interval.From)
 }
 
-func recordRemoteCommand(ctx context.Context, md *command.Metadata, result *command.Result) {
-	interval := md.EventTimes[command.EventServerWorkerExecution]
+func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md *command.Metadata, result *command.Result) {
 	if !validInterval(interval) {
 		return
 	}
