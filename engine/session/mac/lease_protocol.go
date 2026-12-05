@@ -17,4 +17,8 @@ const (
 	DebugWorkspaceHeader = "dagger-mac-debug-workspace"
 	// DebugLeaseHeader selects the live failed lease on the terminal RPC.
 	DebugLeaseHeader = "dagger-mac-debug-lease"
+	// LiveOutputHeader confirms that a private worker can stream command logs.
+	LiveOutputHeader = "dagger-mac-live-output"
+	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
+	OutputChannelHeader = "dagger-mac-output-channel"
 )

@@ -64,6 +64,9 @@ func advertisePrivateLease(ctx context.Context, stream Machines_LeaseServer, g *
 	if r.CaptureMachine {
 		header.Set(CaptureMachineHeader, "1")
 	}
+	if allowsLiveOutput(r) {
+		header.Set(LiveOutputHeader, "1")
+	}
 	if len(header) != 0 {
 		return stream.SetHeader(header)
 	}

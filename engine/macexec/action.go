@@ -22,6 +22,7 @@ import (
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -220,7 +221,11 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if wantsShell && !canHold {
 		shellUnavailable = errors.New("the Mac provider did not offer a failure shell for this workspace")
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot(), canHold); err != nil {
+	var liveOutput macLiveOutput
+	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
+		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot(), canHold, liveOutput); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -320,10 +325,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false, false)
+	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false, false, macLiveOutput{})
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -377,9 +382,15 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if err != nil {
 		return err
 	}
+	stdio := telemetry.SpanStdio(ctx, instrumentation)
+	defer stdio.Close()
+	stdout := macOutputStream{name: "stdout", dst: stdio.Stdout}
+	stderr := macOutputStream{name: "stderr", dst: stdio.Stderr}
 	ec.GetCachedResult()
 	if ec.Result == nil {
+		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
 		ec.ExecuteRemotely()
+		stopOutput()
 	}
 	var simulator *simulatorUsage
 	if measureSimulator && ec.Result.Status != command.CacheHitResultStatus {
@@ -395,8 +406,11 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 		return s
 	}
+	out, errOut := scrub(logs.Stdout()), scrub(logs.Stderr())
+	stdout.finish(out)
+	stderr.finish(errOut)
 	if !ec.Result.IsOk() {
-		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, scrub(logs.Stderr())), ec.Result.Err)
+		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, errOut), ec.Result.Err)
 		if ec.Result.Status == command.NonZeroExitResultStatus {
 			return &macCommandFailure{
 				error: failure, workspaceHeld: holdFailure && verifiedFailureMarker(ctx, c, ec.Metadata, ec.Result.ExitCode),
@@ -404,7 +418,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 		return failure
 	}
-	return downloadOutputs(ctx, c, a, ec, dest, scrub(logs.Stdout()))
+	return downloadOutputs(ctx, c, a, ec, dest, out)
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
