@@ -26,14 +26,14 @@ func (s macSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(macMachineInternalView))
 	srv.InstallObject(dagql.NewClass[*core.MacContainer](srv).View(view))
 	dagql.Fields[*core.Query]{
-		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider"),
-		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput),
-		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput),
+		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider").PassthroughTelemetry(),
+		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
+		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
 			Doc("Create a Mac container. Acquire a Mac when an action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
-		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView),
+		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView).PassthroughTelemetry(),
 	}.Install(srv)
 	dagql.Fields[*core.MacContainer]{
 		dagql.Func("withDirectory", s.withDirectory).Doc("Copy a directory to a path on the Mac."),
@@ -63,8 +63,8 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last command."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
-		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput),
-		dagql.NodeFunc("__macContainerWorkspace", core.MacContainerWorkspace).WithInput(dagql.PerClientInput),
+		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
+		dagql.NodeFunc("__macContainerWorkspace", core.MacContainerWorkspace).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 	}.Install(srv)
 }
 
