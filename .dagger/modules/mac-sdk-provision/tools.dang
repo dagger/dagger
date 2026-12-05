@@ -1,25 +1,18 @@
-let sdkTools(sdk: String!): Directory! {
-  let tools = Dagger.directory()
-  if (sdk == "go") {
-    let goToolchain = Dagger.http("https://dl.google.com/go/go1.23.12.darwin-arm64.tar.gz")
-      .extract(stripComponents: 1)
-    return tools.withDirectory("go", goToolchain)
-  }
-
-  if (sdk == "python") {
-    let uv = Dagger.http("https://github.com/astral-sh/uv/releases/download/0.10.3/uv-aarch64-apple-darwin.tar.gz")
-      .extract(stripComponents: 1, include: ["uv"])
-    return tools.withFile("bin/uv", uv.file("uv"))
-  }
-
+let sdkTools: Directory! {
+  let goToolchain = Dagger.http("https://dl.google.com/go/go1.23.12.darwin-arm64.tar.gz")
+    .extract(stripComponents: 1)
+  let uv = Dagger.http("https://github.com/astral-sh/uv/releases/download/0.10.3/uv-aarch64-apple-darwin.tar.gz")
+    .extract(stripComponents: 1, include: ["uv"])
   let node = Dagger.http("https://nodejs.org/dist/v22.22.0/node-v22.22.0-darwin-arm64.tar.xz")
     .extract(stripComponents: 1)
   let yarn = Dagger.http("https://registry.npmjs.org/yarn/-/yarn-1.22.22.tgz")
     .extract(stripComponents: 1)
   let bun = Dagger.http("https://github.com/oven-sh/bun/releases/download/bun-v1.3.0/bun-darwin-aarch64.zip")
     .extract(stripComponents: 1, include: ["bun"])
-  tools
+  Dagger.directory()
+    .withDirectory("go", goToolchain)
     .withDirectory("node", node)
     .withDirectory("yarn", yarn)
+    .withFile("bin/uv", uv.file("uv"))
     .withFile("bin/bun", bun.file("bun"))
 }

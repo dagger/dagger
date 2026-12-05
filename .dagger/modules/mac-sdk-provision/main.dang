@@ -1,10 +1,9 @@
 """Test SDK downloads of the published Dagger CLI on macOS 15 for Apple silicon."""
 type MacSdkProvision {
-  """Run the provisioning tests for go, python, or typescript (Node and Bun)."""
+  """Run the provisioning tests for Go, Python, and TypeScript (Node and Bun)."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub test(
     ws: Workspace!,
-    sdk: String!,
     """Dagger engine URL or Docker image URL."""
     runnerHost: String!,
     """Release tag, commit SHA, or head."""
@@ -14,7 +13,6 @@ type MacSdkProvision {
     """Base64-encoded Docker context for a disposable daemon. Required for a Docker image URL."""
     dockerContext: Secret,
   ): String! {
-    if (!["go", "python", "typescript"].contains(sdk)) { raise "Use go, python, or typescript." }
     if (runnerHost == "") { raise "Set runnerHost to a Dagger engine URL or Docker image URL." }
     let useDocker = runnerHost.hasPrefix("docker-image://")
     if (useDocker and dockerContext == null) { raise "Set dockerContext for a Docker image URL." }
@@ -22,9 +20,10 @@ type MacSdkProvision {
 
     let releasePath = if (version.hasPrefix("v")) { "releases/" + version.trimPrefix("v") } else { "main/" + version }
     let artifacts = releaseBase.trimRight("/") + "/" + releasePath
-    let src = ws.directory("sdk/" + sdk, exclude: [".venv", "node_modules", "dist", "**/__pycache__", "**/.pytest_cache"])
+    let src = ws.directory("sdk", include: ["go", "python", "typescript"],
+      exclude: ["**/.venv", "**/node_modules", "**/dist", "**/__pycache__", "**/.pytest_cache"])
     let guest = Dagger.mac(arch: "arm64", macOSVersion: "15")
-      .withDirectory(".sdk-tools", sdkTools(sdk))
+      .withDirectory(".sdk-tools", sdkTools)
       .withDirectory("src", src)
       .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_URL", artifacts + "/dagger_" + version + "_darwin_arm64.tar.gz")
       .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL", artifacts + "/checksums.txt")
@@ -38,7 +37,7 @@ type MacSdkProvision {
         .withFile(".sdk-tools/bin/docker", cli.file("docker"))
         .withSecretVariable("PROVISION_DOCKER_CONTEXT", dockerContext)
     }
-    guest.withExec(["/bin/bash", "test.sh", sdk],
+    guest.withExec(["/bin/bash", "test.sh"],
       noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).stdout
   }
 }

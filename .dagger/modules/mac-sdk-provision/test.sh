@@ -21,14 +21,16 @@ if [[ $_EXPERIMENTAL_DAGGER_RUNNER_HOST == docker-image://* ]]; then
   docker pull "$image" >&2
 fi
 
-cd src
-case "$1" in
-  go) GOTOOLCHAIN=auto go test -v -p 1 -count=1 -run TestProvision ./... ;;
-  python) uv run pytest -xm provision ;;
-  typescript)
-    yarn install --frozen-lockfile
-    yarn test:node -g 'Automatic Provisioned CLI Binary'
-    yarn test:bun -g 'Automatic Provisioned CLI Binary'
-    ;;
-esac >&2
-printf '%s SDK provisioning passed on %s\n' "$1" "$(uname -m)"
+{
+  cd src/go
+  GOTOOLCHAIN=auto go test -v -p 1 -count=1 -run TestProvision ./...
+
+  cd ../python
+  uv run pytest -xm provision
+
+  cd ../typescript
+  yarn install --frozen-lockfile
+  yarn test:node -g 'Automatic Provisioned CLI Binary'
+  yarn test:bun -g 'Automatic Provisioned CLI Binary'
+} >&2
+printf 'SDK provisioning passed on %s\n' "$(uname -m)"
