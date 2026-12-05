@@ -151,10 +151,11 @@ func artifactTableCoordinates(item listedArtifact) []flattening.Coordinate {
 
 func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]string) error {
 	canonicalRows := make([][]flattening.Coordinate, len(items))
-	described, absolute := false, false
+	described, absolute, reasoned := false, false, false
 	for i, item := range items {
 		canonicalRows[i] = artifactTableCoordinates(item)
 		described = described || firstDescriptionLine(item.Description) != ""
+		reasoned = reasoned || item.Reason != ""
 		addr, err := dagaddress.Parse(item.URI)
 		if err != nil {
 			return err
@@ -180,6 +181,9 @@ func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]
 	if described {
 		header = append(header, "DESCRIPTION")
 	}
+	if reasoned {
+		header = append(header, "REASON")
+	}
 	header = append(header, "LINK")
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	if _, err := fmt.Fprintln(writer, strings.Join(header, "\t")); err != nil {
@@ -203,6 +207,9 @@ func writeArtifactTable(out io.Writer, items []listedArtifact, names map[string]
 		}
 		if described {
 			row = append(row, firstDescriptionLine(item.Description))
+		}
+		if reasoned {
+			row = append(row, item.Reason)
 		}
 		row = append(row, item.URI)
 		for i, value := range row {

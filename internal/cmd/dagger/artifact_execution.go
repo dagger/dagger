@@ -46,6 +46,10 @@ type artifactExecutionItem struct {
 	CheckGroup string
 	Workspace  *struct{ ID core.ID }
 	TypeURI    string
+	// ModuleName and Coordinates are read for the commands that tell checks
+	// apart across two workspaces: see readKeyedEvaluationItems.
+	ModuleName  string
+	Coordinates []struct{ Dimension, Key string }
 }
 
 type artifactExecutionError struct {
@@ -57,17 +61,46 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 	if maxConcurrency < 0 {
 		return nil, fmt.Errorf("maxConcurrency must not be negative: %d", maxConcurrency)
 	}
+	items, err := readEvaluationItems(ctx, dag, artifacts)
+	finishArtifactPreparation(ctx, err)
+	if err != nil {
+		return nil, err
+	}
+	return runArtifactItems(ctx, dag, items, failFast, maxConcurrency)
+}
+
+// readEvaluationItems lists the items of a selection that evaluating it runs,
+// one for each check, generator or collection item.
+func readEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactExecutionItem, error) {
+	return readEvaluationItemsWith(ctx, dag, artifacts, addressFields)
+}
+
+// readKeyedEvaluationItems reads the items with what makes the key of each
+// check, in the same query.
+func readKeyedEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactExecutionItem, error) {
+	return readEvaluationItemsWith(ctx, dag, artifacts, addressFields+" "+keyFields)
+}
+
+const (
+	// addressFields reads the address of each item.
+	addressFields = "uri(dimensionKeys: true)"
+	// keyFields reads what makes the key of each check.
+	keyFields = "moduleName coordinates: dimensionKeys(all: true) { dimension key }"
+)
+
+// readEvaluationItemsWith reads the items with the fields every run needs, and
+// with extraFields.
+func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, extraFields string) ([]artifactExecutionItem, error) {
 	preparationCtx := artifactPreparationContext(ctx)
 	id, err := artifacts.ID(preparationCtx)
 	if err != nil {
-		finishArtifactPreparation(ctx, err)
 		return nil, err
 	}
 	var response struct {
 		Selection struct{ Items []artifactExecutionItem }
 	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		 items: __evaluationItems { id uri(dimensionKeys: true) typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } }
+		 items: __evaluationItems { id typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } ` + extraFields + ` }
 		} } }`
 	err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 	if isMissingCheckGroupField(err) {
@@ -76,24 +109,28 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 		err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 	}
 	if err != nil {
-		finishArtifactPreparation(ctx, err)
 		return nil, err
 	}
-	finishArtifactPreparation(ctx, nil)
-	groups := newCheckGroups(ctx, response.Selection.Items)
+	return response.Selection.Items, nil
+}
+
+// runArtifactItems evaluates items, as many at once as maxConcurrency says
+// (all of them for 0), and returns their results in their order.
+func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactExecutionItem, failFast bool, maxConcurrency int) ([]artifactValueResult, error) {
+	groups := newCheckGroups(ctx, items)
 	defer groups.close()
-	results := make([]artifactValueResult, len(response.Selection.Items))
+	results := make([]artifactValueResult, len(items))
 	// Each With method copies the job list. Configure each job from empty
 	// defaults and collect it once, so building the list stays linear.
 	defaults := parallel.New().WithRollupSpans(true)
 	jobs := parallel.New().WithFailFast(failFast)
-	jobs.Jobs = make([]parallel.Job, 0, len(response.Selection.Items))
+	jobs.Jobs = make([]parallel.Job, 0, len(items))
 	var limit *semaphore.Weighted
 	if maxConcurrency > 0 {
 		limit = semaphore.NewWeighted(int64(maxConcurrency))
 	}
 	var syncFields sync.Map
-	for i, item := range response.Selection.Items {
+	for i, item := range items {
 		results[i].Artifact.URI, results[i].Artifact.Path = item.URI, item.Path
 		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
 		remote := isCheck && checksScaleOut && item.LoadError == "" && item.Workspace != nil
@@ -295,6 +332,12 @@ func artifactWorkspaceConfig(ctx context.Context, ws *core.Workspace) (*workspac
 
 // commandArtifacts applies shared filters to one selection of paths.
 func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+	return commandArtifactsAt(ctx, dag, ws, cmd, addresses, nil, strict, keys...)
+}
+
+// commandArtifactsAt is commandArtifacts listing the paths at, when there are
+// any, in place of those the addresses name: paths of what they select.
+func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
 	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return nil, err
@@ -321,7 +364,11 @@ func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 		return nil, err
 	}
 	shared.Query = append(shared.Query, keys...)
-	selection := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, keys...)})
+	include := at
+	if include == nil {
+		include = artifactPaths(parsed, keys...)
+	}
+	selection := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include})
 	if strict {
 		if err := requireArtifactModules(ctx, dag, selection, shared.DimensionFilters()); err != nil {
 			return nil, err
@@ -336,7 +383,7 @@ func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 			}
 			targets = listArtifactTargets(selection, cmd, defs)
 		} else {
-			targets, err = commandArtifactTargets(ctx, dag, cmd, selection)
+			targets, err = commandArtifactTargets(ctx, dag, ws, cmd, selection)
 			if err != nil {
 				return nil, err
 			}
@@ -453,6 +500,12 @@ func isArtifactCommand(cmd *cobra.Command) bool {
 }
 
 func commandArtifactsWithFlags(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, strict bool) (*core.Artifacts, error) {
+	return commandArtifactsWithFlagsAt(ctx, dag, ws, cmd, addresses, nil, strict)
+}
+
+// commandArtifactsWithFlagsAt is commandArtifactsWithFlags listing the paths
+// at, as commandArtifactsAt does.
+func commandArtifactsWithFlagsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses, at []string, strict bool) (*core.Artifacts, error) {
 	keys := artifactKeyFlags(cmd)
 	if len(keys) > 0 {
 		parsed, err := parseArtifactAddresses(addresses)
@@ -470,7 +523,7 @@ func commandArtifactsWithFlags(ctx context.Context, dag *dagger.Client, ws *core
 			return nil, err
 		}
 	}
-	return commandArtifacts(ctx, dag, ws, cmd, addresses, strict, keys...)
+	return commandArtifactsAt(ctx, dag, ws, cmd, addresses, at, strict, keys...)
 }
 
 func validateArtifactListFlags(cmd *cobra.Command) error {

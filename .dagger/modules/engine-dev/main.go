@@ -19,12 +19,14 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"dagger/engine-dev/build"
+	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 	clidev "dagger/engine-dev/internal/dagger/clients/cli-dev"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
 
 func New(
+	ctx context.Context,
 	ws *dagger.Workspace,
 	// A configurable part of the IP subnet managed by the engine
 	// Change this to allow nested dagger engines
@@ -34,77 +36,116 @@ func New(
 	// to ensure they can access private registries
 	// +optional
 	clientDockerConfig *dagger.Secret,
-) *EngineDev {
+	// Git commit to stamp the engine, the CLI and the test binaries with.
+	// Without one they are built unstamped: engine-dev doesn't read the
+	// workspace's Git repository, so builds from different commits of the
+	// same source are the same builds. A build that is shipped or deployed,
+	// such as a publish or an export of an engine or a CLI, is stamped only
+	// when its commit is given here.
+	// +optional
+	vcsCommit string,
+	// Whether the tree of vcsCommit had uncommitted changes
+	// +optional
+	vcsDirty bool,
+	// The engine's source, as New filters the workspace's, for a caller that
+	// holds it. The workspace's when unset.
+	// +optional
+	source *dagger.Directory,
+) (*EngineDev, error) {
+	if source == nil {
+		source = engineSource(ws)
+	}
+	goSDK, err := goSDK(ctx, ws)
+	if err != nil {
+		return nil, fmt.Errorf("the workspace's go-sdk: %w", err)
+	}
 	return &EngineDev{
-		Ws: ws,
-		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
-			// No .git: tests run their clients inside this source, and a .git
-			// there would make every client a workspace client sharing one
-			// dagger.lock. CI's remote workspace has no .git either. Built
-			// binaries get their VCS info from ws instead; see vcsInfo.
-			Exclude: []string{
-				"*",
-				"!dagger.json",
-				"!**/dagger.json",
-				"!dagger.toml",
-				"!**/dagger.toml",
-				"!**/go.*",
-				"!**/*.dang",
-				"!core",
-				"!engine",
-				"!util",
-				"!network",
-				"!dagql",
-				"!analytics",
-				"!auth",
-				"!cmd",
-				"!internal",
-				"!sdk",
-				"sdk/**/examples",
-				"!cmd",
-				"!modules",
-				"!.dagger",
-				"!.changes",
-			},
-		}),
+		GoSDK:              goSDK,
+		VCSCommit:          vcsCommit,
+		VCSDirty:           vcsDirty,
+		Source:             source,
 		SubnetNumber:       subnetNumber,
 		ClientDockerConfig: clientDockerConfig,
-	}
+	}, nil
 }
 
-// vcsInfo resolves the git HEAD commit and dirty state from the workspace for
-// stamping into built binaries. Errors are swallowed — a build proceeds with
-// whatever we collected (possibly nothing). Only the resolved scalars are
-// threaded onward; the Workspace itself is never stored or passed into a
-// build, which would make every affected cache key session-specific.
-func vcsInfo(ctx context.Context, ws *dagger.Workspace) (commit string, dirty bool) {
-	if ws == nil {
-		return "", false
-	}
-	git := ws.Git()
-	commit, err := git.Head().CommitSHA(ctx)
+// engineSource is the engine's source in ws. docs-dev's References copies this
+// filter; keep it in sync.
+func engineSource(ws *dagger.Workspace) *dagger.Directory {
+	return ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		// No .git: tests run their clients inside this source, and a .git
+		// there would make every client a workspace client sharing one
+		// dagger.lock. CI's remote workspace has no .git either. Stamped
+		// binaries get their VCS info from vcsCommit instead.
+		Exclude: []string{
+			"*",
+			"!dagger.json",
+			"!**/dagger.json",
+			"!dagger.toml",
+			"!**/dagger.toml",
+			"!**/go.*",
+			"!**/*.dang",
+			"!core",
+			"!engine",
+			"!util",
+			"!network",
+			"!dagql",
+			"!analytics",
+			"!auth",
+			"!cmd",
+			"!internal",
+			"!sdk",
+			"sdk/**/examples",
+			"!cmd",
+			"!modules",
+			"!.dagger",
+			"!.changes",
+		},
+	})
+}
+
+// goSDK is go-sdk's tree at the commit the workspace's module go-sdk pins
+// (dagger.toml): the go-sdk this repository's own Go modules are generated
+// with. Only the Go builds of an image's entries use it, so a workspace without
+// the module, such as a tree older than it, gives nil and fails only those. A
+// module that can't be read is an error: the engine-dev made of a nil would be
+// cached, and fail them after it can be read again.
+func goSDK(ctx context.Context, ws *dagger.Workspace) (*dagger.Directory, error) {
+	modules, err := ws.Modules(ctx)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
-	if clean, err := git.Uncommitted().IsEmpty(ctx); err == nil {
-		dirty = !clean
+	for _, module := range modules {
+		name, err := module.Name(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if name != "go-sdk" {
+			continue
+		}
+		source, err := module.Source(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return core.NewModuleSource(source).ContextDirectory().Sync(ctx)
 	}
-	return commit, dirty
+	return nil, nil
 }
 
-// vcs is the workspace's git commit and whether its tree has uncommitted
-// changes, which stamped builds carry. It is read when a build stamps it, not
-// when engine-dev is made: reading it brings the workspace's git checkout
-// into the engine, which a call that stamps nothing doesn't need.
-func (dev *EngineDev) vcs(ctx context.Context) (commit string, dirty bool) {
-	return vcsInfo(ctx, dev.Ws)
-}
-
-// builder builds the engine's source for version, stamped with the
-// workspace's git commit.
+// builder builds the engine's source for version, stamped with dev's commit.
 func (dev *EngineDev) builder(ctx context.Context, version string) (*build.Builder, error) {
-	commit, dirty := dev.vcs(ctx)
-	return build.NewBuilder(ctx, dev.Source, version, commit, dirty)
+	return build.NewBuilder(ctx, dev.Source, version, dev.VCSCommit, dev.VCSDirty)
+}
+
+// cli builds the CLI of the engine's source for version, stamped as the
+// engine is.
+func (dev *EngineDev) cli(version string) *clidev.CLIDev {
+	return clidev.New(clidev.CLIDevOpts{
+		Source:    dev.cliDevSource(),
+		Version:   version,
+		VCSCommit: dev.VCSCommit,
+		VCSDirty:  dev.VCSDirty,
+	})
 }
 
 // Creates a complete end-to-end build environment with CLI and engine for interactive testing
@@ -120,7 +161,9 @@ type EngineDev struct {
 	ImageEntries       bool // +private
 	ClientDockerConfig *dagger.Secret
 
-	Ws *dagger.Workspace // +private
+	GoSDK     *dagger.Directory // +private
+	VCSCommit string            // +private
+	VCSDirty  bool              // +private
 }
 
 func (dev *EngineDev) NetworkCidr() string {
@@ -252,7 +295,7 @@ func (dev *EngineDev) engine(ctx context.Context, builder *build.Builder, platfo
 		WithFile(engineEntrypointPath, entrypoint).
 		WithEntrypoint([]string{filepath.Base(engineEntrypointPath)})
 
-	cli := clidev.New(clidev.CLIDevOpts{Version: version, Ws: dev.Ws}).Binary(clidev.CLIDevBinaryOpts{
+	cli := dev.cli(version).Binary(clidev.CLIDevBinaryOpts{
 		Platform: platform,
 	})
 	ctr = ctr.
@@ -262,17 +305,6 @@ func (dev *EngineDev) engine(ctx context.Context, builder *build.Builder, platfo
 	// ctr = ctr.WithEnvVariable("BUILDKIT_SCHEDULER_DEBUG", "1")
 
 	return ctr, nil
-}
-
-// goSDK is go-sdk's tree at the commit this workspace's module go-sdk pins
-// (dagger.toml): the go-sdk this repository's own Go modules are generated
-// with.
-func (dev *EngineDev) goSDK(ctx context.Context) (*dagger.Directory, error) {
-	source, err := dev.Ws.Module("go-sdk").Source(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("the workspace's go-sdk: %w", err)
-	}
-	return core.NewModuleSource(source).ContextDirectory(), nil
 }
 
 // imageEntries are the cache entries an engine image of platform ships, which
@@ -354,15 +386,14 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *build.Builder, c
 	if err != nil {
 		return nil, nil, err
 	}
-	goSDK, err := dev.goSDK(ctx)
+	if dev.GoSDK == nil {
+		return nil, nil, errors.New("the workspace has no module go-sdk, which the Go image entries are made with")
+	}
+	goSDKVersions, err := build.ReadGoSDKVersions(ctx, dev.GoSDK)
 	if err != nil {
 		return nil, nil, err
 	}
-	goSDKVersions, err := build.ReadGoSDKVersions(ctx, goSDK)
-	if err != nil {
-		return nil, nil, err
-	}
-	seedGoSDK, err := builder.GoSDKImageEntriesSeed(ctx, goSDK, goSDKVersions.DefaultTarget)
+	seedGoSDK, err := builder.GoSDKImageEntriesSeed(ctx, dev.GoSDK, goSDKVersions.DefaultTarget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -751,7 +782,7 @@ func (dev *EngineDev) InstallClient(
 		// key of everything run in this container.
 		WithServiceBinding("dagger-engine", service).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", "tcp://dagger-engine:1234").
-		WithMountedFile(cliPath, clidev.New(clidev.CLIDevOpts{Source: dev.cliDevSource(), Ws: dev.Ws}).Binary()).
+		WithMountedFile(cliPath, dev.cli("").Binary()).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", cliPath).
 		WithSymlink(cliPath, "/usr/local/bin/dagger")
 	if cfg := dev.ClientDockerConfig; cfg != nil {
@@ -887,31 +918,64 @@ type targetResult struct {
 }
 
 // Every engine image target of a release builds, with its entries, without
-// being pushed; the entries can be made again after a prune; and the build
-// steps that have built to different bytes before build to the same bytes
-// twice.
+// being pushed, with only the engine and the CLI carrying the commit; the
+// entries can be made again after a prune; and the build steps that have
+// built to different bytes before build to the same bytes twice.
 // +check
 func (dev *EngineDev) ReleaseDryRun(ctx context.Context) error {
 	// One check rather than three: each is a few minutes of work, which as
 	// a check of its own would take a CI engine of its own.
 	return parallel.New().
 		WithJob("build the release's engine images", func(ctx context.Context) error {
-			return dev.Publish(
-				ctx,
-				"dagger-engine.dev", // image
-				// FIXME: why not from HEAD like the SDKs?
-				[]string{"main"}, // tag
-				true,             // dryRun
-				nil,              // registryUsername
-				nil,              // registryPassword
-			)
+			// As Publish builds them, without pushing them. A release stamps
+			// its commit; the dry run stamps one that stands for it.
+			// FIXME: why not from HEAD like the SDKs?
+			stamped := *dev
+			stamped.VCSCommit, stamped.VCSDirty = dryRunCommit, false
+			results, err := stamped.WithImageEntries().buildTargets(ctx, []string{"main"})
+			if err != nil {
+				return err
+			}
+			return onlyEngineStamped(ctx, results[0].Platforms[0], dryRunCommit)
 		}).
 		WithJob("make the image's entries again after a prune", dev.ImageEntriesAfterPrune).
 		WithJob("build reproducibly", dev.ReproducibleBuild).
 		Run(ctx)
 }
 
-// Publish all engine images to a registry
+// dryRunCommit is the commit ReleaseDryRun stamps. It is no commit of the
+// repository, so the check is the same one from one commit to the next.
+const dryRunCommit = "5f1d9c0e7a3b4d268c91e04fb7a2d6c3185e0f9a"
+
+// onlyEngineStamped fails unless, of what image, an engine image stamped with
+// commit, holds that was built from the source, only the engine and the CLI
+// carry the commit: any other binary stamped with it, or a cache entry that
+// holds one, differs at every commit, and so does its layer, which every host
+// then pulls again.
+func onlyEngineStamped(ctx context.Context, image *dagger.Container, commit string) error {
+	_, err := image.WithExec([]string{"sh", "-c", onlyEngineStampedScript, "sh",
+		commit, consts.EngineServerPath, cliPath,
+	}).Sync(ctx)
+	var execErr *dagger.ExecError
+	if errors.As(err, &execErr) {
+		return fmt.Errorf("the image's binaries and the commit %s: %s", commit, strings.TrimSpace(execErr.Stdout))
+	}
+	return err
+}
+
+// onlyEngineStampedScript fails unless the commit $1 is in the engine, $2,
+// and the CLI, $3, and in no other file under /usr or /opt, the image's
+// entries among them (distconsts.EngineContainerImageEntriesDir).
+const onlyEngineStampedScript = `commit=$1 engine=$2 cli=$3
+for f in "$engine" "$cli"; do
+	grep -q "$commit" "$f" || { echo "$f doesn't carry it"; exit 1; }
+done
+others=$(grep -rl "$commit" /usr /opt | grep -vx -e "$engine" -e "$cli")
+[ -z "$others" ] || { echo "carried by more than the engine and the CLI:"; echo "$others"; exit 1; }
+`
+
+// Publish all engine images to a registry. The images' engine and CLI carry a
+// commit only when engine-dev was given one (vcsCommit).
 // +cache="session"
 func (dev *EngineDev) Publish(
 	ctx context.Context,

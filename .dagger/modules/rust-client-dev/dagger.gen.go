@@ -3,6 +3,8 @@
 package main
 
 import (
+	enginedev "dagger/rust-client-dev/internal/dagger/clients/engine-dev"
+
 	core "dagger.io/dagger/core"
 
 	"context"
@@ -46,30 +48,27 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 
 func (r RustClientDev) MarshalJSON() ([]byte, error) {
 	var concrete struct {
-		OriginalWorkspace  *dagger.Directory
-		Workspace          *dagger.Directory
-		SourcePath         string
-		BaseContainer      *dagger.Container
-		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		OriginalWorkspace *dagger.Directory
+		Workspace         *dagger.Directory
+		SourcePath        string
+		BaseContainer     *dagger.Container
+		Engine            *enginedev.EngineDev
 	}
 	concrete.OriginalWorkspace = r.OriginalWorkspace
 	concrete.Workspace = r.Workspace
 	concrete.SourcePath = r.SourcePath
 	concrete.BaseContainer = r.BaseContainer
-	concrete.ClientDockerConfig = r.ClientDockerConfig
-	concrete.Ws = r.Ws
+	concrete.Engine = r.Engine
 	return json.Marshal(&concrete)
 }
 
 func (r *RustClientDev) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
-		OriginalWorkspace  *dagger.Directory
-		Workspace          *dagger.Directory
-		SourcePath         string
-		BaseContainer      *dagger.Container
-		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		OriginalWorkspace *dagger.Directory
+		Workspace         *dagger.Directory
+		SourcePath        string
+		BaseContainer     *dagger.Container
+		Engine            *enginedev.EngineDev
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -79,8 +78,7 @@ func (r *RustClientDev) UnmarshalJSON(bs []byte) error {
 	r.Workspace = concrete.Workspace
 	r.SourcePath = concrete.SourcePath
 	r.BaseContainer = concrete.BaseContainer
-	r.ClientDockerConfig = concrete.ClientDockerConfig
-	r.Ws = concrete.Ws
+	r.Engine = concrete.Engine
 	return nil
 }
 

@@ -222,6 +222,7 @@ func TestArtifactCollectionDimensionBinding(t *testing.T) {
 		expanded, err := selected.Expand(context.Background())
 		require.NoError(t, err)
 		require.Len(t, expanded.Entries, 1)
+		require.NotNil(t, expanded.Entries[0].View, "a key filter gives its entries the view that keeps those keys")
 		require.Equal(t, []*ArtifactDimensionKey{{Dimension: "app/items", Key: "a"}, {Dimension: "type:Item", Key: "items"}}, expanded.Entries[0].DimensionKeys)
 		uri, err := expanded.Entries[0].URI(ArtifactURIOpts{DimensionKeys: true})
 		require.NoError(t, err)

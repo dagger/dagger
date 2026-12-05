@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/client/pathutil"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/util/layercopy"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -190,8 +191,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.Func("initialized", s.legacyInitialized).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc("Whether .dagger/config.toml exists."),
-		dagql.NodeFunc("directory", s.directory).
-			WithInput(dagql.PerClientInput).
+		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceReadCacheKey[workspaceDirectoryArgs]).
 			Doc(`Returns a Directory from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -200,24 +200,21 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
 				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory.`),
 			),
-		dagql.NodeFunc("file", s.file).
-			WithInput(dagql.PerClientInput).
+		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceReadCacheKey[workspaceFileArgs]).
 			Doc(`Returns a File from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve. Relative paths (e.g., "go.mod") resolve from the workspace cwd; absolute paths (e.g., "/go.mod") resolve from the workspace root.`),
 			),
-		dagql.NodeFunc("glob", s.glob).
+		dagql.NodeFuncWithDynamicInputs("glob", s.glob, workspaceReadCacheKey[workspaceGlobArgs]).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
 			Doc(`Returns a list of files and directories that match the given pattern.`,
 				`Patterns match paths relative to the workspace root.`).
 			Args(
 				dagql.Arg("pattern").Doc(`Pattern to match (e.g., "*.md").`),
 			),
-		dagql.NodeFunc("search", s.search).
+		dagql.NodeFuncWithDynamicInputs("search", s.search, workspaceReadCacheKey[workspaceSearchArgs]).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
 			Doc(
 				`Searches for content matching the given regular expression or literal string.`,
 				`Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.`,
@@ -231,8 +228,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				args = append(args, (core.SearchOpts{}).Args()...)
 				return args
 			})()...),
-		dagql.NodeFunc("findUp", s.findUp).
-			WithInput(dagql.PerClientInput).
+		dagql.NodeFuncWithDynamicInputs("findUp", s.findUp, workspaceReadCacheKey[workspaceFindUpArgs]).
 			Doc(`Search for a file or directory by walking up from the start path within the workspace.`,
 				`Returns the absolute workspace path if found, or null if not found.`,
 				`Relative start paths resolve from the workspace cwd.`,
@@ -241,9 +237,8 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc(`The name of the file or directory to search for.`),
 				dagql.Arg("from").Doc(`Path to start the search from. Relative paths resolve from the workspace cwd; absolute paths resolve from the workspace root.`),
 			),
-		dagql.NodeFunc("findRoots", s.findRoots).
+		dagql.NodeFuncWithDynamicInputs("findRoots", s.findRoots, workspaceReadCacheKey[workspaceFindRootsArgs]).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
 			Doc(`Find project roots marked by any of the given filenames, starting from a path relative to the workspace cwd.`,
 				`Returns cwd-relative directory paths for every marked directory at or below start, plus the nearest marked ancestor when start itself is not marked.`,
 				`Each returned path is usable as-is with other workspace APIs, e.g. directory(path).`).
@@ -252,9 +247,8 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("markers").Doc(`File basenames that mark a project root (e.g. ["go.mod"] or ["deno.json", "deno.jsonc"]).`),
 				dagql.Arg("exclude").Doc(`Glob patterns pruning the walk below start (e.g. ["**/node_modules/**"]).`),
 			),
-		dagql.NodeFunc("git", s.git).
+		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceReadCacheKey[struct{}]).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
 			Doc("Git state for this workspace. Errors if the workspace is not in a git repository."),
 		dagql.NodeFunc("withNewFile", s.withNewFile).
 			View(AfterVersion("v1.0.0-0")).
@@ -765,7 +759,13 @@ func syntheticWorkspaceFromGitRef(
 	}
 	ws.SetRootfs(rootResult)
 	ws.SetSource(core.NewWorkspaceSourceGitRef(ref.Result))
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, ws)
+	inst, err := dagql.NewObjectResultForCurrentCall(ctx, srv, ws)
+	if err != nil {
+		return inst, err
+	}
+	// The workspace of one ref is the same one however it was reached, such as
+	// from a clean checkout or, through gitRefAsWorkspace, one with edits.
+	return withWorkspaceContentIdentity(ctx, inst)
 }
 
 func detectWorkspaceFilesInDirectory(
@@ -820,17 +820,19 @@ func (s *workspaceSchema) currentWorkspace(
 		return inst, err
 	}
 	// Each call is keyed separately, since a host checkout can change between
-	// calls. A workspace that holds its own content (a Git ref or an in-engine
-	// directory) can't, so identify it by that content: functions that take it
-	// then hit across calls, sessions and engines.
-	identity, ok, err := ws.ContentIdentity(ctx)
-	if err != nil {
+	// calls. A workspace that holds its own content can't.
+	return withWorkspaceContentIdentity(ctx, inst)
+}
+
+// withWorkspaceContentIdentity identifies a workspace that holds its own
+// content (a Git ref or an in-engine directory) by that content: functions that
+// take it then hit across calls, sessions and engines.
+func withWorkspaceContentIdentity(ctx context.Context, inst dagql.ObjectResult[*core.Workspace]) (dagql.ObjectResult[*core.Workspace], error) {
+	identity, ok, err := inst.Self().ContentIdentity(ctx)
+	if err != nil || !ok {
 		return inst, err
 	}
-	if ok {
-		return inst.WithContentDigest(ctx, identity)
-	}
-	return inst, nil
+	return inst.WithContentDigest(ctx, identity)
 }
 
 func (s *workspaceSchema) cwd(
@@ -979,16 +981,24 @@ func (s *workspaceSchema) workspaceReadPathExists(
 	resolvedPath string,
 ) (bool, error) {
 	rp := path.Clean(filepath.ToSlash(resolvedPath))
+	if exists, decided, err := workspaceOverlayDeltaExists(ctx, ws, rp); decided {
+		return exists, err
+	}
+	return s.workspaceBasePathExists(ctx, ws, rp)
+}
+
+// workspaceOverlayDeltaExists answers for a resolved path whose existence a
+// host workspace's edits decide; where they don't, the host decides.
+func workspaceOverlayDeltaExists(ctx context.Context, ws *core.Workspace, rp string) (exists, decided bool, _ error) {
+	delta, ok := ws.OverlayDeltaRoot()
+	if !ok {
+		return false, false, nil
+	}
 	// The delta contains created paths and parents of edited children. A
 	// touched path (or its descendants) is authoritative even when absent:
 	// deleting it must not expose the old host path again.
-	if delta, ok := ws.OverlayDeltaRoot(); ok {
-		_, exists, err := core.StatFSExists(ctx, &core.DirectoryStatFS{Dir: delta}, rp)
-		if err != nil || exists || ws.OverlayPathTouched(rp) {
-			return exists, err
-		}
-	}
-	return s.workspaceBasePathExists(ctx, ws, rp)
+	_, exists, err := core.StatFSExists(ctx, &core.DirectoryStatFS{Dir: delta}, rp)
+	return exists, err != nil || exists || ws.OverlayPathTouched(rp), err
 }
 
 // workspaceBasePathExists excludes host overlay edits: a path created only
@@ -1092,6 +1102,9 @@ func (s *workspaceSchema) resolveRootfsInner(
 				return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
 			}
 		}
+		if unedited, ok := uneditedReadRoot(ctx, ws, resolvedPath, filter, gitignore); ok {
+			root = unedited
+		}
 		return s.resolveRootfsFromDirectory(ctx, srv, ws, root, resolvedPath, filter, gitignore)
 	}
 	if _, ok := ws.BaseSource().(*core.WorkspaceSourceRootlessLocal); ok {
@@ -1192,6 +1205,56 @@ func (s *workspaceSchema) resolveRootfsFromDirectory(
 	}
 
 	return ctxDir, nil
+}
+
+// uneditedReadRoot returns the tree an edited workspace's edits apply to, if a
+// filtered read of the workspace root can be made from it: one that selects
+// nothing the edits touch holds the same files from either tree, so it is the
+// same read, and from the unedited tree it is found where it was read before.
+func uneditedReadRoot(
+	ctx context.Context,
+	ws *core.Workspace,
+	resolvedPath string,
+	filter core.CopyFilter,
+	gitignore bool,
+) (none dagql.ObjectResult[*core.Directory], _ bool) {
+	if (resolvedPath != "." && resolvedPath != "") || (filter.IsEmpty() && !gitignore) {
+		return none, false
+	}
+	changes, ok := ws.OverlayChanges()
+	if !ok || changes.Self().Before.Self() == nil {
+		return none, false
+	}
+	touched, err := changes.Self().CopyDifferences(ctx)
+	apart := false
+	if err == nil {
+		apart, err = selectsNone(touched, filter, gitignore)
+	}
+	if err != nil {
+		slog.Warn("comparing a read with the workspace's edits failed; reading the edited tree", "error", err)
+		return none, false
+	}
+	if !apart {
+		return none, false
+	}
+	return changes.Self().Before, true
+}
+
+// selectsNone reports whether a copy with filter selects none of paths, where a
+// path ending in a slash is a directory. A gitignore filter only narrows what
+// is selected, except by what an edited .gitignore says.
+func selectsNone(paths []string, filter core.CopyFilter, gitignore bool) (bool, error) {
+	if gitignore && slices.ContainsFunc(paths, func(p string) bool { return path.Base(p) == ".gitignore" }) {
+		return false, nil
+	}
+	files, dirs, err := layercopy.NewPathTree(paths).SelectedPaths(".", layercopy.Filter{
+		Include: filter.Include,
+		Exclude: filter.Exclude,
+	})
+	if err != nil {
+		return false, err
+	}
+	return len(files) == 0 && len(dirs) == 0, nil
 }
 
 // contentKeyedFilteredRead identifies a filtered read by the files it selects.
@@ -1533,6 +1596,33 @@ func workspaceFilterWithDirectoryArgs(dirID *call.ID, filter core.CopyFilter, gi
 		withDirArgs = append(withDirArgs, dagql.NamedInput{Name: "gitignore", Value: dagql.NewBoolean(true)})
 	}
 	return withDirArgs
+}
+
+// workspaceReadCacheKey keys a read of a workspace (directory, file, glob,
+// search, findUp, findRoots, git) by what decides it.
+//
+// A workspace with a content identity (see core.Workspace.ContentIdentity)
+// holds everything such a read observes: its files, its cwd, its mounts and
+// its edits. The read is keyed by that identity, the receiver's content
+// digest, and its own arguments, so every client, session and engine making
+// it shares one result, and it is kept past the session, as the workspace's
+// artifact discovery is. Each module function call is a client of its own, so
+// a module reading its workspace argument would otherwise read it again on
+// every call.
+//
+// Any other workspace reads a client's host, whose files can change between
+// clients and after an export (see invalidateExportedWorkspace), so its reads
+// stay keyed per client, with the same input dagql.PerClientInput gives.
+func workspaceReadCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Workspace], _ A, req *dagql.CallRequest) error {
+	if !parent.Self().HasContentIdentity() {
+		client, err := dagql.PerClientInput.Resolver(ctx, nil)
+		if err != nil {
+			return err
+		}
+		return req.SetImplicitInput(ctx, dagql.PerClientInput.Name, client)
+	}
+	req.IsPersistable = true
+	return nil
 }
 
 func (s *workspaceSchema) directory(
@@ -4153,19 +4243,16 @@ func (s *workspaceSchema) workspaceGitRepository(
 		return inst, err
 	}
 
-	var (
-		dir  dagql.ObjectResult[*core.Directory]
-		err  error
-		fast bool
-	)
+	var backend *core.LocalGitRepository
 	if ws.HostPath() != "" && ws.ClientLocalBase() {
-		dir, fast, err = s.materializeWorkspaceGitUncommitted(ctx, ws)
+		var err error
+		backend, err = s.materializeWorkspaceGitUncommitted(ctx, ws)
 		if err != nil {
 			return inst, fmt.Errorf("workspace git uncommitted: %w", err)
 		}
 	}
-	if !fast {
-		dir, err = s.resolveRootfs(ctx, ws, ".", core.CopyFilter{}, false)
+	if backend == nil {
+		dir, err := s.resolveRootfs(ctx, ws, ".", core.CopyFilter{}, false)
 		if err != nil {
 			return inst, fmt.Errorf("workspace git directory: %w", err)
 		}
@@ -4179,6 +4266,7 @@ func (s *workspaceSchema) workspaceGitRepository(
 		if err != nil {
 			return inst, fmt.Errorf("workspace git directory: %w", err)
 		}
+		backend = &core.LocalGitRepository{Directory: dir}
 	} else if changes, ok := ws.OverlayChanges(); ok && changes.Self() != nil {
 		changesID, err := changes.ID()
 		if err != nil {
@@ -4188,16 +4276,19 @@ func (s *workspaceSchema) workspaceGitRepository(
 		if err != nil {
 			return inst, err
 		}
-		if err := srv.Select(ctx, dir, &dir, dagql.Selector{
+		if err := srv.Select(ctx, backend.Directory, &backend.Directory, dagql.Selector{
 			Field: "withChanges",
 			Args:  []dagql.NamedInput{{Name: "changes", Value: dagql.NewID[*core.Changeset](changesID)}},
 		}); err != nil {
 			return inst, fmt.Errorf("workspace git directory (overlay): %w", err)
 		}
-	}
-
-	backend := &core.LocalGitRepository{
-		Directory: dir,
+		// An overlay that edits .git may move what is committed, which the
+		// committed directory would not follow. Any other edit is one more
+		// uncommitted change, and what is committed stays the same.
+		backend.Edited = true
+		if overlayEditsGitDir(ctx, changes) {
+			backend.Committed = dagql.ObjectResult[*core.Directory]{}
+		}
 	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
@@ -4211,67 +4302,83 @@ func (s *workspaceSchema) workspaceGitRepository(
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
 }
 
+// overlayEditsGitDir reports whether a workspace's own edits touch .git. When
+// that can't be told, it says they do.
+func overlayEditsGitDir(ctx context.Context, changes dagql.ObjectResult[*core.Changeset]) bool {
+	if changes.Self().Before.Self() == nil {
+		return true
+	}
+	touched, err := changes.Self().CopyDifferences(ctx)
+	if err != nil {
+		slog.Warn("comparing a workspace's edits with .git failed; reading its repository as edited", "error", err)
+		return true
+	}
+	return slices.ContainsFunc(touched, func(p string) bool {
+		return p == ".git" || strings.HasPrefix(p, ".git/")
+	})
+}
+
 // materializeWorkspaceGitUncommitted builds a host-backed workspace repository
 // without resolving its whole root directory. It checks out the canonical pack
 // for HEAD, asks the client for only the uncommitted changes (the git-visible
 // working-tree delta, including untracked files), and applies that delta
-// directly to an engine snapshot. The bool is false when the client predates
-// the delta RPC (or the checkout has no canonical HEAD), in which case callers
+// directly to an engine snapshot: the repository's directory, beside the
+// checkout of HEAD it was made from. It is nil when the client predates the
+// delta RPC (or the checkout has no canonical HEAD), in which case callers
 // retain the full-directory compatibility path.
 func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	ctx context.Context,
 	ws *core.Workspace,
-) (dagql.ObjectResult[*core.Directory], bool, error) {
-	var inst dagql.ObjectResult[*core.Directory]
+) (*core.LocalGitRepository, error) {
 	clientCtx, err := s.withWorkspaceClientContext(ctx, ws)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	// Pin the session's view of the checkout to the read epoch, so an export
 	// that moved the working tree is re-read rather than served from the
 	// pre-export materialization.
 	epoch, err := core.WorkspaceReadEpoch(clientCtx)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	var scratch dagql.ObjectResult[*core.Directory]
 	if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	canonical, err := core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	if _, err := canonical.Self().Stat(clientCtx, canonical, srv, ".git", true); err != nil {
 		// MaterializeHostGitCheckout leaves scratch unchanged for clients that
 		// do not implement checkout packing.
-		return inst, false, nil //nolint:nilerr // fall back to the full-directory path
+		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 
 	var repoResult dagql.ObjectResult[*core.GitRepository]
 	if err := srv.Select(clientCtx, canonical, &repoResult, dagql.Selector{Field: "asGit"}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	var head dagql.Result[*core.GitRef]
 	if err := srv.Select(clientCtx, repoResult, &head, dagql.Selector{Field: "head"}); err != nil {
 		// An unborn checkout has no HEAD tree. The old directory route retains
 		// its existing behavior for this uncommon state.
-		return inst, false, nil //nolint:nilerr // fall back to the full-directory path
+		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 	if head.Self() == nil || head.Self().Ref == nil || head.Self().Ref.SHA == "" {
-		return inst, false, nil
+		return nil, nil
 	}
 	headID, err := head.ID()
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 	headObject, err := dagql.NewID[*core.GitRef](headID).Load(clientCtx, srv)
 	if err != nil {
-		return inst, false, err
+		return nil, err
 	}
 
 	var clean dagql.ObjectResult[*core.Directory]
@@ -4283,24 +4390,25 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 			{Name: "includeTags", Value: dagql.NewBoolean(true)},
 		},
 	}); err != nil {
-		return inst, false, err
+		return nil, err
 	}
 
 	// The checkout's HEAD tree is shared across epochs and sessions; its
 	// uncommitted changes are read again in each epoch, as an export may have
 	// changed them without moving HEAD.
-	if err := srv.Select(dagql.WithNamedPerClientCacheScope(clientCtx, epoch), clean, &inst, dagql.Selector{
+	var dirty dagql.ObjectResult[*core.Directory]
+	if err := srv.Select(dagql.WithNamedPerClientCacheScope(clientCtx, epoch), clean, &dirty, dagql.Selector{
 		Field: "__withGitUncommitted",
 		Args: []dagql.NamedInput{
 			{Name: "checkoutPath", Value: dagql.NewString(ws.HostPath())},
 			{Name: "expectedHeadSHA", Value: dagql.NewString(head.Self().Ref.SHA)},
 		},
 	}); errors.Is(err, engineutil.ErrGitUncommittedUnsupported) {
-		return dagql.ObjectResult[*core.Directory]{}, false, nil
+		return nil, nil
 	} else if err != nil {
-		return dagql.ObjectResult[*core.Directory]{}, false, err
+		return nil, err
 	}
-	return inst, true, nil
+	return &core.LocalGitRepository{Directory: dirty, Committed: clean}, nil
 }
 
 // materializeWorkspaceGit replaces a host-backed workspace's synced .git with
@@ -4692,6 +4800,9 @@ func (s *workspaceSchema) findUp(
 		curDir = "."
 	}
 
+	// A copy's edits are in the engine, read as the caller, not as the host's
+	// owner.
+	editsCtx := ctx
 	var statFS core.StatFS
 	pathForStat := func(candidate string) (string, error) {
 		return candidate, nil
@@ -4742,6 +4853,9 @@ func (s *workspaceSchema) findUp(
 				// The mount shadows whatever the source holds here.
 				return false, nil
 			}
+		}
+		if exists, decided, err := workspaceOverlayDeltaExists(editsCtx, ws, candidate); decided {
+			return exists, err
 		}
 		statPath, err := pathForStat(candidate)
 		if err != nil {

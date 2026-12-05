@@ -386,3 +386,54 @@ func (s *ModTreePathTestSuite) TestGlob(ctx context.Context, t *testctx.T) {
 		}
 	}
 }
+
+// referencePath is Path as it was written: recursive, one new slice per level.
+func referencePath(node *ModTreeNode) ModTreePath {
+	if node.Parent == nil {
+		return nil
+	}
+	if node.CollectionDimension != nil {
+		return referencePath(node.Parent)
+	}
+	var path ModTreePath
+	path = append(path, referencePath(node.Parent)...)
+	path = append(path, node.Name)
+	return path
+}
+
+// Path and the CLI paths made from it are the same for every chain of plain
+// and collection-item nodes, a module's workspace-main flag included.
+func TestModTreeNodePathsMatchTheRecursiveDefinition(t *testing.T) {
+	item := &ArtifactDimension{Identifier: "GoModules", CollectionType: "GoModules"}
+	// every chain of up to six nodes below the root, each plain or an item
+	for length := range 7 {
+		for shape := range 1 << length {
+			for _, workspaceMain := range []bool{false, true} {
+				node := &ModTreeNode{}
+				for i := range length {
+					child := &ModTreeNode{Name: []string{"fooBar", "baz", "HTTPServer", "get", "x_y", "last"}[i], Parent: node}
+					if shape&(1<<i) != 0 {
+						child.CollectionDimension = item
+					}
+					if i == 0 {
+						child.WorkspaceMain = workspaceMain
+					}
+					node = child
+				}
+				want := referencePath(node)
+				require.Equal(t, want, node.Path(), "length %d shape %b", length, shape)
+				require.Equal(t, len(want), node.pathLen())
+				wantCLI := want.CliCase(LatestNamer)
+				wantCommand := wantCLI
+				if workspaceMain && len(want) > 0 {
+					wantCommand = node.CommandPath().CliCase(LatestNamer)
+				}
+				cli, command := node.cliPaths()
+				require.Equal(t, node.CLIPath(), cli)
+				require.Equal(t, node.CommandCLIPath(), command)
+				require.Equal(t, wantCLI, cli)
+				require.Equal(t, wantCommand, command)
+			}
+		}
+	}
+}

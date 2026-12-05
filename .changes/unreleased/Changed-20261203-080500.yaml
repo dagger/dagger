@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  Listing checks or other artifacts picked by a collection key, as `dagger check -l --golang-package=internal/fastbolt` does, takes about as long as listing all of them, where it took several times as long. Running them starts that much sooner. Picking a collection that a module has at two paths no longer fails.
+time: 2026-12-03T08:05:00Z
+custom:
+  Author: sipsma
+  PR: "15325"

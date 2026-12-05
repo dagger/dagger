@@ -1732,6 +1732,9 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		if err != nil {
 			return nil, err
 		}
+		if fun.IsGenerator {
+			fields = append(fields, generatorField(field, fun.Name, installed))
+		}
 		if fun.CheckReturnType.Self() == nil {
 			fields = append(fields, field)
 			continue
@@ -1793,11 +1796,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				if workspace.Self() == nil || !workspace.Self().HasContentIdentity() || dagql.CurrentCall(ctx).SessionBound() {
 					dagql.DeclinePersistence(ctx)
 				}
-				var inputs []CallInput
-				for name, value := range args {
-					inputs = append(inputs, CallInput{Name: name, Value: value})
-				}
-				sort.Slice(inputs, func(i, j int) bool { return inputs[i].Name < inputs[j].Name })
+				inputs := sortedCallInputs(args)
 				// Check is a core type, so any server with the core schema can
 				// wrap it.
 				return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Check{
@@ -1808,6 +1807,42 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		})
 	}
 	return fields, nil
+}
+
+// generatorField is the hidden field that plans a generation function: it
+// takes the function's arguments and returns its Generator without running it,
+// as a check function's field returns its Check.
+func generatorField(field dagql.Field[*ModuleObject], function string, installed installedServer) dagql.Field[*ModuleObject] {
+	spec := *field.Spec
+	spec.Name = GeneratorFieldName(function)
+	spec.Type = &Generator{}
+	spec.ViewFilter = AfterVersion("v1.0.0-0")
+	// The Generator keeps the function's cache inputs, and the function's own
+	// field still decides whether running it is cached.
+	spec.TTL = 0
+	spec.IsPersistable = false
+	spec.PassthroughTelemetry = true
+	// A Generator goes back to the client it was planned for: its workspace's
+	// host, its modules and its credentials.
+	spec.ImplicitInputs = append(slices.Clone(spec.ImplicitInputs), dagql.PerClientInput)
+	return dagql.Field[*ModuleObject]{
+		Spec: &spec,
+		Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
+			workspace, _ := WorkspaceFromContext(ctx)
+			return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Generator{
+				Receiver: receiver, Function: function, Inputs: sortedCallInputs(args), Workspace: workspace,
+			})
+		},
+	}
+}
+
+func sortedCallInputs(args map[string]dagql.Input) []CallInput {
+	var inputs []CallInput
+	for name, value := range args {
+		inputs = append(inputs, CallInput{Name: name, Value: value})
+	}
+	sort.Slice(inputs, func(i, j int) bool { return inputs[i].Name < inputs[j].Name })
+	return inputs
 }
 
 func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field[*ModuleObject], error) {

@@ -1142,6 +1142,23 @@ func BoundArtifacts(ctx context.Context, mod dagql.ObjectResult[*Module], root d
 // server for the module binds the provenance to results this session owns, so
 // evaluation does not depend on the discovering session being alive.
 func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.NamedInput) error {
+	return a.evaluate(ctx, dest, "", inputs)
+}
+
+// EvaluateGenerator plans a module's generation function without running it:
+// the artifact is evaluated as Evaluate does, up to the function itself, where
+// the function's hidden field is selected in its place (see
+// GeneratorFieldName).
+func (a *Artifact) EvaluateGenerator(ctx context.Context, dest any, inputs ...dagql.NamedInput) error {
+	if a.Node == nil || a.Node.Parent == nil || a.Node.Parent.ObjectType() == nil {
+		return fmt.Errorf("artifact %s is not a generation function", strings.Join(a.Path, "/"))
+	}
+	return a.evaluate(ctx, dest, GeneratorFieldName(a.Node.Name), inputs)
+}
+
+// evaluate selects the artifact's value, or leafField in place of the field
+// that supplies it.
+func (a *Artifact) evaluate(ctx context.Context, dest any, leafField string, inputs []dagql.NamedInput) error {
 	if a.Node == nil {
 		return fmt.Errorf("artifact %s has no module tree", strings.Join(a.Path, "/"))
 	}
@@ -1184,7 +1201,7 @@ func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.Named
 	if a.View != nil {
 		ctx = dagql.WithResultScope(ctx, a.View)
 	}
-	return artifact.Node.dagqlValue(ctx, dest, inputs)
+	return artifact.Node.dagqlValue(ctx, dest, leafField, inputs)
 }
 
 // ModuleArtifactNodes discovers object fields without evaluating their values.

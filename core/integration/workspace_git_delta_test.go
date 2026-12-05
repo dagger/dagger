@@ -71,21 +71,25 @@ func (WorkspaceSuite) TestWorkspaceGitUncommittedUsesPackedHostDelta(ctx context
 	require.NoError(t, err, string(out))
 	require.NoError(t, os.WriteFile(filepath.Join(nested, "inner.txt"), []byte("nested\n"), 0o644))
 
-	c := connect(ctx, t, dagger.WithWorkdir(repo))
-	got, err := testutil.QueryWithClient[struct {
-		CurrentWorkspace struct {
-			Git struct {
-				Uncommitted uncommittedChanges `json:"uncommitted"`
-			} `json:"git"`
-		} `json:"currentWorkspace"`
-	}](c, t, `{
+	uncommitted := func(ctx context.Context, t *testctx.T) uncommittedChanges {
+		t.Helper()
+		c := connect(ctx, t, dagger.WithWorkdir(repo))
+		got, err := testutil.QueryWithClient[struct {
+			CurrentWorkspace struct {
+				Git struct {
+					Uncommitted uncommittedChanges `json:"uncommitted"`
+				} `json:"git"`
+			} `json:"currentWorkspace"`
+		}](c, t, `{
   currentWorkspace {
     git { uncommitted { isEmpty diffStats { path kind addedLines removedLines } } }
   }
 }`, nil)
-	require.NoError(t, err)
+		require.NoError(t, err)
+		return got.CurrentWorkspace.Git.Uncommitted
+	}
 
-	changes := got.CurrentWorkspace.Git.Uncommitted
+	changes := uncommitted(ctx, t)
 	require.False(t, changes.IsEmpty)
 	for _, path := range []string{
 		"modified.txt", "staged.txt", "deleted.txt", "mode.txt",
@@ -96,6 +100,21 @@ func (WorkspaceSuite) TestWorkspaceGitUncommittedUsesPackedHostDelta(ctx context
 	for _, path := range []string{"skip.ignored", "unsupported.ignored", "nested/inner.txt"} {
 		require.NotContains(t, changes.paths(), path, "unexpected %s in %s", path, mustJSON(t, changes))
 	}
+	for _, path := range changes.paths() {
+		require.False(t, strings.HasPrefix(path, "nested/"), "an untracked repository is no change: %s", mustJSON(t, changes))
+	}
+
+	// With no untracked repository inside, the changes are read against the
+	// committed tree.
+	require.NoError(t, os.RemoveAll(nested))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "forced.ignored"), []byte("forced\n"), 0o644))
+	git("add", "-f", "forced.ignored")
+	t.Run("a file added although .gitignore matches it is a change", func(ctx context.Context, t *testctx.T) {
+		changes := uncommitted(ctx, t)
+		stat, found := changes.find("forced.ignored")
+		require.True(t, found, "missing forced.ignored from %s", mustJSON(t, changes))
+		require.Equal(t, "ADDED", stat.Kind)
+	})
 }
 
 // TestWithGitUncommittedIsPerClient checks that Directory.__withGitUncommitted
@@ -186,6 +205,70 @@ func (WorkspaceSuite) TestWithGitUncommittedIsPerClient(ctx context.Context, t *
 	require.Equal(t, "from client A\n", read(connect(ctx, t)))
 	require.NoError(t, os.WriteFile(note, []byte("from client B\n"), 0o644))
 	require.Equal(t, "from client B\n", read(connect(ctx, t)), "client B must not see client A's uncommitted changes")
+}
+
+// TestWorkspaceGitUncommittedOfACopy checks the uncommitted changes of a copy
+// of the workspace with an edit of its own that .gitignore matches. The copy's
+// own git.uncommitted lists its edit. Its repository's uncommitted changes are
+// those of its files, which Git reads like any checkout: the ignored edit is
+// left out, the untracked file of the checkout is in. A workspace of its HEAD
+// has nothing uncommitted, as for the checkout.
+func (WorkspaceSuite) TestWorkspaceGitUncommittedOfACopy(ctx context.Context, t *testctx.T) {
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"HOME="+t.TempDir(),
+			"GIT_AUTHOR_NAME=Dagger Tests",
+			"GIT_AUTHOR_EMAIL=dagger@example.com",
+			"GIT_COMMITTER_NAME=Dagger Tests",
+			"GIT_COMMITTER_EMAIL=dagger@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	git("init", "-b", "main")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.ignored\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "a.txt"), []byte("old\n"), 0o644))
+	git("add", ".")
+	git("commit", "-m", "initial")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "live.ignored"), []byte("live\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "live.txt"), []byte("live\n"), 0o644))
+
+	c := connect(ctx, t, dagger.WithWorkdir(repo))
+	type addedPaths struct{ AddedPaths []string }
+	got, err := testutil.QueryWithClient[struct {
+		CurrentWorkspace struct {
+			WithNewFile struct {
+				Git struct {
+					Uncommitted addedPaths
+					Head        struct {
+						AsRepository struct{ Uncommitted addedPaths }
+						AsWorkspace  struct {
+							Git struct {
+								Head struct {
+									AsRepository struct{ Uncommitted addedPaths }
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}](c, t, `{ currentWorkspace { withNewFile(path: "copy.ignored", contents: "x") { git {
+		uncommitted { addedPaths }
+		head {
+			asRepository { uncommitted { addedPaths } }
+			asWorkspace { git { head { asRepository { uncommitted { addedPaths } } } } }
+		}
+	} } } }`, nil)
+	require.NoError(t, err)
+	copyGit := got.CurrentWorkspace.WithNewFile.Git
+	require.Equal(t, []string{"copy.ignored"}, copyGit.Uncommitted.AddedPaths, "the copy's own edits")
+	require.Equal(t, []string{"live.txt"}, copyGit.Head.AsRepository.Uncommitted.AddedPaths, "the uncommitted changes of the copy's repository")
+	require.Empty(t, copyGit.Head.AsWorkspace.Git.Head.AsRepository.Uncommitted.AddedPaths, "the uncommitted changes in a workspace of the copy's HEAD")
 }
 
 func mustJSON(t testing.TB, v any) string {

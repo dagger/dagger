@@ -131,6 +131,53 @@ func TestChecksumPatternsReadEachFileOnce(t *testing.T) {
 	assert.Equal(t, fileReadCounter.Load(), files)
 }
 
+// Files that are hashed before a save starts are in it: the files of a snapshot
+// that are hashed one by one do not each have the whole tree written out.
+func TestChecksumsShareSave(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	var files []string
+	for i := range 50 {
+		files = append(files, fmt.Sprintf("/f%d", i))
+		writeFile(t, root, files[i], files[i])
+	}
+	mnt := bindMountable{root}
+	md := &savedRefMetadata{saves: make(chan []byte, 2*len(files))}
+	cc, err := newCacheContext(md)
+	assert.NilError(t, err)
+
+	// No save starts while the lock is held.
+	m := &mount{mountable: mnt}
+	cc.mu.Lock()
+	for _, p := range files[1:] {
+		_, err := cc.scanChecksum(ctx, m, p, false)
+		assert.NilError(t, err)
+		cc.saveInBackground()
+	}
+	cc.mu.Unlock()
+	assert.NilError(t, m.clean())
+	assertSaved(t, <-md.saves, files[1:])
+
+	// A file hashed after the save is in one of its own, the only other one.
+	_, err = cc.Checksum(ctx, mnt, files[0], ChecksumOpts{})
+	assert.NilError(t, err)
+	assertSaved(t, <-md.saves, files)
+	assert.Equal(t, len(md.saves), 0)
+}
+
+func assertSaved(t *testing.T, dt []byte, files []string) {
+	t.Helper()
+	var l CacheRecords
+	assert.NilError(t, l.Unmarshal(dt))
+	saved := map[string]bool{}
+	for _, p := range l.Paths {
+		saved[convertKeyToPath([]byte(p.Path))] = p.Record.Digest != ""
+	}
+	for _, p := range files {
+		assert.Assert(t, saved[p], "%s is not saved", p)
+	}
+}
+
 func writeFile(t *testing.T, root, p, contents string) {
 	t.Helper()
 	fp := filepath.Join(root, p)
@@ -171,6 +218,17 @@ func (testRefMetadata) GetExternal(string) ([]byte, error) {
 }
 
 func (testRefMetadata) SetExternal(string, []byte) error {
+	return nil
+}
+
+// savedRefMetadata hands over each serialized tree that is saved.
+type savedRefMetadata struct {
+	testRefMetadata
+	saves chan []byte
+}
+
+func (md *savedRefMetadata) SetExternal(_ string, dt []byte) error {
+	md.saves <- dt
 	return nil
 }
 

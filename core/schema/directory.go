@@ -1070,7 +1070,7 @@ func (s *directorySchema) file(ctx context.Context, parent dagql.ObjectResult[*c
 		}
 	}
 
-	dgst, err := fileContentDigest(ctx, fileResult.Self())
+	dgst, err := core.FileContentDigest(ctx, fileResult.Self())
 	if err != nil {
 		return inst, err
 	}
@@ -2141,13 +2141,21 @@ func (s *directorySchema) withGitUncommitted(
 	return core.MaterializeGitUncommittedPack(ctx, parent, pack)
 }
 
+type directoryAsGitArgs struct {
+	// CommittedCheckout is set by the engine alone, for the directory of a
+	// checkout's commit without its uncommitted changes (see
+	// core.LocalGitRepository.CommittedCheckout).
+	CommittedCheckout bool `internal:"true" default:"false"`
+}
+
 func (s *directorySchema) asGit(
 	ctx context.Context,
 	dir dagql.ObjectResult[*core.Directory],
-	_ struct{},
+	args directoryAsGitArgs,
 ) (inst dagql.Result[*core.GitRepository], _ error) {
 	backend := &core.LocalGitRepository{
-		Directory: dir,
+		Directory:         dir,
+		CommittedCheckout: args.CommittedCheckout,
 	}
 	repo, err := core.NewGitRepository(ctx, backend)
 	if err != nil {
@@ -2255,33 +2263,39 @@ func maintainContentHashing[A any](
 			return res, err
 		}
 		if parentCall.ContentDigest() != "" {
-			if res.Self() == nil {
-				return res, fmt.Errorf("failed to make directory content hashed: nil directory result")
-			}
-			if lazy := res.Self().LazyEvalFunc(); lazy != nil {
-				if err := lazy(ctx); err != nil {
-					return res, fmt.Errorf("failed to make directory content hashed: %w", err)
-				}
-			}
-			snapshot, ok := res.Self().Snapshot.Peek()
-			if !ok {
-				return res, fmt.Errorf("failed to make directory content hashed: failed to get directory snapshot: unset")
-			}
-			dirPath, ok := res.Self().Dir.Peek()
-			if !ok {
-				return res, fmt.Errorf("failed to make directory content hashed: failed to get directory path: unset")
-			}
-			dgst, err := core.GetContentHashFromDirectory(ctx, snapshot, dirPath)
-			if err != nil {
-				return res, fmt.Errorf("failed to make directory content hashed: %w", err)
-			}
-			res, err = res.WithContentDigest(ctx, dgst)
-			if err != nil {
-				return res, fmt.Errorf("failed to make directory content hashed: %w", err)
-			}
+			return contentHashed(ctx, res)
 		}
 		return res, nil
 	}
+}
+
+// contentHashed identifies a directory by what it holds, evaluating it first.
+func contentHashed(ctx context.Context, res dagql.ObjectResult[*core.Directory]) (dagql.ObjectResult[*core.Directory], error) {
+	if res.Self() == nil {
+		return res, fmt.Errorf("failed to make directory content hashed: nil directory result")
+	}
+	if lazy := res.Self().LazyEvalFunc(); lazy != nil {
+		if err := lazy(ctx); err != nil {
+			return res, fmt.Errorf("failed to make directory content hashed: %w", err)
+		}
+	}
+	snapshot, ok := res.Self().Snapshot.Peek()
+	if !ok {
+		return res, fmt.Errorf("failed to make directory content hashed: failed to get directory snapshot: unset")
+	}
+	dirPath, ok := res.Self().Dir.Peek()
+	if !ok {
+		return res, fmt.Errorf("failed to make directory content hashed: failed to get directory path: unset")
+	}
+	dgst, err := core.GetContentHashFromDirectory(ctx, snapshot, dirPath)
+	if err != nil {
+		return res, fmt.Errorf("failed to make directory content hashed: %w", err)
+	}
+	res, err = res.WithContentDigest(ctx, dgst)
+	if err != nil {
+		return res, fmt.Errorf("failed to make directory content hashed: %w", err)
+	}
+	return res, nil
 }
 
 // Keep the complete baseline: a filtered changeset must not make unselected

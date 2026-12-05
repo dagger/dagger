@@ -5,19 +5,31 @@ type MarkdownLint {
   """
   The version of markdownlint to use.
   """
-  pub version: String! = ""
+  pub version: String!
 
   """
-  Filter the current workspace for use by markdownlint.
+  The workspace's markdown files and markdownlint configurations. They are
+  read when the module is made, so that lint holds no Workspace: it is the same
+  check until they change.
   """
-  pub inputs(ws: Workspace!): Directory! {
-    ws.directory("/", include: ["**/*.md", "**/.markdownlint*"])
+  pub inputs: Directory!
+
+  new(
+    ws: Workspace!,
+    """
+    The version of markdownlint to use.
+    """
+    version: String! = "",
+  ) {
+    self.version = version
+    self.inputs = ws.directory("/", include: ["**/*.md", "**/.markdownlint*"])
+    self
   }
 
   """
   Build a sandbox with markdownlint installed and input files mounted.
   """
-  pub sandbox(ws: Workspace!): Container! {
+  pub sandbox: Container! {
     let image = if (version == "") {
       "tmknom/markdownlint"
     } else {
@@ -26,14 +38,14 @@ type MarkdownLint {
     container
       .from(image)
       .withWorkdir("/app")
-      .withMountedDirectory(".", inputs(ws), owner: "nonroot")
+      .withMountedDirectory(".", inputs, owner: "nonroot")
   }
 
   """
   Lint markdown files in the current workspace.
   """
-  pub lint(ws: Workspace!): Void @check {
-    sandbox(ws)
+  pub lint: Void @check {
+    sandbox
       .withExec(["markdownlint", "."])
       .sync
     null
@@ -42,8 +54,8 @@ type MarkdownLint {
   """
   Fix markdown files in the current workspace.
   """
-  pub fix(ws: Workspace!): Changeset! @generate {
-    let ctr = sandbox(ws)
+  pub fix: Changeset! @generate {
+    let ctr = sandbox
     let before = ctr.directory(".")
     let after = ctr
       .withExec(["markdownlint", "--fix", "."], expect: ReturnType.ANY)

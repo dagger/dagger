@@ -161,3 +161,21 @@ func TestArtifactNameEntriesRejectsUnresolvedColumnName(t *testing.T) {
 	all := &Artifacts{AllDimensions: artifact.Dimensions{dimension}}
 	require.ErrorContains(t, all.NameEntries(), "conflicting dimension names")
 }
+
+// An item's canonical coordinates are computed for every row of every template
+// an address plan reads, so their cost is paid by the thousand.
+func BenchmarkArtifactCanonicalCoordinates(b *testing.B) {
+	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = item.CanonicalCoordinates()
+	}
+}
+
+func BenchmarkModTreeNodePath(b *testing.B) {
+	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = item.Node.Path()
+	}
+}

@@ -112,7 +112,9 @@ func resolveWorkspaceArtifact(ctx context.Context, ws dagql.ObjectResult[*core.W
 }
 
 func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
-	artifacts, err := (&workspaceSchema{}).collectArtifacts(ctx, ws, include)
+	// An address is resolved anew by each call that loads it, such as every
+	// construction of a module with a setting that is one.
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}

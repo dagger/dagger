@@ -1,0 +1,9 @@
+kind: Added
+body: |
+  `dagger check` can run only the checks a change affects: `--uncommitted`, `--since=REV` and `--changed=PATH`.
+
+  The checks are planned before the change and with it, and a check that is the same on both sides is left out. With `-l`, each selected check is listed with the reason it was selected, such as the files it reads that changed.
+time: 2026-12-02T09:00:00Z
+custom:
+  Author: sipsma
+  PR: "15325"

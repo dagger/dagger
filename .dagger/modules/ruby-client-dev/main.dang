@@ -2,9 +2,19 @@ pub description = "Toolchain to release the Dagger Ruby libraries, which dagger/
 
 type RubyClientDev {
   """
-  Workspace
+  The dev engine of the workspace
   """
-  let ws: Workspace!
+  let engine: EngineDev!
+
+  new(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ) {
+    self.engine = engineDev(ws: ws)
+    self
+  }
 
   """
   The gems a release publishes, built by dagger/ruby-sdk: dagger-sdk, the SDK
@@ -17,7 +27,7 @@ type RubyClientDev {
     """
     version: String!,
   ): Directory! {
-    rubySdk.libraries.dist(version, daggerEngine(ws: self.ws).introspectionJson)
+    rubySdk.libraries.dist(version, engine.introspectionJson)
   }
 
   """

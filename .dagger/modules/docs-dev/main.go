@@ -237,17 +237,46 @@ func (d DocsDev) References(
 	// +optional
 	version string,
 
-	// Workspace forwarded to engine-dev for VCS stamping (References is the
-	// only docs-dev method that builds). Auto-injected on a direct call;
-	// dependencies don't inherit it.
-	// +optional
-	ws *dagger.Workspace,
+	// The engine's source, whose API the schema is. It is an argument here, not
+	// a field of DocsDev, so that an engine change leaves docs' other checks
+	// alone. The filter copies engine-dev New's (engineSource in
+	// .dagger/modules/engine-dev/main.go); keep it in sync.
+	// +defaultPath="/"
+	// +ignore=[
+	//   "*",
+	//   "!dagger.json",
+	//   "!**/dagger.json",
+	//   "!dagger.toml",
+	//   "!**/dagger.toml",
+	//   "!**/go.*",
+	//   "!**/*.dang",
+	//   "!core",
+	//   "!engine",
+	//   "!util",
+	//   "!network",
+	//   "!dagql",
+	//   "!analytics",
+	//   "!auth",
+	//   "!cmd",
+	//   "!internal",
+	//   "!sdk",
+	//   "sdk/**/examples",
+	//   "!cmd",
+	//   "!modules",
+	//   "!.dagger",
+	//   "!.changes"
+	// ]
+	engineSource *dagger.Directory,
 ) (*dagger.Changeset, error) {
 	src := d.Source
 	// 1. Generate the GraphQL schema
 	withGqlSchema := src.WithFile(
 		"docs/docs-graphql/schema.graphqls",
-		enginedev.New(ws).GraphQLSchema(enginedev.EngineDevGraphQLSchemaOpts{
+		// engine-dev takes a workspace for what the schema doesn't need, and
+		// a module doesn't inherit its caller's: it gets an empty one.
+		enginedev.New(core.NewDirectory().AsWorkspace(), enginedev.EngineDevOpts{
+			Source: engineSource,
+		}).GraphQLSchema(enginedev.EngineDevGraphQLSchemaOpts{
 			Version: version,
 		}),
 	)

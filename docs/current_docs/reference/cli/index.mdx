@@ -347,6 +347,7 @@ dagger check [--fail-fast] [FILTERS] [OPTIONS]
       --absolute             Show absolute links (alias: --abs)
   -a, --all                  Expand collections and list each item
       --allow-llm strings    List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
+      --changed PATH         Only the checks affected by PATH, compared with the workspace without it; a directory means everything under it (repeat to name more)
       --fail-fast            Cancel remaining checks on first failure
   -f, --format FORMAT        Output FORMAT: table, link, or cli (requires --list) (default "table")
       --generated            Include staleness checks for 'dagger generate' (default true)
@@ -354,7 +355,9 @@ dagger check [--fail-fast] [FILTERS] [OPTIONS]
   -m, --load-module string   Use a one-off module (local path or git ref)
       --module NAME          Select artifacts from module NAME
   -j, --parallel int         Run at most this many checks at once; 0 means no limit. Defaults to $DAGGER_CHECK_PARALLEL
+      --since REV            Only the checks affected by the changes since the merge base of REV and HEAD, and by your uncommitted changes
       --skip link            Exclude checks selected by this link
+      --uncommitted          Only the checks your uncommitted changes affect
 ```
 
 ### Options inherited from parent commands

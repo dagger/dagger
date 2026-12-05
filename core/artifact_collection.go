@@ -553,7 +553,7 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 			return nil, err
 		}
 	}
-	_, err = a.expand(discoveryCtx, artifactCollectionKeys)
+	expanded, err := a.expand(discoveryCtx, artifactCollectionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -561,17 +561,14 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 	if err != nil {
 		return nil, err
 	}
-	selected := a.filter(func(*Artifact) bool { return true })
-	for _, entry := range selected.Entries {
+	// Expanding the selection again under the view would list the same items
+	// by evaluating every module's collections once more, under new call IDs.
+	// The entries of the expansion that discovered them take the view; it
+	// applies when their values are evaluated.
+	for _, entry := range expanded.Entries {
 		entry.View = view
 	}
-	return selected.expand(ctx, func(ctx context.Context, receiver *Artifact) ([]collectionKey, error) {
-		keys, err := artifactCollectionKeys(ctx, receiver)
-		if err == nil {
-			err = discovery.validate(receiver, keys)
-		}
-		return keys, err
-	})
+	return expanded, nil
 }
 
 // artifactCollectionKeyFunc evaluates a collection receiver, never the item or leaf.
@@ -823,7 +820,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 				var value dagql.AnyObjectResult
 				value, keys, err = artifactCollection(ctx, receiver)
 				if err == nil {
-					err = discovery.record(ctx, receiver, value, node, keys)
+					err = discovery.record(ctx, value, node, keys)
 				}
 			} else {
 				keys, err = collectionKeys(ctx, receiver)

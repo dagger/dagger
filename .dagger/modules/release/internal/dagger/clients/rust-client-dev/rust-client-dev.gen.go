@@ -83,7 +83,7 @@ func (r *RustClientDev) WithGraphQLQuery(q *querybuilder.Selection) *RustClientD
 }
 
 // Regenerate the Rust SDK API client.
-func (r *RustClientDev) APIClient() *Changeset { // rust-client-dev (../../main.go:155:1)
+func (r *RustClientDev) APIClient() *Changeset { // rust-client-dev (../../main.go:154:1)
 	q := r.query.Select("apiClient")
 
 	return new(Changeset).WithGraphQLQuery(q)
@@ -96,7 +96,7 @@ func (r *RustClientDev) BaseContainer() *Container { // rust-client-dev (../../m
 	return new(Container).WithGraphQLQuery(q)
 }
 
-func (r *RustClientDev) Changes() *Changeset { // rust-client-dev (../../main.go:159:1)
+func (r *RustClientDev) Changes() *Changeset { // rust-client-dev (../../main.go:158:1)
 	q := r.query.Select("changes")
 
 	return new(Changeset).WithGraphQLQuery(q)
@@ -108,13 +108,13 @@ type RustClientDevDevContainerOpts struct {
 	// Install workspace dependencies and any tools required
 	// to develop the Rust SDK.
 	//
-	RunInstall bool // rust-client-dev (../../main.go:78:2)
+	RunInstall bool // rust-client-dev (../../main.go:79:2)
 }
 
 // Return the Rust SDK workspace mounted in a dev container,
 // and working directory set to the SDK source, with a client of a dev
 // engine built from the workspace.
-func (r *RustClientDev) DevContainer(opts ...RustClientDevDevContainerOpts) *Container { // rust-client-dev (../../main.go:74:1)
+func (r *RustClientDev) DevContainer(opts ...RustClientDevDevContainerOpts) *Container { // rust-client-dev (../../main.go:75:1)
 	q := r.query.Select("devContainer")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `runInstall` optional argument
@@ -186,11 +186,11 @@ type RustClientDevReleaseOpts struct {
 	//
 	// Cargo registry index URL to publish to instead of crates.io.
 	//
-	CargoRegistryIndex string // rust-client-dev (../../main.go:261:2)
+	CargoRegistryIndex string // rust-client-dev (../../main.go:260:2)
 }
 
 // Release the Rust SDK
-func (r *RustClientDev) Release(ctx context.Context, sourceTag string, cargoRegistryToken *Secret, opts ...RustClientDevReleaseOpts) error { // rust-client-dev (../../main.go:251:1)
+func (r *RustClientDev) Release(ctx context.Context, sourceTag string, cargoRegistryToken *Secret, opts ...RustClientDevReleaseOpts) error { // rust-client-dev (../../main.go:250:1)
 	assertNotNil("cargoRegistryToken", cargoRegistryToken)
 	if r.release != nil {
 		return nil
@@ -215,11 +215,11 @@ type RustClientDevReleaseDryRunOpts struct {
 	//
 	//
 	// Default: "HEAD"
-	SourceTag string // rust-client-dev (../../main.go:188:2)
+	SourceTag string // rust-client-dev (../../main.go:187:2)
 }
 
 // Test the publishing process
-func (r *RustClientDev) ReleaseDryRun(opts ...RustClientDevReleaseDryRunOpts) *Check { // rust-client-dev (../../main.go:183:1)
+func (r *RustClientDev) ReleaseDryRun(opts ...RustClientDevReleaseDryRunOpts) *Check { // rust-client-dev (../../main.go:182:1)
 	q := r.query.Select("releaseDryRun")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `sourceTag` optional argument
@@ -232,7 +232,7 @@ func (r *RustClientDev) ReleaseDryRun(opts ...RustClientDevReleaseDryRunOpts) *C
 }
 
 // Source returns the source directory for the Rust SDK.
-func (r *RustClientDev) Source() *Directory { // rust-client-dev (../../main.go:129:1)
+func (r *RustClientDev) Source() *Directory { // rust-client-dev (../../main.go:128:1)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
@@ -240,13 +240,13 @@ func (r *RustClientDev) Source() *Directory { // rust-client-dev (../../main.go:
 
 // Check the Rust SDK's formatting, then test it. cargo test compiles every
 // target cargo check would.
-func (r *RustClientDev) Test() *Check { // rust-client-dev (../../main.go:136:1)
+func (r *RustClientDev) Test() *Check { // rust-client-dev (../../main.go:135:1)
 	q := r.query.Select("test")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
-func (r *RustClientDev) WithGeneratedClient() *RustClientDev { // rust-client-dev (../../main.go:163:1)
+func (r *RustClientDev) WithGeneratedClient() *RustClientDev { // rust-client-dev (../../main.go:162:1)
 	q := r.query.Select("withGeneratedClient")
 
 	return &RustClientDev{

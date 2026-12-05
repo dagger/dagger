@@ -18,7 +18,6 @@ import (
 	"dagger/engine-dev/build"
 	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
-	clidev "dagger/engine-dev/internal/dagger/clients/cli-dev"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 
@@ -409,7 +408,7 @@ func (dev *EngineDev) test(
 	moduleDir := path.Join(testSourcePath, opts.module)
 	if opts.module == "" {
 		source, moduleDir = dev.Source, testSourcePath
-		commit, dirty = dev.vcs(ctx)
+		commit, dirty = dev.VCSCommit, dev.VCSDirty
 	}
 	builder, err := build.NewBuilder(ctx, source, "", commit, dirty)
 	if err != nil {
@@ -760,7 +759,7 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 		return nil, err
 	}
 
-	devBinary := clidev.New(clidev.CLIDevOpts{Ws: dev.Ws}).Binary()
+	devBinary := dev.cli("").Binary()
 	// This creates an engine.tar container file that can be used by the integration tests.
 	// In particular, it is used by core/integration/remotecache_test.go to create a
 	// dev engine that can be used to test remote caching.

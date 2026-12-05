@@ -33,48 +33,48 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("APIClient", typeDef.withObject("Changeset"))
             .withDescription("Regenerate the Rust SDK API client.")
-            .withSourceMap(sourceMap("main.go", 155, 1))
+            .withSourceMap(sourceMap("main.go", 154, 1))
             .withGenerator
         )
         .withFunction(
           function("Changes", typeDef.withObject("Changeset"))
-            .withSourceMap(sourceMap("main.go", 159, 1))
+            .withSourceMap(sourceMap("main.go", 158, 1))
         )
         .withFunction(
           function("DevContainer", typeDef.withObject("Container"))
             .withDescription("Return the Rust SDK workspace mounted in a dev container,\nand working directory set to the SDK source, with a client of a dev\nengine built from the workspace.")
-            .withSourceMap(sourceMap("main.go", 74, 1))
-            .withArg("runInstall", typeDef.withKind(TypeDefKind.BOOLEAN_KIND), description: "Install workspace dependencies and any tools required\nto develop the Rust SDK.", defaultValue: ("\"false\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 78, 2))
+            .withSourceMap(sourceMap("main.go", 75, 1))
+            .withArg("runInstall", typeDef.withKind(TypeDefKind.BOOLEAN_KIND), description: "Install workspace dependencies and any tools required\nto develop the Rust SDK.", defaultValue: ("\"false\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 79, 2))
         )
         .withFunction(
           function("Release", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Release the Rust SDK")
-            .withSourceMap(sourceMap("main.go", 251, 1))
-            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 255, 2))
-            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 257, 2))
-            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 261, 2))
+            .withSourceMap(sourceMap("main.go", 250, 1))
+            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to release", sourceMap: sourceMap("main.go", 254, 2))
+            .withArg("cargoRegistryToken", typeDef.withObject("Secret"), sourceMap: sourceMap("main.go", 256, 2))
+            .withArg("cargoRegistryIndex", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Cargo registry index URL to publish to instead of crates.io.", sourceMap: sourceMap("main.go", 260, 2))
         )
         .withFunction(
           function("ReleaseDryRun", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Test the publishing process")
-            .withSourceMap(sourceMap("main.go", 183, 1))
+            .withSourceMap(sourceMap("main.go", 182, 1))
             .withCheck
-            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to fake-release", defaultValue: ("\"HEAD\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 188, 2))
+            .withArg("sourceTag", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Source git tag to fake-release", defaultValue: ("\"HEAD\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 187, 2))
         )
         .withFunction(
           function("Source", typeDef.withObject("Directory"))
             .withDescription("Source returns the source directory for the Rust SDK.")
-            .withSourceMap(sourceMap("main.go", 129, 1))
+            .withSourceMap(sourceMap("main.go", 128, 1))
         )
         .withFunction(
           function("Test", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Check the Rust SDK's formatting, then test it. cargo test compiles every\ntarget cargo check would.")
-            .withSourceMap(sourceMap("main.go", 136, 1))
+            .withSourceMap(sourceMap("main.go", 135, 1))
             .withCheck
         )
         .withFunction(
           function("WithGeneratedClient", typeDef.withObject("RustClientDev"))
-            .withSourceMap(sourceMap("main.go", 163, 1))
+            .withSourceMap(sourceMap("main.go", 162, 1))
         )
         .withField("BaseContainer", typeDef.withObject("Container"), description: "Rust container to develop the Rust SDK, without a Dagger engine", sourceMap: sourceMap("main.go", 36, 2))
         .withConstructor(
