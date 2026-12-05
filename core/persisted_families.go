@@ -24,6 +24,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 
 	// Module, workspace and action state.
 	{Name: "core.Mac", Typed: (*Mac)(nil), Visitor: persistedMacVisitor},
+	{Name: "core.MacContainer", Typed: (*MacContainer)(nil), Visitor: persistedMacTenantVisitor},
 	{Name: "core.MacTenant", Typed: (*MacTenant)(nil), Visitor: persistedMacTenantVisitor},
 	{Name: "core.Module", Typed: (*Module)(nil), Visitor: persistedModuleVisitor},
 	{Name: "core.ModuleSource", Typed: (*ModuleSource)(nil), Visitor: persistedModuleSourceVisitor, Transfer: foreignFamilyCodec("ModuleSource")},

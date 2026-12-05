@@ -724,6 +724,230 @@ func (x *CuaRPCSandboxRequest) GetName() string {
 	return ""
 }
 
+type CuaRPCCheckpointRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Checkpoint    string                 `protobuf:"bytes,2,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
+	Pin           bool                   `protobuf:"varint,3,opt,name=pin,proto3" json:"pin,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CuaRPCCheckpointRequest) Reset() {
+	*x = CuaRPCCheckpointRequest{}
+	mi := &file_cua_transport_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CuaRPCCheckpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CuaRPCCheckpointRequest) ProtoMessage() {}
+
+func (x *CuaRPCCheckpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cua_transport_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CuaRPCCheckpointRequest.ProtoReflect.Descriptor instead.
+func (*CuaRPCCheckpointRequest) Descriptor() ([]byte, []int) {
+	return file_cua_transport_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *CuaRPCCheckpointRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CuaRPCCheckpointRequest) GetCheckpoint() string {
+	if x != nil {
+		return x.Checkpoint
+	}
+	return ""
+}
+
+func (x *CuaRPCCheckpointRequest) GetPin() bool {
+	if x != nil {
+		return x.Pin
+	}
+	return false
+}
+
+type CuaRPCCheckpoint struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Source        string                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	RuntimeType   string                 `protobuf:"bytes,3,opt,name=runtime_type,json=runtimeType,proto3" json:"runtime_type,omitempty"`
+	Pinned        bool                   `protobuf:"varint,6,opt,name=pinned,proto3" json:"pinned,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CuaRPCCheckpoint) Reset() {
+	*x = CuaRPCCheckpoint{}
+	mi := &file_cua_transport_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CuaRPCCheckpoint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CuaRPCCheckpoint) ProtoMessage() {}
+
+func (x *CuaRPCCheckpoint) ProtoReflect() protoreflect.Message {
+	mi := &file_cua_transport_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CuaRPCCheckpoint.ProtoReflect.Descriptor instead.
+func (*CuaRPCCheckpoint) Descriptor() ([]byte, []int) {
+	return file_cua_transport_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *CuaRPCCheckpoint) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CuaRPCCheckpoint) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *CuaRPCCheckpoint) GetRuntimeType() string {
+	if x != nil {
+		return x.RuntimeType
+	}
+	return ""
+}
+
+func (x *CuaRPCCheckpoint) GetPinned() bool {
+	if x != nil {
+		return x.Pinned
+	}
+	return false
+}
+
+type CuaRPCCheckpointResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Checkpoint    *CuaRPCCheckpoint      `protobuf:"bytes,1,opt,name=checkpoint,proto3" json:"checkpoint,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CuaRPCCheckpointResponse) Reset() {
+	*x = CuaRPCCheckpointResponse{}
+	mi := &file_cua_transport_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CuaRPCCheckpointResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CuaRPCCheckpointResponse) ProtoMessage() {}
+
+func (x *CuaRPCCheckpointResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cua_transport_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CuaRPCCheckpointResponse.ProtoReflect.Descriptor instead.
+func (*CuaRPCCheckpointResponse) Descriptor() ([]byte, []int) {
+	return file_cua_transport_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *CuaRPCCheckpointResponse) GetCheckpoint() *CuaRPCCheckpoint {
+	if x != nil {
+		return x.Checkpoint
+	}
+	return nil
+}
+
+type CuaRPCForkRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Source        string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CuaRPCForkRequest) Reset() {
+	*x = CuaRPCForkRequest{}
+	mi := &file_cua_transport_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CuaRPCForkRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CuaRPCForkRequest) ProtoMessage() {}
+
+func (x *CuaRPCForkRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cua_transport_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CuaRPCForkRequest.ProtoReflect.Descriptor instead.
+func (*CuaRPCForkRequest) Descriptor() ([]byte, []int) {
+	return file_cua_transport_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *CuaRPCForkRequest) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *CuaRPCForkRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
 var File_cua_transport_proto protoreflect.FileDescriptor
 
 const file_cua_transport_proto_rawDesc = "" +
@@ -791,7 +1015,25 @@ const file_cua_transport_proto_rawDesc = "" +
 	"\bprogress\x18\x01 \x01(\v2\".dagger.mac.cuawire.CuaRPCProgressR\bprogress\x12A\n" +
 	"\x06result\x18\x02 \x01(\v2).dagger.mac.cuawire.CuaRPCSandboxResponseR\x06result\"*\n" +
 	"\x14CuaRPCSandboxRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04nameB-Z+github.com/dagger/dagger/engine/session/macb\x06proto3"
+	"\x04name\x18\x01 \x01(\tR\x04name\"_\n" +
+	"\x17CuaRPCCheckpointRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1e\n" +
+	"\n" +
+	"checkpoint\x18\x02 \x01(\tR\n" +
+	"checkpoint\x12\x10\n" +
+	"\x03pin\x18\x03 \x01(\bR\x03pin\"y\n" +
+	"\x10CuaRPCCheckpoint\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
+	"\x06source\x18\x02 \x01(\tR\x06source\x12!\n" +
+	"\fruntime_type\x18\x03 \x01(\tR\vruntimeType\x12\x16\n" +
+	"\x06pinned\x18\x06 \x01(\bR\x06pinned\"`\n" +
+	"\x18CuaRPCCheckpointResponse\x12D\n" +
+	"\n" +
+	"checkpoint\x18\x01 \x01(\v2$.dagger.mac.cuawire.CuaRPCCheckpointR\n" +
+	"checkpoint\"?\n" +
+	"\x11CuaRPCForkRequest\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04nameB-Z+github.com/dagger/dagger/engine/session/macb\x06proto3"
 
 var (
 	file_cua_transport_proto_rawDescOnce sync.Once
@@ -805,7 +1047,7 @@ func file_cua_transport_proto_rawDescGZIP() []byte {
 	return file_cua_transport_proto_rawDescData
 }
 
-var file_cua_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_cua_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_cua_transport_proto_goTypes = []any{
 	(*CuaRPCDaemonInfo)(nil),           // 0: dagger.mac.cuawire.CuaRPCDaemonInfo
 	(*CuaRPCSetupRequest)(nil),         // 1: dagger.mac.cuawire.CuaRPCSetupRequest
@@ -818,22 +1060,27 @@ var file_cua_transport_proto_goTypes = []any{
 	(*CuaRPCProgress)(nil),             // 8: dagger.mac.cuawire.CuaRPCProgress
 	(*CuaRPCCreateStreamResponse)(nil), // 9: dagger.mac.cuawire.CuaRPCCreateStreamResponse
 	(*CuaRPCSandboxRequest)(nil),       // 10: dagger.mac.cuawire.CuaRPCSandboxRequest
-	nil,                                // 11: dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
-	nil,                                // 12: dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
+	(*CuaRPCCheckpointRequest)(nil),    // 11: dagger.mac.cuawire.CuaRPCCheckpointRequest
+	(*CuaRPCCheckpoint)(nil),           // 12: dagger.mac.cuawire.CuaRPCCheckpoint
+	(*CuaRPCCheckpointResponse)(nil),   // 13: dagger.mac.cuawire.CuaRPCCheckpointResponse
+	(*CuaRPCForkRequest)(nil),          // 14: dagger.mac.cuawire.CuaRPCForkRequest
+	nil,                                // 15: dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
+	nil,                                // 16: dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
 }
 var file_cua_transport_proto_depIdxs = []int32{
 	2,  // 0: dagger.mac.cuawire.CuaRPCSetupResponse.steps:type_name -> dagger.mac.cuawire.CuaRPCSetupStep
-	11, // 1: dagger.mac.cuawire.CuaRPCSandbox.endpoints:type_name -> dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
-	12, // 2: dagger.mac.cuawire.CuaRPCSandbox.provider_details:type_name -> dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
+	15, // 1: dagger.mac.cuawire.CuaRPCSandbox.endpoints:type_name -> dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
+	16, // 2: dagger.mac.cuawire.CuaRPCSandbox.provider_details:type_name -> dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
 	5,  // 3: dagger.mac.cuawire.CuaRPCSandboxResponse.sandbox:type_name -> dagger.mac.cuawire.CuaRPCSandbox
 	4,  // 4: dagger.mac.cuawire.CuaRPCCreateStreamRequest.create:type_name -> dagger.mac.cuawire.CuaRPCCreateRequest
 	8,  // 5: dagger.mac.cuawire.CuaRPCCreateStreamResponse.progress:type_name -> dagger.mac.cuawire.CuaRPCProgress
 	6,  // 6: dagger.mac.cuawire.CuaRPCCreateStreamResponse.result:type_name -> dagger.mac.cuawire.CuaRPCSandboxResponse
-	7,  // [7:7] is the sub-list for method output_type
-	7,  // [7:7] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	12, // 7: dagger.mac.cuawire.CuaRPCCheckpointResponse.checkpoint:type_name -> dagger.mac.cuawire.CuaRPCCheckpoint
+	8,  // [8:8] is the sub-list for method output_type
+	8,  // [8:8] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_cua_transport_proto_init() }
@@ -847,7 +1094,7 @@ func file_cua_transport_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cua_transport_proto_rawDesc), len(file_cua_transport_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

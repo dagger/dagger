@@ -21,6 +21,7 @@ message Requirements {
   string flavor = 2;
   string macos_version = 3;
   string xcode_version = 4;
+  bool private_machine = 5;
 }
 message Environment {
   string id = 1;
@@ -29,6 +30,8 @@ message Environment {
   string macos_build = 4;
   string xcode_build = 5;
   string revision = 6;
+  bool capture_machine = 7;
+  bool private_machine = 8;
 }
 message Command {
   repeated string args = 1;
@@ -56,10 +59,16 @@ message LeaseRequest {
   bool exclusive = 4;
   map<string, string> secrets = 5;
   string affinity = 6;
+  // The initial request reserves a private guest. A second request with only
+  // this field set commits the machine state after outputs are validated.
+  bool capture_machine = 7;
+  bool root = 8;
+  bool private_machine = 9;
 }
 message LeaseResponse {
   string id = 1;
   string secret_file = 2;
+  State state = 3;
 }
 message Bytes { bytes data = 1; bool eof = 2; }
 message DesktopRequest {
@@ -67,6 +76,10 @@ message DesktopRequest {
   string state = 2;
   repeated Command replay = 3;
   string affinity = 4;
+  // A non-empty root requires workspace archive frames after the first request.
+  string workspace_root = 5;
+  bytes archive = 6;
+  bool archive_end = 7;
 }
 message DesktopResponse {
   uint32 port = 1;

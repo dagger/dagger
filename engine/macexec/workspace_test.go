@@ -3,9 +3,12 @@ package macexec
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/rand"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -106,6 +109,53 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 			require.Zero(t, outputBytes)
 		})
 	}
+}
+
+func TestFullMacWorkspaceCapture(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the macOS tar implementation")
+	}
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "removed"), []byte("old"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "retained"), []byte("old"), 0600))
+	packed, err := PrepareWorkspace(t.Context(), src)
+	require.NoError(t, err)
+	defer packed.Close()
+
+	key := make([]byte, 16)
+	_, err = rand.Read(key)
+	require.NoError(t, err)
+	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
+	cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", "shared", "all",
+		"/bin/sh", "-ec", "rm removed; printf changed > retained; touch new .hidden ../machine-file")
+	cmd.Dir = packed.dir
+	log, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", log)
+	_, err = os.Lstat(root)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
+
+	dst := t.TempDir()
+	require.NoError(t, ExtractFullWorkspace(t.Context(), packed.dir, dst))
+	files, err := os.ReadDir(dst)
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	require.Equal(t, ".hidden", files[0].Name())
+	require.Equal(t, "new", files[1].Name())
+	require.Equal(t, "retained", files[2].Name())
+	contents, err := os.ReadFile(filepath.Join(dst, "retained"))
+	require.NoError(t, err)
+	require.Equal(t, "changed", string(contents))
+
+	cmd = exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, filepath.Dir(root), "", "shared", "0",
+		"/bin/sh", "-ec", "test -f machine-file; test -f container/retained")
+	cmd.Dir = packed.dir
+	log, err = cmd.CombinedOutput()
+	require.NoError(t, err, "%s", log)
+	_, err = os.Lstat(root)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
 }
 
 func TestMacWorkspaceGuestPathPreflight(t *testing.T) {

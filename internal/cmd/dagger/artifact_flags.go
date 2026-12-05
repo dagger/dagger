@@ -152,7 +152,7 @@ func artifactModuleFlagNames(cmd *cobra.Command, dimensions artifact.Dimensions,
 
 func artifactSelectorDimensions(dimensions artifact.Dimensions) artifact.Dimensions {
 	dimensions = slices.Clone(dimensions)
-	for _, typ := range []string{"Check", "Generator", "Service", "Container", "Directory", "Expertise", "Mac", "MacTenant"} {
+	for _, typ := range []string{"Check", "Generator", "Service", "Container", "Directory", "Expertise", "MacContainer"} {
 		id := "type:" + typ
 		if !slices.ContainsFunc(dimensions, func(d *artifact.Dimension) bool { return d.Identifier == id }) {
 			dimensions = append(dimensions, &artifact.Dimension{Identifier: id, Kind: "TYPE", Name: cliName(typ), ItemType: typ})

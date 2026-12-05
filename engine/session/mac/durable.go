@@ -30,8 +30,9 @@ type snapshotRecord struct {
 }
 
 type durableState struct {
-	ID    string
-	Ready bool
+	ID          string
+	Ready       bool
+	Environment string `json:",omitempty"`
 }
 
 type snapshotCatalog string
@@ -121,7 +122,7 @@ func (c snapshotCatalog) read(key string) (durableState, error) {
 		return state, err
 	}
 	id, valid := strings.CutPrefix(state.ID, durableVMNamePrefix)
-	if !valid || !affinityID.MatchString(id) {
+	if !valid || !affinityID.MatchString(strings.ToUpper(id)) {
 		return state, errors.New("invalid VM name in Mac snapshot catalog")
 	}
 	return state, nil

@@ -27,19 +27,44 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 	if err != nil {
 		return err
 	}
+	if req.WorkspaceRoot != "" && !ValidContainerRoot(req.WorkspaceRoot) {
+		return status.Error(codes.InvalidArgument, "invalid Mac container workspace root")
+	}
 	m, _, err := p.lookup(req.Environment, req.State)
 	if err != nil {
 		return err
+	}
+	if req.WorkspaceRoot != "" && m.Provider != "lume" && m.Provider != "cua" {
+		return status.Error(codes.FailedPrecondition, "Mac containers require a private managed Mac")
 	}
 	port, err := p.desktopPort(m)
 	if err != nil {
 		return err
 	}
-	ctx, g, release, err := p.acquireGuest(ctx, req.Environment, req.State, req.Replay, true, req.Affinity, guestInteractive)
+	ctx, g, release, err := p.acquireInteractiveGuest(ctx, req.Environment, req.State, req.Replay, req.Affinity, req.WorkspaceRoot != "")
 	if err != nil {
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, release()) }()
+	if req.WorkspaceRoot != "" {
+		defer func() { rerr = errors.Join(rerr, g.cleanupInteractiveWorkspace(ctx, req.WorkspaceRoot)) }()
+		archive := &terminalArchive{ctx: ctx, recv: func() (*TerminalRequest, error) {
+			frame, err := stream.Recv()
+			if err != nil {
+				return nil, err
+			}
+			if frame.ArchiveEnd {
+				return &TerminalRequest{Message: &TerminalRequest_ArchiveEnd{ArchiveEnd: true}}, nil
+			}
+			if len(frame.Archive) == 0 {
+				return nil, errors.New("unexpected Mac desktop workspace message")
+			}
+			return &TerminalRequest{Message: &TerminalRequest_Archive{Archive: frame.Archive}}, nil
+		}}
+		if err := g.stageInteractiveWorkspace(ctx, archive, req.WorkspaceRoot); err != nil {
+			return err
+		}
+	}
 	if err := g.openTunnel(ctx, fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
 		return err
 	}
@@ -63,7 +88,9 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		cancel()
 		<-serveDone
 	}()
-	if handler := p.desktopCredentials; handler != nil {
+	if ssh, ok := stream.(interface{ desktopLogin(string, []byte, error) }); ok {
+		ssh.desktopLogin(p.readDesktopCredentials(g))
+	} else if handler := p.desktopCredentials; handler != nil {
 		handler(p.readDesktopCredentials(g))
 	}
 	localPort := uint32(listener.Addr().(*net.TCPAddr).Port)

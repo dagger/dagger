@@ -81,8 +81,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("asGenerators", s.asGenerators).Doc("Convert the selection to Generators without running them. Fail if any artifact is not a Generator. Module load failures are skipped: generating can repair them."),
 		dagql.NodeFunc("asChecks", s.asChecks).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
-		dagql.NodeFunc("asMacs", s.asMacs).View(macView).DoNotCache("Evaluate each Mac artifact with its own cache policy.").Doc("Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load."),
-		dagql.NodeFunc("asMacTenants", s.asMacTenants).View(macView).DoNotCache("Evaluate each Mac tenant artifact with its own cache policy.").Doc("Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load."),
+		dagql.NodeFunc("asMacContainers", s.asMacContainers).View(macView).DoNotCache("Evaluate each Mac container artifact with its own cache policy.").Doc("Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load."),
 		dagql.NodeFunc("asServices", s.asServices).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
 		dagql.Func("pathDefinitions", s.pathDefinitions).View(AllVersion).Doc("List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.").Args(dagql.Arg("absolute").Doc("Prefix each address with the workspace's Git address and commit."), dagql.Arg("typeAssertion").Doc("Include the artifact type in each address scheme."), dagql.Arg("dimension").Doc("Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.")),
 		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
@@ -1292,12 +1291,8 @@ func (*artifactsSchema) asServices(ctx context.Context, parent dagql.ObjectResul
 	return artifactValuesAs[*core.Service](ctx, parent)
 }
 
-func (*artifactsSchema) asMacs(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.Mac], error) {
-	return artifactValuesAs[*core.Mac](ctx, parent)
-}
-
-func (*artifactsSchema) asMacTenants(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.MacTenant], error) {
-	return artifactValuesAs[*core.MacTenant](ctx, parent)
+func (*artifactsSchema) asMacContainers(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.MacContainer], error) {
+	return artifactValuesAs[*core.MacContainer](ctx, parent)
 }
 
 func (*artifactsSchema) evaluationOrder(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.Array[dagql.Int], error) {

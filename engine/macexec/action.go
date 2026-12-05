@@ -33,7 +33,9 @@ type Action struct {
 	Workdir        string
 	Env            map[string]string
 	SkipCache      bool
-	TimeoutSeconds int `json:",omitempty"`
+	FullWorkspace  bool   `json:",omitempty"`
+	Root           string `json:",omitempty"`
+	TimeoutSeconds int    `json:",omitempty"`
 }
 
 // AcquireError is a provider rejection before a Mac ran the action.
@@ -69,8 +71,18 @@ func (a Action) Validate() error {
 			return errors.New("invalid null byte in a Mac action argument")
 		}
 	}
-	if err := LocalPath(a.Workdir, true); err != nil {
+	if a.Root != "" && !mac.ValidContainerRoot(a.Root) {
+		return errors.New("invalid Mac container workspace root")
+	}
+	if a.Root != "" && path.IsAbs(a.Workdir) {
+		if path.Clean(a.Workdir) != a.Workdir || strings.ContainsRune(a.Workdir, 0) {
+			return errors.New("expected a clean absolute Mac working directory")
+		}
+	} else if err := LocalPath(a.Workdir, true); err != nil {
 		return err
+	}
+	if a.FullWorkspace && len(a.Outputs) > 0 {
+		return errors.New("full Mac workspace output cannot include individual paths")
 	}
 	return ValidateOutputPaths(a.Outputs)
 }
@@ -98,22 +110,39 @@ func ValidateOutputPaths(outputs []string) error {
 
 // Run holds the control stream open until all output bytes are in the engine.
 // Disconnecting before a clean release makes the provider discard or fence the Mac.
-func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (rerr error) {
+func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) error {
+	_, err := RunWithState(ctx, client, lease, action, src, dest)
+	return err
+}
+
+// RunWithState captures the provider state only after the worker outputs have been validated.
+func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (_ *mac.State, rerr error) {
 	if err := action.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, ready, err := acquireLease(ctx, client, lease)
 	if err != nil {
-		return fmt.Errorf("acquire Mac: %w", err)
+		return nil, fmt.Errorf("acquire Mac: %w", err)
 	}
 	header, err := stream.Header()
 	if err != nil {
-		return fmt.Errorf("read Mac lease headers: %w", err)
+		return nil, fmt.Errorf("read Mac lease headers: %w", err)
 	}
 	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
-	defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
+	if lease.GetPrivateMachine() && !slices.Contains(header.Get(mac.PrivateMachineHeader), "1") {
+		return nil, errors.New("the Mac provider does not support private machine leases")
+	}
+	if lease.GetCaptureMachine() && !slices.Contains(header.Get(mac.CaptureMachineHeader), "1") {
+		return nil, errors.New("the Mac provider does not support capturing machine changes")
+	}
+	if lease.GetRoot() && !slices.Contains(header.Get(mac.RootLeaseHeader), "1") {
+		return nil, errors.New("the Mac provider did not approve root execution")
+	}
+	if !lease.GetCaptureMachine() {
+		defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
+	}
 	conn, err := grpc.NewClient("passthrough:///mac", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
 		// A gRPC dial context ends after dialing. The tunnel lives for the action.
 		tunnelCtx, stop := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "dagger-mac-lease", ready.Id))
@@ -127,7 +156,7 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 		return a, nil
 	}))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer conn.Close()
 	state := lease.State
@@ -138,17 +167,49 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 	if len(lease.Secrets) > 0 {
 		secretFile = ready.GetSecretFile()
 		if secretFile == "" {
-			return errors.New("provider did not supply the Mac secret file")
+			return nil, errors.New("provider did not supply the Mac secret file")
 		}
 	}
 	mode := actionBatch
 	switch {
-	case shared:
+	case shared || lease.GetPrivateMachine():
 		mode = actionShared
 	case lease.Exclusive:
 		mode = actionMeasured
 	}
-	return execute(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode)
+	if lease.GetPrivateMachine() || lease.GetCaptureMachine() || lease.GetRoot() {
+		action.SkipCache = true
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot()); err != nil {
+		return nil, err
+	}
+	if !lease.GetCaptureMachine() {
+		return nil, nil
+	}
+	if err := conn.Close(); err != nil {
+		return nil, err
+	}
+	if err := stream.Send(&mac.LeaseRequest{CaptureMachine: true}); err != nil {
+		return nil, err
+	}
+	if err := stream.CloseSend(); err != nil {
+		return nil, err
+	}
+	response, err := stream.Recv()
+	if err != nil {
+		return nil, fmt.Errorf("capture Mac machine changes: %w", err)
+	}
+	captured := response.GetState()
+	if captured.GetId() == "" {
+		return nil, errors.New("the Mac provider returned no captured machine state")
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected response after capturing Mac machine changes")
+		}
+		return nil, err
+	}
+	return captured, nil
 }
 
 func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, succeeded bool) error {
@@ -201,7 +262,11 @@ const (
 	actionShared   actionMode = "shared"
 )
 
-func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) (rerr error) {
+func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
+	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false)
+}
+
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot bool) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -220,11 +285,22 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 	if measureSimulator {
 		a.SkipCache = true
 	}
-	args := []string{"/usr/bin/perl", "workspace.pl", a.Workdir, secretFile, string(mode), strconv.Itoa(len(a.Outputs))}
+	outputCount := strconv.Itoa(len(a.Outputs))
+	if a.FullWorkspace {
+		outputCount = "all"
+	}
+	args := []string{"/usr/bin/perl", "workspace.pl"}
+	if a.Root != "" {
+		args = append(args, "--container-root", a.Root)
+	}
+	args = append(args, a.Workdir, secretFile, string(mode), outputCount)
 	args = append(args, a.Outputs...)
+	if asRoot {
+		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
+	}
 	args = append(args, a.Args...)
 	var outputs []string
-	if len(a.Outputs) > 0 {
+	if a.FullWorkspace || len(a.Outputs) > 0 {
 		outputs = []string{outputArchive}
 	}
 	if measureSimulator {
@@ -265,7 +341,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs")
 	defer endMacSpan(span, &rerr)
-	if len(a.Outputs) > 0 {
+	if a.FullWorkspace || len(a.Outputs) > 0 {
 		digest, ok := ec.Metadata.OutputFileDigests[outputArchive]
 		if !ok {
 			return errors.New("worker did not return the Mac output archive")
@@ -288,6 +364,9 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 }
 
 func actionOutputPaths(a Action) []string {
+	if a.FullWorkspace {
+		return []string{"."}
+	}
 	paths := make([]string, len(a.Outputs))
 	for i, name := range a.Outputs {
 		paths[i] = path.Join(a.Workdir, name)

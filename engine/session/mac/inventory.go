@@ -2,6 +2,7 @@ package mac
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +48,42 @@ type AllocationInventory struct {
 // CurrentAllocations reads existing records without initializing a provider,
 // changing any records, or starting VM tools.
 func CurrentAllocations(ctx context.Context) (AllocationInventory, error) {
+	if host := os.Getenv("DAGGER_MAC_HOST"); host != "" {
+		return remoteHostInventory(ctx, host)
+	}
+	return localAllocations(ctx)
+}
+
+func remoteHostInventory(ctx context.Context, host string) (AllocationInventory, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	cmd, err := sshVMHostCommand(ctx, host, "dagger", "internal-mac-status")
+	if err != nil {
+		return AllocationInventory{}, err
+	}
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return AllocationInventory{}, fmt.Errorf("inspect Mac VM host %s: %w", host, err)
+	}
+	var inventory AllocationInventory
+	if err := json.Unmarshal(out, &inventory); err != nil {
+		return AllocationInventory{}, fmt.Errorf("read Mac VM host inventory: %w", err)
+	}
+	return inventory, nil
+}
+
+// WriteVMHostInventory serves the SSH status command without recursively
+// consulting host selection from the remote login environment.
+func WriteVMHostInventory(ctx context.Context, w io.Writer) error {
+	inventory, err := localAllocations(ctx)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(inventory)
+}
+
+func localAllocations(ctx context.Context) (AllocationInventory, error) {
 	p := newProvider(ctx, "", userconfig.Path(), os.Getenv("DAGGER_CONFIG") != "", xdg.DataHome)
 	defer p.cancel()
 	cache, err := os.UserCacheDir()

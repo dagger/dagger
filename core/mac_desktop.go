@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/opencontainers/go-digest"
 )
@@ -25,7 +27,29 @@ func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService
 	if err != nil {
 		return err
 	}
-	c, state, err := ResolveMacState(ctx, svc.MacDesktop)
+	machine := svc.MacDesktop
+	var workspace *macexec.WorkspaceInput
+	var workspaceRoot string
+	if container := svc.MacDesktopContainer.Self(); container != nil {
+		if err := EvaluateMacContainer(ctx, container); err != nil {
+			return err
+		}
+		machine, err = MacContainerMachine(ctx, container)
+		if err != nil {
+			return err
+		}
+		workspace, err = packMacWorkspace(ctx, container.Workspace)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if workspace != nil {
+				rerr = errors.Join(rerr, workspace.Close())
+			}
+		}()
+		workspaceRoot = container.Root
+	}
+	c, state, err := ResolveMacState(ctx, machine)
 	if err != nil {
 		return err
 	}
@@ -43,8 +67,17 @@ func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService
 	}
 	if err = stream.Send(&mac.DesktopRequest{
 		Environment: state.Environment, State: state.State, Replay: state.Replay, Affinity: svc.MacDesktopAffinity,
+		WorkspaceRoot: workspaceRoot,
 	}); err != nil {
 		return err
+	}
+	if workspace != nil {
+		err := sendMacDesktopArchive(stream, workspace)
+		err = errors.Join(err, workspace.Close())
+		workspace = nil
+		if err != nil {
+			return fmt.Errorf("send Mac desktop workspace: %w", err)
+		}
 	}
 	ready, err := stream.Recv()
 	if err != nil {
@@ -100,4 +133,26 @@ func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService
 		return errors.Join(err, release(waitCtx))
 	}
 	return nil
+}
+
+type macDesktopArchiveWriter struct {
+	stream mac.Machines_DesktopClient
+}
+
+func (writer macDesktopArchiveWriter) Write(data []byte) (int, error) {
+	if err := writer.stream.Send(&mac.DesktopRequest{Archive: data}); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+func sendMacDesktopArchive(stream mac.Machines_DesktopClient, workspace *macexec.WorkspaceInput) error {
+	buffer := bufio.NewWriterSize(macDesktopArchiveWriter{stream}, 32*1024)
+	if err := workspace.WriteArchive(buffer); err != nil {
+		return err
+	}
+	if err := buffer.Flush(); err != nil {
+		return err
+	}
+	return stream.Send(&mac.DesktopRequest{ArchiveEnd: true})
 }

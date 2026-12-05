@@ -788,8 +788,12 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return c.hostPolicy.attachables(ctx)
 	}
 
+	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials)
+	if err != nil {
+		return nil, err
+	}
 	attachables := []SessionAttachable{
-		mac.NewProvider(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID).WithDesktopCredentials(c.Params.DesktopCredentials),
+		macProvider,
 		// sockets
 		SocketProvider{EnableHostNetworkAccess: true},
 		// secrets

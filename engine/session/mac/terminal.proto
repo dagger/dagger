@@ -25,6 +25,7 @@ message TerminalStart {
   // Empty means a machine terminal with no workspace archive.
   string workdir = 7;
   map<string, string> env = 8;
+  string workspace_root = 9;
 }
 
 message TerminalRequest {
