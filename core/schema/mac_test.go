@@ -120,6 +120,28 @@ func TestMacInternalActionArgumentsAreHidden(t *testing.T) {
 	require.ErrorContains(t, err, "cannot use internal argument")
 }
 
+func TestMacHelperCallsAreTelemetryPassthrough(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	_, _, dag := env.open(t)
+	for _, tc := range []struct {
+		object, field string
+		view          call.View
+	}{
+		{"Query", "__macAction", ""},
+		{"Query", "__macPrivateWorkspace", ""},
+		{"Query", "__macMachine", call.View(macMachineInternalView)},
+		{"Mac", "__macWithCopy", call.View(macMachineInternalView)},
+		{"Directory", "__macContainerAction", ""},
+		{"Directory", "__macContainerWorkspace", ""},
+	} {
+		object, ok := dag.ObjectType(tc.object)
+		require.True(t, ok, tc.object)
+		field, ok := object.FieldSpec(tc.field, tc.view)
+		require.True(t, ok, tc.field)
+		require.True(t, field.PassthroughTelemetry, tc.field)
+	}
+}
+
 func TestMacWorkspacePath(t *testing.T) {
 	const root = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container"
 	for _, tc := range []struct{ workdir, path, want string }{
