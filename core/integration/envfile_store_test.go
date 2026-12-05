@@ -68,9 +68,13 @@ func writeEnvProbeModule(t *testctx.T, dir, name string) {
 // module (outer), and the .env at the module's own root, the client running
 // there (inner).
 //
-// The test asserts that no value of a line of the outer .env that is not
-// namespaced to the module is anywhere in the engine's state, the saved
-// store included; it reports the others.
+// The module source holds its lines only by a session secret's handle, so
+// the test asserts that no value of a line the module gets but no argument
+// takes, of either file, is in the saved store, and that no value of a line
+// of the outer .env, which the engine reads straight from the client, is
+// anywhere in the engine's state unless an argument takes it. A line an
+// argument takes is that argument's default, which the module's schema
+// shows, and is reported only.
 func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	const noGC = "1000000000000000"
@@ -94,9 +98,11 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 
 	marker := func(kind string) string { return "ENVPROBE" + kind + rand.Text() }
 	// A probe is one line's value. kind is "default" for a line that is the
-	// module's user default, "own file" for any other line of the module's
-	// own .env, which the engine reads whole as the module's, and "other"
-	// for a line of a .env above the module that is not namespaced to it.
+	// default of the module's argument, "line" for a line of a .env above the
+	// module that is namespaced to it but that no argument takes, "own file"
+	// for any other line of the module's own .env, which the engine reads
+	// whole as the module's, and "other" for a line of a .env above the
+	// module that is not namespaced to it.
 	type probe struct {
 		name, value, kind string
 	}
@@ -119,14 +125,16 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 	}
 
 	// Outer: /tmp/x/.env, the module at /tmp/x/envouter, run from /tmp/x.
-	outerOwn, outerOther := marker("OUTEROWN"), marker("OUTEROTHER")
+	outerOwn, outerLine, outerOther := marker("OUTEROWN"), marker("OUTERLINE"), marker("OUTEROTHER")
 	outerDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(outerDir, ".env"), []byte(
 		"ENVOUTER_GREETING="+outerOwn+"\n"+
+			"ENVOUTER_TOKEN="+outerLine+"\n"+
 			"UNRELATED_TOKEN="+outerOther+"\n"), 0o600))
 	writeEnvProbeModule(t, filepath.Join(outerDir, "envouter"), "envouter")
 	probes = append(probes,
 		probe{"outer ENVOUTER_GREETING", outerOwn, "default"},
+		probe{"outer ENVOUTER_TOKEN", outerLine, "line"},
 		probe{"outer UNRELATED_TOKEN", outerOther, "other"})
 	load(t, outerDir, "./envouter", "envouter", outerOwn)
 
@@ -290,7 +298,7 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 		return roots
 	}
 
-	var leaked []string
+	var leaked, saved []string
 	for i, p := range probes {
 		files, err := os.ReadFile(filepath.Join(outDir, fmt.Sprintf("files-%d", i)))
 		require.NoError(t, err)
@@ -308,11 +316,15 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 				t.Logf("ENVFINDING %s:     kept by saved root %s", p.name, describe(root))
 			}
 		}
-		if p.kind == "other" && (len(hits[i]) > 0 || len(strings.Fields(string(files))) > 0) {
+		if (p.kind == "other" || p.kind == "line") && (len(hits[i]) > 0 || len(strings.Fields(string(files))) > 0) {
 			leaked = append(leaked, p.name)
 		}
+		if p.kind == "own file" && len(hits[i]) > 0 {
+			saved = append(saved, p.name)
+		}
 	}
-	require.Empty(t, leaked, "values of outer .env lines not namespaced to the module are in the engine's state")
+	require.Empty(t, leaked, "values of outer .env lines that no argument takes are in the engine's state")
+	require.Empty(t, saved, "values of the module's own .env lines that no argument takes are in the saved store")
 }
 
 func queryStrings(db *sql.DB, q string) ([]string, error) {

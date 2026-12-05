@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -13,7 +14,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/dagger/dagger/util/hashutil"
@@ -252,7 +252,14 @@ type ModuleSource struct {
 	ConfigToolchains []*modules.ModuleConfigDependency
 	Toolchains       dagql.ObjectResultArray[*ModuleSource] `field:"true" name:"toolchains" doc:"The toolchains referenced by the module source." deprecated:"Legacy dagger.json field. Generic module loading no longer honors it; use workspace modules in dagger.toml instead."`
 
-	UserDefaults *EnvFile `field:"true" name:"userDefaults" doc:"User-defined defaults read from local .env files"`
+	// UserDefaults is the session secret holding the .env lines the
+	// module's arguments take their defaults from (LoadUserDefaults), or
+	// none when there are none. The source holds the secret's handle, never
+	// the lines: each session binds its own lines to the handle when it
+	// reads them, as it binds any secret's value, so the source is saved
+	// and shared without them and is served only to a session that read the
+	// same lines (UserDefaultsEnvFile).
+	UserDefaults dagql.ObjectResult[*Secret]
 	// Clients are the clients generated for the module.
 	ConfigClients []*modules.ModuleConfigClient `field:"true" name:"configClients" doc:"The clients generated for the module."`
 
@@ -403,6 +410,19 @@ func (src *ModuleSource) AttachDependencyResults(
 			return nil, fmt.Errorf("attach module source context directory: unexpected result %T", attached)
 		}
 		src.ContextDirectory = typed
+		owned = append(owned, typed)
+	}
+
+	if src.UserDefaults.Self() != nil {
+		attached, err := attach(src.UserDefaults)
+		if err != nil {
+			return nil, fmt.Errorf("attach module source user defaults: %w", err)
+		}
+		typed, ok := attached.(dagql.ObjectResult[*Secret])
+		if !ok {
+			return nil, fmt.Errorf("attach module source user defaults: unexpected result %T", attached)
+		}
+		src.UserDefaults = typed
 		owned = append(owned, typed)
 	}
 
@@ -577,7 +597,7 @@ type persistedModuleSourcePayload struct {
 	BlueprintResultID                   uint64                                `json:"blueprintResultID,omitempty"`
 	ConfigToolchains                    []*modules.ModuleConfigDependency     `json:"configToolchains,omitempty"`
 	ToolchainResultIDs                  []uint64                              `json:"toolchainResultIDs,omitempty"`
-	UserDefaults                        *EnvFile                              `json:"userDefaults,omitempty"`
+	UserDefaultsResultID                uint64                                `json:"userDefaultsResultID,omitempty"`
 	ConfigClients                       []*modules.ModuleConfigClient         `json:"configClients,omitempty"`
 	SourceRootSubpath                   string                                `json:"sourceRootSubpath,omitempty"`
 	SourceSubpath                       string                                `json:"sourceSubpath,omitempty"`
@@ -938,7 +958,6 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		ConfigDependencies:                  slices.Clone(src.ConfigDependencies),
 		ConfigBlueprint:                     src.ConfigBlueprint,
 		ConfigToolchains:                    slices.Clone(src.ConfigToolchains),
-		UserDefaults:                        src.UserDefaults,
 		ConfigClients:                       slices.Clone(src.ConfigClients),
 		SourceRootSubpath:                   src.SourceRootSubpath,
 		SourceSubpath:                       src.SourceSubpath,
@@ -986,6 +1005,13 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			return persistedModuleSourcePayload{}, err
 		}
 		payload.WorkspaceResultID = workspaceID
+	}
+	if src.UserDefaults.Self() != nil {
+		userDefaultsID, err := ref(src.UserDefaults, "module source user defaults")
+		if err != nil {
+			return persistedModuleSourcePayload{}, err
+		}
+		payload.UserDefaultsResultID = userDefaultsID
 	}
 	payload.DependencyResultIDs = make([]uint64, 0, len(src.Dependencies))
 	for _, dep := range src.Dependencies {
@@ -1076,10 +1102,10 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 // SDK's own module: the source persists only the SDK's config, and a
 // module SDK's ref can name a branch, which resolves to another commit
 // later. A source that holds a module SDK's config without its module, as
-// one restored from a saved cache does, has no identity. It holds too the
-// source's user defaults as a function sees them (expandedUserDefaults):
-// they persist as written, but a value can name a variable of the client's
-// environment, which differs between clients.
+// one restored from a saved cache does, has no identity. Its user defaults
+// are a result it holds, a secret whose content is its handle: the handle
+// stands for the lines and the values they expand to (userDefaultsValue),
+// so sources whose lines or expanded values differ differ.
 //
 // It isn't SourceImplementationDigest, which says whether two sources' code
 // is the same: it leaves out the name withName sets, the kind, the ref and
@@ -1119,16 +1145,11 @@ func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bo
 			return "", false, nil
 		}
 	}
-	defaults, err := src.expandedUserDefaults(ctx)
-	if err != nil {
-		return "", false, fmt.Errorf("module source user defaults: %w", err)
-	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", false, fmt.Errorf("module source content identity: %w", err)
 	}
-	parts := append([]string{"ModuleSource.contentIdentity", string(body)}, refs...)
-	return hashutil.HashStrings(append(parts, defaults...)...), true, nil
+	return hashutil.HashStrings(append([]string{"ModuleSource.contentIdentity", string(body)}, refs...)...), true, nil
 }
 
 func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -1141,6 +1162,10 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		return nil, err
 	}
 	workspace, err := loadPersistedObjectResultByResultID[*Workspace](ctx, dec, persisted.WorkspaceResultID, "module source workspace")
+	if err != nil {
+		return nil, err
+	}
+	userDefaults, err := loadPersistedObjectResultByResultID[*Secret](ctx, dec, persisted.UserDefaultsResultID, "module source user defaults")
 	if err != nil {
 		return nil, err
 	}
@@ -1190,7 +1215,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		Blueprint:                           blueprint,
 		ConfigToolchains:                    slices.Clone(persisted.ConfigToolchains),
 		Toolchains:                          toolchains,
-		UserDefaults:                        persisted.UserDefaults,
+		UserDefaults:                        userDefaults,
 		ConfigClients:                       slices.Clone(persisted.ConfigClients),
 		SourceRootSubpath:                   persisted.SourceRootSubpath,
 		SourceSubpath:                       persisted.SourceSubpath,
@@ -1439,23 +1464,30 @@ func (src *ModuleSource) innerEnvFile(ctx context.Context) (*EnvFile, error) {
 	if stat.FileType != FileTypeRegular {
 		return nil, nil
 	}
-	var envFile *EnvFile
-	if err := dag.Select(ctx, dag.Root(), &envFile,
-		dagql.Selector{Field: "host"},
-		dagql.Selector{
-			Field: "file",
-			Args: []dagql.NamedInput{
-				{Name: "path", Value: dagql.String(envFilePath)},
-			},
-		},
-		dagql.Selector{
-			Field: "asEnvFile",
-			Args: []dagql.NamedInput{
-				{Name: "expand", Value: dagql.Opt(dagql.NewBoolean(true))},
-			},
-		},
-	); err != nil {
+	envFile, err := ReadCallerEnvFile(ctx, bk, envFilePath, int64(stat.Size))
+	if err != nil {
 		return nil, fmt.Errorf("failed to load inner env file in %s: %w", moduleDirPath, err)
+	}
+	return envFile, nil
+}
+
+// ReadCallerEnvFile reads the .env file of size bytes at path on the
+// caller's host with one read of the file itself. Importing it with
+// host.file would keep it in the caller's file-sync mirror on the engine's
+// disk, and its lines are secrets the engine keeps only in the session
+// (ModuleSource.UserDefaults). The session reads one file of up to
+// MaxFileContentsChunkSize bytes.
+func ReadCallerEnvFile(ctx context.Context, bk *engineutil.Client, path string, size int64) (*EnvFile, error) {
+	if size > engineutil.MaxFileContentsChunkSize {
+		return nil, fmt.Errorf("env file %q is %d bytes, over the %d bytes the engine reads of it", path, size, engineutil.MaxFileContentsChunkSize)
+	}
+	contents, err := bk.ReadCallerHostFile(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("read env file %q: %w", path, err)
+	}
+	envFile, err := NewEnvFile(true).WithContents(string(contents))
+	if err != nil {
+		return nil, fmt.Errorf("parse env file %q: %w", path, err)
 	}
 	return envFile, nil
 }
@@ -1546,21 +1578,9 @@ func (src *ModuleSource) outerEnvFile(ctx context.Context) (*EnvFile, string, er
 	if stat.FileType != FileTypeRegular {
 		return &EnvFile{}, "", nil
 	}
-	// Read the file itself rather than import it with host.file, which would
-	// keep all of it in the caller's file-sync mirror on the engine's disk:
-	// of its lines, the source keeps only the module's and those they expand
-	// from (LoadUserDefaults). The session reads one file of up to
-	// MaxFileContentsChunkSize bytes.
-	if stat.Size > engineutil.MaxFileContentsChunkSize {
-		return nil, envFilePath.String(), fmt.Errorf("outer env file %q is %d bytes, over the %d bytes the engine reads of it", envFilePath.String(), stat.Size, engineutil.MaxFileContentsChunkSize)
-	}
-	contents, err := bk.ReadCallerHostFile(ctx, envFilePath.String())
+	envFile, err := ReadCallerEnvFile(ctx, bk, envFilePath.String(), int64(stat.Size))
 	if err != nil {
-		return nil, envFilePath.String(), fmt.Errorf("failed to load outer env file from %q: %s", envFilePath.String(), err.Error())
-	}
-	envFile, err := NewEnvFile(true).WithContents(string(contents))
-	if err != nil {
-		return nil, envFilePath.String(), fmt.Errorf("failed to parse outer env file from %q: %w", envFilePath.String(), err)
+		return nil, envFilePath.String(), fmt.Errorf("failed to load outer env file: %w", err)
 	}
 	return envFile, envFilePath.String(), nil
 }
@@ -1608,12 +1628,136 @@ func (src *ModuleSource) LoadUserDefaults(ctx context.Context) (rerr error) {
 		return err
 	}
 	// Of the outer lines that aren't the module's, only those its own lines
-	// name stay: the source, and its defaults with it, is saved and shared
-	// with other engines.
-	src.UserDefaults = NewEnvFile(true).
+	// name stay: they are part of the source's identity, through its
+	// secret's handle, so an edit to an unrelated line doesn't load the
+	// module again.
+	return src.SetUserDefaults(ctx, NewEnvFile(true).
 		WithEnvFiles(innerEnvFile, outerForName, outerForOriginalName).
-		WithoutUnreferencedContext()
+		WithoutUnreferencedContext())
+}
+
+// SetUserDefaults makes lines the source's user defaults. They become a
+// session secret: the source holds its handle, which stands for the lines
+// and the values they expand to in the main client (userDefaultsValue), and
+// the current session binds that value to it, as it binds any secret's.
+// The source is then saved and sent with the handle alone, and the cache
+// serves it, and everything built on it, only to sessions that bound the
+// same handle by reading the same lines, expanded alike. A value equal to
+// the one the source's secret already stands for keeps its secret; no lines
+// leave the source none.
+func (src *ModuleSource) SetUserDefaults(ctx context.Context, lines *EnvFile) error {
+	if lines == nil || len(lines.Environ) == 0 {
+		src.UserDefaults = dagql.ObjectResult[*Secret]{}
+		return nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return fmt.Errorf("user defaults: current query: %w", err)
+	}
+	mainClient, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return fmt.Errorf("user defaults: access main client: %w", err)
+	}
+	value, err := src.userDefaultsValue(engine.ContextWithClientMetadata(ctx, mainClient), lines)
+	if err != nil {
+		return err
+	}
+	if src.UserDefaults.Self() != nil {
+		if held, err := src.UserDefaults.Self().Plaintext(ctx); err == nil && bytes.Equal(held, value) {
+			return nil
+		}
+	}
+	handle := SecretHandleFromPlaintext(query.SecretSalt(), value)
+
+	dag, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return fmt.Errorf("user defaults: current dagql server: %w", err)
+	}
+	secret := &Secret{Handle: handle}
+	res, err := dagql.NewObjectResultForCall(secret, dag, &dagql.ResultCall{
+		Kind:        dagql.ResultCallKindSynthetic,
+		SyntheticOp: "module_source_user_defaults",
+		Type:        dagql.NewResultCallType(secret.Type()),
+		Args: []*dagql.ResultCallArg{
+			{Name: "handle", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: string(handle)}},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("user defaults secret: %w", err)
+	}
+	if res, err = res.WithContentDigest(ctx, digest.Digest(handle)); err != nil {
+		return fmt.Errorf("user defaults secret content: %w", err)
+	}
+	if res, err = res.WithSessionResourceHandle(ctx, handle); err != nil {
+		return fmt.Errorf("user defaults secret handle: %w", err)
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return fmt.Errorf("user defaults: client metadata: %w", err)
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return fmt.Errorf("user defaults: engine cache: %w", err)
+	}
+	if err := cache.BindSessionResource(ctx, clientMetadata.SessionID, clientMetadata.ClientID, handle, &Secret{PlaintextVal: value}); err != nil {
+		return fmt.Errorf("bind user defaults: %w", err)
+	}
+	src.UserDefaults = res
 	return nil
+}
+
+// userDefaults is what a source's user defaults secret stands for: the
+// lines, and the values they expand to in the main client, sorted by name.
+// A value can name a variable of the main client's environment, as it does
+// when a function applies its default, so clients whose lines read the same
+// but expand otherwise hold different defaults. Lines that don't expand
+// stand for themselves, with that fact: what reads their values fails as it
+// does whatever their handle.
+type userDefaults struct {
+	Lines      *EnvFile      `json:"lines"`
+	Expanded   []EnvVariable `json:"expanded,omitempty"`
+	Unexpanded bool          `json:"unexpanded,omitempty"`
+}
+
+// userDefaultsValue is the encoded userDefaults of lines, expanded in ctx's
+// client: the secret's value, and what its handle is derived from.
+func (src *ModuleSource) userDefaultsValue(ctx context.Context, lines *EnvFile) ([]byte, error) {
+	value := userDefaults{Lines: lines}
+	vars, err := lines.Variables(ctx, false)
+	if err != nil {
+		slog.Warn("module source user defaults don't expand", "module_name", src.ModuleName, "error", err)
+		value.Unexpanded = true
+	} else {
+		value.Expanded = vars
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("encode user defaults: %w", err)
+	}
+	return encoded, nil
+}
+
+// UserDefaultsEnvFile is the source's user defaults: the lines the current
+// session bound to its secret's handle (SetUserDefaults), or no lines when
+// it holds none. A session that never read the lines can't resolve them;
+// the cache serves the source, and what is built on it, only to sessions
+// that did.
+func (src *ModuleSource) UserDefaultsEnvFile(ctx context.Context) (*EnvFile, error) {
+	if src.UserDefaults.Self() == nil {
+		return NewEnvFile(true), nil
+	}
+	value, err := src.UserDefaults.Self().Plaintext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("module source user defaults: %w", err)
+	}
+	var held userDefaults
+	if err := json.Unmarshal(value, &held); err != nil {
+		return nil, fmt.Errorf("decode module source user defaults: %w", err)
+	}
+	if held.Lines == nil {
+		return nil, errors.New("decode module source user defaults: no lines")
+	}
+	return held.Lines, nil
 }
 
 // we mix this into digest hashes to ensure they don't accidentally collide
@@ -1624,43 +1768,6 @@ const moduleSourceHashMix = "moduleSource"
 // implementation. Two module sources with the same digest should share
 // implementation-scoped cache identity for SDK operations and module function
 // calls even if they came from different client-specific sources.
-// errUserDefaultsUnexpanded wraps a failure to expand a source's user
-// defaults, as distinct from failing to find the client to expand them for.
-var errUserDefaultsUnexpanded = errors.New("expand user defaults")
-
-// expandedUserDefaults is the source's user defaults as a function sees
-// them, each "env:NAME=VALUE", sorted by name. Their values are expanded in
-// the main client's context, as UserDefault does when it applies them, so
-// they hold the variables of that client's environment. A dependent module
-// calling this one has none of them set, and calls to this module expand
-// them in the caller's context.
-func (src *ModuleSource) expandedUserDefaults(ctx context.Context) ([]string, error) {
-	if src.UserDefaults == nil || len(src.UserDefaults.Environ) == 0 {
-		return nil, nil
-	}
-	query, err := CurrentQuery(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get current query: %w", err)
-	}
-	mainClient, err := query.NonModuleParentClientMetadata(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("access main client: %w", err)
-	}
-	vars, err := src.UserDefaults.Variables(engine.ContextWithClientMetadata(ctx, mainClient), false)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUserDefaultsUnexpanded, err)
-	}
-	// Sort by variable name for better digest stability
-	sort.Slice(vars, func(i, j int) bool {
-		return vars[i].Name < vars[j].Name
-	})
-	defaults := make([]string, 0, len(vars))
-	for _, v := range vars {
-		defaults = append(defaults, fmt.Sprintf("env:%s=%s", v.Name, v.Value))
-	}
-	return defaults, nil
-}
-
 func (src *ModuleSource) SourceImplementationDigest(ctx context.Context) (digest.Digest, error) {
 	dag, err := CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1684,20 +1791,10 @@ func (src *ModuleSource) SourceImplementationDigest(ctx context.Context) (digest
 		inputs = append(inputs, rand.Text())
 	}
 
-	// Include user defaults in digest so changes to env files invalidate cache
-	defaults, err := src.expandedUserDefaults(ctx)
-	switch {
-	case errors.Is(err, errUserDefaultsUnexpanded):
-		// If user defaults fail to load, log the error and skip them from digest calculation
-		// FIXME: change the signature to bubble up the error?
-		slog.Error("failed to load user defaults for module source",
-			"module_name", src.ModuleName,
-			"error", err,
-		)
-	case err != nil:
-		return "", err
-	default:
-		inputs = append(inputs, defaults...)
+	// Include user defaults in digest so changes to env files invalidate
+	// cache: their handle stands for the lines and the values they expand to.
+	if src.UserDefaults.Self() != nil {
+		inputs = append(inputs, "userDefaults:"+string(src.UserDefaults.Self().Handle))
 	}
 
 	if src.SDK != nil {

@@ -402,16 +402,14 @@ func (mod *Module) RuntimeContainer() dagql.Nullable[dagql.ObjectResult[*Contain
 	return dagql.Nullable[dagql.ObjectResult[*Container]]{}
 }
 
-// Return all user defaults for this module
+// Return all user defaults for this module: its source's, as the current
+// session read them (ModuleSource.UserDefaultsEnvFile).
 func (mod *Module) UserDefaults(ctx context.Context) (*EnvFile, error) {
-	defaults := NewEnvFile(true)
-
 	src := mod.GetSource()
-	if src != nil && src.UserDefaults != nil {
-		defaults = defaults.WithEnvFiles(src.UserDefaults)
+	if src == nil {
+		return NewEnvFile(true), nil
 	}
-
-	return defaults, nil
+	return src.UserDefaultsEnvFile(ctx)
 }
 
 // Return local defaults for the specified object

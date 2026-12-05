@@ -242,7 +242,11 @@ type persistedEdge struct {
 // (result_records), apart from its results row, which holds its change stamp
 // too; a save writes only the rows that changed (persistKept). Older stores
 // keep the record in the results row, so they are wiped on import.
-const cachePersistenceSchemaVersion = "27"
+//
+// 28: a module source holds its .env user defaults as a session secret's
+// handle, never the lines (core.ModuleSource.UserDefaults). Older stores
+// hold sources with the lines in them, so they are wiped on import.
+const cachePersistenceSchemaVersion = "28"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of

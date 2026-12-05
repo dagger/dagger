@@ -626,6 +626,9 @@ var persistedModuleSourceVisitor = persistedStructVisitor("", func(p *persistedM
 	if err := w.child("workspaceResultID", &p.WorkspaceResultID); err != nil {
 		return err
 	}
+	if err := w.child("userDefaultsResultID", &p.UserDefaultsResultID); err != nil {
+		return err
+	}
 	if err := w.child("gitUnfilteredContextDirResultID", &p.GitUnfilteredContextDirResultID); err != nil {
 		return err
 	}

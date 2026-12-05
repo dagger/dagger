@@ -2966,7 +2966,11 @@ func (s *moduleSchema) moduleGeneratedContextDirectory(
 	return inst, err
 }
 
+// moduleUserDefaults is the module's user defaults, as the calling session
+// read them. Its result is bound to that session, as the source's are
+// (moduleSourceUserDefaults).
 func (s *moduleSchema) moduleUserDefaults(ctx context.Context, mod *core.Module, _ struct{}) (*core.EnvFile, error) {
+	dagql.BindToSession(ctx)
 	return mod.UserDefaults(ctx)
 }
 

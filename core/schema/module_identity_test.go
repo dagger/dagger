@@ -213,28 +213,80 @@ func TestModuleSourceIdentityHoldsItsResolvedSDK(t *testing.T) {
 
 // A source's identity holds its user defaults as a function sees them,
 // expanded from the main client's environment: two clients whose .env reads
-// the same, but whose environments differ, hold different defaults.
+// the same, but whose environments differ, hold different defaults, and two
+// whose environments agree hold the same.
 func TestModuleSourceIdentityHoldsItsExpandedUserDefaults(t *testing.T) {
 	t.Parallel()
 	e := newTransferTestEngine(t, transferTestSalt(t))
-	src := &core.ModuleSource{
-		Kind:               core.ModuleSourceKindDir,
-		ModuleName:         "demo",
-		ModuleOriginalName: "demo",
-		UserDefaults:       &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}},
-	}
 	identityFor := func(name, greeting string) string {
 		t.Helper()
 		md := &engine.ClientMetadata{ClientID: name + "-client", SessionID: name + "-session"}
 		e.srv.attachables[md.ClientID] = newLLMAuthAttachable(t, &llmAuthSecrets{vars: map[string]string{"env://GREETING": greeting}})
 		e.srv.parent = md
-		id, ok, err := src.ContentIdentity(engine.ContextWithClientMetadata(e.base, md))
+		ctx := engine.ContextWithClientMetadata(e.base, md)
+		src := &core.ModuleSource{
+			Kind:               core.ModuleSourceKindDir,
+			ModuleName:         "demo",
+			ModuleOriginalName: "demo",
+		}
+		require.NoError(t, src.SetUserDefaults(ctx, &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}}))
+		id, ok, err := src.ContentIdentity(ctx)
 		require.NoError(t, err)
 		require.True(t, ok)
 		return id.String()
 	}
-	require.NotEqual(t, identityFor("first", "hello"), identityFor("later", "bonjour"),
+	hello := identityFor("first", "hello")
+	require.NotEqual(t, hello, identityFor("later", "bonjour"),
 		"defaults expanded from different environments are different defaults")
+	require.Equal(t, hello, identityFor("again", "hello"),
+		"defaults expanded from the same environment are the same defaults")
+}
+
+// A source's user defaults set again by another client of the same session,
+// with the same lines, stand for that client's expansion of them: a value
+// that names the client's environment expands otherwise there, so the
+// source holds another handle, and its identity is that of a source whose
+// defaults were set by that client alone. The session's earlier binding of
+// the same lines is no reason to keep the first client's handle.
+func TestModuleSourceUserDefaultsFollowTheClientThatSetsThem(t *testing.T) {
+	t.Parallel()
+	e := newTransferTestEngine(t, transferTestSalt(t))
+	clientOf := func(session, name, greeting string) context.Context {
+		t.Helper()
+		md := &engine.ClientMetadata{ClientID: name + "-client", SessionID: session + "-session"}
+		e.srv.attachables[md.ClientID] = newLLMAuthAttachable(t, &llmAuthSecrets{vars: map[string]string{"env://GREETING": greeting}})
+		e.srv.parent = md
+		return engine.ContextWithClientMetadata(e.base, md)
+	}
+	lines := func() *core.EnvFile {
+		return &core.EnvFile{Expand: true, Environ: []string{"greeting=${GREETING}"}}
+	}
+	newSource := func() *core.ModuleSource {
+		return &core.ModuleSource{Kind: core.ModuleSourceKindDir, ModuleName: "demo", ModuleOriginalName: "demo"}
+	}
+	identity := func(ctx context.Context, src *core.ModuleSource) string {
+		t.Helper()
+		id, ok, err := src.ContentIdentity(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return id.String()
+	}
+
+	alone := clientOf("other", "alone", "bonjour")
+	bonjourAlone := newSource()
+	require.NoError(t, bonjourAlone.SetUserDefaults(alone, lines()))
+	bonjour := identity(alone, bonjourAlone)
+
+	src := newSource()
+	first := clientOf("shared", "first", "hello")
+	require.NoError(t, src.SetUserDefaults(first, lines()))
+	hello := identity(first, src)
+	require.NotEqual(t, hello, bonjour, "defaults expanded from different environments are different defaults")
+
+	later := clientOf("shared", "later", "bonjour")
+	require.NoError(t, src.SetUserDefaults(later, lines()))
+	require.Equal(t, bonjour, identity(later, src),
+		"the source's defaults are the later client's expansion of the same lines")
 }
 
 // Cloning an SDK config copies its maps: the experimental-feature fields

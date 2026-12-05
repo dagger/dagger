@@ -162,6 +162,9 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		dagql.Func("originalSubpath", s.moduleSourceOriginalSubpath).
 			Doc(`The original subpath used when instantiating this module source, relative to the context directory.`),
 
+		dagql.Func("userDefaults", s.moduleSourceUserDefaults).
+			Doc(`User-defined defaults read from local .env files`),
+
 		dagql.Func("digest", s.moduleSourceDigest).
 			Doc(`A content-hash of the module source. Module sources with the same digest will output the same generated context and convert into the same module instance.`),
 
@@ -1793,6 +1796,19 @@ func (s *moduleSourceSchema) moduleSourceSubpath(
 	args struct{},
 ) (string, error) {
 	return src.SourceSubpath, nil
+}
+
+// moduleSourceUserDefaults is the source's user defaults, as the calling
+// session read them. Its result is bound to that session: it holds the
+// lines, which the source holds only by their secret's handle
+// (ModuleSource.UserDefaults), so it is neither saved nor sent.
+func (s *moduleSourceSchema) moduleSourceUserDefaults(
+	ctx context.Context,
+	src *core.ModuleSource,
+	args struct{},
+) (*core.EnvFile, error) {
+	dagql.BindToSession(ctx)
+	return src.UserDefaultsEnvFile(ctx)
 }
 
 func (s *moduleSourceSchema) moduleSourceOriginalSubpath(

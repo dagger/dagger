@@ -2390,8 +2390,8 @@ func asModuleArgsForPendingModule(mod pendingModule) ([]dagql.NamedInput, error)
 // callerModuleDir, merged into its user defaults, or src itself when there
 // is none. It is a new source: src may be shared with other clients, whose
 // callers' .env differs, so it is never written in place. The new source is
-// keyed by src and the .env's content, and carries its own content identity,
-// so it is shared only with sources that hold the same defaults.
+// keyed by src and its user defaults' handle, and carries its own content
+// identity, so it is shared only with sources that hold the same defaults.
 func (srv *Server) withLegacyCallerEnvDefaults(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -2418,22 +2418,8 @@ func (srv *Server) withLegacyCallerEnvDefaults(
 		return src, nil
 	}
 
-	var callerEnv dagql.ObjectResult[*core.EnvFile]
-	if err := dag.Select(ctx, dag.Root(), &callerEnv,
-		dagql.Selector{Field: "host"},
-		dagql.Selector{
-			Field: "file",
-			Args: []dagql.NamedInput{
-				{Name: "path", Value: dagql.String(envPath)},
-			},
-		},
-		dagql.Selector{
-			Field: "asEnvFile",
-			Args: []dagql.NamedInput{
-				{Name: "expand", Value: dagql.Opt(dagql.NewBoolean(true))},
-			},
-		},
-	); err != nil {
+	callerEnv, err := core.ReadCallerEnvFile(ctx, bk, envPath, stat.Size_)
+	if err != nil {
 		return src, fmt.Errorf("load legacy caller env %q: %w", envPath, err)
 	}
 	return mergedLegacyCallerEnvSource(ctx, dag, src, callerEnv)
@@ -2445,30 +2431,31 @@ func mergedLegacyCallerEnvSource(
 	ctx context.Context,
 	dag *dagql.Server,
 	src dagql.ObjectResult[*core.ModuleSource],
-	callerEnv dagql.ObjectResult[*core.EnvFile],
+	callerEnv *core.EnvFile,
 ) (dagql.ObjectResult[*core.ModuleSource], error) {
 	srcDigest, err := src.RecipeDigest(ctx)
 	if err != nil {
 		return src, fmt.Errorf("legacy caller env: module source recipe: %w", err)
 	}
-	envCall, err := callerEnv.ResultCall()
+	held, err := src.Self().UserDefaultsEnvFile(ctx)
 	if err != nil {
-		return src, fmt.Errorf("legacy caller env: env file call: %w", err)
-	}
-	envDigest, err := envCall.ContentPreferredDigest(ctx)
-	if err != nil {
-		return src, fmt.Errorf("legacy caller env: env file content: %w", err)
+		return src, fmt.Errorf("legacy caller env: %w", err)
 	}
 	merged := src.Self().Clone()
-	merged.UserDefaults = core.NewEnvFile(true).WithEnvFiles(merged.UserDefaults, callerEnv.Self())
+	if err := merged.SetUserDefaults(ctx, core.NewEnvFile(true).WithEnvFiles(held, callerEnv)); err != nil {
+		return src, fmt.Errorf("legacy caller env: %w", err)
+	}
+	args := []*dagql.ResultCallArg{
+		{Name: "source", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: srcDigest.String()}},
+	}
+	if merged.UserDefaults.Self() != nil {
+		args = append(args, &dagql.ResultCallArg{Name: "userDefaults", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: string(merged.UserDefaults.Self().Handle)}})
+	}
 	inst, err := dagql.NewObjectResultForCall(merged, dag, &dagql.ResultCall{
 		Kind:        dagql.ResultCallKindSynthetic,
 		SyntheticOp: "legacy_caller_env",
 		Type:        dagql.NewResultCallType(merged.Type()),
-		Args: []*dagql.ResultCallArg{
-			{Name: "source", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: srcDigest.String()}},
-			{Name: "callerEnv", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: envDigest.String()}},
-		},
+		Args:        args,
 	})
 	if err != nil {
 		return src, fmt.Errorf("legacy caller env: module source result: %w", err)

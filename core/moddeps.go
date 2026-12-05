@@ -435,7 +435,7 @@ func clientIndependentSchema(entries []modDepEntry) bool {
 			if self == nil {
 				return false
 			}
-			if source := self.GetSource(); source != nil && source.UserDefaults != nil && len(source.UserDefaults.Environ) > 0 {
+			if source := self.GetSource(); source != nil && source.UserDefaults.Self() != nil {
 				return false
 			}
 		case coreSchemaForker:

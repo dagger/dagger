@@ -6032,6 +6032,9 @@ type ModuleSource implements Node & Syncer {
   """
   originalSubpath: String!
 
+  """User-defined defaults read from local .env files"""
+  userDefaults: EnvFile!
+
   """
   A content-hash of the module source. Module sources with the same digest will
   output the same generated context and convert into the same module instance.
@@ -6302,9 +6305,6 @@ type ModuleSource implements Node & Syncer {
 
   """The toolchains referenced by the module source."""
   toolchains: [ModuleSource!]! @deprecated(reason: "Legacy dagger.json field. Generic module loading no longer honors it; use workspace modules in dagger.toml instead.")
-
-  """User-defined defaults read from local .env files"""
-  userDefaults: EnvFile!
 
   """The clients generated for the module."""
   configClients: [ModuleConfigClient!]!
