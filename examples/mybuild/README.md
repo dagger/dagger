@@ -10,3 +10,5 @@ dagger -m . api call build -o ./bin/dagger
 ```
 
 Use `--ref` to build another branch, tag, or commit. Use `--go-version` to select the Go release.
+
+The default ref is `main`. To build the CLI from this prototype, pass `--ref shykes/native-macos-prototype`.
