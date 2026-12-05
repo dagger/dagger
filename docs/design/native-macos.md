@@ -112,6 +112,8 @@ Resolve relative paths from the configured working directory and absolute paths 
 
 `withFile` and `withDirectory` stage their inputs lazily. `file` and `directory` read the selected value's files. A copy to `/Users/dagger/Desktop/demo.txt` must be visible in Finder after starting its desktop. `terminal()` starts at the configured container working directory. Exiting discards interactive edits. A VNC Service owns its live guest for the service lifetime. Independent interactive operations can use distinct guests. `sync` forces evaluation without opening a shell.
 
+With `dagger -i`, a failed command can open a shell in its original container directory. The provider keeps the guest alive and uses the same user ID as the failed command. Closing the shell releases the guest and returns the original command error. Dagger discards all changes from the failed command and the shell. Commands with secret variables skip the failure shell.
+
 ### 3.3 Example
 
 ```typescript
