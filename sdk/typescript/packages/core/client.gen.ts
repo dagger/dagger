@@ -17110,7 +17110,11 @@ export class ListTypeDef extends BaseClient {
 }
 
 /**
- * A native macOS container with its own machine state and working directory.
+ * An immutable native macOS container with machine state and a working directory.
+ *
+ * Operations that change the container return a new value. A MacContainer provides
+ * no security boundary or OCI image system. Inside the guest, it provides less
+ * isolation and fewer namespace controls than a Linux container.
  */
 export class MacContainer extends BaseClient {
   private readonly _id?: ID | undefined = undefined

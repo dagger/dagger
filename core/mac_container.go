@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path"
@@ -38,7 +39,11 @@ func (*MacContainer) Type() *ast.Type {
 }
 
 func (*MacContainer) TypeDescription() string {
-	return "A native macOS container with its own machine state and working directory."
+	return `An immutable native macOS container with machine state and a working directory.
+
+Operations that change the container return a new value. A MacContainer provides
+no security boundary or OCI image system. Inside the guest, it provides less
+isolation and fewer namespace controls than a Linux container.`
 }
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
@@ -230,6 +235,33 @@ func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Direc
 func EvaluateMacContainer(ctx context.Context, c *MacContainer) error {
 	_, err := c.Workspace.Self().Snapshot.GetOrEval(ctx, c.Workspace.Result)
 	return err
+}
+
+// SyncMacContainer evaluates the container and validates machine inputs without
+// booting a guest just to apply pending file copies.
+func SyncMacContainer(ctx context.Context, c *MacContainer) error {
+	if err := EvaluateMacContainer(ctx, c); err != nil {
+		return err
+	}
+	machine, err := MacContainerMachine(ctx, c)
+	if err != nil {
+		return err
+	}
+	firstCopy := 0
+	if machine.capturedState != nil {
+		firstCopy = machine.capturedState.AppliedCopies
+	}
+	for _, copy := range machine.SystemCopies[firstCopy:] {
+		if copy.Overlay.Self() == nil {
+			return errors.New("invalid Mac filesystem copy recipe")
+		}
+		if err := copy.Overlay.Self().Mount(ctx, copy.Overlay, func(root string) error {
+			return macexec.WriteInputArchive(ctx, root, io.Discard)
+		}); err != nil {
+			return fmt.Errorf("validate Mac filesystem copy: %w", err)
+		}
+	}
+	return nil
 }
 
 // MacContainerMachine returns the system descriptor for an interactive operation.
