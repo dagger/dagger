@@ -248,6 +248,7 @@ func (m *CoreMod) Install(ctx context.Context, dag *dagql.Server, _ ...core.Inst
 	for _, schema := range []SchemaResolvers{
 		&querySchema{},
 		&directorySchema{},
+		&macSchema{},
 		&fileSchema{},
 		&gitSchema{},
 		&containerSchema{},

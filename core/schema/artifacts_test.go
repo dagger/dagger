@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 
 	"github.com/dagger/dagger/core"
 	"github.com/stretchr/testify/require"
@@ -85,6 +86,54 @@ func TestArtifactTypedConversion(t *testing.T) {
 			require.Equal(t, tc.wantValues, evaluations)
 		})
 	}
+}
+
+func TestMacContainerArtifactConversion(t *testing.T) {
+	ctx, srv, _, _ := resolverOutputFixture(t)
+	srv.View = call.View(macAPIViewVersion)
+	(macSchema{}).Install(srv)
+	(&artifactsSchema{}).Install(srv)
+	dagql.Fields[*core.Query]{
+		dagql.Func("directory", func(context.Context, *core.Query, struct{}) (*core.Directory, error) {
+			return &core.Directory{}, nil
+		}),
+		dagql.NodeFunc("macArtifacts", func(ctx context.Context, parent dagql.ObjectResult[*core.Query], args struct {
+			Mixed bool `default:"false"`
+		}) (*core.Artifacts, error) {
+			var container dagql.ObjectResult[*core.MacContainer]
+			if err := srv.Select(ctx, parent, &container, dagql.Selector{Field: "mac", View: srv.View}); err != nil {
+				return nil, err
+			}
+			entries := []*core.Artifact{
+				{TypeName: "MacContainer", Path: []string{"machine"}, Node: &core.ModTreeNode{RootValue: container}},
+			}
+			if args.Mixed {
+				// An invalid first value verifies that type validation precedes evaluation.
+				entries[0].Node = nil
+				entries = append(entries, &core.Artifact{TypeName: "Directory", Path: []string{"files"}})
+			}
+			return &core.Artifacts{Entries: entries}, nil
+		}),
+	}.Install(srv)
+
+	selection := dagql.Selector{Field: "macArtifacts"}
+	var selected dagql.ObjectResult[*core.Artifacts]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &selected, selection))
+	var containers dagql.ObjectResultArray[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &containers, selection,
+		dagql.Selector{Field: "filterUri", View: srv.View, Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String("dag+mac-container://machine")}}},
+		dagql.Selector{Field: "asMacContainers", View: srv.View},
+	))
+	require.Len(t, containers, 1)
+	original, err := selected.Self().Entries[0].BoundRoot().ID()
+	require.NoError(t, err)
+	converted, err := containers[0].ID()
+	require.NoError(t, err)
+	require.Equal(t, original.EngineResultID(), converted.EngineResultID())
+
+	mixed := dagql.Selector{Field: "macArtifacts", Args: []dagql.NamedInput{{Name: "mixed", Value: dagql.Boolean(true)}}}
+	err = srv.Select(ctx, srv.Root(), &containers, mixed, dagql.Selector{Field: "asMacContainers", View: srv.View})
+	require.ErrorContains(t, err, "is a Directory, not mac-container")
 }
 
 // TestArtifactScopeMixesWorkspaceAndBoundArtifacts covers selections that mix

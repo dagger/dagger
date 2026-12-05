@@ -1944,6 +1944,39 @@ func (r *Artifacts) AsGenerators(ctx context.Context) ([]Generator, error) {
 	return convert(response), nil
 }
 
+// Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+func (r *Artifacts) AsMacContainers(ctx context.Context) ([]MacContainer, error) {
+	q := r.query.Select("asMacContainers")
+
+	q = q.Select("id")
+
+	type asMacContainers struct {
+		Id ID
+	}
+
+	convert := func(fields []asMacContainers) []MacContainer {
+		out := []MacContainer{}
+
+		for i := range fields {
+			val := MacContainer{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "MacContainer")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []asMacContainers
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
 // Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
 func (r *Artifacts) AsServices(ctx context.Context) ([]Service, error) {
 	q := r.query.Select("asServices")
@@ -16412,6 +16445,288 @@ func (r *ListTypeDef) AsNode() Node {
 	}
 }
 
+// An immutable native macOS container with machine state and a working directory.
+//
+// Operations that change the container return a new value. A MacContainer provides
+// no security boundary or OCI image system. Inside the guest, it provides less
+// isolation and fewer namespace controls than a Linux container.
+type MacContainer struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id     *ID
+	stdout *string
+}
+type WithMacContainerFunc func(r *MacContainer) *MacContainer
+
+// With calls the provided function with current MacContainer.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *MacContainer) With(f WithMacContainerFunc) *MacContainer {
+	return f(r)
+}
+
+func (r *MacContainer) WithGraphQLQuery(q *querybuilder.Selection) *MacContainer {
+	return &MacContainer{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the MacContainer that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *MacContainer) withLoadedID(q *querybuilder.Selection, id ID) *MacContainer {
+	return &MacContainer{query: q, id: &id}
+}
+
+// Expose the Mac desktop as a VNC service on TCP port 5900.
+func (r *MacContainer) Desktop() *Service {
+	q := r.query.Select("desktop")
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Return a directory from a path on the Mac.
+func (r *MacContainer) Directory(path string) *Directory {
+	q := r.query.Select("directory")
+	q = q.Arg("path", path)
+
+	return &Directory{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Return a file from a path on the Mac.
+func (r *MacContainer) File(path string) *File {
+	q := r.query.Select("file")
+	q = q.Arg("path", path)
+
+	return &File{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// A unique identifier for this MacContainer.
+func (r *MacContainer) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *MacContainer) XXX_GraphQLType() string {
+	return "MacContainer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *MacContainer) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *MacContainer) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *MacContainer) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Return standard output from the last command.
+func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
+	if r.stdout != nil {
+		return *r.stdout, nil
+	}
+	q := r.query.Select("stdout")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Evaluate pending commands and return this Mac container.
+func (r *MacContainer) Sync() *MacContainer {
+	q := r.query.Select("sync")
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerTerminalOpts contains options for MacContainer.Terminal
+type MacContainerTerminalOpts struct {
+	// Run these arguments instead of the default macOS shell.
+	Cmd []string
+}
+
+// Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer {
+	q := r.query.Select("terminal")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `cmd` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Cmd) {
+			q = q.Arg("cmd", opts[i].Cmd)
+		}
+	}
+
+	return &MacContainer{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// Copy a directory to a path on the Mac.
+func (r *MacContainer) WithDirectory(path string, directory *Directory) *MacContainer {
+	assertNotNil("directory", directory)
+	q := r.query.Select("withDirectory")
+	q = q.Arg("path", path)
+	q = q.Arg("directory", directory)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set an environment variable for later commands.
+func (r *MacContainer) WithEnvVariable(name string, value string) *MacContainer {
+	q := r.query.Select("withEnvVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("value", value)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerWithExecOpts contains options for MacContainer.WithExec
+type MacContainerWithExecOpts struct {
+	// Run the command without reusing a cached result.
+	NoCache bool
+	// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+	TimeoutSeconds int
+	// Run the command as root. The Mac provider must permit root execution.
+	AsRoot bool
+	// Discard machine changes from this command.
+	DiscardMachineChanges bool
+	// Discard container changes from this command.
+	DiscardContainerChanges bool
+}
+
+// Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts) *MacContainer {
+	q := r.query.Select("withExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `asRoot` optional argument
+		if !querybuilder.IsZeroValue(opts[i].AsRoot) {
+			q = q.Arg("asRoot", opts[i].AsRoot)
+		}
+		// `discardMachineChanges` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DiscardMachineChanges) {
+			q = q.Arg("discardMachineChanges", opts[i].DiscardMachineChanges)
+		}
+		// `discardContainerChanges` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DiscardContainerChanges) {
+			q = q.Arg("discardContainerChanges", opts[i].DiscardContainerChanges)
+		}
+	}
+	q = q.Arg("args", args)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: refetchID,
+	}
+}
+
+// Copy a file to a path on the Mac.
+func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
+	assertNotNil("file", file)
+	q := r.query.Select("withFile")
+	q = q.Arg("path", path)
+	q = q.Arg("file", file)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Supply a secret variable to later commands.
+func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacContainer {
+	assertNotNil("secret", secret)
+	q := r.query.Select("withSecretVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("secret", secret)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set the working directory for later operations. The initial working directory is the container root.
+func (r *MacContainer) WithWorkdir(path string) *MacContainer {
+	q := r.query.Select("withWorkdir")
+	q = q.Arg("path", path)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this MacContainer as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *MacContainer) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // A Dagger module.
 type Module struct {
 	query *querybuilder.Selection
@@ -19313,6 +19628,39 @@ func (r *Query) LLMContent() *LLMContent {
 	}
 }
 
+// MacOpts contains options for Query.Mac
+type MacOpts struct {
+	Arch string
+
+	MacOSVersion string
+
+	XcodeVersion string
+}
+
+// Create a Mac container. Acquire a Mac when an action is evaluated.
+func (r *Query) Mac(opts ...MacOpts) *MacContainer {
+	q := r.query.Select("mac")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `arch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Arch) {
+			q = q.Arg("arch", opts[i].Arch)
+		}
+		// `macOSVersion` optional argument
+		if !querybuilder.IsZeroValue(opts[i].MacOSVersion) {
+			q = q.Arg("macOSVersion", opts[i].MacOSVersion)
+		}
+		// `xcodeVersion` optional argument
+		if !querybuilder.IsZeroValue(opts[i].XcodeVersion) {
+			q = q.Arg("xcodeVersion", opts[i].XcodeVersion)
+		}
+	}
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Create a new module.
 func (r *Query) Module() *Module {
 	q := r.query.Select("module")
@@ -20567,7 +20915,7 @@ func (r *Service) MarshalJSON() ([]byte, error) {
 
 // ServicePortsOpts contains options for Service.Ports
 type ServicePortsOpts struct {
-	// Return only container ports declared before startup. Other service types return an empty list.
+	// Return ports declared before startup.
 	Declared bool
 }
 
@@ -27253,6 +27601,12 @@ func NewLLM(opts ...LLMOpts) *LLM {
 func NewLLMContent() *LLMContent {
 	root := initRoot()
 	return root.LLMContent()
+}
+
+// Create a Mac container. Acquire a Mac when an action is evaluated.
+func Mac(opts ...MacOpts) *MacContainer {
+	root := initRoot()
+	return root.Mac(opts...)
 }
 
 // Create a new module.

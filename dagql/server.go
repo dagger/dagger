@@ -1638,8 +1638,9 @@ type recipeLoadState struct {
 	cache     *Cache
 	sessionID string
 
-	mu    sync.Mutex
-	loads map[string]*recipeLoadFuture
+	mu      sync.Mutex
+	loads   map[string]*recipeLoadFuture
+	recheck sync.Map // recipe digest to whether replay must use current inputs
 }
 
 func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
@@ -1671,10 +1672,13 @@ func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
 
 func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	callCtx := state.ctx
-	if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
-		return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
-	} else if ok {
-		return hit, nil
+	recheck := state.recipeNeedsCurrentInputs(id)
+	if !recheck {
+		if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
+			return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
+		} else if ok {
+			return hit, nil
+		}
 	}
 
 	if nth := int(id.Nth()); nth != 0 {
@@ -1757,12 +1761,45 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 		return nil, fmt.Errorf("load %s: %w", idInputDebugString(id), err)
 	}
 	req := &CallRequest{ResultCall: frame}
-	if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
-		return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
-	} else if ok {
-		return hit, nil
+	// An observed identity identifies the producer's inputs. Resolve the
+	// selector through the field so the current caller's inputs are checked.
+	if !recheck {
+		if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
+			return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
+		} else if ok {
+			return hit, nil
+		}
 	}
 	return baseObj.Select(callCtx, srv, sel)
+}
+
+// A recipe with observed inputs records the producer's values. Replay needs
+// to select with the current caller's values, including when a derived result
+// names such a recipe as an input.
+func (state *recipeLoadState) recipeNeedsCurrentInputs(id *call.ID) (needs bool) {
+	if id == nil || id.IsHandle() {
+		return false
+	}
+	key := id.Digest()
+	if cached, ok := state.recheck.Load(key); ok {
+		return cached.(bool)
+	}
+	defer func() { state.recheck.Store(key, needs) }()
+	for _, input := range id.ImplicitInputs() {
+		if input != nil && input.Name() == observedInputKey {
+			value, ok := input.Value().(*call.LiteralString)
+			if !ok || value.Value() != emptyObservedIdentity {
+				return true
+			}
+			break
+		}
+	}
+	for _, input := range state.directRecipeInputIDs(id, nil) {
+		if state.recipeNeedsCurrentInputs(input) {
+			return true
+		}
+	}
+	return false
 }
 
 func (state *recipeLoadState) directRecipeInputIDs(id *call.ID, lazyRefs map[string]bool) []*call.ID {

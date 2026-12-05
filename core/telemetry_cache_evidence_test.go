@@ -15,6 +15,7 @@ import (
 
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -33,6 +34,71 @@ func evidenceTestFrame(field string) *dagql.ResultCall {
 		Type:  dagql.NewResultCallType(dagql.Int(0).Type()),
 		Field: field,
 	}
+}
+
+func TestObservedCacheEvidenceUsesQualifiedSpanCall(t *testing.T) {
+	f := newModuleOwnershipTest(t)
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	ctx, root := provider.Tracer("observed-evidence").Start(f.session("observed-evidence"), "root")
+	defer root.End()
+
+	base := evidenceTestFrame("observedEvidence")
+	baseDigest, err := base.RecipeDigest(ctx)
+	require.NoError(t, err)
+	var attached dagql.AnyResult
+	for _, outcome := range []dagql.CacheOutcome{dagql.CacheOutcomeExecuted, dagql.CacheOutcomeHit} {
+		req := &dagql.CallRequest{
+			ResultCall: base,
+			ResolveObservedInputs: func(_ context.Context, selectors []string) ([]string, error) {
+				require.Equal(t, []string{"mac:base"}, selectors)
+				return []string{"mac-env"}, nil
+			},
+		}
+		callCtx, done := AroundFunc(ctx, req)
+		result, err := f.cache.GetOrInitCall(callCtx, "observed-evidence", f.dag, req, func(ctx context.Context) (dagql.AnyResult, error) {
+			dagql.RecordObservedInputs(ctx, dagql.ObservedInput{Selector: "mac:base", Identity: "mac-env"})
+			return dagql.NewResultForCurrentCall(ctx, dagql.Int(1))
+		})
+		require.NoError(t, err)
+		done(result, result.HitCache(), &err)
+		require.NoError(t, err)
+		require.NotNil(t, req.EffectiveResultCall)
+		qualified, err := req.EffectiveResultCall.RecipeDigest(ctx)
+		require.NoError(t, err)
+		require.NotEqual(t, baseDigest, qualified)
+		payload, err := req.EffectiveResultCall.CallPB(ctx)
+		require.NoError(t, err)
+		encoded, err := payload.Encode()
+		require.NoError(t, err)
+		self, _, err := req.EffectiveResultCall.SelfDigestAndInputRefs(ctx)
+		require.NoError(t, err)
+		ended := recorder.Ended()
+		attrs := map[string]attribute.Value{}
+		for _, attr := range ended[len(ended)-1].Attributes() {
+			attrs[string(attr.Key)] = attr.Value
+		}
+		require.Equal(t, qualified.String(), attrs[telemetry.DagDigestAttr].AsString())
+		require.Equal(t, encoded, attrs[telemetry.DagCallAttr].AsString())
+		require.Equal(t, string(outcome), attrs[telemetryattrs.CacheOutcomeAttr].AsString())
+		require.Equal(t, self.String(), attrs[telemetryattrs.CacheSelfDigestAttr].AsString())
+		require.NotEmpty(t, attrs[telemetryattrs.CacheResultIDAttr].AsString())
+		attached = result
+	}
+
+	// An uncached invocation can return an attached row, but does not publish
+	// a qualified entry that the span can associate with that row.
+	req := &dagql.CallRequest{ResultCall: base, DoNotCache: true, ResolveObservedInputs: ResolveObservedMacInputs}
+	callCtx, done := AroundFunc(ctx, req)
+	res, err := f.cache.GetOrInitCall(callCtx, "observed-evidence", f.dag, req, dagql.ValueFunc(attached))
+	require.NoError(t, err)
+	done(res, false, &err)
+	require.NoError(t, err)
+	ended := recorder.Ended()
+	attrs := evidenceTestCacheAttrs(t, ended[len(ended)-1].Attributes())
+	require.Equal(t, string(dagql.CacheOutcomeUncached), attrs[telemetryattrs.CacheOutcomeAttr])
+	require.NotContains(t, attrs, telemetryattrs.CacheResultIDAttr)
 }
 
 func evidenceTestRecordingSpan(t *testing.T) (*tracetest.SpanRecorder, trace.Span) {

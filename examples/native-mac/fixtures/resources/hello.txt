@@ -1,0 +1,1 @@
+This text is a resource in the macOS bundle.

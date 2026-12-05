@@ -1,0 +1,24 @@
+package mac
+
+const (
+	// SafeReuseHeader indicates that the engine signals a clean completion
+	// by closing the send side only after a verified shared action.
+	SafeReuseHeader = "dagger-mac-safe-reuse"
+	// SharedLeaseHeader identifies an allocation that uses that protocol.
+	SharedLeaseHeader = "dagger-mac-shared-lease"
+	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
+	CaptureMachineHeader = "dagger-mac-capture-machine"
+	// RootLeaseHeader confirms that the allocated guest allows noninteractive sudo.
+	RootLeaseHeader = "dagger-mac-root"
+	// PrivateMachineHeader confirms that the action owns a disposable VM.
+	PrivateMachineHeader = "dagger-mac-private-machine"
+	// DebugWorkspaceHeader requests a held terminal for this workspace, then
+	// acknowledges the workspace root if the provider can offer it.
+	DebugWorkspaceHeader = "dagger-mac-debug-workspace"
+	// DebugLeaseHeader selects the live failed lease on the terminal RPC.
+	DebugLeaseHeader = "dagger-mac-debug-lease"
+	// LiveOutputHeader confirms that a private worker can stream command logs.
+	LiveOutputHeader = "dagger-mac-live-output"
+	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
+	OutputChannelHeader = "dagger-mac-output-channel"
+)

@@ -223,6 +223,7 @@ func init() {
 		sessionAliasCmd,
 		scriptCmd,
 		mcpCmd,
+		newMacCommand(),
 	)
 
 	rootCmd.PersistentFlags().StringVar(&cloudOrgFlag, "org", "", "Dagger Cloud org name for Cloud-scoped commands")
@@ -475,6 +476,8 @@ func installGlobalFlags(flags *pflag.FlagSet) {
 // failed container.
 const defaultShellCommandOnError = "/bin/sh"
 
+const shellOnErrorUsage = "Open a shell when a Linux or Mac container command fails (needs an interactive terminal)"
+
 // engineFlagUsage names the value space on one line and sends the reader to
 // the help topic for the rest. The full catalog is too long to repeat in the
 // usage message of every command that can call the engine.
@@ -489,7 +492,7 @@ func installMayCallEngineFlags(flags *pflag.FlagSet) {
 	engineFlags.BoolVar(&cloudFlag, "cloud", false, "")
 	_ = engineFlags.MarkDeprecated("cloud", "use --engine=cloud instead")
 	engineFlags.Lookup("cloud").Hidden = true
-	engineFlags.BoolVarP(&shellOnError, "shell-on-error", "i", false, "Open a shell when a container exec fails (needs an interactive terminal)")
+	engineFlags.BoolVarP(&shellOnError, "shell-on-error", "i", false, shellOnErrorUsage)
 	engineFlags.BoolVar(&shellOnError, "interactive", false, "")
 	_ = engineFlags.MarkDeprecated("interactive", "use --shell-on-error (-i) instead")
 	engineFlags.Var(&stopTimeout, "stop-timeout", "How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file")

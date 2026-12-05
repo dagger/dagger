@@ -586,6 +586,15 @@ func (r *ListTypeDef) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *MacContainer) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = MacContainer{query: selectNode(initRoot().QueryBuilder(), id, "MacContainer")}
+	return nil
+}
+
 func (r *Module) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

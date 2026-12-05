@@ -1,0 +1,98 @@
+// Wire subset of trycua/cua at cua-sdk-v0.31.13. RPC paths and field numbers
+// match the upstream cua.daemon.v1 API.
+syntax = "proto3";
+package dagger.mac.cuawire;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+message CuaRPCDaemonInfo {
+  string version = 1;
+  uint32 pid = 2;
+  string socket_path = 3;
+  string loopback_url = 4;
+  repeated string features = 6;
+  string executable = 8;
+}
+
+message CuaRPCSetupRequest {
+  repeated string components = 1;
+  bool dry_run = 2;
+}
+
+message CuaRPCSetupStep {
+  string name = 1;
+  int32 status = 2;
+  string detail = 3;
+}
+
+message CuaRPCSetupResponse {
+  repeated CuaRPCSetupStep steps = 1;
+}
+
+message CuaRPCCreateRequest {
+  string name = 1;
+  string image = 3;
+  string os = 8;
+  uint32 cpus = 9;
+  uint64 memory_mb = 10;
+  repeated uint32 ports = 11;
+  string location = 29;
+  string kind = 30;
+  string runtime = 31;
+}
+
+message CuaRPCSandbox {
+  string name = 1;
+  int32 state = 3;
+  string image = 4;
+  map<string, string> endpoints = 5;
+  string location = 12;
+  map<string, string> provider_details = 14;
+  string id = 15;
+  string runtime = 17;
+}
+
+message CuaRPCSandboxResponse {
+  CuaRPCSandbox sandbox = 1;
+}
+
+message CuaRPCCreateStreamRequest {
+  CuaRPCCreateRequest create = 1;
+}
+
+message CuaRPCProgress {
+  string phase = 1;
+  double fraction = 2;
+  uint64 bytes_done = 4;
+  uint64 bytes_total = 5;
+}
+
+message CuaRPCCreateStreamResponse {
+  CuaRPCProgress progress = 1;
+  CuaRPCSandboxResponse result = 2;
+}
+
+message CuaRPCSandboxRequest {
+  string name = 1;
+}
+
+message CuaRPCCheckpointRequest {
+  string name = 1;
+  string checkpoint = 2;
+  bool pin = 3;
+}
+
+message CuaRPCCheckpoint {
+  string name = 1;
+  string source = 2;
+  string runtime_type = 3;
+  bool pinned = 6;
+}
+
+message CuaRPCCheckpointResponse {
+  CuaRPCCheckpoint checkpoint = 1;
+}
+
+message CuaRPCForkRequest {
+  string source = 1;
+  string name = 2;
+}

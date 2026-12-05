@@ -59,6 +59,15 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+     */
+    public function asMacContainers(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('asMacContainers');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'asMacContainers');
+    }
+
+    /**
      * Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
      */
     public function asServices(): array

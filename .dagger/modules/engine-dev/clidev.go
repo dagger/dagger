@@ -23,6 +23,8 @@ var cliDevSourceIgnore = []string{
 	"!**/*.sql",
 	"!core/prompts/*.md",
 	"!core/sdk/sdkmeta/sdks.json",
+	"!engine/session/mac/worker/**",
+	"!engine/macexec/*.pl",
 }
 
 func (dev *EngineDev) cliDevSource() *dagger.Directory {

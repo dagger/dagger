@@ -1,0 +1,13 @@
+[modules.dang-sdk]
+source = "dagger.io/sdk/dang"
+
+[sdks.dang]
+module = "dang-sdk"
+
+[sdks.dang.scopes."."]
+is-module = true
+name = "mybuild"
+
+[modules.mybuild]
+source = "."
+main = true

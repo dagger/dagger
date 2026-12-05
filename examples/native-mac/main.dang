@@ -1,0 +1,59 @@
+"""
+Build and validate a resource bundle with macOS tools.
+"""
+type NativeMac {
+  let arch: String! = ""
+  let macOSVersion: String! = ""
+
+  new(arch: String! = "", macOSVersion: String! = "") {
+    self.arch = arch
+    self.macOSVersion = macOSVersion
+    self
+  }
+
+  let machine: MacContainer! {
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion)
+  }
+
+  """
+Return a resource bundle with a validated binary property list.
+  """
+  pub bundle(resources: Directory!, info: File!): Directory! {
+    packageBundle(resources, info).directory("NativeInfo.bundle")
+  }
+
+  """
+Return the property list validation report from the bundle build.
+  """
+  pub validationReport(resources: Directory!, info: File!): File! {
+    packageBundle(resources, info).file("validation.txt")
+  }
+
+  """
+Print the OS, architecture, OS version, and a new UUID from the leased Mac.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub identity: String! {
+    machine
+      .withExec([
+        "/bin/sh", "-ec", "/usr/bin/uname -sm; /usr/bin/sw_vers -productVersion; /usr/bin/uuidgen",
+      ], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
+      .stdout
+  }
+
+  let packageBundle(resources: Directory!, info: File!): MacContainer! {
+    machine
+      .withDirectory("resources", resources)
+      .withFile("Info.plist", info)
+      .withExec([
+        "/bin/sh", "-ec",
+        "/bin/mkdir -p NativeInfo.bundle/Contents/Resources\n" +
+          "/usr/bin/plutil -convert binary1 -o NativeInfo.bundle/Contents/Info.plist Info.plist\n" +
+          "/bin/cp -R resources/. NativeInfo.bundle/Contents/Resources/",
+      ], discardMachineChanges: true)
+      .withExec([
+        "/bin/sh", "-ec",
+        "/usr/bin/plutil -lint NativeInfo.bundle/Contents/Info.plist > validation.txt",
+      ], discardMachineChanges: true)
+  }
+}

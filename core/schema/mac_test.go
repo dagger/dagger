@@ -1,0 +1,280 @@
+package schema
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	codegenintrospection "github.com/dagger/dagger/cmd/codegen/introspection"
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMacContainerSelectionsStayLazy(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	result, err := dag.Query(ctx, `{
+		mac(arch: "arm64") {
+			withWorkdir(path: "build") {
+				withExec(args: ["false"]) {
+					directory(path: ".") { id }
+					file(path: "out") { id }
+				}
+			}
+		}
+	}`, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, result)
+}
+
+func TestMacContainerGuestCopies(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	root := dag.Root()
+	var file dagql.ObjectResult[*core.File]
+	require.NoError(t, dag.Select(ctx, root, &file, dagql.Selector{Field: "file", Args: []dagql.NamedInput{
+		{Name: "name", Value: dagql.String("input.txt")},
+		{Name: "contents", Value: dagql.String("hello")},
+	}}))
+	id, err := file.ID()
+	require.NoError(t, err)
+
+	var base, relative, absolute, escaped dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, dag.Select(ctx, root, &base, dagql.Selector{Field: "mac"}))
+	copyAt := func(src dagql.ObjectResult[*core.MacContainer], dst *dagql.ObjectResult[*core.MacContainer], name string) {
+		t.Helper()
+		require.NoError(t, dag.Select(ctx, src, dst, dagql.Selector{Field: "withFile", Args: []dagql.NamedInput{
+			macPathArg(name), {Name: "file", Value: dagql.NewID[*core.File](id)},
+		}}))
+	}
+	copyAt(base, &relative, "relative.txt")
+	require.Empty(t, relative.Self().Machine.Self().SystemCopies)
+	copyAt(relative, &absolute, "/Users/dagger/Desktop/hello.txt")
+	copyAt(absolute, &escaped, "../escaped.txt")
+	require.Empty(t, base.Self().Machine.Self().SystemCopies)
+	require.Len(t, absolute.Self().Machine.Self().SystemCopies, 1)
+	require.Len(t, escaped.Self().Machine.Self().SystemCopies, 2)
+	first := escaped.Self().Machine.Self().SystemCopies[0].Overlay.Self().Lazy.(*core.DirectoryWithFileLazy)
+	second := escaped.Self().Machine.Self().SystemCopies[1].Overlay.Self().Lazy.(*core.DirectoryWithFileLazy)
+	require.Equal(t, "Users/dagger/Desktop/hello.txt", first.DestPath)
+	require.Equal(t, filepath.ToSlash(filepath.Join(strings.TrimPrefix(filepath.Dir(base.Self().Root), "/"), "escaped.txt")), second.DestPath)
+}
+
+func TestMacContainerNoCacheMakesNewAction(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	var tenant, regular, repeat, bypass, bypassRepeat dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &tenant, dagql.Selector{Field: "mac"}))
+
+	args := []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}
+	require.NoError(t, dag.Select(ctx, tenant, &regular, dagql.Selector{Field: "withExec", Args: args}))
+	require.NoError(t, dag.Select(ctx, tenant, &repeat, dagql.Selector{Field: "withExec", Args: args}))
+	a, err := regular.Self().LastAction.ID()
+	require.NoError(t, err)
+	b, err := repeat.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.Equal(t, a.EngineResultID(), b.EngineResultID())
+
+	args = append(args, dagql.NamedInput{Name: "noCache", Value: dagql.Boolean(true)})
+	require.NoError(t, dag.Select(ctx, tenant, &bypass, dagql.Selector{Field: "withExec", Args: args}))
+	require.NoError(t, dag.Select(ctx, tenant, &bypassRepeat, dagql.Selector{Field: "withExec", Args: args}))
+	a, err = bypass.Self().LastAction.ID()
+	require.NoError(t, err)
+	b, err = bypassRepeat.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.NotEqual(t, a.EngineResultID(), b.EngineResultID())
+}
+
+func TestMacWorkspaceHandleIsSessionScoped(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	var file dagql.ObjectResult[*core.File]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &file,
+		dagql.Selector{Field: "mac"},
+		dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+		}},
+		dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("artifact")}},
+	))
+	id, err := file.ID()
+	require.NoError(t, err)
+	_, err = dag.Load(ctx, id)
+	require.NoError(t, err)
+
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "other-mac-client", SessionID: "other-mac-session"})
+	_, err = dag.Load(other, id)
+	require.Error(t, err)
+}
+
+func TestMacInternalActionArgumentsAreHidden(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	_, err := dag.Query(ctx, `{ __macAction(spec: "{}") { id } }`, nil)
+	require.ErrorContains(t, err, "cannot use internal argument")
+	_, err = dag.Query(ctx, `{ __macPrivateWorkspace(marker: true) }`, nil)
+	require.ErrorContains(t, err, "cannot use internal argument")
+}
+
+func TestMacHelperCallsAreTelemetryPassthrough(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	_, _, dag := env.open(t)
+	for _, tc := range []struct {
+		object, field string
+		view          call.View
+	}{
+		{"Query", "__macAction", ""},
+		{"Query", "__macPrivateWorkspace", ""},
+		{"Query", "__macMachine", call.View(macMachineInternalView)},
+		{"Mac", "__macWithCopy", call.View(macMachineInternalView)},
+		{"Directory", "__macContainerAction", ""},
+		{"Directory", "__macContainerWorkspace", ""},
+	} {
+		object, ok := dag.ObjectType(tc.object)
+		require.True(t, ok, tc.object)
+		field, ok := object.FieldSpec(tc.field, tc.view)
+		require.True(t, ok, tc.field)
+		require.True(t, field.PassthroughTelemetry, tc.field)
+	}
+}
+
+func TestMacWorkspacePath(t *testing.T) {
+	const root = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container"
+	for _, tc := range []struct{ workdir, path, want string }{
+		{"build", "", "build"},
+		{"build", "/", "/"},
+		{"build", "//Users", "/Users"},
+		{"build", "../src", "src"},
+		{"build", "../../src", "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/src"},
+		{".", root + "/src", "src"},
+		{".", "/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container/src", "src"},
+		{"/Users", "dagger/Desktop", "/Users/dagger/Desktop"},
+		{".", "file\x00name", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			got, err := workspacePath(root, tc.workdir, tc.path)
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestMacModuleReturnRetentionKeepsSessionScope(t *testing.T) {
+	env := &persistedSchemaTestEnv{
+		dbPath:   filepath.Join(t.TempDir(), "cache.db"),
+		platform: core.Platform{OS: "linux", Architecture: "arm64"},
+	}
+	ctx, cache, dag := env.open(t)
+	results := 0
+	install := func(dag *dagql.Server) {
+		dagql.Fields[*core.Query]{
+			dagql.NodeFunc("cachedMacContainer", func(ctx context.Context, root dagql.ObjectResult[*core.Query], _ struct{}) (result dagql.ObjectResult[*core.MacContainer], err error) {
+				results++
+				err = dag.Select(ctx, root, &result,
+					dagql.Selector{Field: "mac"},
+					dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}},
+				)
+				return
+			}).IsPersistable(),
+		}.Install(dag)
+	}
+	install(dag)
+	var first dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &first, dagql.Selector{Field: "cachedMacContainer"}))
+	require.True(t, dagql.HasPendingLazyEvaluation(first.Self().LastAction))
+	_, err := first.Self().LastAction.ID()
+	require.NoError(t, err)
+	require.Equal(t, 1, results)
+
+	ctx, _, dag = env.restart(t, ctx, cache)
+	install(dag)
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "other-mac-client", SessionID: "other-mac-session"})
+	var second dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, dag.Select(other, dag.Root(), &second, dagql.Selector{Field: "cachedMacContainer"}))
+	require.True(t, dagql.HasPendingLazyEvaluation(second.Self().LastAction))
+	require.Equal(t, 2, results)
+}
+
+func TestMacSchemaViewsAndCodegen(t *testing.T) {
+	for _, test := range []struct {
+		version   string
+		available bool
+	}{
+		{"v0.18.0", false},
+		{"v0.21.10", false},
+		{engine.IdentifierCasingVersion, false},
+		{"v1.0.0-beta.31", false},
+		{macAPIViewVersion, true},
+		{"v1.0.0", true},
+	} {
+		t.Run(test.version, func(t *testing.T) {
+			view := call.View(engine.APIViewVersion(test.version))
+			ctx, dag := newNestingTestServer(t, view)
+
+			encoded, err := getSchemaJSON(core.TypesToIgnoreForModuleIntrospection, core.FieldsToIgnoreForModuleIntrospection, view, dag)
+			require.NoError(t, err)
+			schema := decodeSchemaResponse(t, encoded).Schema
+			mac := schemaField(schema.Query(), "mac")
+			require.Nil(t, schema.Types.Get("Mac"))
+			require.Nil(t, schema.Types.Get("MacTenant"))
+			require.Nil(t, schema.Types.Get("MacSession"))
+			container := schema.Types.Get("MacContainer")
+			if !test.available {
+				require.Nil(t, mac)
+				require.Nil(t, container)
+				return
+			}
+			require.NotNil(t, mac)
+			require.NotNil(t, container)
+			require.Equal(t, "MacContainer", mac.TypeRef.OfType.Name)
+			require.True(t, schemaArgument(t, mac, "macOSVersion").IsOptional())
+			require.False(t, slices.ContainsFunc(mac.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "flavor" }))
+			for _, field := range []string{"desktop", "terminal", "sync", "directory", "file", "stdout"} {
+				require.NotNil(t, schemaField(container, field))
+			}
+			require.Equal(t, "MacContainer", schemaField(container, "sync").TypeRef.OfType.Name)
+			for _, field := range []string{"withSystemExec", "tenant", "release"} {
+				require.Nil(t, schemaField(container, field))
+			}
+			exec := schemaField(container, "withExec")
+			for _, arg := range []string{"discardContainerChanges", "discardMachineChanges"} {
+				require.Equal(t, "false", *schemaArgument(t, exec, arg).DefaultValue)
+			}
+			require.False(t, slices.ContainsFunc(exec.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "outputPaths" }))
+			require.Equal(t, "Directory", schemaArgument(t, schemaField(container, "withDirectory"), "directory").Directives.ExpectedType())
+			require.Equal(t, "File", schemaArgument(t, schemaField(container, "withFile"), "file").Directives.ExpectedType())
+			require.Equal(t, "Secret", schemaArgument(t, schemaField(container, "withSecretVariable"), "secret").Directives.ExpectedType())
+			require.Nil(t, schemaField(schema.Query(), "__macAction"))
+			require.Nil(t, schemaField(schema.Query(), "__macMachine"))
+			require.Nil(t, schemaField(schema.Types.Get("Directory"), "__macContainerAction"))
+
+			var source dagql.ObjectResult[*core.Directory]
+			require.NoError(t, dag.Select(ctx, dag.Root(), &source, dagql.Selector{Field: "directory"}))
+			id, err := source.ID()
+			require.NoError(t, err)
+			sourceID, err := id.Encode()
+			require.NoError(t, err)
+			_, err = dag.Query(ctx, `query($source: ID!) {
+				mac(macOSVersion: "26.1") {
+					desktop { id }
+					withDirectory(path: "src", directory: $source) {
+						withWorkdir(path: "src") {
+							withExec(args: ["false"]) {
+								directory(path: ".") { id }
+							}
+						}
+					}
+				}
+			}`, map[string]any{"source": sourceID})
+			require.NoError(t, err)
+		})
+	}
+}

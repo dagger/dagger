@@ -1,0 +1,329 @@
+package mac
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/net/http2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+)
+
+// A single SSH connection carries the Mac provider protocol for one client
+// session. The remote CLI owns all VM records, image downloads and cleanup.
+type remoteVMHost struct {
+	host        string
+	credentials DesktopCredentialsHandler
+	conn        *grpc.ClientConn
+	machines    MachinesClient
+	interactive InteractiveClient
+}
+
+var sshVMHostName = regexp.MustCompile(`^([a-zA-Z0-9_][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+func sshVMHostCommand(ctx context.Context, host string, args ...string) (*exec.Cmd, error) {
+	if !sshVMHostName.MatchString(host) {
+		return nil, errors.New("DAGGER_MAC_HOST must name an SSH host or user@host; set a custom port in the SSH host configuration")
+	}
+	options := []string{"-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oPermitLocalCommand=no", "-oConnectTimeout=8", "--", host}
+	return exec.CommandContext(ctx, "ssh", append(options, args...)...), nil
+}
+
+// NewVMHostAttachable selects the allocator on the CLI host or on a remote
+// SSH host. The remote connection starts only when a Mac RPC needs it.
+func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler) (interface{ Register(*grpc.Server) }, error) {
+	host := os.Getenv("DAGGER_MAC_HOST")
+	if host == "" {
+		return NewProvider(ctx, clientID).WithDesktopCredentials(desktop), nil
+	}
+	conn, err := grpc.NewClient("passthrough:///mac-vm-host", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+			if err := dialCtx.Err(); err != nil {
+				return nil, err
+			}
+			cmd, err := sshVMHostCommand(ctx, host, "dagger", "internal-mac-provider")
+			if err != nil {
+				return nil, err
+			}
+			cmd.Stderr = os.Stderr
+			return startProviderSSH(cmd)
+		}))
+	if err != nil {
+		return nil, err
+	}
+	p := &remoteVMHost{host: host, credentials: desktop, conn: conn, machines: NewMachinesClient(conn), interactive: NewInteractiveClient(conn)}
+	context.AfterFunc(ctx, func() { _ = p.Close() })
+	return p, nil
+}
+
+func startProviderSSH(cmd *exec.Cmd) (net.Conn, error) {
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, err
+	}
+	local, peer := net.Pipe()
+	go func() {
+		_, _ = io.Copy(stdin, peer)
+		_ = stdin.Close()
+	}()
+	go func() {
+		_, _ = io.Copy(peer, stdout)
+		_ = peer.Close()
+		_ = cmd.Wait()
+	}()
+	return local, nil
+}
+
+// ServeVMHost serves exactly one SSH session without opening a listening port.
+func ServeVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer) error {
+	// A partition can leave SSH waiting without sending EOF. An idle healthy
+	// gRPC client answers these HTTP/2 pings even with no active viewer.
+	return serveVMHost(ctx, hostID, in, out, &http2.Server{
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
+	})
+}
+
+func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer, transport *http2.Server) error {
+	provider := NewProvider(ctx, hostID)
+	server := grpc.NewServer()
+	RegisterMachinesServer(server, sshHostedMachines{provider})
+	RegisterInteractiveServer(server, provider)
+	defer server.Stop()
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	go func() { _, _ = io.Copy(peer, in); _ = peer.Close() }()
+	go func() { _, _ = io.Copy(out, peer); _ = peer.Close() }()
+	transport.ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server})
+	return provider.Close()
+}
+
+func (p *remoteVMHost) Register(server *grpc.Server) {
+	RegisterMachinesServer(server, p)
+	RegisterInteractiveServer(server, p)
+}
+func (p *remoteVMHost) Close() error { return p.conn.Close() }
+
+func macForwardHeaders(md metadata.MD) metadata.MD {
+	out := metadata.MD{}
+	for k, values := range md {
+		if strings.HasPrefix(k, "dagger-mac-") || k == "traceparent" || k == "tracestate" {
+			out[k] = values
+		}
+	}
+	return out
+}
+
+func macForwardContext(ctx context.Context) context.Context {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return metadata.NewOutgoingContext(ctx, macForwardHeaders(md))
+}
+
+func (p *remoteVMHost) Resolve(ctx context.Context, req *Requirements) (*Environment, error) {
+	return p.machines.Resolve(macForwardContext(ctx), req)
+}
+func (p *remoteVMHost) ResolveCache(ctx context.Context, req *Requirements) (*Environment, error) {
+	return p.machines.ResolveCache(macForwardContext(ctx), req)
+}
+func (p *remoteVMHost) Prepare(ctx context.Context, req *Preparation) (*State, error) {
+	return p.machines.Prepare(macForwardContext(ctx), req)
+}
+
+// Forward both halves independently. A caller can finish its upload and still
+// receive the command result and the final status of guest cleanup.
+func forwardMacStream[Request, Response any](server grpc.ServerStream, open func(context.Context) (grpc.ClientStream, error)) error {
+	ctx, cancel := context.WithCancel(macForwardContext(server.Context()))
+	defer cancel()
+	client, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			req := new(Request)
+			err := server.RecvMsg(req)
+			if errors.Is(err, io.EOF) {
+				_ = client.CloseSend()
+				return
+			}
+			if err != nil {
+				cancel()
+				return
+			}
+			if err := client.SendMsg(req); err != nil {
+				return
+			}
+		}
+	}()
+	headers, err := client.Header()
+	if err != nil {
+		return err
+	}
+	if sshDesktop, ok := server.(*remoteDesktopStream); ok && sshDesktop.credentials != nil {
+		users, passwords := headers.Get(desktopSSHUser), headers.Get(desktopSSHPass)
+		if len(users) == 1 && len(passwords) <= 1 {
+			var password []byte
+			if len(passwords) == 1 {
+				password = []byte(passwords[0])
+			}
+			sshDesktop.credentials(users[0], password, nil)
+		}
+	}
+	if err := server.SendHeader(macForwardHeaders(headers)); err != nil {
+		return err
+	}
+	for {
+		res := new(Response)
+		if err := client.RecvMsg(res); err != nil {
+			server.SetTrailer(macForwardHeaders(client.Trailer()))
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if err := server.SendMsg(res); err != nil {
+			return err
+		}
+	}
+}
+
+func (p *remoteVMHost) StageFile(stream Machines_StageFileServer) error {
+	return forwardMacStream[StageFileRequest, StageFileResponse](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.StageFile(ctx) })
+}
+func (p *remoteVMHost) Lease(stream Machines_LeaseServer) error {
+	return forwardMacStream[LeaseRequest, LeaseResponse](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.Lease(ctx) })
+}
+func (p *remoteVMHost) Connect(stream Machines_ConnectServer) error {
+	return forwardMacStream[Bytes, Bytes](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.Connect(ctx) })
+}
+func (p *remoteVMHost) Desktop(stream Machines_DesktopServer) error {
+	bridge := &remoteDesktopStream{Machines_DesktopServer: stream, host: p.host, credentials: p.credentials}
+	return forwardMacStream[DesktopRequest, DesktopResponse](bridge, func(ctx context.Context) (grpc.ClientStream, error) {
+		if p.credentials != nil {
+			ctx = metadata.AppendToOutgoingContext(ctx, desktopSSHRequest, "1")
+		}
+		return p.machines.Desktop(ctx)
+	})
+}
+func (p *remoteVMHost) Terminal(stream Interactive_TerminalServer) error {
+	return forwardMacStream[TerminalRequest, TerminalResponse](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.interactive.Terminal(ctx) })
+}
+
+// The port returned by a remote desktop is on the VM host's loopback. Give
+// the engine a new listener on the *client's* loopback for its host service.
+type remoteDesktopStream struct {
+	Machines_DesktopServer
+	host        string
+	credentials DesktopCredentialsHandler
+}
+
+func (s *remoteDesktopStream) SendHeader(md metadata.MD) error {
+	return s.Machines_DesktopServer.SendHeader(macForwardHeaders(md))
+}
+func (s *remoteDesktopStream) SendMsg(msg any) error {
+	ready, ok := msg.(*DesktopResponse)
+	if !ok || ready.Port < 1 || ready.Port > 65535 {
+		return errors.New("invalid remote desktop port")
+	}
+	port := strconv.FormatUint(uint64(ready.Port), 10)
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	ctx := s.Context()
+	context.AfterFunc(ctx, func() { _ = listener.Close() })
+	go func() {
+		for {
+			viewer, err := listener.AcceptTCP()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer viewer.Close()
+				cmd, err := sshVMHostForward(ctx, s.host, port)
+				if err != nil {
+					return
+				}
+				_ = runSSHDesktopViewer(cmd, viewer)
+			}()
+		}
+	}()
+	ready.Port = uint32(listener.Addr().(*net.TCPAddr).Port)
+	return s.Machines_DesktopServer.Send(ready)
+}
+
+func runSSHDesktopViewer(cmd *exec.Cmd, viewer *net.TCPConn) error {
+	// Give SSH the socket directly. Copying from a net.Conn through exec.Cmd
+	// can leave Wait blocked on a viewer that never closes its write side.
+	socket, err := viewer.File()
+	if err != nil {
+		return err
+	}
+	defer socket.Close()
+	cmd.Stdin, cmd.Stdout = socket, socket
+	return cmd.Run()
+}
+
+func sshVMHostForward(ctx context.Context, host, port string) (*exec.Cmd, error) {
+	cmd, err := sshVMHostCommand(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	// -W opens one direct-tcpip channel to the selected remote loopback port.
+	options := []string{"-W", net.JoinHostPort("127.0.0.1", port)}
+	cmd.Args = slices.Insert(cmd.Args, 1, options...)
+	return cmd, nil
+}
+
+// These credentials travel only between the remote allocator and the local
+// CLI over their private SSH connection. Never forward them to the Engine.
+const (
+	desktopSSHUser    = "x-dagger-ssh-desktop-user"
+	desktopSSHPass    = "x-dagger-ssh-desktop-password-bin"
+	desktopSSHRequest = "x-dagger-ssh-desktop-login"
+)
+
+type sshHostedMachines struct{ *Provider }
+type sshHostedDesktop struct{ Machines_DesktopServer }
+
+func (p sshHostedMachines) Desktop(stream Machines_DesktopServer) error {
+	if v := metadata.ValueFromIncomingContext(stream.Context(), desktopSSHRequest); len(v) == 1 && v[0] == "1" {
+		return p.Provider.Desktop(sshHostedDesktop{stream})
+	}
+	return p.Provider.Desktop(stream)
+}
+
+func (s sshHostedDesktop) desktopLogin(user string, password []byte, err error) {
+	defer clear(password)
+	if user == "" {
+		return
+	}
+	headers := metadata.Pairs(desktopSSHUser, user)
+	if err == nil && len(password) > 0 {
+		headers.Set(desktopSSHPass, string(password))
+	}
+	_ = s.SetHeader(headers)
+}

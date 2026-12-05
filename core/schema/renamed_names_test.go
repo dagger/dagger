@@ -151,9 +151,11 @@ func legacyCoreLoaderField(typeName, fieldName string) bool {
 
 // casingExceptions are core names in the latest views that don't follow the
 // GraphQL casing convention, as "<kind> <owner>.<name>" (kind is type, field,
-// input field, argument or enum value): none. Keep it empty; a name that
-// can't be renamed goes here with the reason.
-var casingExceptions = map[string]bool{}
+// input field, argument or enum value). A name that cannot be renamed goes
+// here with the reason.
+var casingExceptions = map[string]bool{
+	"argument Query.mac.macOSVersion": true, // Preserve the macOS product name in the Mac API.
+}
 
 // From engine.IdentifierCasingVersion on, every core type name is PascalCase
 // with uppercase acronyms (HTTPClient), every field, argument and input

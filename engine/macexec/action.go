@@ -1,0 +1,475 @@
+// Package macexec executes a workspace action against one leased Buildbarn worker.
+package macexec
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
+	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+)
+
+type Action struct {
+	Args, Outputs  []string
+	Workdir        string
+	Env            map[string]string
+	SkipCache      bool
+	FullWorkspace  bool   `json:",omitempty"`
+	Root           string `json:",omitempty"`
+	TimeoutSeconds int    `json:",omitempty"`
+}
+
+// AcquireError is a provider rejection before a Mac ran the action.
+type AcquireError struct{ Err error }
+
+func (e *AcquireError) Error() string { return e.Err.Error() }
+func (e *AcquireError) Unwrap() error { return e.Err }
+
+func LocalPath(p string, allowRoot bool) error {
+	if p == "." && allowRoot {
+		return nil
+	}
+	if p == "" || p == "." || strings.HasPrefix(p, "/") || path.Clean(p) != p || p == ".." || strings.HasPrefix(p, "../") || strings.ContainsRune(p, 0) {
+		return fmt.Errorf("expected a clean workspace-relative path, got %q", p)
+	}
+	return nil
+}
+
+const (
+	DefaultTimeoutSeconds = 1800
+	MaximumTimeoutSeconds = 7200
+)
+
+func (a Action) Validate() error {
+	if a.TimeoutSeconds < 0 || a.TimeoutSeconds > MaximumTimeoutSeconds {
+		return fmt.Errorf("set the Mac command timeout between 0 and %d seconds", MaximumTimeoutSeconds)
+	}
+	if len(a.Args) == 0 || a.Args[0] == "" {
+		return errors.New("provide a command for the Mac action")
+	}
+	for _, arg := range a.Args {
+		if strings.ContainsRune(arg, 0) {
+			return errors.New("invalid null byte in a Mac action argument")
+		}
+	}
+	if a.Root != "" && !mac.ValidContainerRoot(a.Root) {
+		return errors.New("invalid Mac container workspace root")
+	}
+	if a.Root != "" && path.IsAbs(a.Workdir) {
+		if path.Clean(a.Workdir) != a.Workdir || strings.ContainsRune(a.Workdir, 0) {
+			return errors.New("expected a clean absolute Mac working directory")
+		}
+	} else if err := LocalPath(a.Workdir, true); err != nil {
+		return err
+	}
+	if a.FullWorkspace && len(a.Outputs) > 0 {
+		return errors.New("full Mac workspace output cannot include individual paths")
+	}
+	return ValidateOutputPaths(a.Outputs)
+}
+
+func ValidateOutputPaths(outputs []string) error {
+	seen := map[string]bool{}
+	for _, p := range outputs {
+		if err := LocalPath(p, false); err != nil {
+			return err
+		}
+		if seen[p] {
+			return fmt.Errorf("duplicate output %q", p)
+		}
+		seen[p] = true
+	}
+	for p := range seen {
+		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
+			if seen[parent] {
+				return fmt.Errorf("overlapping outputs %q and %q", parent, p)
+			}
+		}
+	}
+	return nil
+}
+
+type failureShellKey struct{}
+
+type failureShellFunc func(context.Context, mac.InteractiveClient, string, Action, error) error
+
+// WithFailureShell opens an interactive shell on the original failed
+// workspace before the provider disposes of it.
+func WithFailureShell(ctx context.Context, shell func(context.Context, mac.InteractiveClient, string, Action, error) error) context.Context {
+	return context.WithValue(ctx, failureShellKey{}, failureShellFunc(shell))
+}
+
+type macCommandFailure struct {
+	error
+	workspaceHeld bool
+}
+
+func (err *macCommandFailure) Unwrap() error { return err.error }
+
+const failureMarker = "failure-shell-exit"
+
+// Run holds the control stream open until all output bytes are in the engine.
+// Disconnecting before a clean release makes the provider discard or fence the Mac.
+func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) error {
+	_, err := RunWithState(ctx, client, lease, action, src, dest)
+	return err
+}
+
+// RunWithState captures the provider state only after the worker outputs have been validated.
+func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (_ *mac.State, rerr error) {
+	if err := action.Validate(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	shell, _ := ctx.Value(failureShellKey{}).(failureShellFunc)
+	interactive, canOpenTerminal := client.(mac.InteractiveClient)
+	var shellUnavailable error
+	if shell != nil {
+		switch {
+		case len(lease.GetSecrets()) != 0:
+			shellUnavailable = errors.New("cannot open a Mac failure shell for a command that uses secrets")
+		case !canOpenTerminal || !lease.GetPrivateMachine() || !mac.ValidContainerRoot(action.Root):
+			shellUnavailable = errors.New("cannot open a failure shell without a private Mac container workspace")
+		}
+	}
+	wantsShell := shell != nil && shellUnavailable == nil
+	if wantsShell {
+		ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugWorkspaceHeader, action.Root)
+	}
+	stream, ready, err := acquireLease(ctx, client, lease)
+	if err != nil {
+		return nil, fmt.Errorf("acquire Mac: %w", err)
+	}
+	header, err := stream.Header()
+	if err != nil {
+		return nil, fmt.Errorf("read Mac lease headers: %w", err)
+	}
+	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
+	if lease.GetPrivateMachine() && !slices.Contains(header.Get(mac.PrivateMachineHeader), "1") {
+		return nil, errors.New("the Mac provider does not support private machine leases")
+	}
+	if lease.GetCaptureMachine() && !slices.Contains(header.Get(mac.CaptureMachineHeader), "1") {
+		return nil, errors.New("the Mac provider does not support capturing machine changes")
+	}
+	if lease.GetRoot() && !slices.Contains(header.Get(mac.RootLeaseHeader), "1") {
+		return nil, errors.New("the Mac provider did not approve root execution")
+	}
+	if !lease.GetCaptureMachine() {
+		defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
+	}
+	conn, err := grpc.NewClient("passthrough:///mac", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+		// A gRPC dial context ends after dialing. The tunnel lives for the action.
+		tunnelCtx, stop := context.WithCancel(metadata.AppendToOutgoingContext(ctx, "dagger-mac-lease", ready.Id))
+		channel, err := client.Connect(tunnelCtx)
+		if err != nil {
+			stop()
+			return nil, err
+		}
+		a, b := net.Pipe()
+		go func() { defer stop(); _ = sshforward.Copy(tunnelCtx, b, channel, channel.CloseSend) }()
+		return a, nil
+	}))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	state := lease.State
+	if state == "" {
+		state = lease.Environment
+	}
+	secretFile := ""
+	if len(lease.Secrets) > 0 {
+		secretFile = ready.GetSecretFile()
+		if secretFile == "" {
+			return nil, errors.New("provider did not supply the Mac secret file")
+		}
+	}
+	mode := actionBatch
+	switch {
+	case lease.GetPrivateMachine():
+		mode = actionPrivate
+	case shared:
+		mode = actionShared
+	case lease.Exclusive:
+		mode = actionMeasured
+	}
+	if lease.GetPrivateMachine() || lease.GetCaptureMachine() || lease.GetRoot() {
+		action.SkipCache = true
+	}
+	canHold := wantsShell && slices.Equal(header.Get(mac.DebugWorkspaceHeader), []string{action.Root})
+	if wantsShell && !canHold {
+		shellUnavailable = errors.New("the Mac provider did not offer a failure shell for this workspace")
+	}
+	var liveOutput macLiveOutput
+	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
+		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot(), canHold, liveOutput); err != nil {
+		var failed *macCommandFailure
+		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
+			switch {
+			case shellUnavailable != nil:
+				err = errors.Join(err, shellUnavailable)
+			case !failed.workspaceHeld:
+				err = errors.Join(err, errors.New("the failed Mac workspace is not available for a shell"))
+			default:
+				err = errors.Join(err, shell(ctx, interactive, ready.GetId(), action, err))
+			}
+		}
+		if lease.GetCaptureMachine() {
+			// EOF before the capture request tells the provider to dispose of
+			// this guest. Wait for cleanup when the client is still connected.
+			err = errors.Join(err, finishLease(ctx, stream, false, false))
+		}
+		return nil, err
+	}
+	if !lease.GetCaptureMachine() {
+		return nil, nil
+	}
+	if err := conn.Close(); err != nil {
+		return nil, err
+	}
+	if err := stream.Send(&mac.LeaseRequest{CaptureMachine: true}); err != nil {
+		return nil, err
+	}
+	if err := stream.CloseSend(); err != nil {
+		return nil, err
+	}
+	response, err := stream.Recv()
+	if err != nil {
+		return nil, fmt.Errorf("capture Mac machine changes: %w", err)
+	}
+	captured := response.GetState()
+	if captured.GetId() == "" {
+		return nil, errors.New("the Mac provider returned no captured machine state")
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected response after capturing Mac machine changes")
+		}
+		return nil, err
+	}
+	return captured, nil
+}
+
+func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, succeeded bool) error {
+	if shared && !succeeded {
+		// Run cancels the stream on return. EOF signals clean completion only
+		// when both peers agreed to the shared-lease protocol.
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
+	}
+	if err := stream.CloseSend(); err != nil {
+		return err
+	}
+	_, err := stream.Recv()
+	switch {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err == nil:
+		return errors.New("unexpected response after releasing the Mac lease")
+	default:
+		return fmt.Errorf("release Mac: %w", err)
+	}
+}
+
+func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, rerr error) {
+	ctx, span := startMacSpan(ctx, "Acquire Mac worker")
+	defer endMacSpan(span, &rerr)
+	stream, err := client.Lease(metadata.AppendToOutgoingContext(ctx, mac.SafeReuseHeader, "1"))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := stream.Send(lease); err != nil {
+		return nil, nil, err
+	}
+	ready, err := stream.Recv()
+	if err != nil {
+		return nil, nil, &AcquireError{Err: err}
+	}
+	return stream, ready, nil
+}
+
+type actionMode string
+
+const (
+	actionBatch    actionMode = "0"
+	actionMeasured actionMode = "1"
+	actionShared   actionMode = "shared"
+	actionPrivate  actionMode = "private"
+)
+
+func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
+	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false, false, macLiveOutput{})
+}
+
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput) (rerr error) {
+	ctx, span := startMacSpan(ctx, "Mac action")
+	defer endMacSpan(span, &rerr)
+	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
+	if err != nil {
+		return err
+	}
+	if !c.SupportsCommandOutputPaths() {
+		return errors.New("the Mac worker must support REAPI output_paths")
+	}
+	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
+	timeout := a.TimeoutSeconds
+	if timeout == 0 {
+		timeout = DefaultTimeoutSeconds
+	}
+	measureSimulator := mode == actionMeasured || mode == actionPrivate
+	if measureSimulator {
+		a.SkipCache = true
+	}
+	outputCount := strconv.Itoa(len(a.Outputs))
+	if a.FullWorkspace {
+		outputCount = "all"
+	}
+	args := []string{"/usr/bin/perl", "workspace.pl"}
+	if a.Root != "" {
+		args = append(args, "--container-root", a.Root)
+	}
+	if holdFailure {
+		args = append(args, "--hold-failure")
+	}
+	args = append(args, a.Workdir, secretFile, string(mode), outputCount)
+	args = append(args, a.Outputs...)
+	if asRoot {
+		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
+	}
+	args = append(args, a.Args...)
+	var outputs []string
+	if a.FullWorkspace || len(a.Outputs) > 0 {
+		outputs = []string{outputArchive}
+	}
+	if measureSimulator {
+		outputs = append(outputs, simulatorUsageFile)
+	}
+	if holdFailure {
+		outputs = append(outputs, failureMarker)
+	}
+	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
+		Platform:  map[string]string{"dagger.mac.state": state},
+		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "input.paths", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
+	logs := outerr.NewRecordingOutErr()
+	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
+	if err != nil {
+		return err
+	}
+	logCtx := ctx
+	if origin := PublicCallSpan(ctx); origin.IsValid() {
+		logCtx = trace.ContextWithSpanContext(ctx, origin)
+	}
+	stdio := telemetry.SpanStdio(logCtx, instrumentation)
+	defer stdio.Close()
+	stdout := macOutputStream{name: "stdout", dst: stdio.Stdout}
+	stderr := macOutputStream{name: "stderr", dst: stdio.Stderr}
+	ec.GetCachedResult()
+	if ec.Result == nil {
+		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
+		ec.ExecuteRemotely()
+		stopOutput()
+	}
+	var simulator *simulatorUsage
+	if measureSimulator && ec.Result.Status != command.CacheHitResultStatus {
+		simulator = readSimulatorUsage(ctx, c, ec.Metadata)
+	}
+	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator)
+	scrub := func(b []byte) string {
+		s := string(b)
+		for _, v := range secrets {
+			if v != "" {
+				s = strings.ReplaceAll(s, v, "***")
+			}
+		}
+		return s
+	}
+	out, errOut := scrub(logs.Stdout()), scrub(logs.Stderr())
+	stdout.finish(out)
+	stderr.finish(errOut)
+	if !ec.Result.IsOk() {
+		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, errOut), ec.Result.Err)
+		if ec.Result.Status == command.NonZeroExitResultStatus {
+			return &macCommandFailure{
+				error: failure, workspaceHeld: holdFailure && verifiedFailureMarker(ctx, c, ec.Metadata, ec.Result.ExitCode),
+			}
+		}
+		return failure
+	}
+	return downloadOutputs(ctx, c, a, ec, dest, out)
+}
+
+func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
+	want := strconv.Itoa(status) + "\n"
+	digest, ok := md.OutputFileDigests[failureMarker]
+	if !ok || digest.Size != int64(len(want)) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, _, err := client.ReadBlob(ctx, digest)
+	return err == nil && string(data) == want
+}
+
+func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string) (rerr error) {
+	ctx, span := startMacSpan(ctx, "Download Mac outputs")
+	defer endMacSpan(span, &rerr)
+	if a.FullWorkspace || len(a.Outputs) > 0 {
+		digest, ok := ec.Metadata.OutputFileDigests[outputArchive]
+		if !ok {
+			return errors.New("worker did not return the Mac output archive")
+		}
+		p := filepath.Join(dest, outputArchive)
+		if _, err := c.ReadBlobToFile(ctx, digest, p); err != nil {
+			return err
+		}
+		entries, bytes, err := validateWorkspaceOutputs(ctx, p, actionOutputPaths(a))
+		if err != nil {
+			return err
+		}
+		span.SetAttributes(
+			attribute.Int("dagger.io/mac.output.entries", entries),
+			attribute.Int64("dagger.io/mac.output.bytes", bytes),
+			attribute.Int64("dagger.io/mac.output.archive.bytes", digest.Size),
+		)
+	}
+	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
+}
+
+func actionOutputPaths(a Action) []string {
+	if a.FullWorkspace {
+		return []string{"."}
+	}
+	paths := make([]string, len(a.Outputs))
+	for i, name := range a.Outputs {
+		paths[i] = path.Join(a.Workdir, name)
+	}
+	return paths
+}

@@ -1,0 +1,267 @@
+//go:build linux
+
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/macexec"
+	"github.com/dagger/dagger/engine/session/mac"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/pkg/xattr"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMacOutputReplacements(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	write := func(root, path, body string, mode os.FileMode) {
+		name := filepath.Join(root, path)
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+		require.NoError(t, os.WriteFile(name, []byte(body), mode))
+	}
+
+	write(dst, "out/old", "old", 0644)
+	write(dst, "deleted", "old", 0644)
+	write(dst, "dir-to-file/old", "old", 0644)
+	write(dst, "file-to-dir", "old", 0644)
+	write(dst, "kept", "same", 0644)
+	write(dst, "parent/unlisted", "same", 0644)
+	require.NoError(t, os.Chmod(filepath.Join(dst, "parent"), 0700))
+	mtime := time.Unix(978307200, 5678)
+	require.NoError(t, os.Chtimes(filepath.Join(dst, "parent"), mtime, mtime))
+	require.NoError(t, os.Symlink("kept", filepath.Join(dst, "link")))
+	write(src, "out/tool", "new", 0710)
+	require.NoError(t, os.Link(filepath.Join(src, "out/tool"), filepath.Join(src, "hardlink")))
+	require.NoError(t, os.Chmod(filepath.Join(src, "out"), 0750))
+	require.NoError(t, os.Chtimes(filepath.Join(src, "out"), mtime, mtime))
+	require.NoError(t, os.Chtimes(filepath.Join(src, "out/tool"), mtime, mtime))
+	require.NoError(t, xattr.Set(filepath.Join(src, "out/tool"), "user.com.dagger.test", []byte("metadata")))
+	write(src, "dir-to-file", "new", 0644)
+	write(src, "file-to-dir/new", "new", 0644)
+	write(src, "parent/output", "new", 0644)
+	require.NoError(t, os.Symlink("out/tool", filepath.Join(src, "link")))
+
+	require.NoError(t, replaceMacOutputs(t.Context(), src, dst, []string{"out", "deleted", "dir-to-file", "file-to-dir", "parent/output", "link", "hardlink"}))
+	for path, want := range map[string]string{
+		"kept": "same", "out/tool": "new", "dir-to-file": "new", "file-to-dir/new": "new",
+		"parent/unlisted": "same", "parent/output": "new",
+	} {
+		data, err := os.ReadFile(filepath.Join(dst, path))
+		require.NoError(t, err)
+		require.Equal(t, want, string(data))
+	}
+	for _, path := range []string{"out/old", "deleted"} {
+		_, err := os.Lstat(filepath.Join(dst, path))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+	tool, err := os.Stat(filepath.Join(dst, "out/tool"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0710), tool.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), tool.ModTime().UnixNano())
+	bundle, err := os.Stat(filepath.Join(dst, "out"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0750), bundle.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), bundle.ModTime().UnixNano())
+	hardlink, err := os.Stat(filepath.Join(dst, "hardlink"))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(tool, hardlink))
+	attr, err := xattr.Get(filepath.Join(dst, "out/tool"), "user.com.dagger.test")
+	require.NoError(t, err)
+	require.Equal(t, []byte("metadata"), attr)
+	parent, err := os.Stat(filepath.Join(dst, "parent"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0700), parent.Mode().Perm())
+	require.Equal(t, mtime.UnixNano(), parent.ModTime().UnixNano())
+	target, err := os.Readlink(filepath.Join(dst, "link"))
+	require.NoError(t, err)
+	require.Equal(t, "out/tool", target)
+}
+
+func TestMacOutputsRejectSymlinkAncestor(t *testing.T) {
+	src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "file"), []byte("keep"), 0644))
+	require.NoError(t, os.Symlink(outside, filepath.Join(dst, "parent")))
+	err := replaceMacOutputs(t.Context(), src, dst, []string{"parent/file"})
+	require.ErrorContains(t, err, "non-directory workspace ancestor")
+	got, err := os.ReadFile(filepath.Join(outside, "file"))
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(got))
+}
+
+func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "cache.db")
+	var runs atomic.Int32
+	open := func() (context.Context, *dagql.Cache, *dagql.Server) {
+		cache, err := dagql.NewCache(ctx, path, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+		root := &Query{}
+		srv, err := dagql.NewServer(ctx, root)
+		require.NoError(t, err)
+		dagql.Fields[*Directory]{}.Install(srv)
+		dagql.Fields[*Query]{
+			dagql.Func("workspace", func(context.Context, *Query, struct{}) (*Directory, error) {
+				return macTestDirectory(), nil
+			}).WithInput(dagql.PerClientInput),
+			dagql.FuncWithDynamicInputs("__macAction", func(context.Context, *Query, MacActionArgs) (*Directory, error) {
+				runs.Add(1)
+				return macTestDirectory(), nil
+			}, ValidateMacActionInput).IsPersistable(),
+		}.Install(srv)
+		scoped := dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
+		return ContextWithQuery(scoped, root), cache, srv
+	}
+	client := func(ctx context.Context, name string) context.Context {
+		return engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: name, SessionID: name})
+	}
+	workspace := func(ctx context.Context, srv *dagql.Server) dagql.ObjectResult[*Directory] {
+		var dir dagql.ObjectResult[*Directory]
+		require.NoError(t, srv.Select(ctx, srv.Root(), &dir, dagql.Selector{Field: "workspace"}))
+		return dir
+	}
+	selectAction := func(ctx context.Context, dir dagql.ObjectResult[*Directory], spec MacActionSpec) uint64 {
+		lease := &mac.LeaseRequest{Environment: spec.Environment, State: spec.State, PrivateMachine: spec.PrivateMachine}
+		for _, key := range spec.CopyReplay {
+			lease.Replay = append(lease.Replay, &mac.Command{FileDigest: key.Digest, FileHome: key.Home})
+		}
+		output, err := selectMacAction(ctx, dir, nil, &resolvedMacState{lease: lease}, spec)
+		require.NoError(t, err)
+		id, err := output.ID()
+		require.NoError(t, err)
+		return id.EngineResultID()
+	}
+
+	base, cache, srv := open()
+	first, second := client(base, "first"), client(base, "second")
+	firstInput, secondInput := workspace(first, srv), workspace(second, srv)
+	firstID, err := firstInput.ID()
+	require.NoError(t, err)
+	secondID, err := secondInput.ID()
+	require.NoError(t, err)
+	require.NotEqual(t, firstID.EngineResultID(), secondID.EngineResultID())
+
+	spec := MacActionSpec{Action: macexec.Action{Args: []string{"true"}, Workdir: "."}, Environment: "darwin-arm64-base", Workspace: "sha256:original", Persist: true}
+	output := selectAction(first, firstInput, spec)
+	require.Equal(t, output, selectAction(second, secondInput, spec))
+	require.EqualValues(t, 1, runs.Load())
+
+	config, err := json.Marshal(spec)
+	require.NoError(t, err)
+	var direct dagql.ObjectResult[*Directory]
+	err = srv.Select(second, srv.Root(), &direct, dagql.Selector{Field: "__macAction", Args: []dagql.NamedInput{{Name: "spec", Value: dagql.String(config)}}})
+	require.ErrorContains(t, err, "requires a materialized workspace")
+
+	changed := spec
+	changed.Workspace = "sha256:changed"
+	require.NotEqual(t, output, selectAction(second, secondInput, changed))
+	changed = spec
+	changed.Environment = "darwin-arm64-upgraded"
+	require.NotEqual(t, output, selectAction(second, secondInput, changed))
+	changed = spec
+	changed.State = "prepared-original"
+	prepared := selectAction(first, firstInput, changed)
+	require.NotEqual(t, output, prepared)
+	require.Equal(t, prepared, selectAction(second, secondInput, changed))
+	changed.State = "prepared-rebuilt"
+	require.NotEqual(t, prepared, selectAction(second, secondInput, changed))
+	changed = spec
+	firstFile := macCopyReplayKey{Digest: strings.Repeat("a", 64), Home: true}
+	secondFile := macCopyReplayKey{Digest: strings.Repeat("b", 64)}
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	copied := selectAction(first, firstInput, changed)
+	require.NotEqual(t, output, copied)
+	require.Equal(t, copied, selectAction(second, secondInput, changed))
+	changed.CopyReplay = []macCopyReplayKey{secondFile, firstFile}
+	require.NotEqual(t, copied, selectAction(second, secondInput, changed))
+	firstFile.Home = false
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	require.NotEqual(t, copied, selectAction(second, secondInput, changed))
+	require.EqualValues(t, 8, runs.Load())
+
+	containerSpec := spec
+	containerSpec.PrivateMachine = true
+	containerSpec.Action.FullWorkspace = true
+	containerSpec.Action.Root = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container"
+	containerOutput := selectAction(first, firstInput, containerSpec)
+	require.NotEqual(t, output, containerOutput)
+	require.Equal(t, containerOutput, selectAction(second, secondInput, containerSpec))
+
+	require.NoError(t, cache.ReleaseSession(first, "first"))
+	require.NoError(t, cache.ReleaseSession(second, "second"))
+	require.NoError(t, cache.Close(base))
+	base, _, srv = open()
+	third := client(base, "third")
+	thirdInput := workspace(third, srv)
+	require.Equal(t, output, selectAction(third, thirdInput, spec))
+	firstFile.Home = true
+	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
+	require.Equal(t, copied, selectAction(third, thirdInput, changed))
+	require.Equal(t, containerOutput, selectAction(third, thirdInput, containerSpec))
+	require.EqualValues(t, 9, runs.Load())
+}
+
+func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, cmd := range []*mac.Command{
+		nil,
+		{Args: []string{"true"}},
+		{FileDigest: digest, Args: []string{"true"}},
+		{FileDigest: digest, Root: true},
+		{FileDigest: digest, CacheKey: "other-input"},
+		{FileDigest: "not-a-digest"},
+	} {
+		_, err := macCopyReplayKeys([]*mac.Command{cmd})
+		require.ErrorContains(t, err, "requires filesystem-only replay")
+	}
+}
+
+func TestMacFallbackScopesExistingWorkspaceDescendants(t *testing.T) {
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, filepath.Join(t.TempDir(), "cache.db"), nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	root := &Query{}
+	srv, err := dagql.NewServer(ctx, root)
+	require.NoError(t, err)
+	dagql.Fields[*Directory]{}.Install(srv)
+	dagql.Fields[*Query]{
+		dagql.Func("workspace", func(context.Context, *Query, struct{ Part string }) (*Directory, error) {
+			return macTestDirectory(), nil
+		}).WithInput(dagql.PerClientInput),
+		dagql.NodeFunc("__macPrivateWorkspace", MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput),
+	}.Install(srv)
+	ctx = dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "client", SessionID: "session"})
+	selectDir := func(part string) (dir dagql.ObjectResult[*Directory]) {
+		t.Helper()
+		require.NoError(t, srv.Select(ctx, srv.Root(), &dir, dagql.Selector{Field: "workspace", Args: []dagql.NamedInput{{Name: "part", Value: dagql.String(part)}}}))
+		return
+	}
+	parent, child := selectDir("parent"), selectDir("child")
+	require.NoError(t, cache.AddExplicitDependency(ctx, child, parent, "workspace test dependency"))
+	handle := macWorkspaceHandle("session")
+	require.False(t, cache.RequiresSessionResourcesExcept(child, handle))
+	require.NoError(t, parent.Self().requirePrivateMacWorkspace(ctx))
+	require.True(t, cache.RequiresSessionResourcesExcept(child, handle))
+}
+
+func macTestDirectory() *Directory {
+	dir := &Directory{
+		Platform: Platform{OS: "linux", Architecture: "arm64"},
+		Dir:      new(LazyAccessor[string, *Directory]),
+		Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+		Lazy:     &DirectoryScratchLazy{LazyState: NewLazyState()},
+	}
+	dir.SetPath("/")
+	return dir
+}

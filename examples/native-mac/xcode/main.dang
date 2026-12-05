@@ -1,0 +1,188 @@
+"""
+Build Xcode projects and run batches of compiled tests on a compatible Mac.
+"""
+type NativeXcode {
+  let xcodeVersion: String!
+  let arch: String! = ""
+  let macOSVersion: String! = ""
+
+  new(xcodeVersion: String!, arch: String! = "", macOSVersion: String! = "") {
+    self.xcodeVersion = xcodeVersion
+    self.arch = arch
+    self.macOSVersion = macOSVersion
+    self
+  }
+
+  let machine: MacContainer! {
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion)
+  }
+
+  """
+Build the shared scheme and return its build products.
+  """
+  pub build(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
+    buildProducts(source, project, scheme, destination, "build")
+  }
+
+  """
+Compile tests and return the products with the .xctestrun file.
+  """
+  pub buildForTesting(source: Directory!, project: String!, scheme: String!, destination: String!): Directory! {
+    buildProducts(source, project, scheme, destination, "build-for-testing")
+  }
+
+  """
+List the tests in the compiled products as JSON.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub enumerateTests(products: Directory!, xctestrun: String!, destination: String!): File! {
+    testWorkspace(products)
+      .withExec(testCommand(xctestrun, destination) + [
+        "-enumerate-tests", "-test-enumeration-format", "json",
+        "-test-enumeration-output-path", "tests.json",
+      ], discardMachineChanges: true, noCache: true)
+      .file("tests.json")
+  }
+
+  """
+Run compiled tests and return the result bundle. An empty list runs all tests.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub test(
+    products: Directory!,
+    xctestrun: String!,
+    destination: String!,
+    onlyTesting: [String!]! = [],
+  ): Directory! {
+    let run = testRun(products, xctestrun, destination, onlyTesting)
+    checkXcodeExit(run.exitCode)
+    run.bundle
+  }
+
+  """
+  Run a test batch once and retain its log, result bundle, and individual test outcomes.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub testRun(
+    products: Directory!,
+    xctestrun: String!,
+    destination: String!,
+    onlyTesting: [String!]! = [],
+  ): NativeXcodeTestRun! {
+    let filters = onlyTesting.map { testID => "-only-testing:" + testID }
+    let report = testWorkspace(products)
+      .withFile("run-tests.py", Dagger.currentModule.source.file("run-tests.py"))
+      .withExec(
+        ["/usr/bin/python3", "run-tests.py"] + testCommand(xctestrun, destination) + filters,
+        discardMachineChanges: true, noCache: true,
+      )
+      .directory("report")
+    NativeXcodeTestRun(report)
+  }
+
+  """
+  Open a saved test-run report without running Xcode again.
+  """
+  pub readTestRun(artifacts: Directory!): NativeXcodeTestRun! {
+    NativeXcodeTestRun(artifacts)
+  }
+
+  let buildProducts(source: Directory!, project: String!, scheme: String!, destination: String!, action: String!): Directory! {
+    let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
+    machine
+      .withDirectory("src", source)
+      .withWorkdir("src")
+      .withExec([
+        "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
+        "-destination", destination, "-derivedDataPath", ".native-mac-build",
+        "CODE_SIGNING_ALLOWED=NO",
+      ], discardMachineChanges: true)
+      .directory(".native-mac-build/Build/Products")
+  }
+
+  let testWorkspace(products: Directory!): MacContainer! {
+    machine.withDirectory("products", products)
+  }
+
+  let testCommand(xctestrun: String!, destination: String!): [String!]! {
+    [
+      "/usr/bin/xcodebuild", "test-without-building", "-xctestrun", "products/" + xctestrun,
+      "-destination", destination,
+    ]
+  }
+}
+
+"""
+Results from a single invocation of xcodebuild, including unsuccessful invocations.
+"""
+type NativeXcodeTestRun {
+  artifacts: Directory!
+
+  new(artifacts: Directory!) {
+    self.artifacts = artifacts
+    self
+  }
+
+  exitCode: Int! { artifacts.file("exit-code").contents.trimSpace.toInt }
+  bundle: Directory! { artifacts.directory("Tests.xcresult") }
+  log: File! { artifacts.file("xcodebuild.log") }
+
+  requireSuccess: Void @check {
+    checkXcodeExit(exitCode)
+  }
+
+  cases: NativeXcodeCases! {
+    if (!artifacts.entries.contains("cases.jsonl")) {
+      raise "Xcode did not produce individual test results. Export artifacts to inspect the log and any result bundle."
+    }
+    NativeXcodeCases(artifacts.file("cases.jsonl"))
+  }
+}
+
+"""
+Test identifiers and outcomes from xcresulttool. A repeated test can have several outcomes.
+"""
+type NativeXcodeCases @collection {
+  let rows: [[String!]!]!
+  identifiers: [String!]! @keys
+
+  new(records: File!) {
+    self.rows = records.contents.split("\n").filter { line => line != "" }.map { line => JSON.decode(line) :: [String!]! }
+    self.identifiers = self.rows.map { row => row[0] ?? "" }
+    self
+  }
+
+  result(identifier: String!): NativeXcodeCase! @get {
+    let match = rows.filter { row => row[0] == identifier }
+    if (match.length == 0) {
+      raise "Unknown test identifier " + identifier
+    }
+    let row = match[0] ?? []
+    NativeXcodeCase(identifier, row.dropFirst(1))
+  }
+}
+
+type NativeXcodeCase {
+  identifier: String!
+  outcomes: [String!]!
+  new(identifier: String!, outcomes: [String!]!) {
+    self.identifier = identifier
+    self.outcomes = outcomes
+    self
+  }
+
+  passed: Void @check {
+    let failures = outcomes.filter { s => s != "Passed" and s != "Skipped" and s != "Expected Failure" }
+    if (failures.length > 0) {
+      raise identifier + ": " + failures.join(", ")
+    }
+    null
+  }
+}
+
+let checkXcodeExit(code: Int!): Void {
+  if (code != 0) {
+    raise "xcodebuild exited with status " + toString(code) + ". Read log or export artifacts for the result bundle."
+  }
+  null
+}

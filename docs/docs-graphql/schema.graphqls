@@ -692,6 +692,11 @@ type Artifacts implements Node {
   asChangesets: [Changeset!]!
 
   """
+  Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+  """
+  asMacContainers: [MacContainer!]!
+
+  """
   Convert the selection to Services. Fail if any artifact is not a Service; a
   module load failure fails with its load error. Does not apply command filters
   or start the services.
@@ -5804,6 +5809,83 @@ type ListTypeDef implements Node {
   elementTypeDef: TypeDef!
 }
 
+"""
+An immutable native macOS container with machine state and a working directory.
+
+Operations that change the container return a new value. A MacContainer provides
+no security boundary or OCI image system. Inside the guest, it provides less
+isolation and fewer namespace controls than a Linux container.
+"""
+type MacContainer implements Node {
+  """A unique identifier for this MacContainer."""
+  id: ID!
+
+  """Copy a directory to a path on the Mac."""
+  withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacContainer!
+
+  """Copy a file to a path on the Mac."""
+  withFile(path: String!, file: ID! @expectedType(name: "File")): MacContainer!
+
+  """
+  Set the working directory for later operations. The initial working directory is the container root.
+  """
+  withWorkdir(path: String!): MacContainer!
+
+  """Set an environment variable for later commands."""
+  withEnvVariable(name: String!, value: String!): MacContainer!
+
+  """Supply a secret variable to later commands."""
+  withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!
+
+  """
+  Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+  """
+  withExec(
+    """The executable and its arguments."""
+    args: [String!]!
+
+    """Run the command without reusing a cached result."""
+    noCache: Boolean = false
+
+    """
+    Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+    """
+    timeoutSeconds: Int = 0
+
+    """Run the command as root. The Mac provider must permit root execution."""
+    asRoot: Boolean = false
+
+    """Discard machine changes from this command."""
+    discardMachineChanges: Boolean = false
+
+    """Discard container changes from this command."""
+    discardContainerChanges: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  """Evaluate pending commands and return this Mac container."""
+  sync: MacContainer!
+
+  """
+  Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+  """
+  terminal(
+    """Run these arguments instead of the default macOS shell."""
+    cmd: [String!] = []
+  ): MacContainer! @reevaluate
+
+  """Expose the Mac desktop as a VNC service on TCP port 5900."""
+  desktop: Service!
+
+  """Return a directory from a path on the Mac."""
+  directory(path: String!): Directory!
+
+  """Return a file from a path on the Mac."""
+  file(path: String!): File!
+
+  """Return standard output from the last command."""
+  stdout: String!
+}
+
 """A Dagger module."""
 type Module implements Node & Syncer {
   """A unique identifier for this Module."""
@@ -6553,6 +6635,9 @@ type Query implements Node {
   """Creates an empty changeset"""
   changeset: Changeset!
 
+  """Create a Mac container. Acquire a Mac when an action is evaluated."""
+  mac(arch: String = "", macOSVersion: String = "", xcodeVersion: String = ""): MacContainer!
+
   """Creates a file with the specified contents."""
   file(
     """
@@ -7112,9 +7197,7 @@ type Service implements Node & Syncer {
 
   """Retrieves the list of ports provided by the service."""
   ports(
-    """
-    Return only container ports declared before startup. Other service types return an empty list.
-    """
+    """Return ports declared before startup."""
     declared: Boolean = false
   ): [Port!]! @reevaluate
 

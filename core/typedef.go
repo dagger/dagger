@@ -2543,6 +2543,12 @@ type FunctionCall struct {
 	// through (BorrowSessionResourcesOf), engine-side only like parentTyped.
 	borrowed *functionCallBorrowed
 
+	// Observations reported by Mac selections in the function's work.
+	macObservations *functionCallMacObservations
+
+	// Identifies this execution when its observed inputs must be collected again.
+	execNonce string
+
 	// parentTyped is the receiver object the function was called on, carrying its
 	// dagql ID. It is engine-side only (not persisted, not sent to the module),
 	// and backs Query.currentNode so a module can reference the object that
@@ -2607,6 +2613,11 @@ func (fnCall *FunctionCall) CacheTTLSeconds() int64 {
 		return 0
 	}
 	return fnCall.cacheTTLSeconds
+}
+
+// ExecNonce returns the nonce for an execution that collects observed inputs.
+func (fnCall *FunctionCall) ExecNonce() string {
+	return fnCall.execNonce
 }
 
 // PlumbingSpanContext returns the span holding the work that runs this call

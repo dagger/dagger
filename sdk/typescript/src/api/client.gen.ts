@@ -3368,6 +3368,40 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
       return name as LLMMessageRole
   }
 }
+export type MacContainerTerminalOpts = {
+  /**
+   * Run these arguments instead of the default macOS shell.
+   */
+  cmd?: string[]
+}
+
+export type MacContainerWithExecOpts = {
+  /**
+   * Run the command without reusing a cached result.
+   */
+  noCache?: boolean
+
+  /**
+   * Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Run the command as root. The Mac provider must permit root execution.
+   */
+  asRoot?: boolean
+
+  /**
+   * Discard machine changes from this command.
+   */
+  discardMachineChanges?: boolean
+
+  /**
+   * Discard container changes from this command.
+   */
+  discardContainerChanges?: boolean
+}
+
 export type ModuleServeOpts = {
   /**
    * Expose the dependencies of this module to the client
@@ -3763,6 +3797,12 @@ export type ClientLLMOpts = {
   provider?: string
 }
 
+export type ClientMacOpts = {
+  arch?: string
+  macOSVersion?: string
+  xcodeVersion?: string
+}
+
 export type ClientModuleSourceOpts = {
   /**
    * Version query for a Git module source.
@@ -3946,7 +3986,7 @@ export type ServiceEndpointOpts = {
 
 export type ServicePortsOpts = {
   /**
-   * Return only container ports declared before startup. Other service types return an empty list.
+   * Return ports declared before startup.
    */
   declared?: boolean
 }
@@ -6006,6 +6046,23 @@ export class Artifacts extends BaseClient {
 
     return response.map(
       (r) => new Generator(ctx.copy().selectNode(r.id, "Generator")),
+    )
+  }
+
+  /**
+   * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+   */
+  asMacContainers = async (): Promise<MacContainer[]> => {
+    type asMacContainers = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("asMacContainers").select("id")
+
+    const response: Awaited<asMacContainers[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new MacContainer(ctx.copy().selectNode(r.id, "MacContainer")),
     )
   }
 
@@ -15275,6 +15332,165 @@ export class ListTypeDef extends BaseClient {
 }
 
 /**
+ * An immutable native macOS container with machine state and a working directory.
+ * 
+ * Operations that change the container return a new value. A MacContainer provides
+ * no security boundary or OCI image system. Inside the guest, it provides less
+ * isolation and fewer namespace controls than a Linux container.
+ */
+export class MacContainer extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _stdout?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
+    super(ctx)
+
+    this._id = _id
+    this._stdout = _stdout
+  }
+
+  /**
+   * A unique identifier for this MacContainer.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Expose the Mac desktop as a VNC service on TCP port 5900.
+   */
+  desktop = (): Service => {
+    const ctx = this._ctx.select("desktop")
+    return new Service(ctx)
+  }
+
+  /**
+   * Return a directory from a path on the Mac.
+   */
+  directory = (path: string): Directory => {
+    const ctx = this._ctx.select("directory", { path })
+    return new Directory(ctx)
+  }
+
+  /**
+   * Return a file from a path on the Mac.
+   */
+  file = (path: string): File => {
+    const ctx = this._ctx.select("file", { path })
+    return new File(ctx)
+  }
+
+  /**
+   * Return standard output from the last command.
+   */
+  stdout = async (): Promise<string> => {
+    if (this._stdout) {
+      return this._stdout
+    }
+
+    const ctx = this._ctx.select("stdout")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Evaluate pending commands and return this Mac container.
+   */
+  sync = (): MacContainer => {
+    const ctx = this._ctx.select("sync")
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+   * @param opts.cmd Run these arguments instead of the default macOS shell.
+   */
+  terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
+    const ctx = this._ctx.select("terminal", { ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Copy a directory to a path on the Mac.
+   */
+  withDirectory = (path: string, directory: Directory): MacContainer => {
+    const ctx = this._ctx.select("withDirectory", { path, directory })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set an environment variable for later commands.
+   */
+  withEnvVariable = (name: string, value: string): MacContainer => {
+    const ctx = this._ctx.select("withEnvVariable", { name, value })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+   * @param args The executable and its arguments.
+   * @param opts.noCache Run the command without reusing a cached result.
+   * @param opts.timeoutSeconds Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+   * @param opts.asRoot Run the command as root. The Mac provider must permit root execution.
+   * @param opts.discardMachineChanges Discard machine changes from this command.
+   * @param opts.discardContainerChanges Discard container changes from this command.
+   */
+  withExec = (
+    args: string[],
+    opts?: MacContainerWithExecOpts,
+  ): MacContainer => {
+    const ctx = this._ctx.select("withExec", { args, ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Copy a file to a path on the Mac.
+   */
+  withFile = (path: string, file: File): MacContainer => {
+    const ctx = this._ctx.select("withFile", { path, file })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Supply a secret variable to later commands.
+   */
+  withSecretVariable = (name: string, secret: Secret): MacContainer => {
+    const ctx = this._ctx.select("withSecretVariable", { name, secret })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set the working directory for later operations. The initial working directory is the container root.
+   */
+  withWorkdir = (path: string): MacContainer => {
+    const ctx = this._ctx.select("withWorkdir", { path })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Call the provided function with current MacContainer.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: MacContainer) => MacContainer) => {
+    return arg(this)
+  }
+}
+
+/**
  * A Dagger module.
  */
 export class Module_ extends BaseClient {
@@ -17395,6 +17611,14 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Create a Mac container. Acquire a Mac when an action is evaluated.
+   */
+  mac = (opts?: ClientMacOpts): MacContainer => {
+    const ctx = this._ctx.select("mac", { ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
    * Create a new module.
    */
   module_ = (): Module_ => {
@@ -18209,7 +18433,7 @@ export class Service extends BaseClient {
 
   /**
    * Retrieves the list of ports provided by the service.
-   * @param opts.declared Return only container ports declared before startup. Other service types return an empty list.
+   * @param opts.declared Return ports declared before startup.
    */
   ports = async (opts?: ServicePortsOpts): Promise<Port[]> => {
     type ports = {
