@@ -13,6 +13,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -618,4 +619,41 @@ func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Contex
 		require.NotEqual(t, last.repository, got.repository, "repository of the ref after %s", step.after)
 		last = got
 	}
+}
+
+// TestHostCheckoutRefWorkspaceShallowBoundary checks that a workspace made from
+// a shallow clone's commit holds the history that clone holds. Another clone of
+// the commit on the same engine, and the same clone once deepened, are cut
+// where they are, not where the clone read first was.
+func (WorkspaceSuite) TestHostCheckoutRefWorkspaceShallowBoundary(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	repo := gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		// Where a tree of three commits of the workspace's HEAD is cut.
+		WithNewFile("/boundary.graphql", `{ currentWorkspace { git { head { asWorkspace { git { head { tree(depth: 3) { file(path: ".git/shallow") { contents } } } } } } } } }`)
+	for i := range 5 {
+		repo = repo.WithNewFile("f.txt", string(rune('a'+i))).
+			WithExec([]string{"git", "add", "."}).
+			WithExec([]string{"git", "commit", "-qm", string(rune('a' + i))})
+	}
+	shas, err := repo.WithExec([]string{"git", "rev-parse", "HEAD", "HEAD~2"}).Stdout(ctx)
+	require.NoError(t, err)
+	head, third := strings.Fields(shas)[0], strings.Fields(shas)[1]
+
+	out, err := repo.
+		WithEnvVariable("XDG_STATE_HOME", "/tmp").
+		WithMountedTemp("/tmp").
+		WithExec([]string{"sh", "-c", `set -e
+boundary() { dagger query --doc /boundary.graphql | grep -o '"contents": *"[0-9a-f]*' | grep -o '[0-9a-f]*$'; }
+git clone -q --depth 1 file:///work /shallow
+git clone -q file:///work /full
+echo "shallow $(cd /shallow && boundary)"
+echo "full $(cd /full && boundary)"
+cd /shallow && git fetch -q --unshallow
+echo "deepened $(boundary)"
+`}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("shallow %s\nfull %s\ndeepened %s\n", head, third, third), out)
 }

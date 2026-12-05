@@ -2308,6 +2308,15 @@ func localRepositoryDigestInputs(ctx context.Context, repo *core.GitRepository, 
 			// An annotated tag's is the tag object, not only the commit.
 			inputs = append(inputs, string(tag.Digest()))
 		}
+		// A shallow clone holds less of a commit's history than a deeper
+		// clone of it, or than itself once deepened.
+		boundary, err := local.ShallowBoundary(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, sha := range boundary {
+			inputs = append(inputs, "shallow:"+sha)
+		}
 		return inputs, nil
 	}
 	dirDgst, err := local.Directory.ContentPreferredDigest(ctx)
