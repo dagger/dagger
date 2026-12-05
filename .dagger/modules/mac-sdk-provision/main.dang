@@ -1,37 +1,42 @@
-"""Test SDK downloads of the published Dagger CLI on macOS 15."""
+"""Test SDK downloads of the published Dagger CLI on macOS 15 for Apple silicon."""
 type MacSdkProvision {
   """Run the provisioning tests for go, python, or typescript (Node and Bun)."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub test(
     ws: Workspace!,
     sdk: String!,
-    artifacts: String! = "https://dl.dagger.io/dagger/main/head",
+    """Dagger engine URL or Docker image URL."""
+    runnerHost: String!,
+    """Release tag, commit SHA, or head."""
     version: String! = "head",
-    runnerHost: String! = "docker-image://registry.dagger.io/engine:main",
-    arch: String! = "arm64",
-    """Base64-encoded Docker context for a disposable daemon reachable from the guest."""
+    """Base URL for published CLI archives and checksums."""
+    releaseBase: String! = "https://dl.dagger.io/dagger",
+    """Base64-encoded Docker context for a disposable daemon. Required for a Docker image URL."""
     dockerContext: Secret,
   ): String! {
     if (!["go", "python", "typescript"].contains(sdk)) { raise "Use go, python, or typescript." }
-    if (!["amd64", "arm64"].contains(arch)) { raise "Use amd64 or arm64." }
+    if (runnerHost == "") { raise "Set runnerHost to a Dagger engine URL or Docker image URL." }
+    let useDocker = runnerHost.hasPrefix("docker-image://")
+    if (useDocker and dockerContext == null) { raise "Set dockerContext for a Docker image URL." }
+    if (!useDocker and dockerContext != null) { raise "Use dockerContext only with a Docker image URL." }
 
-    let guestArch = if (arch == "amd64") { "x86_64" } else { arch }
-    let mac = Dagger.mac(arch: guestArch, macOSVersion: "15")
+    let releasePath = if (version.hasPrefix("v")) { "releases/" + version.trimPrefix("v") } else { "main/" + version }
+    let artifacts = releaseBase.trimRight("/") + "/" + releasePath
     let src = ws.directory("sdk/" + sdk, exclude: [".venv", "node_modules", "dist", "**/__pycache__", "**/.pytest_cache"])
-    let guest = withSdkTools(mac, arch, sdk)
+    let guest = Dagger.mac(arch: "arm64", macOSVersion: "15")
+      .withDirectory(".sdk-tools", sdkTools(sdk))
       .withDirectory("src", src)
-      .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_URL", artifacts + "/dagger_" + version + "_darwin_" + arch + ".tar.gz")
+      .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_URL", artifacts + "/dagger_" + version + "_darwin_arm64.tar.gz")
       .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL", artifacts + "/checksums.txt")
       .withEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", runnerHost)
       .withFile("test.sh", Dagger.currentModule.source.file("test.sh"))
 
-    if (runnerHost.hasPrefix("docker-image://")) {
-      let dockerArch = if (arch == "arm64") { "aarch64" } else { "x86_64" }
-      let cli = Dagger.http("https://download.docker.com/mac/static/stable/" + dockerArch + "/docker-28.5.1.tgz")
-      guest = guest.withFile(".sdk-tools/bin/docker", cli.extract(stripComponents: 1).file("docker"))
-    }
     if (dockerContext != null) {
-      guest = guest.withSecretVariable("PROVISION_DOCKER_CONTEXT", dockerContext)
+      let cli = Dagger.http("https://download.docker.com/mac/static/stable/aarch64/docker-28.5.1.tgz")
+        .extract(stripComponents: 1, include: ["docker"])
+      guest = guest
+        .withFile(".sdk-tools/bin/docker", cli.file("docker"))
+        .withSecretVariable("PROVISION_DOCKER_CONTEXT", dockerContext)
     }
     guest.withExec(["/bin/bash", "test.sh", sdk],
       noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).stdout
