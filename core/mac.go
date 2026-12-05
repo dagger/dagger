@@ -466,7 +466,7 @@ func (dir *Directory) runPackedMacAction(ctx context.Context, input *macexec.Wor
 }
 
 func (dir *Directory) runPackedMacActionWithRecipe(ctx context.Context, input *macexec.WorkspaceInput, client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action, recipe *Mac) error {
-	if call := dagql.CurrentCall(ctx); call != nil {
+	if call := dagql.CurrentCall(ctx); call != nil && !macexec.PublicCallSpan(ctx).IsValid() {
 		if digest, err := call.RecipeDigest(ctx); err == nil {
 			ctx = macexec.WithCallDigest(ctx, string(digest))
 		}

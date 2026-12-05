@@ -71,7 +71,7 @@ func TestMacOutputStreamsBeforeExecutionFinishesAndCompletesWithoutDuplicates(t 
 	require.ElementsMatch(t, []string{"lease:stdout\n", "lease:stderr\n"}, before)
 	stop()
 	stdout.finish("lease:stdout\nfinal stdout\n")
-	stderr.finish("lease:stderr\nfinal stderr\n")
+	stderr.finish("action details\nlease:stderr\nfinal stderr\n")
 	require.Equal(t, "lease:stdout\nfinal stdout\n", out.String())
-	require.Equal(t, "lease:stderr\nfinal stderr\n", errOut.String())
+	require.Equal(t, "lease:stderr\naction details\nfinal stderr\n", errOut.String())
 }
