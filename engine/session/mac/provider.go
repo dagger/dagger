@@ -95,8 +95,9 @@ type preparation struct {
 }
 
 type leaseSocket struct {
-	ctx  context.Context
-	path string
+	ctx   context.Context
+	path  string
+	debug *failureTerminalLease
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
@@ -741,15 +742,29 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := advertisePrivateLease(ctx, stream, g, r); err != nil {
 		return err
 	}
+	debug, err := failureTerminalForLease(ctx, stream, g, r)
+	if err != nil {
+		return err
+	}
 	connCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
-	p.connections[g.id] = leaseSocket{ctx: connCtx, path: g.socket}
+	p.connections[g.id] = leaseSocket{ctx: connCtx, path: g.socket, debug: debug}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		delete(p.connections, g.id)
+		var terminalDone <-chan struct{}
+		if debug != nil {
+			terminalDone = debug.done
+		}
 		p.mu.Unlock()
 		cancel()
+		if terminalDone != nil {
+			select {
+			case <-terminalDone:
+			case <-time.After(5 * time.Second):
+			}
+		}
 	}()
 	ready := &LeaseResponse{Id: g.id}
 	if use == guestSecret {

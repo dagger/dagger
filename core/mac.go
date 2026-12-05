@@ -475,6 +475,14 @@ func (dir *Directory) runPackedMacActionWithRecipe(ctx context.Context, input *m
 	if err != nil {
 		return err
 	}
+	if lease.GetPrivateMachine() {
+		if engineClient, err := q.Engine(ctx); err == nil && engineClient.Interactive {
+			args := slices.Clone(engineClient.InteractiveCommand)
+			ctx = macexec.WithFailureShell(ctx, func(ctx context.Context, client mac.InteractiveClient, leaseID string, action macexec.Action, execErr error) error {
+				return macFailureShell(ctx, client, leaseID, action, execErr, args)
+			})
+		}
+	}
 	ref, err := q.SnapshotManager().New(ctx, nil, bkcache.WithDescription("Mac workspace action"))
 	if err != nil {
 		return err

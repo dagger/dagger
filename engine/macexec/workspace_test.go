@@ -186,6 +186,43 @@ sub sample_processes {
 	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
 }
 
+func TestFailedMacWorkspaceIsAvailableToDebugger(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the macOS tar implementation")
+	}
+	ctx := t.Context()
+	packed, err := PrepareWorkspace(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer packed.Close()
+	key := make([]byte, 16)
+	_, err = rand.Read(key)
+	require.NoError(t, err)
+	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
+
+	cmd := exec.CommandContext(ctx, "/usr/bin/perl", "workspace.pl", "--container-root", root, "--hold-failure", ".", "", string(actionPrivate), "all",
+		"/bin/sh", "-ec", `
+			printf 'started\n' >> attempts
+			printf 'inspect this' > failed-output
+			exit 7
+		`)
+	cmd.Dir = packed.dir
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.Equal(t, 7, exit.ExitCode())
+	attempts, err := os.ReadFile(filepath.Join(root, "attempts"))
+	require.NoError(t, err)
+	require.Equal(t, "started\n", string(attempts))
+	output, err := os.ReadFile(filepath.Join(root, "failed-output"))
+	require.NoError(t, err)
+	require.Equal(t, "inspect this", string(output))
+	marker, err := os.ReadFile(filepath.Join(packed.dir, failureMarker))
+	require.NoError(t, err)
+	require.Equal(t, "7\n", string(marker))
+	require.NoFileExists(t, filepath.Join(packed.dir, outputArchive))
+}
+
 func TestMacWorkspaceGuestPathPreflight(t *testing.T) {
 	perl, err := exec.LookPath("perl")
 	if err != nil {
