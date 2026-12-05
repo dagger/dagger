@@ -26,7 +26,7 @@ dagger api call -o out/on-air.aiff on-air --script=bulletin.txt
 afplay out/on-air.aiff
 ```
 
-The script is a Dagger `File`. The player's [sleeve](sleeve) is a Dagger `Directory`. Edit the sleeve and build again to show how Dagger can reuse the recording. To use a configured SSH pool, add its flavor before the function name, for example `dagger api call -o out/on-air.aiff --flavor=demo-pool on-air --script=bulletin.txt`.
+The script is a Dagger `File`. The player's [sleeve](sleeve) is a Dagger `Directory`. Edit the sleeve and build again to show how Dagger can reuse the recording. To run on a remote VM host, set `DAGGER_MAC_HOST` to its SSH alias.
 
 ## Build the Dagger CLI on a Mac
 

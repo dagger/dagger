@@ -8,6 +8,7 @@ tool_path=$4
 docker_host=$5
 
 workspace=$PWD
+src_root=${6:-$workspace/src}
 scratch=$(mktemp -d "$workspace/provision.XXXXXXXX")
 engine_image=
 
@@ -72,15 +73,15 @@ export _EXPERIMENTAL_DAGGER_RUNNER_HOST="$runner_host"
   fi
 
   printf '\nTest Go SDK\n'
-  cd "$workspace/src/sdk/go"
+  cd "$src_root/sdk/go"
   go test -v -p 1 -count=1 -run TestProvision ./...
 
   printf '\nTest Python SDK\n'
-  cd "$workspace/src/sdk/python"
+  cd "$src_root/sdk/python"
   uv run pytest -xm provision
 
   printf '\nTest TypeScript SDK (Node)\n'
-  cd "$workspace/src/sdk/typescript"
+  cd "$src_root/sdk/typescript"
   yarn install
   yarn test:node -g 'Automatic Provisioned CLI Binary'
 
