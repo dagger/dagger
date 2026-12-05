@@ -291,6 +291,9 @@ type DB struct {
 	agentSpans      agentSpanIndex
 	agentControl    agentcontrol.Index
 	agentControlErr error
+	// parkedSessions are the engine sessions the live CLI closed while idle
+	// (see DB.SetSessionParked).
+	parkedSessions map[string]bool
 
 	// kindSpans indexes the spans the whole-trace surfacing scans look for
 	// (see isIndexedKind), so they don't read every span on every rebuild.

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -96,7 +97,7 @@ func (sess *daggerSession) ensureArchive(traceID string) (rerr error) {
 		}
 		return nil
 	}
-	manifest, err := srv.archives.Register(traceID, sess.mainClientCallerID)
+	manifest, err := srv.archives.RegisterContinuable(traceID, sess.mainClientCallerID, sess.archiveContinuationHash())
 	if err != nil {
 		return err
 	}
@@ -107,6 +108,31 @@ func (sess *daggerSession) ensureArchive(traceID string) (rerr error) {
 	}
 	sess.archivePendingTitle = pendingArchiveTitle{}
 	return nil
+}
+
+// archiveContinuationHash is the hex SHA-256 of the archive continuation token
+// the session's main client presented, or empty when it presented none. Only
+// the main client's token counts: it is the CLI process that owns the session
+// and its trace, while nested clients are other processes. Only the hash is
+// recorded, so the token never rests on disk or reaches archive readers.
+func (sess *daggerSession) archiveContinuationHash() string {
+	sess.clientMu.RLock()
+	record := sess.clientRecords[sess.mainClientCallerID]
+	sess.clientMu.RUnlock()
+	if record == nil {
+		return ""
+	}
+	sess.scopeMu.Lock()
+	token := ""
+	if record.clientMetadata != nil {
+		token = record.clientMetadata.ArchiveContinuationToken
+	}
+	sess.scopeMu.Unlock()
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
 // pendingArchiveTitle holds a session title that arrived before the archive
@@ -494,7 +520,13 @@ func (srv *Server) serveArchiveHTTP(w http.ResponseWriter, r *http.Request, reco
 			exclude = m.TraceID
 		}
 		record.daggerSession.archiveMu.Unlock()
-		return writeArchiveJSON(w, http.StatusOK, srv.archives.List(r.URL.Query().Get("after"), exclude, limit))
+		page := srv.archives.List(r.URL.Query().Get("after"), exclude, limit)
+		for i := range page.Archives {
+			// Continuation is between the engine and the CLI that
+			// registered the archive; readers have no use for the hash.
+			page.Archives[i].ContinuationHash = ""
+		}
+		return writeArchiveJSON(w, http.StatusOK, page)
 	}
 	parts := strings.Split(path, "/")
 	if len(parts) > 2 {
@@ -531,6 +563,7 @@ func (srv *Server) serveArchiveHTTP(w http.ResponseWriter, r *http.Request, reco
 	}
 	if len(parts) == 1 {
 		m.HighWater = cut
+		m.ContinuationHash = ""
 		return writeArchiveJSON(w, http.StatusOK, m)
 	}
 	switch resource := parts[1]; resource {

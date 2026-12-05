@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
@@ -1482,6 +1483,11 @@ type interactivePromptModeOpts struct {
 	// exitedResumable, when set, is called with the session's trace ID once
 	// the prompt exits, if the session left agents behind to resume.
 	exitedResumable func(traceID string)
+	// engine, when its session can be replaced, lets the prompt close the
+	// session after idleDisconnect without use, and reconnect on the next
+	// input (see agentParker).
+	engine         *commandEngine
+	idleDisconnect time.Duration
 }
 
 func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeOpts) *shellCallHandler {
@@ -1553,6 +1559,12 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 			return err
 		}
 		defer cleanup()
+	}
+
+	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect); parker != nil {
+		handler.parker = parker
+		parker.start()
+		defer parker.stop()
 	}
 
 	// Start interactive mode
