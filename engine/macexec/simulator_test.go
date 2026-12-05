@@ -183,9 +183,9 @@ func TestBuildbarnSimulatorTelemetry(t *testing.T) {
 	defer func() { _ = p.Process.Kill(); _ = p.Wait() }()
 
 	for _, tc := range []struct {
-		measure bool
-		fail    bool
-	}{{false, false}, {true, false}, {true, true}} {
+		mode actionMode
+		fail bool
+	}{{actionBatch, false}, {actionMeasured, false}, {actionMeasured, true}, {actionPrivate, false}, {actionPrivate, true}} {
 		traceRecorder := tracetest.NewSpanRecorder()
 		traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(traceRecorder))
 		t.Cleanup(func() { require.NoError(t, traces.Shutdown(context.WithoutCancel(t.Context()))) })
@@ -202,11 +202,7 @@ func TestBuildbarnSimulatorTelemetry(t *testing.T) {
 		if tc.fail {
 			action.Args = []string{"/bin/sh", "-c", "/bin/sleep 1; exit 7"}
 		}
-		mode := actionBatch
-		if tc.measure {
-			mode = actionMeasured
-		}
-		err = execute(ctx, conn, action, "test", nil, "", input, t.TempDir(), mode)
+		err = execute(ctx, conn, action, "test", nil, "", input, t.TempDir(), tc.mode)
 		if tc.fail {
 			require.ErrorContains(t, err, "exited 7")
 		} else {
@@ -222,7 +218,7 @@ func TestBuildbarnSimulatorTelemetry(t *testing.T) {
 				got[m.Name] = points[0].Value
 			}
 		}
-		if tc.measure {
+		if tc.mode != actionBatch {
 			require.Contains(t, got, telemetryattrs.MacSimulatorCPUSampled)
 			require.Positive(t, got[telemetryattrs.MacSimulatorPeakSumRSSSampled])
 		} else {
