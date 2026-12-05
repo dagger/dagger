@@ -1,11 +1,13 @@
 package main
 
 import (
+	"net"
 	"os"
 	"runtime"
 	"testing"
 
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
+	"github.com/dagger/dagger/network"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
 )
@@ -71,4 +73,34 @@ func TestEngineNameLabel(t *testing.T) {
 		err := app.Run([]string{"buildkitd"})
 		require.NoError(t, err)
 	})
+}
+
+func TestContainerNetworkCIDR(t *testing.T) {
+	t.Parallel()
+	attached := func(addrs ...string) []network.Subnet {
+		var subnets []network.Subnet
+		for _, a := range addrs {
+			ip, ipNet, err := net.ParseCIDR(a)
+			require.NoError(t, err)
+			ipNet.IP = ip
+			subnets = append(subnets, network.Subnet{Interface: "eth0", Addr: ipNet})
+		}
+		return subnets
+	}
+	for _, tc := range []struct {
+		name     string
+		cidr     string
+		set      bool
+		attached []network.Subnet
+		want     string
+	}{
+		{"default, free", network.DefaultCIDR, false, attached("172.17.0.2/16"), network.DefaultCIDR},
+		{"default, overlapping, moves", network.DefaultCIDR, false, attached("10.87.0.3/16"), "10.88.0.0/16"},
+		{"default, every range in its block overlapping, kept", network.DefaultCIDR, false, attached("10.1.2.3/8"), network.DefaultCIDR},
+		{"set, overlapping, kept", network.DefaultCIDR, true, attached("10.87.0.3/16"), network.DefaultCIDR},
+		{"not checked", network.DefaultCIDR, false, nil, network.DefaultCIDR},
+	} {
+		got := containerNetworkCIDR(t.Context(), tc.cidr, tc.set, tc.attached)
+		require.Equal(t, tc.want, got, tc.name)
+	}
 }

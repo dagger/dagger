@@ -154,6 +154,8 @@ func newModuleOwnershipTest(t *testing.T) *moduleOwnershipTest {
 	installModuleOwnershipTestClasses(dag)
 	installTypeDefTestClasses(dag)
 	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*LLM]{Typed: &LLM{}}))
+	// A module source's .env user defaults are a Secret (SetUserDefaults).
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*Secret]{Typed: &Secret{}}))
 	return &moduleOwnershipTest{t: t, cache: cache, root: root, dag: dag, runtime: &moduleOwnershipRuntime{}}
 }
 
@@ -206,7 +208,6 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		ModuleName:         name,
 		ModuleOriginalName: name,
 		SDKImpl:            f.runtime,
-		UserDefaults:       NewEnvFile(true),
 	}
 	srcRes := newTypeDefDetachedResult(f.t, f.dag, "ownership-source-"+name, src)
 	mod := &Module{

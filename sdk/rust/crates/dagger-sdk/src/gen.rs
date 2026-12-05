@@ -15191,6 +15191,15 @@ impl ModuleSource {
         let query = self.selection.select("originalSubpath");
         query.execute(self.graphql_client.clone()).await
     }
+    /// User-defined defaults read from local .env files
+    pub fn user_defaults(&self) -> EnvFile {
+        let query = self.selection.select("userDefaults");
+        EnvFile {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// A content-hash of the module source. Module sources with the same digest will output the same generated context and convert into the same module instance.
     pub async fn digest(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("digest");
@@ -15745,15 +15754,6 @@ impl ModuleSource {
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())
-    }
-    /// User-defined defaults read from local .env files
-    pub fn user_defaults(&self) -> EnvFile {
-        let query = self.selection.select("userDefaults");
-        EnvFile {
-            proc: self.proc.clone(),
-            selection: query,
-            graphql_client: self.graphql_client.clone(),
-        }
     }
     /// The clients generated for the module.
     pub async fn config_clients(&self) -> Result<Vec<ModuleConfigClient>, DaggerError> {

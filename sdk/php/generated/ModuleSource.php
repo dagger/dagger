@@ -51,6 +51,15 @@ class ModuleSource extends Client\AbstractObject implements Client\IdAble, Node,
     }
 
     /**
+     * User-defined defaults read from local .env files
+     */
+    public function userDefaults(): EnvFile
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('userDefaults');
+        return new \Dagger\EnvFile($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * A content-hash of the module source. Module sources with the same digest will output the same generated context and convert into the same module instance.
      */
     public function digest(): string
@@ -491,15 +500,6 @@ class ModuleSource extends Client\AbstractObject implements Client\IdAble, Node,
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('toolchains');
         return (array)$this->queryLeaf($leafQueryBuilder, 'toolchains');
-    }
-
-    /**
-     * User-defined defaults read from local .env files
-     */
-    public function userDefaults(): EnvFile
-    {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('userDefaults');
-        return new \Dagger\EnvFile($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

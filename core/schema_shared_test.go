@@ -155,7 +155,7 @@ func TestModuleServerSharedAcrossClients(t *testing.T) {
 	setupCtx := f.session("module-server-session")
 	mod := f.module(setupCtx, "example", moduleOwnershipModuleOpts{})
 	dotenv := f.module(setupCtx, "dotenv", moduleOwnershipModuleOpts{})
-	dotenv.Self().Source.Value.Self().UserDefaults = NewEnvFile(true).WithVariable("UNUSED", "1")
+	require.NoError(t, dotenv.Self().Source.Value.Self().SetUserDefaults(setupCtx, NewEnvFile(true).WithVariable("UNUSED", "1")))
 
 	const clients = 8
 	load := func(mod dagql.ObjectResult[*Module], shared bool) (map[*dagql.Server]struct{}, int64) {
@@ -357,7 +357,7 @@ func TestSharedSchemaKeepsClientState(t *testing.T) {
 	// .env defaults are expanded against the building client's host when
 	// installing, so a module with any keeps a server per client.
 	dotenv := f.module(setupCtx, "dotenv", moduleOwnershipModuleOpts{})
-	dotenv.Self().Source.Value.Self().UserDefaults = NewEnvFile(true).WithVariable("UNUSED", "1")
+	require.NoError(t, dotenv.Self().Source.Value.Self().SetUserDefaults(setupCtx, NewEnvFile(true).WithVariable("UNUSED", "1")))
 	envA, envB := serve(a, dotenv), serve(b, dotenv)
 	require.NotSame(t, envA, envB, "a module with .env defaults is not shared")
 	require.Same(t, a.root, envA.Root().Unwrap(), "it is built on its client's root")

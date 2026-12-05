@@ -15,7 +15,6 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/engine"
 )
 
 const ModuleName = "daggercore"
@@ -436,7 +435,7 @@ func clientIndependentSchema(entries []modDepEntry) bool {
 			if self == nil {
 				return false
 			}
-			if source := self.GetSource(); source != nil && source.UserDefaults != nil && len(source.UserDefaults.Environ) > 0 {
+			if source := self.GetSource(); source != nil && source.UserDefaults.Self() != nil {
 				return false
 			}
 		case coreSchemaForker:
@@ -612,9 +611,6 @@ func (b *SchemaBuilder) MainMods() []Mod {
 }
 
 func (b *SchemaBuilder) Schema(ctx context.Context) (*dagql.Server, error) {
-	if err := engine.CheckSnapshotSharePreparation(ctx, "evaluate module schema"); err != nil {
-		return nil, err
-	}
 	owner := b
 	if !b.clientOwned {
 		session := currentSessionSchemaBuilderMemo(ctx)
@@ -673,9 +669,6 @@ func (b *SchemaBuilder) SchemaIntrospectionJSONFileForClient(ctx context.Context
 }
 
 func (b *SchemaBuilder) TypeDefs(ctx context.Context, dag *dagql.Server) (dagql.ObjectResultArray[*TypeDef], error) {
-	if err := engine.CheckSnapshotSharePreparation(ctx, "build module type definitions"); err != nil {
-		return nil, err
-	}
 	var typeDefs dagql.ObjectResultArray[*TypeDef]
 	for _, e := range b.entries {
 		modTypeDefs, err := e.mod.TypeDefs(ctx, dag)

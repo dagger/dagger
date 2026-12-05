@@ -27,8 +27,9 @@ func TestSchemaASTCacheScopes(t *testing.T) {
 	b := memo.Get(NewSchemaBuilder(&Query{}, []Mod{NewUserMod(module)}))
 	require.NotSame(t, a, b)
 
-	// An environment expansion may produce different defaults for different
-	// callers even when they use the same operational module result.
-	module.Self().GetSource().UserDefaults = NewEnvFile(true).WithVariable("LABEL", "${HOST_LABEL}")
+	// .env defaults are expanded against the building client's host when
+	// installing, so they may differ between callers of the same operational
+	// module result.
+	require.NoError(t, module.Self().GetSource().SetUserDefaults(ctx, NewEnvFile(true).WithVariable("LABEL", "from-env-file")))
 	require.Nil(t, schemaASTCache(mods))
 }

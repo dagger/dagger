@@ -37,11 +37,33 @@ type transferTestEngine struct {
 	dag   *dagql.Server
 	srv   *transferTestServer
 	base  context.Context
+	store *testutil.Store
 }
 
 func newTransferTestEngine(t *testing.T, salt []byte) *transferTestEngine {
 	t.Helper()
-	store := testutil.NewStore(t)
+	return newTransferTestEngineWith(t, salt)
+}
+
+// newTransferTestEngineWith is newTransferTestEngine with its cache made with
+// opts.
+func newTransferTestEngineWith(t *testing.T, salt []byte, opts ...dagql.CacheOption) *transferTestEngine {
+	t.Helper()
+	return newTransferTestEngineAt(t, salt, "", opts...)
+}
+
+// newTransferTestEngineAt is newTransferTestEngineWith with its cache saved
+// at dbPath when it closes, as an engine's is; "" keeps it in memory only.
+func newTransferTestEngineAt(t *testing.T, salt []byte, dbPath string, opts ...dagql.CacheOption) *transferTestEngine {
+	t.Helper()
+	return newTransferTestEngineOn(t, salt, dbPath, testutil.NewStore(t), opts...)
+}
+
+// newTransferTestEngineOn is newTransferTestEngineAt on the snapshot store
+// store, as an engine restarted on its state directory is: its cache reads
+// back what one closed at dbPath saved, and its store what it held.
+func newTransferTestEngineOn(t *testing.T, salt []byte, dbPath string, store *testutil.Store, opts ...dagql.CacheOption) *transferTestEngine {
+	t.Helper()
 	main := &engine.ClientMetadata{ClientID: "main-client", SessionID: "main-session"}
 	srv := &transferTestServer{
 		llmAuthSchemaServer: &llmAuthSchemaServer{
@@ -53,7 +75,7 @@ func newTransferTestEngine(t *testing.T, salt []byte) *transferTestEngine {
 		salt:    salt,
 	}
 	ctx := engine.ContextWithClientMetadata(t.Context(), main)
-	cache, err := dagql.NewCache(ctx, "", store.Manager, nil)
+	cache, err := dagql.NewCache(ctx, dbPath, store.Manager, nil, opts...)
 	require.NoError(t, err)
 	ctx = dagql.ContextWithCache(ctx, cache)
 	root := core.NewRoot(srv)
@@ -64,7 +86,7 @@ func newTransferTestEngine(t *testing.T, salt []byte) *transferTestEngine {
 	dag, err := base.Fork(ctx, root, "")
 	require.NoError(t, err)
 	srv.dag = dag
-	return &transferTestEngine{cache: cache, dag: dag, srv: srv, base: ctx}
+	return &transferTestEngine{cache: cache, dag: dag, srv: srv, base: ctx, store: store}
 }
 
 // session returns a new client and session of the engine, whose secrets
