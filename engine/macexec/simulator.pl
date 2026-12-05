@@ -94,6 +94,14 @@ sub update {
     $s->{samples}++ if $found;
 }
 
+sub write_usage {
+    my ($s, $dest) = @_;
+    if ($s->{samples} && open(my $out, ">", $dest)) {
+        print {$out} join(" ", "$s->{cpu}", "$s->{peak_rss}", "$s->{samples}"), "\n";
+        close $out;
+    }
+}
+
 sub wait_command {
     my ($s, $pid, $dest) = @_;
     my $status;
@@ -104,10 +112,7 @@ sub wait_command {
         last if $result != 0;
         sleep 0.25;
     }
-    if ($s->{samples} && open(my $out, ">", $dest)) {
-        print {$out} join(" ", "$s->{cpu}", "$s->{peak_rss}", "$s->{samples}"), "\n";
-        close $out;
-    }
+    write_usage($s, $dest);
     return $status;
 }
 

@@ -172,7 +172,9 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	mode := actionBatch
 	switch {
-	case shared || lease.GetPrivateMachine():
+	case lease.GetPrivateMachine():
+		mode = actionPrivate
+	case shared:
 		mode = actionShared
 	case lease.Exclusive:
 		mode = actionMeasured
@@ -260,6 +262,7 @@ const (
 	actionBatch    actionMode = "0"
 	actionMeasured actionMode = "1"
 	actionShared   actionMode = "shared"
+	actionPrivate  actionMode = "private"
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
@@ -281,7 +284,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if timeout == 0 {
 		timeout = DefaultTimeoutSeconds
 	}
-	measureSimulator := mode == actionMeasured
+	measureSimulator := mode == actionMeasured || mode == actionPrivate
 	if measureSimulator {
 		a.SkipCache = true
 	}
