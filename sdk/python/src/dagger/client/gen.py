@@ -14496,7 +14496,8 @@ class MacContainer(Type):
     working directory.  Operations that change the container return a new
     value. A MacContainer provides no security boundary or OCI image
     system. Inside the guest, it provides less isolation and fewer
-    namespace controls than a Linux container. """
+    namespace controls than a Linux container.
+    """
 
     def desktop(self) -> "Service":
         """Expose the Mac desktop as a VNC service on TCP port 5900."""
