@@ -1,0 +1,14 @@
+type MyBuild {
+  """Build the Dagger CLI from a branch, tag, or commit on an Apple silicon Mac."""
+  pub build(ref: String! = "main", goVersion: String! = "1.27.4"): File! {
+    let source = Dagger.git("https://github.com/dagger/dagger").ref(ref)
+    let go = Dagger.http("https://dl.google.com/go/go" + goVersion + ".darwin-arm64.tar.gz")
+
+    Dagger.mac(arch: "arm64")
+      .withFile("go.tar.gz", go)
+      .withDirectory("src", source.tree(discardGitDir: true))
+      .withFile("build.sh", Dagger.currentModule.source.file("build.sh"))
+      .withExec(["/bin/sh", "build.sh", source.commitSha], discardMachineChanges: true, timeoutSeconds: 3600)
+      .file("dagger")
+  }
+}
