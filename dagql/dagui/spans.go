@@ -971,52 +971,99 @@ func (span *Span) updateRollUpAncestors() {
 // doesn't go past stop (which is visited) when it's set: rollUpAncestors
 // then reports whether it reached stop.
 func (span *Span) rollUpAncestors(stop *Span, visit func(*Span)) (reachedStop bool) {
-	// Use a map to track which ancestors we've already visited to avoid
-	// redundant work
-	updated := make(map[*Span]bool)
-
-	// Use a queue to iteratively process ancestors instead of recursion
-	var queue []*Span
-
-	// Add immediate parents to queue
-	if span.ParentSpan != nil {
-		queue = append(queue, span.ParentSpan)
-	}
-
-	// Add causal parents to queue
-	span.attributedCausesUntil(stop, func(causal *Span, _ bool) bool {
-		queue = append(queue, causal)
-		return true
-	})
-
-	// Process ancestors iteratively
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-
-		// Skip if already updated
-		if updated[current] {
+	w := span.db.takeRollUpWalk()
+	defer span.db.putRollUpWalk(w)
+	w.stop = stop
+	w.enqueue(span)
+	for head := 0; head < len(w.queue); head++ {
+		current := w.queue[head]
+		if _, ok := w.visited[current]; ok {
 			continue
 		}
-		updated[current] = true
+		w.visited[current] = struct{}{}
 		visit(current)
 		if current == stop {
 			reachedStop = true
 			continue
 		}
-
-		// Add this ancestor's parents to queue
-		if current.ParentSpan != nil {
-			queue = append(queue, current.ParentSpan)
-		}
-
-		// Add this ancestor's causal parents to queue
-		current.attributedCausesUntil(stop, func(causal *Span, _ bool) bool {
-			queue = append(queue, causal)
-			return true
-		})
+		w.enqueue(current)
 	}
 	return reachedStop
+}
+
+// rollUpWalk is the scratch of a rollUpAncestors walk, which a DB keeps
+// for the next.
+type rollUpWalk struct {
+	stop    *Span
+	visited map[*Span]struct{}
+	// lazy holds the lazy evaluations passed through
+	lazy  map[*Span]struct{}
+	queue []*Span
+}
+
+// rollUpWalkKeep bounds the visited spans of a walk whose scratch a DB
+// keeps: clearing a map costs its capacity, not its length.
+const rollUpWalkKeep = 4096
+
+func (db *DB) takeRollUpWalk() *rollUpWalk {
+	if db != nil {
+		if n := len(db.rollUpWalks); n > 0 {
+			w := db.rollUpWalks[n-1]
+			db.rollUpWalks = db.rollUpWalks[:n-1]
+			return w
+		}
+	}
+	return &rollUpWalk{visited: map[*Span]struct{}{}}
+}
+
+func (db *DB) putRollUpWalk(w *rollUpWalk) {
+	if db == nil || len(w.visited) > rollUpWalkKeep || len(w.lazy) > rollUpWalkKeep {
+		return
+	}
+	clear(w.visited)
+	clear(w.lazy)
+	clear(w.queue)
+	w.queue = w.queue[:0]
+	w.stop = nil
+	db.rollUpWalks = append(db.rollUpWalks, w)
+}
+
+// enqueue queues the spans s's roll-up counts reach directly: its parent,
+// and its causes, through lazy evaluations as attributedCausesUntil goes,
+// but no further: each cause queues its own in turn. (Following every path
+// of causes from each span, as attributedCausesUntil does, visits the same
+// spans, as many times as there are paths to them.)
+func (w *rollUpWalk) enqueue(s *Span) {
+	if s.ParentSpan != nil {
+		w.queue = append(w.queue, s.ParentSpan)
+	}
+	eachRollUpCause(s, w.stop, &w.lazy, func(cause *Span) {
+		w.queue = append(w.queue, cause)
+	})
+}
+
+// eachRollUpCause calls f with each cause of s its roll-up counts reach,
+// passing through lazy evaluations (but not stop) to their causes, as
+// attributedCausesUntil does. lazy notes the lazy evaluations passed
+// through, so each is passed through once.
+func eachRollUpCause(s, stop *Span, lazy *map[*Span]struct{}, f func(*Span)) {
+	for _, cause := range s.causesViaLinks.Spans() {
+		if !cause.isLazyEvaluation() {
+			f(cause)
+			continue
+		}
+		if cause == stop {
+			continue
+		}
+		if *lazy == nil {
+			*lazy = map[*Span]struct{}{}
+		}
+		if _, ok := (*lazy)[cause]; ok {
+			continue
+		}
+		(*lazy)[cause] = struct{}{}
+		eachRollUpCause(cause, stop, lazy, f)
+	}
 }
 
 // recreditLateParent credits the spans that became span's ancestors when it
@@ -1074,10 +1121,10 @@ func (span *Span) recreditLateParent() {
 
 // creditLateSubtree credits the spans of gained not in reached with span
 // and what's counted on it, noting them in credited.
-func (span *Span) creditLateSubtree(gained []*Span, reached, credited map[*Span]bool) {
+func (span *Span) creditLateSubtree(gained []*Span, reached *lateReachSet, credited []bool) {
 	cat := span.lastRollUpCategory
-	for _, ancestor := range gained {
-		if reached[ancestor] {
+	for k, ancestor := range gained {
+		if reached.has(k) {
 			continue
 		}
 		if ancestor.rollUpState == nil {
@@ -1090,8 +1137,165 @@ func (span *Span) creditLateSubtree(gained []*Span, reached, credited map[*Span]
 			addRollUp(ancestor.rollUpState, *span.rollUpState, 1)
 		}
 		span.db.fold.creditLateBeneath(ancestor, span)
-		credited[ancestor] = true
+		credited[k] = true
 	}
+}
+
+// lateReach finds, for the spans beneath one that joined its ancestors late
+// (stop), which of the ancestors it gained (gained) their counts reach some
+// other way than through it, and whether they reach it at all: what
+// rollUpAncestors(stop) visits of gained, and whether it reaches stop.
+// It remembers the answer for every span it walks, so the ancestry the
+// spans beneath stop share is walked once, not once per span beneath.
+type lateReach struct {
+	stop *Span
+	// index is the position of each span in gained.
+	index map[*Span]int
+	words int
+	memo  map[*Span]*lateReachSet
+	// failed is set once a walk met a cycle, or an ancestry too deep for
+	// the recursion: memo can't be trusted, and reach walks instead.
+	failed bool
+}
+
+// lateReachSet is what a span's counts reach: the spans of gained (a bit
+// for each, by index) and stop.
+type lateReachSet struct {
+	bits []uint64
+	// shared marks bits as another set's, to copy before changing.
+	shared bool
+	stop   bool
+	// walking marks a set still being found: meeting it again is a cycle.
+	walking bool
+}
+
+// lateReachMaxDepth bounds lateReach's recursion: past it, it walks.
+const lateReachMaxDepth = 20_000
+
+func newLateReach(stop *Span, gained []*Span) *lateReach {
+	lr := &lateReach{
+		stop:  stop,
+		index: make(map[*Span]int, len(gained)),
+		words: (len(gained) + 63) / 64,
+		memo:  map[*Span]*lateReachSet{},
+	}
+	for k, s := range gained {
+		lr.index[s] = k
+	}
+	return lr
+}
+
+// reach returns what s's counts reach, and whether they reach stop.
+func (lr *lateReach) reach(s *Span) (*lateReachSet, bool) {
+	if !lr.failed {
+		r := lr.of(s, 0)
+		if !lr.failed {
+			return r, r.stop
+		}
+	}
+	r := &lateReachSet{}
+	r.stop = s.rollUpAncestors(lr.stop, func(a *Span) {
+		if k, ok := lr.index[a]; ok {
+			r.set(k, lr.words)
+		}
+	})
+	return r, r.stop
+}
+
+func (lr *lateReach) of(s *Span, depth int) *lateReachSet {
+	if r, ok := lr.memo[s]; ok {
+		if r.walking {
+			lr.failed = true
+		}
+		return r
+	}
+	if depth > lateReachMaxDepth {
+		lr.failed = true
+		return &lateReachSet{}
+	}
+	if s.causesViaLinks.Len() == 0 && s.ParentSpan != nil && s.ParentSpan != lr.stop {
+		if _, ok := lr.index[s.ParentSpan]; !ok {
+			// it reaches what its parent does, and its parent, which
+			// isn't to be told apart
+			r := lr.of(s.ParentSpan, depth+1)
+			lr.memo[s] = r
+			return r
+		}
+	}
+	r := &lateReachSet{walking: true}
+	lr.memo[s] = r
+	add := func(up *Span) {
+		if lr.failed {
+			return
+		}
+		if up == lr.stop {
+			r.stop = true
+			return
+		}
+		if k, ok := lr.index[up]; ok {
+			r.set(k, lr.words)
+		}
+		r.union(lr.of(up, depth+1), lr.words)
+	}
+	if s.ParentSpan != nil {
+		add(s.ParentSpan)
+	}
+	if s.causesViaLinks.Len() > 0 {
+		var lazy map[*Span]struct{}
+		eachRollUpCause(s, lr.stop, &lazy, add)
+	}
+	r.walking = false
+	return r
+}
+
+func (r *lateReachSet) has(k int) bool {
+	return r != nil && k/64 < len(r.bits) && r.bits[k/64]&(1<<(k%64)) != 0
+}
+
+func (r *lateReachSet) set(k, words int) {
+	if r.has(k) {
+		return
+	}
+	r.own(words)
+	r.bits[k/64] |= 1 << (k % 64)
+}
+
+func (r *lateReachSet) union(o *lateReachSet, words int) {
+	r.stop = r.stop || o.stop
+	if len(o.bits) == 0 {
+		return
+	}
+	if r.bits == nil {
+		r.bits, r.shared = o.bits, true
+		return
+	}
+	if &r.bits[0] == &o.bits[0] {
+		return
+	}
+	subset := true
+	for i, w := range o.bits {
+		if w&^r.bits[i] != 0 {
+			subset = false
+			break
+		}
+	}
+	if subset {
+		return
+	}
+	r.own(words)
+	for i, w := range o.bits {
+		r.bits[i] |= w
+	}
+}
+
+// own makes r's bits its own to change.
+func (r *lateReachSet) own(words int) {
+	if r.bits != nil && !r.shared {
+		return
+	}
+	bits := make([]uint64, words)
+	copy(bits, r.bits)
+	r.bits, r.shared = bits, false
 }
 
 // recreditLateRollUps credits span's ancestors, causal ones included, with
@@ -1126,42 +1330,35 @@ func (span *Span) recreditLateRollUps() {
 		}
 		return
 	}
-	credited := map[*Span]bool{}
+	credited := make([]bool, len(gained))
 	// A folding DB counts the folded spans a retained span owns on the
 	// spans it reaches, like one more span beneath it (see foldAgg): they
 	// reach the new ancestors too.
 	if own := db.fold.ownCounts(span); !own.isZero() {
-		for _, ancestor := range gained {
+		for k, ancestor := range gained {
 			db.fold.creditLate(ancestor, own)
-			credited[ancestor] = true
+			credited[k] = true
 		}
 	}
 	seen := map[*Span]bool{span: true}
-	// other holds, for each span walked, the spans its counts reach some
-	// other way than through span: those of a span without causes are its
-	// parent's, so only spans with causes (and effects, whose parent is
-	// elsewhere) walk up for them
-	other := map[*Span]map[*Span]bool{span: nil}
+	// reach finds, for each span walked, the spans of gained its counts
+	// reach some other way than through span
+	reach := newLateReach(span, gained)
 	queue := slices.Clone(span.ChildSpans.Spans())
-	for len(queue) > 0 {
-		beneath := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		beneath := queue[head]
 		if seen[beneath] {
 			continue
 		}
 		seen[beneath] = true
 		cat := beneath.lastRollUpCategory
-		reached, ok := other[beneath.ParentSpan]
-		if !ok || beneath.ParentSpan == nil || beneath.causesViaLinks.Len() > 0 {
-			reached = map[*Span]bool{}
-			if !beneath.rollUpAncestors(span, func(s *Span) { reached[s] = true }) {
-				// joined beneath span some other way (e.g. a link that
-				// isn't causal for roll-ups)
-				queue = append(queue, beneath.ChildSpans.Spans()...)
-				continue
-			}
+		reached, ok := reach.reach(beneath)
+		if !ok {
+			// joined beneath span some other way (e.g. a link that
+			// isn't causal for roll-ups)
+			queue = append(queue, beneath.ChildSpans.Spans()...)
+			continue
 		}
-		other[beneath] = reached
 		if !beneath.causalBeneath {
 			// nor has anything beneath it causes: it and what's counted
 			// on it reach the same, in one step
@@ -1174,8 +1371,8 @@ func (span *Span) recreditLateRollUps() {
 			// not counted anywhere yet: it will be, through the new parent
 			continue
 		}
-		for _, ancestor := range gained {
-			if reached[ancestor] {
+		for k, ancestor := range gained {
+			if reached.has(k) {
 				// counted already, through another way up
 				continue
 			}
@@ -1188,11 +1385,11 @@ func (span *Span) recreditLateRollUps() {
 			if !own.isZero() {
 				db.fold.creditLate(ancestor, own)
 			}
-			credited[ancestor] = true
+			credited[k] = true
 		}
 	}
-	for _, ancestor := range gained {
-		if credited[ancestor] {
+	for k, ancestor := range gained {
+		if credited[k] {
 			db.update(ancestor)
 		}
 	}
