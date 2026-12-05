@@ -28,4 +28,5 @@ case "$1" in
     yarn test:node -g 'Automatic Provisioned CLI Binary'
     yarn test:bun -g 'Automatic Provisioned CLI Binary'
     ;;
-esac
+esac >&2
+printf '%s SDK provisioning passed on %s\n' "$1" "$(uname -m)"

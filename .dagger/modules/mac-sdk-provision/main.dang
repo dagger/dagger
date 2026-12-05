@@ -11,7 +11,7 @@ type MacSdkProvision {
     arch: String! = "arm64",
     """Base64-encoded Docker context for a disposable daemon reachable from the guest."""
     dockerContext: Secret,
-  ): Void {
+  ): String! {
     if (!["go", "python", "typescript"].contains(sdk)) { raise "Use go, python, or typescript." }
     if (!["amd64", "arm64"].contains(arch)) { raise "Use amd64 or arm64." }
 
@@ -34,7 +34,6 @@ type MacSdkProvision {
       guest = guest.withSecretVariable("PROVISION_DOCKER_CONTEXT", dockerContext)
     }
     guest.withExec(["/bin/bash", "test.sh", sdk],
-      noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).sync
-    null
+      noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).stdout
   }
 }
