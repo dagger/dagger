@@ -59,21 +59,12 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
+     * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
      */
-    public function asMacs(): array
+    public function asMacContainers(): array
     {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('asMacs');
-        return (array)$this->queryLeaf($leafQueryBuilder, 'asMacs');
-    }
-
-    /**
-     * Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
-     */
-    public function asMacTenants(): array
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('asMacTenants');
-        return (array)$this->queryLeaf($leafQueryBuilder, 'asMacTenants');
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('asMacContainers');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'asMacContainers');
     }
 
     /**

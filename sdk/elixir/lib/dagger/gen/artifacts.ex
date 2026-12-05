@@ -108,45 +108,22 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  Evaluate the selected artifacts as Mac tenants. Fail if any artifact has a different type or its module failed to load.
+  Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
   """
-  @spec as_mac_tenants(t()) :: {:ok, [Dagger.MacTenant.t()]} | {:error, term()}
-  def as_mac_tenants(%__MODULE__{} = artifacts) do
+  @spec as_mac_containers(t()) :: {:ok, [Dagger.MacContainer.t()]} | {:error, term()}
+  def as_mac_containers(%__MODULE__{} = artifacts) do
     query_builder =
-      artifacts.query_builder |> QB.select("asMacTenants") |> QB.select("id")
+      artifacts.query_builder |> QB.select("asMacContainers") |> QB.select("id")
 
     with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
       {:ok,
        for %{"id" => id} <- items do
-         %Dagger.MacTenant{
+         %Dagger.MacContainer{
            query_builder:
              QB.query()
              |> QB.select("node")
              |> QB.put_arg("id", id)
-             |> QB.inline_fragment("MacTenant"),
-           client: artifacts.client
-         }
-       end}
-    end
-  end
-
-  @doc """
-  Evaluate the selected artifacts as Macs. Fail if any artifact has a different type or its module failed to load.
-  """
-  @spec as_macs(t()) :: {:ok, [Dagger.Mac.t()]} | {:error, term()}
-  def as_macs(%__MODULE__{} = artifacts) do
-    query_builder =
-      artifacts.query_builder |> QB.select("asMacs") |> QB.select("id")
-
-    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
-      {:ok,
-       for %{"id" => id} <- items do
-         %Dagger.Mac{
-           query_builder:
-             QB.query()
-             |> QB.select("node")
-             |> QB.put_arg("id", id)
-             |> QB.inline_fragment("Mac"),
+             |> QB.inline_fragment("MacContainer"),
            client: artifacts.client
          }
        end}

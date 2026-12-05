@@ -9,12 +9,12 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A native macOS workspace with declared inputs and outputs.
+ * A native macOS container with its own machine state and working directory.
  */
-class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
+class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
 {
     /**
-     * A unique identifier for this MacTenant.
+     * A unique identifier for this MacContainer.
      */
     public function id(): Id
     {
@@ -23,96 +23,113 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Copy a Dagger directory into the workspace.
+     * Copy a directory to a path on the Mac.
      */
-    public function withDirectory(string $path, Directory $directory): MacTenant
+    public function withDirectory(string $path, Directory $directory): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withDirectory');
         $innerQueryBuilder->setArgument('path', $path);
         $innerQueryBuilder->setArgument('directory', $directory);
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Copy a Dagger file into the workspace.
+     * Copy a file to a path on the Mac.
      */
-    public function withFile(string $path, File $file): MacTenant
+    public function withFile(string $path, File $file): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withFile');
         $innerQueryBuilder->setArgument('path', $path);
         $innerQueryBuilder->setArgument('file', $file);
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Set the workspace directory for subsequent operations.
+     * Set the working directory for later operations. The initial working directory is the container root.
      */
-    public function withWorkdir(string $path): MacTenant
+    public function withWorkdir(string $path): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withWorkdir');
         $innerQueryBuilder->setArgument('path', $path);
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Set an environment variable for subsequent actions.
+     * Set an environment variable for later commands.
      */
-    public function withEnvVariable(string $name, string $value): MacTenant
+    public function withEnvVariable(string $name, string $value): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withEnvVariable');
         $innerQueryBuilder->setArgument('name', $name);
         $innerQueryBuilder->setArgument('value', $value);
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Supply a secret to subsequent actions through the leased Mac.
+     * Supply a secret variable to later commands.
      */
-    public function withSecretVariable(string $name, Secret $secret): MacTenant
+    public function withSecretVariable(string $name, Secret $secret): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withSecretVariable');
         $innerQueryBuilder->setArgument('name', $name);
         $innerQueryBuilder->setArgument('secret', $secret);
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.
+     * Run a command on a Mac. Keep container and machine changes unless requested otherwise.
      */
     public function withExec(
         array $args,
-        ?array $outputPaths = [],
         ?bool $noCache = false,
         ?int $timeoutSeconds = 0,
-    ): MacTenant {
+        ?bool $asRoot = false,
+        ?bool $discardMachineChanges = false,
+        ?bool $discardContainerChanges = false,
+    ): MacContainer {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
-        if (null !== $outputPaths) {
-        $innerQueryBuilder->setArgument('outputPaths', $outputPaths);
-        }
         if (null !== $noCache) {
         $innerQueryBuilder->setArgument('noCache', $noCache);
         }
         if (null !== $timeoutSeconds) {
         $innerQueryBuilder->setArgument('timeoutSeconds', $timeoutSeconds);
         }
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        if (null !== $asRoot) {
+        $innerQueryBuilder->setArgument('asRoot', $asRoot);
+        }
+        if (null !== $discardMachineChanges) {
+        $innerQueryBuilder->setArgument('discardMachineChanges', $discardMachineChanges);
+        }
+        if (null !== $discardContainerChanges) {
+        $innerQueryBuilder->setArgument('discardContainerChanges', $discardContainerChanges);
+        }
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.
+     * Evaluate pending commands and return this Mac container.
      */
-    public function terminal(?array $cmd = []): MacTenant
+    public function sync(): MacContainer
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('sync');
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+     */
+    public function terminal(?array $cmd = []): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('terminal');
         if (null !== $cmd) {
         $innerQueryBuilder->setArgument('cmd', $cmd);
         }
-        return new \Dagger\MacTenant($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
-     * Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900.
+     * Expose the Mac desktop as a VNC service on TCP port 5900.
      */
     public function desktop(): Service
     {
@@ -121,7 +138,7 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return a Dagger directory from the workspace.
+     * Return a directory from a path on the Mac.
      */
     public function directory(string $path): Directory
     {
@@ -131,7 +148,7 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return a Dagger file from the workspace.
+     * Return a file from a path on the Mac.
      */
     public function file(string $path): File
     {
@@ -141,7 +158,7 @@ class MacTenant extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return standard output from the last action.
+     * Return standard output from the last command.
      */
     public function stdout(): string
     {
