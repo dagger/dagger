@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -127,11 +128,38 @@ func TestFullMacWorkspaceCapture(t *testing.T) {
 	require.NoError(t, err)
 	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
 	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
-	cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", "shared", "all",
-		"/bin/sh", "-ec", "rm removed; printf changed > retained; touch new .hidden ../machine-file")
+	// Use the actual sampler accounting with a deterministic process fixture.
+	samples := append(slices.Clone(simulatorScript), []byte(`
+package DaggerMacSimulator;
+no warnings 'redefine';
+my $cpu = 0;
+sub sample_processes {
+	$cpu += 1000;
+	return { 12345678 => { identity => "simulator", service => 1, parent => 0, rss => 4096, cpu => $cpu } };
+}
+1;
+`)...)
+	require.NoError(t, os.WriteFile(filepath.Join(packed.dir, "simulator.pl"), samples, 0600))
+	marker := filepath.Join(t.TempDir(), "background-process-ran")
+	cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", string(actionPrivate), "all",
+		"/bin/sh", "-ec", `
+			(/bin/sleep 1; /usr/bin/touch "$1") </dev/null >/dev/null 2>&1 &
+			rm removed; printf changed > retained; touch new .hidden ../machine-file
+		`, "private-test", marker)
 	cmd.Dir = packed.dir
 	log, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", log)
+	usageFile, err := os.ReadFile(filepath.Join(packed.dir, simulatorUsageFile))
+	require.NoError(t, err)
+	usage := parseSimulatorUsage(string(usageFile))
+	require.NotNil(t, usage)
+	require.Positive(t, usage.cpuUS)
+	require.EqualValues(t, 4096, usage.peakRSS)
+	require.Never(t, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}, 1100*time.Millisecond, 100*time.Millisecond)
+
 	_, err = os.Lstat(root)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))

@@ -5,7 +5,7 @@ use Errno qw(EEXIST EINTR ENOENT ENOTEMPTY);
 use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use File::Path qw(remove_tree);
 use POSIX qw(WNOHANG _exit setpgid);
-use Time::HiRes qw(sleep);
+use Time::HiRes qw(sleep time);
 
 # Reserve each input name on the actual guest filesystem. Exclusive creation
 # detects aliases from its case and Unicode rules before tar could overwrite
@@ -57,7 +57,7 @@ sub shared_group_is_live {
 }
 
 sub run_shared_command {
-    my @args = @_;
+    my ($sampler, $sample_dest, @args) = @_;
     my $launcher = $$;
     pipe(my $status_pipe, my $result) or die "Create Mac action status pipe: $!\n";
     my $leader = fork();
@@ -72,15 +72,20 @@ sub run_shared_command {
             exec_command(@args);
         }
         $SIG{PIPE} = 'IGNORE';
+        my $sample_at = 0;
         while (getppid() == $launcher) {
             if ($command) {
                 my $ready = waitpid($command, WNOHANG);
+                my $status = $?;
+                last if $ready == -1 && $! != EINTR;
+                if ($sampler && ($ready == $command || time() >= $sample_at)) {
+                    DaggerMacSimulator::update($sampler, DaggerMacSimulator::sample_processes(), $command);
+                    $sample_at = time() + 0.25;
+                }
                 if ($ready == $command) {
-                    my $status = $?;
+                    DaggerMacSimulator::write_usage($sampler, $sample_dest) if $sampler;
                     last if !(print {$result} "$status\n") || !close $result;
                     $command = 0;
-                } elsif ($ready == -1 && $! != EINTR) {
-                    last;
                 }
             }
             sleep 0.02;
@@ -137,10 +142,10 @@ sub remove_container_workspace {
     rmdir $container_dir or $! == ENOTEMPTY || $! == EEXIST || $! == ENOENT
         or die "Remove empty Mac container parent: $!\n";
 }
-sub publish_workspace_archive {
-    my $archive = "$control/outputs.tar";
+sub publish_control_file {
+    my ($file) = @_;
     if ($> == 0) {
-        defined $worker_uid && chown($worker_uid, $worker_gid, $archive) == 1 or die "Set Mac archive owner: $!\n";
+        defined $worker_uid && chown($worker_uid, $worker_gid, $file) == 1 or die "Set Mac action output owner: $!\n";
     }
 }
 
@@ -180,17 +185,18 @@ for my $output (@outputs) {
     directory_path($working, $1, 1) if $output =~ m{^(.+)/[^/]+$}s;
 }
 
+my $sample_dest = "$control/simulator-usage";
+my $sampler;
+if ($mode eq "1" || $mode eq "private") {
+    require "$control/simulator.pl";
+    my $baseline = DaggerMacSimulator::sample_processes();
+    $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
+}
 my $status;
-if ($mode eq "shared") {
-    $status = run_shared_command($secret_file, @ARGV);
+if ($mode eq "shared" || $mode eq "private") {
+    $status = run_shared_command($sampler, $sample_dest, $secret_file, @ARGV);
 } else {
     # The watcher kills the command group if Buildbarn kills this launcher.
-    my $sampler;
-    if ($mode eq "1") {
-        require "$control/simulator.pl";
-        my $baseline = DaggerMacSimulator::sample_processes();
-        $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
-    }
     my $launcher = $$;
     my $pid = fork();
     defined $pid or die "Start Mac command: $!\n";
@@ -214,7 +220,7 @@ if ($mode eq "shared") {
         _exit(0);
     }
     if ($sampler) {
-        $status = DaggerMacSimulator::wait_command($sampler, $pid, "$control/simulator-usage");
+        $status = DaggerMacSimulator::wait_command($sampler, $pid, $sample_dest);
     } else {
         waitpid($pid, 0);
         $status = $?;
@@ -222,12 +228,13 @@ if ($mode eq "shared") {
     kill 'KILL', $watcher;
     waitpid($watcher, 0);
 }
+publish_control_file($sample_dest) if $sampler && -f $sample_dest;
 exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status != 0;
 if ($full_workspace) {
     lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
     system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, ".") == 0
         or die "Capture Mac workspace: $?\n";
-    publish_workspace_archive();
+    publish_control_file("$control/outputs.tar");
     remove_container_workspace();
     exit 0;
 }
