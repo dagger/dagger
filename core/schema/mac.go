@@ -2,8 +2,6 @@ package schema
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,171 +12,159 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine/macexec"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/session/mac"
 )
 
 type macSchema struct{}
 
 const macAPIViewVersion = "v1.0.0-beta.32"
+const macMachineInternalView = dagql.ExactView("internal-mac-machine")
 
 func (s macSchema) Install(srv *dagql.Server) {
 	view := AfterVersion(macAPIViewVersion)
-	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(view))
-	srv.InstallObject(dagql.NewClass[*core.MacTenant](srv).View(view))
+	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(macMachineInternalView))
+	srv.InstallObject(dagql.NewClass[*core.MacContainer](srv).View(view))
 	dagql.Fields[*core.Query]{
 		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider"),
 		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput),
-		dagql.FuncWithDynamicInputs("mac", s.machine, s.observeMachine).View(view).WithInput(dagql.PerClientInput).Doc("Describe a Mac. Acquire capacity when a tenant action is evaluated."),
+		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput),
+		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
+			Doc("Create a Mac container. Acquire a Mac when an action is evaluated."),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
-		dagql.Func("withDirectory", s.machineWithDirectory).Doc("Copy a Dagger directory into the guest filesystem. Relative paths start in the login user's home directory."),
-		dagql.Func("withFile", s.machineWithFile).Doc("Copy a Dagger file into the guest filesystem. Relative paths start in the login user's home directory."),
-		dagql.FuncWithDynamicInputs("withSystemExec", s.systemExec, observePrivateMac[*core.Mac]).Doc("Prepare a new machine state with an SSH command.").
-			Args(
-				dagql.Arg("args"),
-				dagql.Arg("asRoot"),
-				dagql.Arg("cacheKey").Doc("Identify pinned external inputs for reusing the prepared state across sessions. An empty key keeps it local to the session."),
-			),
-		dagql.NodeFuncWithDynamicInputs("tenant", s.tenant, s.observeTenant).WithInput(dagql.PerCallWhen("exclusive", dagql.PerClientInput)).
-			Doc("Create an empty workspace on this machine state. An exclusive tenant keeps its machine until the session ends.").
-			Args(dagql.Arg("exclusive").Doc("Keep one Mac for this tenant's actions, terminal, and desktop.")),
-		dagql.NodeFuncWithDynamicInputs("desktop", macDesktop, observePrivateMac[*core.Mac]).WithInput(dagql.PerClientInput).Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
-		dagql.NodeFunc("terminal", s.machineTerminal).
-			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
-			Doc("Open a native terminal on a temporary Mac. Return this Mac when the terminal exits.").
-			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
+		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView),
 	}.Install(srv)
-	dagql.Fields[*core.MacTenant]{
-		dagql.Func("withDirectory", s.withDirectory).Doc("Copy a Dagger directory into the workspace."),
-		dagql.Func("withFile", s.withFile).Doc("Copy a Dagger file into the workspace."),
-		dagql.Func("withWorkdir", s.workdir).Doc("Set the workspace directory for subsequent operations."),
-		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for subsequent actions."),
-		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacTenant]).Doc("Supply a secret to subsequent actions through the leased Mac."),
+	dagql.Fields[*core.MacContainer]{
+		dagql.Func("withDirectory", s.withDirectory).Doc("Copy a directory to a path on the Mac."),
+		dagql.Func("withFile", s.withFile).Doc("Copy a file to a path on the Mac."),
+		dagql.Func("withWorkdir", s.workdir).Doc("Set the working directory for later operations. The initial working directory is the container root."),
+		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for later commands."),
+		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).Doc("Supply a secret variable to later commands."),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).
-			Doc("Run a native command and replace the declared paths with its outputs. Paths are relative to the working directory.").
+			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
 			Args(
-				dagql.Arg("args"),
-				dagql.Arg("outputPaths"),
-				dagql.Arg("noCache"),
+				dagql.Arg("args").Doc("The executable and its arguments."),
+				dagql.Arg("discardContainerChanges").Doc("Discard container changes from this command."),
+				dagql.Arg("discardMachineChanges").Doc("Discard machine changes from this command."),
+				dagql.Arg("asRoot").Doc("Run the command as root. The Mac provider must permit root execution."),
+				dagql.Arg("noCache").Doc("Run the command without reusing a cached result."),
 				dagql.Arg("timeoutSeconds").Doc("Maximum command duration in seconds. Zero uses the default of 1800 seconds."),
 			),
-		dagql.NodeFunc("terminal", s.tenantTerminal).
+		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).Doc("Evaluate pending commands and return this Mac container."),
+		dagql.NodeFunc("terminal", s.terminal).
 			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
-			Doc("Open a native terminal in a copy of the current workspace. Discard changes to the copy on exit. Secret variables are excluded.").
+			Doc("Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.").
 			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
-		dagql.NodeFuncWithDynamicInputs("desktop", tenantDesktop, observePrivateMac[*core.MacTenant]).WithInput(dagql.PerClientInput).NotReplayable("Requires the original exclusive tenant.").
-			Doc("Expose the desktop of this exclusive tenant as a VNC service on TCP port 5900."),
-		dagql.Func("directory", s.directory).Doc("Return a Dagger directory from the workspace."),
-		dagql.Func("file", s.file).Doc("Return a Dagger file from the workspace."),
-		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last action."),
+		dagql.NodeFuncWithDynamicInputs("desktop", macContainerDesktop, observePrivateMac[*core.MacContainer]).WithInput(dagql.PerClientInput).
+			Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
+		dagql.Func("directory", s.directory).Doc("Return a directory from a path on the Mac."),
+		dagql.Func("file", s.file).Doc("Return a file from a path on the Mac."),
+		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last command."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
-		dagql.NodeFunc("__macDeferredAction", s.deferredAction).WithInput(dagql.PerClientInput),
-		dagql.NodeFunc("__macApply", s.applyOutputs).WithInput(dagql.PerClientInput),
+		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput),
+		dagql.NodeFunc("__macContainerWorkspace", core.MacContainerWorkspace).WithInput(dagql.PerClientInput),
 	}.Install(srv)
 }
 
 type macArgs struct {
 	Arch         string `default:""`
-	Flavor       string `default:""`
 	MacOSVersion string `name:"macOSVersion" default:""`
 	XcodeVersion string `default:""`
 }
 
 func (a macArgs) requirements() mac.Requirements {
-	return mac.Requirements{Arch: a.Arch, Flavor: a.Flavor, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion}
+	return mac.Requirements{Arch: a.Arch, MacosVersion: a.MacOSVersion, XcodeVersion: a.XcodeVersion}
 }
 
 func (macSchema) machine(_ context.Context, _ *core.Query, a macArgs) (*core.Mac, error) {
 	return &core.Mac{Requirements: a.requirements()}, nil
 }
 
-func (macSchema) observeMachine(ctx context.Context, _ dagql.ObjectResult[*core.Query], a macArgs, _ *dagql.CallRequest) error {
+func (macSchema) container(ctx context.Context, _ *core.Query, a macArgs) (*core.MacContainer, error) {
+	srv := dagql.CurrentDagqlServer(ctx)
+	var machine dagql.ObjectResult[*core.Mac]
+	err := srv.Select(ctx, srv.Root(), &machine, dagql.Selector{Field: "__macMachine", View: call.View(macMachineInternalView), Args: []dagql.NamedInput{
+		{Name: "arch", Value: dagql.String(a.Arch)},
+		{Name: "macOSVersion", Value: dagql.String(a.MacOSVersion)},
+		{Name: "xcodeVersion", Value: dagql.String(a.XcodeVersion)},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	workspace, err := macSelectDirectory(ctx, srv.Root(), "directory")
+	if err != nil {
+		return nil, err
+	}
+	return core.NewMacContainer(machine, workspace), nil
+}
+
+func (macSchema) observeContainer(ctx context.Context, _ dagql.ObjectResult[*core.Query], a macArgs, _ *dagql.CallRequest) error {
 	requirements := a.requirements()
+	requirements.PrivateMachine = true
 	return core.ObserveMacBase(ctx, &requirements)
 }
 
 func observePrivateMac[T dagql.Typed, A any](ctx context.Context, _ dagql.ObjectResult[T], _ A, _ *dagql.CallRequest) error {
 	return core.ObservePrivateMac(ctx)
 }
-func (macSchema) systemExec(_ context.Context, m *core.Mac, a struct {
-	Args     []string
-	AsRoot   bool   `default:"false"`
-	CacheKey string `default:""`
-}) (*core.Mac, error) {
-	if len(a.Args) == 0 || a.Args[0] == "" {
-		return nil, errors.New("system command requires an executable")
+
+type macExecArgs struct {
+	Args                    []string
+	NoCache                 bool `default:"false"`
+	TimeoutSeconds          int  `default:"0"`
+	AsRoot                  bool `default:"false"`
+	DiscardMachineChanges   bool `default:"false"`
+	DiscardContainerChanges bool `default:"false"`
+}
+
+func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
+	return core.MacContainerExec(ctx, c, core.MacContainerExecArgs(a))
+}
+
+func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, _ *dagql.CallRequest) error {
+	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a))
+}
+
+func (macSchema) sync(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ struct{}) (dagql.ObjectResult[*core.MacContainer], error) {
+	return c, core.EvaluateMacContainer(ctx, c.Self())
+}
+
+func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.MacContainer], error) {
+	if err := core.ObservePrivateMac(ctx); err != nil {
+		return c, err
 	}
-	for _, arg := range a.Args {
-		if strings.ContainsRune(arg, 0) {
-			return nil, errors.New("system command arguments cannot contain NUL")
+	id, err := c.ID()
+	if err != nil {
+		return c, err
+	}
+	return c, core.MacTerminal(ctx, id, c.Self(), args.Cmd)
+}
+
+// workspacePath returns a relative path for an entry inside the workspace
+// or the absolute guest path for an entry outside it.
+func workspacePath(root, workdir, name string) (string, error) {
+	if strings.ContainsRune(name, 0) {
+		return "", errors.New("Mac paths cannot contain NUL")
+	}
+	if !path.IsAbs(name) {
+		if !path.IsAbs(workdir) {
+			workdir = path.Join(root, workdir)
 		}
+		name = path.Join(workdir, name)
 	}
-	cp := *m
-	cp.System = append(slices.Clip(m.System), &mac.Command{Args: slices.Clone(a.Args), Root: a.AsRoot, CacheKey: a.CacheKey})
-	return &cp, nil
-}
-
-type macTenantArgs struct {
-	Exclusive bool `default:"false"`
-}
-
-func (macSchema) observeTenant(ctx context.Context, m dagql.ObjectResult[*core.Mac], a macTenantArgs, _ *dagql.CallRequest) error {
-	if a.Exclusive || m.Self().HasSystemChanges() {
-		return core.ObservePrivateMac(ctx)
+	name = path.Clean(name)
+	if name == "/tmp" || strings.HasPrefix(name, "/tmp/") {
+		name = "/private" + name
 	}
-	return core.ObserveMacBase(ctx, &m.Self().Requirements)
-}
-
-func (macSchema) tenant(ctx context.Context, m dagql.ObjectResult[*core.Mac], a macTenantArgs) (res dagql.ObjectResult[*core.MacTenant], _ error) {
-	workspace, err := macSelectDirectory(ctx, dagql.CurrentDagqlServer(ctx).Root(), "directory")
-	if err != nil {
-		return res, err
+	if name == root {
+		return ".", nil
 	}
-	tenant := &core.MacTenant{
-		Machine: m, Workspace: workspace, Exclusive: a.Exclusive, Workdir: ".",
-		Env: map[string]string{"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"},
+	if relative, ok := strings.CutPrefix(name, root+"/"); ok {
+		return relative, nil
 	}
-	if a.Exclusive {
-		tenant.Affinity = rand.Text()
-	}
-	res, err = dagql.NewObjectResultForCurrentCall(ctx, dagql.CurrentDagqlServer(ctx), tenant)
-	if err != nil || !a.Exclusive {
-		return res, err
-	}
-	return core.BindMacTenantSession(ctx, res)
-}
-
-func (macSchema) machineTerminal(ctx context.Context, m dagql.ObjectResult[*core.Mac], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.Mac], error) {
-	if err := core.ObservePrivateMac(ctx); err != nil {
-		return m, err
-	}
-	id, err := m.ID()
-	if err != nil {
-		return m, err
-	}
-	return m, core.MacTerminal(ctx, id, m.Self(), nil, args.Cmd)
-}
-
-func (macSchema) tenantTerminal(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.MacTenant], error) {
-	if err := core.ObservePrivateMac(ctx); err != nil {
-		return t, err
-	}
-	id, err := t.ID()
-	if err != nil {
-		return t, err
-	}
-	return t, core.MacTerminal(ctx, id, t.Self().Machine.Self(), t.Self(), args.Cmd)
-}
-
-func workspacePath(wd, p string) (string, error) {
-	if strings.HasPrefix(p, "/") {
-		wd = "."
-		p = strings.TrimLeft(p, "/")
-	}
-	resolved := path.Join(wd, p)
-	return resolved, macexec.LocalPath(resolved, true)
+	return name, nil
 }
 
 func macPathArg(p string) dagql.NamedInput {
@@ -195,89 +181,79 @@ type macDirectoryArgs struct {
 	Directory core.DirectoryID
 }
 
-func (a macDirectoryArgs) stage(ctx context.Context, workspace dagql.ObjectResult[*core.Directory], wd string) (dagql.ObjectResult[*core.Directory], error) {
-	p, err := workspacePath(wd, a.Path)
-	if err != nil {
-		return workspace, err
-	}
-	return macSelectDirectory(ctx, workspace, "withDirectory", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.Directory})
-}
-
 type macFileArgs struct {
 	Path string
 	File core.FileID
 }
 
-func (a macFileArgs) stage(ctx context.Context, workspace dagql.ObjectResult[*core.Directory], wd string) (dagql.ObjectResult[*core.Directory], error) {
-	p, err := workspacePath(wd, a.Path)
-	if err != nil {
-		return workspace, err
-	}
-	if p == "." {
-		return workspace, errors.New("file requires a destination name")
-	}
-	return macSelectDirectory(ctx, workspace, "withFile", macPathArg(p), dagql.NamedInput{Name: "source", Value: a.File})
+func (macSchema) withDirectory(ctx context.Context, c *core.MacContainer, a macDirectoryArgs) (*core.MacContainer, error) {
+	return macStageCopy(ctx, c, a.Path, "withDirectory", a.Directory)
 }
 
-// A group uses one destination root. Keep distinct roots and commands in order.
-func stageMacSystemCopy(ctx context.Context, m *core.Mac, dest string, stage func(context.Context, dagql.ObjectResult[*core.Directory], string) (dagql.ObjectResult[*core.Directory], error)) (*core.Mac, error) {
-	cp := *m
-	cp.SystemCopies = slices.Clone(m.SystemCopies)
-	home := !path.IsAbs(dest)
-	if n := len(cp.SystemCopies); n == 0 || cp.SystemCopies[n-1].AfterCommands != len(m.System) || cp.SystemCopies[n-1].Home != home {
-		overlay, err := macSelectDirectory(ctx, dagql.CurrentDagqlServer(ctx).Root(), "directory")
-		if err != nil {
-			return nil, err
-		}
-		cp.SystemCopies = append(cp.SystemCopies, core.MacSystemCopy{AfterCommands: len(m.System), Home: home, Overlay: overlay})
-	}
-	group := &cp.SystemCopies[len(cp.SystemCopies)-1]
-	var err error
-	group.Overlay, err = stage(ctx, group.Overlay, ".")
+func (macSchema) withFile(ctx context.Context, c *core.MacContainer, a macFileArgs) (*core.MacContainer, error) {
+	return macStageCopy(ctx, c, a.Path, "withFile", a.File)
+}
+
+func macStageCopy(ctx context.Context, c *core.MacContainer, dest, field string, source dagql.Input) (*core.MacContainer, error) {
+	p, err := workspacePath(c.Root, c.Workdir, dest)
 	if err != nil {
 		return nil, err
 	}
+	if field == "withFile" && (p == "." || p == "/") {
+		return nil, errors.New("file requires a destination name")
+	}
+	cp := *c
+	if !path.IsAbs(p) {
+		cp.Workspace, err = macSelectDirectory(ctx, c.Workspace, field, macPathArg(p), dagql.NamedInput{Name: "source", Value: source})
+		return &cp, err
+	}
+
+	srv := dagql.CurrentDagqlServer(ctx)
+	overlay, err := macSelectDirectory(ctx, srv.Root(), "directory")
+	if err != nil {
+		return nil, err
+	}
+	overlay, err = macSelectDirectory(ctx, overlay, field, macPathArg(strings.TrimPrefix(p, "/")), dagql.NamedInput{Name: "source", Value: source})
+	if err != nil {
+		return nil, err
+	}
+	id, err := overlay.ID()
+	if err != nil {
+		return nil, err
+	}
+	err = srv.Select(ctx, c.Machine, &cp.Machine, dagql.Selector{
+		Field: "__macWithCopy", View: call.View(macMachineInternalView),
+		Args: []dagql.NamedInput{{Name: "source", Value: dagql.NewID[*core.Directory](id)}},
+	})
+	return &cp, err
+}
+
+func (macSchema) guestCopy(ctx context.Context, m *core.Mac, a struct{ Source core.DirectoryID }) (*core.Mac, error) {
+	overlay, err := a.Source.Load(ctx, dagql.CurrentDagqlServer(ctx))
+	if err != nil {
+		return nil, err
+	}
+	cp := *m
+	cp.SystemCopies = append(slices.Clip(m.SystemCopies), core.MacSystemCopy{AfterCommands: len(m.System), Overlay: overlay})
 	return &cp, nil
 }
 
-func (macSchema) machineWithDirectory(ctx context.Context, m *core.Mac, a macDirectoryArgs) (*core.Mac, error) {
-	return stageMacSystemCopy(ctx, m, a.Path, a.stage)
-}
-
-func (macSchema) machineWithFile(ctx context.Context, m *core.Mac, a macFileArgs) (*core.Mac, error) {
-	return stageMacSystemCopy(ctx, m, a.Path, a.stage)
-}
-
-func (macSchema) withDirectory(ctx context.Context, t *core.MacTenant, a macDirectoryArgs) (*core.MacTenant, error) {
-	cp := *t
-	var err error
-	cp.Workspace, err = a.stage(ctx, t.Workspace, t.Workdir)
-	return &cp, err
-}
-
-func (macSchema) withFile(ctx context.Context, t *core.MacTenant, a macFileArgs) (*core.MacTenant, error) {
-	cp := *t
-	var err error
-	cp.Workspace, err = a.stage(ctx, t.Workspace, t.Workdir)
-	return &cp, err
-}
-
-func (macSchema) workdir(ctx context.Context, t *core.MacTenant, a struct{ Path string }) (*core.MacTenant, error) {
-	p, err := workspacePath(t.Workdir, a.Path)
+func (macSchema) workdir(ctx context.Context, c *core.MacContainer, a struct{ Path string }) (*core.MacContainer, error) {
+	p, err := workspacePath(c.Root, c.Workdir, a.Path)
 	if err != nil {
 		return nil, err
 	}
-	cp := *t
+	cp := *c
 	cp.Workdir = p
-	if p != "." {
-		cp.Workspace, err = macSelectDirectory(ctx, t.Workspace, "withNewDirectory", macPathArg(p), dagql.NamedInput{Name: "permissions", Value: dagql.Int(0755)})
+	if p != "." && !path.IsAbs(p) {
+		cp.Workspace, err = macSelectDirectory(ctx, c.Workspace, "withNewDirectory", macPathArg(p), dagql.NamedInput{Name: "permissions", Value: dagql.Int(0755)})
 	}
 	return &cp, err
 }
 
 var macEnvName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
 
-func macWithEnv(t *core.MacTenant, name string) (*core.MacTenant, error) {
+func macWithEnv(t *core.MacContainer, name string) (*core.MacContainer, error) {
 	if !macEnvName.MatchString(name) {
 		return nil, fmt.Errorf("invalid environment variable name %q", name)
 	}
@@ -289,7 +265,7 @@ func macWithEnv(t *core.MacTenant, name string) (*core.MacTenant, error) {
 	return &cp, nil
 }
 
-func (macSchema) env(_ context.Context, t *core.MacTenant, a struct{ Name, Value string }) (*core.MacTenant, error) {
+func (macSchema) env(_ context.Context, t *core.MacContainer, a struct{ Name, Value string }) (*core.MacContainer, error) {
 	if strings.ContainsRune(a.Value, 0) {
 		return nil, errors.New("environment variable values cannot contain NUL")
 	}
@@ -301,10 +277,10 @@ func (macSchema) env(_ context.Context, t *core.MacTenant, a struct{ Name, Value
 	return cp, nil
 }
 
-func (macSchema) secret(ctx context.Context, t *core.MacTenant, a struct {
+func (macSchema) secret(ctx context.Context, t *core.MacContainer, a struct {
 	Name   string
 	Secret core.SecretID
-}) (*core.MacTenant, error) {
+}) (*core.MacContainer, error) {
 	cp, err := macWithEnv(t, a.Name)
 	if err != nil {
 		return nil, err
@@ -320,161 +296,45 @@ func (macSchema) secret(ctx context.Context, t *core.MacTenant, a struct {
 	return cp, nil
 }
 
-type macExecArgs struct {
-	Args           []string
-	OutputPaths    []string `default:"[]"`
-	NoCache        bool     `default:"false"`
-	TimeoutSeconds int      `default:"0"`
-}
-
-func (macSchema) observeExec(ctx context.Context, t dagql.ObjectResult[*core.MacTenant], a macExecArgs, _ *dagql.CallRequest) error {
-	tenant := t.Self()
-	machine := tenant.Machine.Self()
-	if a.NoCache || tenant.Exclusive || len(tenant.Secrets) > 0 || machine.HasSystemChanges() {
-		return core.ObservePrivateMac(ctx)
-	}
-	return core.ObserveMacBase(ctx, &machine.Requirements)
-}
-
-func (macSchema) exec(ctx context.Context, t *core.MacTenant, a macExecArgs) (*core.MacTenant, error) {
-	outputs := slices.Clone(a.OutputPaths)
-	slices.Sort(outputs)
-	action := macexec.Action{
-		Args: slices.Clone(a.Args), Outputs: outputs, Workdir: t.Workdir, Env: t.Env,
-		SkipCache: a.NoCache || t.Exclusive || len(t.Secrets) > 0, TimeoutSeconds: a.TimeoutSeconds,
-	}
-	if err := action.Validate(); err != nil {
-		return nil, err
-	}
-	spec := core.MacWorkspaceSpec{Action: action, Exclusive: t.Exclusive, Affinity: t.Affinity, SecretNames: slices.Sorted(maps.Keys(t.Secrets))}
-	if action.SkipCache {
-		spec.Nonce = rand.Text()
-	}
-	config, err := json.Marshal(spec)
-	if err != nil {
-		return nil, err
-	}
-	machineID, err := t.Machine.ID()
-	if err != nil {
-		return nil, err
-	}
-	secrets := make(dagql.ArrayInput[core.SecretID], 0, len(t.Secrets))
-	for _, name := range spec.SecretNames {
-		id, err := t.Secrets[name].ID()
-		if err != nil {
-			return nil, err
-		}
-		secrets = append(secrets, dagql.NewID[*core.Secret](id))
-	}
-	cp := *t
-	cp.LastAction, err = macSelectDirectory(ctx, t.Workspace, "__macDeferredAction",
-		dagql.NamedInput{Name: "spec", Value: dagql.String(config)},
-		dagql.NamedInput{Name: "machine", Value: dagql.NewID[*core.Mac](machineID)},
-		dagql.NamedInput{Name: "secrets", Value: secrets},
-	)
-	if err != nil {
-		return nil, err
-	}
-	actionID, err := cp.LastAction.ID()
-	if err != nil {
-		return nil, err
-	}
-	paths := make(dagql.ArrayInput[dagql.String], 0, len(outputs))
-	for _, p := range outputs {
-		paths = append(paths, dagql.String(path.Join(action.Workdir, p)))
-	}
-	cp.Workspace, err = macSelectDirectory(ctx, t.Workspace, "__macApply",
-		dagql.NamedInput{Name: "action", Value: dagql.NewID[*core.Directory](actionID)},
-		dagql.NamedInput{Name: "paths", Value: paths},
-	)
-	return &cp, err
-}
-
-func (macSchema) applyOutputs(ctx context.Context, src dagql.ObjectResult[*core.Directory], a struct {
-	Action core.DirectoryID `internal:"true"`
-	Paths  []string         `internal:"true"`
-}) (*core.Directory, error) {
-	action, err := a.Action.Load(ctx, dagql.CurrentDagqlServer(ctx))
-	if err != nil {
-		return nil, err
-	}
-	dagql.DeclinePersistence(ctx)
-	return core.NewMacDirectory(src, &core.MacWorkspaceLazy{
-		LazyState: core.NewLazyState(),
-		Parent:    src,
-		Output:    action,
-		Paths:     a.Paths,
-	}), nil
-}
-
-func (macSchema) deferredAction(ctx context.Context, src dagql.ObjectResult[*core.Directory], a struct {
-	Spec    string              `internal:"true"`
-	Machine dagql.ID[*core.Mac] `internal:"true"`
-	Secrets []core.SecretID     `internal:"true"`
-}) (res dagql.ObjectResult[*core.Directory], _ error) {
-	var spec core.MacWorkspaceSpec
-	if err := json.Unmarshal([]byte(a.Spec), &spec); err != nil {
-		return res, err
-	}
-	if err := spec.Action.Validate(); err != nil {
-		return res, err
-	}
-	if spec.Exclusive != (spec.Affinity != "") {
-		return res, errors.New("exclusive Mac action requires an exclusive tenant lease ID")
-	}
-	if len(spec.SecretNames) != len(a.Secrets) {
-		return res, errors.New("provide a value for each Mac secret name")
-	}
-	srv := dagql.CurrentDagqlServer(ctx)
-	machine, err := a.Machine.Load(ctx, srv)
-	if err != nil {
-		return res, err
-	}
-	secrets := make([]dagql.ObjectResult[*core.Secret], 0, len(a.Secrets))
-	for _, id := range a.Secrets {
-		secret, err := id.Load(ctx, srv)
-		if err != nil {
-			return res, err
-		}
-		secrets = append(secrets, secret)
-	}
-	dagql.DeclinePersistence(ctx)
-	dir := core.NewMacDirectory(src, &core.MacWorkspaceLazy{
-		LazyState: core.NewLazyState(), Parent: src, Machine: machine, Spec: spec, Secrets: secrets,
-	})
-	res, err = dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
-	if err != nil {
-		return res, err
-	}
-	preparationHasUnpinnedInputs := len(machine.Self().SystemCopies) > 0 || slices.ContainsFunc(machine.Self().System, func(cmd *mac.Command) bool {
-		return cmd.GetCacheKey() == ""
-	})
-	return core.BindMacSession(ctx, res, spec.Action.SkipCache || spec.Exclusive || len(secrets) > 0 || preparationHasUnpinnedInputs)
-}
-
-func (macSchema) directory(ctx context.Context, t *core.MacTenant, a struct{ Path string }) (dagql.ObjectResult[*core.Directory], error) {
-	p, err := workspacePath(t.Workdir, a.Path)
+func (macSchema) directory(ctx context.Context, c *core.MacContainer, a struct{ Path string }) (dir dagql.ObjectResult[*core.Directory], err error) {
+	p, err := workspacePath(c.Root, c.Workdir, a.Path)
 	if err != nil || p == "." {
-		return t.Workspace, err
+		return c.Workspace, err
 	}
-	return macSelectDirectory(ctx, t.Workspace, "directory", macPathArg(p))
+	src := c.Workspace
+	if path.IsAbs(p) {
+		src, err = core.MacContainerGuestPath(ctx, c, p)
+		if err != nil {
+			return dir, err
+		}
+		p = "result"
+	}
+	return macSelectDirectory(ctx, src, "directory", macPathArg(p))
 }
 
-func (macSchema) file(ctx context.Context, t *core.MacTenant, a struct{ Path string }) (f dagql.ObjectResult[*core.File], err error) {
-	p, err := workspacePath(t.Workdir, a.Path)
+func (macSchema) file(ctx context.Context, c *core.MacContainer, a struct{ Path string }) (f dagql.ObjectResult[*core.File], err error) {
+	p, err := workspacePath(c.Root, c.Workdir, a.Path)
 	if err != nil {
 		return f, err
 	}
-	if p == "." {
+	if p == "." || p == "/" {
 		return f, errors.New("file requires a name")
 	}
-	err = dagql.CurrentDagqlServer(ctx).Select(ctx, t.Workspace, &f, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg(p)}})
+	src := c.Workspace
+	if path.IsAbs(p) {
+		src, err = core.MacContainerGuestPath(ctx, c, p)
+		if err != nil {
+			return f, err
+		}
+		p = "result"
+	}
+	err = dagql.CurrentDagqlServer(ctx).Select(ctx, src, &f, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg(p)}})
 	return
 }
 
-func (macSchema) stdout(ctx context.Context, t *core.MacTenant, _ struct{}) (out dagql.String, err error) {
+func (macSchema) stdout(ctx context.Context, t *core.MacContainer, _ struct{}) (out dagql.String, err error) {
 	if t.LastAction.Self() == nil {
-		return "", errors.New("no command output for the Mac tenant")
+		return "", errors.New("no command output for the Mac container")
 	}
 	err = dagql.CurrentDagqlServer(ctx).Select(ctx, t.LastAction, &out, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("stdout")}}, dagql.Selector{Field: "contents"})
 	return

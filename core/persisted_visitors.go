@@ -474,6 +474,9 @@ var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServic
 			return err
 		}
 	}
+	if err := w.child("macDesktopContainerResultID", &p.MacDesktopContainerResultID); err != nil {
+		return err
+	}
 	if err := w.child("containerResultID", &p.ContainerResultID); err != nil {
 		return err
 	}

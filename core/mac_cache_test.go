@@ -68,11 +68,34 @@ func TestMacObservedInputsCheckCurrentProvider(t *testing.T) {
 	require.Zero(t, second.resolveCalls.Load())
 }
 
+func TestMacPrivateCacheRequiresProviderCapability(t *testing.T) {
+	request := &mac.Requirements{Flavor: "stable", PrivateMachine: true}
+	selector, err := macBaseCacheSelector(request)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		capability bool
+		identity   string
+	}{
+		{name: "legacy provider"},
+		{name: "private provider", capability: true, identity: "stable-pinned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := macCacheTestContext(t, &macCacheTestProvider{revision: "pinned", privateMachine: tc.capability})
+			identities, err := ResolveObservedMacInputs(ctx, []string{selector})
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.identity}, identities)
+		})
+	}
+}
+
 type macCacheTestProvider struct {
 	mac.UnimplementedMachinesServer
-	resolveCalls atomic.Int32
-	cacheCalls   atomic.Int32
-	revision     string
+	resolveCalls   atomic.Int32
+	cacheCalls     atomic.Int32
+	revision       string
+	privateMachine bool
 }
 
 func (p *macCacheTestProvider) Resolve(context.Context, *mac.Requirements) (*mac.Environment, error) {
@@ -84,7 +107,7 @@ func (p *macCacheTestProvider) ResolveCache(_ context.Context, req *mac.Requirem
 	p.cacheCalls.Add(1)
 	switch req.GetFlavor() {
 	case "stable", "other-stable":
-		return &mac.Environment{Id: req.GetFlavor() + "-" + p.revision, Revision: p.revision}, nil
+		return &mac.Environment{Id: req.GetFlavor() + "-" + p.revision, Revision: p.revision, PrivateMachine: p.privateMachine}, nil
 	case "mutable":
 		return &mac.Environment{Id: "base-mutable"}, nil
 	default:

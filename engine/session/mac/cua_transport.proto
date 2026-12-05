@@ -74,3 +74,25 @@ message CuaRPCCreateStreamResponse {
 message CuaRPCSandboxRequest {
   string name = 1;
 }
+
+message CuaRPCCheckpointRequest {
+  string name = 1;
+  string checkpoint = 2;
+  bool pin = 3;
+}
+
+message CuaRPCCheckpoint {
+  string name = 1;
+  string source = 2;
+  string runtime_type = 3;
+  bool pinned = 6;
+}
+
+message CuaRPCCheckpointResponse {
+  CuaRPCCheckpoint checkpoint = 1;
+}
+
+message CuaRPCForkRequest {
+  string source = 1;
+  string name = 2;
+}

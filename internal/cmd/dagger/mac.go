@@ -20,7 +20,6 @@ import (
 )
 
 func newMacCommand() *cobra.Command {
-	var flavor string
 	desktop := &cobra.Command{
 		Use:   "desktop",
 		Short: "Open a Mac desktop in Screen Sharing",
@@ -29,17 +28,16 @@ func newMacCommand() *cobra.Command {
 			if runtime.GOOS != "darwin" {
 				return errors.New("run this command on macOS")
 			}
-			return openMacDesktop(cmd, flavor)
+			return openMacDesktop(cmd)
 		},
 	}
 	setCommandCapabilities(desktop, mayCallEngine, mayRenderPipeline)
-	desktop.Flags().StringVar(&flavor, "flavor", "", "Select a Mac flavor")
 	cmd := &cobra.Command{Use: "mac", Short: "Use a native Mac", GroupID: "toolbox"}
 	cmd.AddCommand(desktop, newMacStatusCommand())
 	return cmd
 }
 
-func openMacDesktop(cmd *cobra.Command, flavor string) error {
+func openMacDesktop(cmd *cobra.Command) error {
 	type credentials struct {
 		username string
 		password []byte
@@ -64,7 +62,7 @@ func openMacDesktop(cmd *cobra.Command, flavor string) error {
 		},
 	}, func(ctx context.Context, ec *client.Client) error {
 		dag := core.NewQuery(ec.Dagger())
-		desktop := dag.Mac(core.MacOpts{Flavor: flavor}).Desktop()
+		desktop := dag.Mac().Desktop()
 		tunnel, err := dag.Host().Tunnel(desktop).Start(ctx)
 		if err != nil {
 			return err

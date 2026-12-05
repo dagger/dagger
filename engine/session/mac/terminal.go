@@ -47,10 +47,13 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	if err != nil {
 		return err
 	}
+	if req.WorkspaceRoot != "" && m.Provider != "lume" && m.Provider != "cua" {
+		return status.Error(codes.FailedPrecondition, "Mac containers require a private managed Mac")
+	}
 	if !m.AllowTerminal {
 		return status.Error(codes.PermissionDenied, "set allowTerminal in the Mac configuration to permit a native shell")
 	}
-	ctx, g, release, err := p.acquireGuest(ctx, req.Environment, req.State, req.Replay, true, req.Affinity, guestInteractive)
+	ctx, g, release, err := p.acquireInteractiveGuest(ctx, req.Environment, req.State, req.Replay, req.Affinity, req.WorkspaceRoot != "")
 	if err != nil {
 		return err
 	}
@@ -58,7 +61,10 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 
 	if req.Workdir != "" {
 		archive := &terminalArchive{ctx: ctx, recv: stream.Recv}
-		if err := g.stageTerminalWorkspace(ctx, archive); err != nil {
+		if req.WorkspaceRoot != "" {
+			defer func() { rerr = errors.Join(rerr, g.cleanupInteractiveWorkspace(ctx, req.WorkspaceRoot)) }()
+		}
+		if err := g.stageInteractiveWorkspace(ctx, archive, req.WorkspaceRoot); err != nil {
 			return err
 		}
 	}
@@ -77,15 +83,18 @@ func validateTerminalStart(req *TerminalStart) error {
 			return status.Error(codes.InvalidArgument, "Mac terminal arguments cannot contain NUL")
 		}
 	}
+	if req.WorkspaceRoot != "" && !ValidContainerRoot(req.WorkspaceRoot) {
+		return status.Error(codes.InvalidArgument, "invalid Mac container workspace root")
+	}
 	if req.Workdir == "" {
-		if len(req.Env) != 0 {
+		if len(req.Env) != 0 || req.WorkspaceRoot != "" {
 			return status.Error(codes.InvalidArgument, "environment variables require a Mac terminal workspace")
 		}
 		return nil
 	}
-	if path.IsAbs(req.Workdir) || path.Clean(req.Workdir) != req.Workdir ||
+	if (req.WorkspaceRoot == "" && path.IsAbs(req.Workdir)) || path.Clean(req.Workdir) != req.Workdir ||
 		req.Workdir == ".." || strings.HasPrefix(req.Workdir, "../") || strings.ContainsRune(req.Workdir, 0) {
-		return status.Error(codes.InvalidArgument, "a Mac terminal working directory must be relative to its workspace")
+		return status.Error(codes.InvalidArgument, "invalid Mac terminal working directory")
 	}
 	for name, value := range req.Env {
 		if !envName.MatchString(name) || strings.ContainsRune(value, 0) {
@@ -135,17 +144,25 @@ func (a *terminalArchive) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-func (g *guest) stageTerminalWorkspace(ctx context.Context, archive *terminalArchive) error {
+func (g *guest) stageInteractiveWorkspace(ctx context.Context, archive *terminalArchive, root string) error {
 	// Drain stdin after tar's end-of-archive blocks so we consume the end
 	// message before the terminal starts reading its input.
 	script := "umask 077; mkdir -p " + quote(g.dir) + " && cd " + quote(g.dir) +
 		" && /usr/bin/tar -xpf - --no-same-owner -- input.tar input.paths workspace.pl" +
 		" && /bin/cat >/dev/null && /usr/bin/perl workspace.pl --stage-only"
+	if root != "" {
+		parent := path.Dir(root)
+		script += " && /bin/mkdir -p -m 700 " + quote(parent) +
+			" && test ! -L " + quote(parent) +
+			" && test ! -e " + quote(root) + " && test ! -L " + quote(root) +
+			" && /bin/mv workspace " + quote(root) +
+			" && /usr/bin/touch " + quote(path.Join(parent, ".lease-"+g.id))
+	}
 	if _, err := g.runOnLease(ctx, "exec "+argv([]string{"/bin/sh", "-c", script}), archive); err != nil {
-		return fmt.Errorf("stage Mac terminal workspace: %w", err)
+		return fmt.Errorf("stage Mac desktop or terminal workspace: %w", err)
 	}
 	if !archive.ended {
-		return errors.New("incomplete Mac terminal workspace")
+		return errors.New("incomplete Mac workspace archive")
 	}
 	return nil
 }
@@ -154,9 +171,17 @@ func (g *guest) terminalCommand(req *TerminalStart) string {
 	var script strings.Builder
 	script.WriteString("set -e\n")
 	if req.Workdir != "" {
-		script.WriteString("cd " + quote(g.dir+"/workspace") + "\nroot=$(/bin/pwd -P)\n")
-		script.WriteString("cd " + quote("./"+req.Workdir) + "\n")
-		script.WriteString("case \"$(/bin/pwd -P)/\" in \"$root\"/*) ;; *) exit 1;; esac\n")
+		root := req.WorkspaceRoot
+		if root == "" {
+			root = g.dir + "/workspace"
+		}
+		if path.IsAbs(req.Workdir) {
+			script.WriteString("cd " + quote(req.Workdir) + "\n")
+		} else {
+			script.WriteString("cd " + quote(root) + "\nroot=$(/bin/pwd -P)\n")
+			script.WriteString("cd " + quote("./"+req.Workdir) + "\n")
+			script.WriteString("case \"$(/bin/pwd -P)/\" in \"$root\"/*) ;; *) exit 1;; esac\n")
+		}
 		for _, name := range slices.Sorted(maps.Keys(req.Env)) {
 			script.WriteString("export " + name + "=" + quote(req.Env[name]) + "\n")
 		}

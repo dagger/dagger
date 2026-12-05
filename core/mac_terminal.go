@@ -16,7 +16,7 @@ import (
 	bkgwpb "github.com/dagger/dagger/internal/buildkit/frontend/gateway/pb"
 )
 
-func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTenant, args []string) (rerr error) {
+func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string) (rerr error) {
 	if len(args) == 0 {
 		args = []string{"/bin/zsh"}
 	}
@@ -27,9 +27,6 @@ func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTena
 		if strings.ContainsRune(arg, 0) {
 			return errors.New("Mac terminal arguments cannot contain NUL")
 		}
-	}
-	if tenant != nil && tenant.Affinity != "" && len(tenant.Secrets) > 0 {
-		return errors.New("a Mac terminal cannot share an exclusive lease with secret variables")
 	}
 	term, _, err := prepTerminal(ctx, id, nil)
 	if err != nil {
@@ -58,18 +55,22 @@ func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTena
 		}
 	})
 
-	var workspace *macexec.WorkspaceInput
-	if tenant != nil {
-		workspace, err = packMacWorkspace(ctx, tenant.Workspace)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if workspace != nil {
-				rerr = errors.Join(rerr, workspace.Close())
-			}
-		}()
+	if err := EvaluateMacContainer(ctx, container); err != nil {
+		return err
 	}
+	machine, err := MacContainerMachine(ctx, container)
+	if err != nil {
+		return err
+	}
+	workspace, err := packMacWorkspace(ctx, container.Workspace)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if workspace != nil {
+			rerr = errors.Join(rerr, workspace.Close())
+		}
+	}()
 	client, lease, err := ResolveMacState(ctx, machine)
 	if err != nil {
 		return err
@@ -81,9 +82,7 @@ func MacTerminal(ctx context.Context, id *call.ID, machine *Mac, tenant *MacTena
 	start := &mac.TerminalStart{
 		Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
 		Args: args, InitialSize: size,
-	}
-	if tenant != nil {
-		start.Affinity, start.Workdir, start.Env = tenant.Affinity, tenant.Workdir, tenant.Env
+		WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
 	}
 	if err := stream.Send(&mac.TerminalRequest{Message: &mac.TerminalRequest_Start{Start: start}}); err != nil {
 		return fmt.Errorf("start Mac terminal: %w", macTerminalSendError(stream, err))

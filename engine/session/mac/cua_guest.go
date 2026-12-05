@@ -99,7 +99,7 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 	session.Stdin = strings.NewReader(cuaImageSSHPassword + "\n")
 	result, err := session.Output(argv([]string{
 		"/usr/bin/sudo", "-S", "-k", "-p", "", "/bin/sh", "-c",
-		configureCuaSSH, "--", fmt.Sprint(m.AllowRoot), cuaImageSSHUser, cuaImageSSHPassword, cuaGuestUser, a.name,
+		configureCuaSSH, "--", fmt.Sprint(m.AllowRoot), cuaImageSSHUser, cuaImageSSHPassword, cuaGuestUser, a.name, fmt.Sprint(m.usesScopedCuaRoot()),
 	}))
 	if err != nil {
 		stage := strings.TrimSpace(string(result))
@@ -181,6 +181,7 @@ image_user=$2
 bootstrap_password=$3
 guest_user=$4
 guest_hostname=$5
+scoped_root=$6
 exec 3>&1 1>&2
 stage='find setup share'
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "%s\n" "$stage" >&3; fi; exit "$rc"' EXIT
@@ -258,14 +259,19 @@ password=$(/bin/cat "$share/password")
 /usr/bin/dscl . -passwd "/Users/$guest_user" "$bootstrap_password" "$password" >/dev/null
 /usr/bin/dscl . -authonly "$guest_user" "$password" >/dev/null
 stage='configure sudo'
-if [ "$allow_root" = true ]; then
-  /usr/bin/install -d -o root -g wheel -m 0755 /private/etc/sudoers.d
+/usr/bin/install -d -o root -g wheel -m 0755 /private/etc/sudoers.d
+if [ "$allow_root" = true ] && [ "$scoped_root" = false ]; then
   printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$guest_user" > /private/etc/sudoers.d/dagger-mac
-  /bin/chmod 0440 /private/etc/sudoers.d/dagger-mac
-  /usr/sbin/visudo -c >/dev/null
 else
-  /usr/sbin/dseditgroup -o edit -d "$guest_user" -t user admin
+  if [ "$scoped_root" = true ]; then
+    /usr/sbin/dseditgroup -o edit -a "$guest_user" -t user admin
+  else
+    /usr/sbin/dseditgroup -o edit -d "$guest_user" -t user admin
+  fi
+  printf '%s ALL=(root) NOPASSWD: /sbin/shutdown -h now\n' "$guest_user" > /private/etc/sudoers.d/dagger-mac
 fi
+/bin/chmod 0440 /private/etc/sudoers.d/dagger-mac
+/usr/sbin/visudo -c >/dev/null
 stage='enable Screen Sharing'
 /usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool false
 /usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement ScreenSharingReqPermEnabled -bool false

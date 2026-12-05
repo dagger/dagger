@@ -6,4 +6,10 @@ const (
 	SafeReuseHeader = "dagger-mac-safe-reuse"
 	// SharedLeaseHeader identifies an allocation that uses that protocol.
 	SharedLeaseHeader = "dagger-mac-shared-lease"
+	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
+	CaptureMachineHeader = "dagger-mac-capture-machine"
+	// RootLeaseHeader confirms that the allocated guest allows noninteractive sudo.
+	RootLeaseHeader = "dagger-mac-root"
+	// PrivateMachineHeader confirms that the action owns a disposable VM.
+	PrivateMachineHeader = "dagger-mac-private-machine"
 )

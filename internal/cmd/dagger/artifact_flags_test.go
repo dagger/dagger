@@ -116,15 +116,14 @@ func TestArtifactSelectorDimensions(t *testing.T) {
 		{Identifier: "type:Container", Kind: "TYPE", Name: "container", ItemType: "Container"},
 		{Identifier: "type:Directory", Kind: "TYPE", Name: "directory", ItemType: "Directory"},
 		{Identifier: "type:Expertise", Kind: "TYPE", Name: "expertise", ItemType: "Expertise"},
-		{Identifier: "type:Mac", Kind: "TYPE", Name: "mac", ItemType: "Mac"},
-		{Identifier: "type:MacTenant", Kind: "TYPE", Name: "mac-tenant", ItemType: "MacTenant"},
+		{Identifier: "type:MacContainer", Kind: "TYPE", Name: "mac-container", ItemType: "MacContainer"},
 	}
 	require.Equal(t, want, artifactSelectorDimensions(nil))
 	require.Equal(t, map[string]artifactFlagNames{
 		"type:Check": {Key: "check"}, "type:Generator": {Key: "generator"},
 		"type:Service": {Key: "service"}, "type:Container": {Key: "container"},
 		"type:Directory": {Key: "directory"}, "type:Expertise": {Key: "expertise"},
-		"type:Mac": {Key: "mac"}, "type:MacTenant": {Key: "mac-tenant"},
+		"type:MacContainer": {Key: "mac-container"},
 	}, artifactDimensionFlagNames(&cobra.Command{Use: "check"}, nil))
 
 	existing := &artifact.Dimension{Identifier: "type:Check", Kind: "TYPE", Name: "custom-check", ItemType: "Check", KeyName: "name"}
