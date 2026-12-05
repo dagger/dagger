@@ -313,6 +313,8 @@ Record three distinct events: Dagger cache hits, REAPI action-cache hits and act
 
 Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead.
 
+Associate command logs and resource measurements with the public `MacContainer.withExec` call. For a private command, stream stdout and stderr as the command writes them. A command with secret variables buffers both streams until Dagger can redact the complete output. Retain the final stdout for `stdout()`. Use the Engine trace clock for display and the worker clock for elapsed time.
+
 The prototype must validate REAPI output capture, container file metadata, worker isolation, cancellation and resource attribution on macOS.
 
 ## 9. Network access
