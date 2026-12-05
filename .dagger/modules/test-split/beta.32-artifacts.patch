@@ -1,20 +1,29 @@
 --- a/schema.graphqls
 +++ b/schema.graphqls
-@@ -510,6 +510,9 @@
-   """A unique identifier for this Artifact."""
-   id: ID!
+@@ -513,13 +513,8 @@
+   """The description of the field that supplies this artifact."""
+   description: String!
  
+-  """
+-  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+-  """
+-  dimensionKeys(
+-    """Return all artifact coordinates, including constant dimensions."""
+-    all: Boolean = false
+-  ): [ArtifactDimensionKey!]!
++  """The keys that select this row in its matrix."""
++  dimensionKeys: [ArtifactDimensionKey!]!
+ 
+   """The directives carried by this artifact."""
+   directives: [String!]!
+@@ -538,22 +533,15 @@
+   """
+   path: [String!]!
+ 
+-  """The artifact's DAG address, such as dag://engine-dev/playground."""
 +  """The GraphQL type name of the artifact value."""
 +  typeName: String!
 +
-   """A module load failure, or an empty string if discovery succeeded."""
-   loadError: String!
- 
-@@ -526,22 +529,12 @@
-   """
-   workspace: Workspace
- 
--  """The artifact's DAG address, such as dag://engine-dev/playground."""
 +  """
 +  The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
 +  """
@@ -36,26 +45,10 @@
 -    typeAssertion: Boolean = false
    ): String!
  
-   """The installed module name."""
-@@ -552,13 +545,8 @@
-   """
-   path: [String!]!
- 
--  """
--  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
--  """
--  dimensionKeys(
--    """Return all artifact coordinates, including constant dimensions."""
--    all: Boolean = false
--  ): [ArtifactDimensionKey!]!
-+  """The keys that select this row in its matrix."""
-+  dimensionKeys: [ArtifactDimensionKey!]!
- 
-   """The directives carried by this artifact."""
-   directives: [String!]!
-@@ -580,9 +568,7 @@
-   """The collection type, or null for a static dimension."""
-   collectionType: String
+   """Evaluate the target in the workspace that supplied this artifact."""
+@@ -577,9 +565,7 @@
+   """A unique identifier for this ArtifactDimension."""
+   id: ID!
  
 -  """
 -  Collection schema type name, module, name, or a legacy selector identifier.
@@ -63,8 +56,8 @@
 +  """The identifier of this matrix dimension."""
    identifier: String!
  
-   """Short name used to select this dimension."""
-@@ -623,26 +609,27 @@
+   """
+@@ -623,27 +609,28 @@
    NAME
  }
  
@@ -72,42 +65,100 @@
 -A schema path and its dimensions. The path can exist even when its collections have no runtime items.
 -"""
 -type ArtifactPath implements Node {
--  """A unique identifier for this ArtifactPath."""
+-  """The description of the field at this path."""
 +"""Artifacts from the same field of a collection item or module."""
 +type ArtifactMatrix implements Node {
-+  """A unique identifier for this ArtifactMatrix."""
-   id: ID!
- 
--  """The installed module name."""
--  moduleName: String!
 +  """
 +  The exact number of selected artifacts in this matrix. Resolves collection keys.
 +  """
 +  count: Int!
- 
--  """The DAG address of this path, without dimension keys."""
--  uri: String!
-+  """The full matrix name."""
-+  name: String!
- 
--  """The description of the field at this path."""
++
 +  """
 +  The shared description of the selected schema fields, or an empty string if their descriptions differ.
 +  """
    description: String!
  
--  """A module load failure for this path, or an empty string."""
--  loadError: String!
--
 -  """The dimension identifiers required by this path."""
 +  """
 +  The sorted dimension identifiers for this matrix, including dimensions of empty collections.
 +  """
    dimensions: [String!]!
+ 
+-  """A unique identifier for this ArtifactPath."""
++  """A unique identifier for this ArtifactMatrix."""
+   id: ID!
+ 
+-  """A module load failure for this path, or an empty string."""
+-  loadError: String!
+-
+-  """The installed module name."""
+-  moduleName: String!
+-
+-  """The DAG address of this path, without dimension keys."""
+-  uri: String!
++  """The full matrix name."""
++  name: String!
  }
  
-@@ -699,24 +686,6 @@
-   asServices: [Service!]!
+ """
+@@ -701,21 +688,13 @@
+   dimensionDefinitions: [ArtifactDimension!]!
+ 
+   """
+-  List collection items represented in this selection. Retain the source
+-  selection's visible dimensions without evaluating item values.
+-  """
+-  dimensionItems(dimension: String!): [Artifact!]!
+-
+-  """
+   List keys represented in this selection for the given dimension, sorted with no duplicates.
+   """
+   dimensionKeys(dimension: String!): [String!]!
+ 
+-  """
+-  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+-  """
++  """List the dimensions of the selected matrix rows."""
+   dimensions(
+-    """List all workspace schema dimensions without runtime discovery."""
++    """Include dimensions of selected matrices with no rows."""
+     all: Boolean = false
+   ): [String!]!
+ 
+@@ -781,16 +760,9 @@
+     exclude: Boolean = false
+   ): Artifacts!
+ 
+-  """
+-  Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
+-
+-  The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
+-
+-  A module that failed to load keeps its load failure when the module could hold
+-  what the address selects, as with every filter (see Artifacts).
+-  """
++  """Select artifacts by matrix, field path, type, and dimension keys."""
+   filterUri(
+-    """A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]"""
++    """A matrix link or a path selector."""
+     uri: String!
+   ): Artifacts!
+ 
+@@ -803,6 +775,12 @@
+   items: [Artifact!]!
+ 
+   """
++  List matrices from the selected schema, including empty collections, without
++  resolving collection keys. Module load failures have no matrix.
++  """
++  matrices: [ArtifactMatrix!]!
++
++  """
+   List the modules represented in this selection without evaluating artifact values.
+   """
+   modules: [Module!]!
+@@ -813,24 +791,6 @@
+   one: Artifact!
  
    """
 -  List selected schema paths, including empty collections. Does not read runtime
@@ -128,53 +179,10 @@
 -  ): [ArtifactPath!]!
 -
 -  """
-   List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
+   List concrete type definitions represented in this selection, sorted by name with no duplicates.
    """
-   dimensionDefinitions: [ArtifactDimension!]!
-@@ -798,24 +767,15 @@
-   """
-   filterDimensionKeys(dimension: String!, keys: [String!]!): Artifacts!
- 
--  """
--  Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
--
--  The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
--
--  A module that failed to load keeps its load failure when the module could hold
--  what the address selects, as with every filter (see Artifacts).
--  """
-+  """Select artifacts by matrix, field path, type, and dimension keys."""
-   filterUri(
--    """A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]"""
-+    """A matrix link or a path selector."""
-     uri: String!
-   ): Artifacts!
- 
--  """
--  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
--  """
-+  """List the dimensions of the selected matrix rows."""
-   dimensions(
--    """List all workspace schema dimensions without runtime discovery."""
-+    """Include dimensions of selected matrices with no rows."""
-     all: Boolean = false
-   ): [String!]!
- 
-@@ -825,10 +785,10 @@
-   dimensionKeys(dimension: String!): [String!]!
- 
-   """
--  List collection items represented in this selection. Retain the source
--  selection's visible dimensions without evaluating item values.
-+  List matrices from the selected schema, including empty collections, without
-+  resolving collection keys. Module load failures have no matrix.
-   """
--  dimensionItems(dimension: String!): [Artifact!]!
-+  matrices: [ArtifactMatrix!]!
- 
-   """
-   List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values.
-@@ -5163,8 +5123,7 @@
+   types: [TypeDef!]!
+@@ -5113,8 +5073,7 @@
    """
    artifacts(
      """
@@ -184,7 +192,7 @@
      """
      include: [String!]
    ): Artifacts! @experimental(reason: "Agent APIs are likely to change.")
-@@ -8507,8 +8466,7 @@
+@@ -7551,8 +7510,7 @@
    """
    artifacts(
      """
