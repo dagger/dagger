@@ -20,7 +20,6 @@ type MacSdkProvision {
     runnerHost: String!,
     arch: String! = "x86_64",
     macOSVersion: String! = "",
-    flavor: String! = "",
     toolPath: String! = "",
     dockerHost: String! = "",
   ): String! {
@@ -34,13 +33,12 @@ type MacSdkProvision {
         "**/node_modules", "sdk/typescript/dist",
       ],
     )
-    Dagger.mac(arch: arch, macOSVersion: macOSVersion, flavor: flavor)
-      .tenant(exclusive: true)
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion)
       .withDirectory("src", sdkSource)
       .withFile("run.sh", Dagger.currentModule.source.file("run.sh"))
       .withExec([
         "/bin/bash", "run.sh", cliURL, checksumsURL, runnerHost, toolPath, dockerHost,
-      ], noCache: true, timeoutSeconds: 3600)
+      ], discardMachineChanges: true, discardContainerChanges: true, noCache: true, timeoutSeconds: 3600)
       .stdout
   }
 }

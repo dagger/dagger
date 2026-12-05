@@ -5,18 +5,16 @@ type NativeXcode {
   let xcodeVersion: String!
   let arch: String! = ""
   let macOSVersion: String! = ""
-  let flavor: String! = ""
 
-  new(xcodeVersion: String!, arch: String! = "", macOSVersion: String! = "", flavor: String! = "") {
+  new(xcodeVersion: String!, arch: String! = "", macOSVersion: String! = "") {
     self.xcodeVersion = xcodeVersion
     self.arch = arch
     self.macOSVersion = macOSVersion
-    self.flavor = flavor
     self
   }
 
-  let machine: Mac! {
-    Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion, flavor: flavor)
+  let machine: MacContainer! {
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion)
   }
 
   """
@@ -42,7 +40,7 @@ List the tests in the compiled products as JSON.
       .withExec(testCommand(xctestrun, destination) + [
         "-enumerate-tests", "-test-enumeration-format", "json",
         "-test-enumeration-output-path", "tests.json",
-      ], outputPaths: ["tests.json"], noCache: true)
+      ], discardMachineChanges: true, noCache: true)
       .file("tests.json")
   }
 
@@ -76,7 +74,7 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
       .withFile("run-tests.py", Dagger.currentModule.source.file("run-tests.py"))
       .withExec(
         ["/usr/bin/python3", "run-tests.py"] + testCommand(xctestrun, destination) + filters,
-        outputPaths: ["report"], noCache: true,
+        discardMachineChanges: true, noCache: true,
       )
       .directory("report")
     NativeXcodeTestRun(report)
@@ -91,19 +89,19 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
 
   let buildProducts(source: Directory!, project: String!, scheme: String!, destination: String!, action: String!): Directory! {
     let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
-    machine.tenant
+    machine
       .withDirectory("src", source)
       .withWorkdir("src")
       .withExec([
         "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
         "-destination", destination, "-derivedDataPath", ".native-mac-build",
         "CODE_SIGNING_ALLOWED=NO",
-      ], outputPaths: [".native-mac-build/Build/Products"])
+      ], discardMachineChanges: true)
       .directory(".native-mac-build/Build/Products")
   }
 
-  let testWorkspace(products: Directory!): MacTenant! {
-    machine.tenant(exclusive: true).withDirectory("products", products)
+  let testWorkspace(products: Directory!): MacContainer! {
+    machine.withDirectory("products", products)
   }
 
   let testCommand(xctestrun: String!, destination: String!): [String!]! {

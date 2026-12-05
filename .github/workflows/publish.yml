@@ -268,35 +268,15 @@ jobs:
         with:
           bun-version: 1.3.0
 
-      - name: Register the job's Intel Mac
-        id: register_mac
-        run: .github/scripts/register-macos-runner setup
-
-      - name: Run SDK provisioning on the Mac
+      # The hosted Intel runner cannot supply private Apple silicon VMs. Run
+      # the same provisioning script that the MacContainer module runs in a guest.
+      - name: Run SDK provisioning on the Intel Mac
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
-          # Use the CLI and engine from this publish, which provide the Mac API.
-          tools=$(mktemp -d "$RUNNER_TEMP/mac-provision-cli.XXXXXXXX")
-          archive=${_INTERNAL_DAGGER_TEST_CLI_URL##*/}
-          (
-            cd "$tools"
-            curl -fsSL --retry 3 "$_INTERNAL_DAGGER_TEST_CLI_URL" -o "$archive"
-            curl -fsSL --retry 3 "$_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL" -o checksums.txt
-            awk -v file="$archive" '$2 == file { print; found++ } END { exit found != 1 }' checksums.txt > cli.sha256
-            shasum -a 256 -c cli.sha256
-            tar -xzf "$archive" dagger
-          )
-          # Record the job's Docker context before the tenant sets up its own HOME.
-          socket=${DOCKER_HOST:-$(docker context inspect --format '{{ .Endpoints.docker.Host }}')}
-          TMPDIR=/private/tmp "$tools/dagger" -m ./.dagger/modules/mac-sdk-provision api call run \
-            --source=. --flavor=github-actions --tool-path="$PATH" --docker-host="$socket" \
-            --cli-url="$_INTERNAL_DAGGER_TEST_CLI_URL" \
-            --checksums-url="$_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL" \
-            --runner-host="$_EXPERIMENTAL_DAGGER_RUNNER_HOST"
-
-      - name: Close the job's Mac SSH server
-        if: always() && steps.register_mac.outcome == 'success'
-        run: .github/scripts/register-macos-runner cleanup
+          bash "$GITHUB_WORKSPACE/.dagger/modules/mac-sdk-provision/run.sh" \
+            "$_INTERNAL_DAGGER_TEST_CLI_URL" "$_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL" \
+            "$_EXPERIMENTAL_DAGGER_RUNNER_HOST" "$PATH" "" "$GITHUB_WORKSPACE"
 
   # TODO: daggerize provisioning tests
   test-provision-go-linux-x86:
