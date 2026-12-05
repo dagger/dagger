@@ -24,6 +24,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -382,7 +383,11 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if err != nil {
 		return err
 	}
-	stdio := telemetry.SpanStdio(ctx, instrumentation)
+	logCtx := ctx
+	if origin := PublicCallSpan(ctx); origin.IsValid() {
+		logCtx = trace.ContextWithSpanContext(ctx, origin)
+	}
+	stdio := telemetry.SpanStdio(logCtx, instrumentation)
 	defer stdio.Close()
 	stdout := macOutputStream{name: "stdout", dst: stdio.Stdout}
 	stderr := macOutputStream{name: "stderr", dst: stdio.Stderr}

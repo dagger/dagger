@@ -337,6 +337,7 @@ func (lazy *MacWorkspaceLazy) mayPersistMacContainerAction() bool {
 }
 
 func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Directory, machine *Mac, values map[string]string) (rerr error) {
+	ctx = withMacActionTelemetry(ctx)
 	private := *machine
 	private.privateMachine = true
 	state, err := resolveMacState(ctx, &private)

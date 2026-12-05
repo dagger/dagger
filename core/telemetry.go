@@ -255,6 +255,15 @@ func aroundFuncTelemetry(
 
 		defer telemetry.EndWithCause(span, err)
 		frame, digest := effectiveCallPayload(ctx, req)
+		if base == "MacContainer" && req.Field == "withExec" && span.IsRecording() {
+			if container, ok := dagql.UnwrapAs[*MacContainer](res); ok {
+				originDigest := digest
+				if originDigest == "" {
+					originDigest = callDigest.String()
+				}
+				recordMacActionTelemetry(ctx, container.LastAction, originDigest, span.SpanContext())
+			}
+		}
 		attrs := callEndAttrs(ctx, span, req, frame, res, cached)
 		if frame != nil && digest != callDigest.String() {
 			rootClaimed, rootRepair := claimCallPayload(payloadKeys, digest)
