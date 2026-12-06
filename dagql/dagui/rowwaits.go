@@ -57,12 +57,11 @@ type rowWaitsState struct {
 	partial bool
 	// summaries holds each span's summary, dropped when it may have changed.
 	summaries map[*Span]*waitSummary
-	// changed holds the spans changed since the last update.
+	// changed holds the spans changed since the last round began. A round
+	// under way computes as of a time before they changed: the next round
+	// computes them again, though they may have finished, as running spans
+	// are.
 	changed map[*Span]struct{}
-	// nextRound holds the spans changed while a round was under way, which
-	// it computes as of a time before they changed: the next round computes
-	// them again, though they may have finished, as running spans are.
-	nextRound map[*Span]struct{}
 	// waiters maps each span to the spans with a wait link on it.
 	waiters map[*Span]*SpanSet
 	// heldBack holds the spans whose summary held back a wait, because the
@@ -74,10 +73,18 @@ type rowWaitsState struct {
 	now        time.Time
 	// labels caches blocker labels for one update (label).
 	labels map[*Span]string
+	// A round first drops the summaries of what changed and of everything
+	// that may read them (drop), then computes them again, deepest first.
+	// Both are carried on over the calls the round takes.
+	//
+	// dropping holds the spans still to drop, dropped those dropped so far,
+	// and byDepth the same spans by their depth in the tree.
+	dropping []*Span
+	dropped  map[*Span]struct{}
+	byDepth  [][]*Span
 	// queue holds the spans whose summaries were dropped and are not yet
-	// computed again, deepest first; pending maps each to its depth.
-	queue   []*Span
-	pending map[*Span]int
+	// computed again, deepest first.
+	queue []*Span
 }
 
 // waitSummary is one span's summary of the waiting in its subtree.
@@ -164,55 +171,55 @@ func (st *rowWaitsState) label(blocker *Span) string {
 // rows read their own breakdown until it does.
 func (db *DB) UpdateRowWaits(now time.Time, budget time.Duration) (changed []*Span, more bool) {
 	started := time.Now()
+	spent := func() bool { return budget > 0 && time.Since(started) >= budget }
 	st := db.rowWaits
 	if st == nil || st.partial != db.PartialTrace {
 		st = &rowWaitsState{
 			partial:   db.PartialTrace,
 			summaries: map[*Span]*waitSummary{},
 			changed:   map[*Span]struct{}{},
-			nextRound: map[*Span]struct{}{},
 			waiters:   map[*Span]*SpanSet{},
 			heldBack:  map[*Span]struct{}{},
-			pending:   map[*Span]int{},
 		}
 		db.rowWaits = st
 		for _, span := range db.Spans.Order {
 			st.changed[span] = struct{}{}
 		}
 	}
-	if len(st.queue) == 0 {
+	if len(st.queue) == 0 && st.dropped == nil {
 		// A new round, computed as of now throughout, so that a stretch
 		// still going on ends at the same time in every summary of it,
 		// whichever call computes the summary. Running spans have grown
 		// since the last round.
 		st.now = now
-		for span := range st.nextRound {
-			st.changed[span] = struct{}{}
-		}
-		clear(st.nextRound)
 		for span := range db.runningSpans {
 			st.changed[span] = struct{}{}
 		}
-	}
-	if len(st.changed) > 0 {
+		if len(st.changed) == 0 {
+			return nil, false
+		}
 		st.index()
 		// a held-back wait may rise now that more spans have arrived
 		for span := range st.heldBack {
 			st.changed[span] = struct{}{}
 		}
 		clear(st.heldBack)
-		for _, span := range st.drop() {
-			if _, ok := st.pending[span]; !ok {
-				st.pending[span] = depth(span)
-				st.queue = append(st.queue, span)
-			}
+		st.dropping = make([]*Span, 0, len(st.changed))
+		for span := range st.changed {
+			st.dropping = append(st.dropping, span)
 		}
 		clear(st.changed)
-		// deepest first, so that each summary reads its children's
-		slices.SortStableFunc(st.queue, func(a, b *Span) int { return st.pending[b] - st.pending[a] })
+		st.dropped = map[*Span]struct{}{}
 	}
-	if len(st.queue) == 0 {
-		return nil, false
+	if st.dropped != nil {
+		if !st.drop(spent) {
+			return nil, true
+		}
+		// deepest first, so that each summary reads its children's
+		for d := len(st.byDepth) - 1; d >= 0; d-- {
+			st.queue = append(st.queue, st.byDepth[d]...)
+		}
+		st.dropping, st.dropped, st.byDepth = nil, nil, nil
 	}
 
 	st.labels = map[*Span]string{}
@@ -220,19 +227,22 @@ func (db *DB) UpdateRowWaits(now time.Time, budget time.Duration) (changed []*Sp
 	defer func() { st.publishing = false }()
 	done := 0
 	for _, span := range st.queue {
-		if budget > 0 && done > 0 && time.Since(started) >= budget {
+		if done > 0 && spent() {
 			break
 		}
 		done++
-		delete(st.pending, span)
 		if st.publish(span, st.summary(span), st.now) {
 			changed = append(changed, span)
 		}
 	}
 	st.queue = slices.Delete(st.queue, 0, done)
-	if budget <= 0 && len(st.queue) == 0 && len(st.nextRound) > 0 {
+	if len(st.queue) == 0 {
+		st.queue = nil
+	}
+	if budget <= 0 && len(st.queue) == 0 && len(st.changed) > 0 {
 		// without a budget, settle what changed during the round just
 		// finished too, as a final report needs
+		st.publishing = false
 		settled, more := db.UpdateRowWaits(now, 0)
 		return append(changed, settled...), more
 	}
@@ -267,39 +277,42 @@ func depth(span *Span) int {
 	return d
 }
 
-// noteRowWaitsChange records a span change for the next UpdateRowWaits.
+// noteRowWaitsChange records a span change for the next round of
+// UpdateRowWaits.
 func (db *DB) noteRowWaitsChange(span *Span) {
 	if st := db.rowWaits; st != nil && !st.publishing {
 		st.changed[span] = struct{}{}
-		if len(st.queue) > 0 {
-			st.nextRound[span] = struct{}{}
-		}
 	}
 }
 
-// drop drops the summaries of the changed spans and of everything that may
-// read them, transitively: ancestors, cause and effect links, and the spans
-// waiting on them or on a call execution span under them. It returns the
-// spans dropped.
-func (st *rowWaitsState) drop() []*Span {
-	queue := make([]*Span, 0, len(st.changed))
-	for span := range st.changed {
-		queue = append(queue, span)
-	}
-	dropped := map[*Span]bool{}
-	var out []*Span
+// drop drops the summaries of the round's changed spans and of everything
+// that may read them, transitively: ancestors, cause and effect links, and
+// the spans waiting on them or on a call execution span under them. It
+// stops once spent reports the call's budget gone, and reports whether it
+// dropped them all.
+func (st *rowWaitsState) drop(spent func() bool) bool {
 	push := func(span *Span) {
-		if !dropped[span] {
-			queue = append(queue, span)
+		if _, ok := st.dropped[span]; !ok {
+			st.dropping = append(st.dropping, span)
 		}
 	}
-	for len(queue) > 0 {
-		span := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		for s := span; s != nil && !dropped[s]; s = s.ParentSpan {
-			dropped[s] = true
+	for steps := 1; len(st.dropping) > 0; steps++ {
+		if steps%rowWaitsDropCheck == 0 && spent() {
+			return false
+		}
+		span := st.dropping[len(st.dropping)-1]
+		st.dropping = st.dropping[:len(st.dropping)-1]
+		for s := span; s != nil; s = s.ParentSpan {
+			if _, ok := st.dropped[s]; ok {
+				break
+			}
+			st.dropped[s] = struct{}{}
 			delete(st.summaries, s)
-			out = append(out, s)
+			d := depth(s)
+			for len(st.byDepth) <= d {
+				st.byDepth = append(st.byDepth, nil)
+			}
+			st.byDepth[d] = append(st.byDepth[d], s)
 			for _, w := range st.waiters[s].Spans() {
 				push(w)
 			}
@@ -318,8 +331,12 @@ func (st *rowWaitsState) drop() []*Span {
 			}
 		}
 	}
-	return out
+	return true
 }
+
+// rowWaitsDropCheck is how many spans drop takes up between two looks at
+// the clock.
+const rowWaitsDropCheck = 64
 
 // summary returns span's summary, computing it if it was dropped.
 func (st *rowWaitsState) summary(span *Span) *waitSummary {
