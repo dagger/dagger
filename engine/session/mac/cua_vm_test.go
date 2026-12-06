@@ -4,6 +4,7 @@ package mac
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,39 +20,11 @@ import (
 )
 
 func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "dagger-cua-capacity-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0700))
-	socket := filepath.Join(dir, "daemon.sock")
-	listener, err := net.Listen("unix", socket)
-	require.NoError(t, err)
 	var attempts atomic.Int32
-	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
-		method, _ := grpc.MethodFromServerStream(stream)
-		switch method {
-		case cuaSandboxRPC + "CreateSandboxStream":
-			if err := stream.RecvMsg(&CuaRPCCreateStreamRequest{}); err != nil {
-				return err
-			}
-			attempts.Add(1)
-			return status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs")
-		case cuaSandboxRPC + "CancelCreateSandbox", cuaSandboxRPC + "DeleteSandbox":
-			if err := stream.RecvMsg(&CuaRPCSandboxRequest{}); err != nil {
-				return err
-			}
-			return stream.SendMsg(&emptypb.Empty{})
-		}
-		return status.Error(codes.Unimplemented, method)
-	}))
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(server.Stop)
-	api, err := dialCua(socket, dir)
-	require.NoError(t, err)
-	api.lumeReady.Store(true)
-	c := &cuaMachines{host: &cuaBootstrap{client: api}, dir: dir, live: make(map[*cuaAllocation]struct{})}
-	t.Cleanup(func() { require.NoError(t, c.close(t.Context())) })
-
+	c := mockCuaBootDaemon(t, func(_, _ string) error {
+		attempts.Add(1)
+		return status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs")
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -68,7 +41,101 @@ func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Cua boot did not stop after cancellation")
 	}
-	leases, err := filepath.Glob(filepath.Join(dir, "*.lease"))
+	leases, err := filepath.Glob(filepath.Join(c.dir, "*.lease"))
 	require.NoError(t, err)
 	require.Empty(t, leases)
+}
+
+func TestCuaBootChecksMatchingLumeCapacityLog(t *testing.T) {
+	const capacity = "The number of virtual machines exceeds the limit. The maximum supported number of active virtual machines has been reached."
+	for _, tc := range []struct {
+		name          string
+		otherVM       bool
+		stale         bool
+		logError      string
+		otherRPCError bool
+		wantRetry     bool
+	}{
+		{name: "matching VM at capacity", logError: capacity, wantRetry: true},
+		{name: "another VM at capacity", logError: capacity, otherVM: true},
+		{name: "stale capacity log", logError: capacity, stale: true},
+		{name: "unrelated Lume error", logError: "guest disk is full"},
+		{name: "unrelated daemon error", logError: capacity, otherRPCError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			c := mockCuaBootDaemon(t, func(dir, name string) error {
+				if attempts.Add(1) > 1 {
+					return status.Error(codes.InvalidArgument, "received retry")
+				}
+				logDir := filepath.Join(dir, "home", "vmm", "lume")
+				if err := os.MkdirAll(logDir, 0700); err != nil {
+					return err
+				}
+				loggedName := name
+				if tc.otherVM {
+					loggedName = "dagger-aaaaaaaaaaaaaaaaaaaaaaaaaa"
+				}
+				when := time.Now().UTC()
+				if tc.stale {
+					when = when.Add(-time.Minute)
+				}
+				line := fmt.Sprintf("[%s] ERROR: Failed in VM.run errorType=NSError name=%s error=%s\n",
+					when.Format(time.RFC3339), loggedName, tc.logError)
+				if err := os.WriteFile(filepath.Join(logDir, "serve.log"), []byte(line), 0600); err != nil {
+					return err
+				}
+				if tc.otherRPCError {
+					return status.Error(codes.Aborted, "failed to initialize the guest network")
+				}
+				return status.Errorf(codes.Aborted, "lume VM '%s' never started (45s after `lume run`)", name)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err := c.boot(ctx, machine{OS: "macos", Provider: "cua", Arch: "arm64", Image: "test-image"})
+			if tc.wantRetry {
+				require.Equal(t, int32(2), attempts.Load())
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+			} else {
+				require.Equal(t, int32(1), attempts.Load())
+				require.Equal(t, codes.Aborted, status.Code(err))
+			}
+		})
+	}
+}
+
+func mockCuaBootDaemon(t *testing.T, create func(dir, name string) error) *cuaMachines {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "dagger-cua-capacity-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0700))
+	socket := filepath.Join(dir, "daemon.sock")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		switch method {
+		case cuaSandboxRPC + "CreateSandboxStream":
+			var req CuaRPCCreateStreamRequest
+			if err := stream.RecvMsg(&req); err != nil {
+				return err
+			}
+			return create(dir, req.Create.GetName())
+		case cuaSandboxRPC + "CancelCreateSandbox", cuaSandboxRPC + "DeleteSandbox":
+			if err := stream.RecvMsg(&CuaRPCSandboxRequest{}); err != nil {
+				return err
+			}
+			return stream.SendMsg(&emptypb.Empty{})
+		}
+		return status.Error(codes.Unimplemented, method)
+	}))
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	api, err := dialCua(socket, dir)
+	require.NoError(t, err)
+	api.lumeReady.Store(true)
+	c := &cuaMachines{host: &cuaBootstrap{client: api}, dir: dir, live: make(map[*cuaAllocation]struct{})}
+	t.Cleanup(func() { require.NoError(t, c.close(t.Context())) })
+	return c
 }

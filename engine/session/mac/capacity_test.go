@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -11,7 +12,10 @@ import (
 )
 
 func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
-	capacity := cuaBootFailure(status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs"))
+	dir := t.TempDir()
+	started := time.Now()
+	const name = "dagger-aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	capacity := cuaBootFailure(dir, name, started, status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs"))
 	diskLimit := status.Error(codes.ResourceExhausted, "disk quota exceeded")
 	cleanupFailure := errors.Join(capacity, errors.New("failed to delete the allocation"))
 	for _, tc := range []struct {
@@ -27,7 +31,7 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 		},
 		{
 			name:         "disk quota",
-			firstError:   cuaBootFailure(diskLimit),
+			firstError:   cuaBootFailure(dir, name, started, diskLimit),
 			wantError:    diskLimit,
 			wantAttempts: 1,
 		},
