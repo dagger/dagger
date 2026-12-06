@@ -7,11 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel/attribute"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
@@ -31,26 +28,11 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment 
 		return nil, nil, errors.New("invalid shared Cua Mac environment ID")
 	}
 	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: environment, cua: c}
-	pool.reapAll(ctx, false)
-	retried := false
-	for {
-		g, ref, err := pool.acquire(ctx, p, m, "")
-		if !retried && status.Code(err) == codes.ResourceExhausted && pool.reapAll(ctx, true) {
-			retried = true
-			continue
-		}
-		if !errors.Is(err, errSharedMacDraining) {
-			if err == nil {
-				span.SetAttributes(attribute.String("dagger.mac.vm", g.parent.vm))
-			}
-			return g, ref, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
+	g, ref, err := pool.acquireWhenAvailable(ctx, p, m, "", c.capacityOccupied)
+	if err == nil {
+		span.SetAttributes(attribute.String("dagger.mac.vm", g.parent.vm))
 	}
+	return g, ref, err
 }
 
 func (pool sharedMacPool) bootCua(ctx context.Context, m machine) (sharedMacVM, error) {

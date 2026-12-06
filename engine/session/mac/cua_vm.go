@@ -116,12 +116,59 @@ func (c *cuaMachines) init() (*cuaBootstrap, string, error) {
 }
 
 func (c *cuaMachines) boot(ctx context.Context, m machine) (*guest, error) {
-	name := cuaGuestPrefix + strings.ToLower(rand.Text())
-	g, err := c.bootNamed(ctx, m, name, true)
-	if status.Code(err) == codes.ResourceExhausted && c.reapShared(ctx, true) {
+	return c.acquireWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
 		return c.bootNamed(ctx, m, cuaGuestPrefix+strings.ToLower(rand.Text()), true)
+	})
+}
+
+func (c *cuaMachines) acquireWhenAvailable(ctx context.Context, acquire func(context.Context) (*guest, error)) (*guest, error) {
+	return acquireMacWhenAvailable(ctx, acquire, func(ctx context.Context) bool {
+		return c.reapShared(ctx, true)
+	}, c.capacityOccupied)
+}
+
+func cuaBootFailure(err error) error {
+	message := status.Convert(err).Message()
+	if reportsMacVMCountLimit(message) || strings.Contains(message, "this Mac is already running its limit of macOS VMs") {
+		return &macCapacityError{err: err}
 	}
-	return g, err
+	// The pinned daemon reports the VM limit in a gRPC error message. If
+	// it identifies the VMs, query them before making another clone.
+	_, listed, ok := strings.Cut(message, "this Mac already runs ")
+	if ok {
+		_, holders, ok := strings.Cut(listed, " macOS VMs (")
+		if names, _, suffix := strings.Cut(holders, "); Apple allows "); ok && suffix && names != "" {
+			return &macCapacityError{err: err, holders: strings.Split(names, ", ")}
+		}
+	}
+	return err
+}
+
+func (c *cuaMachines) capacityOccupied(ctx context.Context, failure *macCapacityError) bool {
+	if len(failure.holders) == 0 {
+		return false
+	}
+	host, _, err := c.init()
+	if err != nil {
+		return false
+	}
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	api, err := host.Connect(check)
+	if err != nil {
+		return false
+	}
+	for _, holder := range failure.holders {
+		var response CuaRPCSandboxResponse
+		if err := api.conn.Invoke(check, cuaSandboxRPC+"GetSandbox", &CuaRPCSandboxRequest{Name: "local:" + holder}, &response); err != nil {
+			return false
+		}
+		vm, err := unpackCuaSandbox(holder, response.Sandbox)
+		if err != nil || vm.State != 1 && vm.State != 2 { // provisioning or running
+			return false
+		}
+	}
+	return true
 }
 
 func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, dedicated bool) (_ *guest, rerr error) {
@@ -171,7 +218,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	a.createInProgress = true
 	_, err = api.CreateSandbox(ctx, a.name, m.Image, nil, m.CPUs, m.MemoryMiB)
 	if err != nil {
-		return nil, errors.Join(err, a.dispose(ctx), base.Close())
+		return nil, errors.Join(cuaBootFailure(err), a.dispose(ctx), base.Close())
 	}
 	a.createInProgress = false
 	if err := base.Close(); err != nil {

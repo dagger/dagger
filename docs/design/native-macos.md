@@ -144,7 +144,7 @@ Include the resolved base and input machine state, container contents, working d
 
 ## 5. Isolation and capacity
 
-The VM host owns allocations and cleanup across clients. Start commands and interactive services in private guests, including builds that discard machine changes. A dirty guest may return to capacity only after the provider verifies reset or destruction. Cloning from a stopped base or snapshot provides independent branches. Queue or report unavailable capacity when every guest slot is occupied. A future warm pool can keep clean guests ready. It must preserve the same starting-state contract.
+The VM host owns allocations and cleanup across clients. Start commands and interactive services in private guests, including builds that discard machine changes. A dirty guest may return to capacity only after the provider verifies reset or destruction. Cloning from a stopped base or snapshot provides independent branches. When the host reaches its active VM limit, wait for capacity. A caller can cancel the wait. Independent checks can run concurrently as guest slots become available. A future warm pool can keep clean guests ready. It must preserve the same starting-state contract.
 
 Use `dagger mac status` on the allocator host to inspect reservations and owner trace IDs. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
 

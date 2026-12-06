@@ -90,8 +90,9 @@ func (c *cuaMachines) bootFromActionState(ctx context.Context, m machine, state 
 	if state == "" {
 		return c.boot(ctx, m)
 	}
-	name := cuaGuestPrefix + strings.ToLower(rand.Text())
-	return c.forkActionState(ctx, m, state, name)
+	return c.acquireWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
+		return c.forkActionState(ctx, m, state, cuaGuestPrefix+strings.ToLower(rand.Text()))
+	})
 }
 
 func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string) (_ *guest, rerr error) {
@@ -126,7 +127,7 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	var response CuaRPCSandboxResponse
 	request := &CuaRPCForkRequest{Source: state, Name: name}
 	if err := api.conn.Invoke(ctx, cuaSandboxRPC+"ForkSandbox", request, &response); err != nil {
-		return nil, err
+		return nil, cuaBootFailure(err)
 	}
 	if _, err := unpackCuaSandbox(name, response.Sandbox); err != nil {
 		return nil, err
