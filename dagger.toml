@@ -97,10 +97,6 @@ version = "4.0.1"
 source = ".dagger/modules/java-client-dev"
 legacy-default-path = true
 
-# Select this environment on a runner with a Mac provider.
-[env.mac-provision.modules.mac-sdk-provision]
-source = ".dagger/modules/mac-sdk-provision"
-
 [modules.markdown-lint]
 source = "modules/markdownlint"
 legacy-default-path = true
@@ -183,6 +179,10 @@ lock = true
 # changes under dagql/tla.
 [env.dev.modules.tla-check]
 source = ".dagger/modules/tla-check"
+
+# Mac provisioning checks require a release runner with a Mac provider.
+[env.release.modules.mac-sdk-provision]
+source = ".dagger/modules/mac-sdk-provision"
 
 [modules.engine-lab]
 source = ".dagger/modules/engine-lab"
