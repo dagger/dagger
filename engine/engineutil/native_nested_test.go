@@ -47,7 +47,7 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
 	require.NoError(t, err)
 	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "session", ClientID: "workspace-owner"})
-	handler := &nativeNestedTestHandler{registrations: make(chan nativeNestedRegistration, 3), serveScopes: make(chan bool, 3)}
+	handler := &nativeNestedTestHandler{registrations: make(chan nativeNestedRegistration, 3), serveScopes: make(chan bool, 5)}
 	bk := &Client{Opts: &Opts{SessionHandler: handler}}
 	var observed atomic.Int32
 	dial, closeSession, err := bk.StartNativeNestedClient(ctx, &engine.ClientMetadata{
@@ -74,18 +74,22 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 	}
 	require.Equal(t, http.StatusUnauthorized, request(engine.QueryEndpoint, "", nil))
 	require.Equal(t, http.StatusUnauthorized, request(engine.QueryEndpoint, "incorrect", nil))
+	require.Equal(t, http.StatusUnauthorized, request(engine.InitEndpoint, "incorrect", nil))
 	require.Zero(t, handler.registered.Load())
 	require.Zero(t, observed.Load())
 	require.Equal(t, http.StatusOK, request(engine.SessionAttachablesEndpoint, "lease-token", &engine.ClientMetadata{ClientID: "mac-helper"}))
 	require.Zero(t, observed.Load())
+	require.Equal(t, http.StatusOK, request(engine.InitEndpoint, "lease-token", nil))
+	require.EqualValues(t, 1, observed.Load())
 	require.Equal(t, http.StatusOK, request(engine.QueryEndpoint, "lease-token", nil))
 	require.Equal(t, http.StatusOK, request(engine.QueryEndpoint, "lease-token", &engine.ClientMetadata{ClientID: "guest-cli"}))
-	require.EqualValues(t, 2, observed.Load())
+	require.Equal(t, http.StatusOK, request(engine.SessionAttachablesEndpoint, "lease-token", &engine.ClientMetadata{ClientID: "mac-helper"}))
+	require.EqualValues(t, 4, observed.Load())
 	require.EqualValues(t, 2, handler.registered.Load())
 	require.True(t, handler.fromExecHelper.Load())
 	require.Equal(t, nativeNestedRegistration{client: "mac-helper", parent: "parent", bootstrap: "mac-helper", session: "session"}, <-handler.registrations)
 	require.Equal(t, nativeNestedRegistration{client: "guest-cli", parent: "parent", bootstrap: "mac-helper", session: "session"}, <-handler.registrations)
-	for range 3 {
+	for range 5 {
 		require.False(t, <-handler.serveScopes)
 	}
 	closeSession()

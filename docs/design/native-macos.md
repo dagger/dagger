@@ -118,6 +118,8 @@ With `dagger -i`, a failed command can open a shell in its original container di
 
 Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the private guest and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the guest. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the guest serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before machine capture.
 
+Results from commands that use the nested API are private to that execution. Helper registration alone permits cache reuse under the usual action rules.
+
 Set `disableDaggerInDagger: true` to run a command or open a terminal without this session. The SDK release checks use this option to test provisioning their own CLI and engine.
 
 ### 3.3 Example

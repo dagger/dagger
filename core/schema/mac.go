@@ -44,7 +44,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Doc("Make a service's exposed TCP ports available to Mac commands under the given hostname.").
 			Args(dagql.Arg("alias").Doc("A DNS label for the service inside the guest."), dagql.Arg("service").Doc("The service to bind.")),
 		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).Doc("Supply a secret variable to later commands."),
-		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).
+		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
 			Args(
 				dagql.Arg("args").Doc("The executable and its arguments."),
@@ -70,8 +70,8 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last command."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
-		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
-		dagql.NodeFunc("__macContainerWorkspace", core.MacContainerWorkspace).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
+		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).PassthroughTelemetry(),
+		dagql.NodeFunc("__macContainerWorkspace", core.MacContainerWorkspace).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).PassthroughTelemetry(),
 	}.Install(srv)
 }
 

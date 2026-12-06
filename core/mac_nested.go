@@ -12,7 +12,7 @@ import (
 
 type macNestedSession struct {
 	token, clientID string
-	queried         atomic.Bool
+	used            atomic.Bool
 	close           func()
 }
 
@@ -41,7 +41,7 @@ func startMacNestedSession(ctx context.Context) (context.Context, *macNestedSess
 		AllowedLLMModules: parentMD.AllowedLLMModules, UseRecipeIDsByDefault: parentMD.UseRecipeIDsByDefault,
 		EngineWork: IsEngineWork(ctx),
 	}
-	dial, closeSession, err := bk.StartNativeNestedClient(ctx, md, func() { session.queried.Store(true) })
+	dial, closeSession, err := bk.StartNativeNestedClient(ctx, md, func() { session.used.Store(true) })
 	if err != nil {
 		return nil, nil, err
 	}
