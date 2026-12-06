@@ -90,6 +90,42 @@ func TestMacContainerNoCacheMakesNewAction(t *testing.T) {
 	require.NotEqual(t, a.EngineResultID(), b.EngineResultID())
 }
 
+func TestMacExecSeparatesHeldParents(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, dag := env.open(t)
+	owner, err := engine.ClientMetadataFromContext(ctx)
+	require.NoError(t, err)
+	var base dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &base, dagql.Selector{Field: "mac"}))
+	command := func(parent string) uint64 {
+		t.Helper()
+		var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
+		newLease = func(kind engine.ClientLeaseKind, ownerID string) *engine.ClientLifecycleLease {
+			return engine.NewClientLifecycleLease(kind, ownerID, nil, func(kind engine.ClientLeaseKind, ownerID string) (*engine.ClientLifecycleLease, error) {
+				return newLease(kind, ownerID), nil
+			})
+		}
+		lease := newLease(engine.ClientLeaseRequest, parent)
+		defer lease.Release()
+		scope, err := engine.NewClientScope(&engine.ClientMetadata{SessionID: owner.SessionID, ClientID: parent}, lease)
+		require.NoError(t, err)
+		ctx, err := engine.ContextWithClientScope(ctx, scope)
+		require.NoError(t, err)
+		ctx = engine.ContextWithClientMetadata(ctx, owner)
+		var result dagql.ObjectResult[*core.MacContainer]
+		require.NoError(t, dag.Select(ctx, base, &result, dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+			{Name: "discardMachineChanges", Value: dagql.Boolean(true)},
+		}}))
+		id, err := result.Self().LastAction.ID()
+		require.NoError(t, err)
+		return id.EngineResultID()
+	}
+	first := command("mac-first-parent")
+	require.Equal(t, first, command("mac-first-parent"))
+	require.NotEqual(t, first, command("mac-second-parent"))
+}
+
 func TestMacWorkspaceHandleIsSessionScoped(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, dag := env.open(t)
