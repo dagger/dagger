@@ -155,3 +155,38 @@ func TestMacContainerSyncEvaluatesAbsoluteCopySource(t *testing.T) {
 	err = srv.Select(ctx, staged, &synced, dagql.Selector{Field: "sync"})
 	require.ErrorContains(t, err, "Mac copy source failed")
 }
+
+func TestMacContainerServiceBinding(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, srv := env.open(t)
+	dagql.Fields[*core.Query]{
+		dagql.Func("macTestService", func(context.Context, *core.Query, struct{}) (*core.Service, error) {
+			return &core.Service{}, nil
+		}),
+	}.Install(srv)
+	var base, bound, rebound, next dagql.ObjectResult[*core.MacContainer]
+	var service dagql.ObjectResult[*core.Service]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &base, dagql.Selector{Field: "mac"}))
+	require.NoError(t, srv.Select(ctx, srv.Root(), &service, dagql.Selector{Field: "macTestService"}))
+	id, err := service.ID()
+	require.NoError(t, err)
+	bind := func(alias string) dagql.Selector {
+		return dagql.Selector{Field: "withServiceBinding", Args: []dagql.NamedInput{
+			{Name: "alias", Value: dagql.String(alias)}, {Name: "service", Value: dagql.NewID[*core.Service](id)},
+		}}
+	}
+	require.ErrorContains(t, srv.Select(ctx, base, &bound, bind("invalid alias")), "invalid Mac service alias")
+	require.NoError(t, srv.Select(ctx, base, &bound, bind("docker")))
+	require.Empty(t, base.Self().Services)
+	require.NoError(t, srv.Select(ctx, bound, &rebound, bind("Docker")))
+	require.Len(t, rebound.Self().Services, 1)
+	require.NoError(t, srv.Select(ctx, rebound, &next, dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+		{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+		{Name: "discardMachineChanges", Value: dagql.Boolean(true)},
+	}}))
+	action := next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Len(t, action.Services, 1)
+	require.Equal(t, "docker", action.Services[0].Hostname)
+	require.NotEmpty(t, action.Spec.Nonce)
+	require.True(t, action.Spec.Action.SkipCache)
+}

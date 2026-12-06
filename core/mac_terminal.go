@@ -19,6 +19,9 @@ import (
 )
 
 func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string) (rerr error) {
+	if len(container.Services) != 0 {
+		return errors.New("Mac terminal does not yet support service bindings")
+	}
 	if len(args) == 0 {
 		args = []string{"/bin/zsh"}
 	}

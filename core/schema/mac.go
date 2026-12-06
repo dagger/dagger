@@ -40,6 +40,9 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("withFile", s.withFile).Doc("Copy a file to a path on the Mac."),
 		dagql.Func("withWorkdir", s.workdir).Doc("Set the working directory for later operations. The initial working directory is the container root."),
 		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for later commands."),
+		dagql.Func("withServiceBinding", s.withServiceBinding).
+			Doc("Make a service's exposed TCP ports available to Mac commands under the given hostname.").
+			Args(dagql.Arg("alias").Doc("A DNS label for the service inside the guest."), dagql.Arg("service").Doc("The service to bind.")),
 		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).Doc("Supply a secret variable to later commands."),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput)).
 			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
@@ -275,6 +278,28 @@ func (macSchema) env(_ context.Context, t *core.MacContainer, a struct{ Name, Va
 	}
 	cp.Env[a.Name] = a.Value
 	return cp, nil
+}
+
+func (macSchema) withServiceBinding(ctx context.Context, c *core.MacContainer, args containerWithServiceBindingArgs) (*core.MacContainer, error) {
+	if !mac.ValidServiceAlias(args.Alias) {
+		return nil, fmt.Errorf("invalid Mac service alias %q", args.Alias)
+	}
+	service, err := args.Service.Load(ctx, dagql.CurrentDagqlServer(ctx))
+	if err != nil {
+		return nil, err
+	}
+	cp := *c
+	cp.Services = slices.Clone(c.Services)
+	alias := strings.ToLower(args.Alias)
+	binding := core.ServiceBinding{Hostname: alias, Aliases: core.AliasSet{alias}, Service: service}
+	for i, existing := range cp.Services {
+		if existing.Hostname == alias {
+			cp.Services[i] = binding
+			return &cp, nil
+		}
+	}
+	cp.Services = append(cp.Services, binding)
+	return &cp, nil
 }
 
 func (macSchema) secret(ctx context.Context, t *core.MacContainer, a struct {

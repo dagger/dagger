@@ -198,6 +198,7 @@ type MacActionSpec struct {
 }
 
 type MacWorkspaceSpec struct {
+	ServiceAliases []string `json:",omitempty"`
 	Action         macexec.Action
 	Exclusive      bool
 	Affinity       string
@@ -211,6 +212,7 @@ type MacWorkspaceSpec struct {
 // MacWorkspaceLazy represents either one client-bound action or the overlay
 // that applies its declared outputs to the input workspace.
 type MacWorkspaceLazy struct {
+	Services ServiceBindings
 	LazyState
 	Parent           dagql.ObjectResult[*Directory]
 	Machine          dagql.ObjectResult[*Mac]

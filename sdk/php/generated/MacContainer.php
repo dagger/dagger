@@ -70,6 +70,17 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Make a service's exposed TCP ports available to Mac commands under the given hostname.
+     */
+    public function withServiceBinding(string $alias, Service $service): MacContainer
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withServiceBinding');
+        $innerQueryBuilder->setArgument('alias', $alias);
+        $innerQueryBuilder->setArgument('service', $service);
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Supply a secret variable to later commands.
      */
     public function withSecretVariable(string $name, Secret $secret): MacContainer
