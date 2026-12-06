@@ -39,7 +39,7 @@ type MacSdkProvision {
   }
 
   runSuite(suite: String!, sdk: String!, tools: Directory!): Void {
-    let dockerEngine = engine ?? docker.engine(persist: false)
+    let dockerEngine = engine ?? docker.engine(version: dockerVersion, persist: false)
     let imageTag = if (version == "head") { "main" } else { version }
     let image = if (engineImage == "") { "registry.dagger.io/engine:" + imageTag } else { engineImage }
     let releasePath = if (version.hasPrefix("v")) { "releases/" + version.trimPrefix("v") } else { "main/" + version }

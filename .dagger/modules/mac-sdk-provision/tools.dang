@@ -26,8 +26,11 @@ let bunTools: Directory! {
   nodeTools.withFile("bin/bun", bun.file("bun"))
 }
 
+# Docker 28 can fall back to vfs when overlay mounts fail.
+let dockerVersion = "28.5.1"
+
 let dockerCLI: File! {
-  Dagger.http("https://download.docker.com/mac/static/stable/aarch64/docker-28.5.1.tgz")
+  Dagger.http("https://download.docker.com/mac/static/stable/aarch64/docker-" + dockerVersion + ".tgz")
     .extract(stripComponents: 1, include: ["docker"])
     .file("docker")
 }
