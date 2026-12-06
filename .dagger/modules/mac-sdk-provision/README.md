@@ -1,19 +1,18 @@
 # Test SDK provisioning on macOS
 
-The `release` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. The default workspace environment omits these checks. Each check runs one SDK suite in a fresh macOS 15 Apple silicon guest. The SDK downloads the Darwin CLI, verifies its published checksum, and opens a real engine session. Node and Bun run the same TypeScript tests under different runtimes.
+The `release` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. Each check runs one SDK suite in a fresh macOS 15 Apple silicon guest. The SDK downloads the published macOS CLI, checks its checksum, and opens a Dagger engine session. Node and Bun run the same TypeScript tests with different runtimes.
 
-From the repository root, list the checks, set the engine URL that the **guest** can reach, and run one check.
+Use a CLI and engine that support `MacContainer.withServiceBinding`. From the repository root, list the checks and run one check.
 
 ```sh
 dagger --env release check --module mac-sdk-provision --list
-dagger --env release module settings --global mac-sdk-provision runner-host "$TEST_ENGINE"
 dagger --env release check --module mac-sdk-provision --name node
 ```
 
-Use a CLI and engine with the MacContainer API. The `--global` setting is local to your account and keyed to this workspace. Run all four suites with `dagger --env release check mac-sdk-provision`. The CLI schedules independent checks concurrently. The default CLI comes from main. Set the module's `version` to select a main commit SHA or release tag.
+Run all four checks in parallel with `dagger --env release check mac-sdk-provision`. The private Docker-in-Docker service from `dagger.io/docker` starts the published Dagger engine image. By default, the module uses the CLI and engine image from main. Set `version` to test a specific release tag or commit SHA. Set `engine-image` to select a different Dagger engine image.
+
+To use a different Docker daemon, supply the optional `engine` argument as a `Service`. The service must expose the Docker API on TCP port 2375. Use a dedicated daemon because the published CLI manages Dagger engine containers on it.
 
 ## Release job
 
-Set the repository variable `MAC_PROVISION_RUNNER` to the label of an ephemeral runner with a Mac-capable CLI, engine, and provider. Give each job its own disposable Linux Docker daemon reachable from the guest with mutual TLS. Set the runner environment variable `MAC_PROVISION_CONTEXT_FILE` to an absolute path outside the checkout containing the base64-encoded Docker context export. Only the runner account should be able to read it.
-
-The release job runs the four checks in one Dagger session. The published CLI uses the runner's Docker context to start the release engine image. The runner removes the daemon and its credentials when the job ends. The hosted Intel job stays active.
+Set the repository variable `MAC_PROVISION_RUNNER` to the label of an ephemeral runner with a Mac-capable CLI, engine, and provider. The release job supplies the published Dagger engine image and runs all four checks in one Dagger session.

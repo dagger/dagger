@@ -200,11 +200,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          : "${MAC_PROVISION_CONTEXT_FILE:?missing runner Docker context}"
           dagger --env release module settings mac-sdk-provision version "$VERSION"
           dagger --env release module settings mac-sdk-provision release-base "https://$RELEASE_FQDN/dagger"
-          dagger --env release module settings mac-sdk-provision runner-host "docker-image://$ENGINE_IMAGE:$VERSION"
-          dagger --env release module settings mac-sdk-provision docker-context "file://$MAC_PROVISION_CONTEXT_FILE"
+          dagger --env release module settings mac-sdk-provision engine-image "$ENGINE_IMAGE:$VERSION"
           dagger --env release check mac-sdk-provision
 
   # TODO: daggerize provisioning tests

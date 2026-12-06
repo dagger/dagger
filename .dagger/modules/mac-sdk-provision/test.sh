@@ -6,6 +6,8 @@ export PATH="$tools/bin:$tools/go/bin:$tools/node/bin:$tools/yarn/bin:$PATH"
 export HOME="$PWD/home" TMPDIR="$PWD/tmp"
 mkdir -p "$HOME" "$TMPDIR"
 unset DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN _EXPERIMENTAL_DAGGER_CLI_BIN
+unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY
+export DOCKER_CONFIG="$HOME/.docker"
 
 dump_engine_logs() {
   while IFS= read -r id; do
@@ -13,19 +15,9 @@ dump_engine_logs() {
   done < <(docker ps -aq --filter name=dagger-engine)
 }
 
-if [[ $_EXPERIMENTAL_DAGGER_RUNNER_HOST == docker-image://* ]]; then
-  export DOCKER_CONFIG="$HOME/.docker"
-  printf '%s' "${PROVISION_DOCKER_CONTEXT:?Set a Docker context for the test daemon.}" |
-    base64 -D | docker context import provision - >&2
-  unset PROVISION_DOCKER_CONTEXT
-  export DOCKER_CONTEXT=provision
-
-  # The SDK gives the CLI five minutes to start its engine. Pull before that timer.
-  image=${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}
-  image=${image%%\?*}
-  trap dump_engine_logs EXIT
-  docker pull "$image" >&2
-fi
+# The SDK gives the CLI five minutes to start its engine. Pull before that timer.
+trap dump_engine_logs EXIT
+docker pull "${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}" >&2
 
 cd src
 case "${1:-}" in
