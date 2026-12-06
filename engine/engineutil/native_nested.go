@@ -13,7 +13,7 @@ import (
 
 // StartNativeNestedClient serves one leased guest's nested engine API on
 // loopback. The guest runs the normal exec session helper to supply attachables.
-func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientMetadata, onQuery func()) (func(context.Context) (net.Conn, error), func(), error) {
+func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientMetadata, onUse func()) (func(context.Context) (net.Conn, error), func(), error) {
 	if c.Opts == nil || c.SessionHandler == nil || md == nil || md.ClientID == "" || md.ClientSecretToken == "" {
 		return nil, nil, fmt.Errorf("missing native nested client configuration")
 	}
@@ -40,6 +40,7 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 	protocols.SetUnencryptedHTTP2(true)
 	var admission sync.Mutex
 	closed := false
+	helperRequestSeen := false
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return serveCtx },
 		Protocols:   protocols,
@@ -56,8 +57,15 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 				http.Error(w, "nested client proxy is closed", http.StatusGone)
 				return
 			}
-			if req.URL.Path == engine.QueryEndpoint {
-				onQuery()
+			helperRegistration := false
+			if !helperRequestSeen && req.Method == http.MethodGet && req.URL.Path == engine.SessionAttachablesEndpoint {
+				client, err := engine.ClientMetadataFromHTTPHeaders(req.Header)
+				helperRegistration = err == nil && client != nil && client.ClientID == md.ClientID
+			}
+			if helperRegistration {
+				helperRequestSeen = true
+			} else {
+				onUse()
 			}
 			admission.Unlock()
 			transport, requestMD, status, err := transports.transportForRequest(req)

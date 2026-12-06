@@ -346,11 +346,40 @@ type MacActionArgs struct {
 	Spec string `internal:"true"`
 }
 
+// MacExecutionParentInput scopes construction of a Mac command to the client
+// that can delegate its nested session. Effective metadata may instead name
+// a shared workspace owner.
+var MacExecutionParentInput = dagql.ImplicitInput{
+	Name: "cacheMacExecutionParent",
+	Resolver: func(ctx context.Context, _ map[string]dagql.Input) (dagql.Input, error) {
+		return dagql.String(macExecutionParentKey(ctx)), nil
+	},
+}
+
+func macExecutionParentKey(ctx context.Context) string {
+	if scope, ok := engine.ClientScopeFromContext(ctx); ok {
+		return scope.SessionID() + "\x00" + scope.ClientID()
+	}
+	return ""
+}
+
 // ValidateMacActionInput runs before a cache lookup. A caller cannot replay an
 // action solely from an environment ID and workspace digest.
-func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a MacActionArgs, _ *dagql.CallRequest) error {
-	_, _, err := cachedMacActionInput(ctx, a)
-	return err
+func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a MacActionArgs, req *dagql.CallRequest) error {
+	_, spec, err := cachedMacActionInput(ctx, a)
+	if err != nil {
+		return err
+	}
+	if spec.NestedSession {
+		// Commands can discover parent-specific inputs by calling the nested
+		// API. The cache isolates that discovery per caller and keeps results
+		// that used the nested API private to their execution.
+		req.ResolveObservedInputs = ResolveObservedMacInputs
+		if parent := macExecutionParentKey(ctx); parent != "" && req.ConcurrencyKey != "" {
+			req.ConcurrencyKey += "\x00" + parent
+		}
+	}
+	return nil
 }
 
 func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActionInput, spec MacActionSpec, _ error) {
@@ -454,22 +483,26 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 		lease.NestedSessionClientId = nested.clientID
 	}
 	dir := NewMacDirectory(request.workspace, nil)
-	if err := dir.runPackedMacAction(ctx, request.packed, request.state.client, &lease, spec.Action); err != nil {
-		return res, err
-	}
+	actionErr := dir.runPackedMacAction(ctx, request.packed, request.state.client, &lease, spec.Action)
 	if nested != nil {
 		// Stop accepting requests before deciding whether this result can be shared.
 		nested.close()
 	}
-	return cachedMacActionResult(ctx, dir, nested != nil && nested.queried.Load())
+	return cachedMacActionResult(ctx, dir, nested != nil && nested.used.Load(), actionErr)
 }
 
-func cachedMacActionResult(ctx context.Context, dir *Directory, queried bool) (dagql.ObjectResult[*Directory], error) {
+func cachedMacActionResult(ctx context.Context, dir *Directory, usedNestedSession bool, actionErr error) (res dagql.ObjectResult[*Directory], _ error) {
+	if usedNestedSession {
+		dagql.RecordObservedInputs(ctx, dagql.ObservedInput{Selector: privateMacCacheSelector})
+		dagql.DeclinePersistence(ctx)
+	}
+	if actionErr != nil {
+		return res, actionErr
+	}
 	res, err := dagql.NewObjectResultForCurrentCall(ctx, dagql.CurrentDagqlServer(ctx), dir)
-	if err != nil || !queried {
+	if err != nil || !usedNestedSession {
 		return res, err
 	}
-	dagql.DeclinePersistence(ctx)
 	return BindMacSession(ctx, res, true)
 }
 
