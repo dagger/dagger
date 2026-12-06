@@ -3,6 +3,7 @@ package mac
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -52,6 +53,75 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 				}
 				return wantGuest, nil
 			}, func(context.Context) bool { return true }, func(context.Context, *macCapacityError) bool { return false })
+			require.Equal(t, tc.wantAttempts, attempts)
+			require.ErrorIs(t, err, tc.wantError)
+			if tc.wantError == nil {
+				require.Same(t, wantGuest, g)
+			}
+		})
+	}
+}
+
+func TestMacAcquisitionRetriesCuaSSHSetupTimeoutOnce(t *testing.T) {
+	timeout := fmt.Errorf("wait for Cua SSH: %w", errCuaSSHSetupTimeout)
+	secondTimeout := fmt.Errorf("wait for the second Cua guest: %w", errCuaSSHSetupTimeout)
+	cleanupFailure := errors.Join(timeout, errors.New("failed to delete the allocation"))
+	for _, tc := range []struct {
+		name          string
+		failures      []error
+		cancelOnFirst bool
+		wantError     error
+		wantAttempts  int
+	}{
+		{
+			name:         "fresh guest succeeds",
+			failures:     []error{timeout},
+			wantAttempts: 2,
+		},
+		{
+			name:         "fresh guest also times out",
+			failures:     []error{timeout, secondTimeout},
+			wantError:    secondTimeout,
+			wantAttempts: 2,
+		},
+		{
+			name:         "cleanup fails",
+			failures:     []error{cleanupFailure},
+			wantError:    cleanupFailure,
+			wantAttempts: 1,
+		},
+		{
+			name:         "unrelated deadline expires",
+			failures:     []error{context.DeadlineExceeded},
+			wantError:    context.DeadlineExceeded,
+			wantAttempts: 1,
+		},
+		{
+			name:          "caller cancels during setup",
+			failures:      []error{timeout},
+			cancelOnFirst: true,
+			wantError:     context.Canceled,
+			wantAttempts:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var attempts int
+			wantGuest := &guest{}
+			g, err := acquireMacWhenAvailable(ctx, func(context.Context) (*guest, error) {
+				if attempts == 0 && tc.cancelOnFirst {
+					cancel()
+				}
+				attempts++
+				if attempts <= len(tc.failures) {
+					return nil, tc.failures[attempts-1]
+				}
+				return wantGuest, nil
+			}, func(context.Context) bool {
+				t.Error("SSH setup must not trigger capacity reclamation")
+				return true
+			}, func(context.Context, *macCapacityError) bool { return false })
 			require.Equal(t, tc.wantAttempts, attempts)
 			require.ErrorIs(t, err, tc.wantError)
 			if tc.wantError == nil {

@@ -30,7 +30,7 @@ const cuaGuestUser = "dagger"
 func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr error) {
 	ctx, span := startSpan(ctx, "Prepare Cua Mac SSH")
 	defer endSpan(span, &rerr)
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Minute, errCuaSSHSetupTimeout)
 	defer cancel()
 	a := g.cuaAllocation
 	a.keyDir = filepath.Join(a.fleet.dir, a.name)
@@ -101,16 +101,11 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 		"/usr/bin/sudo", "-S", "-k", "-p", "", "/bin/sh", "-c",
 		configureCuaSSH, "--", fmt.Sprint(m.AllowRoot), cuaImageSSHUser, cuaImageSSHPassword, cuaGuestUser, a.name, fmt.Sprint(m.usesScopedCuaRoot()),
 	}))
+	stage, confirmation := cuaSSHSetupResult(result)
 	if err != nil {
-		stage := strings.TrimSpace(string(result))
-		switch stage {
-		case "find setup share", "set guest hostname", "end image desktop session", "rename guest account", "update guest groups", "install SSH keys", "check SSH settings", "change guest password", "configure sudo", "enable Screen Sharing":
-			return fmt.Errorf("%s in the Cua Mac: %w", stage, err)
-		default:
-			return fmt.Errorf("run the SSH setup script in the Cua Mac: %w", err)
-		}
+		return cuaSSHSetupCommandError(ctx, stage, err)
 	}
-	if strings.TrimSpace(string(result)) != nonce {
+	if confirmation != nonce {
 		return errCuaSSHSetup
 	}
 	if err := os.RemoveAll(share); err != nil {
@@ -171,6 +166,39 @@ func (g *guest) connectCuaSSH(dir, name string) error {
 }
 
 var errCuaSSHSetup = errors.New("guest did not confirm Cua SSH setup")
+var errCuaSSHSetupTimeout = fmt.Errorf("SSH setup timed out: %w", context.DeadlineExceeded)
+
+func cuaSSHSetupCommandError(ctx context.Context, stage string, err error) error {
+	if stage == "" {
+		stage = "run the SSH setup script"
+	}
+	var missing *ssh.ExitMissingError
+	if context.Cause(ctx) == errCuaSSHSetupTimeout && errors.As(err, &missing) {
+		err = errCuaSSHSetupTimeout
+	}
+	return fmt.Errorf("%s in the Cua Mac: %w", stage, err)
+}
+
+func cuaSSHSetupResult(result []byte) (stage, confirmation string) {
+	confirmed := false
+	for line := range strings.SplitSeq(strings.TrimSpace(string(result)), "\n") {
+		step, ok := strings.CutPrefix(line, "dagger-ssh-step ")
+		switch step {
+		case "find setup share", "set guest hostname", "end image desktop session", "rename guest account",
+			"update guest groups", "install SSH keys", "check SSH settings", "change guest password",
+			"configure sudo", "enable Screen Sharing":
+			if ok && !confirmed {
+				stage = step
+				continue
+			}
+		}
+		if confirmed {
+			return stage, ""
+		}
+		confirmation, confirmed = line, true
+	}
+	return stage, confirmation
+}
 
 const configureCuaSSH = `
 set -eu
@@ -183,8 +211,8 @@ guest_user=$4
 guest_hostname=$5
 scoped_root=$6
 exec 3>&1 1>&2
-stage='find setup share'
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "%s\n" "$stage" >&3; fi; exit "$rc"' EXIT
+step() { printf 'dagger-ssh-step %s\n' "$1" >&3; }
+step 'find setup share'
 for _ in $(/usr/bin/seq 1 60); do
   for share in '/Volumes/My Shared Files/setup/dagger-ssh' '/Volumes/My Shared Files/dagger-ssh'; do
     if [ -f "$share/nonce" ]; then break 2; fi
@@ -192,11 +220,11 @@ for _ in $(/usr/bin/seq 1 60); do
   /bin/sleep 1
 done
 test -s "$share/nonce"
-stage='set guest hostname'
+step 'set guest hostname'
 for name in ComputerName LocalHostName HostName; do
   /usr/sbin/scutil --set "$name" "$guest_hostname"
 done
-stage='end image desktop session'
+step 'end image desktop session'
 # The image can log in automatically. End its GUI session before moving the home.
 loginwindow=/Library/Preferences/com.apple.loginwindow
 if /usr/bin/defaults read "$loginwindow" autoLoginUser >/dev/null 2>&1; then
@@ -212,7 +240,7 @@ for _ in $(/usr/bin/seq 1 30); do
   /bin/sleep 1
 done
 if /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then exit 1; fi
-stage='rename guest account'
+step 'rename guest account'
 old_home=$(/usr/bin/dscl . -read "/Users/$image_user" NFSHomeDirectory)
 old_home=${old_home#NFSHomeDirectory: }
 home=/Users/$guest_user
@@ -222,7 +250,7 @@ test ! -e "$home"
 /usr/bin/dscl . -change "/Users/$image_user" NFSHomeDirectory "$old_home" "$home"
 /usr/bin/dscl . -change "/Users/$image_user" RecordName "$image_user" "$guest_user"
 /usr/bin/dscl . -create "/Users/$guest_user" RealName Dagger
-stage='update guest groups'
+step 'update guest groups'
 groups=$(/usr/bin/dscl . -search /Groups GroupMembership "$image_user")
 # dscl prints a header for each group followed by the members on separate lines.
 printf '%s\n' "$groups" | /usr/bin/awk '/^[^[:space:]]+[[:space:]]+GroupMembership[[:space:]]*=/ {print $1}' | while read -r group; do
@@ -232,7 +260,7 @@ done
 /usr/bin/defaults write "$loginwindow" lastUserName -string "$guest_user"
 test "$(/usr/bin/id -u "$guest_user")" = "$uid"
 if /usr/bin/dscl . -read "/Users/$image_user" RecordName >/dev/null 2>&1; then exit 1; fi
-stage='install SSH keys'
+step 'install SSH keys'
 if /usr/sbin/dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1; then
   /usr/sbin/dseditgroup -o edit -a "$guest_user" -t user com.apple.access_ssh
 fi
@@ -252,13 +280,13 @@ AllowTcpForwarding local
 AllowStreamLocalForwarding local
 X11Forwarding no
 SSHD
-stage='check SSH settings'
+step 'check SSH settings'
 /usr/sbin/sshd -t
-stage='change guest password'
+step 'change guest password'
 password=$(/bin/cat "$share/password")
 /usr/bin/dscl . -passwd "/Users/$guest_user" "$bootstrap_password" "$password" >/dev/null
 /usr/bin/dscl . -authonly "$guest_user" "$password" >/dev/null
-stage='configure sudo'
+step 'configure sudo'
 /usr/bin/install -d -o root -g wheel -m 0755 /private/etc/sudoers.d
 if [ "$allow_root" = true ] && [ "$scoped_root" = false ]; then
   printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$guest_user" > /private/etc/sudoers.d/dagger-mac
@@ -272,7 +300,7 @@ else
 fi
 /bin/chmod 0440 /private/etc/sudoers.d/dagger-mac
 /usr/sbin/visudo -c >/dev/null
-stage='enable Screen Sharing'
+step 'enable Screen Sharing'
 /usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool false
 /usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement ScreenSharingReqPermEnabled -bool false
 /bin/rm -f /Library/Preferences/com.apple.VNCSettings.txt

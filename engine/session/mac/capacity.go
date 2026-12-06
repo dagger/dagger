@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 func reportsMacVMCountLimit(message string) bool {
@@ -23,7 +25,15 @@ func (e *macCapacityError) Unwrap() error { return e.err }
 // A joined cleanup failure must be reported even if the boot also ran out of
 // capacity. Retrying a failed cleanup can strand another allocation.
 func macCapacityFailure(err error) *macCapacityError {
+	failure, _ := retryableMacFailure(err).(*macCapacityError)
+	return failure
+}
+
+func retryableMacFailure(err error) error {
 	for err != nil {
+		if err == errCuaSSHSetupTimeout {
+			return err
+		}
 		switch e := err.(type) {
 		case *macCapacityError:
 			return e
@@ -47,6 +57,7 @@ func acquireMacWhenAvailable(
 	occupied func(context.Context, *macCapacityError) bool,
 ) (*guest, error) {
 	delay := time.Second
+	retriedSSHSetup := false
 	for ctx.Err() == nil {
 		g, err := acquire(ctx)
 		if errors.Is(err, errSharedMacDraining) {
@@ -55,8 +66,14 @@ func acquireMacWhenAvailable(
 			}
 			continue
 		}
-		failure := macCapacityFailure(err)
-		if failure == nil {
+		retryable := retryableMacFailure(err)
+		if retryable == errCuaSSHSetupTimeout && !retriedSSHSetup {
+			retriedSSHSetup = true
+			trace.SpanFromContext(ctx).AddEvent("Retry Mac guest after SSH setup timeout")
+			continue
+		}
+		failure, ok := retryable.(*macCapacityError)
+		if !ok {
 			return g, err
 		}
 		if err := waitForMacCapacity(ctx, failure, delay, reclaim, occupied); err != nil {
