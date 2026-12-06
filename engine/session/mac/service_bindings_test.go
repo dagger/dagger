@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +45,68 @@ func TestMacServiceBindingValidation(t *testing.T) {
 	}
 }
 
+func TestMacServiceHostsPreserveMetadataAndEdits(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires macOS file metadata tools")
+	}
+	dir := t.TempDir()
+	hosts := filepath.Join(dir, "hosts")
+	relay := filepath.Join(dir, "service-relay.pl")
+	original := "127.0.0.1 localhost"
+	require.NoError(t, os.WriteFile(hosts, []byte(original), 0640))
+	require.NoError(t, os.WriteFile(relay, []byte(serviceRelayScript), 0600))
+	command := func(program string, args ...string) string {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), program, args...).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return string(out)
+	}
+	update := func(operation string) {
+		t.Helper()
+		const script = `require shift; update_hosts($ARGV[0], $ARGV[1], '# dagger-mac-service:TEST', [['test-service', '127.77.0.1']]);`
+		command("/usr/bin/perl", "-e", script, relay, hosts, operation)
+	}
+	command("/usr/bin/xattr", "-w", "com.dagger.test", "before", hosts)
+	command("/bin/chmod", "+a", "group:everyone allow read", hosts)
+	acl := func() string {
+		_, entries, _ := strings.Cut(command("/bin/ls", "-le", hosts), "\n")
+		return entries
+	}
+	beforeACL := acl()
+	require.Contains(t, beforeACL, "group:everyone allow read")
+	check := func(contents, attribute string, mtime time.Time) {
+		t.Helper()
+		info, err := os.Stat(hosts)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0640), info.Mode().Perm())
+		require.True(t, mtime.Equal(info.ModTime()), "mtime changed to %s", info.ModTime())
+		require.Equal(t, beforeACL, acl())
+		require.Equal(t, attribute, command("/usr/bin/xattr", "-p", "com.dagger.test", hosts))
+		data, err := os.ReadFile(hosts)
+		require.NoError(t, err)
+		require.Equal(t, contents, string(data))
+	}
+	mtime := time.Unix(1700000000, 123456789)
+	require.NoError(t, os.Chtimes(hosts, mtime, mtime))
+	update("start")
+	check(original+"\n127.77.0.1\ttest-service\t# dagger-mac-service:TEST:no-newline\n", "before\n", mtime)
+	update("remove")
+	check(original, "before\n", mtime)
+
+	update("start")
+	const addition = "192.0.2.1 caller-edit\n"
+	f, err := os.OpenFile(hosts, os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	_, err = f.WriteString(addition)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	command("/usr/bin/xattr", "-w", "com.dagger.test", "after", hosts)
+	edited := mtime.Add(time.Hour)
+	require.NoError(t, os.Chtimes(hosts, edited, edited))
+	update("remove")
+	check(original+"\n"+addition, "after\n", edited)
+}
+
 func TestLiveMacServiceBindings(t *testing.T) {
 	if os.Getenv("DAGGER_TEST_LIVE_SERVICE_BINDINGS") != "1" {
 		t.Skip("requires a cached Cua Sequoia image and a free VM slot")
@@ -72,7 +136,7 @@ allowRoot = false
 	require.NoError(t, err)
 
 	bindings := []*ServiceBinding{{Alias: "dagger-service-one", Ports: []uint32{80}}, {Alias: "dagger-service-two", Ports: []uint32{80}}}
-	relay, err := g.startServiceRelay(ctx, bindings, false)
+	relay, err := g.startServiceRelay(ctx, bindings, false, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, relay.stop()) })
 	p.connections[g.id] = leaseSocket{services: relay, ctx: ctx}

@@ -113,9 +113,16 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 			dagql.Func("workspace", func(context.Context, *Query, struct{}) (*Directory, error) {
 				return macTestDirectory(), nil
 			}).WithInput(dagql.PerClientInput),
-			dagql.FuncWithDynamicInputs("__macAction", func(context.Context, *Query, MacActionArgs) (*Directory, error) {
+			dagql.FuncWithDynamicInputs("__macAction", func(ctx context.Context, _ *Query, args MacActionArgs) (dagql.ObjectResult[*Directory], error) {
 				runs.Add(1)
-				return macTestDirectory(), nil
+				_, spec, err := cachedMacActionInput(ctx, args)
+				if err != nil {
+					return dagql.ObjectResult[*Directory]{}, err
+				}
+				// The guest is outside this cache fixture. Model its query observation.
+				queried := spec.NestedSession && spec.Action.Args[0] == "nested-query-test"
+				ctx = context.WithValue(ctx, macObservationRecorderKey{}, &functionCallMacObservations{})
+				return cachedMacActionResult(ctx, macTestDirectory(), queried)
 			}, ValidateMacActionInput).IsPersistable(),
 		}.Install(srv)
 		scoped := dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
@@ -196,6 +203,19 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.NotEqual(t, output, containerOutput)
 	require.Equal(t, containerOutput, selectAction(second, secondInput, containerSpec))
 
+	nestedSpec := containerSpec
+	nestedSpec.NestedSession = true
+	nestedOutput := selectAction(first, firstInput, nestedSpec)
+	require.NotEqual(t, containerOutput, nestedOutput)
+	require.Equal(t, nestedOutput, selectAction(second, secondInput, nestedSpec))
+
+	queriedSpec := nestedSpec
+	queriedSpec.Action.Args = []string{"nested-query-test"}
+	queriedOutput := selectAction(first, firstInput, queriedSpec)
+	require.Equal(t, queriedOutput, selectAction(first, firstInput, queriedSpec))
+	require.NotEqual(t, queriedOutput, selectAction(second, secondInput, queriedSpec))
+	require.EqualValues(t, 12, runs.Load())
+
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
 	require.NoError(t, cache.Close(base))
@@ -207,7 +227,9 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
 	require.Equal(t, copied, selectAction(third, thirdInput, changed))
 	require.Equal(t, containerOutput, selectAction(third, thirdInput, containerSpec))
-	require.EqualValues(t, 9, runs.Load())
+	require.Equal(t, nestedOutput, selectAction(third, thirdInput, nestedSpec))
+	require.NotEqual(t, queriedOutput, selectAction(third, thirdInput, queriedSpec))
+	require.EqualValues(t, 13, runs.Load())
 }
 
 func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {

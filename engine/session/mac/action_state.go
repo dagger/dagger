@@ -100,6 +100,13 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 		if err := socket.services.stop(); err != nil {
 			return err
 		}
+	}
+	if request.NestedSessionToken != "" {
+		if err := g.stopNestedSession(ctx, request.Root); err != nil {
+			return err
+		}
+	}
+	if len(request.ServiceBindings) != 0 {
 		if err := g.removeServiceBindings(ctx, request.ServiceBindings, request.Root); err != nil {
 			return err
 		}

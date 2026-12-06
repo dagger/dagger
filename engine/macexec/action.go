@@ -180,11 +180,15 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
 	}
 	stopRelay := func() {}
-	if bindings := lease.GetServiceBindings(); len(bindings) > 0 {
+	nested := lease.GetNestedSessionToken() != ""
+	if port := ready.GetNestedSessionPort(); nested != (port > 0) || port > 65535 {
+		return nil, errors.New("the Mac provider did not approve the nested Dagger session for this lease")
+	}
+	if bindings := lease.GetServiceBindings(); len(bindings) > 0 || nested {
 		if !lease.GetPrivateMachine() || !slices.Contains(header.Get(mac.ServiceBindingHeader), "1") {
 			return nil, errors.New("the Mac provider did not approve service bindings for this lease")
 		}
-		stopRelay, err = startServiceBindingRelay(ctx, cancel, client, ready.GetId(), bindings)
+		stopRelay, err = startServiceBindingRelay(ctx, cancel, client, ready.GetId(), bindings, ready.GetNestedSessionPort(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -216,7 +220,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		state = lease.Environment
 	}
 	secretFile := ""
-	if len(lease.Secrets) > 0 {
+	if len(lease.Secrets) > 0 || nested {
 		secretFile = ready.GetSecretFile()
 		if secretFile == "" {
 			return nil, errors.New("provider did not supply the Mac secret file")
@@ -242,7 +246,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
 		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, src, dest, mode, lease.GetRoot(), canHold, liveOutput); err != nil {
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -347,10 +351,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, src, dest, mode, false, false, macLiveOutput{})
+	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{})
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -410,8 +414,17 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	}
 	stdio := telemetry.SpanStdio(logCtx, instrumentation)
 	defer stdio.Close()
-	stdout := macOutputStream{name: "stdout", dst: stdio.Stdout}
-	stderr := macOutputStream{name: "stderr", dst: stdio.Stderr}
+	var outWriter, errWriter io.Writer = stdio.Stdout, stdio.Stderr
+	scrubLive := nestedToken != "" && live.client != nil
+	if scrubLive {
+		outScrub := mac.NewSessionTokenWriter(outWriter, nestedToken)
+		defer outScrub.Close()
+		errScrub := mac.NewSessionTokenWriter(errWriter, nestedToken)
+		defer errScrub.Close()
+		outWriter, errWriter = outScrub, errScrub
+	}
+	stdout := macOutputStream{name: "stdout", dst: outWriter}
+	stderr := macOutputStream{name: "stderr", dst: errWriter}
 	ec.GetCachedResult()
 	if ec.Result == nil {
 		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
@@ -425,6 +438,9 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator)
 	scrub := func(b []byte) string {
 		s := string(b)
+		if nestedToken != "" {
+			s = strings.ReplaceAll(s, nestedToken, "***")
+		}
 		for _, v := range secrets {
 			if v != "" {
 				s = strings.ReplaceAll(s, v, "***")
@@ -433,10 +449,24 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		return s
 	}
 	out, errOut := scrub(logs.Stdout()), scrub(logs.Stderr())
-	stdout.finish(out)
-	stderr.finish(errOut)
+	if scrubLive {
+		// The live tap accounts for raw byte offsets. Continue at that offset
+		// through the same writer so a token split at the boundary is redacted.
+		stdout.finish(string(logs.Stdout()))
+		stderr.finish(string(logs.Stderr()))
+	} else {
+		stdout.finish(out)
+		stderr.finish(errOut)
+	}
 	if !ec.Result.IsOk() {
-		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, errOut), ec.Result.Err)
+		resultErr := ec.Result.Err
+		if resultErr != nil {
+			message := resultErr.Error()
+			if redacted := scrub([]byte(message)); redacted != message {
+				resultErr = errors.New(redacted)
+			}
+		}
+		failure := errors.Join(fmt.Errorf("command on Mac exited %d (%s)\n%s", ec.Result.ExitCode, ec.Result.Status, errOut), resultErr)
 		if ec.Result.Status == command.NonZeroExitResultStatus {
 			return &macCommandFailure{
 				error: failure, workspaceHeld: holdFailure && verifiedFailureMarker(ctx, c, ec.Metadata, ec.Result.ExitCode),

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -99,16 +100,17 @@ type pendingServiceConnection struct {
 }
 
 type serviceRelay struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	path   string
-	input  io.WriteCloser
-	output io.ReadCloser
-	cmd    *exec.Cmd
-	events chan serviceRelayEvent
-	done   chan struct{}
-	routes []ServiceConnection
-	err    error
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	path       string
+	input      io.WriteCloser
+	output     io.ReadCloser
+	cmd        *exec.Cmd
+	events     chan serviceRelayEvent
+	done       chan struct{}
+	routes     []ServiceConnection
+	nestedPort uint32
+	err        error
 
 	mu       sync.Mutex
 	attached bool
@@ -117,18 +119,24 @@ type serviceRelay struct {
 	stopErr  error
 }
 
-func (g *guest) serviceRootCommand(operation string, bindings []*ServiceBinding, rootAuthorized bool) (string, string, error) {
-	args := []string{"/usr/bin/sudo", "-n", "--"}
+func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding, rootAuthorized, nested bool) (string, string, error) {
+	var args []string
 	password := ""
-	if !rootAuthorized && g.config.usesScopedCuaRoot() {
-		var err error
-		password, err = readBootstrapFile(g.cuaAllocation.keyDir, "password")
-		if err != nil {
-			return "", "", err
+	if len(bindings) > 0 {
+		args = []string{"/usr/bin/sudo", "-n", "--"}
+		if !rootAuthorized && g.config.usesScopedCuaRoot() {
+			var err error
+			password, err = readBootstrapFile(g.cuaAllocation.keyDir, "password")
+			if err != nil {
+				return "", "", err
+			}
+			args = []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}
 		}
-		args = []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}
 	}
 	args = append(args, "/usr/bin/perl", "-e", serviceRelayScript, "--", operation, g.dir)
+	if nested {
+		args = append(args, "--nested")
+	}
 	for _, binding := range bindings {
 		args = append(args, strings.ToLower(binding.Alias))
 		ports := make([]string, len(binding.Ports))
@@ -140,11 +148,11 @@ func (g *guest) serviceRootCommand(operation string, bindings []*ServiceBinding,
 	return argv(args), password, nil
 }
 
-func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) (_ *serviceRelay, rerr error) {
-	if len(bindings) == 0 {
+func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBinding, rootAuthorized, nested bool) (_ *serviceRelay, rerr error) {
+	if len(bindings) == 0 && !nested {
 		return nil, nil
 	}
-	script, password, err := g.serviceRootCommand("start", bindings, rootAuthorized)
+	script, password, err := g.serviceRelayCommand("start", bindings, rootAuthorized, nested)
 	if err != nil {
 		return nil, err
 	}
@@ -152,11 +160,17 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	if err != nil {
 		return nil, err
 	}
+	if g.localDir == "" {
+		g.localDir, err = os.MkdirTemp("/private/tmp", "dagger-mac-")
+		if err != nil {
+			return nil, err
+		}
+	}
 	path := filepath.Join(g.localDir, "service")
 	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
 	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", path+":"+g.dir+"/service", "--", g.endpoint, g.leaseScript(script))
 
-	relayCtx, cancel := context.WithCancel(ctx)
+	relayCtx, cancel := context.WithCancelCause(ctx)
 	relay := &serviceRelay{
 		ctx: relayCtx, cancel: cancel, path: path,
 		cmd:    exec.CommandContext(ctx, g.sshProgram(), opts...),
@@ -169,7 +183,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	}
 	defer func() {
 		if rerr != nil {
-			cancel()
+			cancel(rerr)
 		}
 	}()
 
@@ -191,7 +205,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 		return nil, err
 	}
 	ready := make(chan struct{})
-	go relay.readEvents(&stderr, ready)
+	go relay.readEvents(&stderr, ready, nested)
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, relay.stop())
@@ -219,11 +233,13 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	}
 }
 
-func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}) {
+var errServiceRelayStopped = errors.New("Mac service relay stopped")
+
+func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, nested bool) {
 	defer close(r.done)
-	defer r.cancel()
+	defer r.cancel(errors.New("Mac service relay exited"))
 	scanner := bufio.NewScanner(r.output)
-	if scanner.Scan() && scanner.Text() == "READY" {
+	if scanner.Scan() && r.readReady(scanner.Text(), nested) {
 		close(ready)
 		for scanner.Scan() {
 			index, token, ok := strings.Cut(scanner.Text(), " ")
@@ -251,9 +267,22 @@ func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}) {
 	}
 }
 
+func (r *serviceRelay) readReady(line string, nested bool) bool {
+	value, ok := strings.CutPrefix(line, "READY ")
+	port, err := strconv.ParseUint(value, 10, 16)
+	if !ok || err != nil || nested != (port != 0) {
+		return false
+	}
+	if nested {
+		r.nestedPort = uint32(port)
+		r.routes = append(r.routes, ServiceConnection{Alias: NestedSessionRoute, Port: r.nestedPort})
+	}
+	return true
+}
+
 func (r *serviceRelay) stop() error {
 	r.stopOnce.Do(func() {
-		r.cancel()
+		r.cancel(errServiceRelayStopped)
 		_ = r.input.Close()
 		timer := time.NewTimer(5 * time.Second)
 		defer timer.Stop()
@@ -271,7 +300,7 @@ func (r *serviceRelay) stop() error {
 }
 
 func (g *guest) removeServiceBindings(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) error {
-	script, password, err := g.serviceRootCommand("remove", bindings, rootAuthorized)
+	script, password, err := g.serviceRelayCommand("remove", bindings, rootAuthorized, false)
 	if err != nil {
 		return err
 	}
@@ -318,14 +347,23 @@ func (p *Provider) ServiceConnections(req *ServiceConnectionsRequest, stream Mac
 	for {
 		select {
 		case <-ctx.Done():
+			if errors.Is(context.Cause(relay.ctx), errServiceRelayStopped) {
+				return nil
+			}
 			return context.Cause(ctx)
 		case <-relay.ctx.Done():
+			if errors.Is(context.Cause(relay.ctx), errServiceRelayStopped) {
+				return nil
+			}
 			return status.Error(codes.Unavailable, "the Mac service relay stopped")
 		case event := <-relay.events:
 			connection := relay.routes[event.route]
 			connection.Id = rand.Text()
 			relay.addPending(connection.Id, event.socketID)
 			if err := send(ctx, func() error { return stream.Send(&connection) }); err != nil {
+				if errors.Is(context.Cause(relay.ctx), errServiceRelayStopped) {
+					return nil
+				}
 				return err
 			}
 		}

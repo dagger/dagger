@@ -34,6 +34,7 @@ func TestMacContainerExecBranches(t *testing.T) {
 	combined := both.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
 	require.True(t, combined.Spec.Action.FullWorkspace)
 	require.True(t, combined.Spec.CaptureMachine)
+	require.True(t, combined.Spec.NestedSession)
 	require.Equal(t, initial.Self().Root, combined.Spec.Action.Root)
 	require.Equal(t, both.Self().LastAction.Self(), both.Self().SystemState.Self())
 	require.True(t, both.Self().Workspace.Self().Lazy.(*core.MacWorkspaceLazy).ReplaceWorkspace)
@@ -43,10 +44,12 @@ func TestMacContainerExecBranches(t *testing.T) {
 		{Name: "discardMachineChanges", Value: dagql.Boolean(true)},
 		{Name: "discardContainerChanges", Value: dagql.Boolean(true)},
 		{Name: "asRoot", Value: dagql.Boolean(true)},
+		{Name: "disableDaggerInDagger", Value: dagql.Boolean(true)},
 	}}))
 	discarded := discardBoth.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
 	require.False(t, discarded.Spec.Action.FullWorkspace)
 	require.False(t, discarded.Spec.CaptureMachine)
+	require.False(t, discarded.Spec.NestedSession)
 	require.True(t, discarded.Spec.AsRoot)
 	require.Equal(t, both.Self().SystemState.Self(), discarded.SystemState.Self())
 	require.Equal(t, both.Self().SystemState.Self(), discardBoth.Self().SystemState.Self())
