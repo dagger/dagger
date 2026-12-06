@@ -199,6 +199,10 @@ func startCuaDaemon(ctx context.Context, stateDir string) (_ *cuaTransport, rerr
 			client.conn.Close()
 			return nil, errors.New("managed Cua executable failed SHA-256 verification")
 		}
+		if err := refreshCUAGateway(ctx, stateDir); err != nil {
+			client.conn.Close()
+			return nil, fmt.Errorf("refresh Cua network gateway: %w", err)
+		}
 		return client, nil
 	}
 	if err := checkCuaHost(ctx); err != nil {
