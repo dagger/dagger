@@ -57,8 +57,14 @@ type MacSdkProvision {
       .withEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", "docker-image://" + image)
       .withFile("test.sh", Dagger.currentModule.source.file("test.sh"))
 
-    print(guest.withExec(["/bin/bash", "test.sh", suite],
-      noCache: true, discardMachineChanges: true, discardContainerChanges: true, timeoutSeconds: 3600).stdout)
+    print(guest.withExec(
+      ["/bin/bash", "test.sh", suite],
+      noCache: true,
+      discardMachineChanges: true,
+      discardContainerChanges: true,
+      timeoutSeconds: 3600,
+      disableDaggerInDagger: true,
+    ).stdout)
     null
   }
 }
