@@ -358,6 +358,14 @@ func waitForCuaSSH(ctx context.Context, dial func(context.Context) (net.Conn, er
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+	if context.Cause(ctx) == errCuaSSHSetupTimeout {
+		if last == nil {
+			return nil, errCuaSSHSetupTimeout
+		}
+		// Keep a single cause for retry classification. A second wrapped error
+		// signals that an independent failure, such as cleanup, also occurred.
+		return nil, fmt.Errorf("%w: %v", errCuaSSHSetupTimeout, last)
+	}
 	return nil, errors.Join(ctx.Err(), last)
 }
 
