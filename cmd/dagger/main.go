@@ -12,12 +12,14 @@ import (
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/slog"
 	daggercmd "github.com/dagger/dagger/internal/cmd/dagger"
+	telemetry "github.com/dagger/otel-go"
 )
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "internal-mac-session" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 		defer stop()
+		ctx = telemetry.Propagator.Extract(ctx, telemetry.NewEnvCarrier(true))
 		if err := execsession.Serve(ctx, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
