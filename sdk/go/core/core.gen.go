@@ -16707,6 +16707,19 @@ func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacConta
 	}
 }
 
+// Make a service's exposed TCP ports available to Mac commands under the given hostname.
+func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacContainer {
+	assertNotNil("service", service)
+	q := r.query.Select("withServiceBinding")
+	q = q.Arg("alias", alias)
+	q = q.Arg("service", service)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Set the working directory for later operations. The initial working directory is the container root.
 func (r *MacContainer) WithWorkdir(path string) *MacContainer {
 	q := r.query.Select("withWorkdir")

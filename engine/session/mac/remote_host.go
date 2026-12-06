@@ -219,6 +219,34 @@ func (p *remoteVMHost) Lease(stream Machines_LeaseServer) error {
 func (p *remoteVMHost) Connect(stream Machines_ConnectServer) error {
 	return forwardMacStream[Bytes, Bytes](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.Connect(ctx) })
 }
+func (p *remoteVMHost) ServiceConnections(req *ServiceConnectionsRequest, stream Machines_ServiceConnectionsServer) error {
+	client, err := p.machines.ServiceConnections(macForwardContext(stream.Context()), req)
+	if err != nil {
+		return err
+	}
+	header, err := client.Header()
+	if err != nil {
+		return err
+	}
+	if err := stream.SendHeader(macForwardHeaders(header)); err != nil {
+		return err
+	}
+	for {
+		connection, err := client.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(connection); err != nil {
+			return err
+		}
+	}
+}
+func (p *remoteVMHost) ServiceConnect(stream Machines_ServiceConnectServer) error {
+	return forwardMacStream[Bytes, Bytes](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.ServiceConnect(ctx) })
+}
 func (p *remoteVMHost) Desktop(stream Machines_DesktopServer) error {
 	bridge := &remoteDesktopStream{Machines_DesktopServer: stream, host: p.host, credentials: p.credentials}
 	return forwardMacStream[DesktopRequest, DesktopResponse](bridge, func(ctx context.Context) (grpc.ClientStream, error) {

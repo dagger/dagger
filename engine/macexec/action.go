@@ -141,8 +141,8 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if err := action.Validate(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	shell, _ := ctx.Value(failureShellKey{}).(failureShellFunc)
 	interactive, canOpenTerminal := client.(mac.InteractiveClient)
 	var shellUnavailable error
@@ -178,6 +178,22 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	if !lease.GetCaptureMachine() {
 		defer func() { rerr = errors.Join(rerr, finishLease(ctx, stream, shared, rerr == nil)) }()
+	}
+	stopRelay := func() {}
+	if bindings := lease.GetServiceBindings(); len(bindings) > 0 {
+		if !lease.GetPrivateMachine() || !slices.Contains(header.Get(mac.ServiceBindingHeader), "1") {
+			return nil, errors.New("the Mac provider did not approve service bindings for this lease")
+		}
+		stopRelay, err = startServiceBindingRelay(ctx, cancel, client, ready.GetId(), bindings)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			stopRelay()
+			if cause := context.Cause(ctx); cause != nil && !errors.Is(rerr, cause) {
+				rerr = errors.Join(rerr, cause)
+			}
+		}()
 	}
 	conn, err := grpc.NewClient("passthrough:///mac", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
 		// A gRPC dial context ends after dialing. The tunnel lives for the action.
@@ -239,6 +255,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 			}
 		}
 		if lease.GetCaptureMachine() {
+			stopRelay()
 			// EOF before the capture request tells the provider to dispose of
 			// this guest. Wait for cleanup when the client is still connected.
 			err = errors.Join(err, finishLease(ctx, stream, false, false))
@@ -247,6 +264,10 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	if !lease.GetCaptureMachine() {
 		return nil, nil
+	}
+	stopRelay()
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
 	}
 	if err := conn.Close(); err != nil {
 		return nil, err

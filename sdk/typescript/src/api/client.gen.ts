@@ -15473,6 +15473,16 @@ export class MacContainer extends BaseClient {
   }
 
   /**
+   * Make a service's exposed TCP ports available to Mac commands under the given hostname.
+   * @param alias A DNS label for the service inside the guest.
+   * @param service The service to bind.
+   */
+  withServiceBinding = (alias: string, service: Service): MacContainer => {
+    const ctx = this._ctx.select("withServiceBinding", { alias, service })
+    return new MacContainer(ctx)
+  }
+
+  /**
    * Set the working directory for later operations. The initial working directory is the container root.
    */
   withWorkdir = (path: string): MacContainer => {

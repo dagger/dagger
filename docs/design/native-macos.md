@@ -78,6 +78,7 @@ type MacContainer implements Node {
   id: ID!
   withFile(path: String!, file: ID! @expectedType(name: "File")): MacContainer!
   withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacContainer!
+  withServiceBinding(alias: String!, service: ID! @expectedType(name: "Service")): MacContainer!
   withWorkdir(path: String!): MacContainer!
   withEnvVariable(name: String!, value: String!): MacContainer!
   withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!
@@ -335,9 +336,11 @@ Control access does not establish worker data access. NAT does not establish egr
 
 Restrict connections to authorized endpoints and services. Do not expose the Engine API, the provider host network or the customer's private network by default.
 
-### 9.1 Service bindings and exposed ports (proposed follow-up)
+### 9.1 Service bindings and exposed ports
 
-The desktop already exposes a guest endpoint as a Dagger Service. For general TCP services, use an allocation-scoped stream from the Engine to a specific guest port. Keep the guest and the server process alive while consumers are bound. In the reverse direction a named service binding needs a guest-visible hostname and an endpoint that forwards connections through the session to the authorized Dagger Service. Bind only requested ports, start dependencies before the command and clean up both ends on cancellation. Define a cache policy for commands that read mutable services. UDP and DNS behavior need separate validation. Buildbarn runs the command and transfers artifacts. Dagger manages service identity, networking and lifetime. These fields are outside the MacContainer schema in this revision.
+`mac().withServiceBinding("docker", service)` makes the service's exposed TCP ports available to commands in the guest. The engine starts the service at evaluation. The provider assigns the alias a guest-local address. A relay accepts connections on that address and sends them through SSH and the Mac session. The engine checks the alias and port against the binding before opening each connection. The lease owns the relay. The provider removes its listeners and hostname entries before it captures machine state.
+
+A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general guest port exposure are future work. The existing `desktop` service exposes VNC.
 
 ## 10. Dagger Cloud and client contexts
 

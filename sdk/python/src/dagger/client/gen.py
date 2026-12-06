@@ -14668,6 +14668,24 @@ class MacContainer(Type):
         _ctx = self._select("withSecretVariable", _args)
         return MacContainer(_ctx)
 
+    def with_service_binding(self, alias: str, service: "Service") -> Self:
+        """Make a service's exposed TCP ports available to Mac commands under the
+        given hostname.
+
+        Parameters
+        ----------
+        alias:
+            A DNS label for the service inside the guest.
+        service:
+            The service to bind.
+        """
+        _args = [
+            Arg("alias", alias),
+            Arg("service", service),
+        ]
+        _ctx = self._select("withServiceBinding", _args)
+        return MacContainer(_ctx)
+
     def with_workdir(self, path: str) -> Self:
         """Set the working directory for later operations. The initial working
         directory is the container root.

@@ -13,7 +13,9 @@ func (m machine) allowsPrivateRoot() bool {
 }
 
 func (m machine) usesScopedCuaRoot() bool {
-	return m.Provider == "cua" && m.privateAction && m.allowsPrivateRoot()
+	// A private guest's random password also authorizes provider setup. The
+	// lease policy separately controls whether an action may run as root.
+	return m.Provider == "cua" && m.privateAction
 }
 
 func (g *guest) configureActionRoot(ctx context.Context, root bool) error {

@@ -1,0 +1,389 @@
+package mac
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	maxServiceBindings = 64
+	maxServicePorts    = 128
+	serviceAttachTime  = 15 * time.Second
+)
+
+var macServiceLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+// ValidServiceAlias reports whether an alias can be used as a guest hostname.
+func ValidServiceAlias(alias string) bool {
+	name := strings.ToLower(alias)
+	if len(name) == 0 || len(name) > 253 ||
+		name == "localhost" || strings.HasSuffix(name, ".localhost") ||
+		name == "broadcasthost" || name == "ip6-localhost" || name == "ip6-loopback" ||
+		!strings.ContainsAny(name, "abcdefghijklmnopqrstuvwxyz") {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if !macServiceLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateServiceBindings(lease *LeaseRequest) error {
+	if len(lease.ServiceBindings) == 0 {
+		return nil
+	}
+	if !lease.PrivateMachine || lease.Affinity != "" {
+		return status.Error(codes.InvalidArgument, "Mac service bindings require a private machine lease")
+	}
+	if len(lease.ServiceBindings) > maxServiceBindings {
+		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d aliases", maxServiceBindings)
+	}
+	aliases := map[string]bool{}
+	portCount := 0
+	for _, binding := range lease.ServiceBindings {
+		alias := strings.ToLower(binding.GetAlias())
+		if !ValidServiceAlias(alias) || aliases[alias] {
+			return status.Errorf(codes.InvalidArgument, "invalid or duplicate Mac service alias %q", alias)
+		}
+		aliases[alias] = true
+		if len(binding.Ports) == 0 {
+			return status.Errorf(codes.InvalidArgument, "Mac service alias %q needs a TCP port", alias)
+		}
+		portCount += len(binding.Ports)
+		if portCount > maxServicePorts {
+			return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d TCP ports", maxServicePorts)
+		}
+		ports := map[uint32]bool{}
+		for _, port := range binding.Ports {
+			if port == 0 || port > 65535 || ports[port] {
+				return status.Errorf(codes.InvalidArgument, "invalid or duplicate TCP port %d for Mac service alias %q", port, alias)
+			}
+			ports[port] = true
+		}
+	}
+	return nil
+}
+
+//go:embed worker/service-relay.pl
+var serviceRelayScript string
+
+type serviceRelayEvent struct {
+	route    int
+	socketID string
+}
+
+type pendingServiceConnection struct {
+	socketID string
+	expires  time.Time
+}
+
+type serviceRelay struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	path   string
+	input  io.WriteCloser
+	output io.ReadCloser
+	cmd    *exec.Cmd
+	events chan serviceRelayEvent
+	done   chan struct{}
+	routes []ServiceConnection
+	err    error
+
+	mu       sync.Mutex
+	attached bool
+	pending  map[string]pendingServiceConnection
+	stopOnce sync.Once
+	stopErr  error
+}
+
+func (g *guest) serviceRootCommand(operation string, bindings []*ServiceBinding, rootAuthorized bool) (string, string, error) {
+	args := []string{"/usr/bin/sudo", "-n", "--"}
+	password := ""
+	if !rootAuthorized && g.config.usesScopedCuaRoot() {
+		var err error
+		password, err = readBootstrapFile(g.cuaAllocation.keyDir, "password")
+		if err != nil {
+			return "", "", err
+		}
+		args = []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}
+	}
+	args = append(args, "/usr/bin/perl", "-e", serviceRelayScript, "--", operation, g.dir)
+	for _, binding := range bindings {
+		args = append(args, strings.ToLower(binding.Alias))
+		ports := make([]string, len(binding.Ports))
+		for i, port := range binding.Ports {
+			ports[i] = strconv.FormatUint(uint64(port), 10)
+		}
+		args = append(args, strings.Join(ports, ","))
+	}
+	return argv(args), password, nil
+}
+
+func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) (_ *serviceRelay, rerr error) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	script, password, err := g.serviceRootCommand("start", bindings, rootAuthorized)
+	if err != nil {
+		return nil, err
+	}
+	opts, err := g.sshOptions()
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(g.localDir, "service")
+	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
+	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", path+":"+g.dir+"/service", "--", g.endpoint, g.leaseScript(script))
+
+	relayCtx, cancel := context.WithCancel(ctx)
+	relay := &serviceRelay{
+		ctx: relayCtx, cancel: cancel, path: path,
+		cmd:    exec.CommandContext(ctx, g.sshProgram(), opts...),
+		events: make(chan serviceRelayEvent), done: make(chan struct{}), pending: map[string]pendingServiceConnection{},
+	}
+	for _, binding := range bindings {
+		for _, port := range binding.Ports {
+			relay.routes = append(relay.routes, ServiceConnection{Alias: binding.Alias, Port: port})
+		}
+	}
+	defer func() {
+		if rerr != nil {
+			cancel()
+		}
+	}()
+
+	var stderr bytes.Buffer
+	relay.cmd.Stderr = &stderr
+	relay.cmd.WaitDelay = 2 * time.Second
+	relay.output, err = relay.cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	relay.input, err = relay.cmd.StdinPipe()
+	if err != nil {
+		_ = relay.output.Close()
+		return nil, err
+	}
+	if err := relay.cmd.Start(); err != nil {
+		_ = relay.input.Close()
+		_ = relay.output.Close()
+		return nil, err
+	}
+	ready := make(chan struct{})
+	go relay.readEvents(&stderr, ready)
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, relay.stop())
+		}
+	}()
+	if password != "" {
+		if _, err := io.WriteString(relay.input, password); err != nil {
+			return nil, err
+		}
+	}
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ready:
+		return relay, nil
+	case <-relay.done:
+		if relay.err == nil {
+			return nil, errors.New("Mac service relay exited before setup completed")
+		}
+		return nil, relay.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-timer.C:
+		return nil, errors.New("timed out starting the Mac service relay")
+	}
+}
+
+func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}) {
+	defer close(r.done)
+	defer r.cancel()
+	scanner := bufio.NewScanner(r.output)
+	if scanner.Scan() && scanner.Text() == "READY" {
+		close(ready)
+		for scanner.Scan() {
+			index, token, ok := strings.Cut(scanner.Text(), " ")
+			route, err := strconv.Atoi(index)
+			_, tokenErr := strconv.ParseUint(token, 16, 64)
+			if !ok || err != nil || route < 0 || route >= len(r.routes) || len(token) != 16 || tokenErr != nil {
+				r.err = errors.New("invalid Mac service relay event")
+				break
+			}
+			select {
+			case r.events <- serviceRelayEvent{route: route, socketID: token}:
+			case <-r.ctx.Done():
+			}
+		}
+	} else if scanner.Text() != "" {
+		r.err = errors.New("invalid Mac service relay startup response")
+	}
+	if err := errors.Join(r.err, scanner.Err()); err != nil {
+		r.err = err
+		_ = r.cmd.Process.Kill()
+	}
+	_ = r.output.Close()
+	if err := r.cmd.Wait(); err != nil {
+		r.err = errors.Join(r.err, fmt.Errorf("Mac service relay: %w: %s", err, strings.TrimSpace(stderr.String())))
+	}
+}
+
+func (r *serviceRelay) stop() error {
+	r.stopOnce.Do(func() {
+		r.cancel()
+		_ = r.input.Close()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-r.done:
+			r.stopErr = r.err
+		case <-timer.C:
+			_ = r.cmd.Process.Kill()
+			_ = r.output.Close()
+			<-r.done
+			r.stopErr = errors.New("timed out stopping the Mac service relay")
+		}
+	})
+	return r.stopErr
+}
+
+func (g *guest) removeServiceBindings(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) error {
+	script, password, err := g.serviceRootCommand("remove", bindings, rootAuthorized)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := g.runOnLease(ctx, script, strings.NewReader(password)); err != nil {
+		return fmt.Errorf("remove Mac service aliases: %w", err)
+	}
+	return nil
+}
+
+func (p *Provider) serviceRelay(lease string) (*serviceRelay, error) {
+	p.mu.Lock()
+	socket, ok := p.connections[lease]
+	p.mu.Unlock()
+	if !ok {
+		return nil, status.Error(codes.NotFound, "unknown or released Mac lease")
+	}
+	if socket.services == nil || socket.services.ctx.Err() != nil {
+		return nil, status.Error(codes.FailedPrecondition, "the Mac lease has no active service relay")
+	}
+	return socket.services, nil
+}
+
+func (p *Provider) ServiceConnections(req *ServiceConnectionsRequest, stream Machines_ServiceConnectionsServer) error {
+	relay, err := p.serviceRelay(req.GetLease())
+	if err != nil {
+		return err
+	}
+	relay.mu.Lock()
+	if relay.attached {
+		relay.mu.Unlock()
+		return status.Error(codes.AlreadyExists, "the Mac lease already has a service connection stream")
+	}
+	relay.attached = true
+	relay.mu.Unlock()
+	if err := stream.SendHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	stop := context.AfterFunc(relay.ctx, cancel)
+	defer stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-relay.ctx.Done():
+			return status.Error(codes.Unavailable, "the Mac service relay stopped")
+		case event := <-relay.events:
+			connection := relay.routes[event.route]
+			connection.Id = rand.Text()
+			relay.addPending(connection.Id, event.socketID)
+			if err := send(ctx, func() error { return stream.Send(&connection) }); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (r *serviceRelay) addPending(id, socketID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	for key, connection := range r.pending {
+		if !connection.expires.After(now) {
+			delete(r.pending, key)
+		}
+	}
+	r.pending[id] = pendingServiceConnection{socketID: socketID, expires: now.Add(serviceAttachTime)}
+}
+
+func (p *Provider) ServiceConnect(stream Machines_ServiceConnectServer) error {
+	ctx := stream.Context()
+	lease := metadata.ValueFromIncomingContext(ctx, ServiceLeaseHeader)
+	connection := metadata.ValueFromIncomingContext(ctx, ServiceConnectionHeader)
+	if len(lease) != 1 || len(connection) != 1 {
+		return status.Error(codes.InvalidArgument, "a Mac service stream requires a lease and connection ID")
+	}
+	relay, err := p.serviceRelay(lease[0])
+	if err != nil {
+		return err
+	}
+	relay.mu.Lock()
+	pending, ok := relay.pending[connection[0]]
+	delete(relay.pending, connection[0])
+	relay.mu.Unlock()
+	if !ok || !pending.expires.After(time.Now()) {
+		return status.Error(codes.NotFound, "unknown or expired Mac service connection")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(relay.ctx, cancel)
+	defer stop()
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", relay.path)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	closeOnCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer closeOnCancel()
+	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(conn, pending.socketID); err != nil {
+		return err
+	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
+	if err := stream.SendHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
+		return err
+	}
+	return send(ctx, func() error { return sshforward.Copy(ctx, conn, stream, nil) })
+}

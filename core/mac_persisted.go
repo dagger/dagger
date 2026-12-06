@@ -137,6 +137,7 @@ func (t *MacTenant) AttachDependencyResults(_ context.Context, _ dagql.AnyResult
 }
 
 type persistedMacTenant struct {
+	Services    []persistedServiceBinding `json:",omitempty"`
 	Machine     uint64
 	Workspace   uint64
 	Last        uint64
@@ -169,7 +170,7 @@ var persistedMacTenantVisitor = persistedStructVisitor("", func(p *persistedMacT
 		}
 		p.Secrets[name] = id
 	}
-	return nil
+	return w.services("Services", p.Services)
 })
 
 func (t *MacTenant) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -244,6 +245,10 @@ func (c *MacContainer) EncodePersistedObject(_ context.Context, enc *dagql.Persi
 	if err != nil {
 		return dagql.PersistedObjectEncoding{}, err
 	}
+	payload.Services, err = encodePersistedServiceBindings(enc, "Mac container", c.Services)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
 	payload.Root = c.Root
 	if c.SystemState.Self() != nil {
 		payload.SystemState, err = encodePersistedObjectRef(enc, c.SystemState, "Mac container system state")
@@ -270,7 +275,11 @@ func (*MacContainer) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 	if err != nil {
 		return nil, err
 	}
-	return &MacContainer{
+	bindings, err := decodePersistedServiceBindings(ctx, dec, "Mac container", p.Services)
+	if err != nil {
+		return nil, err
+	}
+	return &MacContainer{Services: bindings,
 		Machine: t.Machine, Workspace: t.Workspace, LastAction: t.LastAction, SystemState: state,
 		Workdir: t.Workdir, Root: p.Root, Env: t.Env, Secrets: t.Secrets,
 	}, nil
@@ -290,6 +299,12 @@ func (lazy *MacWorkspaceLazy) AttachDependencies(_ context.Context, attach func(
 	if err := attachMacInput(&lazy.SystemState, &deps, attach); err != nil {
 		return nil, err
 	}
+	lazy.Services = slices.Clone(lazy.Services)
+	for i := range lazy.Services {
+		if err := attachMacInput(&lazy.Services[i].Service, &deps, attach); err != nil {
+			return nil, err
+		}
+	}
 	for i := range lazy.Secrets {
 		if err := attachMacInput(&lazy.Secrets[i], &deps, attach); err != nil {
 			return nil, err
@@ -301,6 +316,7 @@ func (lazy *MacWorkspaceLazy) AttachDependencies(_ context.Context, attach func(
 const persistedDirectoryLazyKindMacWorkspace = "mac.workspace"
 
 type persistedMacWorkspaceLazy struct {
+	Services         []persistedServiceBinding `json:",omitempty"`
 	Parent           uint64
 	Output           uint64
 	Machine          uint64
@@ -324,12 +340,19 @@ var persistedMacWorkspaceVisitor = persistedLazyStructVisitor(func(p *persistedM
 	if err := w.child("SystemState", &p.SystemState); err != nil {
 		return err
 	}
+	if err := w.services("Services", p.Services); err != nil {
+		return err
+	}
 	return w.children("Secrets", p.Secrets)
 })
 
 func (lazy *MacWorkspaceLazy) EncodePersisted(_ context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
 	p := persistedMacWorkspaceLazy{Spec: lazy.Spec, Paths: lazy.Paths, ReplaceWorkspace: lazy.ReplaceWorkspace}
 	var err error
+	p.Services, err = encodePersistedServiceBindings(enc, "Mac workspace", lazy.Services)
+	if err != nil {
+		return nil, err
+	}
 	p.Parent, err = encodePersistedObjectRef(enc, lazy.Parent, "Mac workspace parent")
 	if err != nil {
 		return nil, err
@@ -369,6 +392,10 @@ func decodeMacWorkspaceLazy(ctx context.Context, dec *dagql.PersistDecodeContext
 	}
 	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Spec: p.Spec, Paths: p.Paths, ReplaceWorkspace: p.ReplaceWorkspace}
 	var err error
+	lazy.Services, err = decodePersistedServiceBindings(ctx, dec, "Mac workspace", p.Services)
+	if err != nil {
+		return nil, err
+	}
 	lazy.Parent, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.Parent, "Mac workspace parent")
 	if err != nil {
 		return nil, err

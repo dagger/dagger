@@ -24,6 +24,7 @@ import (
 
 // MacContainer is an immutable combination of a Mac system and workspace.
 type MacContainer struct {
+	Services    ServiceBindings
 	Machine     dagql.ObjectResult[*Mac]
 	Workspace   dagql.ObjectResult[*Directory]
 	LastAction  dagql.ObjectResult[*Directory]
@@ -79,6 +80,12 @@ func (c *MacContainer) AttachDependencyResults(_ context.Context, _ dagql.AnyRes
 		}
 		c.Secrets[name] = secret
 	}
+	c.Services = slices.Clone(c.Services)
+	for i := range c.Services {
+		if err := attachMacInput(&c.Services[i].Service, &deps, attach); err != nil {
+			return nil, err
+		}
+	}
 	return deps, nil
 }
 
@@ -93,7 +100,7 @@ type MacContainerExecArgs struct {
 
 // ObserveMacContainerExec qualifies module cache reuse with the selected VM base.
 func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) error {
-	if !a.DiscardMachineChanges || a.AsRoot || a.NoCache || len(c.Secrets) != 0 ||
+	if !a.DiscardMachineChanges || a.AsRoot || a.NoCache || len(c.Secrets) != 0 || len(c.Services) != 0 ||
 		c.SystemState.Self() != nil || c.Machine.Self().HasSystemChanges() {
 		return ObservePrivateMac(ctx)
 	}
@@ -105,7 +112,7 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) (*MacContainer, error) {
 	action := macexec.Action{
 		Args: slices.Clone(a.Args), Workdir: c.Workdir, Env: maps.Clone(c.Env),
-		Root: c.Root, FullWorkspace: !a.DiscardContainerChanges, SkipCache: a.NoCache, TimeoutSeconds: a.TimeoutSeconds,
+		Root: c.Root, FullWorkspace: !a.DiscardContainerChanges, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
 	if !a.DiscardMachineChanges && len(c.Secrets) != 0 {
 		return nil, errors.New("set discardMachineChanges to true when a Mac action uses secrets")
@@ -117,7 +124,10 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
 		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot,
 	}
-	if a.NoCache || len(spec.SecretNames) > 0 {
+	for _, binding := range c.Services {
+		spec.ServiceAliases = append(spec.ServiceAliases, binding.Hostname)
+	}
+	if action.SkipCache || len(spec.SecretNames) > 0 {
 		spec.Nonce = rand.Text()
 	}
 	payload, err := json.Marshal(spec)
@@ -148,6 +158,17 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		secrets = append(secrets, dagql.NewID[*Secret](id))
 	}
 	args = append(args, dagql.NamedInput{Name: "secrets", Value: secrets})
+	if len(c.Services) > 0 {
+		services := make(dagql.ArrayInput[ServiceID], 0, len(c.Services))
+		for _, binding := range c.Services {
+			id, err := binding.Service.ID()
+			if err != nil {
+				return nil, err
+			}
+			services = append(services, dagql.NewID[*Service](id))
+		}
+		args = append(args, dagql.NamedInput{Name: "services", Value: services})
+	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	cp := *c
 	if err := srv.Select(ctx, c.Workspace, &cp.LastAction, dagql.Selector{Field: "__macContainerAction", Args: args}); err != nil {
@@ -170,6 +191,7 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 }
 
 type macContainerActionArgs struct {
+	Services    []ServiceID                 `internal:"true" default:"[]"`
 	Spec        string                      `internal:"true"`
 	Machine     dagql.ID[*Mac]              `internal:"true"`
 	SystemState dagql.Optional[DirectoryID] `internal:"true"`
@@ -184,7 +206,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err := spec.Action.Validate(); err != nil {
 		return res, err
 	}
-	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.Action.Outputs) > 0 || len(spec.SecretNames) != len(a.Secrets) {
+	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.Action.Outputs) > 0 || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) {
 		return res, errors.New("invalid Mac container action")
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
@@ -198,6 +220,14 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 		if err != nil {
 			return res, err
 		}
+	}
+	for i, id := range a.Services {
+		service, err := id.Load(ctx, srv)
+		if err != nil {
+			return res, err
+		}
+		alias := spec.ServiceAliases[i]
+		lazy.Services = append(lazy.Services, ServiceBinding{Service: service, Hostname: alias, Aliases: AliasSet{alias}})
 	}
 	for _, id := range a.Secrets {
 		secret, err := id.Load(ctx, srv)
@@ -318,7 +348,7 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	branch := *c
-	branch.Workdir, branch.Secrets = ".", nil
+	branch.Workdir, branch.Secrets, branch.Services = ".", nil, nil
 	if err := srv.Select(ctx, srv.Root(), &branch.Workspace, dagql.Selector{Field: "directory"}); err != nil {
 		return out, err
 	}
@@ -333,7 +363,7 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 
 func (lazy *MacWorkspaceLazy) mayPersistMacContainerAction() bool {
 	return !lazy.Spec.CaptureMachine && !lazy.Spec.AsRoot && !lazy.Spec.Action.SkipCache &&
-		len(lazy.Spec.SecretNames) == 0 && lazy.SystemState.Self() == nil && !lazy.Machine.Self().HasSystemChanges()
+		len(lazy.Services) == 0 && len(lazy.Spec.SecretNames) == 0 && lazy.SystemState.Self() == nil && !lazy.Machine.Self().HasSystemChanges()
 }
 
 func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Directory, machine *Mac, values map[string]string) (rerr error) {
@@ -378,7 +408,14 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 		return err
 	}
 	defer packed.Close()
-	return dir.runPackedMacActionWithRecipe(ctx, packed, state.client, lease, lazy.Spec.Action, machine)
+	ctx, bindings, detach, err := startMacServiceBindings(ctx, lazy.Services)
+	if err != nil {
+		return err
+	}
+	defer detach()
+	lease.ServiceBindings = bindings
+	err = dir.runPackedMacActionWithRecipe(ctx, packed, state.client, lease, lazy.Spec.Action, machine)
+	return errors.Join(err, context.Cause(ctx))
 }
 
 func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.ObjectResult[*Directory]) error {

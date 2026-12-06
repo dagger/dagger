@@ -493,9 +493,10 @@ type LeaseRequest struct {
 	Affinity    string            `protobuf:"bytes,6,opt,name=affinity,proto3" json:"affinity,omitempty"`
 	// The initial request reserves a private guest. A second request with only
 	// this field set commits the machine state after outputs are validated.
-	CaptureMachine bool `protobuf:"varint,7,opt,name=capture_machine,json=captureMachine,proto3" json:"capture_machine,omitempty"`
-	Root           bool `protobuf:"varint,8,opt,name=root,proto3" json:"root,omitempty"`
-	PrivateMachine bool `protobuf:"varint,9,opt,name=private_machine,json=privateMachine,proto3" json:"private_machine,omitempty"`
+	CaptureMachine  bool              `protobuf:"varint,7,opt,name=capture_machine,json=captureMachine,proto3" json:"capture_machine,omitempty"`
+	Root            bool              `protobuf:"varint,8,opt,name=root,proto3" json:"root,omitempty"`
+	PrivateMachine  bool              `protobuf:"varint,9,opt,name=private_machine,json=privateMachine,proto3" json:"private_machine,omitempty"`
+	ServiceBindings []*ServiceBinding `protobuf:"bytes,10,rep,name=service_bindings,json=serviceBindings,proto3" json:"service_bindings,omitempty"`
 }
 
 func (m *LeaseRequest) Reset()      { *m = LeaseRequest{} }
@@ -593,6 +594,166 @@ func (m *LeaseRequest) GetPrivateMachine() bool {
 	return false
 }
 
+func (m *LeaseRequest) GetServiceBindings() []*ServiceBinding {
+	if m != nil {
+		return m.ServiceBindings
+	}
+	return nil
+}
+
+type ServiceBinding struct {
+	Alias string   `protobuf:"bytes,1,opt,name=alias,proto3" json:"alias,omitempty"`
+	Ports []uint32 `protobuf:"varint,2,rep,packed,name=ports,proto3" json:"ports,omitempty"`
+}
+
+func (m *ServiceBinding) Reset()      { *m = ServiceBinding{} }
+func (*ServiceBinding) ProtoMessage() {}
+func (*ServiceBinding) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{8}
+}
+func (m *ServiceBinding) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ServiceBinding) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ServiceBinding.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ServiceBinding) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ServiceBinding.Merge(m, src)
+}
+func (m *ServiceBinding) XXX_Size() int {
+	return m.Size()
+}
+func (m *ServiceBinding) XXX_DiscardUnknown() {
+	xxx_messageInfo_ServiceBinding.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ServiceBinding proto.InternalMessageInfo
+
+func (m *ServiceBinding) GetAlias() string {
+	if m != nil {
+		return m.Alias
+	}
+	return ""
+}
+
+func (m *ServiceBinding) GetPorts() []uint32 {
+	if m != nil {
+		return m.Ports
+	}
+	return nil
+}
+
+type ServiceConnectionsRequest struct {
+	Lease string `protobuf:"bytes,1,opt,name=lease,proto3" json:"lease,omitempty"`
+}
+
+func (m *ServiceConnectionsRequest) Reset()      { *m = ServiceConnectionsRequest{} }
+func (*ServiceConnectionsRequest) ProtoMessage() {}
+func (*ServiceConnectionsRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{9}
+}
+func (m *ServiceConnectionsRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ServiceConnectionsRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ServiceConnectionsRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ServiceConnectionsRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ServiceConnectionsRequest.Merge(m, src)
+}
+func (m *ServiceConnectionsRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *ServiceConnectionsRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_ServiceConnectionsRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ServiceConnectionsRequest proto.InternalMessageInfo
+
+func (m *ServiceConnectionsRequest) GetLease() string {
+	if m != nil {
+		return m.Lease
+	}
+	return ""
+}
+
+type ServiceConnection struct {
+	Id    string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Alias string `protobuf:"bytes,2,opt,name=alias,proto3" json:"alias,omitempty"`
+	Port  uint32 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
+}
+
+func (m *ServiceConnection) Reset()      { *m = ServiceConnection{} }
+func (*ServiceConnection) ProtoMessage() {}
+func (*ServiceConnection) Descriptor() ([]byte, []int) {
+	return fileDescriptor_6e48e4416ef3ea5f, []int{10}
+}
+func (m *ServiceConnection) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *ServiceConnection) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_ServiceConnection.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *ServiceConnection) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_ServiceConnection.Merge(m, src)
+}
+func (m *ServiceConnection) XXX_Size() int {
+	return m.Size()
+}
+func (m *ServiceConnection) XXX_DiscardUnknown() {
+	xxx_messageInfo_ServiceConnection.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_ServiceConnection proto.InternalMessageInfo
+
+func (m *ServiceConnection) GetId() string {
+	if m != nil {
+		return m.Id
+	}
+	return ""
+}
+
+func (m *ServiceConnection) GetAlias() string {
+	if m != nil {
+		return m.Alias
+	}
+	return ""
+}
+
+func (m *ServiceConnection) GetPort() uint32 {
+	if m != nil {
+		return m.Port
+	}
+	return 0
+}
+
 type LeaseResponse struct {
 	Id         string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	SecretFile string `protobuf:"bytes,2,opt,name=secret_file,json=secretFile,proto3" json:"secret_file,omitempty"`
@@ -602,7 +763,7 @@ type LeaseResponse struct {
 func (m *LeaseResponse) Reset()      { *m = LeaseResponse{} }
 func (*LeaseResponse) ProtoMessage() {}
 func (*LeaseResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{8}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{11}
 }
 func (m *LeaseResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -660,7 +821,7 @@ type Bytes struct {
 func (m *Bytes) Reset()      { *m = Bytes{} }
 func (*Bytes) ProtoMessage() {}
 func (*Bytes) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{9}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{12}
 }
 func (m *Bytes) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -717,7 +878,7 @@ type DesktopRequest struct {
 func (m *DesktopRequest) Reset()      { *m = DesktopRequest{} }
 func (*DesktopRequest) ProtoMessage() {}
 func (*DesktopRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{10}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{13}
 }
 func (m *DesktopRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -803,7 +964,7 @@ type DesktopResponse struct {
 func (m *DesktopResponse) Reset()      { *m = DesktopResponse{} }
 func (*DesktopResponse) ProtoMessage() {}
 func (*DesktopResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_6e48e4416ef3ea5f, []int{11}
+	return fileDescriptor_6e48e4416ef3ea5f, []int{14}
 }
 func (m *DesktopResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -856,6 +1017,9 @@ func init() {
 	proto.RegisterType((*State)(nil), "dagger.mac.State")
 	proto.RegisterType((*LeaseRequest)(nil), "dagger.mac.LeaseRequest")
 	proto.RegisterMapType((map[string]string)(nil), "dagger.mac.LeaseRequest.SecretsEntry")
+	proto.RegisterType((*ServiceBinding)(nil), "dagger.mac.ServiceBinding")
+	proto.RegisterType((*ServiceConnectionsRequest)(nil), "dagger.mac.ServiceConnectionsRequest")
+	proto.RegisterType((*ServiceConnection)(nil), "dagger.mac.ServiceConnection")
 	proto.RegisterType((*LeaseResponse)(nil), "dagger.mac.LeaseResponse")
 	proto.RegisterType((*Bytes)(nil), "dagger.mac.Bytes")
 	proto.RegisterType((*DesktopRequest)(nil), "dagger.mac.DesktopRequest")
@@ -865,68 +1029,76 @@ func init() {
 func init() { proto.RegisterFile("mac.proto", fileDescriptor_6e48e4416ef3ea5f) }
 
 var fileDescriptor_6e48e4416ef3ea5f = []byte{
-	// 966 bytes of a gzipped FileDescriptorProto
+	// 1092 bytes of a gzipped FileDescriptorProto
 	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x56, 0xcf, 0x6f, 0x1b, 0x45,
-	0x14, 0xf6, 0xc4, 0x71, 0xbc, 0x7e, 0x76, 0xd2, 0x76, 0x8a, 0xc0, 0x6c, 0xcb, 0x36, 0x5a, 0x54,
-	0x35, 0x52, 0x55, 0x07, 0xb5, 0xaa, 0x40, 0x15, 0x12, 0x90, 0x36, 0x15, 0xe2, 0x87, 0x84, 0x36,
-	0x12, 0x07, 0x2e, 0x66, 0xb2, 0xfb, 0x62, 0xaf, 0xe2, 0xdd, 0x59, 0x66, 0xc6, 0xa6, 0xbe, 0xf1,
-	0x07, 0x70, 0xe8, 0x9f, 0xc1, 0x85, 0xff, 0x83, 0x0b, 0x52, 0x8e, 0x3d, 0x12, 0xe7, 0xc2, 0xb1,
-	0x12, 0x67, 0x24, 0x34, 0x3f, 0x76, 0xbd, 0x6e, 0x5c, 0xa9, 0x70, 0xe0, 0xe4, 0x79, 0xdf, 0xbc,
-	0xd9, 0xf7, 0xbe, 0xf7, 0x7d, 0x3b, 0x6b, 0xe8, 0x64, 0x2c, 0x1e, 0x14, 0x82, 0x2b, 0x4e, 0x21,
-	0x61, 0xa3, 0x11, 0x8a, 0x41, 0xc6, 0xe2, 0xf0, 0x57, 0x02, 0xbd, 0x08, 0x7f, 0x98, 0xa6, 0x02,
-	0x33, 0xcc, 0x95, 0xa4, 0x14, 0x36, 0x99, 0x88, 0xc7, 0x7d, 0xb2, 0x4b, 0xf6, 0x3a, 0x91, 0x59,
-	0xd3, 0xb7, 0x61, 0xeb, 0x64, 0xc2, 0x66, 0x5c, 0xf4, 0x37, 0x0c, 0xea, 0x22, 0xfa, 0x3e, 0x6c,
-	0x67, 0x2c, 0xe6, 0x72, 0x38, 0x43, 0x21, 0x53, 0x9e, 0xf7, 0x9b, 0x66, 0xbb, 0x67, 0xc0, 0x6f,
-	0x2d, 0xa6, 0x93, 0x9e, 0xc5, 0x3c, 0xc1, 0x2a, 0x69, 0xd3, 0x26, 0x19, 0xb0, 0x4c, 0xba, 0x03,
-	0x57, 0x0a, 0x91, 0xce, 0x98, 0xc2, 0x61, 0xc6, 0xe2, 0x71, 0x9a, 0x63, 0xbf, 0xb5, 0x4b, 0xf6,
-	0xbc, 0x68, 0xc7, 0xc1, 0x5f, 0x5b, 0x34, 0xfc, 0x9b, 0x40, 0xf7, 0x30, 0x9f, 0xa5, 0x82, 0xe7,
-	0xba, 0x5f, 0xba, 0x03, 0x1b, 0x69, 0xe2, 0x9a, 0xdd, 0x48, 0x13, 0xea, 0x83, 0x27, 0x73, 0x56,
-	0xc8, 0x31, 0x57, 0xa6, 0x59, 0x2f, 0xaa, 0xe2, 0x8a, 0x5a, 0xb3, 0x46, 0xed, 0x16, 0x74, 0x2d,
-	0x85, 0xe3, 0x69, 0x3a, 0x49, 0x5c, 0x6f, 0x60, 0xa0, 0x03, 0x8d, 0xe8, 0x04, 0xdb, 0xbe, 0x4d,
-	0x68, 0xd9, 0x04, 0x03, 0xd9, 0x04, 0x1f, 0x3c, 0x81, 0xb3, 0xd4, 0x50, 0xdb, 0x32, 0xbb, 0x55,
-	0xac, 0x69, 0xc5, 0xac, 0x50, 0x53, 0xb1, 0xa4, 0xd5, 0xb6, 0xb4, 0x1c, 0xec, 0x68, 0xad, 0xe3,
-	0xef, 0xad, 0xe5, 0xff, 0x33, 0x81, 0xf6, 0x63, 0x9e, 0x65, 0x2c, 0x4f, 0x2c, 0x9f, 0x91, 0xec,
-	0x93, 0xdd, 0xa6, 0xe5, 0x33, 0x32, 0xf2, 0x09, 0x5e, 0x71, 0x37, 0x6b, 0x7a, 0x03, 0x3a, 0x31,
-	0x8b, 0xc7, 0x38, 0x3c, 0xc5, 0xb9, 0x23, 0xef, 0x19, 0xe0, 0x4b, 0x9c, 0x6b, 0x7e, 0x27, 0xe9,
-	0x04, 0x87, 0x49, 0x3a, 0x42, 0xa9, 0xca, 0x01, 0x68, 0xe8, 0x89, 0x41, 0xf4, 0x69, 0x93, 0x30,
-	0xe6, 0x59, 0x29, 0x8a, 0xa7, 0x81, 0xcf, 0x79, 0x86, 0xe1, 0xf7, 0x70, 0xf5, 0x48, 0xb1, 0x11,
-	0x3e, 0x4d, 0x27, 0xa8, 0x6d, 0xa4, 0x0f, 0xec, 0x42, 0x17, 0x97, 0x0a, 0x39, 0x6d, 0xea, 0x90,
-	0xf6, 0x93, 0x2b, 0xe7, 0xfc, 0x64, 0x23, 0xdd, 0x7c, 0xc2, 0x14, 0x33, 0x3d, 0xf6, 0x22, 0xb3,
-	0x0e, 0xaf, 0xc3, 0xb5, 0x5a, 0x05, 0x59, 0xf0, 0x5c, 0x62, 0x38, 0x83, 0xee, 0x37, 0x02, 0x0b,
-	0x26, 0x98, 0xd2, 0x63, 0x7e, 0xa3, 0x8a, 0x05, 0x13, 0x98, 0x57, 0x15, 0x6d, 0x44, 0xef, 0x41,
-	0x3b, 0xb6, 0xd3, 0x34, 0x45, 0xbb, 0xf7, 0xaf, 0x0f, 0x96, 0x2f, 0xc7, 0xc0, 0x0d, 0x3a, 0x2a,
-	0x73, 0xc2, 0x0f, 0xa1, 0x75, 0xa4, 0x98, 0xc2, 0x4b, 0xb6, 0x0b, 0x00, 0x0a, 0x6d, 0x65, 0xa9,
-	0xca, 0x1a, 0x5e, 0x54, 0x43, 0xc2, 0xe7, 0x4d, 0xe8, 0x7d, 0x85, 0x4c, 0xfe, 0x8b, 0x21, 0xbd,
-	0x05, 0x2d, 0xa9, 0x6b, 0xb9, 0x8e, 0x6d, 0x40, 0xef, 0xc2, 0x96, 0xc0, 0x62, 0xc2, 0xb4, 0x90,
-	0xcd, 0xd7, 0xf5, 0xeb, 0x52, 0xe8, 0x4d, 0xe8, 0xe0, 0xb3, 0x78, 0x32, 0x95, 0xe9, 0x0c, 0x8d,
-	0xb2, 0x5e, 0xb4, 0x04, 0xe8, 0x27, 0xd0, 0x96, 0x18, 0x0b, 0x54, 0xb2, 0xdf, 0x32, 0xcf, 0xba,
-	0x5d, 0x7f, 0x56, 0xbd, 0xdb, 0xc1, 0x91, 0xcd, 0x3b, 0xcc, 0x95, 0x98, 0x47, 0xe5, 0x29, 0xed,
-	0x7c, 0x76, 0x72, 0x92, 0xe6, 0xa9, 0x9a, 0x97, 0xce, 0x2f, 0xe3, 0x37, 0x77, 0x7e, 0x69, 0x58,
-	0xaf, 0x66, 0xd8, 0x35, 0x6f, 0x43, 0x67, 0xdd, 0xdb, 0xe0, 0x3f, 0x82, 0x5e, 0xbd, 0x35, 0x7a,
-	0x15, 0x9a, 0xda, 0xe3, 0x76, 0x9a, 0x7a, 0xa9, 0xa7, 0x38, 0x63, 0x93, 0x69, 0x35, 0x45, 0x13,
-	0x3c, 0xda, 0xf8, 0x88, 0x84, 0x29, 0x6c, 0x3b, 0x8e, 0xd6, 0x54, 0x97, 0x34, 0xbd, 0x05, 0x5d,
-	0xcb, 0x74, 0xa8, 0xed, 0xee, 0x1e, 0x00, 0x16, 0xd2, 0x6e, 0xa4, 0x77, 0x4a, 0x85, 0xac, 0x75,
-	0xae, 0xd5, 0xc7, 0x67, 0x6c, 0xe2, 0x44, 0x0b, 0xef, 0x41, 0xeb, 0x60, 0xae, 0x50, 0x56, 0x06,
-	0x27, 0x4b, 0x83, 0xeb, 0x9e, 0x91, 0x9f, 0x38, 0xcf, 0xe8, 0x65, 0xf8, 0x17, 0x81, 0x9d, 0x27,
-	0x28, 0x4f, 0x15, 0x2f, 0xfe, 0x57, 0xbb, 0xd4, 0xf5, 0xdc, 0x7c, 0x45, 0xcf, 0xdb, 0xb0, 0xf3,
-	0x23, 0x17, 0xa7, 0xb2, 0x60, 0x31, 0x0e, 0x8d, 0x60, 0xf6, 0x26, 0xdc, 0xae, 0xd0, 0x48, 0x2b,
-	0xd7, 0x87, 0xb6, 0xbe, 0x56, 0xb5, 0xdf, 0xb6, 0x0c, 0xc7, 0x32, 0xd4, 0xd3, 0x74, 0xcb, 0x21,
-	0xe6, 0x89, 0x33, 0x03, 0x38, 0xe8, 0x30, 0x4f, 0xc2, 0x87, 0x70, 0xa5, 0x22, 0xed, 0x14, 0xa1,
-	0xb0, 0x59, 0x70, 0x61, 0xe9, 0x6e, 0x47, 0x66, 0xed, 0x54, 0xda, 0x28, 0x55, 0xba, 0xff, 0x7b,
-	0x13, 0x3c, 0x67, 0x07, 0x49, 0x3f, 0x86, 0x76, 0x84, 0x92, 0x4f, 0x66, 0x48, 0xfb, 0x75, 0xa6,
-	0xf5, 0x2f, 0x9c, 0xff, 0x4e, 0x7d, 0xa7, 0xfe, 0x2d, 0xf9, 0x0c, 0x7a, 0xee, 0xf4, 0x63, 0x7d,
-	0x3b, 0xfe, 0x97, 0x47, 0x3c, 0x84, 0xb6, 0xbd, 0x98, 0x90, 0xae, 0xe4, 0xd4, 0x6e, 0x2b, 0xff,
-	0xb2, 0x4f, 0xe8, 0x17, 0xd0, 0xa9, 0x2e, 0x39, 0x7a, 0xf3, 0x95, 0xfd, 0x95, 0xdb, 0xd5, 0x7f,
-	0xef, 0x35, 0xbb, 0x76, 0x64, 0x7b, 0x84, 0x7e, 0x0a, 0x2d, 0xe3, 0xeb, 0xd5, 0xf6, 0xeb, 0xaf,
-	0xb3, 0xff, 0xee, 0x9a, 0x9d, 0xf2, 0xfc, 0x07, 0x84, 0x3e, 0xd0, 0x9f, 0x98, 0x3c, 0xc7, 0x58,
-	0xd1, 0x95, 0x5e, 0x8d, 0x87, 0xfd, 0xcb, 0x90, 0x39, 0xf4, 0x14, 0xda, 0x4e, 0x3e, 0xea, 0xd7,
-	0x33, 0x56, 0x8d, 0xec, 0xdf, 0x58, 0xbb, 0xb7, 0x2c, 0x7e, 0xc0, 0xce, 0xce, 0x83, 0xc6, 0x8b,
-	0xf3, 0xa0, 0xf1, 0xf2, 0x3c, 0x20, 0x3f, 0x2d, 0x02, 0xf2, 0xcb, 0x22, 0x20, 0xbf, 0x2d, 0x02,
-	0x72, 0xb6, 0x08, 0xc8, 0x1f, 0x8b, 0x80, 0xfc, 0xb9, 0x08, 0x1a, 0x2f, 0x17, 0x01, 0x79, 0x7e,
-	0x11, 0x34, 0xce, 0x2e, 0x82, 0xc6, 0x8b, 0x8b, 0xa0, 0xf1, 0xdd, 0xdd, 0x51, 0xaa, 0xc6, 0xd3,
-	0xe3, 0x41, 0xcc, 0xb3, 0x7d, 0x5b, 0xa0, 0xfc, 0xc1, 0x7c, 0x94, 0xe6, 0xb8, 0x2f, 0x51, 0xea,
-	0x2f, 0xf2, 0x7e, 0xc6, 0xe2, 0xe3, 0x2d, 0xf3, 0x37, 0xe8, 0xc1, 0x3f, 0x03, 0x00, 0x8d, 0x5f,
-	0x3a, 0x5f, 0x13, 0x09, 0x00, 0x00,
+	0x14, 0xf6, 0xd8, 0x71, 0xbc, 0x7e, 0x76, 0xdc, 0x64, 0x5a, 0x81, 0xbb, 0x6d, 0xb7, 0xd1, 0xa2,
+	0xa8, 0x91, 0xaa, 0x3a, 0xa5, 0x55, 0x05, 0x8a, 0x2a, 0x01, 0x49, 0x53, 0x21, 0xa0, 0x12, 0xda,
+	0x48, 0x1c, 0x10, 0x92, 0x99, 0xec, 0xbe, 0xd8, 0xa3, 0x78, 0x7f, 0xb0, 0xb3, 0x36, 0xf5, 0x8d,
+	0x3f, 0x80, 0x03, 0x7f, 0x06, 0x17, 0xfe, 0x0f, 0x8e, 0xb9, 0xd1, 0x23, 0x71, 0x0e, 0x70, 0xac,
+	0xc4, 0x19, 0x09, 0xcd, 0x8f, 0x5d, 0xaf, 0x6b, 0x17, 0xb5, 0x1c, 0x38, 0x79, 0xde, 0x37, 0x6f,
+	0x66, 0xde, 0x37, 0xef, 0xfb, 0x76, 0x0c, 0xcd, 0x90, 0xf9, 0xbd, 0x24, 0x8d, 0xb3, 0x98, 0x42,
+	0xc0, 0x06, 0x03, 0x4c, 0x7b, 0x21, 0xf3, 0xdd, 0x5f, 0x08, 0xb4, 0x3d, 0xfc, 0x6e, 0xcc, 0x53,
+	0x0c, 0x31, 0xca, 0x04, 0xa5, 0xb0, 0xc6, 0x52, 0x7f, 0xd8, 0x25, 0xdb, 0x64, 0xb7, 0xe9, 0xa9,
+	0x31, 0x7d, 0x07, 0xd6, 0x4f, 0x47, 0x6c, 0x12, 0xa7, 0xdd, 0xaa, 0x42, 0x4d, 0x44, 0xdf, 0x83,
+	0x8d, 0x90, 0xf9, 0xb1, 0xe8, 0x4f, 0x30, 0x15, 0x3c, 0x8e, 0xba, 0x35, 0x35, 0xdd, 0x56, 0xe0,
+	0x57, 0x1a, 0x93, 0x49, 0xcf, 0xfd, 0x38, 0xc0, 0x22, 0x69, 0x4d, 0x27, 0x29, 0x30, 0x4f, 0xba,
+	0x03, 0x57, 0x92, 0x94, 0x4f, 0x58, 0x86, 0xfd, 0x90, 0xf9, 0x43, 0x1e, 0x61, 0xb7, 0xbe, 0x4d,
+	0x76, 0x2d, 0xaf, 0x63, 0xe0, 0x67, 0x1a, 0x75, 0xff, 0x26, 0xd0, 0x3a, 0x8a, 0x26, 0x3c, 0x8d,
+	0x23, 0x59, 0x2f, 0xed, 0x40, 0x95, 0x07, 0xa6, 0xd8, 0x2a, 0x0f, 0xa8, 0x0d, 0x96, 0x88, 0x58,
+	0x22, 0x86, 0x71, 0xa6, 0x8a, 0xb5, 0xbc, 0x22, 0x2e, 0xa8, 0xd5, 0x4a, 0xd4, 0x6e, 0x43, 0x4b,
+	0x53, 0x38, 0x19, 0xf3, 0x51, 0x60, 0x6a, 0x03, 0x05, 0x1d, 0x48, 0x44, 0x26, 0xe8, 0xf2, 0x75,
+	0x42, 0x5d, 0x27, 0x28, 0x48, 0x27, 0xd8, 0x60, 0xa5, 0x38, 0xe1, 0x8a, 0xda, 0xba, 0x9a, 0x2d,
+	0x62, 0x49, 0xcb, 0x67, 0x49, 0x36, 0x4e, 0xe7, 0xb4, 0x1a, 0x9a, 0x96, 0x81, 0x0d, 0xad, 0x55,
+	0xfc, 0xad, 0x95, 0xfc, 0x7f, 0x24, 0xd0, 0x38, 0x8c, 0xc3, 0x90, 0x45, 0x81, 0xe6, 0x33, 0x10,
+	0x5d, 0xb2, 0x5d, 0xd3, 0x7c, 0x06, 0xaa, 0x7d, 0x69, 0x5c, 0x70, 0x57, 0x63, 0x7a, 0x03, 0x9a,
+	0x3e, 0xf3, 0x87, 0xd8, 0x3f, 0xc3, 0xa9, 0x21, 0x6f, 0x29, 0xe0, 0x73, 0x9c, 0x4a, 0x7e, 0xa7,
+	0x7c, 0x84, 0xfd, 0x80, 0x0f, 0x50, 0x64, 0xf9, 0x05, 0x48, 0xe8, 0x89, 0x42, 0xe4, 0x6a, 0x95,
+	0x30, 0x8c, 0xc3, 0xbc, 0x29, 0x96, 0x04, 0x3e, 0x8d, 0x43, 0x74, 0xbf, 0x85, 0xcd, 0xe3, 0x8c,
+	0x0d, 0xf0, 0x29, 0x1f, 0xa1, 0x94, 0x91, 0x5c, 0xb0, 0x0d, 0x2d, 0x9c, 0x77, 0xc8, 0xf4, 0xa6,
+	0x0c, 0x49, 0x3d, 0x99, 0xe3, 0x8c, 0x9e, 0x74, 0x24, 0x8b, 0x0f, 0x58, 0xc6, 0x54, 0x8d, 0x6d,
+	0x4f, 0x8d, 0xdd, 0xab, 0xb0, 0x55, 0x3a, 0x41, 0x24, 0x71, 0x24, 0xd0, 0x9d, 0x40, 0xeb, 0xcb,
+	0x14, 0x13, 0x96, 0xb2, 0x4c, 0x5e, 0xf3, 0x1b, 0x9d, 0x98, 0xb0, 0x14, 0xa3, 0xe2, 0x44, 0x1d,
+	0xd1, 0x7b, 0xd0, 0xf0, 0xf5, 0x6d, 0xaa, 0x43, 0x5b, 0x0f, 0xae, 0xf6, 0xe6, 0xe6, 0xe8, 0x99,
+	0x8b, 0xf6, 0xf2, 0x1c, 0xf7, 0x03, 0xa8, 0x1f, 0x67, 0x2c, 0xc3, 0x25, 0xd9, 0x39, 0x00, 0x89,
+	0x94, 0xb2, 0xc8, 0xf2, 0x33, 0x2c, 0xaf, 0x84, 0xb8, 0xbf, 0xd5, 0xa0, 0xfd, 0x05, 0x32, 0xf1,
+	0x16, 0x97, 0x74, 0x0d, 0xea, 0x42, 0x9e, 0x65, 0x2a, 0xd6, 0x01, 0xbd, 0x0b, 0xeb, 0x29, 0x26,
+	0x23, 0x26, 0x1b, 0x59, 0x7b, 0x5d, 0xbd, 0x26, 0x85, 0xde, 0x84, 0x26, 0x3e, 0xf7, 0x47, 0x63,
+	0xc1, 0x27, 0xa8, 0x3a, 0x6b, 0x79, 0x73, 0x80, 0x7e, 0x04, 0x0d, 0x81, 0x7e, 0x8a, 0x99, 0xe8,
+	0xd6, 0xd5, 0x5e, 0x3b, 0xe5, 0xbd, 0xca, 0xd5, 0xf6, 0x8e, 0x75, 0xde, 0x51, 0x94, 0xa5, 0x53,
+	0x2f, 0x5f, 0x25, 0x95, 0xcf, 0x4e, 0x4f, 0x79, 0xc4, 0xb3, 0x69, 0xae, 0xfc, 0x3c, 0x7e, 0x73,
+	0xe5, 0xe7, 0x82, 0xb5, 0x4a, 0x82, 0x5d, 0xe1, 0x86, 0xe6, 0x2a, 0x37, 0xd0, 0x23, 0xd8, 0x14,
+	0x98, 0x4e, 0xb8, 0x8f, 0xfd, 0x13, 0x1e, 0x05, 0x3c, 0x1a, 0x88, 0x2e, 0x28, 0x2e, 0x76, 0x99,
+	0xcb, 0xb1, 0xce, 0x39, 0xd0, 0x29, 0xde, 0x15, 0xb1, 0x10, 0x0b, 0x7b, 0x1f, 0xda, 0x65, 0x86,
+	0x74, 0x13, 0x6a, 0xd2, 0x2a, 0xba, 0x29, 0x72, 0x28, 0x9b, 0x31, 0x61, 0xa3, 0x71, 0xd1, 0x0c,
+	0x15, 0xec, 0x57, 0x3f, 0x24, 0xee, 0x63, 0xe8, 0x2c, 0x6e, 0x2f, 0x73, 0xd9, 0x88, 0x33, 0x61,
+	0xd6, 0xeb, 0x40, 0xa2, 0x49, 0x9c, 0x66, 0xa2, 0x5b, 0xdd, 0xae, 0xed, 0x6e, 0x78, 0x3a, 0x70,
+	0xdf, 0x87, 0xeb, 0x66, 0xf5, 0x61, 0x1c, 0x45, 0xe8, 0x4b, 0x39, 0x8b, 0x5c, 0x23, 0xd7, 0xa0,
+	0x3e, 0x92, 0x5d, 0xc8, 0x37, 0x52, 0x81, 0xfb, 0x0c, 0xb6, 0x96, 0x96, 0x2c, 0xe9, 0xb1, 0xa8,
+	0xa1, 0x5a, 0xae, 0x81, 0xc2, 0x9a, 0x3c, 0x56, 0x49, 0x7d, 0xc3, 0x53, 0x63, 0x97, 0xc3, 0x86,
+	0x69, 0xb5, 0xf6, 0xd6, 0xd2, 0x56, 0xb7, 0xa1, 0xa5, 0x1b, 0xde, 0x97, 0xae, 0x37, 0x1b, 0x82,
+	0x86, 0xa4, 0x29, 0xe9, 0x9d, 0x5c, 0xa8, 0xda, 0x41, 0x5b, 0x0b, 0x37, 0x2f, 0x27, 0x8c, 0x76,
+	0xdd, 0x7b, 0x50, 0x3f, 0x98, 0x66, 0x28, 0x0a, 0x9f, 0x93, 0xb9, 0xcf, 0xe5, 0x9d, 0x63, 0x7c,
+	0x6a, 0xac, 0x23, 0x87, 0xee, 0x5f, 0x04, 0x3a, 0x4f, 0x50, 0x9c, 0x65, 0x71, 0xf2, 0xbf, 0xba,
+	0xa6, 0x2c, 0xeb, 0xb5, 0x57, 0x64, 0xbd, 0x03, 0x9d, 0xef, 0xe3, 0xf4, 0x4c, 0x24, 0xcc, 0xc7,
+	0xbe, 0xd2, 0xad, 0x7e, 0x10, 0x36, 0x0a, 0xd4, 0x93, 0x02, 0xee, 0x42, 0x43, 0xbe, 0x2e, 0xd2,
+	0x76, 0xeb, 0x8a, 0x63, 0x1e, 0xca, 0xdb, 0x34, 0xc3, 0x3e, 0x46, 0x81, 0xf1, 0x04, 0x18, 0xe8,
+	0x28, 0x0a, 0xdc, 0x47, 0x70, 0xa5, 0x20, 0x6d, 0x3a, 0x92, 0xb7, 0x8d, 0xcc, 0xdb, 0x66, 0xba,
+	0x54, 0xcd, 0xbb, 0xf4, 0xe0, 0x8f, 0x35, 0xb0, 0x8c, 0x2b, 0x04, 0x7d, 0x0c, 0x0d, 0x0f, 0x45,
+	0x3c, 0x9a, 0x20, 0xed, 0x96, 0x99, 0x96, 0x1f, 0x7a, 0xfb, 0xdd, 0xf2, 0x4c, 0xf9, 0x49, 0xfd,
+	0x04, 0xda, 0x66, 0xf5, 0xa1, 0x7c, 0x24, 0xfe, 0xcb, 0x16, 0x8f, 0xa0, 0xa1, 0xbf, 0xcf, 0x48,
+	0x17, 0x72, 0x4a, 0x1f, 0x6d, 0x7b, 0x59, 0x27, 0xf4, 0x33, 0x68, 0x16, 0xdf, 0x7a, 0x7a, 0xf3,
+	0x95, 0xf9, 0x85, 0x47, 0xc6, 0xbe, 0xf5, 0x9a, 0x59, 0x7d, 0x65, 0xbb, 0x84, 0x7e, 0x0c, 0x75,
+	0xa5, 0xeb, 0xc5, 0xf2, 0xcb, 0x5f, 0x35, 0xfb, 0xfa, 0x8a, 0x99, 0x7c, 0xfd, 0x7d, 0x42, 0x1f,
+	0x42, 0xc3, 0x38, 0x8c, 0x2e, 0xd4, 0xaa, 0x34, 0x6c, 0x2f, 0x43, 0x6a, 0xd1, 0x37, 0x40, 0x97,
+	0x0d, 0x4d, 0x77, 0x56, 0x7c, 0x8d, 0x96, 0x0d, 0x6f, 0xdf, 0xfa, 0xd7, 0xb4, 0xfb, 0x84, 0xee,
+	0x43, 0x67, 0x11, 0x7e, 0x8b, 0xca, 0x9e, 0x42, 0xc3, 0x08, 0x8b, 0x2e, 0x7c, 0x1c, 0x17, 0x2d,
+	0x66, 0xdf, 0x58, 0x39, 0x37, 0xbf, 0x96, 0x03, 0x76, 0x7e, 0xe1, 0x54, 0x5e, 0x5c, 0x38, 0x95,
+	0x97, 0x17, 0x0e, 0xf9, 0x61, 0xe6, 0x90, 0x9f, 0x67, 0x0e, 0xf9, 0x75, 0xe6, 0x90, 0xf3, 0x99,
+	0x43, 0x7e, 0x9f, 0x39, 0xe4, 0xcf, 0x99, 0x53, 0x79, 0x39, 0x73, 0xc8, 0x4f, 0x97, 0x4e, 0xe5,
+	0xfc, 0xd2, 0xa9, 0xbc, 0xb8, 0x74, 0x2a, 0x5f, 0xdf, 0x1d, 0xf0, 0x6c, 0x38, 0x3e, 0xe9, 0xf9,
+	0x71, 0xb8, 0xa7, 0x0f, 0xc8, 0x7f, 0x30, 0x1a, 0xf0, 0x08, 0xf7, 0x04, 0x0a, 0xf9, 0x97, 0x69,
+	0x2f, 0x64, 0xfe, 0xc9, 0xba, 0xfa, 0x9f, 0xfa, 0xf0, 0x9f, 0x01, 0x00, 0x08, 0x3e, 0x78, 0x28,
+	0xb4, 0x0a, 0x00, 0x00,
 }
 
 func (this *Requirements) Equal(that interface{}) bool {
@@ -1215,6 +1387,100 @@ func (this *LeaseRequest) Equal(that interface{}) bool {
 	if this.PrivateMachine != that1.PrivateMachine {
 		return false
 	}
+	if len(this.ServiceBindings) != len(that1.ServiceBindings) {
+		return false
+	}
+	for i := range this.ServiceBindings {
+		if !this.ServiceBindings[i].Equal(that1.ServiceBindings[i]) {
+			return false
+		}
+	}
+	return true
+}
+func (this *ServiceBinding) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ServiceBinding)
+	if !ok {
+		that2, ok := that.(ServiceBinding)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Alias != that1.Alias {
+		return false
+	}
+	if len(this.Ports) != len(that1.Ports) {
+		return false
+	}
+	for i := range this.Ports {
+		if this.Ports[i] != that1.Ports[i] {
+			return false
+		}
+	}
+	return true
+}
+func (this *ServiceConnectionsRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ServiceConnectionsRequest)
+	if !ok {
+		that2, ok := that.(ServiceConnectionsRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Lease != that1.Lease {
+		return false
+	}
+	return true
+}
+func (this *ServiceConnection) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*ServiceConnection)
+	if !ok {
+		that2, ok := that.(ServiceConnection)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Id != that1.Id {
+		return false
+	}
+	if this.Alias != that1.Alias {
+		return false
+	}
+	if this.Port != that1.Port {
+		return false
+	}
 	return true
 }
 func (this *LeaseResponse) Equal(that interface{}) bool {
@@ -1443,7 +1709,7 @@ func (this *LeaseRequest) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 13)
+	s := make([]string, 0, 14)
 	s = append(s, "&mac.LeaseRequest{")
 	s = append(s, "Environment: "+fmt.Sprintf("%#v", this.Environment)+",\n")
 	s = append(s, "State: "+fmt.Sprintf("%#v", this.State)+",\n")
@@ -1468,6 +1734,42 @@ func (this *LeaseRequest) GoString() string {
 	s = append(s, "CaptureMachine: "+fmt.Sprintf("%#v", this.CaptureMachine)+",\n")
 	s = append(s, "Root: "+fmt.Sprintf("%#v", this.Root)+",\n")
 	s = append(s, "PrivateMachine: "+fmt.Sprintf("%#v", this.PrivateMachine)+",\n")
+	if this.ServiceBindings != nil {
+		s = append(s, "ServiceBindings: "+fmt.Sprintf("%#v", this.ServiceBindings)+",\n")
+	}
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *ServiceBinding) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 6)
+	s = append(s, "&mac.ServiceBinding{")
+	s = append(s, "Alias: "+fmt.Sprintf("%#v", this.Alias)+",\n")
+	s = append(s, "Ports: "+fmt.Sprintf("%#v", this.Ports)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *ServiceConnectionsRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 5)
+	s = append(s, "&mac.ServiceConnectionsRequest{")
+	s = append(s, "Lease: "+fmt.Sprintf("%#v", this.Lease)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *ServiceConnection) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 7)
+	s = append(s, "&mac.ServiceConnection{")
+	s = append(s, "Id: "+fmt.Sprintf("%#v", this.Id)+",\n")
+	s = append(s, "Alias: "+fmt.Sprintf("%#v", this.Alias)+",\n")
+	s = append(s, "Port: "+fmt.Sprintf("%#v", this.Port)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -1555,6 +1857,10 @@ type MachinesClient interface {
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error)
 	Connect(ctx context.Context, opts ...grpc.CallOption) (Machines_ConnectClient, error)
+	// A private lease advertises incoming connections to its service bindings.
+	ServiceConnections(ctx context.Context, in *ServiceConnectionsRequest, opts ...grpc.CallOption) (Machines_ServiceConnectionsClient, error)
+	// The metadata selects one pending connection from ServiceConnections.
+	ServiceConnect(ctx context.Context, opts ...grpc.CallOption) (Machines_ServiceConnectClient, error)
 	// Desktop holds an exclusive operation until the client closes its send side.
 	Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error)
 }
@@ -1690,8 +1996,71 @@ func (x *machinesConnectClient) Recv() (*Bytes, error) {
 	return m, nil
 }
 
+func (c *machinesClient) ServiceConnections(ctx context.Context, in *ServiceConnectionsRequest, opts ...grpc.CallOption) (Machines_ServiceConnectionsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[3], "/dagger.mac.Machines/ServiceConnections", opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &machinesServiceConnectionsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type Machines_ServiceConnectionsClient interface {
+	Recv() (*ServiceConnection, error)
+	grpc.ClientStream
+}
+
+type machinesServiceConnectionsClient struct {
+	grpc.ClientStream
+}
+
+func (x *machinesServiceConnectionsClient) Recv() (*ServiceConnection, error) {
+	m := new(ServiceConnection)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *machinesClient) ServiceConnect(ctx context.Context, opts ...grpc.CallOption) (Machines_ServiceConnectClient, error) {
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[4], "/dagger.mac.Machines/ServiceConnect", opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &machinesServiceConnectClient{stream}
+	return x, nil
+}
+
+type Machines_ServiceConnectClient interface {
+	Send(*Bytes) error
+	Recv() (*Bytes, error)
+	grpc.ClientStream
+}
+
+type machinesServiceConnectClient struct {
+	grpc.ClientStream
+}
+
+func (x *machinesServiceConnectClient) Send(m *Bytes) error {
+	return x.ClientStream.SendMsg(m)
+}
+
+func (x *machinesServiceConnectClient) Recv() (*Bytes, error) {
+	m := new(Bytes)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func (c *machinesClient) Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error) {
-	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[3], "/dagger.mac.Machines/Desktop", opts...)
+	stream, err := c.cc.NewStream(ctx, &_Machines_serviceDesc.Streams[5], "/dagger.mac.Machines/Desktop", opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1732,6 +2101,10 @@ type MachinesServer interface {
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(Machines_LeaseServer) error
 	Connect(Machines_ConnectServer) error
+	// A private lease advertises incoming connections to its service bindings.
+	ServiceConnections(*ServiceConnectionsRequest, Machines_ServiceConnectionsServer) error
+	// The metadata selects one pending connection from ServiceConnections.
+	ServiceConnect(Machines_ServiceConnectServer) error
 	// Desktop holds an exclusive operation until the client closes its send side.
 	Desktop(Machines_DesktopServer) error
 }
@@ -1757,6 +2130,12 @@ func (*UnimplementedMachinesServer) Lease(srv Machines_LeaseServer) error {
 }
 func (*UnimplementedMachinesServer) Connect(srv Machines_ConnectServer) error {
 	return status.Errorf(codes.Unimplemented, "method Connect not implemented")
+}
+func (*UnimplementedMachinesServer) ServiceConnections(req *ServiceConnectionsRequest, srv Machines_ServiceConnectionsServer) error {
+	return status.Errorf(codes.Unimplemented, "method ServiceConnections not implemented")
+}
+func (*UnimplementedMachinesServer) ServiceConnect(srv Machines_ServiceConnectServer) error {
+	return status.Errorf(codes.Unimplemented, "method ServiceConnect not implemented")
 }
 func (*UnimplementedMachinesServer) Desktop(srv Machines_DesktopServer) error {
 	return status.Errorf(codes.Unimplemented, "method Desktop not implemented")
@@ -1898,6 +2277,53 @@ func (x *machinesConnectServer) Recv() (*Bytes, error) {
 	return m, nil
 }
 
+func _Machines_ServiceConnections_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ServiceConnectionsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(MachinesServer).ServiceConnections(m, &machinesServiceConnectionsServer{stream})
+}
+
+type Machines_ServiceConnectionsServer interface {
+	Send(*ServiceConnection) error
+	grpc.ServerStream
+}
+
+type machinesServiceConnectionsServer struct {
+	grpc.ServerStream
+}
+
+func (x *machinesServiceConnectionsServer) Send(m *ServiceConnection) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func _Machines_ServiceConnect_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(MachinesServer).ServiceConnect(&machinesServiceConnectServer{stream})
+}
+
+type Machines_ServiceConnectServer interface {
+	Send(*Bytes) error
+	Recv() (*Bytes, error)
+	grpc.ServerStream
+}
+
+type machinesServiceConnectServer struct {
+	grpc.ServerStream
+}
+
+func (x *machinesServiceConnectServer) Send(m *Bytes) error {
+	return x.ServerStream.SendMsg(m)
+}
+
+func (x *machinesServiceConnectServer) Recv() (*Bytes, error) {
+	m := new(Bytes)
+	if err := x.ServerStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func _Machines_Desktop_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(MachinesServer).Desktop(&machinesDesktopServer{stream})
 }
@@ -1956,6 +2382,17 @@ var _Machines_serviceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Connect",
 			Handler:       _Machines_Connect_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "ServiceConnections",
+			Handler:       _Machines_ServiceConnections_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ServiceConnect",
+			Handler:       _Machines_ServiceConnect_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},
@@ -2360,6 +2797,20 @@ func (m *LeaseRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.ServiceBindings) > 0 {
+		for iNdEx := len(m.ServiceBindings) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.ServiceBindings[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintMac(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0x52
+		}
+	}
 	if m.PrivateMachine {
 		i--
 		if m.PrivateMachine {
@@ -2451,6 +2902,126 @@ func (m *LeaseRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		i -= len(m.Environment)
 		copy(dAtA[i:], m.Environment)
 		i = encodeVarintMac(dAtA, i, uint64(len(m.Environment)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ServiceBinding) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ServiceBinding) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ServiceBinding) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Ports) > 0 {
+		dAtA3 := make([]byte, len(m.Ports)*10)
+		var j2 int
+		for _, num := range m.Ports {
+			for num >= 1<<7 {
+				dAtA3[j2] = uint8(uint64(num)&0x7f | 0x80)
+				num >>= 7
+				j2++
+			}
+			dAtA3[j2] = uint8(num)
+			j2++
+		}
+		i -= j2
+		copy(dAtA[i:], dAtA3[:j2])
+		i = encodeVarintMac(dAtA, i, uint64(j2))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Alias) > 0 {
+		i -= len(m.Alias)
+		copy(dAtA[i:], m.Alias)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Alias)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ServiceConnectionsRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ServiceConnectionsRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ServiceConnectionsRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Lease) > 0 {
+		i -= len(m.Lease)
+		copy(dAtA[i:], m.Lease)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Lease)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *ServiceConnection) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ServiceConnection) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ServiceConnection) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.Port != 0 {
+		i = encodeVarintMac(dAtA, i, uint64(m.Port))
+		i--
+		dAtA[i] = 0x18
+	}
+	if len(m.Alias) > 0 {
+		i -= len(m.Alias)
+		copy(dAtA[i:], m.Alias)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Alias)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Id) > 0 {
+		i -= len(m.Id)
+		copy(dAtA[i:], m.Id)
+		i = encodeVarintMac(dAtA, i, uint64(len(m.Id)))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -2880,6 +3451,65 @@ func (m *LeaseRequest) Size() (n int) {
 	if m.PrivateMachine {
 		n += 2
 	}
+	if len(m.ServiceBindings) > 0 {
+		for _, e := range m.ServiceBindings {
+			l = e.Size()
+			n += 1 + l + sovMac(uint64(l))
+		}
+	}
+	return n
+}
+
+func (m *ServiceBinding) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Alias)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	if len(m.Ports) > 0 {
+		l = 0
+		for _, e := range m.Ports {
+			l += sovMac(uint64(e))
+		}
+		n += 1 + sovMac(uint64(l)) + l
+	}
+	return n
+}
+
+func (m *ServiceConnectionsRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Lease)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	return n
+}
+
+func (m *ServiceConnection) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Id)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	l = len(m.Alias)
+	if l > 0 {
+		n += 1 + l + sovMac(uint64(l))
+	}
+	if m.Port != 0 {
+		n += 1 + sovMac(uint64(m.Port))
+	}
 	return n
 }
 
@@ -3078,6 +3708,11 @@ func (this *LeaseRequest) String() string {
 		repeatedStringForReplay += strings.Replace(f.String(), "Command", "Command", 1) + ","
 	}
 	repeatedStringForReplay += "}"
+	repeatedStringForServiceBindings := "[]*ServiceBinding{"
+	for _, f := range this.ServiceBindings {
+		repeatedStringForServiceBindings += strings.Replace(f.String(), "ServiceBinding", "ServiceBinding", 1) + ","
+	}
+	repeatedStringForServiceBindings += "}"
 	keysForSecrets := make([]string, 0, len(this.Secrets))
 	for k, _ := range this.Secrets {
 		keysForSecrets = append(keysForSecrets, k)
@@ -3098,6 +3733,40 @@ func (this *LeaseRequest) String() string {
 		`CaptureMachine:` + fmt.Sprintf("%v", this.CaptureMachine) + `,`,
 		`Root:` + fmt.Sprintf("%v", this.Root) + `,`,
 		`PrivateMachine:` + fmt.Sprintf("%v", this.PrivateMachine) + `,`,
+		`ServiceBindings:` + repeatedStringForServiceBindings + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ServiceBinding) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ServiceBinding{`,
+		`Alias:` + fmt.Sprintf("%v", this.Alias) + `,`,
+		`Ports:` + fmt.Sprintf("%v", this.Ports) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ServiceConnectionsRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ServiceConnectionsRequest{`,
+		`Lease:` + fmt.Sprintf("%v", this.Lease) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *ServiceConnection) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ServiceConnection{`,
+		`Id:` + fmt.Sprintf("%v", this.Id) + `,`,
+		`Alias:` + fmt.Sprintf("%v", this.Alias) + `,`,
+		`Port:` + fmt.Sprintf("%v", this.Port) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -4635,6 +5304,413 @@ func (m *LeaseRequest) Unmarshal(dAtA []byte) error {
 				}
 			}
 			m.PrivateMachine = bool(v != 0)
+		case 10:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ServiceBindings", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ServiceBindings = append(m.ServiceBindings, &ServiceBinding{})
+			if err := m.ServiceBindings[len(m.ServiceBindings)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ServiceBinding) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ServiceBinding: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ServiceBinding: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Alias", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Alias = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType == 0 {
+				var v uint32
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowMac
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= uint32(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.Ports = append(m.Ports, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowMac
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthMac
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthMac
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.Ports) == 0 {
+					m.Ports = make([]uint32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint32
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowMac
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= uint32(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.Ports = append(m.Ports, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field Ports", wireType)
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ServiceConnectionsRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ServiceConnectionsRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ServiceConnectionsRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Lease", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Lease = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipMac(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthMac
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *ServiceConnection) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowMac
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ServiceConnection: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ServiceConnection: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Id", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Id = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Alias", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthMac
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthMac
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Alias = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Port", wireType)
+			}
+			m.Port = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowMac
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Port |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipMac(dAtA[iNdEx:])

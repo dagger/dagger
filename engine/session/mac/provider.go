@@ -95,10 +95,11 @@ type preparation struct {
 }
 
 type leaseSocket struct {
-	ctx    context.Context
-	path   string
-	debug  *failureTerminalLease
-	output *guest
+	ctx      context.Context
+	path     string
+	debug    *failureTerminalLease
+	output   *guest
+	services *serviceRelay
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
@@ -350,7 +351,7 @@ func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly boo
 		} else if req.MacosVersion != "" && m.MacOSVersion != req.MacosVersion || req.XcodeVersion != "" && m.XcodeVersion != req.XcodeVersion {
 			continue
 		}
-		return p.environment(ctx, m, cacheOnly)
+		return p.environment(ctx, m, cacheOnly, req.PrivateMachine)
 	}
 	if cuaErr != nil {
 		return nil, cuaErr
@@ -367,7 +368,7 @@ func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly boo
 	return nil, fmt.Errorf("no matching [[machines]] in %s for arch %q, flavor %q, macOS %q, Xcode %q", p.configPath, req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
 }
 
-func (p *Provider) environment(ctx context.Context, m machine, cacheOnly bool) (*Environment, error) {
+func (p *Provider) environment(ctx context.Context, m machine, cacheOnly, private bool) (*Environment, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}
@@ -384,6 +385,11 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly bool) (
 	identity := []any{scope, m, cluster, installWorker, startWorker}
 	if m.Provider == "cua" {
 		identity = append(identity, configureCuaSSH, m.managedDefault)
+		if private && !m.allowsPrivateRoot() {
+			// An older checkpoint for this configuration lacks the provider's
+			// scoped administrator credentials.
+			identity = append(identity, "cua-private-setup-v1")
+		}
 	}
 	data, err := json.Marshal(identity)
 	if err != nil {
@@ -679,6 +685,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := validateSecrets(r.Secrets); err != nil {
 		return err
 	}
+	if err := validateServiceBindings(r); err != nil {
+		return err
+	}
 	if r.PrivateMachine || r.CaptureMachine || r.Root {
 		if err := p.checkPrivateLease(r); err != nil {
 			return err
@@ -740,6 +749,16 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := g.start(ctx, state, r.Secrets); err != nil {
 		return err
 	}
+	services, err := g.startServiceRelay(ctx, r.ServiceBindings, r.Root)
+	if err != nil {
+		return err
+	}
+	if services != nil {
+		defer func() { rerr = errors.Join(rerr, services.stop()) }()
+		if err := stream.SetHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
+			return err
+		}
+	}
 	if err := advertisePrivateLease(ctx, stream, g, r); err != nil {
 		return err
 	}
@@ -749,7 +768,7 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	}
 	connCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
-	socket := leaseSocket{ctx: connCtx, path: g.socket, debug: debug}
+	socket := leaseSocket{ctx: connCtx, path: g.socket, debug: debug, services: services}
 	if allowsLiveOutput(r) {
 		socket.output = g
 	}

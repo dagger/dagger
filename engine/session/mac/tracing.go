@@ -45,6 +45,10 @@ func (c tracingMachinesClient) Lease(ctx context.Context, opts ...grpc.CallOptio
 	return c.MachinesClient.Lease(injectTrace(ctx), opts...)
 }
 
+func (c tracingMachinesClient) ServiceConnections(ctx context.Context, req *ServiceConnectionsRequest, opts ...grpc.CallOption) (Machines_ServiceConnectionsClient, error) {
+	return c.MachinesClient.ServiceConnections(injectTrace(ctx), req, opts...)
+}
+
 func (c tracingMachinesClient) Desktop(ctx context.Context, opts ...grpc.CallOption) (Machines_DesktopClient, error) {
 	return c.MachinesClient.Desktop(injectTrace(ctx), opts...)
 }

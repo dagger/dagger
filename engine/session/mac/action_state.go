@@ -96,6 +96,14 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 	}
 	delete(p.connections, g.id)
 	p.mu.Unlock()
+	if socket.services != nil {
+		if err := socket.services.stop(); err != nil {
+			return err
+		}
+		if err := g.removeServiceBindings(ctx, request.ServiceBindings, request.Root); err != nil {
+			return err
+		}
+	}
 	if g.tunnel != nil {
 		_ = g.tunnel.Process.Kill()
 		<-g.tunnelDone

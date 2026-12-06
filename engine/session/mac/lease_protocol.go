@@ -21,4 +21,10 @@ const (
 	LiveOutputHeader = "dagger-mac-live-output"
 	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
 	OutputChannelHeader = "dagger-mac-output-channel"
+	// ServiceBindingHeader confirms that the guest has configured its service listeners.
+	ServiceBindingHeader = "dagger-mac-service-bindings"
+	// ServiceLeaseHeader selects the private lease for a service stream.
+	ServiceLeaseHeader = "dagger-mac-service-lease"
+	// ServiceConnectionHeader selects one pending TCP connection from that lease.
+	ServiceConnectionHeader = "dagger-mac-service-connection"
 )

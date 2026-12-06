@@ -209,6 +209,23 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
+  Make a service's exposed TCP ports available to Mac commands under the given hostname.
+  """
+  @spec with_service_binding(t(), String.t(), Dagger.Service.t()) :: Dagger.MacContainer.t()
+  def with_service_binding(%__MODULE__{} = mac_container, alias, service) do
+    query_builder =
+      mac_container.query_builder
+      |> QB.select("withServiceBinding")
+      |> QB.put_arg("alias", alias)
+      |> QB.put_arg("service", Dagger.ID.id!(service))
+
+    %Dagger.MacContainer{
+      query_builder: query_builder,
+      client: mac_container.client
+    }
+  end
+
+  @doc """
   Set the working directory for later operations. The initial working directory is the container root.
   """
   @spec with_workdir(t(), String.t()) :: Dagger.MacContainer.t()

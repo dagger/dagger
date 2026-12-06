@@ -1,0 +1,116 @@
+package macexec
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/dagger/dagger/engine/session/mac"
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+	"google.golang.org/grpc/metadata"
+)
+
+type serviceBindingDialerKey struct{}
+
+type serviceBindingDialer func(context.Context, string, uint32) (net.Conn, error)
+
+// WithServiceBindingDialer supplies the engine-side dialer for a Mac action's
+// authorized service destinations.
+func WithServiceBindingDialer(ctx context.Context, dial func(context.Context, string, uint32) (net.Conn, error)) context.Context {
+	return context.WithValue(ctx, serviceBindingDialerKey{}, serviceBindingDialer(dial))
+}
+
+func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCauseFunc, client mac.MachinesClient, leaseID string, bindings []*mac.ServiceBinding) (func(), error) {
+	dial, _ := ctx.Value(serviceBindingDialerKey{}).(serviceBindingDialer)
+	if dial == nil {
+		return nil, fmt.Errorf("missing Mac service binding dialer")
+	}
+	allowed := make(map[string]map[uint32]bool, len(bindings))
+	for _, binding := range bindings {
+		ports := make(map[uint32]bool, len(binding.GetPorts()))
+		for _, port := range binding.GetPorts() {
+			ports[port] = true
+		}
+		allowed[binding.GetAlias()] = ports
+	}
+
+	relayCtx, cancel := context.WithCancel(ctx)
+	stream, err := client.ServiceConnections(relayCtx, &mac.ServiceConnectionsRequest{Lease: leaseID})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("open Mac service connection stream: %w", err)
+	}
+	if err := confirmServiceStream(stream); err != nil {
+		cancel()
+		return nil, fmt.Errorf("attach Mac service connection stream: %w", err)
+	}
+
+	var relays sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer relays.Wait()
+		defer cancel()
+		for {
+			event, err := stream.Recv()
+			if err != nil {
+				if relayCtx.Err() == nil {
+					cancelAction(fmt.Errorf("Mac service connection stream closed: %w", err))
+				}
+				return
+			}
+			if event.GetId() == "" || !allowed[event.GetAlias()][event.GetPort()] {
+				cancelAction(fmt.Errorf("provider requested an unauthorized Mac service destination %q port %d", event.GetAlias(), event.GetPort()))
+				return
+			}
+			relays.Go(func() {
+				if err := relayServiceConnection(relayCtx, client, leaseID, event, dial); err != nil && relayCtx.Err() == nil {
+					slog.DebugContext(relayCtx, "Mac service connection closed", "alias", event.GetAlias(), "port", event.GetPort(), "err", err)
+				}
+			})
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
+}
+
+func relayServiceConnection(ctx context.Context, client mac.MachinesClient, leaseID string, event *mac.ServiceConnection, dial serviceBindingDialer) error {
+	ctx, cancel := context.WithCancel(metadata.AppendToOutgoingContext(ctx,
+		mac.ServiceLeaseHeader, leaseID, mac.ServiceConnectionHeader, event.GetId()))
+	defer cancel()
+
+	stream, err := client.ServiceConnect(ctx)
+	if err != nil {
+		return err
+	}
+	if err := confirmServiceStream(stream); err != nil {
+		return err
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
+	upstream, err := dial(dialCtx, event.GetAlias(), event.GetPort())
+	cancelDial()
+	if err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopClose()
+	return sshforward.Copy(ctx, upstream, stream, stream.CloseSend)
+}
+
+func confirmServiceStream(stream interface{ Header() (metadata.MD, error) }) error {
+	header, err := stream.Header()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(header.Get(mac.ServiceBindingHeader), "1") {
+		return fmt.Errorf("the Mac provider did not approve the service connection stream")
+	}
+	return nil
+}

@@ -14726,6 +14726,32 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Make a service's exposed TCP ports available to Mac commands under the given hostname.
+    ///
+    /// # Arguments
+    ///
+    /// * `alias` - A DNS label for the service inside the guest.
+    /// * `service` - The service to bind.
+    pub fn with_service_binding(
+        &self,
+        alias: impl Into<String>,
+        service: impl IntoID<Id>,
+    ) -> MacContainer {
+        let mut query = self.selection.select("withServiceBinding");
+        query = query.arg("alias", alias.into());
+        query = query.arg_lazy(
+            "service",
+            Box::new(move || {
+                let service = service.clone();
+                Box::pin(async move { service.into_id().await.unwrap().quote() })
+            }),
+        );
+        MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Supply a secret variable to later commands.
     pub fn with_secret_variable(
         &self,

@@ -12,6 +12,10 @@ service Machines {
   // Closing the send side ends the operation. The final status reports cleanup.
   rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
   rpc Connect(stream Bytes) returns (stream Bytes);
+  // A private lease advertises incoming connections to its service bindings.
+  rpc ServiceConnections(ServiceConnectionsRequest) returns (stream ServiceConnection);
+  // The metadata selects one pending connection from ServiceConnections.
+  rpc ServiceConnect(stream Bytes) returns (stream Bytes);
   // Desktop holds an exclusive operation until the client closes its send side.
   rpc Desktop(stream DesktopRequest) returns (stream DesktopResponse);
 }
@@ -64,6 +68,17 @@ message LeaseRequest {
   bool capture_machine = 7;
   bool root = 8;
   bool private_machine = 9;
+  repeated ServiceBinding service_bindings = 10;
+}
+message ServiceBinding {
+  string alias = 1;
+  repeated uint32 ports = 2;
+}
+message ServiceConnectionsRequest { string lease = 1; }
+message ServiceConnection {
+  string id = 1;
+  string alias = 2;
+  uint32 port = 3;
 }
 message LeaseResponse {
   string id = 1;

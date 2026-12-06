@@ -5834,6 +5834,17 @@ type MacContainer implements Node {
   """Set an environment variable for later commands."""
   withEnvVariable(name: String!, value: String!): MacContainer!
 
+  """
+  Make a service's exposed TCP ports available to Mac commands under the given hostname.
+  """
+  withServiceBinding(
+    """A DNS label for the service inside the guest."""
+    alias: String!
+
+    """The service to bind."""
+    service: ID! @expectedType(name: "Service")
+  ): MacContainer!
+
   """Supply a secret variable to later commands."""
   withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!
 
