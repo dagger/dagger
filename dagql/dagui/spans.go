@@ -3,7 +3,6 @@ package dagui
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1046,8 +1045,19 @@ func (w *rollUpWalk) enqueue(s *Span) {
 // passing through lazy evaluations (but not stop) to their causes, as
 // attributedCausesUntil does. lazy notes the lazy evaluations passed
 // through, so each is passed through once.
+//
+// The counts go where the span's time does: to the call a lazy evaluation
+// evaluates, not to the sites its result was only installed at (see
+// installSites). A site learns of the evaluation's failure, and that it's no
+// longer pending, from the link itself; counting the evaluation on every
+// site, and on every ancestor of each, would count one piece of work on
+// rows all over the trace that never showed its time.
 func eachRollUpCause(s, stop *Span, lazy *map[*Span]struct{}, f func(*Span)) {
+	installs := s.installSites.Len() > 0
 	for _, cause := range s.causesViaLinks.Spans() {
+		if installs && s.installedAt(cause) {
+			continue
+		}
 		if !cause.isLazyEvaluation() {
 			f(cause)
 			continue
@@ -1344,7 +1354,7 @@ func (span *Span) recreditLateRollUps() {
 	// reach finds, for each span walked, the spans of gained its counts
 	// reach some other way than through span
 	reach := newLateReach(span, gained)
-	queue := slices.Clone(span.ChildSpans.Spans())
+	queue := appendRollUpChildren(nil, span)
 	for head := 0; head < len(queue); head++ {
 		beneath := queue[head]
 		if seen[beneath] {
@@ -1356,7 +1366,7 @@ func (span *Span) recreditLateRollUps() {
 		if !ok {
 			// joined beneath span some other way (e.g. a link that
 			// isn't causal for roll-ups)
-			queue = append(queue, beneath.ChildSpans.Spans()...)
+			queue = appendRollUpChildren(queue, beneath)
 			continue
 		}
 		if !beneath.causalBeneath {
@@ -1365,7 +1375,7 @@ func (span *Span) recreditLateRollUps() {
 			beneath.creditLateSubtree(gained, reached, credited)
 			continue
 		}
-		queue = append(queue, beneath.ChildSpans.Spans()...)
+		queue = appendRollUpChildren(queue, beneath)
 		own := db.fold.ownCounts(beneath)
 		if cat == stateUnknown && own.isZero() {
 			// not counted anywhere yet: it will be, through the new parent
@@ -1393,6 +1403,19 @@ func (span *Span) recreditLateRollUps() {
 			db.update(ancestor)
 		}
 	}
+}
+
+// appendRollUpChildren appends the spans whose roll-up counts reach span
+// directly: its children, and its effects, but for the lazy evaluations it
+// is only an install site of (see eachRollUpCause).
+func appendRollUpChildren(dst []*Span, span *Span) []*Span {
+	for _, child := range span.ChildSpans.Spans() {
+		if child.ParentSpan != span && child.installedAt(span) {
+			continue
+		}
+		dst = append(dst, child)
+	}
+	return dst
 }
 
 // initializeRollUpState computes the initial RollUp state by traversing descendants once

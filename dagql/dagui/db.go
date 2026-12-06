@@ -1574,10 +1574,12 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 				// its causes alone
 				lateLinked = true
 			}
-			markCausalBeneath(span)
-			markCausalBeneath(linked)
 			if installSite {
+				// no counts go up through it (see eachRollUpCause)
 				addToSpanSet(&span.installSites, linked)
+			} else {
+				markCausalBeneath(span)
+				markCausalBeneath(linked)
 			}
 		case telemetryattrs.LinkPurposeWait:
 			if linkedCtx.TraceID == span.TraceID && linkedCtx.SpanID != span.ID &&

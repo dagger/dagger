@@ -99,7 +99,9 @@ func newLateCauseTrace(depth, layers, width, beneath int) lateCauseTrace {
 }
 
 // naiveRollUpAncestors is rollUpAncestors walking every path of causes,
-// as it first did: the reference for what it visits.
+// as it first did: the reference for what it visits. A span's counts go
+// where its time does (see eachRollUpCause), so it follows the causes
+// attributedCausesUntil reports as timed.
 func naiveRollUpAncestors(span, stop *Span, visit func(*Span)) (reachedStop bool) {
 	updated := map[*Span]bool{}
 	var queue []*Span
@@ -107,8 +109,10 @@ func naiveRollUpAncestors(span, stop *Span, visit func(*Span)) (reachedStop bool
 		if s.ParentSpan != nil {
 			queue = append(queue, s.ParentSpan)
 		}
-		s.attributedCausesUntil(stop, func(causal *Span, _ bool) bool {
-			queue = append(queue, causal)
+		s.attributedCausesUntil(stop, func(causal *Span, timed bool) bool {
+			if timed {
+				queue = append(queue, causal)
+			}
 			return true
 		})
 	}
