@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dagger/dagger/engine/snapshots"
@@ -26,6 +28,7 @@ const (
 	gatewayDiskHash   = "192d6d3b57cc1c32a815d92002d82da7ee91e150aab7168f73ef01b1cb6855f4"
 	gatewayBinaryHash = "9906c17d62b1759afe2f03f3f85deca78af0c74094b8a17fb058f71b44302c51"
 	gatewayDiskSize   = 332637636
+	gatewayAdapter    = "dagger-adapter-v2"
 )
 
 func prepareCUAGateway(ctx context.Context, stateDir string) (string, error) {
@@ -50,7 +53,7 @@ func prepareCUAGateway(ctx context.Context, stateDir string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
-	adapter := filepath.Join(dir, "dagger-adapter-v1")
+	adapter := filepath.Join(dir, gatewayAdapter)
 	next := filepath.Join(stage, "dagger-adapter")
 	if err := os.Link(cli, next); err != nil {
 		if err := exec.CommandContext(ctx, "/bin/cp", cli, next).Run(); err != nil {
@@ -60,16 +63,35 @@ func prepareCUAGateway(ctx context.Context, stateDir string) (string, error) {
 	if err := os.Rename(next, adapter); err != nil {
 		return "", err
 	}
-	// Cua starts a gateway before booting each guest. Configure its SSH
-	// ingress before publishing readiness or opening any network listeners.
 	wrapper := filepath.Join(dir, "dagger-netgw")
-	script := "#!/bin/sh\nset -eu\n[ \"$#\" -eq 2 ] && [ \"$1\" = -config ] || exit 2\n" +
-		quote(adapter) + " internal-cua-gateway \"$2\"\nexec " + quote(bin) + " -config \"$2.dagger\"\n"
+	script := cuaGatewayLauncher(dir)
 	next = filepath.Join(stage, "launcher")
 	if err := os.WriteFile(next, []byte(script), 0700); err != nil {
 		return "", err
 	}
 	return wrapper, os.Rename(next, wrapper)
+}
+
+func cuaGatewayLauncher(dir string) string {
+	// Cua starts a gateway before booting each guest. Configure its SSH
+	// ingress before publishing readiness or opening any network listeners.
+	return "#!/bin/sh\nset -eu\n[ \"$#\" -eq 2 ] && [ \"$1\" = -config ] || exit 2\n" +
+		"exec " + quote(filepath.Join(dir, gatewayAdapter)) + " internal-cua-gateway \"$2\" " + quote(filepath.Join(dir, "cua-netgw")) + "\n"
+}
+
+// The running daemon resolves the stable launcher path for every new VM.
+// Refresh old launchers without restarting it or touching existing gateways.
+func refreshCUAGateway(ctx context.Context, stateDir string) error {
+	dir := filepath.Join(stateDir, "gateway", gatewayBinaryHash)
+	data, err := os.ReadFile(filepath.Join(dir, "dagger-netgw"))
+	if err == nil && string(data) == cuaGatewayLauncher(dir) {
+		adapter, err := os.Stat(filepath.Join(dir, gatewayAdapter))
+		if err == nil && adapter.Mode().IsRegular() && adapter.Mode().Perm()&0100 != 0 {
+			return nil
+		}
+	}
+	_, err = prepareCUAGateway(ctx, stateDir)
+	return err
 }
 
 func installCUAGateway(ctx context.Context, dir, bin string) (rerr error) {
@@ -226,6 +248,87 @@ func ConfigureCUAGateway(path string) error {
 		return err
 	}
 	return os.WriteFile(path+".dagger", out, 0600)
+}
+
+// RunCUAGateway keeps the pinned network gateway tied to the directories Cua
+// creates for this VM and this boot. Cua v0.31.13 removes those directories on
+// deletion and restart, but leaves the gateway running.
+func RunCUAGateway(ctx context.Context, config, binary string) error {
+	_, _, socket, err := readCUAGateway(config)
+	if err != nil {
+		return err
+	}
+	vmDir, runDir := filepath.Dir(config), filepath.Dir(socket)
+	vm, err := os.Stat(vmDir)
+	if err != nil {
+		return err
+	}
+	run, err := os.Stat(runDir)
+	if err != nil {
+		return err
+	}
+	if err := ConfigureCUAGateway(config); err != nil {
+		return err
+	}
+	current := func() bool {
+		vmNow, vmErr := os.Stat(vmDir)
+		runNow, runErr := os.Stat(runDir)
+		return vmErr == nil && runErr == nil && os.SameFile(vm, vmNow) && os.SameFile(run, runNow)
+	}
+	if !current() {
+		return errors.New("Cua removed the gateway directories before startup")
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-config", config+".dagger")
+	cmd.Dir = vmDir
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
+	parent := os.Getppid()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- cmd.Wait() }()
+	stop := func() {
+		cancel()
+		<-finished
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	// The pinned Cua daemon kills the wrapper if its PID file has not
+	// appeared in 15 seconds. Reap our child before that deadline.
+	startup := time.Now().Add(12 * time.Second)
+	ready := false
+	pidFile := filepath.Join(vmDir, "netgw.pid")
+	pid := strconv.Itoa(cmd.Process.Pid)
+	for {
+		select {
+		case err := <-finished:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		case <-ctx.Done():
+			stop()
+			return nil
+		case <-ticker.C:
+			if os.Getppid() != parent || !current() {
+				stop()
+				return nil
+			}
+			if !ready {
+				data, err := os.ReadFile(pidFile)
+				ready = err == nil && strings.TrimSpace(string(data)) == pid
+				if !ready && time.Now().After(startup) {
+					stop()
+					return errors.New("the Cua network gateway did not publish readiness")
+				}
+			}
+		}
+	}
 }
 
 func dialCUAGuestSSH(ctx context.Context, home, vmName string) (net.Conn, error) {

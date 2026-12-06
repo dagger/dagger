@@ -42,6 +42,15 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 4 && os.Args[1] == "internal-cua-gateway" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := mac.RunCUAGateway(ctx, os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "internal-cua-gateway" {
 		if err := mac.ConfigureCUAGateway(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
