@@ -266,6 +266,7 @@ case "$1" in
     if [ -f "$root/limit-one" ]; then
       for active in "$root"/*.running; do
         [ -f "$active" ] || continue
+        printf 'capacity %s\n' "$2" >> "$root/lume.log"
         printf '%s\n' 'The maximum supported number of active virtual machines has been reached' >&2
         exit 1
       done
@@ -499,16 +500,13 @@ func TestLumeDedicatedBootReclaimsIdleSharedVM(t *testing.T) {
 	second := newSharedLumeClient(t, ctx)
 	shared := first.request(t, sharedLumeRequest{Operation: "start", Name: "shared"})
 	require.True(t, shared.Shared)
-	require.NoError(t, second.input.Encode(sharedLumeRequest{Operation: "start", Name: "blocked", Exclusive: true}))
-	blocked := second.receiveRaw(t)
-	require.Contains(t, blocked.Error, "limit for active virtual machines")
+	require.NoError(t, second.input.Encode(sharedLumeRequest{Operation: "start", Name: "dedicated", Exclusive: true}))
+	waitForLumeCapacityFailure(t, root)
 	require.FileExists(t, shared.Socket)
 	require.FileExists(t, filepath.Join(root, shared.VM+".running"))
 
 	first.request(t, sharedLumeRequest{Operation: "stop", Name: "shared"})
-	require.FileExists(t, filepath.Join(root, shared.VM+".running"))
-
-	dedicated := second.request(t, sharedLumeRequest{Operation: "start", Name: "dedicated", Exclusive: true})
+	dedicated := second.receive(t)
 	require.False(t, dedicated.Shared)
 	require.NotEqual(t, shared.VM, dedicated.VM)
 	require.NoFileExists(t, filepath.Join(root, shared.VM+".vm"))
@@ -517,8 +515,78 @@ func TestLumeDedicatedBootReclaimsIdleSharedVM(t *testing.T) {
 
 	log, err := os.ReadFile(filepath.Join(root, "lume.log"))
 	require.NoError(t, err)
-	require.Equal(t, 4, strings.Count(string(log), "clone "), "one shared clone, one blocked attempt, and two attempts after release")
-	require.Equal(t, 4, strings.Count(string(log), "delete "))
+	require.Equal(t, strings.Count(string(log), "clone "), strings.Count(string(log), "delete "))
 	first.request(t, sharedLumeRequest{Operation: "close"})
 	second.request(t, sharedLumeRequest{Operation: "close"})
+}
+
+func TestLumeSharedAcquisitionCancelsWhileWaitingForCapacity(t *testing.T) {
+	root := mockSharedLumeTools(t, "test-shared-lume")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "limit-one"), nil, 0600))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	p := NewProvider(ctx, "test-host")
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	env, err := p.Resolve(ctx, &Requirements{Arch: "arm64"})
+	require.NoError(t, err)
+	active, err := p.allocate(ctx, env.Id, "", nil, true)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if active != nil {
+			require.NoError(t, active.release(t.Context()))
+		}
+	})
+
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	done := make(chan error, 1)
+	go func() {
+		g, ref, err := p.acquireSharedLume(waitCtx, env.Id, "")
+		if err == nil {
+			err = errors.Join(g.release(waitCtx), ref.release(waitCtx, false))
+		}
+		done <- err
+	}()
+	waitForLumeCapacityFailure(t, root)
+	cancelWait()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("shared acquisition did not stop after cancellation")
+	}
+	vms, err := filepath.Glob(filepath.Join(root, "*.vm"))
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(root, active.vm+".vm")}, vms)
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "lume.log"), nil, 0600))
+	type result struct {
+		guest *guest
+		ref   *sharedMacPoolRef
+		err   error
+	}
+	next := make(chan result, 1)
+	go func() {
+		g, ref, err := p.acquireSharedLume(ctx, env.Id, "")
+		next <- result{g, ref, err}
+	}()
+	waitForLumeCapacityFailure(t, root)
+	require.NoError(t, active.release(ctx))
+	active = nil
+	select {
+	case r := <-next:
+		require.NoError(t, r.err)
+		require.NoError(t, r.guest.release(ctx))
+		require.NoError(t, r.ref.release(ctx, true))
+	case <-ctx.Done():
+		t.Fatal("shared acquisition did not resume after the active VM stopped")
+	}
+}
+
+func waitForLumeCapacityFailure(t *testing.T, root string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		log, err := os.ReadFile(filepath.Join(root, "lume.log"))
+		return err == nil && strings.Contains(string(log), "\ncapacity ")
+	}, 5*time.Second, 20*time.Millisecond, "Lume must report that the host is at capacity")
 }

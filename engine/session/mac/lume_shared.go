@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const lumeSharedPrefix = "dagger-shared-"
@@ -63,23 +61,7 @@ func (p *Provider) acquireSharedLume(ctx context.Context, environment, state str
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(environment+"\x00"+state+"\x00"+scope)))
 	pool := sharedMacPool{dir: dir, key: key}
-	reapSharedLume(ctx, dir, false)
-	retried := false
-	for {
-		g, ref, err := pool.acquire(ctx, p, m, parent)
-		if !retried && status.Code(err) == codes.ResourceExhausted && reapSharedLume(ctx, dir, true) {
-			retried = true
-			continue
-		}
-		if !errors.Is(err, errSharedMacDraining) {
-			return g, ref, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+	return pool.acquireWhenAvailable(ctx, p, m, parent, lumeCapacityOccupied)
 }
 
 var errSharedMacDraining = errors.New("shared Mac is draining")
@@ -89,20 +71,21 @@ func (p *Provider) bootDedicatedLume(ctx context.Context, m machine, parent, nam
 	if openErr == nil {
 		reapSharedLume(ctx, dir, false)
 	}
-	g, err := p.bootFromState(ctx, m, parent, name, nil)
-	if status.Code(err) != codes.ResourceExhausted || ctx.Err() != nil {
-		return g, err
-	}
-	if name != "" {
-		exists, checkErr := vmExists(ctx, name)
-		if checkErr != nil || exists {
-			return nil, errors.Join(err, checkErr)
+	return acquireMacWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
+		g, err := p.bootFromState(ctx, m, parent, name, nil)
+		if name != "" && macCapacityFailure(err) != nil && ctx.Err() == nil {
+			exists, checkErr := vmExists(ctx, name)
+			if checkErr != nil {
+				return nil, errors.Join(err, checkErr)
+			}
+			if exists {
+				return nil, errors.Join(err, fmt.Errorf("Lume Mac %q still exists after cleanup", name))
+			}
 		}
-	}
-	if openErr == nil && reapSharedLume(ctx, dir, true) {
-		return p.bootFromState(ctx, m, parent, name, nil)
-	}
-	return nil, err
+		return g, err
+	}, func(ctx context.Context) bool {
+		return openErr == nil && reapSharedLume(ctx, dir, true)
+	}, lumeCapacityOccupied)
 }
 
 func reapSharedLume(ctx context.Context, dir string, reclaimIdle bool) bool {
@@ -170,6 +153,29 @@ func (pool sharedMacPool) write(vm sharedMacVM) error {
 		return err
 	}
 	return os.Rename(tmp, pool.path())
+}
+
+func (pool sharedMacPool) acquireWhenAvailable(
+	ctx context.Context,
+	p *Provider,
+	m machine,
+	parent string,
+	occupied func(context.Context, *macCapacityError) bool,
+) (*guest, *sharedMacPoolRef, error) {
+	pool.reapAll(ctx, false)
+	var ref *sharedMacPoolRef
+	g, err := acquireMacWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
+		g, acquired, err := pool.acquire(ctx, p, m, parent)
+		ref = acquired
+		return g, err
+	}, func(ctx context.Context) bool {
+		// Another client may have booted our VM while we waited.
+		if vm, err := pool.read(); err == nil && !vm.Draining && (vm.Ready || vm.Endpoint != "") {
+			return true
+		}
+		return pool.reapAll(ctx, true)
+	}, occupied)
+	return g, ref, err
 }
 
 func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, parent string) (_ *guest, _ *sharedMacPoolRef, rerr error) {

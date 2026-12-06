@@ -275,8 +275,8 @@ func lumeBootFailure(bootLog string) error {
 }
 
 func lumeRunFailure(output string) error {
-	if strings.Contains(output, "The maximum supported number of active virtual machines has been reached") {
-		return status.Error(codes.ResourceExhausted, "the macOS host reached its limit for active virtual machines")
+	if reportsMacVMCountLimit(output) {
+		return &macCapacityError{err: status.Error(codes.ResourceExhausted, "the macOS host reached its limit for active virtual machines")}
 	}
 	for line := range strings.SplitSeq(output, "\n") {
 		if _, message, ok := strings.Cut(line, "ERROR: Failed to run VM error="); ok {

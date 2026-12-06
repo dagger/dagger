@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -14,18 +15,27 @@ import (
 
 type vmState struct {
 	Name       string `json:"name"`
+	OS         string `json:"os"`
 	Status     string `json:"status"`
 	SavedState bool   `json:"savedState"`
 }
 
-func vmExists(ctx context.Context, name string) (bool, error) {
+func listLumeVMs(ctx context.Context) ([]vmState, error) {
 	raw, err := run(ctx, nil, "lume", "ls", "--format", "json")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var states []vmState
 	if err := json.Unmarshal([]byte(raw), &states); err != nil {
-		return false, fmt.Errorf("read Lume VM list: %w", err)
+		return nil, fmt.Errorf("read Lume VM list: %w", err)
+	}
+	return states, nil
+}
+
+func vmExists(ctx context.Context, name string) (bool, error) {
+	states, err := listLumeVMs(ctx)
+	if err != nil {
+		return false, err
 	}
 	for _, state := range states {
 		if state.Name == name {
@@ -33,6 +43,28 @@ func vmExists(ctx context.Context, name string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func lumeCapacityOccupied(ctx context.Context, _ *macCapacityError) bool {
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	states, err := listLumeVMs(check)
+	if err != nil {
+		return false
+	}
+	active := 0
+	for _, vm := range states {
+		if !strings.EqualFold(vm.OS, "macos") {
+			continue
+		}
+		switch vm.Status {
+		case "running", "starting", "provisioning":
+			active++
+		}
+	}
+	// Apple Virtualization permits two active macOS VMs per host. Lume
+	// may not list VMs from other installations or other VM software.
+	return active >= 2
 }
 
 func stoppedVM(ctx context.Context, name string) (bool, error) {
