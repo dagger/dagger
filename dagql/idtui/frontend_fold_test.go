@@ -357,6 +357,46 @@ func TestLiveFoldIngestSteps(t *testing.T) {
 	require.Greater(t, steps, n/2/foldIngestStep, "the answer lands over many frames")
 }
 
+// TestLiveFoldIngestBudget checks that a step stops short of its spans once
+// its time is spent: what a read-back span costs to ingest isn't bounded.
+func TestLiveFoldIngestBudget(t *testing.T) {
+	defer func(d time.Duration, n int) { foldIngestBudget, foldIngestChunk = d, n }(foldIngestBudget, foldIngestChunk)
+	foldIngestBudget, foldIngestChunk = time.Nanosecond, 4
+	const n = 600
+	tr := spanfootprint.New(n)
+	db, lf := newFoldingDB()
+	fe := newWithTerminal(io.Discard, db, tuist.NewHeadlessTerminal(120, 40))
+	lf.attach(fe)
+	store := &foldTestStore{latest: map[dagui.SpanID]sdktrace.ReadOnlySpan{}}
+	fe.SetSpanQuery(dagui.TraceID{TraceID: tr.Stub(0, false).SpanContext().TraceID()}, store.query)
+	fe.SetPrimary(dagui.SpanID{SpanID: tr.SpanID(0)})
+	require.NoError(t, tr.Export(t.Context(), foldTestTee{store, fe.SpanExporter()}, 512, nil))
+	received := func() int {
+		var count int
+		for _, span := range db.Spans.Order {
+			if span.Received {
+				count++
+			}
+		}
+		return count
+	}
+	fe.tui.Step()
+	root := dagui.SpanID{SpanID: tr.SpanID(0)}
+	fe.dispatch(func() { db.Fold().ExpandAll(root) })
+	var maxStep int
+	for range 4096 {
+		lf.wait(t.Context())
+		before, loads := received(), db.Fold().Loads
+		fe.tui.Step()
+		maxStep = max(maxStep, received()-before)
+		if db.Fold().Loads == loads && len(lf.fills) == 0 && !lf.fillQueued {
+			break
+		}
+	}
+	require.Equal(t, n, received(), "everything read back lands")
+	require.LessOrEqual(t, maxStep, foldIngestChunk, "a step out of time ingests one chunk")
+}
+
 // TestLiveFoldSessionGone checks that once the session can't answer, the
 // live TUI stops asking and says what that leaves out: an expanded row over
 // folded spans, and a search matching folded spans.

@@ -111,6 +111,16 @@ type liveFold struct {
 // and a read-back answer can hold thousands.
 var foldIngestStep = 256
 
+// foldIngestBudget bounds the time a step takes too. What a span costs to
+// ingest varies with what the DB already holds beneath it: a span read back
+// over a big subtree credits its new ancestors with all of it, and a step's
+// worth of those is a pause in typing. The step is ingested foldIngestChunk
+// spans at a time, and stops short once the budget is spent.
+var (
+	foldIngestBudget = 8 * time.Millisecond
+	foldIngestChunk  = 16
+)
+
 // fill ingests read-back spans: on the event loop, a step at a time (see
 // fills); without one (report mode), all at once.
 func (lf *liveFold) fill(spans []sdktrace.ReadOnlySpan) {
@@ -124,10 +134,21 @@ func (lf *liveFold) fill(spans []sdktrace.ReadOnlySpan) {
 	}
 }
 
-// fillStep ingests the next foldIngestStep read-back spans; the rest wait
-// for the next frame.
+// fillStep ingests the next read-back spans, up to foldIngestStep of them
+// or foldIngestBudget of time; the rest wait for the next frame.
 func (lf *liveFold) fillStep() {
-	n := min(len(lf.fills), foldIngestStep)
+	limit := min(len(lf.fills), foldIngestStep)
+	ctx := dagui.FoldFill(context.Background())
+	started := time.Now()
+	n := 0
+	for n < limit {
+		end := min(n+foldIngestChunk, limit)
+		lf.fe.db.ExportSpans(ctx, lf.fills[n:end])
+		n = end
+		if time.Since(started) >= foldIngestBudget {
+			break
+		}
+	}
 	step := lf.fills[:n:n]
 	lf.fills = lf.fills[n:]
 	if len(lf.fills) == 0 {
@@ -135,7 +156,7 @@ func (lf *liveFold) fillStep() {
 	}
 	lf.fillAwaitsFrame = len(lf.fills) > 0
 	if n > 0 {
-		lf.fe.exportSpansLocked(dagui.FoldFill(context.Background()), step)
+		lf.fe.spansExportedLocked(step)
 	}
 }
 
