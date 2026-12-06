@@ -13,6 +13,105 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func (c *cuaMachines) bootFailure(dir, name string, started time.Time, err error) error {
+	err = cuaBootFailure(dir, name, started, err)
+	if failure, ok := err.(*macCapacityError); ok && len(failure.holders) == 0 {
+		failure.cua = c
+	}
+	return err
+}
+
+func (c *cuaMachines) trackRunning(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running == nil {
+		c.running = make(map[string]struct{})
+	}
+	c.running[name] = struct{}{}
+}
+
+func (c *cuaMachines) trackDisposed(name string) {
+	c.mu.Lock()
+	_, running := c.running[name]
+	if !running {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.running, name)
+	c.nextProbe = time.Now()
+	changed := c.replaceCapacitySignal()
+	c.mu.Unlock()
+	if changed != nil {
+		close(changed)
+	}
+}
+
+func (c *cuaMachines) canCoalesceCapacityProbes() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.running) != 0 || c.probing
+}
+
+// A VM outside this process can release a slot without sending a signal.
+// Only one waiter probes at a time, with periodic probes as a fallback.
+func (c *cuaMachines) waitForCapacityProbe(ctx context.Context, reclaim func(context.Context) bool) (bool, error) {
+	const interval = 30 * time.Second
+	for ctx.Err() == nil {
+		c.mu.Lock()
+		now := time.Now()
+		if c.nextProbe.IsZero() {
+			c.nextProbe = now.Add(interval)
+		}
+		if !c.probing && !now.Before(c.nextProbe) {
+			c.probing = true
+			c.nextProbe = now.Add(interval)
+			c.mu.Unlock()
+			return true, nil
+		}
+		if c.capacityChanged == nil {
+			c.capacityChanged = make(chan struct{})
+		}
+		changed := c.capacityChanged
+		var timer *time.Timer
+		var tick <-chan time.Time
+		if !c.probing {
+			timer = time.NewTimer(time.Until(c.nextProbe))
+			tick = timer.C
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		case <-tick:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if ctx.Err() == nil && reclaim(ctx) {
+			return false, nil
+		}
+	}
+	return false, ctx.Err()
+}
+
+func (c *cuaMachines) releaseCapacityProbe() {
+	c.mu.Lock()
+	c.probing = false
+	changed := c.replaceCapacitySignal()
+	c.mu.Unlock()
+	if changed != nil {
+		close(changed)
+	}
+}
+
+// replaceCapacitySignal runs with c.mu held. Its caller closes the old
+// channel after unlocking so woken waiters can check admission.
+func (c *cuaMachines) replaceCapacitySignal() chan struct{} {
+	changed := c.capacityChanged
+	c.capacityChanged = nil
+	return changed
+}
+
 func cuaBootFailure(dir, name string, started time.Time, err error) error {
 	rpc := status.Convert(err)
 	message := rpc.Message()
