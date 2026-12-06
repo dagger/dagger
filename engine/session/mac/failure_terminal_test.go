@@ -66,7 +66,7 @@ func TestFailureTerminalRunsAtOriginalPrivilege(t *testing.T) {
 		Args: []string{"/bin/zsh"}, Workdir: ".",
 		WorkspaceRoot: "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container",
 	}
-	require.NotContains(t, g.terminalCommand(start, false), "sudo")
-	require.Contains(t, g.terminalCommand(start, true), "/usr/bin/sudo")
-	require.Contains(t, g.terminalCommand(start, true), start.WorkspaceRoot)
+	require.NotContains(t, g.terminalCommand(start, false, false), "sudo")
+	require.Contains(t, g.terminalCommand(start, true, false), "/usr/bin/sudo")
+	require.Contains(t, g.terminalCommand(start, true, false), start.WorkspaceRoot)
 }

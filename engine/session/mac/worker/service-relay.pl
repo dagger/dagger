@@ -2,6 +2,7 @@ use strict;
 use warnings;
 use Errno qw(EAGAIN EINTR);
 use Fcntl qw(O_NOFOLLOW O_RDONLY);
+use File::Basename qw(dirname);
 use File::Temp qw(tempfile);
 use IO::Select;
 use IO::Socket::INET;
@@ -9,38 +10,22 @@ use IO::Socket::UNIX;
 use POSIX qw(setgid setuid);
 use Socket qw(SOCK_STREAM SHUT_WR);
 
-my ($operation, $dir, @arguments) = @ARGV;
-die "invalid service relay directory\n" unless $dir =~ m{\A/private/tmp/dagger-mac-[A-Z2-7]+\z};
-die "invalid service relay operation\n" unless $operation eq 'start' || $operation eq 'remove';
-die "invalid service bindings\n" unless @arguments && @arguments <= 128 && @arguments % 2 == 0;
-my $marker = "# dagger-mac-service:" . substr($dir, length('/private/tmp/dagger-mac-'));
-my $socket = "$dir/service";
-
-my (%aliases, @bindings);
-while (@arguments) {
-    my ($alias, $ports) = splice(@arguments, 0, 2);
-    die "invalid service alias\n" unless $alias =~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ && !$aliases{$alias}++;
-    my @ports = split /,/, $ports;
-    die "invalid service port\n" unless @ports && !grep { $_ !~ /\A[0-9]{1,5}\z/ || $_ < 1 || $_ > 65535 } @ports;
-    my $address = '127.77.0.' . (1 + @bindings);
-    push @bindings, [$alias, $address, \@ports];
-}
-
 sub update_hosts {
-    my $path = '/private/etc/hosts';
+    my ($path, $operation, $marker, $bindings) = @_;
     sysopen(my $original, $path, O_RDONLY | O_NOFOLLOW) or die "open guest hosts file: $!\n";
     my @info = stat($original);
-    die "invalid guest hosts file\n" unless -f _ && $info[4] == 0 && $info[3] == 1;
+    die "invalid guest hosts file\n" unless -f _ && $info[4] == $> && $info[3] == 1;
     my @lines = <$original>;
     close($original) or die "close guest hosts file: $!\n";
     if ($operation eq 'start') {
+        my %aliases = map { $_->[0] => 1 } @$bindings;
         for my $line (@lines) {
             my ($entry) = split /#/, $line, 2;
             my (undef, @names) = split ' ', $entry // '';
             die "service alias already exists in the guest hosts file\n" if grep { $aliases{lc $_} } @names;
         }
         my $suffix = @lines && $lines[-1] !~ /\n\z/ ? ':no-newline' : '';
-        for my $binding (@bindings) {
+        for my $binding (@$bindings) {
             my ($name, $address) = @$binding;
             push @lines, "$address\t$name\t$marker$suffix\n";
             $suffix = '';
@@ -54,23 +39,50 @@ sub update_hosts {
                 push @kept, $line;
             }
         }
-        die "guest service hosts entries changed\n" unless @lines - @kept == @bindings;
+        return if @kept == @lines;
         chomp $kept[-1] if $missing_newline && $missing_newline == @kept;
         @lines = @kept;
     }
-    my ($next, $name) = tempfile('dagger-hosts-XXXXXXXX', DIR => '/private/etc', UNLINK => 1);
+    my ($next, $name) = tempfile('dagger-hosts-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
+    close($next) or die "close replacement guest hosts file: $!\n";
+    # Keep the file's ACL and extended attributes when replacing its contents.
+    system('/bin/cp', '-p', $path, $name) == 0 or die "copy guest hosts file metadata\n";
+    open($next, '>', $name) or die "open replacement guest hosts file: $!\n";
     for my $index (0 .. $#lines) {
         print {$next} $lines[$index] or die "write guest hosts file: $!\n";
         print {$next} "\n" or die "write guest hosts file: $!\n" if $index < $#lines && $lines[$index] !~ /\n\z/;
     }
     close($next) or die "close updated guest hosts file: $!\n";
-    chown($info[4], $info[5], $name) == 1 or die "set guest hosts file owner: $!\n";
-    chmod($info[2] & 0777, $name) == 1 or die "set guest hosts file mode: $!\n";
+    # Keep the current times so a command's own edits keep their timestamp.
+    system('/usr/bin/touch', '-r', $path, $name) == 0 or die "preserve guest hosts file times\n";
     rename($name, $path) or die "replace guest hosts file: $!\n";
 }
 
+# Allow the hosts-file code to be tested without a guest or root access.
+return 1 if caller;
+
+my ($operation, $dir, @arguments) = @ARGV;
+die "invalid service relay directory\n" unless $dir =~ m{\A/private/tmp/dagger-mac-[A-Z2-7]+\z};
+die "invalid service relay operation\n" unless $operation eq 'start' || $operation eq 'remove';
+my $nested = @arguments && $arguments[0] eq '--nested';
+shift @arguments if $nested;
+die "invalid service bindings\n" unless ($nested || @arguments) && @arguments <= 128 && @arguments % 2 == 0;
+my $marker = "# dagger-mac-service:" . substr($dir, length('/private/tmp/dagger-mac-'));
+my $socket = "$dir/service";
+
+my (%aliases, @bindings);
+while (@arguments) {
+    my ($alias, $ports) = splice(@arguments, 0, 2);
+    die "invalid service alias\n" unless $alias =~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ && !$aliases{$alias}++;
+    my @ports = split /,/, $ports;
+    die "invalid service port\n" unless @ports && !grep { $_ !~ /\A[0-9]{1,5}\z/ || $_ < 1 || $_ > 65535 } @ports;
+    my $address = '127.77.0.' . (1 + @bindings);
+    push @bindings, [$alias, $address, \@ports];
+}
+my $hosts = '/private/etc/hosts';
+
 if ($operation eq 'remove') {
-    update_hosts();
+    update_hosts($hosts, $operation, $marker, \@bindings);
     for my $binding (@bindings) {
         system('/sbin/ifconfig', 'lo0', 'inet', $binding->[1], '-alias') == 0 or die "remove service address\n";
     }
@@ -78,31 +90,37 @@ if ($operation eq 'remove') {
 }
 
 my (@listeners, %routes);
-open(my $interface, '-|', '/sbin/ifconfig', 'lo0') or die "read guest loopback: $!\n";
-my %addresses = map { /^\s*inet (\S+)/ ? ($1 => 1) : () } <$interface>;
-close($interface) or die "read guest loopback: $!\n";
-for my $binding (@bindings) {
-    die "Mac service address already exists on guest loopback\n" if $addresses{$binding->[1]};
+sub listen_on_loopback {
+    my ($address, $port) = @_;
+    my $listener = IO::Socket::INET->new(LocalAddr => $address, LocalPort => $port, Listen => 32, ReuseAddr => 1)
+        or die "listen on guest port $port: $!\n";
+    $routes{fileno($listener)} = scalar @listeners;
+    push @listeners, $listener;
+    return $listener->sockport();
 }
-for my $binding (@bindings) {
-    my (undef, $address, $ports) = @$binding;
-    system('/sbin/ifconfig', 'lo0', 'inet', $address, 'netmask', '255.255.255.255', 'alias') == 0 or die "add service address\n";
-    for my $port (@$ports) {
-        my $listener = IO::Socket::INET->new(LocalAddr => $address, LocalPort => $port, Listen => 32, ReuseAddr => 1)
-            or die "listen on service port $port: $!\n";
-        $routes{fileno($listener)} = scalar @listeners;
-        push @listeners, $listener;
+if (@bindings) {
+    open(my $interface, '-|', '/sbin/ifconfig', 'lo0') or die "read guest loopback: $!\n";
+    my %addresses = map { /^\s*inet (\S+)/ ? ($1 => 1) : () } <$interface>;
+    close($interface) or die "read guest loopback: $!\n";
+    for my $binding (@bindings) {
+        die "Mac service address already exists on guest loopback\n" if $addresses{$binding->[1]};
     }
-}
-update_hosts();
+    for my $binding (@bindings) {
+        my (undef, $address, $ports) = @$binding;
+        system('/sbin/ifconfig', 'lo0', 'inet', $address, 'netmask', '255.255.255.255', 'alias') == 0 or die "add service address\n";
+        listen_on_loopback($address, $_) for @$ports;
+    }
+    update_hosts($hosts, $operation, $marker, \@bindings);
 
-my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
-die "the Mac service relay requires a non-root guest account\n"
-    unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
-# Only the name, address and initial TCP bind need root. No guest connection
-# is accepted until the process has dropped its root credentials.
-$) = "$gid $gid";
-setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";
+    my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
+    die "the Mac service relay requires a non-root guest account\n"
+        unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
+    # Only the name, address and initial TCP bind need root. No guest connection
+    # is accepted until the process has dropped its root credentials.
+    $) = "$gid $gid";
+    setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";
+}
+my $nested_port = $nested ? listen_on_loopback('127.0.0.1', 0) : 0;
 umask 0077;
 my $bridge = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $socket, Listen => 32)
     or die "open guest service bridge: $!\n";
@@ -113,7 +131,7 @@ my $limit = 128;
 my $sequence = 0;
 $SIG{PIPE} = 'IGNORE';
 $| = 1;
-print "READY\n";
+print "READY $nested_port\n";
 
 sub close_pair {
     my ($side, $peer) = @_;

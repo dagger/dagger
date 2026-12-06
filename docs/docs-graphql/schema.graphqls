@@ -5871,6 +5871,9 @@ type MacContainer implements Node {
 
     """Discard container changes from this command."""
     discardContainerChanges: Boolean = false
+
+    """Disable the nested Dagger session and its CLI in the guest."""
+    disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate(when: ["noCache"])
 
   """Evaluate pending commands and return this Mac container."""
@@ -5882,6 +5885,9 @@ type MacContainer implements Node {
   terminal(
     """Run these arguments instead of the default macOS shell."""
     cmd: [String!] = []
+
+    """Disable the nested Dagger session and its CLI in the guest."""
+    disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate
 
   """Expose the Mac desktop as a VNC service on TCP port 5900."""

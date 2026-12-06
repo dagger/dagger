@@ -69,6 +69,9 @@ message LeaseRequest {
   bool root = 8;
   bool private_machine = 9;
   repeated ServiceBinding service_bindings = 10;
+  // Runtime-only credential for an Engine session reachable through the lease.
+  string nested_session_token = 11;
+  string nested_session_client_id = 12;
 }
 message ServiceBinding {
   string alias = 1;
@@ -84,6 +87,7 @@ message LeaseResponse {
   string id = 1;
   string secret_file = 2;
   State state = 3;
+  uint32 nested_session_port = 4;
 }
 message Bytes { bytes data = 1; bool eof = 2; }
 message DesktopRequest {

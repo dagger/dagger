@@ -16589,6 +16589,8 @@ func (r *MacContainer) Sync() *MacContainer {
 type MacContainerTerminalOpts struct {
 	// Run these arguments instead of the default macOS shell.
 	Cmd []string
+	// Disable the nested Dagger session and its CLI in the guest.
+	DisableDaggerInDagger bool
 }
 
 // Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
@@ -16598,6 +16600,10 @@ func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer 
 		// `cmd` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Cmd) {
 			q = q.Arg("cmd", opts[i].Cmd)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
 		}
 	}
 
@@ -16644,6 +16650,8 @@ type MacContainerWithExecOpts struct {
 	DiscardMachineChanges bool
 	// Discard container changes from this command.
 	DiscardContainerChanges bool
+	// Disable the nested Dagger session and its CLI in the guest.
+	DisableDaggerInDagger bool
 }
 
 // Run a command on a Mac. Keep container and machine changes unless requested otherwise.
@@ -16671,6 +16679,10 @@ func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts)
 		// `discardContainerChanges` optional argument
 		if !querybuilder.IsZeroValue(opts[i].DiscardContainerChanges) {
 			q = q.Arg("discardContainerChanges", opts[i].DiscardContainerChanges)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
 		}
 	}
 	q = q.Arg("args", args)

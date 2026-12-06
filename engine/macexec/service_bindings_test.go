@@ -97,7 +97,7 @@ func TestMacServiceBindingRelay(t *testing.T) {
 				}()
 				return upstream, nil
 			})
-			stop, err := startServiceBindingRelay(ctx, cancel, mac.NewMachinesClient(conn), "lease", []*mac.ServiceBinding{{Alias: "dockerd", Ports: []uint32{2375}}})
+			stop, err := startServiceBindingRelay(ctx, cancel, mac.NewMachinesClient(conn), "lease", []*mac.ServiceBinding{{Alias: "dockerd", Ports: []uint32{2375}}}, 0, false)
 			require.NoError(t, err)
 			defer stop()
 			if tc.port != 2375 {

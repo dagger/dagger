@@ -96,6 +96,7 @@ type MacContainerExecArgs struct {
 	AsRoot                  bool
 	DiscardMachineChanges   bool
 	DiscardContainerChanges bool
+	DisableDaggerInDagger   bool
 }
 
 // ObserveMacContainerExec qualifies module cache reuse with the selected VM base.
@@ -122,7 +123,7 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	}
 	spec := MacWorkspaceSpec{
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
-		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot,
+		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot, NestedSession: !a.DisableDaggerInDagger,
 	}
 	for _, binding := range c.Services {
 		spec.ServiceAliases = append(spec.ServiceAliases, binding.Hostname)
@@ -397,7 +398,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 			if err := observeMacBase(ctx, &requirements, state.environment.GetId()); err != nil {
 				return err
 			}
-			return dir.cachedMacAction(ctx, lazy.Parent, lazy.Spec.Action, &state)
+			return dir.cachedMacAction(ctx, lazy.Parent, lazy.Spec.Action, &state, lazy.Spec.NestedSession)
 		}
 	}
 	if err := ObservePrivateMac(ctx); err != nil {
@@ -414,6 +415,16 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	}
 	defer detach()
 	lease.ServiceBindings = bindings
+	if lazy.Spec.NestedSession {
+		var nested *macNestedSession
+		ctx, nested, err = startMacNestedSession(ctx)
+		if err != nil {
+			return err
+		}
+		defer nested.close()
+		lease.NestedSessionToken = nested.token
+		lease.NestedSessionClientId = nested.clientID
+	}
 	err = dir.runPackedMacActionWithRecipe(ctx, packed, state.client, lease, lazy.Spec.Action, machine)
 	return errors.Join(err, context.Cause(ctx))
 }

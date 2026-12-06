@@ -27,4 +27,10 @@ const (
 	ServiceLeaseHeader = "dagger-mac-service-lease"
 	// ServiceConnectionHeader selects one pending TCP connection from that lease.
 	ServiceConnectionHeader = "dagger-mac-service-connection"
+	// NestedSessionRoute is a relay destination reserved for the action's Engine API.
+	NestedSessionRoute = "dagger:nested-session"
+	// NestedSessionLeaseHeader identifies an interactive nested session's private lease.
+	NestedSessionLeaseHeader = "dagger-mac-nested-lease"
+	// NestedSessionPortHeader contains that lease's guest loopback port.
+	NestedSessionPortHeader = "dagger-mac-nested-port"
 )

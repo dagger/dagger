@@ -53,12 +53,16 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("asRoot").Doc("Run the command as root. The Mac provider must permit root execution."),
 				dagql.Arg("discardMachineChanges").Doc("Discard machine changes from this command."),
 				dagql.Arg("discardContainerChanges").Doc("Discard container changes from this command."),
+				dagql.Arg("disableDaggerInDagger").Doc("Disable the nested Dagger session and its CLI in the guest."),
 			),
 		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).Doc("Evaluate pending commands and return this Mac container."),
 		dagql.NodeFunc("terminal", s.terminal).
 			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
 			Doc("Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.").
-			Args(dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell.")),
+			Args(
+				dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell."),
+				dagql.Arg("disableDaggerInDagger").Doc("Disable the nested Dagger session and its CLI in the guest."),
+			),
 		dagql.NodeFuncWithDynamicInputs("desktop", macContainerDesktop, observePrivateMac[*core.MacContainer]).WithInput(dagql.PerClientInput).
 			Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
 		dagql.Func("directory", s.directory).Doc("Return a directory from a path on the Mac."),
@@ -120,6 +124,7 @@ type macExecArgs struct {
 	AsRoot                  bool `default:"false"`
 	DiscardMachineChanges   bool `default:"false"`
 	DiscardContainerChanges bool `default:"false"`
+	DisableDaggerInDagger   bool `default:"false"`
 }
 
 func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
@@ -134,7 +139,12 @@ func (macSchema) sync(ctx context.Context, c dagql.ObjectResult[*core.MacContain
 	return c, core.SyncMacContainer(ctx, c.Self())
 }
 
-func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], args core.ExecTerminalArgs) (dagql.ObjectResult[*core.MacContainer], error) {
+type macTerminalArgs struct {
+	core.ExecTerminalArgs
+	DisableDaggerInDagger bool `default:"false"`
+}
+
+func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], args macTerminalArgs) (dagql.ObjectResult[*core.MacContainer], error) {
 	if err := core.ObservePrivateMac(ctx); err != nil {
 		return c, err
 	}
@@ -142,7 +152,7 @@ func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacCon
 	if err != nil {
 		return c, err
 	}
-	return c, core.MacTerminal(ctx, id, c.Self(), args.Cmd)
+	return c, core.MacTerminal(ctx, id, c.Self(), args.Cmd, args.DisableDaggerInDagger)
 }
 
 // workspacePath returns a relative path for an entry inside the workspace

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -72,7 +73,33 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 			return err
 		}
 	}
-	return g.serveTerminal(ctx, req, stream, false)
+	nested := req.NestedSessionToken != ""
+	if nested {
+		relay, err := g.startServiceRelay(ctx, nil, false, true)
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, relay.stop()) }()
+		if err := g.stageNestedSession(ctx, req.NestedSessionToken, req.NestedSessionClientId, relay.nestedPort, false); err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, g.stopNestedSession(ctx, false)) }()
+		p.mu.Lock()
+		p.connections[g.id] = leaseSocket{ctx: ctx, services: relay}
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			delete(p.connections, g.id)
+			p.mu.Unlock()
+		}()
+		if err := stream.SendHeader(metadata.Pairs(
+			NestedSessionLeaseHeader, g.id,
+			NestedSessionPortHeader, strconv.FormatUint(uint64(relay.nestedPort), 10),
+		)); err != nil {
+			return err
+		}
+	}
+	return g.serveTerminal(ctx, req, stream, false, req.NestedSessionToken)
 }
 
 func validateTerminalStart(req *TerminalStart) error {
@@ -89,6 +116,9 @@ func validateTerminalStart(req *TerminalStart) error {
 	}
 	if req.WorkspaceRoot != "" && !ValidContainerRoot(req.WorkspaceRoot) {
 		return status.Error(codes.InvalidArgument, "invalid Mac container workspace root")
+	}
+	if err := validateNestedSession(req.NestedSessionToken, req.NestedSessionClientId, req.WorkspaceRoot != "" && req.Affinity == ""); err != nil {
+		return err
 	}
 	if req.Workdir == "" {
 		if len(req.Env) != 0 || req.WorkspaceRoot != "" {
@@ -171,7 +201,7 @@ func (g *guest) stageInteractiveWorkspace(ctx context.Context, archive *terminal
 	return nil
 }
 
-func (g *guest) terminalCommand(req *TerminalStart, asRoot bool) string {
+func (g *guest) terminalCommand(req *TerminalStart, asRoot, nested bool) string {
 	var script strings.Builder
 	script.WriteString("set -e\n")
 	if req.Workdir != "" {
@@ -190,6 +220,9 @@ func (g *guest) terminalCommand(req *TerminalStart, asRoot bool) string {
 			script.WriteString("export " + name + "=" + quote(req.Env[name]) + "\n")
 		}
 	}
+	if nested {
+		script.WriteString(". " + quote(g.nestedSessionEnv()) + "\n")
+	}
 	script.WriteString("exec " + argv(req.Args))
 	command := []string{"/bin/sh", "-c", script.String()}
 	if asRoot {
@@ -198,7 +231,7 @@ func (g *guest) terminalCommand(req *TerminalStart, asRoot bool) string {
 	return g.leaseScript("exec " + argv(command))
 }
 
-func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream Interactive_TerminalServer, asRoot bool) error {
+func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream Interactive_TerminalServer, asRoot bool, nestedToken string) error {
 	processCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -209,7 +242,7 @@ func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream In
 		return err
 	}
 	options = slices.DeleteFunc(options, func(opt string) bool { return opt == "-T" })
-	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req, asRoot))
+	options = append(options, "-tt", "-e", "none", "--", g.endpoint, g.terminalCommand(req, asRoot, nestedToken != ""))
 	cmd := exec.CommandContext(processCtx, g.sshProgram(), options...)
 	cmd.Env = append(cmd.Environ(), "TERM=xterm-256color")
 	master, err := startTerminalPTY(cmd, req.InitialSize)
@@ -226,7 +259,7 @@ func (g *guest) serveTerminal(ctx context.Context, req *TerminalStart, stream In
 			cancel()
 		}
 	}()
-	outputErr := sendTerminalOutput(processCtx, stream, master)
+	outputErr := sendTerminalOutput(processCtx, stream, master, nestedToken)
 	if outputErr != nil {
 		cancel()
 	}
@@ -285,14 +318,32 @@ func readTerminalInput(ctx context.Context, recv func() (*TerminalRequest, error
 	}
 }
 
-func sendTerminalOutput(ctx context.Context, stream Interactive_TerminalServer, master *os.File) error {
+type terminalOutputWriter struct {
+	ctx    context.Context
+	stream Interactive_TerminalServer
+}
+
+func (w terminalOutputWriter) Write(p []byte) (int, error) {
+	if err := send(w.ctx, func() error {
+		return w.stream.Send(&TerminalResponse{Message: &TerminalResponse_Output{Output: p}})
+	}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func sendTerminalOutput(ctx context.Context, stream Interactive_TerminalServer, master *os.File, nestedToken string) (rerr error) {
+	var output io.Writer = terminalOutputWriter{ctx: ctx, stream: stream}
+	if nestedToken != "" {
+		scrub := NewSessionTokenWriter(output, nestedToken)
+		defer func() { rerr = errors.Join(rerr, scrub.Close()) }()
+		output = scrub
+	}
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := master.Read(buf)
 		if n > 0 {
-			if err := send(ctx, func() error {
-				return stream.Send(&TerminalResponse{Message: &TerminalResponse_Output{Output: buf[:n]}})
-			}); err != nil {
+			if _, err := output.Write(buf[:n]); err != nil {
 				return err
 			}
 		}

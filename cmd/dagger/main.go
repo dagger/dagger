@@ -8,12 +8,22 @@ import (
 	"syscall"
 
 	"github.com/dagger/dagger/engine/client"
+	"github.com/dagger/dagger/engine/client/execsession"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/slog"
 	daggercmd "github.com/dagger/dagger/internal/cmd/dagger"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "internal-mac-session" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+		defer stop()
+		if err := execsession.Serve(ctx, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "internal-mac-status" {
 		if err := mac.WriteVMHostInventory(context.Background(), os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)

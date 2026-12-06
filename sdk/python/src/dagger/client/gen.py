@@ -14576,7 +14576,12 @@ class MacContainer(Type):
         _ctx = self._select("sync", _args)
         return MacContainer(_ctx)
 
-    def terminal(self, *, cmd: list[str] | None = None) -> Self:
+    def terminal(
+        self,
+        *,
+        cmd: list[str] | None = None,
+        disable_dagger_in_dagger: bool | None = False,
+    ) -> Self:
         """Open a native terminal in this Mac container. Discard terminal changes
         on exit. Secret variables are excluded.
 
@@ -14584,9 +14589,12 @@ class MacContainer(Type):
         ----------
         cmd:
             Run these arguments instead of the default macOS shell.
+        disable_dagger_in_dagger:
+            Disable the nested Dagger session and its CLI in the guest.
         """
         _args = [
             Arg("cmd", [] if cmd is None else cmd, []),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
         ]
         _ctx = self._select("terminal", _args)
         return MacContainer(_ctx)
@@ -14618,6 +14626,7 @@ class MacContainer(Type):
         as_root: bool | None = False,
         discard_machine_changes: bool | None = False,
         discard_container_changes: bool | None = False,
+        disable_dagger_in_dagger: bool | None = False,
     ) -> Self:
         """Run a command on a Mac. Keep container and machine changes unless
         requested otherwise.
@@ -14638,6 +14647,8 @@ class MacContainer(Type):
             Discard machine changes from this command.
         discard_container_changes:
             Discard container changes from this command.
+        disable_dagger_in_dagger:
+            Disable the nested Dagger session and its CLI in the guest.
         """
         _args = [
             Arg("args", args),
@@ -14646,6 +14657,7 @@ class MacContainer(Type):
             Arg("asRoot", as_root, False),
             Arg("discardMachineChanges", discard_machine_changes, False),
             Arg("discardContainerChanges", discard_container_changes, False),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
         ]
         _ctx = self._select("withExec", _args)
         return MacContainer(_ctx)

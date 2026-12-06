@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -383,6 +384,13 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly, privat
 		return nil, status.Error(codes.FailedPrecondition, "no stable revision for the selected Mac")
 	}
 	identity := []any{scope, m, cluster, installWorker, startWorker}
+	if private && runtime.GOOS == "darwin" {
+		cli, err := nestedCLI()
+		if err != nil {
+			return nil, fmt.Errorf("resolve Mac guest CLI: %w", err)
+		}
+		identity = append(identity, cli.digest)
+	}
 	if m.Provider == "cua" {
 		identity = append(identity, configureCuaSSH, m.managedDefault)
 		if private && !m.allowsPrivateRoot() {
@@ -688,6 +696,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := validateServiceBindings(r); err != nil {
 		return err
 	}
+	if err := validateNestedSession(r.NestedSessionToken, r.NestedSessionClientId, r.PrivateMachine); err != nil {
+		return err
+	}
 	if r.PrivateMachine || r.CaptureMachine || r.Root {
 		if err := p.checkPrivateLease(r); err != nil {
 			return err
@@ -749,7 +760,8 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := g.start(ctx, state, r.Secrets); err != nil {
 		return err
 	}
-	services, err := g.startServiceRelay(ctx, r.ServiceBindings, r.Root)
+	nested := r.NestedSessionToken != ""
+	services, err := g.startServiceRelay(ctx, r.ServiceBindings, r.Root, nested)
 	if err != nil {
 		return err
 	}
@@ -758,6 +770,16 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		if err := stream.SetHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
 			return err
 		}
+	}
+	if nested {
+		if err := g.stageNestedSession(ctx, r.NestedSessionToken, r.NestedSessionClientId, services.nestedPort, len(r.Secrets) != 0); err != nil {
+			return err
+		}
+		defer func() {
+			if !released {
+				rerr = errors.Join(rerr, g.stopNestedSession(ctx, r.Root))
+			}
+		}()
 	}
 	if err := advertisePrivateLease(ctx, stream, g, r); err != nil {
 		return err
@@ -793,6 +815,10 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	ready := &LeaseResponse{Id: g.id}
 	if use == guestSecret {
 		ready.SecretFile = g.dir + "/secrets"
+	}
+	if nested {
+		ready.SecretFile = g.nestedSessionEnv()
+		ready.NestedSessionPort = services.nestedPort
 	}
 	if err := send(ctx, func() error { return stream.Send(ready) }); err != nil {
 		return err

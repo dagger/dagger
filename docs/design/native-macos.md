@@ -90,12 +90,13 @@ type MacContainer implements Node {
     asRoot: Boolean = false
     discardMachineChanges: Boolean = false
     discardContainerChanges: Boolean = false
+    disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate(when: ["noCache"])
 
   file(path: String!): File!
   directory(path: String!): Directory!
   stdout: String!
-  terminal(cmd: [String!] = []): MacContainer! @reevaluate
+  terminal(cmd: [String!] = [], disableDaggerInDagger: Boolean = false): MacContainer! @reevaluate
   desktop: Service!
   sync: MacContainer!
 }
@@ -114,6 +115,10 @@ Resolve relative paths from the configured working directory and absolute paths 
 `withFile` and `withDirectory` stage their inputs lazily. `file` and `directory` read the selected value's files. A copy to `/Users/dagger/Desktop/demo.txt` must be visible in Finder after starting its desktop. `terminal()` starts at the configured container working directory. Exiting discards interactive edits. A VNC Service owns its live guest for the service lifetime. Independent interactive operations can use distinct guests. `sync` forces evaluation without opening a shell.
 
 With `dagger -i`, a failed command can open a shell in its original container directory. The provider keeps the guest alive and uses the same user ID as the failed command. Closing the shell releases the guest and returns the original command error. Dagger discards all changes from the failed command and the shell. Commands with secret variables skip the failure shell.
+
+Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the private guest and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the guest. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the guest serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before machine capture.
+
+Set `disableDaggerInDagger: true` to run a command or open a terminal without this session. The SDK release checks use this option to test provisioning their own CLI and engine.
 
 ### 3.3 Example
 

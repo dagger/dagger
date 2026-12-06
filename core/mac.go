@@ -188,6 +188,7 @@ func (*MacTenant) TypeDescription() string {
 }
 
 type MacActionSpec struct {
+	NestedSession  bool `json:",omitempty"`
 	Action         macexec.Action
 	Environment    string
 	State          string             `json:",omitempty"`
@@ -198,6 +199,7 @@ type MacActionSpec struct {
 }
 
 type MacWorkspaceSpec struct {
+	NestedSession  bool     `json:",omitempty"`
 	ServiceAliases []string `json:",omitempty"`
 	Action         macexec.Action
 	Exclusive      bool
@@ -314,7 +316,7 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 			if err := observeResolvedMacBase(ctx, machine, *state); err != nil {
 				return err
 			}
-			return dir.cachedMacAction(ctx, lazy.Parent, action, state)
+			return dir.cachedMacAction(ctx, lazy.Parent, action, state, false)
 		}
 	}
 
@@ -366,13 +368,13 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 	}
 	if spec.Environment != lease.Environment || spec.State != lease.State || !slices.Equal(spec.CopyReplay, keys) ||
 		lease.Exclusive || lease.Affinity != "" || len(lease.Secrets) > 0 ||
-		lease.CaptureMachine || lease.Root || lease.PrivateMachine != spec.PrivateMachine {
+		lease.CaptureMachine || lease.Root || lease.PrivateMachine != spec.PrivateMachine || spec.NestedSession && !spec.PrivateMachine {
 		return request, spec, errors.New("cached Mac action requires a matching shareable lease")
 	}
 	return request, spec, nil
 }
 
-func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state *resolvedMacState) error {
+func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state *resolvedMacState, nestedSession bool) error {
 	replay, err := macCopyReplayKeys(state.lease.Replay)
 	if err != nil {
 		return err
@@ -383,11 +385,25 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 	}
 	defer packed.Close()
 	result, err := selectMacAction(ctx, input, packed, state, MacActionSpec{
-		Action: action, Environment: state.environment.Id, State: state.lease.State,
+		Action: action, Environment: state.environment.Id, State: state.lease.State, NestedSession: nestedSession,
 		CopyReplay: replay, Workspace: packed.Digest, Persist: state.environment.Revision != "", PrivateMachine: state.lease.PrivateMachine,
 	})
 	if err != nil {
 		return err
+	}
+	if nestedSession {
+		private, err := macInputIsPrivate(ctx, result)
+		if err != nil {
+			return err
+		}
+		if private {
+			if err := ObservePrivateMac(ctx); err != nil {
+				return err
+			}
+			if err := dir.requirePrivateMacWorkspace(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	return dir.copyMacSnapshot(ctx, result)
 }
@@ -407,30 +423,54 @@ func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], 
 }
 
 // RunCachedMacAction executes a cache miss for a verified workspace digest.
-func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (*Directory, error) {
+func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dagql.ObjectResult[*Directory], _ error) {
 	request, spec, err := cachedMacActionInput(ctx, a)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	if request.packed == nil || request.packed.Digest != spec.Workspace {
-		return nil, errors.New("cached Mac action requires the matching workspace contents")
+		return res, errors.New("cached Mac action requires the matching workspace contents")
 	}
 	if !spec.Persist {
 		dagql.DeclinePersistence(ctx)
 	}
 	if err := request.state.stageCopies(ctx); err != nil {
-		return nil, err
+		return res, err
 	}
 	if len(spec.CopyReplay) > 0 {
 		// The Engine key covers the replay steps. The worker's key covers only
 		// the base environment and workspace, so do not use its action cache.
 		spec.Action.SkipCache = true
 	}
-	dir := NewMacDirectory(request.workspace, nil)
-	if err := dir.runPackedMacAction(ctx, request.packed, request.state.client, request.state.lease, spec.Action); err != nil {
-		return nil, err
+	var nested *macNestedSession
+	lease := *request.state.lease
+	if spec.NestedSession {
+		ctx, nested, err = startMacNestedSession(ctx)
+		if err != nil {
+			return res, err
+		}
+		defer nested.close()
+		lease.NestedSessionToken = nested.token
+		lease.NestedSessionClientId = nested.clientID
 	}
-	return dir, nil
+	dir := NewMacDirectory(request.workspace, nil)
+	if err := dir.runPackedMacAction(ctx, request.packed, request.state.client, &lease, spec.Action); err != nil {
+		return res, err
+	}
+	if nested != nil {
+		// Stop accepting requests before deciding whether this result can be shared.
+		nested.close()
+	}
+	return cachedMacActionResult(ctx, dir, nested != nil && nested.queried.Load())
+}
+
+func cachedMacActionResult(ctx context.Context, dir *Directory, queried bool) (dagql.ObjectResult[*Directory], error) {
+	res, err := dagql.NewObjectResultForCurrentCall(ctx, dagql.CurrentDagqlServer(ctx), dir)
+	if err != nil || !queried {
+		return res, err
+	}
+	dagql.DeclinePersistence(ctx)
+	return BindMacSession(ctx, res, true)
 }
 
 func NewMacDirectory(input dagql.ObjectResult[*Directory], lazy Lazy[*Directory]) *Directory {

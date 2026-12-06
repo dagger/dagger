@@ -101,6 +101,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
         ?bool $asRoot = false,
         ?bool $discardMachineChanges = false,
         ?bool $discardContainerChanges = false,
+        ?bool $disableDaggerInDagger = false,
     ): MacContainer {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
@@ -119,6 +120,9 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
         if (null !== $discardContainerChanges) {
         $innerQueryBuilder->setArgument('discardContainerChanges', $discardContainerChanges);
         }
+        if (null !== $disableDaggerInDagger) {
+        $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
+        }
         return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
@@ -134,11 +138,14 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
      */
-    public function terminal(?array $cmd = []): MacContainer
+    public function terminal(?array $cmd = [], ?bool $disableDaggerInDagger = false): MacContainer
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('terminal');
         if (null !== $cmd) {
         $innerQueryBuilder->setArgument('cmd', $cmd);
+        }
+        if (null !== $disableDaggerInDagger) {
+        $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
         }
         return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

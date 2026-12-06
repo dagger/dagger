@@ -2,10 +2,13 @@ package macexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -15,8 +18,9 @@ import (
 )
 
 type serviceBindingDialerKey struct{}
-
+type nestedSessionDialerKey struct{}
 type serviceBindingDialer func(context.Context, string, uint32) (net.Conn, error)
+type nestedSessionDialer func(context.Context) (net.Conn, error)
 
 // WithServiceBindingDialer supplies the engine-side dialer for a Mac action's
 // authorized service destinations.
@@ -24,18 +28,55 @@ func WithServiceBindingDialer(ctx context.Context, dial func(context.Context, st
 	return context.WithValue(ctx, serviceBindingDialerKey{}, serviceBindingDialer(dial))
 }
 
-func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCauseFunc, client mac.MachinesClient, leaseID string, bindings []*mac.ServiceBinding) (func(), error) {
+// WithNestedSessionDialer supplies the Engine endpoint for a private Mac session.
+func WithNestedSessionDialer(ctx context.Context, dial func(context.Context) (net.Conn, error)) context.Context {
+	return context.WithValue(ctx, nestedSessionDialerKey{}, nestedSessionDialer(dial))
+}
+
+// StartNestedTerminalRelay attaches the Engine after the terminal workspace
+// and its guest-side listener are ready.
+func StartNestedTerminalRelay(ctx context.Context, cancelTerminal context.CancelCauseFunc, client mac.MachinesClient, terminal mac.Interactive_TerminalClient) (func(), error) {
+	headers, err := terminal.Header()
+	if err != nil {
+		return nil, fmt.Errorf("read Mac terminal session headers: %w", err)
+	}
+	leases, ports := headers.Get(mac.NestedSessionLeaseHeader), headers.Get(mac.NestedSessionPortHeader)
+	if len(leases) != 1 || leases[0] == "" || len(ports) != 1 {
+		return nil, errors.New("the Mac provider did not offer a nested terminal session")
+	}
+	port, err := strconv.ParseUint(ports[0], 10, 16)
+	if err != nil || port == 0 {
+		return nil, errors.New("the Mac provider reported an invalid nested terminal port")
+	}
+	return startServiceBindingRelay(ctx, cancelTerminal, client, leases[0], nil, uint32(port), true)
+}
+
+func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCauseFunc, client mac.MachinesClient, leaseID string, bindings []*mac.ServiceBinding, nestedPort uint32, terminal bool) (func(), error) {
 	dial, _ := ctx.Value(serviceBindingDialerKey{}).(serviceBindingDialer)
-	if dial == nil {
+	if len(bindings) != 0 && dial == nil {
 		return nil, fmt.Errorf("missing Mac service binding dialer")
 	}
-	allowed := make(map[string]map[uint32]bool, len(bindings))
+	allowed := make(map[string]map[uint32]bool, len(bindings)+1)
 	for _, binding := range bindings {
 		ports := make(map[uint32]bool, len(binding.GetPorts()))
 		for _, port := range binding.GetPorts() {
 			ports[port] = true
 		}
 		allowed[binding.GetAlias()] = ports
+	}
+	if nestedPort != 0 {
+		nested, _ := ctx.Value(nestedSessionDialerKey{}).(nestedSessionDialer)
+		if nested == nil {
+			return nil, errors.New("missing Mac nested session dialer")
+		}
+		allowed[mac.NestedSessionRoute] = map[uint32]bool{nestedPort: true}
+		serviceDial := dial
+		dial = func(ctx context.Context, alias string, port uint32) (net.Conn, error) {
+			if alias == mac.NestedSessionRoute {
+				return nested(ctx)
+			}
+			return serviceDial(ctx, alias, port)
+		}
 	}
 
 	relayCtx, cancel := context.WithCancel(ctx)
@@ -58,7 +99,7 @@ func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCa
 		for {
 			event, err := stream.Recv()
 			if err != nil {
-				if relayCtx.Err() == nil {
+				if relayCtx.Err() == nil && !(terminal && errors.Is(err, io.EOF)) {
 					cancelAction(fmt.Errorf("Mac service connection stream closed: %w", err))
 				}
 				return

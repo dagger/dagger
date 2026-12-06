@@ -18,7 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string) (rerr error) {
+func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string, disableDaggerInDagger bool) (rerr error) {
 	if len(container.Services) != 0 {
 		return errors.New("Mac terminal does not yet support service bindings")
 	}
@@ -50,23 +50,45 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 	if err != nil {
 		return err
 	}
-	return relayMacTerminal(ctx, id, nil, func(ctx context.Context, size *mac.TerminalSize) (mac.Interactive_TerminalClient, error) {
+	var nested *macNestedSession
+	if !disableDaggerInDagger {
+		ctx, nested, err = startMacNestedSession(ctx)
+		if err != nil {
+			return err
+		}
+		defer nested.close()
+	}
+	return relayMacTerminal(ctx, id, nil, func(ctx context.Context, cancel context.CancelCauseFunc, size *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error) {
 		start := &mac.TerminalStart{
 			Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
 			Args: args, InitialSize: size,
 			WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
 		}
+		if nested != nil {
+			start.NestedSessionToken = nested.token
+			start.NestedSessionClientId = nested.clientID
+		}
 		stream, err := openMacTerminalStream(ctx, client, start)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sendErr := sendMacTerminalArchive(stream, workspace)
 		closeErr := workspace.Close()
 		workspace = nil
 		if sendErr != nil {
-			return nil, errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
+			return nil, nil, errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
 		}
-		return stream, closeErr
+		if closeErr != nil {
+			return nil, nil, closeErr
+		}
+		if nested != nil {
+			stop, err := macexec.StartNestedTerminalRelay(ctx, cancel, client, stream)
+			if err != nil {
+				return nil, nil, err
+			}
+			return stream, stop, nil
+		}
+		return stream, nil, nil
 	})
 }
 
@@ -89,8 +111,9 @@ func macFailureShell(ctx context.Context, client mac.InteractiveClient, leaseID 
 	if err != nil {
 		return err
 	}
-	return relayMacTerminal(ctx, id, execErr, func(ctx context.Context, size *mac.TerminalSize) (mac.Interactive_TerminalClient, error) {
-		return openMacFailureShell(ctx, client, leaseID, action, args, size)
+	return relayMacTerminal(ctx, id, execErr, func(ctx context.Context, _ context.CancelCauseFunc, size *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error) {
+		stream, err := openMacFailureShell(ctx, client, leaseID, action, args, size)
+		return stream, nil, err
 	})
 }
 
@@ -129,7 +152,7 @@ func relayMacTerminal(
 	ctx context.Context,
 	id *call.ID,
 	execErr error,
-	open func(context.Context, *mac.TerminalSize) (mac.Interactive_TerminalClient, error),
+	open func(context.Context, context.CancelCauseFunc, *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error),
 ) (rerr error) {
 	term, _, err := prepTerminal(ctx, id, execErr)
 	if err != nil {
@@ -157,9 +180,12 @@ func relayMacTerminal(
 		case <-ctx.Done():
 		}
 	})
-	stream, err := open(ctx, size)
+	stream, stopRelay, err := open(ctx, cancel, size)
 	if err != nil {
 		return err
+	}
+	if stopRelay != nil {
+		defer stopRelay()
 	}
 
 	var sendMu sync.Mutex

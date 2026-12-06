@@ -37,7 +37,7 @@ func TestTerminalRelaysInputSizeAndExit(t *testing.T) {
 	}
 	stream := newTerminalTestStream(ctx)
 	done := make(chan error, 1)
-	go func() { done <- g.serveTerminal(ctx, req, stream, false) }()
+	go func() { done <- g.serveTerminal(ctx, req, stream, false, "") }()
 	var out strings.Builder
 	for !strings.Contains(out.String(), "file=staged") {
 		out.Write(stream.next(t).GetOutput())
@@ -71,7 +71,7 @@ func TestTerminalCancellationStopsSSH(t *testing.T) {
 	}
 	stream := newTerminalTestStream(ctx)
 	done := make(chan error, 1)
-	go func() { done <- g.serveTerminal(ctx, req, stream, false) }()
+	go func() { done <- g.serveTerminal(ctx, req, stream, false, "") }()
 	var out strings.Builder
 	for !strings.Contains(out.String(), "ready") {
 		out.Write(stream.next(t).GetOutput())

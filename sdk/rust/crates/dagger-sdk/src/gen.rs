@@ -14615,6 +14615,9 @@ pub struct MacContainerWithExecOpts {
     /// Run the command as root. The Mac provider must permit root execution.
     #[builder(setter(into, strip_option), default)]
     pub as_root: Option<bool>,
+    /// Disable the nested Dagger session and its CLI in the guest.
+    #[builder(setter(into, strip_option), default)]
+    pub disable_dagger_in_dagger: Option<bool>,
     /// Discard container changes from this command.
     #[builder(setter(into, strip_option), default)]
     pub discard_container_changes: Option<bool>,
@@ -14633,6 +14636,9 @@ pub struct MacContainerTerminalOpts<'a> {
     /// Run these arguments instead of the default macOS shell.
     #[builder(setter(into, strip_option), default)]
     pub cmd: Option<Vec<&'a str>>,
+    /// Disable the nested Dagger session and its CLI in the guest.
+    #[builder(setter(into, strip_option), default)]
+    pub disable_dagger_in_dagger: Option<bool>,
 }
 impl IntoID<Id> for MacContainer {
     fn into_id(
@@ -14822,6 +14828,9 @@ impl MacContainer {
         if let Some(discard_container_changes) = opts.discard_container_changes {
             query = query.arg("discardContainerChanges", discard_container_changes);
         }
+        if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
+            query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
+        }
         MacContainer {
             proc: self.proc.clone(),
             selection: query,
@@ -14859,6 +14868,9 @@ impl MacContainer {
         let mut query = self.selection.select("terminal");
         if let Some(cmd) = opts.cmd {
             query = query.arg("cmd", cmd);
+        }
+        if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
+            query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
         }
         MacContainer {
             proc: self.proc.clone(),

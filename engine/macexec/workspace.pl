@@ -35,7 +35,7 @@ sub reserve_input_paths {
 sub exec_command {
     my ($secret_file, @args) = @_;
     if (length $secret_file) {
-        exec "/bin/sh", "-c", '. "$1"; shift; exec "$@"', "mac", $secret_file, @args;
+        exec "/bin/sh", "-c", '. "$1" || exit; shift; exec "$@"', "mac", $secret_file, @args;
     } else {
         exec { $args[0] } @args;
     }

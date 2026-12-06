@@ -3373,6 +3373,11 @@ export type MacContainerTerminalOpts = {
    * Run these arguments instead of the default macOS shell.
    */
   cmd?: string[]
+
+  /**
+   * Disable the nested Dagger session and its CLI in the guest.
+   */
+  disableDaggerInDagger?: boolean
 }
 
 export type MacContainerWithExecOpts = {
@@ -3400,6 +3405,11 @@ export type MacContainerWithExecOpts = {
    * Discard container changes from this command.
    */
   discardContainerChanges?: boolean
+
+  /**
+   * Disable the nested Dagger session and its CLI in the guest.
+   */
+  disableDaggerInDagger?: boolean
 }
 
 export type ModuleServeOpts = {
@@ -15417,6 +15427,7 @@ export class MacContainer extends BaseClient {
   /**
    * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
    * @param opts.cmd Run these arguments instead of the default macOS shell.
+   * @param opts.disableDaggerInDagger Disable the nested Dagger session and its CLI in the guest.
    */
   terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
     const ctx = this._ctx.select("terminal", { ...opts })
@@ -15447,6 +15458,7 @@ export class MacContainer extends BaseClient {
    * @param opts.asRoot Run the command as root. The Mac provider must permit root execution.
    * @param opts.discardMachineChanges Discard machine changes from this command.
    * @param opts.discardContainerChanges Discard container changes from this command.
+   * @param opts.disableDaggerInDagger Disable the nested Dagger session and its CLI in the guest.
    */
   withExec = (
     args: string[],

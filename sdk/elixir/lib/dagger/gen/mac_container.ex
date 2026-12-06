@@ -100,12 +100,16 @@ defmodule Dagger.MacContainer do
   @doc """
   Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
   """
-  @spec terminal(t(), [{:cmd, [String.t()]}]) :: Dagger.MacContainer.t()
+  @spec terminal(t(), [
+          {:cmd, [String.t()]},
+          {:disable_dagger_in_dagger, boolean() | nil}
+        ]) :: Dagger.MacContainer.t()
   def terminal(%__MODULE__{} = mac_container, optional_args \\ []) do
     query_builder =
       mac_container.query_builder
       |> QB.select("terminal")
       |> QB.maybe_put_arg("cmd", optional_args[:cmd])
+      |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
 
     %Dagger.MacContainer{
       query_builder: query_builder,
@@ -155,7 +159,8 @@ defmodule Dagger.MacContainer do
           {:timeout_seconds, integer() | nil},
           {:as_root, boolean() | nil},
           {:discard_machine_changes, boolean() | nil},
-          {:discard_container_changes, boolean() | nil}
+          {:discard_container_changes, boolean() | nil},
+          {:disable_dagger_in_dagger, boolean() | nil}
         ]) :: Dagger.MacContainer.t()
   def with_exec(%__MODULE__{} = mac_container, args, optional_args \\ []) do
     query_builder =
@@ -167,6 +172,7 @@ defmodule Dagger.MacContainer do
       |> QB.maybe_put_arg("asRoot", optional_args[:as_root])
       |> QB.maybe_put_arg("discardMachineChanges", optional_args[:discard_machine_changes])
       |> QB.maybe_put_arg("discardContainerChanges", optional_args[:discard_container_changes])
+      |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
 
     %Dagger.MacContainer{
       query_builder: query_builder,
