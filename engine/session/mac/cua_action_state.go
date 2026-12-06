@@ -126,8 +126,9 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	}()
 	var response CuaRPCSandboxResponse
 	request := &CuaRPCForkRequest{Source: state, Name: name}
+	started := time.Now()
 	if err := api.conn.Invoke(ctx, cuaSandboxRPC+"ForkSandbox", request, &response); err != nil {
-		return nil, cuaBootFailure(err)
+		return nil, cuaBootFailure(dir, name, started, err)
 	}
 	if _, err := unpackCuaSandbox(name, response.Sandbox); err != nil {
 		return nil, err
