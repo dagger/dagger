@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/propagation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -95,6 +96,14 @@ func (g *guest) stageNestedSession(ctx context.Context, token, clientID string, 
 	var env strings.Builder
 	if withSecrets {
 		env.WriteString(". " + quote(g.dir+"/secrets") + " || return 1\n")
+	}
+	// Join the action's trace without making its trace ID a Buildbarn input.
+	traceHeaders := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, traceHeaders)
+	for _, key := range []string{"traceparent", "tracestate"} {
+		if value := traceHeaders.Get(key); value != "" {
+			env.WriteString("export " + strings.ToUpper(key) + "=" + quote(value) + "\n")
+		}
 	}
 	env.WriteString("export DAGGER_SESSION_PORT=" + strconv.FormatUint(uint64(port), 10) + "\n")
 	env.WriteString("export DAGGER_SESSION_TOKEN=" + quote(token) + "\n")
