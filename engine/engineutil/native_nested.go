@@ -3,6 +3,7 @@ package engineutil
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -25,7 +26,7 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen for native nested client: %w", err)
 	}
-	_, done, err := c.SessionHandler.ExpectNestedExecAttachables(md.SessionID, md.ClientID)
+	fail, done, err := c.SessionHandler.ExpectNestedExecAttachables(md.SessionID, md.ClientID)
 	if err != nil {
 		_ = listener.Close()
 		return nil, nil, fmt.Errorf("expect native nested client attachables: %w", err)
@@ -68,6 +69,11 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 				onUse()
 			}
 			admission.Unlock()
+			if helperRegistration {
+				// Serving this request ends when the helper's upgraded connection
+				// closes. Wake attachables waiters even if the command is still live.
+				defer fail(errors.New("the Mac nested Dagger session helper disconnected"))
+			}
 			transport, requestMD, status, err := transports.transportForRequest(req)
 			if err != nil {
 				http.Error(w, err.Error(), status)

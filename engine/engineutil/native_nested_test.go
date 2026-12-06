@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 
@@ -17,7 +18,8 @@ type nativeNestedTestHandler struct {
 	nestedTransportSessionHandler
 	registrations chan nativeNestedRegistration
 	serveScopes   chan bool
-	closedHelper  atomic.Bool
+	helperFailure chan error
+	closedHelper  atomic.Int32
 }
 
 type nativeNestedRegistration struct {
@@ -30,7 +32,7 @@ func (h *nativeNestedTestHandler) RegisterNestedClientTransportForExec(ctx conte
 }
 
 func (h *nativeNestedTestHandler) ExpectNestedExecAttachables(string, string) (func(error), func(), error) {
-	return func(error) {}, func() { h.closedHelper.Store(true) }, nil
+	return func(err error) { h.helperFailure <- err }, func() { h.closedHelper.Add(1) }, nil
 }
 
 func (h *nativeNestedTestHandler) ServeHTTPToNestedClient(w http.ResponseWriter, req *http.Request, transport *engine.NestedClientTransport, md *engine.ClientMetadata, parent string, inert bool, module dagql.AnyObjectResult, call dagql.Typed) {
@@ -47,7 +49,11 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 	ctx, err := engine.ContextWithClientScope(t.Context(), scope)
 	require.NoError(t, err)
 	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: "session", ClientID: "workspace-owner"})
-	handler := &nativeNestedTestHandler{registrations: make(chan nativeNestedRegistration, 3), serveScopes: make(chan bool, 5)}
+	handler := &nativeNestedTestHandler{
+		registrations: make(chan nativeNestedRegistration, 3),
+		serveScopes:   make(chan bool, 5),
+		helperFailure: make(chan error, 2),
+	}
 	bk := &Client{Opts: &Opts{SessionHandler: handler}}
 	var observed atomic.Int32
 	dial, closeSession, err := bk.StartNativeNestedClient(ctx, &engine.ClientMetadata{
@@ -79,6 +85,12 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 	require.Zero(t, observed.Load())
 	require.Equal(t, http.StatusOK, request(engine.SessionAttachablesEndpoint, "lease-token", &engine.ClientMetadata{ClientID: "mac-helper"}))
 	require.Zero(t, observed.Load())
+	select {
+	case err := <-handler.helperFailure:
+		require.ErrorContains(t, err, "session helper disconnected")
+	case <-time.After(time.Second):
+		t.Fatal("helper disconnect did not fail the attachables gate")
+	}
 	require.Equal(t, http.StatusOK, request(engine.InitEndpoint, "lease-token", nil))
 	require.EqualValues(t, 1, observed.Load())
 	require.Equal(t, http.StatusOK, request(engine.QueryEndpoint, "lease-token", nil))
@@ -93,7 +105,9 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 		require.False(t, <-handler.serveScopes)
 	}
 	closeSession()
-	require.True(t, handler.closedHelper.Load())
+	closeSession()
+	require.Empty(t, handler.helperFailure)
+	require.EqualValues(t, 1, handler.closedHelper.Load())
 	require.EqualValues(t, 2, handler.closed.Load())
 	_, err = dial(ctx)
 	require.Error(t, err)
