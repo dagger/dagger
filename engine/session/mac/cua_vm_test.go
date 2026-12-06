@@ -46,6 +46,86 @@ func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {
 	require.Empty(t, leases)
 }
 
+func TestCuaBootWaitsForTrackedGuestAfterCapacityRefusal(t *testing.T) {
+	const runningGuest = "dagger-aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	var attempts atomic.Int32
+	firstAttempt := make(chan struct{})
+	c := mockCuaBootDaemon(t, func(_, _ string) error {
+		if attempts.Add(1) == 1 {
+			close(firstAttempt)
+			return status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs")
+		}
+		return status.Error(codes.InvalidArgument, "received retry after release")
+	})
+	c.trackRunning(runningGuest)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.boot(ctx, machine{OS: "macos", Provider: "cua", Arch: "arm64", Image: "test-image"})
+		done <- err
+	}()
+	select {
+	case <-firstAttempt:
+	case <-ctx.Done():
+		t.Fatal("Cua did not attempt to boot a second guest")
+	}
+	// The default capacity retry would start another VM after one second.
+	require.Never(t, func() bool { return attempts.Load() > 1 }, 1500*time.Millisecond, 20*time.Millisecond,
+		"Cua must wait while the tracked guest remains busy")
+	active := &cuaAllocation{fleet: c, name: runningGuest, api: c.host.client}
+	require.NoError(t, active.dispose(ctx))
+	select {
+	case err := <-done:
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, "received retry after release")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Cua did not retry after the tracked guest stopped")
+	}
+	require.Equal(t, int32(2), attempts.Load())
+}
+
+func TestCuaCapacityAdmitsOneProbeAtATime(t *testing.T) {
+	c := &cuaMachines{}
+	c.trackRunning("first-guest")
+	c.trackRunning("second-guest")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reclaim := func(context.Context) bool { return false }
+	c.trackDisposed("first-guest")
+	admitted, err := c.waitForCapacityProbe(ctx, reclaim)
+	require.NoError(t, err)
+	require.True(t, admitted)
+
+	type probeResult struct {
+		admitted bool
+		err      error
+	}
+	second := make(chan probeResult, 1)
+	go func() {
+		admitted, err := c.waitForCapacityProbe(ctx, reclaim)
+		second <- probeResult{admitted, err}
+	}()
+	secondIsWaiting := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.capacityChanged != nil
+	}
+	require.Eventually(t, secondIsWaiting, time.Second, 10*time.Millisecond)
+	c.trackDisposed("second-guest")
+	require.Eventually(t, secondIsWaiting, time.Second, 10*time.Millisecond,
+		"the second probe must wait again if the first probe is active")
+	c.releaseCapacityProbe()
+	select {
+	case result := <-second:
+		require.NoError(t, result.err)
+		require.True(t, result.admitted)
+		c.releaseCapacityProbe()
+	case <-ctx.Done():
+		t.Fatal("Cua did not admit the second probe after the first probe finished")
+	}
+}
+
 func TestCuaBootChecksMatchingLumeCapacityLog(t *testing.T) {
 	const capacity = "The number of virtual machines exceeds the limit. The maximum supported number of active virtual machines has been reached."
 	for _, tc := range []struct {

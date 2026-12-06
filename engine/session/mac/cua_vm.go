@@ -81,6 +81,11 @@ type cuaMachines struct {
 	dir  string
 	host *cuaBootstrap
 	live map[*cuaAllocation]struct{}
+
+	running         map[string]struct{}
+	capacityChanged chan struct{}
+	nextProbe       time.Time
+	probing         bool
 }
 
 type cuaAllocation struct {
@@ -175,9 +180,10 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	started := time.Now()
 	_, err = api.CreateSandbox(ctx, a.name, m.Image, nil, m.CPUs, m.MemoryMiB)
 	if err != nil {
-		return nil, errors.Join(cuaBootFailure(dir, a.name, started, err), a.dispose(ctx), base.Close())
+		return nil, errors.Join(c.bootFailure(dir, a.name, started, err), a.dispose(ctx), base.Close())
 	}
 	a.createInProgress = false
+	c.trackRunning(a.name)
 	if err := base.Close(); err != nil {
 		return nil, err
 	}
@@ -232,6 +238,7 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 		return errors.Join(rerr, err)
 	}
 	a.disposed = true
+	a.fleet.trackDisposed(a.name)
 	if a.lock == nil {
 		return rerr
 	}

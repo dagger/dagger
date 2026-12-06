@@ -17,6 +17,7 @@ func reportsMacVMCountLimit(message string) bool {
 type macCapacityError struct {
 	err     error
 	holders []string
+	cua     *cuaMachines
 }
 
 func (e *macCapacityError) Error() string { return e.err.Error() }
@@ -58,8 +59,18 @@ func acquireMacWhenAvailable(
 ) (*guest, error) {
 	delay := time.Second
 	retriedSSHSetup := false
+	var probe *cuaMachines
+	defer func() {
+		if probe != nil {
+			probe.releaseCapacityProbe()
+		}
+	}()
 	for ctx.Err() == nil {
 		g, err := acquire(ctx)
+		if probe != nil {
+			probe.releaseCapacityProbe()
+			probe = nil
+		}
 		if errors.Is(err, errSharedMacDraining) {
 			if err := waitMacRetry(ctx, 100*time.Millisecond); err != nil {
 				return nil, err
@@ -76,7 +87,8 @@ func acquireMacWhenAvailable(
 		if !ok {
 			return g, err
 		}
-		if err := waitForMacCapacity(ctx, failure, delay, reclaim, occupied); err != nil {
+		probe, err = waitForMacCapacity(ctx, failure, delay, reclaim, occupied)
+		if err != nil {
 			return nil, err
 		}
 		delay = min(2*delay, 15*time.Second)
@@ -90,20 +102,27 @@ func waitForMacCapacity(
 	delay time.Duration,
 	reclaim func(context.Context) bool,
 	occupied func(context.Context, *macCapacityError) bool,
-) (rerr error) {
+) (_ *cuaMachines, rerr error) {
 	ctx, span := startSpan(ctx, "Wait for Mac guest capacity")
 	defer endSpan(span, &rerr)
 	// Reclaim only when capacity is needed. Poll between attempts so
 	// release by another client can unblock us without a local signal.
 	if ctx.Err() != nil || reclaim(ctx) {
-		return ctx.Err()
+		return nil, ctx.Err()
+	}
+	if c := failure.cua; c != nil && c.canCoalesceCapacityProbes() {
+		admitted, err := c.waitForCapacityProbe(ctx, reclaim)
+		if admitted {
+			return c, err
+		}
+		return nil, err
 	}
 	for {
 		if err := waitMacRetry(ctx, delay); err != nil {
-			return err
+			return nil, err
 		}
 		if reclaim(ctx) || !occupied(ctx, failure) {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 }

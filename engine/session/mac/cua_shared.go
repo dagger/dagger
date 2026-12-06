@@ -69,6 +69,7 @@ func (c *cuaMachines) disposeShared(parent context.Context, name string) error {
 	if err := deleteCuaSandbox(ctx, api, name, true); err != nil {
 		return err
 	}
+	c.trackDisposed(name)
 	return os.RemoveAll(filepath.Join(dir, name))
 }
 
