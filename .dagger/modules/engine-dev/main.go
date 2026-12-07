@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/util/parallel"
 	"golang.org/x/mod/semver"
 	"golang.org/x/sync/errgroup"
@@ -204,8 +203,8 @@ func (dev *EngineDev) Container(
 	// hold does, then the bundle that names them, which differs at every
 	// build.
 	ctr := base.
-		WithDirectory(distconsts.EngineContainerImageEntriesDir, entries.WithoutFile(imageEntriesBundleFile)).
-		WithFile(path.Join(distconsts.EngineContainerImageEntriesDir, imageEntriesBundleFile), entries.File(imageEntriesBundleFile))
+		WithDirectory(settings.EngineContainerImageEntriesDir, entries.WithoutFile(imageEntriesBundleFile)).
+		WithFile(path.Join(settings.EngineContainerImageEntriesDir, imageEntriesBundleFile), entries.File(imageEntriesBundleFile))
 	ctr, err = dev.withEngine(ctx, ctr, builder, platform, version)
 	if err != nil {
 		return nil, err
@@ -276,8 +275,8 @@ func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, bui
 		Platform: platform,
 	})
 	return ctr.
-		WithFile(daggerCLIPath, cli).
-		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", distconsts.DefaultEngineSockAddr), nil
+		WithFile(settings.DaggerCLIPath, cli).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", settings.DefaultEngineSockAddr), nil
 }
 
 // goSDK is go-sdk's tree at the commit this workspace's module go-sdk pins
@@ -356,7 +355,7 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client 
 	client = client.
 		WithMountedFile("/usr/local/bin/engine-image-entries", builder.imageEntriesBinary())
 	exporter := []string{"engine-image-entries",
-		"-go-version", distconsts.GolangVersion,
+		"-go-version", settings.GolangVersion,
 		"-platform", platform,
 		// The entries' blobs carry their files dated as the image's
 		// layers are, so that the same files make the same blobs in every
@@ -427,7 +426,7 @@ func releaseEntries(ctx context.Context, platform string) seedEntries {
 	image := engineImageRepo + ":" + tag
 	entries, err := core.NewContainer(dagger.ContainerOpts{Platform: dagger.Platform(platform)}).
 		From(image).
-		Directory(distconsts.EngineContainerImageEntriesDir).
+		Directory(settings.EngineContainerImageEntriesDir).
 		Sync(ctx)
 	if err != nil {
 		return seedEntries{none: fmt.Sprintf("no entries from %s: %s", image, firstLine(err.Error()))}
@@ -486,25 +485,29 @@ func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cm
 		ctr = ctr.WithEnvVariable("SEED_ENTRIES_NONE", seed.none)
 	}
 	return ctr.
-		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", daggerCLIPath).
-		WithMountedDirectory(distconsts.EngineDefaultStateDir, core.NewDirectory()).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", settings.DaggerCLIPath).
+		WithMountedDirectory(settings.EngineDefaultStateDir, core.NewDirectory()).
 		WithExec(
-			withoutOuterSession(append([]string{"sh", "-c", seedEngineScript, "seed-engine", nested.NetworkCidr()}, cmd...)...),
+			withoutOuterSession(append([]string{
+				"sh", "-c", seedEngineScript, "seed-engine",
+				nested.NetworkCidr(),
+				settings.EngineContainerImageEntriesDir,
+				strings.TrimPrefix(settings.DefaultEngineSockAddr, "unix://"),
+			}, cmd...)...),
 			dagger.ContainerWithExecOpts{InsecureRootCapabilities: true},
 		)
 }
 
 // seedEngineScript starts the container's engine on network $1, waits until
-// its socket is there, runs the rest of its arguments as its client, and stops
-// the engine. The engine starts holding the release's entries mounted at
-// releaseEntriesPath as its own image's, when engine-image-entries finds their
-// bundle of the version it merges. The engine's log goes to the exec's
-// stderr as it is written, so the exec's output holds it whether the exec
-// succeeds, fails or is cancelled.
+// its socket, $3, is there, runs the rest of its arguments as its client, and
+// stops the engine. The engine starts holding the release's entries mounted
+// at releaseEntriesPath as its own image's, at $2, when engine-image-entries
+// finds their bundle of the version it merges. The engine's log goes to the
+// exec's stderr as it is written, so the exec's output holds it whether the
+// exec succeeds, fails or is cancelled.
 const seedEngineScript = `set -eu
-network_cidr=$1
-shift
-entries=` + distconsts.EngineContainerImageEntriesDir + `
+network_cidr=$1 entries=$2 socket=$3
+shift 3
 release=` + releaseEntriesPath + `
 if [ -d "$release" ]; then
 	if engine-image-entries -check-bundle "$release/bundle.json"; then
@@ -530,7 +533,7 @@ failed() {
 	exit 1
 }
 started=$(date +%s)
-until [ -S /run/dagger/engine.sock ]; do
+until [ -S "$socket" ]; do
 	kill -0 "$engine" 2>/dev/null || failed "the engine exited before it listened"
 	[ $(($(date +%s) - started)) -lt 120 ] || failed "the engine didn't listen within 120 s"
 	sleep 0.1
@@ -723,7 +726,7 @@ func (dev *EngineDev) Service(
 
 	devEngine = devEngine.
 		WithExposedPort(1234, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithMountedCache(distconsts.EngineDefaultStateDir, core.NewCacheVolume(cacheVolumeName), dagger.ContainerWithMountedCacheOpts{
+		WithMountedCache(settings.EngineDefaultStateDir, core.NewCacheVolume(cacheVolumeName), dagger.ContainerWithMountedCacheOpts{
 			// Only one engine can safely use a state dir at a time. LOCKED keeps the
 			// cache identity stable while serializing concurrent users.
 			Sharing: dagger.CacheSharingModeLocked,
@@ -935,7 +938,7 @@ func (dev *EngineDev) onlyEngineStamped(ctx context.Context, image *dagger.Conta
 		return nil
 	}
 	_, err := image.WithExec([]string{"sh", "-c", onlyEngineStampedScript, "sh",
-		commit, engineServerPath, daggerCLIPath,
+		commit, settings.EngineServerPath, settings.DaggerCLIPath,
 	}).Sync(ctx)
 	var execErr *dagger.ExecError
 	if errors.As(err, &execErr) {
@@ -946,7 +949,7 @@ func (dev *EngineDev) onlyEngineStamped(ctx context.Context, image *dagger.Conta
 
 // onlyEngineStampedScript fails unless the commit $1 is in the engine, $2,
 // and the CLI, $3, and in no other file under /usr or /opt, the image's
-// entries among them (distconsts.EngineContainerImageEntriesDir).
+// entries among them (settings.EngineContainerImageEntriesDir).
 const onlyEngineStampedScript = `commit=$1 engine=$2 cli=$3
 for f in "$engine" "$cli"; do
 	grep -q "$commit" "$f" || { echo "$f doesn't carry it"; exit 1; }

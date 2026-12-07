@@ -2577,8 +2577,8 @@ git commit -am next
 					"sh",
 					"-ec",
 					`test -f /app/.dagger/modules/engine-dev/builder.go
-sed -i 's/var versionAnnotation = distconsts.OCIVersionAnnotation/var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"/' /app/.dagger/modules/engine-dev/builder.go
-grep -q 'var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"' /app/.dagger/modules/engine-dev/builder.go`,
+sed -i 's/var versionAnnotation = ocispecs.AnnotationVersion/var versionAnnotation = ocispecs.AnnotationVersion + "-test"/' /app/.dagger/modules/engine-dev/builder.go
+grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dagger/modules/engine-dev/builder.go`,
 				})
 			}
 

@@ -109,7 +109,7 @@ func generateEntrypoint() (*dagger.File, error) {
 	tmpl := template.Must(template.New("entrypoint").Parse(engineEntrypointTmpl))
 	buf := new(bytes.Buffer)
 	err := tmpl.Execute(buf, entrypointTmplParams{
-		EngineBin:    engineServerPath,
+		EngineBin:    settings.EngineServerPath,
 		EngineConfig: engineTOMLPath,
 	})
 	if err != nil {

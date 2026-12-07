@@ -21,7 +21,6 @@ import (
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/engine/distconsts"
 )
 
 // List all core engine tests
@@ -772,7 +771,7 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 		WithServiceBinding("privateregistry", privateRegistry()).
 		WithExposedPort(1234, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		WithExposedPort(6060, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithMountedCache(distconsts.EngineDefaultStateDir, core.NewCacheVolume("dagger-dev-engine-test-state"+rand.Text())).
+		WithMountedCache(settings.EngineDefaultStateDir, core.NewCacheVolume("dagger-dev-engine-test-state"+rand.Text())).
 		WithMountedCache("/run", engineRunVol).
 		AsService(dagger.ContainerAsServiceOpts{
 			Args:                     engineArgs,
@@ -824,7 +823,7 @@ const testGoModuleDownloadsPath = "/go-module-downloads"
 // once, keyed by its path, version and checksums, so the directory is a
 // result on every engine that has it, with no cache volume.
 func (dev *EngineDev) goModuleDownloads() *dagger.Directory {
-	return golang.New(golang.GoOpts{Version: golangVersion}).
+	return golang.New(golang.GoOpts{Version: settings.GolangVersion}).
 		ModuleProxy(dev.Source.File("go.sum"))
 }
 
@@ -865,7 +864,7 @@ func (dev *EngineDev) GoEnv(
 	}
 	base := wolfi.New().
 		Container(wolfi.WolfiContainerOpts{Packages: []string{
-			"go-" + golangVersion,
+			"go-" + settings.GolangVersion,
 			"ca-certificates",
 			// a C toolchain, for cgo and the race detector
 			"build-base",

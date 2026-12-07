@@ -14,14 +14,15 @@ import (
 	"golang.org/x/mod/modfile"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/dagger/dagger/engine/distconsts"
-
 	"dagger/engine-dev/internal/dagger"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
 
-var versionAnnotation = distconsts.OCIVersionAnnotation
+// versionAnnotation is the image annotation that holds the build's version.
+// TestDiskPersistenceAcrossRestart (core/integration) edits this line to
+// change the build's source.
+var versionAnnotation = ocispecs.AnnotationVersion
 
 type Builder struct {
 	source *dagger.Directory
@@ -181,10 +182,10 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 
 	bins := []binAndPath{
 		{path: "/usr/bin/sshfs", file: build.sshfsBin()},
-		{path: tiniPath, file: build.tini(), permissions: 0o755},
+		{path: settings.TiniPath, file: build.tini(), permissions: 0o755},
 	}
 	if entire := build.gitRemoteEntireBin(); entire != nil {
-		bins = append(bins, binAndPath{path: gitRemoteEntirePath, file: entire})
+		bins = append(bins, binAndPath{path: settings.GitRemoteEntirePath, file: entire})
 	}
 	qemuDir, qemuArchs, err := build.qemuBins(ctx)
 	if err != nil {
@@ -197,7 +198,7 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 		bins = append(bins, binAndPath{path: filepath.Join("/opt/cni/bin", plugin.name), file: plugin.file})
 	}
 	tools := build.binDir(ctx, eg, bins).
-		WithDirectory(distconsts.EngineDefaultStateDir, core.NewDirectory())
+		WithDirectory(settings.EngineDefaultStateDir, core.NewDirectory())
 
 	ctr := base.
 		WithExec([]string{"sh", "-c", "mkdir -p /etc && touch /etc/fuse.conf && (grep -qxF user_allow_other /etc/fuse.conf || printf '%s\\n' user_allow_other >> /etc/fuse.conf)"}).
@@ -227,10 +228,10 @@ func (build *Builder) withEngineBinaries(ctx context.Context, ctr *dagger.Contai
 	helpers := build.binDir(ctx, eg, []binAndPath{
 		{path: "/usr/bin/dial-stdio", file: build.dialstdioBinary()},
 		{path: "/opt/cni/bin/dnsname", file: build.dnsnameBinary()},
-		{path: daggerInitPath, file: build.daggerInit()},
+		{path: settings.DaggerInitPath, file: build.daggerInit()},
 	}).WithSymlink("/usr/bin/dial-stdio", "/usr/bin/buildctl")
 	initSession := build.binDir(ctx, eg, []binAndPath{
-		{path: daggerInitSessionPath, file: build.binary("./cmd/init-session")},
+		{path: settings.DaggerInitSessionPath, file: build.binary("./cmd/init-session")},
 	})
 	engine := build.engineBinary()
 	eg.Go(func() error {
@@ -239,7 +240,7 @@ func (build *Builder) withEngineBinaries(ctx context.Context, ctr *dagger.Contai
 	ctr = ctr.
 		WithDirectory("/", helpers).
 		WithDirectory("/", initSession).
-		WithFile(engineServerPath, engine)
+		WithFile(settings.EngineServerPath, engine)
 	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
@@ -310,7 +311,7 @@ func (build *Builder) binary(pkg string) *dagger.File {
 // platform with vcs, the -X definitions of VCS info (vcsValues), stamped in.
 func (build *Builder) buildBinary(pkg string, vcs []string) *dagger.File {
 	opts := golang.GoOpts{
-		Version: golangVersion,
+		Version: settings.GolangVersion,
 		BuildFlags: []string{
 			// The engine uses the dockerfile2llb code from buildkit, which makes use of tags
 			// for enabling features at compile time:
@@ -332,7 +333,7 @@ func (build *Builder) buildBinary(pkg string, vcs []string) *dagger.File {
 // test run builds, which include dir: they share one plan of what they
 // compile, and no package outside run is compiled for it.
 func (build *Builder) testBinary(dir string, run []string, race bool) *dagger.File {
-	opts := golang.GoOpts{Version: golangVersion}
+	opts := golang.GoOpts{Version: settings.GolangVersion}
 	if values := build.vcsValues(); len(values) > 0 {
 		opts.BuildFlags = []string{ldflags(nil, values)}
 	}
@@ -348,7 +349,7 @@ func (build *Builder) testBinary(dir string, run []string, race bool) *dagger.Fi
 // without a build.
 func (build *Builder) tests(ctx context.Context) (map[string][]string, error) {
 	ws := build.source.AsWorkspace()
-	pkgs, err := golang.New(golang.GoOpts{Version: golangVersion}).
+	pkgs, err := golang.New(golang.GoOpts{Version: settings.GolangVersion}).
 		Module(ws, ".").
 		Packages(ws).
 		List(ctx)
@@ -396,12 +397,12 @@ func (build *Builder) otelgotest(ctx context.Context) (*dagger.File, error) {
 	// The module's source as the Go module proxy serves it for that version,
 	// the same files go install would build.
 	src := core.NewContainer().
-		From(alpineImage).
+		From(settings.alpineImage()).
 		WithMountedFile("/src.zip", core.HTTP("https://proxy.golang.org/"+otelGo+"/@v/"+version+".zip")).
 		WithExec([]string{"unzip", "-q", "/src.zip", "-d", "/out"}).
 		Directory("/out/" + otelGo + "@" + version)
 	return goBinary(src, "cmd/otelgotest", build.platformSpec, golang.GoOpts{
-		Version:    golangVersion,
+		Version:    settings.GolangVersion,
 		BuildFlags: []string{"-ldflags=-s -w"},
 	}), nil
 }
@@ -425,7 +426,7 @@ func (build *Builder) vcsValues() []string {
 func (build *Builder) withRace(opts golang.GoOpts) golang.GoOpts {
 	opts.Base = wolfi.New().
 		Container(wolfi.WolfiContainerOpts{
-			Packages: []string{"go-" + golangVersion, "build-base"},
+			Packages: []string{"go-" + settings.GolangVersion, "build-base"},
 			Arch:     build.platformSpec.Architecture,
 		}).
 		WithEnvVariable("CGO_ENABLED", "1")
@@ -472,7 +473,7 @@ func (build *Builder) gitRemoteEntireBin() *dagger.File {
 		checksum,
 	)
 	return core.NewContainer().
-		From(alpineImage).
+		From(settings.alpineImage()).
 		WithMountedFile("/entire.tar.gz", archive).
 		WithExec([]string{"tar", "xzf", "/entire.tar.gz", "-C", "/", "git-remote-entire"}).
 		File("/git-remote-entire")
@@ -535,7 +536,7 @@ func (build *Builder) cniPlugins() []cniPlugin {
 		bins = append(bins, cniPlugin{
 			name: path.Base(pluginPath),
 			file: goBinary(src, pluginPath, build.platformSpec, golang.GoOpts{
-				Version:    golangVersion,
+				Version:    settings.GolangVersion,
 				BuildFlags: []string{"-ldflags=-s -w"},
 			}),
 		})
@@ -562,7 +563,7 @@ func (build *Builder) tini() *dagger.File {
 // an engine that has the file doesn't contact the server at all.
 func releaseFile(url, checksum string) *dagger.File {
 	return core.NewContainer().
-		From(alpineImage).
+		From(settings.alpineImage()).
 		WithExec([]string{"sh", "-ec", `
 wget -q -O /download "$1"
 echo "${2#sha256:}  /download" | sha256sum -c -
@@ -573,7 +574,7 @@ echo "${2#sha256:}  /download" | sha256sum -c -
 // releaseSource is the source tree in a release tarball from releaseFile.
 func releaseSource(url, checksum string) *dagger.Directory {
 	return core.NewContainer().
-		From(alpineImage).
+		From(settings.alpineImage()).
 		WithMountedFile("/src.tar", releaseFile(url, checksum)).
 		WithExec([]string{"sh", "-ec", `mkdir /src; tar xf /src.tar --strip-components=1 -C /src`}).
 		Directory("/src")

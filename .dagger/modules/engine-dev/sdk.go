@@ -28,20 +28,10 @@ type clientPayload struct {
 	// Name names the client payload: go, python or typescript.
 	Name string
 	// EnvNames are the image's variables that give the digest: the one the
-	// engine reads, then the one no engine reads yet.
+	// engine reads, then the one no engine reads yet (build-settings.toml).
 	EnvNames []string
 	Dir      *dagger.Directory
 }
-
-// The image's variables that give a client payload's digest, which no engine
-// reads yet: the engine reads the DAGGER_*_SDK_DIGEST ones. An engine can
-// read these only from an image that has them, so the image must have them
-// before the engine changes, and the others can go only after it.
-const (
-	goClientPayloadDigestEnvName         = "DAGGER_GO_CLIENT_PAYLOAD_DIGEST"
-	pythonClientPayloadDigestEnvName     = "DAGGER_PYTHON_CLIENT_PAYLOAD_DIGEST"
-	typescriptClientPayloadDigestEnvName = "DAGGER_TYPESCRIPT_CLIENT_PAYLOAD_DIGEST"
-)
 
 // clientPayloads are the client payloads, for the image of build's platform.
 func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, error) {
@@ -52,17 +42,17 @@ func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, erro
 	return []clientPayload{
 		{
 			Name:     "go",
-			EnvNames: []string{distconsts.GoSDKDigestEnvName, goClientPayloadDigestEnvName},
+			EnvNames: []string{settings.GoSDKDigestEnvName, settings.GoClientPayloadDigestEnvName},
 			Dir:      goPayload,
 		},
 		{
 			Name:     "python",
-			EnvNames: []string{distconsts.PythonSDKDigestEnvName, pythonClientPayloadDigestEnvName},
+			EnvNames: []string{settings.PythonSDKDigestEnvName, settings.PythonClientPayloadDigestEnvName},
 			Dir:      build.pythonClientPayload(),
 		},
 		{
 			Name:     "typescript",
-			EnvNames: []string{distconsts.TypescriptSDKDigestEnvName, typescriptClientPayloadDigestEnvName},
+			EnvNames: []string{settings.TypescriptSDKDigestEnvName, settings.TypescriptClientPayloadDigestEnvName},
 			Dir:      build.typescriptClientPayload(),
 		},
 	}, nil
@@ -236,7 +226,7 @@ func (build *Builder) exportDriver() *dagger.File {
 		"https://github.com/dagger/golangci-lint/archive/"+golangciLintCommit+".tar.gz",
 		golangciLintChecksum,
 	).Directory("helpers/export-driver"), ".", build.platformSpec, golang.GoOpts{
-		Version: golangVersion,
+		Version: settings.GolangVersion,
 	})
 }
 
@@ -250,7 +240,7 @@ func (build *Builder) goClientPayload(ctx context.Context) (*dagger.Directory, e
 	if err != nil {
 		return nil, err
 	}
-	modCache := build.withRerun(core.NewContainer().From(golangImage)).
+	modCache := build.withRerun(core.NewContainer().From(settings.golangImage())).
 		// pre-cache what module codegen downloads for a generated module (see
 		// goModuleSeed): the pinned client library version, everything
 		// `go mod tidy` needs, and the version info `go get` reads
@@ -267,7 +257,7 @@ func (build *Builder) goClientPayload(ctx context.Context) (*dagger.Directory, e
 	// Installed here, for the image's platform, so no engine installs them:
 	// the engine copies in what the install added.
 	toolchain := build.withRerun(core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).From(distconsts.GoSDKGolangImage))
-	withGitAndSSH := toolchain.WithExec(append([]string{"apk", "add"}, distconsts.GoSDKBasePackages...))
+	withGitAndSSH := toolchain.WithExec(append([]string{"apk", "add"}, settings.GoClientPayloadBasePackages...))
 
 	return core.NewDirectory().
 		// apk's log records when the install ran, so it would make these
@@ -300,7 +290,7 @@ func (build *Builder) goImageEntriesSeed(ctx context.Context) (*dagger.Directory
 		return nil, err
 	}
 	stdList, err := core.NewContainer().
-		From(golangImage).
+		From(settings.golangImage()).
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "list", "-e", "-f", "{{if and (not .Incomplete) (ne .Name \"main\") (not .Error)}}{{.ImportPath}}{{end}}", "std"}).
 		Stdout(ctx)
@@ -328,7 +318,7 @@ func (build *Builder) goImageEntriesSeed(ctx context.Context) (*dagger.Directory
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(golangImage).
+		From(settings.golangImage()).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithDirectory("/seed", seedMod.WithNewFile("main.go", mainGo.String())).
 		WithWorkdir("/seed").
@@ -403,7 +393,7 @@ func (build *Builder) goSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.D
 	if err := seedMod.AddModuleStmt("seed"); err != nil {
 		return nil, err
 	}
-	if err := seedMod.AddGoStmt(distconsts.GolangVersion); err != nil {
+	if err := seedMod.AddGoStmt(settings.GolangVersion); err != nil {
 		return nil, err
 	}
 	for _, req := range sdkMod.Require {
@@ -420,7 +410,7 @@ func (build *Builder) goSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.D
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(golangImage).
+		From(settings.golangImage()).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithNewFile("/seed/go.mod", string(goMod)).
 		WithNewFile("/seed/main.go", mainGo.String()).

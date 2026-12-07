@@ -10,7 +10,6 @@ import (
 	"dagger/engine-dev/internal/dagger"
 
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/engine/distconsts"
 )
 
 // Load the engine container into a Docker engine
@@ -149,7 +148,7 @@ func (e LoadedEngine) Start(
 	}
 
 	args = append(args, []string{
-		"-v", name + ":" + distconsts.EngineDefaultStateDir,
+		"-v", name + ":" + settings.EngineDefaultStateDir,
 		"--name", name,
 		"--privileged",
 	}...)

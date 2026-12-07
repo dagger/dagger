@@ -1,22 +1,8 @@
 package main
 
-import "github.com/dagger/dagger/engine/distconsts"
-
+// The versions and checksums of what the build downloads. The build's
+// settings, which hold no digest, are in build-settings.toml (settings).
 const (
-	engineServerPath      = "/usr/local/bin/dagger-engine"
-	daggerInitPath        = distconsts.DaggerInitPath
-	daggerInitSessionPath = distconsts.DaggerInitSessionPath
-	daggerCLIPath         = distconsts.DaggerCLIPath
-	tiniPath              = distconsts.TiniPath
-	gitRemoteEntirePath   = "/usr/local/bin/git-remote-entire"
-)
-
-const (
-	golangVersion = distconsts.GolangVersion
-	golangImage   = distconsts.GolangImage
-
-	alpineImage = distconsts.AlpineImage
-
 	cniVersion    = "v1.9.0"
 	cniChecksum   = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
 	sshfsVersion  = "3.7.6"
