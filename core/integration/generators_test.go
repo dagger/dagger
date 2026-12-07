@@ -1259,7 +1259,7 @@ module = "bad"
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, listedItemPaths(ctx, t, workspace.Directory("/work").AsWorkspace(), out), "bad/generate")
+	require.Contains(t, strings.Fields(out), "dag+generator://bad/generate?module=bad")
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {

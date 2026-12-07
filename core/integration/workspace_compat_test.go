@@ -950,7 +950,7 @@ func (WorkspaceCompatSuite) TestCompatUpSkipsAndPortMappingsBeforeMigration(ctx 
   ]
 }`)
 
-	listOut, err := ctr.With(compatDaggerExec("start", "-l", "-f=link")).CombinedOutput(ctx)
+	listOut, err := ctr.With(compatDaggerExec("start", "-l", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "dag+service://", strings.TrimSpace(listOut))
 
