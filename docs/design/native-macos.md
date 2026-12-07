@@ -249,7 +249,7 @@ The local provider uses public upstream macOS images. Dagger maintains a small m
 
 Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and VM preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Apply the placement rules in section 5 when a command needs a VM.
 
-During preparation, give each VM its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. Enable Apple Screen Sharing with registered-user authentication. Keep the generated password in the allocation's private directory on the CLI host until the allocation is removed.
+During preparation, give each VM its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. A desktop request enables Apple Screen Sharing with registered-user authentication inside its private VM. A terminal can start headless. Keep the generated password in the allocation's private directory on the VM host until the allocation is removed.
 
 On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed VM or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
 

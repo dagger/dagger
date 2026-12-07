@@ -90,6 +90,7 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	}
 	nested := req.NestedSessionToken != ""
 	if nested {
+		terminalProvisioningStage(ctx, "Preparing the nested Dagger session")
 		relay, err := g.startServiceRelay(ctx, nil, false, true)
 		if err != nil {
 			return err
