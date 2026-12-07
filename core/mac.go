@@ -188,27 +188,29 @@ func (*MacTenant) TypeDescription() string {
 }
 
 type MacActionSpec struct {
-	NestedSession  bool `json:",omitempty"`
-	Action         macexec.Action
-	Environment    string
-	State          string             `json:",omitempty"`
-	CopyReplay     []macCopyReplayKey `json:",omitempty"`
-	Workspace      string
-	Persist        bool
-	PrivateMachine bool `json:",omitempty"`
+	NestedSession      bool `json:",omitempty"`
+	Action             macexec.Action
+	Environment        string
+	State              string             `json:",omitempty"`
+	CopyReplay         []macCopyReplayKey `json:",omitempty"`
+	Workspace          string
+	Persist            bool
+	PrivateMachine     bool `json:",omitempty"`
+	AllowSharedMachine bool `json:",omitempty"`
 }
 
 type MacWorkspaceSpec struct {
-	NestedSession  bool     `json:",omitempty"`
-	ServiceAliases []string `json:",omitempty"`
-	Action         macexec.Action
-	Exclusive      bool
-	Affinity       string
-	Nonce          string
-	SecretNames    []string
-	PrivateMachine bool `json:",omitempty"`
-	CaptureMachine bool `json:",omitempty"`
-	AsRoot         bool `json:",omitempty"`
+	NestedSession      bool     `json:",omitempty"`
+	ServiceAliases     []string `json:",omitempty"`
+	Action             macexec.Action
+	Exclusive          bool
+	Affinity           string
+	Nonce              string
+	SecretNames        []string
+	PrivateMachine     bool `json:",omitempty"`
+	CaptureMachine     bool `json:",omitempty"`
+	AsRoot             bool `json:",omitempty"`
+	AllowSharedMachine bool `json:",omitempty"`
 }
 
 // MacWorkspaceLazy represents either one client-bound action or the overlay
@@ -316,7 +318,7 @@ func (lazy *MacWorkspaceLazy) runResolvedAction(ctx context.Context, dir *Direct
 			if err := observeResolvedMacBase(ctx, machine, *state); err != nil {
 				return err
 			}
-			return dir.cachedMacAction(ctx, lazy.Parent, action, state, false)
+			return dir.cachedMacAction(ctx, lazy.Parent, state, MacActionSpec{Action: action})
 		}
 	}
 
@@ -400,10 +402,13 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 		lease.CaptureMachine || lease.Root || lease.PrivateMachine != spec.PrivateMachine || spec.NestedSession && !spec.PrivateMachine {
 		return request, spec, errors.New("cached Mac action requires a matching shareable lease")
 	}
+	if spec.AllowSharedMachine && (!lease.PrivateMachine || lease.State != "" || len(lease.Replay) != 0 || !mac.ValidContainerRoot(spec.Action.Root)) {
+		return request, spec, errors.New("cached Mac action requires a base VM for shared placement")
+	}
 	return request, spec, nil
 }
 
-func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], action macexec.Action, state *resolvedMacState, nestedSession bool) error {
+func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], state *resolvedMacState, spec MacActionSpec) error {
 	replay, err := macCopyReplayKeys(state.lease.Replay)
 	if err != nil {
 		return err
@@ -413,14 +418,17 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 		return err
 	}
 	defer packed.Close()
-	result, err := selectMacAction(ctx, input, packed, state, MacActionSpec{
-		Action: action, Environment: state.environment.Id, State: state.lease.State, NestedSession: nestedSession,
-		CopyReplay: replay, Workspace: packed.Digest, Persist: state.environment.Revision != "", PrivateMachine: state.lease.PrivateMachine,
-	})
+	spec.Environment = state.environment.Id
+	spec.State = state.lease.State
+	spec.CopyReplay = replay
+	spec.Workspace = packed.Digest
+	spec.Persist = state.environment.Revision != ""
+	spec.PrivateMachine = state.lease.PrivateMachine
+	result, err := selectMacAction(ctx, input, packed, state, spec)
 	if err != nil {
 		return err
 	}
-	if nestedSession {
+	if spec.NestedSession {
 		private, err := macInputIsPrivate(ctx, result)
 		if err != nil {
 			return err
@@ -481,6 +489,9 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 		defer nested.close()
 		lease.NestedSessionToken = nested.token
 		lease.NestedSessionClientId = nested.clientID
+	}
+	if spec.AllowSharedMachine {
+		ctx = macexec.WithSharedContainer(ctx)
 	}
 	dir := NewMacDirectory(request.workspace, nil)
 	actionErr := dir.runPackedMacAction(ctx, request.packed, request.state.client, &lease, spec.Action)

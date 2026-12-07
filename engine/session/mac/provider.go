@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,7 @@ type machine struct {
 	MemoryMiB                                                         uint64 `toml:"-" json:",omitempty"`
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
-	managedDefault, privateAction                                     bool
+	managedDefault, privateAction, sharedContainer                    bool
 }
 
 type Provider struct {
@@ -85,6 +86,7 @@ type Provider struct {
 	connections        map[string]leaseSocket
 	affinities         map[string]*guestAffinity
 	sharedPins         map[string]*sharedMacPoolRef
+	sharedRoots        sync.Map
 	sharedReaper       bool
 	cua                cuaMachines
 }
@@ -711,7 +713,26 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	var g *guest
 	var releaseGuest func() error
 	var released bool
-	if m, ok := p.sharedMachine(ctx, r); ok {
+	m, useShared := p.sharedMachine(ctx, r)
+	workspaceRoot := sharedContainerRequestRoot(ctx)
+	var workspaceBusy bool
+	if useShared && m.sharedContainer {
+		key := r.Environment + "\x00" + workspaceRoot
+		_, workspaceBusy = p.sharedRoots.LoadOrStore(key, struct{}{})
+		if !workspaceBusy {
+			defer p.sharedRoots.Delete(key)
+		}
+	}
+	switch {
+	case useShared && workspaceBusy:
+		// Identical roots cannot coexist in one VM. Keep the same isolated
+		// execution policy for this command on a disposable VM.
+		g, err = p.cua.boot(ctx, m)
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, g.release(ctx)) }()
+	case useShared:
 		var ref *sharedMacPoolRef
 		switch m.Provider {
 		case "lume":
@@ -729,10 +750,7 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			cleanup := g.release(ctx)
 			rerr = errors.Join(rerr, cleanup, ref.release(ctx, rerr == nil && cleanup == nil && ctx.Err() == nil))
 		}()
-		if err := stream.SetHeader(metadata.Pairs(SharedLeaseHeader, "1")); err != nil {
-			return err
-		}
-	} else {
+	default:
 		if r.PrivateMachine || r.CaptureMachine || r.Root {
 			g, err = p.allocateMachine(ctx, r.Environment, r.State, r.Replay, true, true)
 			releaseGuest = func() error { return g.release(ctx) }
@@ -748,11 +766,23 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			}
 		}()
 	}
+	if useShared {
+		header := metadata.Pairs(SharedLeaseHeader, "1")
+		if m.sharedContainer {
+			if err := g.prepareSharedContainer(ctx, workspaceRoot); err != nil {
+				return err
+			}
+			header.Set(SharedContainerHeader, "1")
+		}
+		if err := stream.SetHeader(header); err != nil {
+			return err
+		}
+	}
 	state := r.State
 	if state == "" {
 		state = r.Environment
 	}
-	if g.config.usesScopedCuaRoot() {
+	if g.config.usesScopedCuaRoot() && !g.config.sharedContainer {
 		if err := g.configureActionRoot(ctx, r.Root); err != nil {
 			return err
 		}
@@ -841,15 +871,31 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 }
 
 func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine, bool) {
-	if r.Exclusive || r.PrivateMachine || r.CaptureMachine || r.Root || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
+	if r.Exclusive || r.CaptureMachine || r.Root || r.Affinity != "" || len(r.Secrets) != 0 || len(r.Replay) != 0 {
 		return machine{}, false
 	}
-	values := metadata.ValueFromIncomingContext(ctx, SafeReuseHeader)
-	if len(values) != 1 || values[0] != "1" {
+	if !slices.Equal(metadata.ValueFromIncomingContext(ctx, SafeReuseHeader), []string{"1"}) {
 		return machine{}, false
 	}
 	m, _, err := p.lookup(r.Environment, r.State)
+	if r.PrivateMachine {
+		if err != nil || m.Provider != "cua" || r.State != "" ||
+			sharedContainerRequestRoot(ctx) == "" ||
+			len(metadata.ValueFromIncomingContext(ctx, DebugWorkspaceHeader)) != 0 {
+			return machine{}, false
+		}
+		m.privateAction, m.sharedContainer = true, true
+		return m, true
+	}
 	return m, err == nil && (m.Provider == "lume" || m.Provider == "cua" && !m.AllowRoot)
+}
+
+func sharedContainerRequestRoot(ctx context.Context) string {
+	roots := metadata.ValueFromIncomingContext(ctx, SharedContainerHeader)
+	if len(roots) != 1 || !ValidContainerRoot(roots[0]) {
+		return ""
+	}
+	return roots[0]
 }
 
 func (p *Provider) Connect(stream Machines_ConnectServer) error {
@@ -892,6 +938,7 @@ type guest struct {
 	lumeAllocation           *lumeAllocation
 	cuaAllocation            *cuaAllocation
 	cuaSSH                   *cuaSSHProxy
+	sharedContainer          *sharedContainerUser
 	id, endpoint, vm, socket string
 	dir, localDir            string
 	tunnel                   *exec.Cmd
@@ -954,13 +1001,17 @@ func (g *guest) sshOptions() ([]string, error) {
 	return opts, nil
 }
 func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
+	return g.runAt(ctx, g.endpoint, cmd, stdin)
+}
+
+func (g *guest) runAt(ctx context.Context, endpoint, cmd string, stdin io.Reader) (string, error) {
 	// Client locales such as C.UTF-8 need not exist on macOS. Set the locale
 	// before running guest tools, including the worker integrity checks.
 	opts, err := g.sshOptions()
 	if err != nil {
 		return "", err
 	}
-	return run(ctx, stdin, g.sshProgram(), append(opts, "--", g.endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
+	return run(ctx, stdin, g.sshProgram(), append(opts, "--", endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
 }
 
 func (g *guest) sshProgram() string {
@@ -1079,7 +1130,14 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 	defer endSpan(span, &rerr)
 	// Secrets travel over SSH stdin, outside the REAPI command and CAS.
 	var script strings.Builder
-	script.WriteString("set -eu\numask 077\nmkdir " + quote(g.dir) + "\ncd " + quote(g.dir) + "\n" + installWorker + "\n")
+	script.WriteString("set -eu\numask 077\n")
+	worker := startWorker
+	if g.sharedContainer != nil {
+		script.WriteString("cd " + quote(g.dir) + "\nexport TMPDIR=" + quote(g.dir+"/tmp") + "\n")
+		worker = strings.ReplaceAll(worker, "$HOME/Library/Caches/dagger/mac-worker-v1", sharedContainerWorkerDir)
+	} else {
+		script.WriteString("mkdir " + quote(g.dir) + "\ncd " + quote(g.dir) + "\n" + installWorker + "\n")
+	}
 	script.WriteString("cat > cluster.libsonnet <<'DAGGER_CLUSTER'\n" + cluster + "\nDAGGER_CLUSTER\n")
 	for name, val := range secrets {
 		script.WriteString("printf '%s\\n' " + quote("export "+name+"="+quote(val)) + " >> secrets\n")
@@ -1087,7 +1145,7 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 	if g.config.CASSizeMiB != 0 {
 		fmt.Fprintf(&script, "export DAGGER_MAC_CAS_MIB=%d\n", g.config.CASSizeMiB)
 	}
-	script.WriteString("export MAC_STATE=" + quote(state) + "\n" + startWorker)
+	script.WriteString("export MAC_STATE=" + quote(state) + "\n" + worker)
 	if _, err := g.runOnLease(ctx, "/bin/sh -s", strings.NewReader(script.String())); err != nil {
 		return fmt.Errorf("start Mac worker: %w", err)
 	}
@@ -1164,7 +1222,13 @@ func (g *guest) release(ctx context.Context) (rerr error) {
 	if g.localDir != "" {
 		err = os.RemoveAll(g.localDir)
 	}
+	if g.sharedContainer != nil {
+		err = errors.Join(err, g.cleanupSharedContainer(ctx))
+	}
 	if g.parent != nil {
+		if g.sharedContainer != nil {
+			return err
+		}
 		return errors.Join(err, g.cleanupOperation(ctx))
 	}
 	if g.cuaAllocation != nil {

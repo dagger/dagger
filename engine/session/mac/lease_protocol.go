@@ -6,6 +6,10 @@ const (
 	SafeReuseHeader = "dagger-mac-safe-reuse"
 	// SharedLeaseHeader identifies an allocation that uses that protocol.
 	SharedLeaseHeader = "dagger-mac-shared-lease"
+	// SharedContainerHeader negotiates a shared VM with a separate guest user
+	// and workspace for each public container command. The engine sends the
+	// workspace root and the provider acknowledges it with "1".
+	SharedContainerHeader = "dagger-mac-shared-container"
 	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
 	CaptureMachineHeader = "dagger-mac-capture-machine"
 	// RootLeaseHeader confirms that the allocated guest allows noninteractive sudo.
@@ -17,7 +21,7 @@ const (
 	DebugWorkspaceHeader = "dagger-mac-debug-workspace"
 	// DebugLeaseHeader selects the live failed lease on the terminal RPC.
 	DebugLeaseHeader = "dagger-mac-debug-lease"
-	// LiveOutputHeader confirms that a private worker can stream command logs.
+	// LiveOutputHeader confirms that a per-lease worker can stream command logs.
 	LiveOutputHeader = "dagger-mac-live-output"
 	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
 	OutputChannelHeader = "dagger-mac-output-channel"

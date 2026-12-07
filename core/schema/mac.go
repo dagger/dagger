@@ -85,7 +85,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("noCache").Doc("Run even if Dagger has a cached result for these inputs."),
 				dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
 				dagql.Arg("asRoot").Doc("Run as root inside the guest. Requires a provider that permits root. The discard flags still apply."),
-				dagql.Arg("discardMachineChanges").Doc("Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables."),
+				dagql.Arg("discardMachineChanges").Doc("Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables."),
 				dagql.Arg("discardContainerChanges").Doc("Keep the input workspace files. Command output and the machine capture setting still apply."),
 				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
 			),

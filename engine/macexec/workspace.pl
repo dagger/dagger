@@ -44,6 +44,15 @@ sub exec_command {
 
 sub shared_group_is_live {
     my ($leader) = @_;
+    # Darwin's ps is setuid and cannot run inside a sandbox. pgrep excludes
+    # zombies, including the supervisor we hold until its children are gone.
+    if ($^O eq 'darwin') {
+        open my $processes, "-|", "/usr/bin/pgrep", "-g", "$leader"
+            or die "List Mac action processes: $!\n";
+        my @members = <$processes>;
+        close $processes or $? == (1 << 8) or die "List Mac action processes: $?\n";
+        return scalar @members;
+    }
     open my $processes, "-|", "/bin/ps", "-axo", "pgid=,stat="
         or die "List Mac action processes: $!\n";
     my $live = 0;

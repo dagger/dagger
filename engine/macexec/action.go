@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -137,6 +138,14 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 	return err
 }
 
+type sharedContainerKey struct{}
+
+// WithSharedContainer allows a provider to put this command on a shared VM
+// with its own guest user and workspace.
+func WithSharedContainer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sharedContainerKey{}, true)
+}
+
 // RunWithState captures the provider state only after the worker outputs have been validated.
 func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest, action Action, src *WorkspaceInput, dest string) (_ *mac.State, rerr error) {
 	if err := action.Validate(); err != nil {
@@ -159,8 +168,15 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		}
 	}
 	wantsShell := shell != nil && shellUnavailable == nil
+	optIn, _ := ctx.Value(sharedContainerKey{}).(bool)
+	canShare := optIn && shell == nil && lease.GetPrivateMachine() && !lease.GetRoot() &&
+		!lease.GetCaptureMachine() && !lease.GetExclusive() && lease.GetState() == "" && lease.GetAffinity() == "" &&
+		len(lease.GetReplay()) == 0 && len(lease.GetSecrets()) == 0 && mac.ValidContainerRoot(action.Root)
 	if wantsShell {
 		ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugWorkspaceHeader, action.Root)
+	}
+	if canShare {
+		ctx = metadata.AppendToOutgoingContext(ctx, mac.SharedContainerHeader, action.Root)
 	}
 	stream, ready, err := acquireLease(ctx, client, lease)
 	if err != nil {
@@ -171,7 +187,8 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		return nil, fmt.Errorf("read Mac lease headers: %w", err)
 	}
 	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
-	if lease.GetPrivateMachine() && !slices.Contains(header.Get(mac.PrivateMachineHeader), "1") {
+	isolated := canShare && shared && slices.Equal(header.Get(mac.SharedContainerHeader), []string{"1"})
+	if lease.GetPrivateMachine() && !isolated && !slices.Contains(header.Get(mac.PrivateMachineHeader), "1") {
 		return nil, errors.New("the Mac provider does not support private machine leases")
 	}
 	if lease.GetCaptureMachine() && !slices.Contains(header.Get(mac.CaptureMachineHeader), "1") {
@@ -246,6 +263,8 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	mode := actionBatch
 	switch {
+	case isolated:
+		mode = actionShared
 	case lease.GetPrivateMachine():
 		mode = actionPrivate
 	case shared:
@@ -264,7 +283,14 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
 		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput); err != nil {
+	sharedLeaseID := ""
+	if isolated {
+		sharedLeaseID = ready.GetId()
+		if sharedLeaseID == "" {
+			return nil, errors.New("the Mac provider returned no shared lease ID")
+		}
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -369,10 +395,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{})
+	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "")
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID string) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Mac action")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -408,6 +434,18 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
 	}
 	args = append(args, a.Args...)
+	if sharedLeaseID != "" {
+		args, err = sharedWorkspaceCommand(a.Root, sharedLeaseID, args)
+		if err != nil {
+			return err
+		}
+		if _, set := a.Env["HOME"]; !set {
+			env := make(map[string]string, len(a.Env)+1)
+			maps.Copy(env, a.Env)
+			env["HOME"] = "/private/tmp/dagger-mac-" + sharedLeaseID + "/home"
+			a.Env = env
+		}
+	}
 	var outputs []string
 	if a.FullWorkspace || len(a.Outputs) > 0 {
 		outputs = []string{outputArchive}

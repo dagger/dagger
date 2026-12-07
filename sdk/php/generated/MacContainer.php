@@ -9,7 +9,9 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs. Commands can access other guest files with their macOS user's permissions.
+ * An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
+ *
+ * Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
  *
  * A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
  */

@@ -14627,7 +14627,7 @@ pub struct MacContainerWithExecOpts {
     /// Keep the input workspace files. Command output and the machine capture setting still apply.
     #[builder(setter(into, strip_option), default)]
     pub discard_container_changes: Option<bool>,
-    /// Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
+    /// Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
     #[builder(setter(into, strip_option), default)]
     pub discard_machine_changes: Option<bool>,
     /// Run even if Dagger has a cached result for these inputs.

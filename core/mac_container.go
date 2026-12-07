@@ -41,14 +41,16 @@ func (*MacContainer) Type() *ast.Type {
 }
 
 func (*MacContainer) TypeDescription() string {
-	return `An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs. Commands can access other guest files with their macOS user's permissions.
+	return `An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
+
+Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
 
 A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.`
 }
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
-	// Equal selectors can share action results across sessions. The root is
-	// used inside disposable guests, so equal selectors need no live allocator.
+	// Equal selectors can share action results across sessions. The logical
+	// root also classifies absolute paths in recipes before a guest exists.
 	requirements := machine.Self().Requirements
 	encoded, _ := json.Marshal([]string{
 		requirements.GetArch(), requirements.GetFlavor(), requirements.GetMacosVersion(), requirements.GetXcodeVersion(),
@@ -145,6 +147,10 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 }
 
 func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) (*MacContainer, error) {
+	return macContainerExec(ctx, c, a, true)
+}
+
+func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs, allowSharedMachine bool) (*MacContainer, error) {
 	if len(c.ServiceEndpoints) > 0 && len(c.Services) == 0 {
 		return nil, errors.New("Mac service endpoint variables require a service binding")
 	}
@@ -163,6 +169,7 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
 		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot, NestedSession: !a.DisableDaggerInDagger,
 	}
+	spec.AllowSharedMachine = allowSharedMachine && spec.canShareMacContainerMachine(c.Machine.Self(), c.SystemState.Self() != nil)
 	for _, binding := range c.Services {
 		// The spec keeps the caller aliases aligned with the service IDs. The
 		// loader derives the canonical name from each service, including when
@@ -179,6 +186,22 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	payload, err := json.Marshal(spec)
 	if err != nil {
 		return nil, err
+	}
+	if spec.AllowSharedMachine && c.LastAction.Self() == nil {
+		// Give independent first actions distinct roots. Keep the same root
+		// in descendants because workspace files can record absolute paths.
+		workspace, err := c.Workspace.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rootKey := sha256.New()
+		_, _ = io.WriteString(rootKey, string(workspace))
+		_, _ = rootKey.Write(payload)
+		spec.Action.Root = fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", rootKey.Sum(nil)[:16])
+		payload, err = json.Marshal(spec)
+		if err != nil {
+			return nil, err
+		}
 	}
 	machineID, err := c.Machine.ID()
 	if err != nil {
@@ -217,6 +240,7 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	cp := *c
+	cp.Root = spec.Action.Root
 	if err := srv.Select(ctx, c.Workspace, &cp.LastAction, dagql.Selector{Field: "__macContainerAction", Args: args}); err != nil {
 		return nil, err
 	}
@@ -234,6 +258,11 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		cp.SystemState = cp.LastAction
 	}
 	return &cp, nil
+}
+
+func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac, hasCapturedState bool) bool {
+	return !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
+		!hasCapturedState && !machine.HasSystemChanges() && !path.IsAbs(spec.Action.Workdir)
 }
 
 type macContainerActionArgs struct {
@@ -259,6 +288,9 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	machine, err := a.Machine.Load(ctx, srv)
 	if err != nil {
 		return res, err
+	}
+	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self(), a.SystemState.Valid) {
+		return res, errors.New("invalid shared Mac container action")
 	}
 	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Parent: parent, Machine: machine, Spec: spec}
 	if a.SystemState.Valid {
@@ -394,9 +426,9 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 	if err := srv.Select(ctx, srv.Root(), &branch.Workspace, dagql.Selector{Field: "directory"}); err != nil {
 		return out, err
 	}
-	result, err := MacContainerExec(ctx, &branch, MacContainerExecArgs{
+	result, err := macContainerExec(ctx, &branch, MacContainerExecArgs{
 		Args: []string{"/bin/cp", "-pRH", name, "result"}, DiscardMachineChanges: true, NoCache: true,
-	})
+	}, false)
 	if err != nil {
 		return out, err
 	}
@@ -424,6 +456,8 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 		return err
 	}
 	lease := state.lease
+	// Ask for a disposable VM by default. The execution protocol can accept
+	// a shared VM only if both the engine and the provider approve it.
 	lease.PrivateMachine = true
 	lease.CaptureMachine = lazy.Spec.CaptureMachine
 	lease.Root = lazy.Spec.AsRoot
@@ -439,7 +473,9 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 			if err := observeMacBase(ctx, &requirements, state.environment.GetId()); err != nil {
 				return err
 			}
-			return dir.cachedMacAction(ctx, lazy.Parent, lazy.Spec.Action, &state, lazy.Spec.NestedSession)
+			return dir.cachedMacAction(ctx, lazy.Parent, &state, MacActionSpec{
+				Action: lazy.Spec.Action, NestedSession: lazy.Spec.NestedSession, AllowSharedMachine: lazy.Spec.AllowSharedMachine,
+			})
 		}
 	}
 	if err := ObservePrivateMac(ctx); err != nil {
@@ -465,6 +501,9 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 		defer nested.close()
 		lease.NestedSessionToken = nested.token
 		lease.NestedSessionClientId = nested.clientID
+	}
+	if lazy.Spec.AllowSharedMachine {
+		ctx = macexec.WithSharedContainer(ctx)
 	}
 	err = dir.runPackedMacActionWithRecipe(ctx, packed, state.client, lease, lazy.Spec.Action, machine)
 	return errors.Join(err, context.Cause(ctx))

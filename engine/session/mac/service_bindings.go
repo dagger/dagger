@@ -189,11 +189,11 @@ type serviceRelay struct {
 func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding, rootAuthorized, nested bool) (string, string, error) {
 	var args []string
 	password := ""
-	if len(bindings) > 0 {
+	if len(bindings) > 0 && operation != "listen" {
 		args = []string{"/usr/bin/sudo", "-n", "--"}
 		if !rootAuthorized && g.config.usesScopedCuaRoot() {
 			var err error
-			password, err = readBootstrapFile(g.cuaAllocation.keyDir, "password")
+			password, err = g.scopedCuaPassword()
 			if err != nil {
 				return "", "", err
 			}
@@ -218,7 +218,27 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	if len(bindings) == 0 && !nested {
 		return nil, nil
 	}
-	script, password, err := g.serviceRelayCommand("start", bindings, rootAuthorized, nested)
+	operation := "start"
+	var stopNames func() error
+	if len(bindings) > 0 {
+		stopNames = sync.OnceValue(func() error {
+			return g.updateServiceBindings(context.WithoutCancel(ctx), "remove", bindings, rootAuthorized)
+		})
+	}
+	if g.sharedContainer != nil {
+		operation = "listen"
+		if stopNames != nil {
+			defer func() {
+				if rerr != nil {
+					rerr = errors.Join(rerr, stopNames())
+				}
+			}()
+			if err := g.updateServiceBindings(ctx, "add", bindings, rootAuthorized); err != nil {
+				return nil, err
+			}
+		}
+	}
+	script, password, err := g.serviceRelayCommand(operation, bindings, rootAuthorized, nested)
 	if err != nil {
 		return nil, err
 	}
@@ -270,11 +290,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 		_ = relay.output.Close()
 		return nil, err
 	}
-	if len(bindings) > 0 {
-		relay.stopNames = func() error {
-			return g.removeServiceBindings(context.WithoutCancel(ctx), bindings, rootAuthorized)
-		}
-	}
+	relay.stopNames = stopNames
 	ready := make(chan struct{})
 	go relay.readEvents(&stderr, ready, nested, bindings)
 	defer func() {
@@ -403,15 +419,15 @@ func (r *serviceRelay) stop() error {
 	return r.stopErr
 }
 
-func (g *guest) removeServiceBindings(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) error {
-	script, password, err := g.serviceRelayCommand("remove", bindings, rootAuthorized, false)
+func (g *guest) updateServiceBindings(ctx context.Context, operation string, bindings []*ServiceBinding, rootAuthorized bool) error {
+	script, password, err := g.serviceRelayCommand(operation, bindings, rootAuthorized, false)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, err := g.runOnLease(ctx, script, strings.NewReader(password)); err != nil {
-		return fmt.Errorf("remove Mac service aliases: %w", err)
+	if _, err := g.runOnProviderLease(ctx, script, strings.NewReader(password)); err != nil {
+		return fmt.Errorf("%s Mac service aliases: %w", operation, err)
 	}
 	return nil
 }

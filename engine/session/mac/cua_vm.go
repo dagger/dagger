@@ -204,6 +204,11 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	if err := g.installCuaWorker(ctx, host); err != nil {
 		return nil, err
 	}
+	if m.sharedContainer {
+		if err := g.installSharedContainerWorker(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return g, nil
 }
 

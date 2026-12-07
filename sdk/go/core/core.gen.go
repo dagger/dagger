@@ -16445,7 +16445,9 @@ func (r *ListTypeDef) AsNode() Node {
 	}
 }
 
-// An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs. Commands can access other guest files with their macOS user's permissions.
+// An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
+//
+// Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
 //
 // A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
 type MacContainer struct {
@@ -16644,7 +16646,7 @@ type MacContainerWithExecOpts struct {
 	TimeoutSeconds int
 	// Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
 	AsRoot bool
-	// Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
+	// Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
 	DiscardMachineChanges bool
 	// Keep the input workspace files. Command output and the machine capture setting still apply.
 	DiscardContainerChanges bool

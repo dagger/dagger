@@ -89,7 +89,7 @@ return 1 if caller;
 
 my ($operation, $dir, @arguments) = @ARGV;
 die "invalid service relay directory\n" unless $dir =~ m{\A/private/tmp/dagger-mac-[A-Z2-7]+\z};
-die "invalid service relay operation\n" unless $operation eq 'start' || $operation eq 'remove';
+die "invalid service relay operation\n" unless $operation =~ /\A(?:start|listen|add|remove)\z/;
 my $nested = @arguments && $arguments[0] eq '--nested';
 shift @arguments if $nested;
 die "invalid service bindings\n" unless ($nested || @arguments) && @arguments <= 192 && @arguments % 3 == 0;
@@ -116,10 +116,10 @@ sub update_lease_hosts {
     my @info = stat($lock);
     die "invalid Mac service hosts lock\n" unless -d _ && $info[4] == 0 && !($info[2] & 022);
     flock($lock, LOCK_EX) or die "lock Mac service hosts: $!\n";
-    update_hosts($hosts, $operation, $marker, \@bindings);
+    update_hosts($hosts, $operation eq 'remove' ? 'remove' : 'start', $marker, \@bindings);
 }
 
-if ($operation eq 'remove') {
+if ($operation eq 'add' || $operation eq 'remove') {
     update_lease_hosts();
     exit 0;
 }
@@ -138,15 +138,16 @@ if (@bindings) {
         my (undef, $address, $ports) = @$binding;
         push @frontend_ports, listen_on_loopback($address) for @$ports;
     }
-    update_lease_hosts();
+    if ($operation eq 'start') {
+        update_lease_hosts();
 
-    my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
-    die "the Mac service relay requires a non-root guest account\n"
-        unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
-    # Only the hosts file update needs root. No guest connection
-    # is accepted until the process has dropped its root credentials.
-    $) = "$gid $gid";
-    setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";
+        my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
+        die "the Mac service relay requires a non-root guest account\n"
+            unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
+        # Do not accept a connection until this process drops root.
+        $) = "$gid $gid";
+        setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";
+    }
 }
 my $nested_port = $nested ? listen_on_loopback('127.0.0.1') : 0;
 umask 0077;
