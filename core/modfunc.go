@@ -361,14 +361,18 @@ func (udp *UserDefaultPrimitive) CallInput() (*FunctionCallArgValue, error) {
 }
 
 func (udp *UserDefaultPrimitive) Value() (any, error) {
+	userInput, err := udp.Function.mod.Self().enumUserInput(udp.Arg.TypeDef.Self(), udp.UserInput)
+	if err != nil {
+		return nil, udp.errorf(err, "invalid enum member")
+	}
 	switch udp.Arg.TypeDef.Self().Kind {
 	case TypeDefKindString, TypeDefKindEnum:
-		return udp.UserInput, nil
+		return userInput, nil
 	case TypeDefKindList:
-		if list, ok := jsonListElements(udp.UserInput); ok {
+		if list, ok := jsonListElements(userInput); ok {
 			return list, nil
 		}
-		return strings.Split(udp.UserInput, ","), nil
+		return strings.Split(userInput, ","), nil
 	case TypeDefKindInteger:
 		v, err := strconv.Atoi(udp.UserInput)
 		if err != nil {

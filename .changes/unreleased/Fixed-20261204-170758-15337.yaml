@@ -1,6 +1,6 @@
 kind: Fixed
 body: |
-  Workspace settings for enum constructor arguments no longer fail the module's schema load.
+  Workspace settings for enum constructor arguments no longer fail the module's schema load, and name members in any case, as `dagger call` flags do.
 time: 2026-12-04T17:07:58Z
 custom:
   Author: eunomie

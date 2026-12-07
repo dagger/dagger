@@ -831,16 +831,12 @@ retries = 0
 	})
 }
 
-// TestWorkspaceSettingsEnumArgument covers a setting for an enum constructor
-// argument: it names a member, as a `dagger call` flag does.
+// TestWorkspaceSettingsEnumArgument covers settings for enum constructor
+// arguments: they name members as a `dagger call` flag does, in any case.
 func (WorkspaceSuite) TestWorkspaceSettingsEnumArgument(ctx context.Context, t *testctx.T) {
-	workdir := newWorkspaceSettingsWorkdir(ctx, t, `[modules.greetings]
-source = "greetings"
-main = true
+	fixture := workspaceSettingsModuleFixture{relDir: "greetings", name: "greetings", main: `package main
 
-[modules.greetings.settings]
-style = "LOUD"
-`, workspaceSettingsModuleFixture{relDir: "greetings", name: "greetings", main: `package main
+import "strings"
 
 type Style string
 
@@ -850,11 +846,16 @@ const (
 )
 
 type Greetings struct {
-	Style Style
+	Style  Style
+	Styles []Style
 }
 
-func New(style Style) *Greetings {
-	return &Greetings{Style: style}
+func New(
+	style Style,
+	// +optional
+	styles []Style,
+) *Greetings {
+	return &Greetings{Style: style, Styles: styles}
 }
 
 func (m *Greetings) Hello(name string) string {
@@ -863,11 +864,37 @@ func (m *Greetings) Hello(name string) string {
 	}
 	return "Hello, " + name
 }
-`})
 
-	out, err := hostDaggerOutput(ctx, t, workdir, "call", "hello", "--name", "x")
-	require.NoError(t, err)
-	require.Equal(t, "HELLO, x!", strings.TrimSpace(string(out)))
+func (m *Greetings) Joined() string {
+	parts := make([]string, len(m.Styles))
+	for i, style := range m.Styles {
+		parts[i] = string(style)
+	}
+	return strings.Join(parts, ",")
+}
+`}
+	for _, tc := range []struct {
+		name, settings, want string
+		args, wantErr        []string
+	}{
+		{name: "member name", settings: `style = "LOUD"`, args: []string{"hello", "--name", "x"}, want: "HELLO, x!"},
+		{name: "lowercase", settings: `style = "loud"`, args: []string{"hello", "--name", "x"}, want: "HELLO, x!"},
+		{name: "lowercase list elements", settings: "style = \"NORMAL\"\nstyles = [\"loud\", \"Normal\"]", args: []string{"joined"}, want: "LOUD,NORMAL"},
+		{name: "invalid member", settings: `style = "QUIET"`, args: []string{"hello", "--name", "x"}, wantErr: []string{"QUIET", "should be one of LOUD,NORMAL"}},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			workdir := newWorkspaceSettingsWorkdir(ctx, t, "[modules.greetings]\nsource = \"greetings\"\nmain = true\n\n[modules.greetings.settings]\n"+tc.settings+"\n", fixture)
+			out, err := hostDaggerOutput(ctx, t, workdir, append([]string{"call"}, tc.args...)...)
+			for _, want := range tc.wantErr {
+				require.ErrorContains(t, err, want)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, strings.TrimSpace(string(out)))
+		})
+	}
 }
 
 // TestWorkspaceSettingsRemoteWorkspace covers settings discovery against a

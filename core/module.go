@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/naming"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -436,6 +438,54 @@ func isObjectListTypeDef(typeDef *TypeDef) bool {
 		typeDef.AsList.Value.Self().ElementTypeDef.Self().Kind == TypeDefKindObject
 }
 
+// enumUserInput rewrites userInput, a value for an argument of typeDef, to
+// name the members of the module's own enum that typeDef is, or that its list
+// elements are, as a `dagger call` flag names them (naming.EnumMemberName).
+// Any other value is returned as it is.
+func (mod *Module) enumUserInput(typeDef *TypeDef, userInput string) (string, error) {
+	enumDef, list := typeDef, false
+	if typeDef.Kind == TypeDefKindList && typeDef.AsList.Valid {
+		enumDef, list = typeDef.AsList.Value.Self().ElementTypeDef.Self(), true
+	}
+	if enumDef.Kind != TypeDefKindEnum || !enumDef.AsEnum.Valid {
+		return userInput, nil
+	}
+	var names []string
+	for _, def := range mod.EnumDefs {
+		if enum := def.Self().AsEnum.Value.Self(); enum.Name == enumDef.AsEnum.Value.Self().Name {
+			for _, member := range enum.Members {
+				names = append(names, member.Self().Name)
+			}
+		}
+	}
+	if names == nil {
+		return userInput, nil
+	}
+	values := []string{userInput}
+	if list {
+		values = strings.Split(userInput, ",")
+		if elems, ok := jsonListElements(userInput); ok {
+			values = make([]string, len(elems))
+			for i, elem := range elems {
+				values[i] = fmt.Sprint(elem)
+			}
+		}
+	}
+	for i, value := range values {
+		name, ok := naming.EnumMemberName(names, value)
+		if !ok {
+			slices.Sort(names)
+			return "", fmt.Errorf("%q should be one of %s", value, strings.Join(names, ","))
+		}
+		values[i] = name
+	}
+	if !list {
+		return values[0], nil
+	}
+	encoded, err := json.Marshal(values)
+	return string(encoded), err
+}
+
 // ApplyWorkspaceDefaultsToTypeDefs updates constructor arg typedefs based on
 // workspace settings, so that --help displays the correct default values.
 // For primitive types (string, int, bool, float), it sets arg.DefaultValue
@@ -492,6 +542,9 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 				}
 			} else {
 				userInput := configValueToString(val)
+				if name, err := mod.enumUserInput(argSelf.TypeDef.Self(), userInput); err == nil {
+					userInput = name
+				}
 				var jsonValue JSON
 				switch argSelf.TypeDef.Self().Kind {
 				case TypeDefKindString:
