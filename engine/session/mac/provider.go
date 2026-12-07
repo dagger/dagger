@@ -102,11 +102,12 @@ type preparation struct {
 }
 
 type leaseSocket struct {
-	ctx      context.Context
-	path     string
-	debug    *failureTerminalLease
-	output   *guest
-	services *serviceRelay
+	ctx         context.Context
+	path        string
+	desktopPath string
+	debug       *failureTerminalLease
+	output      *guest
+	services    *serviceRelay
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
@@ -951,21 +952,26 @@ func sharedContainerRequestRoot(ctx context.Context) string {
 
 func (p *Provider) Connect(stream Machines_ConnectServer) error {
 	md, _ := metadata.FromIncomingContext(stream.Context())
-	ids := md.Get("dagger-mac-lease")
+	ids := md.Get(LeaseHeader)
 	if len(ids) != 1 {
 		return status.Error(codes.InvalidArgument, "missing Mac lease ID")
+	}
+	desktop := md.Get(DesktopStreamHeader)
+	channels := md.Get(OutputChannelHeader)
+	if len(desktop) != 0 && (!slices.Equal(desktop, []string{"1"}) || len(channels) != 0) {
+		return status.Error(codes.InvalidArgument, "invalid Mac desktop stream mode")
 	}
 	p.mu.Lock()
 	socket, ok := p.connections[ids[0]]
 	p.mu.Unlock()
-	if !ok {
+	if !ok || socket.ctx.Err() != nil {
 		return status.Error(codes.NotFound, "unknown or released Mac lease")
 	}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	stop := context.AfterFunc(socket.ctx, cancel)
 	defer stop()
-	if channels := md.Get(OutputChannelHeader); len(channels) != 0 {
+	if len(channels) != 0 {
 		if len(channels) != 1 || channels[0] != "stdout" && channels[0] != "stderr" {
 			return status.Error(codes.InvalidArgument, "invalid Mac command output channel")
 		}
@@ -974,11 +980,25 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 		}
 		return socket.output.watchOutput(ctx, channels[0], stream)
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket.path)
+	path := socket.path
+	if len(desktop) != 0 {
+		path = socket.desktopPath
+		if path == "" {
+			return status.Error(codes.FailedPrecondition, "a Mac desktop stream requires a desktop lease")
+		}
+	} else if path == "" {
+		return status.Error(codes.FailedPrecondition, "this Mac lease does not provide a command stream")
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	if len(desktop) != 0 {
+		if err := send(ctx, func() error { return stream.SendHeader(metadata.Pairs(DesktopStreamHeader, "1")) }); err != nil {
+			return err
+		}
+	}
 	return send(ctx, func() error { return sshforward.Copy(ctx, conn, stream, nil) })
 }
 

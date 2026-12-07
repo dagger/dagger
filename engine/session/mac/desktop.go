@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -23,6 +25,10 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		return err
 	}
 	defer done()
+	mode := metadata.ValueFromIncomingContext(ctx, DesktopStreamHeader)
+	if len(mode) != 0 && !slices.Equal(mode, []string{"1"}) {
+		return status.Error(codes.InvalidArgument, "invalid Mac desktop stream mode")
+	}
 	req, err := receive(ctx, stream.Recv)
 	if err != nil {
 		return err
@@ -79,30 +85,53 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		}
 		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v. Check Screen Sharing in System Settings > General > Sharing in the Mac VM", port, err)
 	}
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		return err
+	ready := &DesktopResponse{Id: g.id}
+	if len(mode) != 0 {
+		defer p.registerDesktopStream(ctx, g.id, g.socket)()
+		if err := stream.SetHeader(metadata.Pairs(DesktopStreamHeader, "1")); err != nil {
+			return err
+		}
+	} else {
+		listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return err
+		}
+		serveCtx, cancel := context.WithCancel(ctx)
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			serveDesktop(serveCtx, listener, func(ctx context.Context, viewer *net.TCPConn) {
+				proxyDesktop(ctx, viewer, g.socket)
+			})
+		}()
+		defer func() {
+			cancel()
+			<-serveDone
+		}()
+		ready.Port = uint32(listener.Addr().(*net.TCPAddr).Port)
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		serveDesktop(ctx, listener, g.socket)
-	}()
-	defer func() {
-		cancel()
-		<-serveDone
-	}()
 	if ssh, ok := stream.(interface{ desktopLogin(string, []byte, error) }); ok {
 		ssh.desktopLogin(p.readDesktopCredentials(g))
 	} else if handler := p.desktopCredentials; handler != nil {
 		handler(p.readDesktopCredentials(g))
 	}
-	localPort := uint32(listener.Addr().(*net.TCPAddr).Port)
-	if err := send(ctx, func() error { return stream.Send(&DesktopResponse{Port: localPort, Id: g.id}) }); err != nil {
+	if err := send(ctx, func() error { return stream.Send(ready) }); err != nil {
 		return err
 	}
 	return waitForRelease(ctx, stream.Recv)
+}
+
+func (p *Provider) registerDesktopStream(ctx context.Context, id, path string) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.connections[id] = leaseSocket{ctx: ctx, desktopPath: path}
+	p.mu.Unlock()
+	return func() {
+		cancel()
+		p.mu.Lock()
+		delete(p.connections, id)
+		p.mu.Unlock()
+	}
 }
 
 const configureScreenSharing = `
@@ -207,32 +236,38 @@ func readDesktopBanner(ctx context.Context, socket string) error {
 	return nil
 }
 
-func serveDesktop(ctx context.Context, listener *net.TCPListener, socket string) {
+func serveDesktop(ctx context.Context, listener *net.TCPListener, handle func(context.Context, *net.TCPConn)) {
+	ctx, cancel := context.WithCancel(ctx)
 	var active sync.WaitGroup
-	defer active.Wait()
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
-	defer stop()
+	defer func() {
+		cancel()
+		stop()
+		_ = listener.Close()
+		active.Wait()
+	}()
 	for {
 		conn, err := listener.AcceptTCP()
 		if err != nil {
 			return
 		}
-		active.Go(func() { proxyDesktop(ctx, conn, socket) })
+		active.Go(func() {
+			defer conn.Close()
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stop()
+			handle(ctx, conn)
+		})
 	}
 }
 
 func proxyDesktop(ctx context.Context, conn *net.TCPConn, socket string) {
-	defer conn.Close()
 	peer, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
 		return
 	}
 	unix := peer.(*net.UnixConn)
 	defer unix.Close()
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-		_ = unix.Close()
-	})
+	stop := context.AfterFunc(ctx, func() { _ = unix.Close() })
 	defer stop()
 	var copies sync.WaitGroup
 	copies.Go(func() {

@@ -216,6 +216,8 @@ Use the same contract for Engine-native providers and the Mac session attachable
 
 `DAGGER_MAC_HOST=studio` selects the trusted SSH host named `studio`. Use the matching Dagger CLI on the remote VM host. SSH transports the provider protocol over standard input and output. The remote allocator resolves supported images, owns its own capacity, runs the VM, and reclaims it after disconnect. Application commands execute in the VM. VM workers have no access to the SSH connection to the VM host. The host key must be known to the client.
 
+Each VNC viewer opens a stream on the existing SSH connection to the VM host. The provider connects that stream to the active desktop’s Screen Sharing socket. Ending the desktop lease closes its viewer streams.
+
 ## 7. Providers and configuration
 
 ### 7.1 Providers
