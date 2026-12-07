@@ -34,7 +34,7 @@ func newMacCommand() *cobra.Command {
 	}
 	setCommandCapabilities(desktop, mayCallEngine, mayRenderPipeline)
 	cmd := &cobra.Command{Use: "mac", Short: "Use a native Mac", GroupID: "toolbox"}
-	cmd.AddCommand(desktop, newMacStatusCommand())
+	cmd.AddCommand(desktop, newMachinePSCommand())
 	return cmd
 }
 
