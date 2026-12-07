@@ -56,6 +56,22 @@ func TestMacContainerReadsObserveMaterializedActionChain(t *testing.T) {
 	}
 }
 
+func TestMacContainerRejectsRestoredActionWithoutObservations(t *testing.T) {
+	ctx := t.Context()
+	srv, err := dagql.NewServer(ctx, &Query{})
+	require.NoError(t, err)
+	dagql.Fields[*Directory]{}.Install(srv)
+	dir := &Directory{Lazy: &DirectoryRestoreLazy{LazyState: NewLazyState()}}
+	action, err := dagql.NewObjectResultForCall(dir, srv, &dagql.ResultCall{Field: "__macContainerAction"})
+	require.NoError(t, err)
+	container := &MacContainer{LastAction: action}
+
+	require.ErrorContains(t, ObserveMacContainerOutputs(ctx, container), "earlier engine session")
+	require.ErrorContains(t, EvaluateMacContainer(ctx, container), "earlier engine session")
+	_, err = MacContainerMachine(ctx, container)
+	require.ErrorContains(t, err, "earlier engine session")
+}
+
 func TestMacObservationRequiresEnclosingFunctionLookup(t *testing.T) {
 	lookupErr := errors.New("client lookup failed")
 	ctx := ContextWithQuery(t.Context(), NewRoot(&failedMacObservationServer{err: lookupErr}))

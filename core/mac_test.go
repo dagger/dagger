@@ -403,7 +403,7 @@ func TestMacFallbackScopesExistingWorkspaceDescendants(t *testing.T) {
 	}
 	parent, child := selectDir("parent"), selectDir("child")
 	require.NoError(t, cache.AddExplicitDependency(ctx, child, parent, "workspace test dependency"))
-	handle := macWorkspaceHandle("session")
+	handle := macWorkspaceHandle("session", false)
 	require.False(t, cache.RequiresSessionResourcesExcept(child, handle))
 	require.NoError(t, parent.Self().requirePrivateMacWorkspace(ctx))
 	require.True(t, cache.RequiresSessionResourcesExcept(child, handle))

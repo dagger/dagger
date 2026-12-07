@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -731,6 +732,10 @@ func BindMacSession[T dagql.Typed](ctx context.Context, res dagql.ObjectResult[T
 	return res.WithSessionResourceHandle(ctx, handle)
 }
 
+// Action wrappers use live evaluation metadata. A new engine cannot bind
+// their handles even if a client reconnects with the same session ID.
+var macWorkspaceHandleEpoch = rand.Text()
+
 func bindMacWorkspaceHandle(ctx context.Context, private bool) (dagql.SessionResourceHandle, error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -740,10 +745,7 @@ func bindMacWorkspaceHandle(ctx context.Context, private bool) (dagql.SessionRes
 	if err != nil {
 		return "", err
 	}
-	handle := macWorkspaceHandle(md.SessionID)
-	if private {
-		handle = dagql.SessionResourceHandle("mac-private-workspace:" + md.SessionID)
-	}
+	handle := macWorkspaceHandle(md.SessionID, private)
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handle, struct{}{}); err != nil {
 		return "", err
 	}
@@ -783,8 +785,12 @@ func (dir *Directory) requirePrivateMacWorkspace(ctx context.Context) error {
 	return host.AddDependencies(ctx, []dagql.AnyResult{marker})
 }
 
-func macWorkspaceHandle(sessionID string) dagql.SessionResourceHandle {
-	return dagql.SessionResourceHandle("mac-workspace:" + sessionID)
+func macWorkspaceHandle(sessionID string, private bool) dagql.SessionResourceHandle {
+	prefix := "mac-workspace:"
+	if private {
+		prefix = "mac-private-workspace:"
+	}
+	return dagql.SessionResourceHandle(prefix + macWorkspaceHandleEpoch + ":" + sessionID)
 }
 
 func macInputIsPrivate(ctx context.Context, res dagql.ObjectResult[*Directory]) (bool, error) {
@@ -796,7 +802,7 @@ func macInputIsPrivate(ctx context.Context, res dagql.ObjectResult[*Directory]) 
 	if err != nil {
 		return false, err
 	}
-	return cache.RequiresSessionResourcesExcept(res, macWorkspaceHandle(md.SessionID)), nil
+	return cache.RequiresSessionResourcesExcept(res, macWorkspaceHandle(md.SessionID, false)), nil
 }
 
 // withMacOutputs replaces the declared paths with the captured nodes. A missing
