@@ -240,7 +240,7 @@ type Case {
 `)
 	out, err := base.With(daggerExec("check", "-l")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "ViewCase (2 items)\n  VIEW-CASE\n  *\n", out)
+	require.Equal(t, "ViewCase (2 items)\n  VIEW-CASE\n  2 values\n", out)
 	out, err = base.With(daggerExec("check", "-la")).Stdout(ctx)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"ViewCase", "(2", "items)", "VIEW-CASE", "before.unit", "after.unit"}, strings.Fields(out))

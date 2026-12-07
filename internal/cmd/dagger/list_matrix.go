@@ -260,15 +260,22 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 	if _, err := fmt.Fprintln(w, indent+strings.ToUpper(strings.Join(columns, "\t"))); err != nil {
 		return err
 	}
-	var summary []string
+	var counts []map[string]int
+	if !expanded {
+		counts = make([]map[string]int, len(columns))
+		for i := range counts {
+			counts[i] = make(map[string]int)
+		}
+	}
+	row := make([]string, len(columns))
 	for _, item := range items {
-		row := make([]string, len(columns))
+		clear(row)
 		for _, pair := range item.Matrix.Query {
 			if !pair.HasKey {
 				continue
 			}
 			value := pair.Key
-			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 || (!expanded && strings.IndexFunc(value, unicode.IsSpace) >= 0) {
 				value = strconv.Quote(value)
 			}
 			row[slices.Index(columns, pair.Dimension)] = value
@@ -277,18 +284,26 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 			if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
 				return err
 			}
-		} else if summary == nil {
-			summary = row
 		} else {
 			for i, value := range row {
-				if summary[i] != value {
-					summary[i] = "*"
+				if value != "" {
+					counts[i][value]++
 				}
 			}
 		}
 	}
-	if summary != nil {
-		if _, err := fmt.Fprintln(w, indent+strings.Join(summary, "\t")); err != nil {
+	if !expanded {
+		for i, values := range counts {
+			if values[row[i]] == len(items) {
+				continue
+			}
+			if len(values) == 1 {
+				row[i] = "1 value"
+			} else {
+				row[i] = fmt.Sprintf("%d values", len(values))
+			}
+		}
+		if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
 			return err
 		}
 	}
