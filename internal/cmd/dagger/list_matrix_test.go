@@ -19,8 +19,8 @@ func matrixItem(t *testing.T, typ, uri string) listedArtifact {
 
 func TestMatrixTables(t *testing.T) {
 	items := []listedArtifact{
-		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=b"),
-		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=a"),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case=b"),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case=a"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=public-docs"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=internal-docs"),
 		matrixItem(t, "Container", "dag://#Dev.goBase"),
@@ -28,16 +28,16 @@ func TestMatrixTables(t *testing.T) {
 	var out bytes.Buffer
 	groups := listMatrices(items, true)
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
-	require.Equal(t, "Check\n  Cases (2 items)\n    SUITE  CASE\n    go     2 values\n\n  Docs (2 items)\n    MODULE\n    2 values\n\nContainer\n  Dev (1 item)\n", out.String())
+	require.Equal(t, "Check\n  Cases (2 items)\n    SUITE  CASE\n    \"x4\"   x2\n\n  Docs (2 items)\n    MODULE\n    x2\n\nContainer\n  Dev (1 item)\n", out.String())
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
-	require.Equal(t, "Cases (2 items)\n  SUITE  CASE\n  go     a\n  go     b\n\nDocs (2 items)\n  MODULE\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
+	require.Equal(t, "Cases (2 items)\n  SUITE  CASE\n  x4     a\n  x4     b\n\nDocs (2 items)\n  MODULE\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
 
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"), matrixItem(t, "Check", "dag://#Cases.test&case=a"))
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
 	require.Contains(t, out.String(), "  Cases.lint (1 item)\n\n  Cases.test (3 items)\n")
-	require.Contains(t, out.String(), "    CASE      SUITE\n    2 values  1 value\n")
+	require.Contains(t, out.String(), "    CASE  SUITE\n    x2    x1\n")
 }
 
 func TestMatrixLinks(t *testing.T) {

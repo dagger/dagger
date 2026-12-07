@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -241,6 +242,8 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 	return nil
 }
 
+var matrixCountLabel = regexp.MustCompile(`^x[0-9]+$`)
+
 func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expanded bool) error {
 	var columns []string
 	for _, item := range items {
@@ -275,7 +278,8 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 				continue
 			}
 			value := pair.Key
-			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 || (!expanded && strings.IndexFunc(value, unicode.IsSpace) >= 0) {
+			quoteSummaryKey := !expanded && (matrixCountLabel.MatchString(value) || strings.IndexFunc(value, unicode.IsSpace) >= 0)
+			if quoteSummaryKey || value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
 			row[slices.Index(columns, pair.Dimension)] = value
@@ -294,13 +298,8 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 	}
 	if !expanded {
 		for i, values := range counts {
-			if values[row[i]] == len(items) {
-				continue
-			}
-			if len(values) == 1 {
-				row[i] = "1 value"
-			} else {
-				row[i] = fmt.Sprintf("%d values", len(values))
+			if values[row[i]] != len(items) {
+				row[i] = "x" + strconv.Itoa(len(values))
 			}
 		}
 		if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {

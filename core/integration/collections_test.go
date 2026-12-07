@@ -670,7 +670,7 @@ func (item *Item) Verify() error {
 		require.Len(t, strings.Split(strings.TrimSpace(out), "\n"), 3)
 		table, err := base.With(daggerExec("check", "-l", "items/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "CollectionsItem (3 items)\n  COLLECTIONS-ITEM\n  3 values\n", table)
+		require.Equal(t, "CollectionsItem (3 items)\n  COLLECTIONS-ITEM\n  x3\n", table)
 		out, err = base.With(daggerExec("check", "-l", "-f=cli", "items/verify?collections-item=items.a&collections-item=items.b&collections-item=items.c")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.c'\n", out)
@@ -719,7 +719,7 @@ func (*Part) Verify() error { return nil }
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			out, err := base.With(daggerExec(tc.command, "-l", "items/"+tc.field)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "CollectionsItem (3 items)\n  COLLECTIONS-ITEM\n  3 values\n", out)
+			require.Equal(t, "CollectionsItem (3 items)\n  COLLECTIONS-ITEM\n  x3\n", out)
 			out, err = base.With(daggerExec(tc.command, "-l", "-a", "-f=cli", "items/"+tc.field, "--collections-item=items.a")).Stdout(ctx)
 			require.NoError(t, err)
 			require.Equal(t, []string{"dag://#CollectionsItem." + tc.field + "&collections-item=items.a"}, collectionCLIFields(t, out, "dagger "+tc.command))
