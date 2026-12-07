@@ -1151,7 +1151,7 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 	listing, err := backend.Remote(ctx)
 	if err != nil {
 		slog.Debug("git credentials did not list the remote; the cache is not shared with other tokens",
-			"remote", creds.remote.Remote(), "error", err)
+			"remote", creds.remote.RedactedRemote(), "error", err)
 		return inst, nil
 	}
 	shared, err := creds.repositoryWithSecret(ctx, gitCredentialSecretName(creds.remote))
