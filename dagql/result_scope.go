@@ -61,6 +61,18 @@ type HasResultScope interface {
 	ResultScope() ResultScope
 }
 
+// ObjectAccessValidator checks access to an object independently of its cache key.
+type ObjectAccessValidator interface {
+	ValidateObjectAccess(context.Context) error
+}
+
+func validateObjectAccess(ctx context.Context, res AnyResult) error {
+	if validator, ok := UnwrapAs[ObjectAccessValidator](res); ok {
+		return validator.ValidateObjectAccess(ctx)
+	}
+	return nil
+}
+
 type resultScopeKey struct{}
 type resultScopeContext struct{ scope ResultScope }
 
@@ -85,6 +97,9 @@ func resultScopeFromReceiver(ctx context.Context, self AnyResult) context.Contex
 }
 
 func scopeObject(ctx context.Context, srv *Server, result AnyObjectResult) (AnyObjectResult, error) {
+	if err := validateObjectAccess(ctx, result); err != nil {
+		return nil, err
+	}
 	if scope := CurrentResultScope(ctx); scope != nil {
 		return scope.Apply(ctx, srv, result)
 	}

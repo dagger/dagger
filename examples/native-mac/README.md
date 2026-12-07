@@ -27,7 +27,22 @@ dagger -m core api call mac terminal
 dagger machine ps --watch
 ```
 
-SSH starts the remote CLI allocator. The remote host downloads the VM image and owns the guest lifecycle. Guest commands run on the private VM. Status reports records visible on the selected VM host. `--json` prints machine-readable records, including owner trace IDs when available. Use `dagger trace <id>` to inspect the owning call. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
+SSH starts the remote CLI allocator. The remote host downloads the VM image and manages the guest. Guest commands run in the private VM. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
+
+## Manage machine reservations
+
+Run these commands with the same `DAGGER_MAC_HOST` setting as the Mac commands. With no setting, they use the local Mac host.
+
+```sh
+dagger machine ps
+dagger machine inspect NAME
+dagger machine capacity
+dagger machine stop NAME
+```
+
+Use the name in the MACHINE column of `dagger machine ps` in place of `NAME`. Add `--watch` to `ps` to refresh the table. The `dagger mac status` and `dagger mac ps` aliases still work. Add `--json` to `ps`, `inspect`, or `capacity` to get JSON. When a reservation shows an owner trace ID, run `dagger trace ID` to see the owning call.
+
+Capacity reports the VM limit, observed running VMs, and waiting requests when these counts are available. A dash indicates an unknown count. `dagger machine stop` stops Dagger-managed VMs. It blocks new work and waits for active work to finish. Use `--force` if it is necessary to interrupt active work.
 
 ## Copy files and open the desktop
 

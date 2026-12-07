@@ -1,12 +1,9 @@
 package daggercmd
 
 import (
-	"bytes"
 	"net/url"
-	"strings"
 	"testing"
 
-	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,18 +40,4 @@ func TestMacDesktopCommandSupportsEngineFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, commandHasCapability(desktop, mayCallEngine))
 	require.True(t, commandHasCapability(desktop, mayRenderPipeline))
-}
-
-func TestMacStatusPrintsOwnerAndUnknownCount(t *testing.T) {
-	count := 1
-	inventory := mac.AllocationInventory{Allocations: []mac.AllocationStatus{
-		{Provider: "ssh", Name: "builder", State: "active", Mode: "exclusive", ActiveOperations: &count, TraceIDs: []string{"aa77bb22cc33dd44aa77bb22cc33dd44"}},
-		{Provider: "lume", Name: "vm", State: "unknown"},
-	}}
-	var out bytes.Buffer
-	require.NoError(t, printMacInventory(&out, inventory))
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	require.Len(t, lines, 3)
-	require.Equal(t, []string{"ssh", "builder", "active", "exclusive", "1", "-", inventory.Allocations[0].TraceIDs[0]}, strings.Fields(lines[1]))
-	require.Equal(t, []string{"lume", "vm", "unknown", "-", "-", "-", "-"}, strings.Fields(lines[2]))
 }

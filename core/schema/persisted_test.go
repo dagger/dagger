@@ -116,8 +116,13 @@ var persistedSchemaExpectedWithoutCodec = []string{
 	// Generators, like checks, wrap an unevaluated artifact function and
 	// are never returned from a persistable field.
 	"Generator(*core.Generator encode=false decode=false family=false)",
-	// These conversation values have no persisted representation.
 	"GitPushResult(*core.GitPushResult encode=false decode=false family=false)",
+	// Host machine queries read live reservations on each call. The results
+	// belong to the current client and cannot be replayed from the cache.
+	"HostMachine(*core.HostMachine encode=false decode=false family=false)",
+	"HostMachineCapacity(*core.HostMachineCapacity encode=false decode=false family=false)",
+	"HostMachineInventory(*core.HostMachineInventory encode=false decode=false family=false)",
+	// These conversation values have no persisted representation.
 	"LLM(*core.LLM encode=false decode=false family=false)",
 	"LLMContentBlock(*core.LLMContentBlock encode=false decode=false family=false)",
 	"LLMMessage(*core.LLMMessage encode=false decode=false family=false)",
