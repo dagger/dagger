@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"dagger/engine-dev/build"
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 	clidev "dagger/engine-dev/internal/dagger/clients/cli-dev"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
@@ -29,7 +27,7 @@ import (
 // List all core engine tests
 func (dev *EngineDev) Tests(ctx context.Context) (string, error) {
 	// Unstamped: listing tests builds nothing.
-	builder := build.NewBuilder(dev.Source, "", "", false)
+	builder := NewBuilder(dev.Source, "", "", false)
 	tests, err := builder.Tests(ctx)
 	if err != nil {
 		return "", err
@@ -149,7 +147,7 @@ func (dev *EngineDev) TestModule(
 	testVerbose bool,
 ) error {
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder := build.NewBuilder(dev.Source, "", "", false)
+	builder := NewBuilder(dev.Source, "", "", false)
 	otelgotest, err := builder.Otelgotest(ctx)
 	if err != nil {
 		return err
@@ -404,7 +402,7 @@ func (dev *EngineDev) test(
 		source, moduleDir = dev.Source, testSourcePath
 		commit, dirty = dev.vcs(ctx)
 	}
-	builder := build.NewBuilder(source, "", commit, dirty)
+	builder := NewBuilder(source, "", commit, dirty)
 	tests, err := builder.Tests(ctx)
 	if err != nil {
 		return nil, err
@@ -790,7 +788,7 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 	}
 
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder := build.NewBuilder(dev.Source, "", "", false)
+	builder := NewBuilder(dev.Source, "", "", false)
 	otelgotest, err := builder.Otelgotest(ctx)
 	if err != nil {
 		return nil, err
@@ -826,7 +824,7 @@ const testGoModuleDownloadsPath = "/go-module-downloads"
 // once, keyed by its path, version and checksums, so the directory is a
 // result on every engine that has it, with no cache volume.
 func (dev *EngineDev) goModuleDownloads() *dagger.Directory {
-	return golang.New(golang.GoOpts{Version: consts.GolangVersion}).
+	return golang.New(golang.GoOpts{Version: GolangVersion}).
 		ModuleProxy(dev.Source.File("go.sum"))
 }
 
@@ -867,7 +865,7 @@ func (dev *EngineDev) GoEnv(
 	}
 	base := wolfi.New().
 		Container(wolfi.WolfiContainerOpts{Packages: []string{
-			"go-" + consts.GolangVersion,
+			"go-" + GolangVersion,
 			"ca-certificates",
 			// a C toolchain, for cgo and the race detector
 			"build-base",

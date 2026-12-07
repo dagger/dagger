@@ -1,4 +1,4 @@
-package consts
+package main
 
 import "github.com/dagger/dagger/engine/distconsts"
 

@@ -1,4 +1,4 @@
-package build
+package main
 
 import (
 	"context"
@@ -15,7 +15,6 @@ import (
 
 	"github.com/dagger/dagger/engine/distconsts"
 
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
 
@@ -210,10 +209,10 @@ func (build *Builder) typescriptSDKFiles() *dagger.Directory {
 // of it.
 func (build *Builder) ExportDriver() *dagger.File {
 	return goBinary(releaseSource(
-		"https://github.com/dagger/golangci-lint/archive/"+consts.GolangciLintCommit+".tar.gz",
-		consts.GolangciLintChecksum,
+		"https://github.com/dagger/golangci-lint/archive/"+GolangciLintCommit+".tar.gz",
+		GolangciLintChecksum,
 	).Directory("helpers/export-driver"), ".", build.platformSpec, golang.GoOpts{
-		Version: consts.GolangVersion,
+		Version: GolangVersion,
 	})
 }
 
@@ -227,7 +226,7 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 	if err != nil {
 		return nil, err
 	}
-	sdkCache := build.withRerun(core.NewContainer().From(consts.GolangImage)).
+	sdkCache := build.withRerun(core.NewContainer().From(GolangImage)).
 		// pre-cache what module codegen downloads for a generated module (see
 		// goModuleSeed): the pinned SDK version, everything `go mod tidy`
 		// needs, and the version info `go get` reads
@@ -277,7 +276,7 @@ func (build *Builder) GoImageEntriesSeed(ctx context.Context) (*dagger.Directory
 		return nil, err
 	}
 	stdList, err := core.NewContainer().
-		From(consts.GolangImage).
+		From(GolangImage).
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "list", "-e", "-f", "{{if and (not .Incomplete) (ne .Name \"main\") (not .Error)}}{{.ImportPath}}{{end}}", "std"}).
 		Stdout(ctx)
@@ -305,7 +304,7 @@ func (build *Builder) GoImageEntriesSeed(ctx context.Context) (*dagger.Directory
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(consts.GolangImage).
+		From(GolangImage).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithDirectory("/seed", seedMod.WithNewFile("main.go", mainGo.String())).
 		WithWorkdir("/seed").
@@ -397,7 +396,7 @@ func (build *Builder) GoSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.D
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(consts.GolangImage).
+		From(GolangImage).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithNewFile("/seed/go.mod", string(goMod)).
 		WithNewFile("/seed/main.go", mainGo.String()).

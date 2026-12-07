@@ -1,4 +1,4 @@
-package build
+package main
 
 import (
 	_ "embed"
@@ -6,7 +6,6 @@ import (
 
 	"dagger.io/dagger/core"
 
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 )
 
@@ -36,20 +35,20 @@ func (build *Builder) qemuBins() (*dagger.Directory, []string) {
 	}
 
 	src := core.HTTP(
-		"https://download.qemu.org/qemu-"+consts.QemuVersion+".tar.xz",
-		dagger.HTTPOpts{Checksum: consts.QemuChecksum},
+		"https://download.qemu.org/qemu-"+QemuVersion+".tar.xz",
+		dagger.HTTPOpts{Checksum: QemuChecksum},
 	)
 	// tonistiigi/binfmt's patches make execve in an emulated process re-run
 	// QEMU on the new program, so emulation works without binfmt_misc. Ours
 	// on top runs host binaries directly instead of emulating them.
 	binfmtPatches := releaseSource(
-		"https://github.com/tonistiigi/binfmt/archive/"+consts.BinfmtCommit+".tar.gz",
-		consts.BinfmtChecksum,
+		"https://github.com/tonistiigi/binfmt/archive/"+BinfmtCommit+".tar.gz",
+		BinfmtChecksum,
 	).Directory("patches")
 	patches := core.NewDirectory().
 		WithDirectory("0-cpu-max-arm", binfmtPatches.Directory("cpu-max-arm")).
 		WithDirectory("1-meson", binfmtPatches.Directory("meson")).
-		WithDirectory("2-direct-execve", binfmtPatches.Directory("buildkit-direct-execve-v"+consts.QemuPatchSeries)).
+		WithDirectory("2-direct-execve", binfmtPatches.Directory("buildkit-direct-execve-v"+QemuPatchSeries)).
 		WithNewFile("3-dagger/run-host-binaries-directly.patch", qemuRunHostBinariesPatch)
 
 	// Cross-compile on the build platform with xx rather than building under

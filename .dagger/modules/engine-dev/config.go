@@ -12,7 +12,6 @@ import (
 	"dagger.io/dagger/core"
 	"golang.org/x/exp/maps"
 
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 )
 
@@ -20,7 +19,7 @@ const (
 	engineTOMLPath       = "/etc/dagger/engine.toml"
 	engineJSONPath       = "/etc/dagger/engine.json"
 	engineEntrypointPath = "/usr/local/bin/dagger-entrypoint.sh"
-	cliPath              = consts.DaggerCLIPath
+	cliPath              = DaggerCLIPath
 )
 
 const engineEntrypointTmpl = `#!/bin/sh
@@ -111,7 +110,7 @@ func generateEntrypoint() (*dagger.File, error) {
 	tmpl := template.Must(template.New("entrypoint").Parse(engineEntrypointTmpl))
 	buf := new(bytes.Buffer)
 	err := tmpl.Execute(buf, entrypointTmplParams{
-		EngineBin:    consts.EngineServerPath,
+		EngineBin:    EngineServerPath,
 		EngineConfig: engineTOMLPath,
 	})
 	if err != nil {

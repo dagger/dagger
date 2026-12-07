@@ -1,11 +1,10 @@
-package build
+package main
 
 import (
 	"runtime"
 
 	"dagger.io/dagger/core"
 
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 	"dagger/engine-dev/internal/dagger/clients/alpine"
 )
@@ -35,17 +34,17 @@ func (build *Builder) xxToolchain(tools, libs []string) *dagger.Container {
 		sysroot = "/" + alpineTriples[target]
 	}
 	return build.withRerun(alpine.New(alpine.AlpineOpts{
-		Branch: consts.AlpineVersion,
+		Branch: AlpineVersion,
 		Arch:   host,
 		// xx-verify runs file, and would otherwise install it with apk.
 		Packages: append([]string{"file"}, tools...),
 	}).Container()).
 		WithDirectory(sysroot, alpine.New(alpine.AlpineOpts{
-			Branch:   consts.AlpineVersion,
+			Branch:   AlpineVersion,
 			Arch:     target,
 			Packages: libs,
 		}).Directory()).
-		WithDirectory("/", core.NewContainer().From(consts.XxImage).Rootfs()).
+		WithDirectory("/", core.NewContainer().From(XxImage).Rootfs()).
 		WithEnvVariable("BUILDPLATFORM", "linux/"+host).
 		WithEnvVariable("TARGETPLATFORM", string(build.platform))
 }
