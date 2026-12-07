@@ -215,8 +215,6 @@ func (r *ElixirClientDev) AsNode() Node {
 type ElixirClientDevOpts struct {
 	BaseImage string // elixir-client-dev (../../:0:0)
 
-	WorkspaceDir *Directory // elixir-client-dev (../../:0:0)
-
 	SourcePath string // elixir-client-dev (../../:0:0)
 }
 
@@ -227,10 +225,6 @@ func (r *Query) ElixirClientDev(ws *Workspace, opts ...ElixirClientDevOpts) *Eli
 		// `baseImage` optional argument
 		if !querybuilder.IsZeroValue(opts[i].BaseImage) {
 			q = q.Arg("baseImage", opts[i].BaseImage)
-		}
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
 		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {

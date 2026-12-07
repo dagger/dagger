@@ -1,21 +1,31 @@
 pub description = "Develop the Dagger Elixir SDK (experimental)"
 
 type ElixirClientDev {
-  pub baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def"
+  pub baseImage: String!
 
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/elixir",
-    ])
 
-  pub sourcePath: String! = "sdk/elixir"
+  pub sourcePath: String!
 
   """
   Workspace
   """
   let ws: Workspace!
+
+  new(
+    baseImage: String! = "elixir:1.19.5-otp-28-alpine@sha256:1747b3595b6742d2273d18608203457d5b925000cd38aca40c76e23c64d44def",
+    sourcePath: String! = "sdk/elixir",
+    ws: Workspace!,
+  ) {
+    self.baseImage = baseImage
+    self.sourcePath = sourcePath
+    self.ws = ws
+    self.workspaceDir = ws.directory("/", exclude: [
+      "*",
+      "!sdk/elixir",
+    ])
+    self
+  }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
