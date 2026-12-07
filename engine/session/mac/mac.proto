@@ -68,17 +68,23 @@ message LeaseRequest {
   bool capture_machine = 7;
   bool root = 8;
   bool private_machine = 9;
-  repeated ServiceBinding service_bindings = 10;
+  // Legacy same-port bindings. Current providers reject these requests.
+  repeated ServiceBinding service_bindings = 10 [deprecated = true];
   // Runtime-only credential for an Engine session reachable through the lease.
   string nested_session_token = 11;
   string nested_session_client_id = 12;
+  // Backend destinations for which the provider allocates guest listeners.
+  repeated ServiceBinding service_endpoints = 13;
 }
 message ServiceBinding {
   // Identifies connections on the wire and must appear in names if set.
   string alias = 1;
+  // Backend TCP ports. ServiceConnection reports a port from this list.
   repeated uint32 ports = 2;
   // All guest names for one endpoint. Older clients omit this field.
   repeated string names = 3;
+  // Guest TCP listener ports, in the same order as the backend ports.
+  repeated uint32 frontend_ports = 4;
 }
 message ServiceConnectionsRequest { string lease = 1; }
 message ServiceConnection {
@@ -91,6 +97,8 @@ message LeaseResponse {
   string secret_file = 2;
   State state = 3;
   uint32 nested_session_port = 4;
+  // The requested service endpoints with their allocated guest listener ports.
+  repeated ServiceBinding service_endpoints = 5;
 }
 message Bytes { bytes data = 1; bool eof = 2; }
 message DesktopRequest {

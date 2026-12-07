@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,23 +33,84 @@ func TestMacServiceBindingValidation(t *testing.T) {
 	}
 
 	binding := &ServiceBinding{Alias: "service", Ports: []uint32{80}}
-	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceBindings: []*ServiceBinding{binding}}))
+	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{binding}}))
+	require.Equal(t, codes.FailedPrecondition, status.Code(validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceBindings: []*ServiceBinding{binding}})))
 	grouped := &ServiceBinding{Alias: "Service", Names: []string{"service", "other-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{80}}
-	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceBindings: []*ServiceBinding{grouped}}))
+	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{grouped}}))
 	for _, lease := range []*LeaseRequest{
-		{ServiceBindings: []*ServiceBinding{binding}},
-		{PrivateMachine: true, Affinity: "tenant", ServiceBindings: []*ServiceBinding{binding}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{binding, {Alias: "SERVICE", Ports: []uint32{443}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{0}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{65536}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{80, 80}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"someone-else"}, Ports: []uint32{80}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"service", "SERVICE"}, Ports: []uint32{80}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{grouped, {Alias: "CONTENT-ID.SCOPE.DAGGER.LOCAL", Ports: []uint32{443}}}},
-		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"service", "db..internal"}, Ports: []uint32{80}}}},
+		{ServiceEndpoints: []*ServiceBinding{binding}},
+		{PrivateMachine: true, Affinity: "tenant", ServiceEndpoints: []*ServiceBinding{binding}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{binding, {Alias: "SERVICE", Ports: []uint32{443}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Ports: []uint32{0}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Ports: []uint32{80}, FrontendPorts: []uint32{49152}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Ports: []uint32{65536}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Ports: []uint32{80, 80}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Names: []string{"someone-else"}, Ports: []uint32{80}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Names: []string{"service", "SERVICE"}, Ports: []uint32{80}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{grouped, {Alias: "CONTENT-ID.SCOPE.DAGGER.LOCAL", Ports: []uint32{443}}}},
+		{PrivateMachine: true, ServiceEndpoints: []*ServiceBinding{{Alias: "service", Names: []string{"service", "db..internal"}, Ports: []uint32{80}}}},
 	} {
 		require.Equal(t, codes.InvalidArgument, status.Code(validateServiceBindings(lease)))
 	}
+}
+
+func TestMacServiceRelayReady(t *testing.T) {
+	bindings := []*ServiceBinding{
+		{Alias: "db", Names: []string{"db", "db.example"}, Ports: []uint32{5432, 5433}},
+		{Alias: "api", Ports: []uint32{5432}},
+	}
+	relay := &serviceRelay{routes: []ServiceConnection{
+		{Alias: "db", Port: 5432}, {Alias: "db", Port: 5433}, {Alias: "api", Port: 5432},
+	}}
+	for _, line := range []string{
+		"READY 60000 60001",
+		"READY 60000 60001 60002 60003 60004",
+		"READY 60000 60001 60002 5432",
+		"READY 60000 60001 60002 60002",
+		"READY 60000 60001 60002 60000",
+		"READY 5432 60001 60002 60003",
+		"READY 0 60001 60002 60003",
+	} {
+		require.False(t, relay.readReady(line, true, bindings), line)
+		require.Empty(t, relay.endpoints)
+		require.Zero(t, relay.nestedPort)
+		require.Len(t, relay.routes, 3)
+	}
+	require.True(t, relay.readReady("READY 60000 60001 60002 60003", true, bindings))
+	require.Equal(t, uint32(60000), relay.nestedPort)
+	require.Equal(t, []uint32{60001, 60002}, relay.endpoints[0].FrontendPorts)
+	require.Equal(t, []uint32{60003}, relay.endpoints[1].FrontendPorts)
+	require.Empty(t, bindings[0].FrontendPorts)
+	require.Len(t, relay.routes, 4)
+	require.Equal(t, uint32(5432), relay.routes[2].Port)
+}
+
+func TestMacServiceRelayReservesGuestPorts(t *testing.T) {
+	perl, err := exec.LookPath("perl")
+	if err != nil {
+		t.Skip("requires Perl")
+	}
+	relay := filepath.Join(t.TempDir(), "service-relay.pl")
+	require.NoError(t, os.WriteFile(relay, []byte(serviceRelayScript), 0600))
+	const script = `
+use IO::Socket::INET;
+require shift;
+my $backend = IO::Socket::INET->new(LocalAddr => '0.0.0.0', LocalPort => 0, Listen => 1)
+    or die "start wildcard backend: $!";
+my %first = ($backend->sockport() => 1, 80 => 1);
+my %second = %first;
+my $one = listen_on_available_port('127.0.0.1', \%first);
+my $two = listen_on_available_port('127.0.0.1', \%second);
+die "allocated ports are equal" if $one->sockport() == $two->sockport();
+for my $listener ($one, $two) {
+    my $port = $listener->sockport();
+    die "allocated a backend port" if $port == 80 || $port == $backend->sockport();
+    my $client = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Timeout => 2)
+        or die "connect to allocated frontend: $!";
+}
+`
+	out, err := exec.CommandContext(t.Context(), perl, "-e", script, relay).CombinedOutput()
+	require.NoError(t, err, "%s", out)
 }
 
 func TestMacServiceHostsPreserveMetadataAndEdits(t *testing.T) {
@@ -155,6 +217,7 @@ allowRoot = false
 	relay, err := g.startServiceRelay(ctx, bindings, false, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, relay.stop()) })
+	require.NoError(t, ValidateServiceEndpoints(bindings, relay.endpoints, 0))
 	p.connections[g.id] = leaseSocket{services: relay, ctx: ctx}
 
 	listener := bufconn.Listen(1 << 20)
@@ -190,7 +253,7 @@ allowRoot = false
 				err  error
 			}, 1)
 			go func() {
-				body, err := g.runOnLease(ctx, "/usr/bin/curl --noproxy '*' -fsS -m 10 http://"+name+"/", nil)
+				body, err := g.runOnLease(ctx, fmt.Sprintf("/usr/bin/curl --noproxy '*' -fsS -m 10 http://%s:%d/", name, relay.endpoints[i].FrontendPorts[0]), nil)
 				result <- struct {
 					body string
 					err  error
@@ -200,7 +263,7 @@ allowRoot = false
 			require.NoError(t, err)
 			require.Equal(t, binding.Alias, connection.Alias)
 			require.Equal(t, uint32(80), connection.Port)
-			require.NoError(t, answerMacServiceRequest(ctx, client, g.id, connection.Id, name, binding.Alias))
+			require.NoError(t, answerMacServiceRequest(ctx, client, g.id, connection.Id, fmt.Sprintf("%s:%d", name, relay.endpoints[i].FrontendPorts[0]), binding.Alias))
 			got := <-result
 			require.NoError(t, got.err)
 			require.Equal(t, binding.Alias, got.body)
@@ -209,7 +272,7 @@ allowRoot = false
 	held := make(chan error, 1)
 	go func() {
 		script := `use IO::Socket::INET;
-my $socket = IO::Socket::INET->new(PeerAddr => 'dagger-service-one', PeerPort => 80) or die $!;
+my $socket = IO::Socket::INET->new(PeerAddr => 'dagger-service-one', PeerPort => $ARGV[0]) or die $!;
 $SIG{PIPE} = 'IGNORE';
 syswrite($socket, 'ready') == 5 or die 'write readiness';
 my $size = sysread($socket, my $data, 1);
@@ -220,7 +283,7 @@ for (1 .. 100) {
     select(undef, undef, undef, 0.1);
 }
 die 'service relay left the guest socket open';`
-		_, err := g.runOnLease(eventsCtx, argv([]string{"/usr/bin/perl", "-e", script}), nil)
+		_, err := g.runOnLease(eventsCtx, argv([]string{"/usr/bin/perl", "-e", script, strconv.Itoa(int(relay.endpoints[0].FrontendPorts[0]))}), nil)
 		held <- err
 	}()
 	event, err := events.Recv()

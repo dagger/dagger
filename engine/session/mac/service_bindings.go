@@ -53,19 +53,25 @@ func ValidServiceAlias(alias string) bool {
 }
 
 func validateServiceBindings(lease *LeaseRequest) error {
-	if len(lease.ServiceBindings) == 0 {
+	if len(lease.ServiceBindings) != 0 {
+		return status.Error(codes.FailedPrecondition, "Mac service bindings require a client that supports allocated frontend ports")
+	}
+	if len(lease.ServiceEndpoints) == 0 {
 		return nil
 	}
 	if !lease.PrivateMachine || lease.Affinity != "" {
 		return status.Error(codes.InvalidArgument, "Mac service bindings require a private machine lease")
 	}
-	if len(lease.ServiceBindings) > maxServiceBindings {
+	if len(lease.ServiceEndpoints) > maxServiceBindings {
 		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d endpoints", maxServiceBindings)
 	}
 	seenNames := map[string]bool{}
 	portCount := 0
-	for _, binding := range lease.ServiceBindings {
+	for _, binding := range lease.ServiceEndpoints {
 		alias := strings.ToLower(binding.GetAlias())
+		if len(binding.GetFrontendPorts()) != 0 {
+			return status.Errorf(codes.InvalidArgument, "the Mac provider allocates frontend ports for service %q", alias)
+		}
 		if max(1, len(binding.GetNames())) > maxServiceNames-len(seenNames) {
 			return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d names", maxServiceNames)
 		}
@@ -92,6 +98,40 @@ func validateServiceBindings(lease *LeaseRequest) error {
 				return status.Errorf(codes.InvalidArgument, "invalid or duplicate TCP port %d for Mac service alias %q", port, alias)
 			}
 			ports[port] = true
+		}
+	}
+	return nil
+}
+
+// ValidateServiceEndpoints checks that the provider assigned one unique guest
+// port per backend, without reusing any backend port or the nested session port.
+func ValidateServiceEndpoints(requested, allocated []*ServiceBinding, nestedPort uint32) error {
+	if len(allocated) != len(requested) {
+		return errors.New("the Mac provider did not allocate all requested service endpoints")
+	}
+	used := make(map[uint32]bool)
+	for _, binding := range requested {
+		for _, port := range binding.GetPorts() {
+			used[port] = true
+		}
+	}
+	if nestedPort != 0 {
+		if used[nestedPort] {
+			return errors.New("the Mac provider allocated a backend port to the nested session")
+		}
+		used[nestedPort] = true
+	}
+	for i, binding := range allocated {
+		want := requested[i]
+		if binding.GetAlias() != want.GetAlias() || !slices.Equal(binding.GetNames(), want.GetNames()) ||
+			!slices.Equal(binding.GetPorts(), want.GetPorts()) || len(binding.GetFrontendPorts()) != len(want.GetPorts()) {
+			return fmt.Errorf("the Mac provider did not allocate all guest ports for service %q", want.GetAlias())
+		}
+		for _, port := range binding.GetFrontendPorts() {
+			if port == 0 || port > 65535 || used[port] {
+				return fmt.Errorf("the Mac provider allocated an invalid or conflicting guest port %d for service %q", port, want.GetAlias())
+			}
+			used[port] = true
 		}
 	}
 	return nil
@@ -135,6 +175,7 @@ type serviceRelay struct {
 	events     chan serviceRelayEvent
 	done       chan struct{}
 	routes     []ServiceConnection
+	endpoints  []*ServiceBinding
 	nestedPort uint32
 	err        error
 
@@ -231,7 +272,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 		return nil, err
 	}
 	ready := make(chan struct{})
-	go relay.readEvents(&stderr, ready, nested)
+	go relay.readEvents(&stderr, ready, nested, bindings)
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, relay.stop())
@@ -267,11 +308,11 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 
 var errServiceRelayStopped = errors.New("Mac service relay stopped")
 
-func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, nested bool) {
+func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, nested bool, bindings []*ServiceBinding) {
 	defer close(r.done)
 	defer r.cancel(errors.New("Mac service relay exited"))
 	scanner := bufio.NewScanner(r.output)
-	if scanner.Scan() && r.readReady(scanner.Text(), nested) {
+	if scanner.Scan() && r.readReady(scanner.Text(), nested, bindings) {
 		close(ready)
 		for scanner.Scan() {
 			index, token, ok := strings.Cut(scanner.Text(), " ")
@@ -299,12 +340,33 @@ func (r *serviceRelay) readEvents(stderr *bytes.Buffer, ready chan<- struct{}, n
 	}
 }
 
-func (r *serviceRelay) readReady(line string, nested bool) bool {
-	value, ok := strings.CutPrefix(line, "READY ")
-	port, err := strconv.ParseUint(value, 10, 16)
-	if !ok || err != nil || nested != (port != 0) {
+func (r *serviceRelay) readReady(line string, nested bool, bindings []*ServiceBinding) bool {
+	fields := strings.Fields(line)
+	if len(fields) != len(r.routes)+2 || fields[0] != "READY" {
 		return false
 	}
+	port, err := strconv.ParseUint(fields[1], 10, 16)
+	if err != nil || nested != (port != 0) {
+		return false
+	}
+	frontends := fields[2:]
+	endpoints := make([]*ServiceBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		endpoint := &ServiceBinding{Alias: binding.Alias, Names: binding.Names, Ports: binding.Ports}
+		for _, value := range frontends[:len(binding.Ports)] {
+			port, err := strconv.ParseUint(value, 10, 16)
+			if err != nil {
+				return false
+			}
+			endpoint.FrontendPorts = append(endpoint.FrontendPorts, uint32(port))
+		}
+		frontends = frontends[len(binding.Ports):]
+		endpoints = append(endpoints, endpoint)
+	}
+	if err := ValidateServiceEndpoints(bindings, endpoints, uint32(port)); err != nil {
+		return false
+	}
+	r.endpoints = endpoints
 	if nested {
 		r.nestedPort = uint32(port)
 		r.routes = append(r.routes, ServiceConnection{Alias: NestedSessionRoute, Port: r.nestedPort})
