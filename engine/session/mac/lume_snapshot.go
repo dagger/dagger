@@ -20,6 +20,10 @@ type vmState struct {
 	SavedState bool   `json:"savedState"`
 }
 
+func (vm vmState) activeMac() bool {
+	return strings.EqualFold(vm.OS, "macos") && (vm.Status == "running" || vm.Status == "starting" || vm.Status == "provisioning")
+}
+
 func listLumeVMs(ctx context.Context) ([]vmState, error) {
 	raw, err := run(ctx, nil, "lume", "ls", "--format", "json")
 	if err != nil {
@@ -54,11 +58,7 @@ func lumeCapacityOccupied(ctx context.Context, _ *macCapacityError) bool {
 	}
 	active := 0
 	for _, vm := range states {
-		if !strings.EqualFold(vm.OS, "macos") {
-			continue
-		}
-		switch vm.Status {
-		case "running", "starting", "provisioning":
+		if vm.activeMac() {
 			active++
 		}
 	}
@@ -137,11 +137,16 @@ func (g *guest) dispose(parent context.Context) (rerr error) {
 	parent, span := startSpan(context.WithoutCancel(parent), "Delete Lume Mac")
 	defer endSpan(span, &rerr)
 	defer g.gateway.close()
-	if g.lumeAllocation != nil {
-		defer func() { rerr = errors.Join(rerr, g.lumeAllocation.finish(rerr == nil)) }()
-	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
+	if a := g.lumeAllocation; a != nil {
+		defer func() { rerr = errors.Join(rerr, a.close()) }()
+		return a.lease.dispose(ctx, func() error { return g.deleteLume(ctx) })
+	}
+	return g.deleteLume(ctx)
+}
+
+func (g *guest) deleteLume(ctx context.Context) (rerr error) {
 	if g.gateway == nil {
 		defer func() { rerr = errors.Join(rerr, closeSharedGateway(ctx, g.vm)) }()
 	}

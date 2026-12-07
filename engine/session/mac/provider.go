@@ -150,6 +150,7 @@ func newProvider(ctx context.Context, host, path string, explicit bool, dataHome
 func (p *Provider) Register(s *grpc.Server) {
 	RegisterMachinesServer(s, p)
 	RegisterInteractiveServer(s, p)
+	RegisterManagementServer(s, p)
 }
 
 // begin joins an operation to the client lifecycle without racing Close.
@@ -586,7 +587,10 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 		}
 		p.mu.Unlock()
 		if discarded != nil {
-			if err := discarded.finish(true); err != nil {
+			if err := discarded.lease.dispose(ctx, func() error { return nil }); err != nil {
+				return nil, errors.Join(err, discarded.close())
+			}
+			if err := discarded.close(); err != nil {
 				return nil, err
 			}
 		}
@@ -612,6 +616,9 @@ func (p *Provider) capture(ctx context.Context, m machine, parent string, r *Pre
 		return nil, err
 	}
 	if err := g.shutdown(ctx); err != nil {
+		return nil, err
+	}
+	if err := g.dedicatedLease().preserveSnapshot(ctx); err != nil {
 		return nil, err
 	}
 	g.gateway.close()
@@ -1139,6 +1146,9 @@ func (m machine) boot(ctx context.Context, parent, name string, onCloned func() 
 		if err := g.lumeAllocation.cloned(); err != nil {
 			return nil, err
 		}
+		var cancel context.CancelFunc
+		ctx, cancel = g.lumeAllocation.lease.watchBoot(ctx)
+		defer cancel()
 	}
 	if onCloned != nil {
 		if err := onCloned(); err != nil {
@@ -1147,6 +1157,11 @@ func (m machine) boot(ctx context.Context, parent, name string, onCloned func() 
 	}
 	if err := g.bootLume(ctx); err != nil {
 		return nil, err
+	}
+	if g.lumeAllocation != nil {
+		if err := g.lumeAllocation.lease.ready(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return g, nil
 }

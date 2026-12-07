@@ -27,15 +27,15 @@ esac
 	j := lumeAllocationJournal(t.TempDir())
 	active, err := j.begin(ctx)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, active.finish(true)) })
+	t.Cleanup(func() { require.NoError(t, active.close()) })
 	require.NoError(t, active.cloned())
 	orphan, err := j.begin(ctx)
 	require.NoError(t, err)
 	require.NoError(t, orphan.cloned())
-	require.NoError(t, orphan.lock.Close())
+	require.NoError(t, orphan.close())
 	starting, err := j.begin(ctx)
 	require.NoError(t, err)
-	require.NoError(t, starting.lock.Close())
+	require.NoError(t, starting.close())
 	const unrelated = "unrelated-vm"
 	require.NoError(t, os.WriteFile(j.path(unrelated), []byte(clonedLumeAllocation), 0600))
 

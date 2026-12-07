@@ -420,17 +420,24 @@ func (pool sharedMacPool) collect(ctx context.Context, reclaimIdle bool, release
 	if err := pool.drain(vm); err != nil {
 		return vm, err
 	}
-	dispose := func(ctx context.Context) error { return (&guest{vm: vm.Name}).dispose(ctx) }
-	if pool.cua != nil {
-		dispose = func(ctx context.Context) error { return pool.cua.disposeShared(ctx, vm.Name) }
-	}
-	if err := dispose(ctx); err != nil {
-		return vm, err
-	}
-	if err := errors.Join(os.RemoveAll(dir), os.Remove(pool.path())); err != nil {
+	if err := pool.dispose(ctx, vm); err != nil {
 		return vm, err
 	}
 	return sharedMacVM{}, nil
+}
+
+// dispose runs under the pool lock, after the generation is fenced.
+func (pool sharedMacPool) dispose(ctx context.Context, vm sharedMacVM) error {
+	var err error
+	if pool.cua != nil {
+		err = pool.cua.disposeShared(ctx, vm.Name)
+	} else {
+		err = (&guest{vm: vm.Name}).dispose(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(os.RemoveAll(filepath.Join(pool.dir, vm.Name)), os.Remove(pool.path()))
 }
 
 func (pool sharedMacPool) scanReferences(vm *sharedMacVM, dir string) (pins, ops int, rerr error) {

@@ -92,7 +92,12 @@ func (p *Provider) acquireGuest(ctx context.Context, environment, state string, 
 		}
 	}
 
+	releaseActivity, err := a.guest.dedicatedLease().admit(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if err := p.admitAffinityOperation(a, use); err != nil {
+		releaseActivity()
 		return nil, nil, nil, err
 	}
 	opCtx, cancel := bindAffinityContext(ctx, a.ctx)
@@ -103,6 +108,7 @@ func (p *Provider) acquireGuest(ctx context.Context, environment, state string, 
 	return opCtx, g, func() error {
 		defer a.operations.Done()
 		defer cancel()
+		defer releaseActivity()
 		return g.release(opCtx)
 	}, nil
 }
@@ -123,7 +129,11 @@ func (a *guestAffinity) acquire(ctx context.Context, p *Provider) {
 	if a.err != nil {
 		return
 	}
-	if _, err := a.guest.runOnLease(ctx, "umask 077 && mkdir "+quote(a.guest.dir), nil); err != nil {
+	_, err := a.guest.runOnLease(ctx, "umask 077 && mkdir "+quote(a.guest.dir), nil)
+	if err == nil {
+		err = a.guest.dedicatedLease().idle()
+	}
+	if err != nil {
 		a.err = errors.Join(err, a.guest.release(ctx))
 		a.guest = nil
 	}

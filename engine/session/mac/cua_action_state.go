@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofrs/flock"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"google.golang.org/grpc/codes"
@@ -114,15 +113,9 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	g.vm = name
 	a := &cuaAllocation{fleet: c, name: name, api: api}
 	g.cuaAllocation = a
-	lock := flock.New(filepath.Join(dir, name+".lease"))
-	if ok, err := lock.TryLock(); !ok {
-		return nil, errors.Join(errors.New("reserve a Mac VM name"), err, lock.Close())
+	if err := a.claim(ctx, dir); err != nil {
+		return nil, err
 	}
-	a.lock = lock
-	recordOwnerTrace(ctx, lock.Path())
-	c.mu.Lock()
-	c.live[a] = struct{}{}
-	c.mu.Unlock()
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, a.dispose(ctx))
@@ -134,6 +127,8 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	if err := api.conn.Invoke(ctx, cuaSandboxRPC+"ForkSandbox", request, &response); err != nil {
 		return nil, c.bootFailure(dir, name, started, err)
 	}
+	ctx, cancel := a.lease.watchBoot(ctx)
+	defer cancel()
 	c.trackRunning(name)
 	if _, err := unpackCuaSandbox(name, response.Sandbox); err != nil {
 		return nil, err
@@ -159,6 +154,9 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 		return nil, err
 	}
 	if err := g.installCuaWorker(ctx, host); err != nil {
+		return nil, err
+	}
+	if err := a.lease.ready(ctx); err != nil {
 		return nil, err
 	}
 	return g, nil

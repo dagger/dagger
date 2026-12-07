@@ -108,6 +108,17 @@ func TestDedicatedMacInventory(t *testing.T) {
 	if row := inventory.Allocations[0]; len(row.TraceIDs) != 1 || row.TraceIDs[0] != inventoryTestTrace {
 		t.Fatalf("unexpected dedicated owner: %v", row.TraceIDs)
 	}
+	if err := os.WriteFile(path+dedicatedMacDraining, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	inventory = AllocationInventory{}
+	inventory.dedicated(dir, "cua")
+	if len(inventory.Warnings) != 0 || len(inventory.Allocations) != 1 || inventory.Allocations[0].State != "draining" {
+		t.Fatalf("unexpected draining allocation %+v", inventory)
+	}
+	if err := os.Remove(path + dedicatedMacDraining); err != nil {
+		t.Fatal(err)
+	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}

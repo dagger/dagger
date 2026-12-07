@@ -30,6 +30,7 @@ type lumeAllocation struct {
 	journal lumeAllocationJournal
 	vm      string
 	lock    *flock.Flock
+	lease   *dedicatedMacLease
 }
 
 func openLumeAllocationJournal() (lumeAllocationJournal, error) {
@@ -88,7 +89,20 @@ func (j lumeAllocationJournal) begin(ctx context.Context) (*lumeAllocation, erro
 			_ = lock.Close()
 			continue
 		}
-		file, err := os.OpenFile(j.path(vm), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		lease := &dedicatedMacLease{record: j.path(vm), owner: lock.Path()}
+		err = lease.withControl(ctx, func() error {
+			file, err := os.OpenFile(j.path(vm), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(file.Sync(), file.Close()); err != nil {
+				return errors.Join(err, lease.remove())
+			}
+			if err := lease.begin(); err != nil {
+				return errors.Join(err, lease.remove())
+			}
+			return nil
+		})
 		if errors.Is(err, fs.ErrExist) {
 			_ = lock.Close()
 			continue
@@ -96,10 +110,7 @@ func (j lumeAllocationJournal) begin(ctx context.Context) (*lumeAllocation, erro
 		if err != nil {
 			return nil, errors.Join(err, lock.Close())
 		}
-		if err := errors.Join(file.Sync(), file.Close()); err != nil {
-			return nil, errors.Join(err, lock.Close())
-		}
-		return &lumeAllocation{journal: j, vm: vm, lock: lock}, nil
+		return &lumeAllocation{journal: j, vm: vm, lock: lock, lease: lease}, nil
 	}
 	return nil, errors.New("cannot reserve a unique Lume allocation record")
 }
@@ -108,15 +119,8 @@ func (a *lumeAllocation) cloned() error {
 	return os.WriteFile(a.journal.path(a.vm), []byte(clonedLumeAllocation), 0600)
 }
 
-func (a *lumeAllocation) finish(disposed bool) error {
-	var err error
-	if disposed {
-		err = os.Remove(a.journal.path(a.vm))
-		if errors.Is(err, fs.ErrNotExist) {
-			err = nil
-		}
-	}
-	return errors.Join(err, a.lock.Close())
+func (a *lumeAllocation) close() error {
+	return errors.Join(a.lease.idle(), a.lock.Close())
 }
 
 func (j lumeAllocationJournal) reap(ctx context.Context) {
@@ -160,7 +164,6 @@ func (j lumeAllocationJournal) reapVM(ctx context.Context, vm string) {
 			return
 		}
 	}
-	if err := (&guest{vm: vm}).dispose(ctx); err == nil {
-		_ = os.Remove(j.path(vm))
-	}
+	lease := dedicatedMacLease{record: j.path(vm), owner: lock.Path()}
+	_ = lease.dispose(ctx, func() error { return (&guest{vm: vm}).dispose(ctx) })
 }
