@@ -18,7 +18,7 @@ sub update_hosts {
     my @lines = <$original>;
     close($original) or die "close guest hosts file: $!\n";
     if ($operation eq 'start') {
-        my %aliases = map { $_->[0] => 1 } @$bindings;
+        my %aliases = map { $_ => 1 } map { @{$_->[0]} } @$bindings;
         for my $line (@lines) {
             my ($entry) = split /#/, $line, 2;
             my (undef, @names) = split ' ', $entry // '';
@@ -26,8 +26,8 @@ sub update_hosts {
         }
         my $suffix = @lines && $lines[-1] !~ /\n\z/ ? ':no-newline' : '';
         for my $binding (@$bindings) {
-            my ($name, $address) = @$binding;
-            push @lines, "$address\t$name\t$marker$suffix\n";
+            my ($names, $address) = @$binding;
+            push @lines, join("\t", $address, @$names, "$marker$suffix") . "\n";
             $suffix = '';
         }
     } else {
@@ -66,18 +66,20 @@ die "invalid service relay directory\n" unless $dir =~ m{\A/private/tmp/dagger-m
 die "invalid service relay operation\n" unless $operation eq 'start' || $operation eq 'remove';
 my $nested = @arguments && $arguments[0] eq '--nested';
 shift @arguments if $nested;
-die "invalid service bindings\n" unless ($nested || @arguments) && @arguments <= 128 && @arguments % 2 == 0;
+die "invalid service bindings\n" unless ($nested || @arguments) && @arguments <= 192 && @arguments % 3 == 0;
 my $marker = "# dagger-mac-service:" . substr($dir, length('/private/tmp/dagger-mac-'));
 my $socket = "$dir/service";
 
 my (%aliases, @bindings);
 while (@arguments) {
-    my ($alias, $ports) = splice(@arguments, 0, 2);
-    die "invalid service alias\n" unless $alias =~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ && !$aliases{$alias}++;
+    my ($address, $names, $ports) = splice(@arguments, 0, 3);
+    die "invalid service address\n" unless $address eq '127.77.0.' . (1 + @bindings);
+    my @names = split /,/, $names;
+    die "invalid service name\n" unless @names &&
+        !grep { $_ !~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ || $aliases{$_}++ } @names;
     my @ports = split /,/, $ports;
     die "invalid service port\n" unless @ports && !grep { $_ !~ /\A[0-9]{1,5}\z/ || $_ < 1 || $_ > 65535 } @ports;
-    my $address = '127.77.0.' . (1 + @bindings);
-    push @bindings, [$alias, $address, \@ports];
+    push @bindings, [\@names, $address, \@ports];
 }
 my $hosts = '/private/etc/hosts';
 

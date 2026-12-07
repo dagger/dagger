@@ -23,6 +23,8 @@ const (
 	OutputChannelHeader = "dagger-mac-output-channel"
 	// ServiceBindingHeader confirms that the guest has configured its service listeners.
 	ServiceBindingHeader = "dagger-mac-service-bindings"
+	// ServiceBindingNamesHeader confirms support for several names per endpoint.
+	ServiceBindingNamesHeader = "dagger-mac-service-binding-names"
 	// ServiceLeaseHeader selects the private lease for a service stream.
 	ServiceLeaseHeader = "dagger-mac-service-lease"
 	// ServiceConnectionHeader selects one pending TCP connection from that lease.

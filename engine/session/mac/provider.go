@@ -770,6 +770,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		if err := stream.SetHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
 			return err
 		}
+		if len(r.ServiceBindings) > 0 {
+			if err := stream.SetHeader(metadata.Pairs(ServiceBindingNamesHeader, "1")); err != nil {
+				return err
+			}
+		}
 	}
 	if nested {
 		if err := g.stageNestedSession(ctx, r.NestedSessionToken, r.NestedSessionClientId, services.nestedPort, len(r.Secrets) != 0); err != nil {

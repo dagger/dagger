@@ -188,6 +188,13 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		if !lease.GetPrivateMachine() || !slices.Contains(header.Get(mac.ServiceBindingHeader), "1") {
 			return nil, errors.New("the Mac provider did not approve service bindings for this lease")
 		}
+		if !slices.Contains(header.Get(mac.ServiceBindingNamesHeader), "1") {
+			for _, binding := range bindings {
+				if len(binding.GetNames()) > 1 {
+					return nil, errors.New("the Mac provider does not support multiple names per service binding")
+				}
+			}
+		}
 		stopRelay, err = startServiceBindingRelay(ctx, cancel, client, ready.GetId(), bindings, ready.GetNestedSessionPort(), false)
 		if err != nil {
 			return nil, err

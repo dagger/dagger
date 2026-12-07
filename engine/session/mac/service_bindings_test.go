@@ -33,6 +33,8 @@ func TestMacServiceBindingValidation(t *testing.T) {
 
 	binding := &ServiceBinding{Alias: "service", Ports: []uint32{80}}
 	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceBindings: []*ServiceBinding{binding}}))
+	grouped := &ServiceBinding{Alias: "Service", Names: []string{"service", "other-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{80}}
+	require.NoError(t, validateServiceBindings(&LeaseRequest{PrivateMachine: true, ServiceBindings: []*ServiceBinding{grouped}}))
 	for _, lease := range []*LeaseRequest{
 		{ServiceBindings: []*ServiceBinding{binding}},
 		{PrivateMachine: true, Affinity: "tenant", ServiceBindings: []*ServiceBinding{binding}},
@@ -40,6 +42,10 @@ func TestMacServiceBindingValidation(t *testing.T) {
 		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{0}}}},
 		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{65536}}}},
 		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Ports: []uint32{80, 80}}}},
+		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"someone-else"}, Ports: []uint32{80}}}},
+		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"service", "SERVICE"}, Ports: []uint32{80}}}},
+		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{grouped, {Alias: "CONTENT-ID.SCOPE.DAGGER.LOCAL", Ports: []uint32{443}}}},
+		{PrivateMachine: true, ServiceBindings: []*ServiceBinding{{Alias: "service", Names: []string{"service", "db..internal"}, Ports: []uint32{80}}}},
 	} {
 		require.Equal(t, codes.InvalidArgument, status.Code(validateServiceBindings(lease)))
 	}
@@ -63,7 +69,7 @@ func TestMacServiceHostsPreserveMetadataAndEdits(t *testing.T) {
 	}
 	update := func(operation string) {
 		t.Helper()
-		const script = `require shift; update_hosts($ARGV[0], $ARGV[1], '# dagger-mac-service:TEST', [['test-service', '127.77.0.1']]);`
+		const script = `require shift; update_hosts($ARGV[0], $ARGV[1], '# dagger-mac-service:TEST', [[['test-service', 'override', 'content-id.scope.dagger.local'], '127.77.0.1']]);`
 		command("/usr/bin/perl", "-e", script, relay, hosts, operation)
 	}
 	command("/usr/bin/xattr", "-w", "com.dagger.test", "before", hosts)
@@ -89,7 +95,7 @@ func TestMacServiceHostsPreserveMetadataAndEdits(t *testing.T) {
 	mtime := time.Unix(1700000000, 123456789)
 	require.NoError(t, os.Chtimes(hosts, mtime, mtime))
 	update("start")
-	check(original+"\n127.77.0.1\ttest-service\t# dagger-mac-service:TEST:no-newline\n", "before\n", mtime)
+	check(original+"\n127.77.0.1\ttest-service\toverride\tcontent-id.scope.dagger.local\t# dagger-mac-service:TEST:no-newline\n", "before\n", mtime)
 	update("remove")
 	check(original, "before\n", mtime)
 
@@ -135,7 +141,10 @@ allowRoot = false
 	g.localDir, err = os.MkdirTemp("/private/tmp", "dagger-service-")
 	require.NoError(t, err)
 
-	bindings := []*ServiceBinding{{Alias: "dagger-service-one", Ports: []uint32{80}}, {Alias: "dagger-service-two", Ports: []uint32{80}}}
+	bindings := []*ServiceBinding{
+		{Alias: "dagger-service-one", Names: []string{"dagger-service-one", "alternate-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{80}},
+		{Alias: "dagger-service-two", Ports: []uint32{80}},
+	}
 	relay, err := g.startServiceRelay(ctx, bindings, false, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, relay.stop()) })
@@ -160,25 +169,27 @@ allowRoot = false
 	require.Equal(t, []string{"1"}, header.Get(ServiceBindingHeader))
 
 	for _, binding := range bindings {
-		result := make(chan struct {
-			body string
-			err  error
-		}, 1)
-		go func() {
-			body, err := g.runOnLease(ctx, "/usr/bin/curl --noproxy '*' -fsS -m 10 http://"+binding.Alias+"/", nil)
-			result <- struct {
+		for _, name := range serviceBindingNames(binding) {
+			result := make(chan struct {
 				body string
 				err  error
-			}{body, err}
-		}()
-		connection, err := events.Recv()
-		require.NoError(t, err)
-		require.Equal(t, binding.Alias, connection.Alias)
-		require.Equal(t, uint32(80), connection.Port)
-		require.NoError(t, answerMacServiceRequest(ctx, client, g.id, connection.Id, binding.Alias))
-		got := <-result
-		require.NoError(t, got.err)
-		require.Equal(t, binding.Alias, got.body)
+			}, 1)
+			go func() {
+				body, err := g.runOnLease(ctx, "/usr/bin/curl --noproxy '*' -fsS -m 10 http://"+name+"/", nil)
+				result <- struct {
+					body string
+					err  error
+				}{body, err}
+			}()
+			connection, err := events.Recv()
+			require.NoError(t, err)
+			require.Equal(t, binding.Alias, connection.Alias)
+			require.Equal(t, uint32(80), connection.Port)
+			require.NoError(t, answerMacServiceRequest(ctx, client, g.id, connection.Id, name, binding.Alias))
+			got := <-result
+			require.NoError(t, got.err)
+			require.Equal(t, binding.Alias, got.body)
+		}
 	}
 	held := make(chan error, 1)
 	go func() {
@@ -224,7 +235,7 @@ func requireMacServicePrefix(t *testing.T, stream Machines_ServiceConnectClient,
 	require.True(t, strings.HasPrefix(data.String(), prefix))
 }
 
-func answerMacServiceRequest(ctx context.Context, client MachinesClient, lease, id, alias string) error {
+func answerMacServiceRequest(ctx context.Context, client MachinesClient, lease, id, name, alias string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	stream, err := client.ServiceConnect(metadata.AppendToOutgoingContext(ctx, ServiceLeaseHeader, lease, ServiceConnectionHeader, id))
@@ -245,7 +256,7 @@ func answerMacServiceRequest(ctx context.Context, client MachinesClient, lease, 
 		}
 		request.Write(frame.Data)
 	}
-	if !strings.Contains(request.String(), "Host: "+alias+"\r\n") {
+	if !strings.Contains(request.String(), "Host: "+name+"\r\n") {
 		return errors.New("unexpected Mac service host header")
 	}
 	response := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(alias), alias)
