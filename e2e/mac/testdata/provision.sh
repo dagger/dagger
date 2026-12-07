@@ -1,11 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
+test "$(uname -s):$(uname -m)" = Darwin:arm64
+
 tools="$PWD/.client-tools"
 export PATH="$tools/bin:$tools/go/bin:$tools/node/bin:$tools/yarn/bin:$PATH"
 export HOME="$PWD/home" TMPDIR="$PWD/tmp"
 mkdir -p "$HOME" "$TMPDIR"
-unset DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN _EXPERIMENTAL_DAGGER_CLI_BIN
+unset DAGGER_ENGINE DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN _EXPERIMENTAL_DAGGER_CLI_BIN
 unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY
 export DOCKER_CONFIG="$HOME/.docker"
 
@@ -15,7 +17,7 @@ docker pull "${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}" >&2
 cd src
 case "${1:-}" in
   go)
-    GOTOOLCHAIN=auto go test -v -p 1 -count=1 -run TestProvision ./...
+    go test -v -p 1 -count=1 -run '^TestProvision$' .
     ;;
   python)
     uv run pytest -xm provision

@@ -184,6 +184,20 @@ source = ".dagger/modules/tla-check"
 [env.release.modules.e2e-mac]
 source = ".dagger/modules/e2e-mac"
 
+[env.release.modules.e2e-mac.settings]
+base = "dag://dagger-dev/go-base"
+
+# Install the release test runner as "go" so its package selector is --go-package.
+[env.release.modules.go]
+source = "github.com/dagger/go@v0.5.0"
+
+[env.release.modules.go.settings]
+base = "dag://e2e-mac/go-base"
+goflags = "-timeout=90m -parallel=4"
+test = ["."]
+build = ["!**"]
+generate = ["!**"]
+
 [modules.engine-lab]
 source = ".dagger/modules/engine-lab"
 # wcprof-report-test tests a dev-only helper: run it after changing the helper.
@@ -249,7 +263,6 @@ clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/e2e-mac"]
-clients = ["dagger.io/docker@9fbde5dd4c8cdb7077d9cd945a93dea21a064b34"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/memory-cake"]

@@ -203,7 +203,9 @@ jobs:
           dagger --env release module settings e2e-mac version "$VERSION"
           dagger --env release module settings e2e-mac release-base "https://$RELEASE_FQDN/dagger"
           dagger --env release module settings e2e-mac engine-image "$ENGINE_IMAGE:$VERSION"
-          dagger --env release check e2e-mac
+          # A release retry must download and test the published artifacts again.
+          printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > e2e/mac/testdata/release-run
+          dagger --env=release check --go-package=e2e/mac
 
   # TODO: daggerize provisioning tests
   test-provision-macos:
