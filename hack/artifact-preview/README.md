@@ -81,7 +81,7 @@ Capture schema metadata with this query. Save the response as `schema.json`:
         keyDescription
       }
       types { name }
-      pathDefinitions(typeAssertion: true) { moduleName uri description dimensions }
+      pathDefinitions(typeAssertion: true) { moduleName uri description dimensions loadError }
       modules {
         name
         objects {

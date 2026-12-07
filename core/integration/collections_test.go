@@ -884,7 +884,6 @@ check.skip = ["deferred/**"]
 `).With(daggerExec("check", "-l", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
 		require.NotContains(t, out, "deferred")
-		require.NotContains(t, out, "dag+check://deferred/load\n")
 		require.Contains(t, out, "dag+check://items/load\n")
 	})
 }

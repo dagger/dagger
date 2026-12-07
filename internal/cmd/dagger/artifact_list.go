@@ -78,6 +78,13 @@ func groupListedArtifacts(items []listedArtifact) []listedArtifact {
 		groups[item.GroupURI] = append(groups[item.GroupURI], item)
 	}
 	for uri, group := range groups {
+		// Legacy group links encode only the type path. It can name both
+		// a collection field and a field on its items.
+		address, err := dagaddress.Parse(uri)
+		if err != nil || address.Path == "" {
+			rows = append(rows, group...)
+			continue
+		}
 		row := group[0]
 		if len(group) > 1 {
 			row.URI = uri
@@ -122,11 +129,16 @@ func reportArtifactList(ctx context.Context, cmd *cobra.Command, output []listed
 
 // Keep explicit input filters even if they include every current key.
 func artifactListHasKeyFilters(cmd *cobra.Command, definitions artifact.Dimensions) (bool, error) {
-	if cmd.Flags().Changed("skip") {
-		return true, nil
-	}
 	keys := artifactKeyFlags(cmd)
-	addresses, err := parseArtifactAddresses(cmd.Flags().Args())
+	inputs := cmd.Flags().Args()
+	if cmd.Flags().Changed("skip") {
+		skips, err := cmd.Flags().GetStringArray("skip")
+		if err != nil {
+			return false, err
+		}
+		inputs = slices.Concat(inputs, skips)
+	}
+	addresses, err := parseArtifactAddresses(inputs)
 	if err != nil {
 		return false, err
 	}

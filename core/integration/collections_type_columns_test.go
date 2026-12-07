@@ -104,6 +104,12 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	require.NoError(t, err)
 	links := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, links, 4)
+	group, err := base.With(daggerExec("list", "--type=CollectionsCell", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Len(t, strings.Fields(group), 1)
+	replayedGroup, err := base.With(daggerExec("list", "-a", "-f=link", strings.TrimSpace(group))).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, links, strings.Fields(replayedGroup))
 	apiByLink := map[string]item{}
 	for _, cell := range cells.Items {
 		apiByLink[cell.URI] = cell

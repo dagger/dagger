@@ -620,7 +620,30 @@ func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjec
 	if receivers == nil {
 		return readArtifactCollection(ctx, artifact)
 	}
-	return receivers.collection(ctx, artifact, readArtifactCollection)
+	identity, err := artifactCollectionIdentity(artifact)
+	if err != nil {
+		return nil, nil, err
+	}
+	root := artifact.Node
+	for root.Parent != nil {
+		root = root.Parent
+	}
+	key := collectionReadKey{identity, root.Name, root.Module.Self(), artifact.ContextWorkspace.Self(), artifact.View}
+	receivers.mu.Lock()
+	snapshot := receivers.collections[key]
+	if snapshot == nil {
+		snapshot = &collectionRead{}
+		receivers.collections[key] = snapshot
+	}
+	receivers.mu.Unlock()
+
+	snapshot.once.Do(func() {
+		snapshot.value, snapshot.keys, snapshot.err = readArtifactCollection(ctx, artifact)
+	})
+	if snapshot.err == nil {
+		receivers.store(artifact, snapshot.value)
+	}
+	return snapshot.value, snapshot.keys, snapshot.err
 }
 
 func readArtifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjectResult, []collectionKey, error) {
@@ -672,33 +695,6 @@ type collectionRead struct {
 	value dagql.AnyObjectResult
 	keys  []collectionKey
 	err   error
-}
-
-func (r *artifactReceivers) collection(ctx context.Context, receiver *Artifact, read func(context.Context, *Artifact) (dagql.AnyObjectResult, []collectionKey, error)) (dagql.AnyObjectResult, []collectionKey, error) {
-	identity, err := artifactCollectionIdentity(receiver)
-	if err != nil {
-		return nil, nil, err
-	}
-	root := receiver.Node
-	for root.Parent != nil {
-		root = root.Parent
-	}
-	key := collectionReadKey{identity, root.Name, root.Module.Self(), receiver.ContextWorkspace.Self(), receiver.View}
-	r.mu.Lock()
-	snapshot := r.collections[key]
-	if snapshot == nil {
-		snapshot = &collectionRead{}
-		r.collections[key] = snapshot
-	}
-	r.mu.Unlock()
-
-	snapshot.once.Do(func() {
-		snapshot.value, snapshot.keys, snapshot.err = read(ctx, receiver)
-	})
-	if snapshot.err == nil {
-		r.store(receiver, snapshot.value)
-	}
-	return snapshot.value, snapshot.keys, snapshot.err
 }
 
 type artifactReceiversKey struct{}

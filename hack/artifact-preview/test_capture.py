@@ -138,7 +138,10 @@ class ModernCaptureTest(unittest.TestCase):
         items = [{'moduleName': 'app', 'uri': 'dag+check://?app-item=before.x.y',
                   'path': ['app', 'before', 'health-check'],
                   'dimensionKeys': [{'dimension': 'AppItems', 'key': 'before.x.y'}]}]
-        first, second = capture_entries(schema, items)
+        schema['pathDefinitions'].append({'moduleName': 'broken', 'uri': 'dag+check://broken/load',
+                                          'dimensions': ['module', 'name'], 'loadError': 'invalid module'})
+        first, second, broken = capture_entries(schema, items)
+        self.assertEqual(['load'], broken['LocalPath'])
         self.assertEqual(['healthCheck'], first['LocalPath'])
         self.assertEqual(['before'], first['Collections'][0]['Fields'])
         self.assertEqual(['x.y'], first['Items'][0]['Keys'])

@@ -3,7 +3,6 @@ package daggercmd
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -41,16 +40,16 @@ func readArtifactListPaths(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return nil, err
 	}
+	names := artifactTypesByScheme(response.Node.Types)
 	for i := range response.Node.PathDefinitions {
 		path := &response.Node.PathDefinitions[i]
 		addr, err := dagaddress.Parse(path.URI)
 		if err != nil {
 			return nil, err
 		}
-		for _, typ := range response.Node.Types {
-			id := "type:" + typ.Name
-			if slices.Contains(addr.Types, cliName(typ.Name)) && !slices.Contains(path.Dimensions, id) {
-				path.Dimensions = append(path.Dimensions, id)
+		if len(addr.Types) == 1 {
+			if typ := names[addr.Types[0]]; typ != "" && !slices.Contains(path.Dimensions, "type:"+typ) {
+				path.Dimensions = append(path.Dimensions, "type:"+typ)
 			}
 		}
 	}
@@ -213,6 +212,10 @@ func prepareCanonicalArtifactCLIPaths(items []listedArtifact, paths []artifactLi
 				typ = strings.TrimPrefix(coordinate.Dimension, "type:")
 			}
 		}
+		if typ == "" {
+			item.CLIPath = item.URI
+			continue
+		}
 		fullPath := item.fullPath()
 		selector := canonicalArtifactCLISelector{module: module, name: name, typ: typ, fullPath: fullPath, dimensions: dimensions}
 		encoded, _ := json.Marshal([]any{module, name, typ, fullPath, dimensions})
@@ -223,9 +226,6 @@ func prepareCanonicalArtifactCLIPaths(items []listedArtifact, paths []artifactLi
 			cache[key] = needPath
 		}
 		if needPath {
-			if typ == "" {
-				return fmt.Errorf("artifact %q has no type for an exact CLI selector", item.URI)
-			}
 			item.CLIPath = (&dagaddress.Address{Types: []string{cliName(typ)}, Path: fullPath, Query: []dagaddress.Pair{{Dimension: "type:" + typ, Key: "/" + fullPath, HasKey: true}}}).String()
 		}
 	}

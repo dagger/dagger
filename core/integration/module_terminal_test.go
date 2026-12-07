@@ -62,12 +62,9 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 		modDir := terminalFixtureMod(ctx, t, "terminal-default")
 		cacheTerminalModule(ctx, t, modDir, "-m", ".", "api", "functions")
 
-		out, err := hostDaggerExecRaw(ctx, t, modDir, "shell", "-l", "-f=link")
+		out, err := hostDaggerOutput(ctx, t, modDir, "shell", "-l", "-f=link")
 		require.NoError(t, err)
-		expanded, err := hostDaggerExecRaw(ctx, t, modDir, "shell", "-la", "-f=link")
-		require.NoError(t, err)
-		require.Contains(t, string(out), "dag+container://")
-		require.Equal(t, expanded, out)
+		require.ElementsMatch(t, []string{"dag+container://", "dag+directory://"}, strings.Fields(string(out)))
 
 		console, err := newTUIConsole(t, 60*time.Second)
 		require.NoError(t, err)

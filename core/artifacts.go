@@ -230,6 +230,14 @@ func (a *Artifact) addCanonicalURIQualifiers(addr *dagaddress.Address, opts Arti
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: artifact.ModuleDimension, Key: a.ModuleName, HasKey: a.ModuleName != "", Absent: a.ModuleName == ""})
 	}
 	if !opts.DimensionKeys {
+		// A literal collection path selects the collection. Its dimension
+		// selects the items under that path.
+		if node := a.Node; node != nil && node.CollectionKey != nil && node.CollectionDimension != nil {
+			id := node.CollectionDimension.CollectionType
+			if id != "" && !slices.Contains(presence, id) {
+				addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id})
+			}
+		}
 		for _, id := range presence {
 			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id})
 		}

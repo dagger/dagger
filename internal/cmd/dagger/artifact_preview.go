@@ -265,7 +265,14 @@ func (capture *artifactPreviewCapture) projectEntry(i int, selection *artifactPr
 	if artifact.PathNeedsModule(capture.addressPaths, capture.addressPaths[i], true) {
 		schemaURI.Query = append(schemaURI.Query, artifactPreviewModuleSelector(e.Module))
 	}
-	for _, dimension := range artifact.PathPresenceDimensions(capture.addressPaths, capture.addressPaths[i], true) {
+	presence := artifact.PathPresenceDimensions(capture.addressPaths, capture.addressPaths[i], true)
+	if len(e.LocalPath) == 0 && len(e.Collections) > 0 {
+		dimension := e.Collections[len(e.Collections)-1].Type
+		if !slices.Contains(presence, dimension) {
+			schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension})
+		}
+	}
+	for _, dimension := range presence {
 		schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension})
 	}
 	for _, dimension := range artifact.PathAbsentDimensions(capture.addressPaths, capture.addressPaths[i], true) {

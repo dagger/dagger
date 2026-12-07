@@ -517,6 +517,19 @@ type artifactListOptions struct {
 	dimension *artifact.Dimension
 }
 
+func artifactTypesByScheme(types []struct{ Name string }) map[string]string {
+	names := make(map[string]string, len(types))
+	for _, typ := range types {
+		scheme := cliName(typ.Name)
+		if _, exists := names[scheme]; exists {
+			names[scheme] = ""
+		} else {
+			names[scheme] = typ.Name
+		}
+	}
+	return names
+}
+
 // Read the same public Artifact fields for table, link, and command output.
 func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, opts artifactListOptions) ([]listedArtifact, error) {
 	id, err := selection.ID(ctx)
@@ -572,6 +585,7 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	if opts.linksOnly {
 		return response.Node.Items, nil
 	}
+	names := artifactTypesByScheme(response.Node.Types)
 	for i := range response.Node.Items {
 		item := &response.Node.Items[i]
 		item.CollectionItem = opts.dimension != nil
@@ -594,9 +608,9 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		if err != nil {
 			return nil, err
 		}
-		for _, typ := range response.Node.Types {
-			if slices.Contains(address.Types, cliName(typ.Name)) {
-				item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + typ.Name, strings.Join(item.Path, "/")})
+		if len(address.Types) == 1 {
+			if typ := names[address.Types[0]]; typ != "" {
+				item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + typ, strings.Join(item.Path, "/")})
 			}
 		}
 	}
