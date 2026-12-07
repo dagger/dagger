@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	dagtel "github.com/dagger/otel-go"
 )
 
 const sharedContainerWorkerDir = "/private/var/db/dagger-mac-worker-v1"
@@ -137,7 +139,9 @@ fi
 /usr/bin/install -o root -g wheel -m 0644 /Users/dagger/.ssh/authorized_keys "$key"
 `
 
-func (g *guest) prepareSharedContainer(ctx context.Context, root string) error {
+func (g *guest) prepareSharedContainer(ctx context.Context, root string) (rerr error) {
+	ctx, span := startSpan(ctx, "Prepare Mac command user", dagtel.Internal())
+	defer endSpan(span, &rerr)
 	if !ValidContainerRoot(root) {
 		return errors.New("invalid shared Mac workspace")
 	}
