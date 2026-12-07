@@ -1,7 +1,7 @@
 use strict;
 use warnings;
 use Errno qw(EAGAIN EINTR);
-use Fcntl qw(O_NOFOLLOW O_RDONLY);
+use Fcntl qw(O_NOFOLLOW O_RDONLY LOCK_EX);
 use File::Basename qw(dirname);
 use File::Temp qw(tempfile);
 use IO::Select;
@@ -20,8 +20,9 @@ sub update_hosts {
     if ($operation eq 'start') {
         my %aliases = map { $_ => 1 } map { @{$_->[0]} } @$bindings;
         for my $line (@lines) {
-            my ($entry) = split /#/, $line, 2;
-            my (undef, @names) = split ' ', $entry // '';
+            my ($entry, $comment) = split /#/, $line, 2;
+            my ($address, @names) = split ' ', $entry // '';
+            next if ($address // '') eq '127.0.0.1' && ($comment // '') =~ /\A dagger-mac-service:[A-Z2-7]+(?::no-newline)?\s*\z/;
             die "service alias already exists in the guest hosts file\n" if grep { $aliases{lc $_} } @names;
         }
         my $suffix = @lines && $lines[-1] !~ /\n\z/ ? ':no-newline' : '';
@@ -40,7 +41,14 @@ sub update_hosts {
             }
         }
         return if @kept == @lines;
-        chomp $kept[-1] if $missing_newline && $missing_newline == @kept;
+        if ($missing_newline) {
+            if ($missing_newline == @kept) {
+                chomp $kept[-1];
+            } else {
+                # The next lease now owns the newline before this group.
+                $kept[$missing_newline] =~ s/(\t# dagger-mac-service:[A-Z2-7]+)\n\z/$1:no-newline\n/;
+            }
+        }
         @lines = @kept;
     }
     my ($next, $name) = tempfile('dagger-hosts-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
@@ -91,7 +99,7 @@ my $socket = "$dir/service";
 my (%aliases, %excluded_ports, @bindings);
 while (@arguments) {
     my ($address, $names, $ports) = splice(@arguments, 0, 3);
-    die "invalid service address\n" unless $address eq '127.77.0.' . (1 + @bindings);
+    die "invalid service address\n" unless $address eq '127.0.0.1';
     my @names = split /,/, $names;
     die "invalid service name\n" unless @names &&
         !grep { $_ !~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ || $aliases{$_}++ } @names;
@@ -102,11 +110,17 @@ while (@arguments) {
 }
 my $hosts = '/private/etc/hosts';
 
-if ($operation eq 'remove') {
+sub update_lease_hosts {
+    sysopen(my $lock, '/private/var/db', O_RDONLY | O_NOFOLLOW)
+        or die "open Mac service hosts lock: $!\n";
+    my @info = stat($lock);
+    die "invalid Mac service hosts lock\n" unless -d _ && $info[4] == 0 && !($info[2] & 022);
+    flock($lock, LOCK_EX) or die "lock Mac service hosts: $!\n";
     update_hosts($hosts, $operation, $marker, \@bindings);
-    for my $binding (@bindings) {
-        system('/sbin/ifconfig', 'lo0', 'inet', $binding->[1], '-alias') == 0 or die "remove service address\n";
-    }
+}
+
+if ($operation eq 'remove') {
+    update_lease_hosts();
     exit 0;
 }
 
@@ -120,23 +134,16 @@ sub listen_on_loopback {
 }
 my @frontend_ports;
 if (@bindings) {
-    open(my $interface, '-|', '/sbin/ifconfig', 'lo0') or die "read guest loopback: $!\n";
-    my %addresses = map { /^\s*inet (\S+)/ ? ($1 => 1) : () } <$interface>;
-    close($interface) or die "read guest loopback: $!\n";
-    for my $binding (@bindings) {
-        die "Mac service address already exists on guest loopback\n" if $addresses{$binding->[1]};
-    }
     for my $binding (@bindings) {
         my (undef, $address, $ports) = @$binding;
-        system('/sbin/ifconfig', 'lo0', 'inet', $address, 'netmask', '255.255.255.255', 'alias') == 0 or die "add service address\n";
         push @frontend_ports, listen_on_loopback($address) for @$ports;
     }
-    update_hosts($hosts, $operation, $marker, \@bindings);
+    update_lease_hosts();
 
     my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
     die "the Mac service relay requires a non-root guest account\n"
         unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
-    # Only the name, address and initial TCP bind need root. No guest connection
+    # Only the hosts file update needs root. No guest connection
     # is accepted until the process has dropped its root credentials.
     $) = "$gid $gid";
     setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";

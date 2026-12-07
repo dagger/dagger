@@ -173,6 +173,30 @@ func TestMacServiceHostsPreserveMetadataAndEdits(t *testing.T) {
 	require.NoError(t, os.Chtimes(hosts, edited, edited))
 	update("remove")
 	check(original+"\n"+addition, "after\n", edited)
+
+	require.NoError(t, os.WriteFile(hosts, []byte(original), 0640))
+	const overlap = `
+require shift;
+my ($hosts, $first, $last) = @ARGV;
+my $bindings = [[['same-alias'], '127.0.0.1']];
+update_hosts($hosts, 'start', '# dagger-mac-service:FIRST', $bindings);
+update_hosts($hosts, 'start', '# dagger-mac-service:SECOND', $bindings);
+update_hosts($hosts, 'remove', "# dagger-mac-service:$first", $bindings);
+open(my $file, '<', $hosts) or die $!;
+my @owners = grep { /same-alias/ } <$file>;
+die 'lost the remaining lease name' unless @owners == 1 && $owners[0] =~ /dagger-mac-service:$last/;
+update_hosts($hosts, 'remove', "# dagger-mac-service:$last", $bindings);
+`
+	for _, first := range []string{"FIRST", "SECOND"} {
+		last := "FIRST"
+		if first == last {
+			last = "SECOND"
+		}
+		command("/usr/bin/perl", "-e", overlap, relay, hosts, first, last)
+		data, err := os.ReadFile(hosts)
+		require.NoError(t, err)
+		require.Equal(t, original, string(data))
+	}
 }
 
 func TestLiveMacServiceBindings(t *testing.T) {
@@ -211,8 +235,8 @@ allowRoot = false
 	originalResolvers := readResolvers()
 
 	bindings := []*ServiceBinding{
-		{Alias: "dagger-service-one", Names: []string{"dagger-service-one", "alternate-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{80}},
-		{Alias: "dagger-service-two", Ports: []uint32{80}},
+		{Alias: "dagger-service-one", Names: []string{"dagger-service-one", "alternate-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{4242}},
+		{Alias: "dagger-service-two", Ports: []uint32{4242}},
 	}
 	relay, err := g.startServiceRelay(ctx, bindings, false, false)
 	require.NoError(t, err)
@@ -242,11 +266,11 @@ allowRoot = false
 		for _, name := range serviceBindingNames(binding) {
 			answer, err := g.runOnLease(ctx, argv([]string{"/usr/bin/dig", "+short", "+time=2", "+tries=1", name + ".", "A"}), nil)
 			require.NoError(t, err)
-			require.Equal(t, serviceBindingAddress(i), strings.TrimSpace(answer), name)
+			require.Equal(t, serviceBindingAddress, strings.TrimSpace(answer), name)
 			if name == binding.Alias {
 				answer, err = g.runOnLease(ctx, argv([]string{"/usr/bin/dig", "+tcp", "+short", "+time=2", "+tries=1", name + ".", "A"}), nil)
 				require.NoError(t, err)
-				require.Equal(t, serviceBindingAddress(i), strings.TrimSpace(answer), name)
+				require.Equal(t, serviceBindingAddress, strings.TrimSpace(answer), name)
 			}
 			result := make(chan struct {
 				body string
@@ -262,13 +286,63 @@ allowRoot = false
 			connection, err := events.Recv()
 			require.NoError(t, err)
 			require.Equal(t, binding.Alias, connection.Alias)
-			require.Equal(t, uint32(80), connection.Port)
+			require.Equal(t, uint32(4242), connection.Port)
 			require.NoError(t, answerMacServiceRequest(ctx, client, g.id, connection.Id, fmt.Sprintf("%s:%d", name, relay.endpoints[i].FrontendPorts[0]), binding.Alias))
 			got := <-result
 			require.NoError(t, got.err)
 			require.Equal(t, binding.Alias, got.body)
 		}
 	}
+
+	other := newGuest(g.config)
+	other.endpoint, other.parent, other.cuaAllocation = g.endpoint, g, g.cuaAllocation
+	_, err = other.runOnLease(ctx, "umask 077; /bin/mkdir "+quote(other.dir), nil)
+	require.NoError(t, err)
+	otherBindings := []*ServiceBinding{{Alias: "dagger-service-one", Ports: []uint32{4242}}}
+	otherRelay, err := other.startServiceRelay(ctx, otherBindings, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(other.localDir)) })
+	t.Cleanup(func() { require.NoError(t, otherRelay.stop()) })
+	otherPort := otherRelay.endpoints[0].FrontendPorts[0]
+	require.NotEqual(t, relay.endpoints[0].FrontendPorts[0], otherPort)
+	p.mu.Lock()
+	p.connections[other.id] = leaseSocket{services: otherRelay, ctx: ctx}
+	p.mu.Unlock()
+	otherEvents, err := client.ServiceConnections(ctx, &ServiceConnectionsRequest{Lease: other.id})
+	require.NoError(t, err)
+	_, err = otherEvents.Header()
+	require.NoError(t, err)
+	checkOther := func() {
+		t.Helper()
+		const name = "dagger-service-one"
+		host := fmt.Sprintf("%s:%d", name, otherPort)
+		answer, err := other.runOnLease(ctx, argv([]string{"/usr/bin/dig", "+short", "+time=2", "+tries=1", name + ".", "A"}), nil)
+		require.NoError(t, err)
+		require.Equal(t, serviceBindingAddress, strings.TrimSpace(answer))
+		answer, err = other.runOnLease(ctx, argv([]string{"/usr/bin/dscacheutil", "-q", "host", "-a", "name", name}), nil)
+		require.NoError(t, err)
+		require.Contains(t, answer, "ip_address: "+serviceBindingAddress)
+		type result struct {
+			body string
+			err  error
+		}
+		output := make(chan result, 1)
+		go func() {
+			body, err := other.runOnLease(ctx, "/usr/bin/curl --noproxy '*' -fsS -m 10 http://"+host+"/", nil)
+			output <- result{body, err}
+		}()
+		event, err := otherEvents.Recv()
+		require.NoError(t, err)
+		require.Equal(t, name, event.Alias)
+		require.Equal(t, uint32(4242), event.Port)
+		require.NoError(t, answerMacServiceRequest(ctx, client, other.id, event.Id, host, "second lease"))
+		got := <-output
+		require.NoError(t, got.err)
+		require.Equal(t, "second lease", got.body)
+	}
+	checkOther()
+	_, err = other.runOnLease(ctx, "! /usr/bin/nc -z -w 2 dagger-service-one 4242", nil)
+	require.NoError(t, err)
 	held := make(chan error, 1)
 	go func() {
 		script := `use IO::Socket::INET;
@@ -296,9 +370,14 @@ die 'service relay left the guest socket open';`
 	require.NoError(t, relay.stop())
 	require.NoError(t, <-held)
 	cancelEvents()
-	require.NoError(t, g.removeServiceBindings(ctx, bindings, false))
+
+	checkOther()
+	answer, err := other.runOnLease(ctx, "/usr/bin/dig +short +time=2 +tries=1 content-id. A", nil)
+	require.NoError(t, err)
+	require.Empty(t, answer)
+	require.NoError(t, otherRelay.stop())
 	require.Equal(t, originalResolvers, readResolvers())
-	_, err = g.runOnLease(ctx, "! /usr/bin/grep -F dagger-mac-service: /private/etc/hosts && ! /sbin/ifconfig lo0 | /usr/bin/grep -F 127.77.", nil)
+	_, err = g.runOnLease(ctx, "! /usr/bin/grep -F dagger-mac-service: /private/etc/hosts && ! /sbin/ifconfig lo0 | /usr/bin/grep -F 127.77. && ! /bin/test -e /private/var/db/dagger-service-dns.json", nil)
 	require.NoError(t, err)
 }
 

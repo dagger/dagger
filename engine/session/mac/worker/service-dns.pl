@@ -1,8 +1,11 @@
 use strict;
 use warnings;
+use Fcntl qw(O_NOFOLLOW O_RDONLY LOCK_EX);
+use File::Temp qw(tempfile);
 use IO::Select;
 use IO::Socket::IP;
 use IPC::Open2 qw(open2);
+use JSON::PP qw(decode_json encode_json);
 use POSIX qw(WNOHANG setgid setuid);
 use Socket qw(AF_INET AF_INET6 SOCK_DGRAM SOCK_STREAM inet_aton inet_pton);
 
@@ -68,19 +71,22 @@ sub configure_servers {
 }
 
 sub verify_resolver {
-    my ($address, $expected) = @_;
+    my ($address, $active, $replacement) = @_;
     # configd updates resolv.conf asynchronously after networksetup returns.
     for (1 .. 40) {
         my @active = resolvers();
-        return if $expected ? @active && $active[0] eq $address : !grep { $_ eq $address } @active;
+        my %active = map { $_ => 1 } @active;
+        return if $active ? @active && $active[0] eq $address
+            : !$active{$address} && (!defined($replacement) || $active{$replacement});
         select(undef, undef, undef, 0.1);
     }
     die "Mac guest resolver did not apply service DNS configuration\n";
 }
 
 sub restored_servers {
-    my ($lease_address, $original, @current) = @_;
+    my ($lease_address, $original, $replacement, @current) = @_;
     return unless grep { $_ eq $lease_address } @current;
+    return [map { $_ eq $lease_address ? $replacement : $_ } @current] if defined $replacement;
     # Restore the original servers if the action left the lease setting alone.
     # Otherwise keep the action's servers and remove only the lease address.
     return [@$original] if @current == 1;
@@ -127,7 +133,7 @@ sub reply_header {
 }
 
 sub question {
-    my ($packet, $address_by_name) = @_;
+    my ($packet, $lookup_address) = @_;
     return if length($packet) < 12;
     my ($id, $flags, $count) = unpack('n3', $packet);
     return if ($flags & 0x8000) || ($flags & 0x7800) || $count != 1;
@@ -147,7 +153,7 @@ sub question {
     my $response_flags = 0x8080 | ($flags & 0x0110); # QR, RA, and the client's RD/CD
     return [$id, $response_flags, $query, undef]
         if grep { index($_, '.') >= 0 } @labels;
-    my $address = $address_by_name->{lc(join('.', @labels))};
+    my $address = $lookup_address->(lc(join('.', @labels)));
     my $answer;
     if (defined($address) && $class == 1) {
         my $has_address = $type == 1 || $type == 255;
@@ -192,7 +198,7 @@ sub forward_request {
 }
 
 sub run_server {
-    my ($udp, $tcp, $address_by_name, $upstreams, $upstream_port) = @_;
+    my ($udp, $tcp, $lookup_address, $upstreams, $upstream_port) = @_;
     my $quit = 0;
     local $SIG{TERM} = sub { $quit = 1 };
     local $SIG{INT} = $SIG{TERM};
@@ -213,7 +219,7 @@ sub run_server {
             } else {
                 $sender = recv($udp, $packet, 65535, 0);
                 next unless defined $sender;
-                $query = question($packet, $address_by_name);
+                $query = question($packet, $lookup_address);
                 next unless $query;
                 if (defined $query->[3]) {
                     send($udp, $query->[3], 0, $sender);
@@ -237,7 +243,7 @@ sub run_server {
                 while (defined(my $size = read_bytes($client, 2))) {
                     $packet = read_bytes($client, unpack('n', $size));
                     last unless defined $packet;
-                    $query = question($packet, $address_by_name);
+                    $query = question($packet, $lookup_address);
                     last unless $query;
                     my $reply = $query->[3] // forward_request($packet, $query, 1, $upstreams, $upstream_port);
                     last unless write_bytes($client, pack('n', length($reply)) . $reply);
@@ -266,25 +272,73 @@ sub drop_privileges {
         or die "drop Mac service DNS privileges: $!\n";
 }
 
-sub run_lease {
-    my @args = @_;
-    my %address_by_name;
-    while (@args) {
-        my ($address, $names) = splice(@args, 0, 2);
-        $address_by_name{$_} = $address for split(/,/, $names);
+sub registered_service_address {
+    my ($hosts, $name) = @_;
+    open(my $file, '<', $hosts) or return;
+    while (my $line = <$file>) {
+        my ($entry, $comment) = split /#/, $line, 2;
+        next unless ($comment // '') =~ /\A dagger-mac-service:[A-Z2-7]+(?::no-newline)?\s*\z/;
+        my ($address, @names) = split ' ', $entry;
+        return $address if ($address // '') eq '127.0.0.1' && grep { $_ eq $name } @names;
     }
+    return;
+}
+
+my $registry_dir = '/private/var/db';
+my $registry_path = "$registry_dir/dagger-service-dns.json";
+
+sub lock_registry {
+    sysopen(my $lock, $registry_dir, O_RDONLY | O_NOFOLLOW)
+        or die "open Mac service DNS lock: $!\n";
+    my @info = stat($lock);
+    die "invalid Mac service DNS lock\n" unless -d _ && $info[4] == 0 && !($info[2] & 022);
+    flock($lock, LOCK_EX) or die "lock Mac service DNS registry: $!\n";
+    return $lock;
+}
+
+sub read_registry {
+    if (!sysopen(my $file, $registry_path, O_RDONLY | O_NOFOLLOW)) {
+        return if $!{ENOENT};
+        die "open Mac service DNS registry: $!\n";
+    } else {
+        my @info = stat($file);
+        die "invalid Mac service DNS registry\n" unless -f _ && $info[4] == 0 && $info[3] == 1;
+        local $/;
+        return decode_json(<$file>);
+    }
+}
+
+sub write_registry {
+    my ($registry) = @_;
+    if (!@{$registry->{addresses}}) {
+        unlink($registry_path) or $!{ENOENT} or die "remove the Mac service DNS registry: $!\n";
+        return;
+    }
+    my ($file, $path) = tempfile('dagger-service-dns-XXXXXXXX', DIR => $registry_dir, UNLINK => 1);
+    print {$file} encode_json($registry) or die "write Mac service DNS registry: $!\n";
+    close($file) or die "close Mac service DNS registry: $!\n";
+    rename($path, $registry_path) or die "replace Mac service DNS registry: $!\n";
+}
+
+sub run_lease {
     $ENV{LC_ALL} = 'C';
-    my @upstreams = resolvers();
-    my $service_id = primary_service_id();
+    my $lock = lock_registry();
+    my $registry = read_registry();
+    my $service_id = defined($registry) ? $registry->{service_id} : primary_service_id();
     my $service = service_name($service_id);
     defined $service or die "cannot find the name of the primary Mac guest network service\n";
-    my @original = configured_servers($service);
+    $registry //= {
+        service_id => $service_id,
+        upstreams => [resolvers()],
+        original => [configured_servers($service)],
+        addresses => [],
+    };
     my %occupied = loopback_addresses();
-    $occupied{$_} = 1 for (@upstreams, @original);
+    $occupied{$_} = 1 for (@{$registry->{upstreams}}, @{$registry->{original}}, @{$registry->{addresses}});
     my ($address) = grep { !$occupied{$_} } map { "127.77.1.$_" } 1 .. 16;
     defined $address or die "cannot find a free Mac service DNS loopback address\n";
 
-    my ($worker, $added, $configured, $failure);
+    my ($worker, $added, $registered, $failure);
     local $SIG{PIPE} = 'IGNORE';
     local $SIG{TERM} = sub { die "Mac service DNS stopped by TERM\n" };
     local $SIG{HUP} = sub { die "Mac service DNS stopped by HUP\n" };
@@ -297,13 +351,14 @@ sub run_lease {
         $worker = fork();
         defined $worker or die "start Mac service DNS worker: $!\n";
         if ($worker == 0) {
+            close($lock);
             $SIG{TERM} = 'DEFAULT';
             $SIG{HUP} = 'DEFAULT';
             close(STDIN);
             close(STDOUT);
             eval {
                 drop_privileges();
-                run_server($udp, $tcp, \%address_by_name, \@upstreams, 53);
+                run_server($udp, $tcp, sub { registered_service_address('/private/etc/hosts', @_) }, $registry->{upstreams}, 53);
                 1;
             } or do {
                 print STDERR $@;
@@ -313,9 +368,14 @@ sub run_lease {
         }
         close($tcp);
         close($udp);
-        $configured = 1;
-        configure_servers($service, $address);
-        verify_resolver($address, 1);
+        push @{$registry->{addresses}}, $address;
+        $registered = 1;
+        write_registry($registry);
+        if (@{$registry->{addresses}} == 1) {
+            configure_servers($service, $address);
+            verify_resolver($address, 1);
+        }
+        undef $lock;
         my $stdin = IO::Select->new(\*STDIN);
         my $ready = 0;
         for (;;) {
@@ -332,18 +392,28 @@ sub run_lease {
         1;
     } or $failure = $@;
 
-    if ($configured) {
+    $lock //= lock_registry();
+    if ($registered) {
         eval {
-            my $current_name = service_name($service_id);
-            if (defined $current_name) {
-                my $restored = restored_servers($address, \@original, configured_servers($current_name));
-                if (defined $restored) {
-                    configure_servers($current_name, @$restored);
-                    join("\n", configured_servers($current_name)) eq join("\n", @$restored)
-                        or die "could not verify Mac guest DNS settings after cleanup\n";
+            $registry = read_registry() // $registry;
+            my @remaining = grep { $_ ne $address } @{$registry->{addresses}};
+            if (($registry->{addresses}[0] // '') eq $address) {
+                my $current_name = service_name($service_id);
+                my $replacement;
+                if (defined $current_name) {
+                    my @current = configured_servers($current_name);
+                    my $restored = restored_servers($address, $registry->{original}, $remaining[0], @current);
+                    if (defined $restored) {
+                        $replacement = $remaining[0];
+                        configure_servers($current_name, @$restored);
+                        join("\n", configured_servers($current_name)) eq join("\n", @$restored)
+                            or die "could not verify Mac guest DNS settings after cleanup\n";
+                    }
                 }
+                verify_resolver($address, 0, $replacement);
             }
-            verify_resolver($address, 0);
+            $registry->{addresses} = \@remaining;
+            write_registry($registry);
             1;
         } or $failure .= $@;
     }
