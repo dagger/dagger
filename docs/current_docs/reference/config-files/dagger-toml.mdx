@@ -113,7 +113,7 @@ source = "./app"
 race = true
 ```
 
-An omitted argument takes its value from the table of its function. A `dagger call` flag keeps its value, and so does an argument in a query from a client that did not serve the module. A setting of another object applies to every call of that object's function, however the call reached the object. Function, object and argument names match in any case. Values follow the same rules as `settings`: a path names a workspace `Directory` or `File`, and an address such as `env://TOKEN` names a `Secret`.
+An omitted argument takes its value from the table of its function. A `dagger call` flag keeps its value, and so does an argument in a query from a client that did not serve the module. A generated client that this file declares in `clients` gets the function settings as it gets `settings`: each one replaces the value the client passes for that argument, also in the self calls of the module it serves. A setting of another object applies to every call of that object's function, however the call reached the object. Function, object and argument names match in any case. Values follow the same rules as `settings`: a path names a workspace `Directory` or `File`, and an address such as `env://TOKEN` names a `Secret`.
 
 `dagger module settings` names a function setting `<function>.<argument>`, or `<object>.<function>.<argument>`:
 
