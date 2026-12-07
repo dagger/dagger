@@ -60,25 +60,14 @@ func macClientForMethod(ctx context.Context, method string) (mac.Client, error) 
 	if err != nil {
 		return nil, err
 	}
-	md, err := q.NonModuleParentClientMetadata(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if md == nil || md.ClientID == "" {
-		return nil, errors.New("Mac machines require an attached client")
-	}
 	bk, err := q.Engine(ctx)
 	if err != nil {
 		return nil, err
 	}
-	caller, err := bk.GetHostServiceCaller(ctx, md.ClientID)
-	if err != nil {
-		return nil, err
+	if bk == nil || bk.GetMacProvisioningClient == nil {
+		return nil, errors.New("Mac machines require an attached client")
 	}
-	if !caller.Supports(method) {
-		return nil, errors.New("this Dagger client does not supply Mac machines")
-	}
-	return mac.NewTracingMachinesClient(caller.Conn()), nil
+	return bk.GetMacProvisioningClient(ctx, method)
 }
 
 // ResolveMacState resolves the caller's provider and prepares the required state.
@@ -735,6 +724,18 @@ func BindMacSession[T dagql.Typed](ctx context.Context, res dagql.ObjectResult[T
 // Action wrappers use live evaluation metadata. A new engine cannot bind
 // their handles even if a client reconnects with the same session ID.
 var macWorkspaceHandleEpoch = rand.Text()
+
+func MacProvisioningResourceMarker(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (dagql.Result[dagql.Boolean], error) {
+	res, err := dagql.NewResultForCurrentCall(ctx, dagql.Boolean(true))
+	if err != nil {
+		return res, err
+	}
+	handle, err := dagql.MacProvisioningResourceHandle(ctx)
+	if err != nil {
+		return res, err
+	}
+	return res.WithSessionResourceHandle(ctx, handle)
+}
 
 func bindMacWorkspaceHandle(ctx context.Context, private bool) (dagql.SessionResourceHandle, error) {
 	cache, err := dagql.EngineCache(ctx)

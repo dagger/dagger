@@ -168,7 +168,12 @@ func (a *RemoteCacheAdapter) Export(ctx context.Context, req protocol.Export, kn
 		logExport(req, skipped, nil, time.Since(start), local, busyReport{})
 		return consume(ctx, remotecache.Export{Skipped: skipped})
 	}
-	selection := dagql.ValueSelection{Outputs: outputs, LeaveOutOutputsOutsideClosure: true, Known: known}
+	selection := dagql.ValueSelection{
+		Outputs:                       outputs,
+		LeaveOutOutputsOutsideClosure: true,
+		ExcludeMacProvisioningResults: true,
+		Known:                         known,
+	}
 	for _, root := range roots {
 		selection.Roots = append(selection.Roots, root.result)
 	}

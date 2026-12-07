@@ -1775,6 +1775,9 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 		if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
 			return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
 		} else if ok {
+			if err := state.cache.observeMacProvisioningAccess(callCtx, hit); err != nil {
+				return nil, err
+			}
 			return hit, nil
 		}
 	}

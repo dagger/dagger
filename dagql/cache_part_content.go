@@ -975,12 +975,12 @@ func (c *Cache) installChainPart(ctx context.Context, receiver AnyResult, source
 		}
 		watch.again(ctx, receiver.cacheSharedResult(), source.target)
 		c.lockGraphForCtx(commitCtx, workPart)
-		if !c.offerAllowedLocked(source.sessionID, source.offerOwner) {
+		if !c.offerAllowedLocked(source.resourceScope(), source.offerOwner) {
 			c.egraphMu.Unlock()
 			return partRefused("chain: offer owner not allowed")
 		}
 		c.retainOfferOwnerLocked(source.offerOwner)
-		selected := &PartSourceLease{cache: c, sourceID: source.sourceID, offerOwner: source.offerOwner, descriptor: source.Descriptor(), target: clonePartAddress(source.target), offer: source.offer, readiness: PartDownloadable, route: source.route, offerRev: source.offerRev, sessionID: source.sessionID, record: source.record}
+		selected := &PartSourceLease{cache: c, sourceID: source.sourceID, offerOwner: source.offerOwner, descriptor: source.Descriptor(), target: clonePartAddress(source.target), offer: source.offer, readiness: PartDownloadable, route: source.route, offerRev: source.offerRev, sessionID: source.sessionID, macAuthority: source.macAuthority, record: source.record}
 		c.egraphMu.Unlock()
 		prepareCtx, endPrepare := profInstallStep(commitCtx, "prepare")
 		prepared, err := c.PrepareReadyPart(prepareCtx, receiver, selected, permit)

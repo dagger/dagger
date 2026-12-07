@@ -460,6 +460,7 @@ func decodePersistedResultEnvelope(ctx context.Context, dec *PersistDecodeContex
 		reqs := set.NewTreeSet(compareSessionResourceHandles)
 		reqs.Insert(env.SessionResourceHandle)
 		shared.requiredSessionResources = reqs
+		shared.updateMacProvisioningResourceFlag()
 		return res
 	}
 	call := dec.Call()

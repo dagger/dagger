@@ -18,6 +18,9 @@ type ValueSelection struct {
 	// LeaveOutOutputsOutsideClosure leaves out a selected output whose entry
 	// the captured closure doesn't hold, instead of refusing the selection.
 	LeaveOutOutputsOutsideClosure bool
+	// ExcludeMacProvisioningResults keeps caller-owned Mac output out of the
+	// remote cache. It also excludes roots that reach such output.
+	ExcludeMacProvisioningResults bool
 	// EveryRoot sends every root or none: a capture that would leave a root
 	// out consumes nothing, and returns a RootsLeftOutError naming the roots
 	// it left out, before it opens any chain.

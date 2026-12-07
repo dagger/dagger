@@ -1,0 +1,124 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/mac"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// macProvisioningRoute is a sealed link to the client that started the
+// nested execution. Cross-session links also end with the exec endpoint.
+type macProvisioningRoute struct {
+	parent    *clientRecord
+	done      <-chan struct{}
+	authority string
+	used      *atomic.Bool
+	disabled  bool
+}
+
+func (srv *Server) newMacProvisioningRoute(ctx context.Context) (*macProvisioningRoute, error) {
+	parent, err := srv.nonModuleParentClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	route := &macProvisioningRoute{
+		parent:    parent.clientRecord,
+		authority: parent.cacheMacProvisioningAuthority(),
+		used:      engine.NestedMacUse(ctx), disabled: engine.InheritedMacProvisioningDisabled(ctx),
+	}
+	if route.disabled {
+		route.authority = ""
+	}
+	return route, nil
+}
+
+func (route *macProvisioningRoute) providerSource() (*clientRecord, error) {
+	var source *clientRecord
+	for ; route != nil; route = source.macProvisioningParent {
+		if route.used != nil {
+			route.used.Store(true)
+		}
+		if route.disabled {
+			return nil, status.Error(codes.FailedPrecondition, "service sessions cannot inherit a Mac provisioning route")
+		}
+		select {
+		case <-route.done:
+			return nil, status.Error(codes.Unavailable, "the exec endpoint for Mac provisioning is closed")
+		default:
+		}
+		source = route.parent
+		sess := source.daggerSession
+		sess.scopeMu.Lock()
+		accepting := source.accepting && sess.state.Load() == sessionStateInitialized
+		sess.scopeMu.Unlock()
+		if !accepting {
+			return nil, status.Error(codes.Unavailable, "the parent client for Mac provisioning is closed")
+		}
+	}
+	return source, nil
+}
+
+func (route *macProvisioningRoute) useCachedOutput(ctx context.Context) error {
+	source, err := route.providerSource()
+	if err != nil {
+		return err
+	}
+	_, available, err := source.daggerSession.resolveClientAttachableCaller(ctx, source, true, nil)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return status.Error(codes.Unavailable, "the parent Mac provisioning attachable is unavailable")
+	}
+	return nil
+}
+
+func (srv *Server) macProvisioningClient(ctx context.Context, method string) (mac.Client, error) {
+	if !strings.HasPrefix(method, "/dagger.mac.Machines/") && !strings.HasPrefix(method, "/dagger.mac.Interactive/") {
+		return nil, status.Error(codes.PermissionDenied, "the Mac provisioning route requires a provisioning method")
+	}
+	client, err := srv.nonModuleParentClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	source := client.clientRecord
+	source.daggerSession.scopeMu.Lock()
+	inert := source.inertAttachables
+	source.daggerSession.scopeMu.Unlock()
+	if inert {
+		return nil, status.Error(codes.PermissionDenied, "SDK client access to host session attachables is denied")
+	}
+	inherited := source.macProvisioningParent != nil
+	if inherited {
+		source, err = source.macProvisioningParent.providerSource()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sess := source.daggerSession
+	// New work must fail promptly if an inherited attachable disconnected.
+	// A root client can still be initializing its own attachables.
+	caller, ok, err := sess.resolveClientAttachableCaller(ctx, source, inherited, sess.getClientCaller)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, status.Error(codes.Unavailable, "the parent Mac provisioning attachable is unavailable")
+	}
+	if !caller.Supports(method) {
+		return nil, errors.New("this Dagger client does not supply Mac machines")
+	}
+	conn := caller.Conn()
+	if conn == nil {
+		return nil, fmt.Errorf("Mac provisioning client %q has no attachable connection", source.clientID)
+	}
+	return mac.NewTracingMachinesClient(conn), nil
+}

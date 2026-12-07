@@ -1530,6 +1530,13 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 		return nil
 	}
 
+	endpointCtx, closeEndpoint := context.WithCancel(ctx)
+	state.cleanups.Add("cancel new session endpoint", cleanups.Infallible(closeEndpoint))
+	handler, err := c.SessionHandler.NewExecSessionHandler(endpointCtx)
+	if err != nil {
+		return fmt.Errorf("create new session handler: %w", err)
+	}
+
 	listener, err := runInNetNS(ctx, state, func() (net.Listener, error) {
 		return net.Listen("tcp", "127.0.0.1:0")
 	})
@@ -1550,7 +1557,7 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 			if req.URL.Path == engine.QueryEndpoint {
 				state.slot.Release()
 			}
-			c.SessionHandler.ServeHTTPToNewSession(resp, req)
+			handler.ServeHTTP(resp, req)
 		}),
 		Protocols: protocols,
 	}

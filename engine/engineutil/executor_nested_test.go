@@ -55,7 +55,8 @@ func (handler *nestedTransportSessionHandler) ServeHTTPToNestedClient(
 	handler.served.Add(1)
 }
 
-func (handler *nestedTransportSessionHandler) ServeHTTPToNewSession(http.ResponseWriter, *http.Request) {
+func (handler *nestedTransportSessionHandler) NewExecSessionHandler(context.Context) (http.Handler, error) {
+	return http.NotFoundHandler(), nil
 }
 
 func TestNestedClientParentUsesHeldScopeNotContextMetadata(t *testing.T) {

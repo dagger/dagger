@@ -44,6 +44,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/session/h2c"
+	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/session/pipe"
 	"github.com/dagger/dagger/engine/session/prompt"
 	"github.com/dagger/dagger/engine/session/store"
@@ -97,6 +98,8 @@ type Opts struct {
 	GetHostServiceCaller func(context.Context, string) (SessionCaller, error)
 	GetMainClientCaller  func(context.Context) (SessionCaller, error)
 	GetRegistryResolver  func(context.Context) (*serverresolver.Resolver, error)
+	// GetMacProvisioningClient uses the held execution scope and its Mac route.
+	GetMacProvisioningClient func(context.Context, string) (mac.Client, error)
 
 	Interactive        bool
 	InteractiveCommand []string
@@ -126,7 +129,7 @@ type sessionHandler interface {
 	RegisterNestedClientTransportForExec(ctx context.Context, metadata *engine.ClientMetadata, parentClientID, attachablesClientID string, fromExecHelper bool) (*engine.NestedClientTransport, error)
 	ExpectNestedExecAttachables(sessionID, attachablesClientID string) (fail func(error), done func(), err error)
 	ServeHTTPToNestedClient(w http.ResponseWriter, r *http.Request, transport *engine.NestedClientTransport, metadata *engine.ClientMetadata, callerClientID string, inertAttachables bool, moduleContext dagql.AnyObjectResult, functionCall dagql.Typed)
-	ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request)
+	NewExecSessionHandler(context.Context) (http.Handler, error)
 }
 
 func NewOpts(opts Opts) (*Opts, error) {

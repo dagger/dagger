@@ -104,6 +104,7 @@ func (srv *Server) registerNestedClientTransport(
 	if metadata.ClientID == parentClientID {
 		return nil, fmt.Errorf("client ancestry cycle: client %q cannot be its own parent", metadata.ClientID)
 	}
+	inheritMacProvisioning := attachablesClientID != "" || hostFromParent
 	telemetryUnread := nestedTelemetryUnread(metadata.ClientID, attachablesClientID, hostFromParent)
 
 	srv.daggerSessionsMu.RLock()
@@ -154,6 +155,17 @@ func (srv *Server) registerNestedClientTransport(
 	if err != nil {
 		return nil, fmt.Errorf("validate client ancestry: %w", err)
 	}
+	var macRoute *macProvisioningRoute
+	macAuthority := parent.cacheMacProvisioningAuthority()
+	macCacheRoute := parent.macProvisioningCacheRoute
+	if inheritMacProvisioning {
+		macRoute, err = srv.newMacProvisioningRoute(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve parent Mac provisioning route: %w", err)
+		}
+		macAuthority = macRoute.authority
+		macCacheRoute = macRoute
+	}
 	var inertAttachables bool
 	var hostServiceProxyClientID string
 	if hostFromParent {
@@ -196,6 +208,9 @@ func (srv *Server) registerNestedClientTransport(
 		attachablesFromExecHelper: fromExecHelper,
 		attachablesFromParent:     hostFromParent,
 		hostServiceProxyClientID:  hostServiceProxyClientID,
+		macProvisioningParent:     macRoute,
+		macProvisioningAuthority:  macAuthority,
+		macProvisioningCacheRoute: macCacheRoute,
 		inertAttachables:          inertAttachables,
 		accepting:                 true,
 		telemetryUnread:           telemetryUnread,
@@ -576,7 +591,22 @@ func (sess *daggerSession) acquireRootClientScope(
 		delete(client.lifecycleLeases, sess.nextScopeID)
 		return engine.ClientScope{}, err
 	}
-	return scope, nil
+	return client.withMacProvisioningScope(scope), nil
+}
+
+func (client *clientRuntime) withMacProvisioningScope(scope engine.ClientScope) engine.ClientScope {
+	scope = scope.WithMacProvisioningAuthority(client.cacheMacProvisioningAuthority())
+	if client.macProvisioningCacheRoute != nil {
+		scope = scope.WithMacProvisioningUse(client.macProvisioningCacheRoute.useCachedOutput)
+	}
+	return scope
+}
+
+func (client *clientRuntime) cacheMacProvisioningAuthority() string {
+	if client.clientMetadata.InertAttachables && client.mod.Self() == nil {
+		return ""
+	}
+	return client.macProvisioningAuthority
 }
 
 // newClientLifecycleLeaseLocked publishes one lease. sess.scopeMu must be held.

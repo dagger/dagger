@@ -292,7 +292,7 @@ type Server interface {
 type queryKey struct{}
 
 func ContextWithQuery(ctx context.Context, q *Query) context.Context {
-	return context.WithValue(ctx, queryKey{}, q)
+	return dagql.WithMacProvisioningAccess(context.WithValue(ctx, queryKey{}, q), ObservePrivateMac)
 }
 
 func CurrentQuery(ctx context.Context) (*Query, error) {

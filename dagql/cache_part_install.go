@@ -348,6 +348,7 @@ func (c *Cache) applyPartDependenciesLocked(ctx context.Context, receiver *share
 	for row, req := range requirements {
 		if !sessionResourceSetsEqual(row.requiredSessionResources, req) {
 			row.requiredSessionResources = req
+			row.updateMacProvisioningResourceFlag()
 			row.requiredSessionResourcesGen.Add(1)
 		}
 	}
@@ -460,7 +461,7 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 		if source.delegation != nil {
 			found = source.delegation.currentLocked(c, source, row)
 		} else {
-			for _, candidate := range c.collectPartCandidatesLocked(row, source.lookup, source.sessionID) {
+			for _, candidate := range c.collectPartCandidatesLocked(row, source.lookup, source.resourceScope()) {
 				if candidate.row == source.source {
 					found = true
 					break
@@ -470,7 +471,7 @@ func (c *Cache) CommitReadyPart(ctx context.Context, p *PreparedReadyPart) (_ *R
 		if !found {
 			return nil, PartInstallRefused, partRefused("commit: donor no longer eligible")
 		}
-	} else if p.original == nil && !c.offerAllowedLocked(source.sessionID, source.offerOwner) {
+	} else if p.original == nil && !c.offerAllowedLocked(source.resourceScope(), source.offerOwner) {
 		return nil, PartInstallRefused, partRefused("commit: offer owner not allowed")
 	}
 	for _, dep := range p.deps {

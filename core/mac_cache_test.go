@@ -150,10 +150,6 @@ func (s *macCacheTestServer) Engine(context.Context) (*engineutil.Client, error)
 	return s.client, nil
 }
 
-func (s *macCacheTestServer) NonModuleParentClientMetadata(context.Context) (*engine.ClientMetadata, error) {
-	return &engine.ClientMetadata{ClientID: "mac-provider"}, nil
-}
-
 func macCacheTestContext(t *testing.T, provider mac.MachinesServer) (context.Context, *FunctionCall) {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
@@ -174,11 +170,12 @@ func macCacheTestContext(t *testing.T, provider mac.MachinesServer) (context.Con
 	root := NewRoot(&macCacheTestServer{
 		mockServer: mockServer{functionCall: call},
 		client: &engineutil.Client{Opts: &engineutil.Opts{
-			GetHostServiceCaller: func(_ context.Context, id string) (engineutil.SessionCaller, error) {
-				if id != "mac-provider" {
-					return nil, status.Error(codes.PermissionDenied, "wrong Mac provider")
+			GetMacProvisioningClient: func(_ context.Context, method string) (mac.Client, error) {
+				caller := macCacheTestCaller{conn: conn, cacheProof: cacheProof, pinProof: cacheProof && p.scope != ""}
+				if !caller.Supports(method) {
+					return nil, status.Error(codes.Unimplemented, "unsupported Mac provisioning method")
 				}
-				return macCacheTestCaller{conn: conn, cacheProof: cacheProof, pinProof: cacheProof && p.scope != ""}, nil
+				return mac.NewTracingMachinesClient(caller.Conn()), nil
 			},
 		}},
 	})
