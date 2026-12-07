@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/dagql/call/callpbv1"
@@ -17,6 +18,59 @@ func walkTestSpanID(n int) SpanID {
 	var id trace.SpanID
 	binary.BigEndian.PutUint64(id[:], uint64(n))
 	return SpanID{SpanID: id}
+}
+
+func TestWalkShowsWorkUnderExpandedCheck(t *testing.T) {
+	db := NewDB()
+	start := time.Unix(100, 0)
+	root := testID(7)
+	check, body, work := testID(1), testID(2), testID(3)
+	internal, encapsulated, detail := testID(4), testID(5), testID(6)
+	db.addCall("check-body", &callpbv1.Call{Field: "__check_node", Type: &callpbv1.Type{NamedType: "Void"}})
+	db.ImportSnapshots([]SpanSnapshot{
+		{ID: root, StartTime: start, Name: "checks"},
+		{ID: check, ParentID: root, StartTime: start, CheckName: "node", RollUpLogs: true, RollUpSpans: true},
+		{ID: body, ParentID: check, StartTime: start, CallDigest: "check-body", Internal: true, Passthrough: true},
+		{ID: work, ParentID: body, StartTime: start, Name: "Mac action"},
+		{ID: internal, ParentID: body, StartTime: start, Internal: true, Name: "internal work"},
+		{ID: encapsulated, ParentID: check, StartTime: start, Encapsulated: true, Passthrough: true},
+		{ID: detail, ParentID: encapsulated, StartTime: start, Name: "encapsulated work"},
+	})
+
+	for _, tc := range []struct {
+		name      string
+		verbosity int
+		expanded  bool
+		filter    bool
+		visible   []SpanID
+	}{
+		{name: "default rollup", verbosity: 1, visible: []SpanID{check}},
+		{name: "expanded", verbosity: 1, expanded: true, visible: []SpanID{check, work}},
+		{name: "expanded with a filter", verbosity: 1, expanded: true, filter: true, visible: []SpanID{check}},
+		{name: "show internal work", verbosity: 3, expanded: true, visible: []SpanID{check, work, internal, detail}},
+		{name: "expand at full verbosity", verbosity: 5, visible: []SpanID{check, work, internal, detail}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := FrontendOpts{Verbosity: tc.verbosity, ZoomedSpan: root}
+			if tc.expanded {
+				opts.SpanExpanded = map[SpanID]bool{check: true}
+			}
+			if tc.filter {
+				opts.Filter = func(span *Span) WalkDecision {
+					if span.ID == body {
+						return WalkSkip
+					}
+					return WalkContinue
+				}
+			}
+			rows := db.RowsView(opts).Rows(opts)
+			var visible []SpanID
+			for _, row := range rows.Order {
+				visible = append(visible, row.Span.ID)
+			}
+			require.ElementsMatch(t, tc.visible, visible)
+		})
+	}
 }
 
 // randomTraceDB builds a small random trace: nested spans, some running,

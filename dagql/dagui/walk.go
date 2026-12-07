@@ -228,12 +228,9 @@ func (w *spanWalker) ownMode(span *Span) spanMode {
 	if !w.opts.ShouldShow(w.db, span) {
 		return modeDrop
 	}
-	if (span.Passthrough && !w.opts.Debug) ||
-		// We inserted a stub for this span, but never received data for it.
-		// This can happen if we're within a larger trace - we'll allocate our
-		// parent, but not actually see it, so just move along to its
-		// children.
-		!span.Received {
+	if !span.Received {
+		// A missing parent can have children in this trace. Visit them in
+		// place of the stub.
 		return modeThrough
 	}
 	if w.opts.Filter != nil {
@@ -243,6 +240,9 @@ func (w *spanWalker) ownMode(span *Span) spanMode {
 		case WalkPassthrough:
 			return modeThrough
 		}
+	}
+	if span.Passthrough && !w.opts.Debug {
+		return modeThrough
 	}
 	return modeBuild
 }
