@@ -36,6 +36,17 @@ func (c *Client) SupportsTelemetryFeature(feature string) bool {
 	return c.telemetryFeatures[feature]
 }
 
+// ContinuedStore reports whether this session continued an earlier session's
+// store (enginetel.LiveStoreBaseHeader), and where its own rows start: the
+// earlier sessions' rows, cursors and row IDs are then valid in it. A
+// session whose store started with it reports false.
+func (c *Client) ContinuedStore() (enginetel.LiveStoreBase, bool) {
+	if c.storeBase == nil {
+		return enginetel.LiveStoreBase{}, false
+	}
+	return *c.storeBase, true
+}
+
 // LogsPresence reports whether this client's log push omits display text
 // (see Params.EngineLogsPresence): EngineLogs then sees presence records for
 // it, and the frontend must read it with QueryLogs.

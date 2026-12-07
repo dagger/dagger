@@ -361,6 +361,151 @@ func TestOTLPConsumerReconnectsFromLastCursor(t *testing.T) {
 	require.Equal(t, 2, requests)
 }
 
+// A subscription opened without a cursor starts where the engine says in its
+// hello frame -- a session continuing a store starts at the store's end --
+// so the client takes that cursor as its own: the terminal cursor then
+// matches, and what TelemetryBarrier waits for counts from there. A cursor
+// the client sent itself is kept, whatever the hello says.
+func TestOTLPConsumerAdoptsHelloCursor(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// data is the cursor of a data frame after the hello; 0 for none.
+		hello, data, terminal int64
+		delivered            int64
+	}{
+		{name: "no rows", hello: 12, terminal: 12, delivered: 12},
+		{name: "rows after the start", hello: 12, data: 15, terminal: 15, delivered: 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			require.NoError(t, enginetel.WriteLiveHello(&stream, tc.hello))
+			if tc.data > 0 {
+				require.NoError(t, enginetel.WriteLiveFrame(&stream, tc.data, []byte("batch")))
+			}
+			require.NoError(t, enginetel.WriteLiveTerminal(&stream, tc.terminal))
+			var requests int
+			httpClient := &httpClient{
+				inner: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						requests++
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{enginetel.LiveContentType}},
+							Body:       io.NopCloser(bytes.NewReader(stream.Bytes())),
+							Request:    req,
+						}, nil
+					}),
+				},
+			}
+			telemetryGroup := new(errgroup.Group)
+			delivered := &deliveredCursor{}
+			consumer := &otlpConsumer{
+				httpClient: httpClient,
+				path:       "/v1/traces",
+				eg:         telemetryGroup,
+				delivered:  delivered,
+			}
+			require.NoError(t, consumer.Consume(context.Background(), func([]byte, liveTelemetryEncoding) error { return nil }))
+			require.NoError(t, telemetryGroup.Wait(), "the terminal cursor matches the adopted one")
+			require.Equal(t, 1, requests)
+			delivered.mu.Lock()
+			got := delivered.cursor
+			delivered.mu.Unlock()
+			require.Equal(t, tc.delivered, got)
+		})
+	}
+}
+
+// The first response tells whether the session continued a store, and where
+// its own rows start.
+func TestOTLPConsumerReadsStoreBase(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		header string
+		want   *enginetel.LiveStoreBase
+	}{
+		{header: "", want: nil},
+		{header: "12,340,7", want: &enginetel.LiveStoreBase{Spans: 12, Logs: 340, Metrics: 7}},
+		{header: "bogus", want: nil},
+	} {
+		var stream bytes.Buffer
+		require.NoError(t, enginetel.WriteLiveHello(&stream, 0))
+		require.NoError(t, enginetel.WriteLiveTerminal(&stream, 0))
+		header := http.Header{"Content-Type": []string{enginetel.LiveContentType}}
+		if tc.header != "" {
+			header.Set(enginetel.LiveStoreBaseHeader, tc.header)
+		}
+		telemetryGroup := new(errgroup.Group)
+		consumer := &otlpConsumer{
+			httpClient: &httpClient{inner: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(stream.Bytes())), Request: req}, nil
+			})}},
+			path: "/v1/traces",
+			eg:   telemetryGroup,
+		}
+		require.NoError(t, consumer.Consume(context.Background(), func([]byte, liveTelemetryEncoding) error { return nil }))
+		require.NoError(t, telemetryGroup.Wait())
+		require.Equal(t, tc.want, consumer.storeBase, tc.header)
+	}
+}
+
+// A resumed subscription keeps its own cursor: the hello only echoes it.
+func TestOTLPConsumerKeepsResumeCursorOverHello(t *testing.T) {
+	t.Parallel()
+
+	var requests int
+	httpClient := &httpClient{
+		inner: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				var stream bytes.Buffer
+				switch requests {
+				case 1:
+					if err := enginetel.WriteLiveHello(&stream, 5); err != nil {
+						return nil, err
+					}
+					if err := enginetel.WriteLiveFrame(&stream, 7, []byte("one")); err != nil {
+						return nil, err
+					}
+				case 2:
+					if cursor := req.Header.Get(enginetel.LiveCursorHeader); cursor != "7" {
+						return nil, fmt.Errorf("resume cursor = %q, want 7", cursor)
+					}
+					// A hello that disagrees must not move a cursor the
+					// client resumed from.
+					if err := enginetel.WriteLiveHello(&stream, 3); err != nil {
+						return nil, err
+					}
+					if err := enginetel.WriteLiveTerminal(&stream, 7); err != nil {
+						return nil, err
+					}
+				default:
+					return nil, fmt.Errorf("unexpected request %d", requests)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{enginetel.LiveContentType}},
+					Body:       io.NopCloser(bytes.NewReader(stream.Bytes())),
+					Request:    req,
+				}, nil
+			}),
+		},
+	}
+	telemetryGroup := new(errgroup.Group)
+	consumer := &otlpConsumer{
+		httpClient:     httpClient,
+		path:           "/v1/logs",
+		eg:             telemetryGroup,
+		reconnectDelay: time.Millisecond,
+	}
+	require.NoError(t, consumer.Consume(context.Background(), func([]byte, liveTelemetryEncoding) error { return nil }))
+	require.NoError(t, telemetryGroup.Wait())
+	require.Equal(t, 2, requests)
+}
+
 // The engine announces a row it had to skip (one too large for any frame) as
 // an empty data frame, so the client's cursor must advance on it and the
 // terminal cursor must then match.
