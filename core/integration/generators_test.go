@@ -1435,7 +1435,7 @@ func (GeneratorsSuite) TestWorkspaceGenerateReportsLoadFailureDetail(ctx context
 			With(daggerExec("generate", "--no-apply")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, out, "Good.generate")
 		require.Contains(t, out, "SKIPPED MODULES")
 		requireSkipDetail(t, out)
 		// Only the skipped-module rows describe the failures, and they never
@@ -1785,7 +1785,7 @@ func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *test
 		})
 		return fix != ""
 	}, time.Minute, 100*time.Millisecond)
-	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri(typeAssertion:true)}}}}}`, fix)).Stdout(ctx)
+	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri}}}}}`, fix)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["packages","generate"],"uri":%q}}}}}`, fix), out)
 

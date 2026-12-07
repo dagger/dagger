@@ -320,7 +320,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	workspace := []*Artifact{
 		// The workspace's own roster is shadowed by the bound one, including
 		// its load failure and its workspace main shorthand.
-		{ModuleName: "roster", Path: []string{"roster", "members"}, TypeName: "Directory"},
+		{ModuleName: "roster", Path: []string{"roster", "members"}, TypeName: "File"},
 		{ModuleName: "roster", Path: []string{"roster", "load"}, TypeName: "Check", LoadFailure: &ModuleLoadFailure{Name: "roster"}},
 		{ModuleName: "Roster", Path: []string{"lint"}, TypeName: "Check"},
 		{ModuleName: "app", Path: []string{"app", "build"}, TypeName: "Container"},
@@ -338,7 +338,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, all.Selector.Paths)
 	require.Equal(t, []string{"app/build", "git-tools/head", "roster/members", "roster/members/dir"}, paths(all))
-	require.Same(t, bound[0], all.Entries[2], "the bound roster wins")
+	require.Equal(t, "Directory", all.Entries[2].TypeName, "the bound roster wins")
 
 	// Workspace.artifacts narrows its entries but keeps all loaded dimensions.
 	narrowedWorkspace := &Artifacts{Entries: workspace[3:], AllDimensions: (&Artifacts{Entries: workspace}).DimensionDefinitions()}
@@ -358,7 +358,7 @@ func TestMergeScopeArtifacts(t *testing.T) {
 	all, err = mergeScopeArtifacts(t.Context(), bound, shadowed, fresh, &Artifacts{Entries: workspace}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"app/build", "git-tools/head", "lint", "roster/load", "roster/members"}, paths(all))
-	require.Same(t, workspace[0], all.Entries[4], "the workspace roster wins")
+	require.Equal(t, "File", all.Entries[4].TypeName, "the workspace roster wins")
 	// Not where the workspace has no roster, nor one that failed to load:
 	// the binding is all there is.
 	for _, ws := range [][]*Artifact{workspace[3:], workspace[1:2]} {

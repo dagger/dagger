@@ -836,7 +836,16 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 		return []*ModTreeNode{nil}, nil
 	}
 	if slices.ContainsFunc(filters, func(filter ArtifactDimensionFilter) bool {
-		return filter.Absent && dimensionMatches(node.CollectionDimension, filter.Dimension)
+		if !dimensionMatches(node.CollectionDimension, filter.Dimension) {
+			return false
+		}
+		if filter.Absent {
+			return true
+		}
+		prefix := node.filterKey("", filter.MatrixKeys)
+		return prefix != "" && filter.Keys != nil && !slices.ContainsFunc(filter.Keys, func(key string) bool {
+			return strings.HasPrefix(key, prefix)
+		})
 	}) {
 		return nil, nil
 	}

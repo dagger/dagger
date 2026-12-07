@@ -63,16 +63,15 @@ source = "dang"
 		{"--good"},
 		{"--good", "--check=verify"},
 		{"--module=good", "--check=verify"},
-		// The listing names its rows' flags.
-		{"--good", "-l"},
-		{"--good", "--check=verify", "-l", "--all"},
+		{"--good", "-l", "-f=link"},
+		{"--good", "--check=verify", "-l", "--all", "-f=link"},
 	} {
 		t.Run(strings.Join(selector, " ")+" excludes unrelated module failures", func(ctx context.Context, t *testctx.T) {
 			args := append([]string{"check"}, selector...)
 			args = append(args, "--generated=false", "--progress=report", "-vv")
 			out, err := base.With(daggerExec(args...)).CombinedOutput(ctx)
 			require.NoError(t, err, out)
-			require.Contains(t, out, "verify")
+			require.Contains(t, out, "Good.verify")
 			require.NotContains(t, out, "intentionally invalid")
 			require.NotContains(t, out, "modules/bad")
 		})

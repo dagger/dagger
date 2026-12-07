@@ -988,9 +988,13 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 	}
 	if addr.Matrix != "" {
 		conflict := selected.Selector.Matrix != "" && selected.Selector.Matrix != addr.Matrix
-		missing := !exact && !conflict && selected.missingMatrix([]string{addr.Matrix})
+		scoped := slices.ContainsFunc(addr.Query, func(p dagaddress.Pair) bool {
+			return p.Dimension == artifact.ModuleDimension && p.HasKey
+		})
+		// A different installation can supply the same matrix as the failed one.
+		keepFailures := !exact && !conflict && (scoped || selected.missingMatrix([]string{addr.Matrix}))
 		selected = selected.filter(func(e *Artifact) bool {
-			return e.MatrixName() == addr.Matrix || missing && e.LoadFailure != nil
+			return e.MatrixName() == addr.Matrix || keepFailures && e.LoadFailure != nil
 		})
 		if conflict {
 			selected.Selector.Paths = []string{}

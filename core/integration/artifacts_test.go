@@ -381,6 +381,7 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
     emptyChain: filterUri(uri: "dag://?expertise=staff/worker") { filterUri(uri: "dag://?expertise=staff/other") { uri items { uri } } }
     loaded: filterUri(uri: "dag://?expertise=good/helper") { items { uri } }
     loadedMatrix: filterUri(uri: "dag://#Good.helper") { items { uri } }
+    failedInstall: filterUri(uri: "dag://#Good.helper&module=staff") { items { uri } }
     missingMatrix: filterUri(uri: "dag://#Unknown.helper&module=staff") { items { uri } }
     missing: filterUri(uri: "dag://?expertise=gone/worker") { items { uri } asExpertise { __typename } }
     withoutModule: withoutUri(uri: "dag://staff/**") { items { uri } }
@@ -404,6 +405,7 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
   "emptyChain":{"filterUri":{"uri":"dag://{}","items":[]}},
   "loaded":{"items":[{"uri":"dag://#Good.helper"}]},
   "loadedMatrix":{"items":[{"uri":"dag://#Good.helper"}]},
+  "failedInstall":{"items":[{"uri":"dag://staff/load?type:Check=/staff/load"}]},
   "missingMatrix":{"items":[{"uri":"dag://staff/load?type:Check=/staff/load"}]},
   "missing":{"items":[],"asExpertise":[]},
   "withoutModule":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"}]},
@@ -441,7 +443,7 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
 	// like a shorthand path.
 	require.JSONEq(t, `{"node":{"artifacts":{
   "shorthand":{"items":[{"uri":"dag://staff/load?type:Check=/staff/load"}]},
-  "other":{"items":[{"uri":"dag://good/helper?module=good"}]}
+  "other":{"items":[{"uri":"dag://#Good.helper"}]}
 },"narrowed":{"other":{"items":[]}}}}`, string(*got))
 }
 
@@ -471,7 +473,7 @@ func (ArtifactsSuite) TestArtifactWorkspace(ctx context.Context, t *testctx.T) {
 		// A bound tool object's artifact has no workspace of its own.
 		require.JSONEq(t, `{"node":{"artifacts":{
   "docs":{"one":{"workspace":{"file":{"contents":"`+marker+`"}}}},
-  "bound":{"one":{"value":{"filterUri":{"one":{"uri":"dag://binder/docs?type:Directory=/binder/docs","workspace":null}}}}}
+  "bound":{"one":{"value":{"filterUri":{"one":{"uri":"dag://#Binder.docs","workspace":null}}}}}
 }}}`, string(*got))
 	}
 }
@@ -1349,8 +1351,8 @@ More details."""
 		t.Run(command+" list", func(ctx context.Context, t *testctx.T) {
 			out, err := base.With(daggerNonNestedExec(command, "-l", "-f=cli")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "=clean")
-			require.Contains(t, out, "=dirty")
+			require.Contains(t, out, "dag://#Example.clean")
+			require.Contains(t, out, "dag://#Example.dirty")
 			if command == "check" {
 				require.Contains(t, out, `# staleness check: generate clean files`)
 				require.Contains(t, out, `# staleness check: regenerate dirty files`)
@@ -1866,7 +1868,7 @@ main = true
 		WithNewFile("bad/main.dang", "invalid source")
 	out, err := base.With(daggerNonNestedExec("check", "--scale-out", "dag://good/verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag://#Good.verify")
+	require.Contains(t, out, "Good.verify")
 	out, err = base.With(daggerNonNestedExecFail("check", "--scale-out", "dag://good/fail")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "remote assertion")
