@@ -27,6 +27,15 @@ const (
 //go:embed testdata/provision.sh
 var provisionScript string
 
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := dagger.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
 func TestGoProvision(t *testing.T) {
 	t.Parallel()
 	testProvisioning(t, "go", "go", goTools)
@@ -52,11 +61,9 @@ func testProvisioning(t *testing.T, suite, sdk string, tools func(*core.Query) *
 
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Minute)
 	defer cancel()
-	client, err := dagger.Connect(context.WithoutCancel(ctx))
+	// Share a provider session so the four workspaces can use the same VM.
+	client, err := dagger.Default(context.WithoutCancel(ctx))
 	require.NoError(t, err, "connect with a Mac-capable Dagger CLI and engine")
-	t.Cleanup(func() {
-		require.NoError(t, client.Close())
-	})
 
 	dag := core.NewQuery(client)
 	source := dag.CurrentWorkspace().Directory("/sdk/"+sdk, core.WorkspaceDirectoryOpts{
@@ -88,6 +95,7 @@ func provisionOnMac(ctx context.Context, client *dagger.Client, suite string, in
 		if err != nil {
 			return "", fmt.Errorf("load the official Docker service: %w", err)
 		}
+		engine = engine.WithHostname("mac-" + suite + "-docker")
 	}
 	version, base, image := os.Getenv("DAGGER_TEST_MAC_VERSION"), os.Getenv("DAGGER_TEST_MAC_RELEASE_BASE"), os.Getenv("DAGGER_TEST_MAC_ENGINE_IMAGE")
 	if version == "" {
