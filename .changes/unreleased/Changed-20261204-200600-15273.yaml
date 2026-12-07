@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  Under disk pressure, cache volume collection now frees space below `reservedSpace` when free space is under `minFreeSpace`, as the rest of the engine's cache already did.
+time: 2026-12-04T20:06:00Z
+custom:
+  Author: sipsma
+  PR: "15273"
