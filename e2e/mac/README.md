@@ -13,7 +13,11 @@ When testing a local Dagger build, set `_EXPERIMENTAL_DAGGER_CLI_BIN` to the abs
 
 Select one test with `go test -count=1 -timeout=90m -run '^TestNodeProvision$' ./e2e/mac` or `dagger --env=release check --go-package=e2e/mac --go-test=TestNodeProvision`. Use `-count=1` to test the current publication even when its URL has not changed. A cold image download can take longer than the default Go test timeout. The release workflow gives each attempt a fresh test input.
 
-Each test uses a private Docker API service from the official `dagger.io/docker` module by default. The published CLI uses that service to start the selected Dagger engine. To supply a service on TCP port 2375, set the release module's `engine` setting to its Dagger address. For direct Go tests, set `DAGGER_TEST_MAC_DOCKER_HOST` to a hostname reachable from the test process.
+The four tests share one disposable Docker service from the official `dagger.io/docker` module. To supply a service on TCP port 2375, set the release module's `engine` setting to its Dagger address. For direct Go tests, set `DAGGER_TEST_MAC_DOCKER_HOST` to a hostname reachable from the test process.
+
+Dagger resolves the engine image for the Docker server's platform and caches the archive by digest. A fresh Docker service imports the archive once. A service that already has the image skips the import. Each published CLI starts its own engine container. The test checks the running image and removes that container on exit.
+
+Mac preparation runs while Dagger prepares the image. The Go build, Python dependency installation, and shared Node and Bun dependency installation are separate cacheable operations. The final provisioning tests run on each invocation.
 
 | Release module setting | Direct Go test environment variable | Default |
 | --- | --- | --- |
