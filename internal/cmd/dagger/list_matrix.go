@@ -206,7 +206,7 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 	var previousType string
 	for i, group := range groups {
 		newType := byType && (i == 0 || previousType != group.resultType)
-		if i > 0 && (newType || expanded) {
+		if i > 0 {
 			if _, err := fmt.Fprintln(out); err != nil {
 				return err
 			}
@@ -234,16 +234,14 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 		if _, err := fmt.Fprintf(out, "%s%s (%d %s)\n", indent, group.name, len(group.items), unit); err != nil {
 			return err
 		}
-		if expanded {
-			if err := writeMatrixRows(out, group.items, indent+"  "); err != nil {
-				return err
-			}
+		if err := writeMatrixRows(out, group.items, indent+"  ", expanded); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error {
+func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expanded bool) error {
 	var columns []string
 	for _, item := range items {
 		if item.Matrix == nil {
@@ -259,11 +257,10 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error
 		return nil
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if !slices.Equal(columns, []string{artifact.ModuleDimension}) {
-		if _, err := fmt.Fprintln(w, indent+strings.ToUpper(strings.Join(columns, "\t"))); err != nil {
-			return err
-		}
+	if _, err := fmt.Fprintln(w, indent+strings.ToUpper(strings.Join(columns, "\t"))); err != nil {
+		return err
 	}
+	var summary []string
 	for _, item := range items {
 		row := make([]string, len(columns))
 		for _, pair := range item.Matrix.Query {
@@ -271,12 +268,27 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error
 				continue
 			}
 			value := pair.Key
-			if value == "" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
 			row[slices.Index(columns, pair.Dimension)] = value
 		}
-		if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
+		if expanded {
+			if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
+				return err
+			}
+		} else if summary == nil {
+			summary = row
+		} else {
+			for i, value := range row {
+				if summary[i] != value {
+					summary[i] = "*"
+				}
+			}
+		}
+	}
+	if summary != nil {
+		if _, err := fmt.Fprintln(w, indent+strings.Join(summary, "\t")); err != nil {
 			return err
 		}
 	}

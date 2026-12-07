@@ -20,6 +20,7 @@ func matrixItem(t *testing.T, typ, uri string) listedArtifact {
 func TestMatrixTables(t *testing.T) {
 	items := []listedArtifact{
 		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=b"),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=a"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=public-docs"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=internal-docs"),
 		matrixItem(t, "Container", "dag://#Dev.goBase"),
@@ -27,15 +28,15 @@ func TestMatrixTables(t *testing.T) {
 	var out bytes.Buffer
 	groups := listMatrices(items, true)
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
-	require.Equal(t, "Check\n  Cases (1 item)\n  Docs (2 items)\n\nContainer\n  Dev (1 item)\n", out.String())
+	require.Equal(t, "Check\n  Cases (2 items)\n    SUITE  CASE\n    go     *\n\n  Docs (2 items)\n    MODULE\n    *\n\nContainer\n  Dev (1 item)\n", out.String())
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
-	require.Equal(t, "Cases (1 item)\n  SUITE  CASE\n  go     b\n\nDocs (2 items)\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
+	require.Equal(t, "Cases (2 items)\n  SUITE  CASE\n  go     a\n  go     b\n\nDocs (2 items)\n  MODULE\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
 
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"))
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
-	require.Contains(t, out.String(), "  Cases.lint (1 item)\n  Cases.test (1 item)\n")
+	require.Contains(t, out.String(), "  Cases.lint (1 item)\n\n  Cases.test (2 items)\n")
 }
 
 func TestMatrixLinks(t *testing.T) {
