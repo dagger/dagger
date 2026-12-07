@@ -24,7 +24,7 @@ Install the matching Dagger CLI in the noninteractive SSH command path on an App
 ```sh
 export DAGGER_MAC_HOST=studio
 dagger -m core api call mac terminal
-dagger mac status --watch
+dagger mac ps --watch
 ```
 
 SSH starts the remote CLI allocator. The remote host downloads the VM image and owns the guest lifecycle. Guest commands run on the private VM. Status reports records visible on the selected VM host. `--json` prints machine-readable records, including owner trace IDs when available. Use `dagger trace <id>` to inspect the owning call. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
