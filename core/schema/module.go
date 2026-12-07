@@ -2441,10 +2441,14 @@ func workspaceSettingsFor(ctx context.Context, query *core.Query, ws *core.Works
 	}
 	// The client names a path, not an entry, so no entry sharing that path
 	// has settings that win over another's.
-	if len(matches) != 1 || len(cfg.Modules[matches[0]].Settings) == 0 {
+	if len(matches) != 1 {
 		return nil, nil
 	}
-	settings, err := json.Marshal(cfg.Modules[matches[0]].Settings)
+	entry := cfg.Modules[matches[0]]
+	if len(entry.Settings)+len(entry.Functions)+len(entry.Objects) == 0 {
+		return nil, nil
+	}
+	settings, err := json.Marshal(workspace.ModuleEntry{Settings: entry.Settings, Functions: entry.Functions, Objects: entry.Objects})
 	if err != nil {
 		return nil, err
 	}
