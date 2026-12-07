@@ -50,18 +50,7 @@ func (a *Artifact) LocalPath() []string {
 		}
 	}
 	slices.Reverse(route)
-	path := flattening.LocalFieldPath(route)
-
-	for _, nodePath := range [][]string{a.Node.CLIPath(), a.Node.CommandCLIPath()} {
-		if len(nodePath) > 0 && len(nodePath) < len(a.Path) && slices.Equal(nodePath, a.Path[:len(nodePath)]) {
-			path = append(path, a.Path[len(nodePath):]...)
-			break
-		}
-	}
-	if len(a.Node.CommandCLIPath()) == 0 && slices.Equal(a.Path, []string{"stale"}) {
-		path = append(path, "stale")
-	}
-	return path
+	return flattening.LocalFieldPath(route)
 }
 
 // coordinateKey returns the flattened coordinate for key in node's collection.

@@ -21447,11 +21447,11 @@ class WorkspaceSDK(Type):
         _ctx = self._select("clients", _args)
         return await _ctx.execute_object_list(WorkspaceModule)
 
-    def generate(self) -> Changeset:
+    def generate(self) -> Generator:
         """Generate the modules and clients managed by this SDK."""
         _args: list[Arg] = []
         _ctx = self._select("generate", _args)
-        return Changeset(_ctx)
+        return Generator(_ctx)
 
     async def id(self) -> str:
         """A unique identifier for this WorkspaceSDK.

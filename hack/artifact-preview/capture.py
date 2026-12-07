@@ -18,7 +18,7 @@ def unique_match(values, name, context):
 
 
 class LocalPaths:
-    ENGINE_FIELDS = {'WorkspaceSDK': {'generate': 'Changeset'},
+    ENGINE_FIELDS = {'WorkspaceSDK': {'generate': 'Generator'},
                      'Generator': {'stale': 'Check'}}
 
     def __init__(self, metadata, sdk_modules=()):

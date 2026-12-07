@@ -59,7 +59,7 @@ func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any)
 		if err != nil {
 			return nil, fmt.Errorf("interface typedef: %w", err)
 		}
-		if ok := checkType.IsSubtypeOf(ifaceTypeRes.Self()); !ok {
+		if ok := checkType.IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
 			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
 		}
 
@@ -107,7 +107,7 @@ func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any)
 		if err != nil {
 			return nil, fmt.Errorf("interface typedef: %w", err)
 		}
-		if ok := loadedImplTypeRes.Self().IsSubtypeOf(ifaceTypeRes.Self()); !ok {
+		if ok := loadedImplTypeRes.Self().IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
 			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
 		}
 		return value, nil
@@ -407,6 +407,13 @@ func (iface *InterfaceType) Install(ctx context.Context, dag *dagql.Server) erro
 			fieldSpec.Args.Add(inputSpec)
 		}
 
+		if fnTypeDef.AuthoredReturnType.Self() != nil {
+			legacy := fieldSpec
+			legacy.Type = fnTypeDef.AuthoredReturnType.Self().ToTyped()
+			legacy.ViewFilter = BeforeVersion(fnTypeDef.ProjectionVersion())
+			dagqlIface.AddField(legacy)
+			fieldSpec.ViewFilter = AfterVersion(fnTypeDef.ProjectionVersion())
+		}
 		dagqlIface.AddField(fieldSpec)
 	}
 

@@ -187,10 +187,15 @@ func (node *ModTreeNode) DagqlValue(ctx context.Context, dest any) error {
 	return node.dagqlValue(ctx, dest, nil)
 }
 
-// dagqlValue selects the node's value, passing leafArgs as arguments to the
-// final Select (the leaf function). Parent objects are always auto-constructed
-// with defaults (no leafArgs), so leafArgs only ever fill the leaf itself — e.g.
-// the @agent fold supplies `base` here.
+func (node *ModTreeNode) ArtifactArgumentNode() *ModTreeNode {
+	if node != nil && node.Name == "stale" && node.Parent != nil {
+		if parent := node.Parent.ObjectType(); parent != nil && parent.SourceModuleName == "" && parent.Name == "Generator" {
+			return node.Parent
+		}
+	}
+	return node
+}
+
 func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []dagql.NamedInput) error {
 	// We can't direct-select the dagql path, because Select() doesn't support traversing
 	// lists
@@ -224,7 +229,11 @@ func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []da
 	// 2. Is parent an object?
 	if parentObjType := node.Parent.ObjectType(); parentObjType != nil {
 		var parentObjValue dagql.AnyObjectResult
-		if err := node.Parent.DagqlValue(ctx, &parentObjValue); err != nil {
+		var parentArgs []dagql.NamedInput
+		if node.ArtifactArgumentNode() == node.Parent {
+			parentArgs, leafArgs = leafArgs, nil
+		}
+		if err := node.Parent.dagqlValue(ctx, &parentObjValue, parentArgs); err != nil {
 			return err
 		}
 		var err error
@@ -846,7 +855,7 @@ func NewArtifactTree(ctx context.Context, value dagql.AnyObjectResult) (*ModTree
 		return nil, err
 	}
 	types := map[string]dagql.ObjectResult[*TypeDef]{}
-	for _, dep := range deps.Mods() {
+	for _, dep := range deps.WithCoreView("").Mods() {
 		defs, err := dep.TypeDefs(ctx, srv)
 		if err != nil {
 			return nil, err

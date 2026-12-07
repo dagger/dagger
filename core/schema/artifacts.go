@@ -114,9 +114,6 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
 	}.Install(srv)
 	dagql.Fields[*core.Artifact]{
-		dagql.Func("__generator", func(ctx context.Context, a *core.Artifact, args struct{ Arguments core.JSON }) (*core.Generator, error) {
-			return newArtifactGenerator(ctx, a, args.Arguments)
-		}),
 		dagql.Func("__expertise", func(_ context.Context, a *core.Artifact, _ struct{}) (*core.Expertise, error) {
 			return core.NewExpertise(a)
 		}),
@@ -494,11 +491,14 @@ func (*artifactsSchema) uri(_ context.Context, parent *core.Artifacts, _ struct{
 func expandArtifacts(ctx context.Context, parent *core.Artifacts) (*core.Artifacts, error) {
 	return parent.Expand(ctx)
 }
-func (*artifactsSchema) artifactURI(ctx context.Context, parent *core.Artifact, args struct {
+
+type artifactURIArgs struct {
 	Absolute      bool `default:"false"`
 	DimensionKeys bool `default:"true"`
 	TypeAssertion bool `default:"false"`
-}) (string, error) {
+}
+
+func (*artifactsSchema) artifactURI(ctx context.Context, parent *core.Artifact, args artifactURIArgs) (string, error) {
 	if args.DimensionKeys && core.Supports(ctx, artifactDimensionViewVersion) {
 		items, err := core.PrepareArtifactAddresses(ctx, []*core.Artifact{parent}, args.TypeAssertion)
 		if err != nil {
@@ -522,9 +522,16 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 		return result, nil
 	}
 	artifact, _ := dagql.UnwrapAs[*core.Artifact](parent)
-	address, err := artifact.URI(core.ArtifactURIOpts{DimensionKeys: true})
+	address, err := s.artifactURI(ctx, artifact, artifactURIArgs{DimensionKeys: true, TypeAssertion: true})
 	if err != nil {
 		return nil, err
+	}
+	var generatorAddress string
+	if generator := artifact.StaleGenerator(); generator != nil {
+		generatorAddress, err = s.artifactURI(ctx, generator, artifactURIArgs{DimensionKeys: true, TypeAssertion: true})
+		if err != nil {
+			return nil, err
+		}
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -535,10 +542,11 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 	// Record its version so saved calls can keep using that signature later.
 	err = srv.Select(ctx, result.(dagql.AnyObjectResult), &check, dagql.Selector{
 		Field: "__withAddress",
-		View:  call.View(checkCollectionMetadataVersion),
+		View:  call.View(core.GeneratorProjectionVersion),
 		Args: []dagql.NamedInput{
 			{Name: "address", Value: dagql.String(address)},
 			{Name: "collectionItem", Value: dagql.Boolean(artifact.IsCollectionItem())},
+			{Name: "generatorAddress", Value: dagql.String(generatorAddress)},
 		},
 	})
 	return check, err
@@ -588,26 +596,13 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 		return nil, err
 	}
 	switch artifact.TypeName {
-	case "Generator":
-		err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &result, dagql.Selector{Field: "__generator", Args: []dagql.NamedInput{{Name: "arguments", Value: arguments}}})
-		return result, err
 	case "Expertise":
 		if len(inputs) != 0 {
 			return nil, fmt.Errorf("artifacts of type Expertise receive their LLM through LLM.spawn(expertise:) or LLM.compose; artifact arguments are not supported")
 		}
 		err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &result, dagql.Selector{Field: "__expertise"})
 		return result, err
-	case "Check":
-		if artifact.Node != nil && artifact.Node.Name == "stale" && artifact.Node.Parent.ObjectType() != nil && artifact.Node.Parent.ObjectType().Name == "Generator" {
-			var gen dagql.ObjectResult[*core.Generator]
-			// Use a concrete constructor so retained IDs can reconstruct the target.
-			err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &gen, dagql.Selector{Field: "__generator", Args: []dagql.NamedInput{{Name: "arguments", Value: arguments}}})
-			if err != nil {
-				return nil, err
-			}
-			err = srv.Select(ctx, gen, &result, dagql.Selector{Field: "stale"})
-			return result, err
-		}
+
 	}
 	// A conversation transform is listed without arguments because
 	// composition supplies its conversation. Evaluated on its own, say so
@@ -638,8 +633,8 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 
 // Construct checks through concrete Check fields. An Artifact.value call has
 // the interface type Node, which cannot supply the identity of a new Check.
-func (*artifactsSchema) remoteCheck(ctx context.Context, artifact dagql.ObjectResult[*core.Artifact], args struct{ Arguments core.JSON }) (*core.Check, error) {
-	address, err := artifact.Self().URI(core.ArtifactURIOpts{DimensionKeys: true})
+func (s *artifactsSchema) remoteCheck(ctx context.Context, artifact dagql.ObjectResult[*core.Artifact], args struct{ Arguments core.JSON }) (*core.Check, error) {
+	address, err := s.artifactURI(ctx, artifact.Self(), artifactURIArgs{DimensionKeys: true, TypeAssertion: true})
 	if err != nil {
 		return nil, err
 	}
@@ -648,54 +643,6 @@ func (*artifactsSchema) remoteCheck(ctx context.Context, artifact dagql.ObjectRe
 
 func (*artifactsSchema) failedCheck(ctx context.Context, _ *core.Artifact, args struct{ Message string }) (*core.Check, error) {
 	return &core.Check{Failure: args.Message}, nil
-}
-
-// Retain object arguments while the generator remains unevaluated.
-func newArtifactGenerator(ctx context.Context, a *core.Artifact, arguments core.JSON) (*core.Generator, error) {
-	g, err := core.NewGenerator(a, arguments)
-	if err != nil {
-		return nil, err
-	}
-	inputs, err := artifactInputs(ctx, g.Artifact, arguments)
-	if err != nil {
-		return nil, err
-	}
-	srv, err := core.CurrentDagqlServer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var retain func(dagql.Input) error
-	retain = func(input dagql.Input) error {
-		switch input := input.(type) {
-		case dagql.IDable:
-			id, err := input.ID()
-			if err != nil {
-				return err
-			}
-			value, err := srv.Load(ctx, id)
-			if err != nil {
-				return err
-			}
-			g.Inputs = append(g.Inputs, value)
-		case dagql.DynamicOptional:
-			if input.Valid {
-				return retain(input.Value)
-			}
-		case dagql.DynamicArrayInput:
-			for _, value := range input.Values {
-				if err := retain(value); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	for _, input := range inputs {
-		if err := retain(input.Value); err != nil {
-			return nil, err
-		}
-	}
-	return g, nil
 }
 
 // Object inputs need recipes on another engine. Scalar strings remain opaque.
@@ -763,9 +710,9 @@ func evaluateArtifact(ctx context.Context, artifact *core.Artifact, dest any, in
 }
 
 func (*artifactsSchema) arguments(_ context.Context, artifact *core.Artifact, _ struct{}) (dagql.ObjectResultArray[*core.FunctionArg], error) {
-	if artifact.Node != nil && artifact.Node.Parent != nil {
-		if obj := artifact.Node.Parent.ObjectType(); obj != nil {
-			if fn, ok := obj.FunctionByName(artifact.Node.Name); ok {
+	if node := artifact.Node.ArtifactArgumentNode(); node != nil && node.Parent != nil {
+		if obj := node.Parent.ObjectType(); obj != nil {
+			if fn, ok := obj.FunctionByName(node.Name); ok {
 				return fn.Args, nil
 			}
 		}

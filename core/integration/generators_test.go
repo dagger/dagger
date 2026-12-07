@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,7 +124,7 @@ func (GeneratorsSuite) TestGenerateDoesNotUploadGitignoredFiles(ctx context.Cont
 	var logs safeBuffer
 	sink := newAgentTraceSink(t)
 	c := connect(ctx, t, append(sink.clientOpts(), dagger.WithWorkdir(workdir), dagger.WithLogOutput(&logs), dagger.WithVerbosity(2))...)
-	empty, err := core.NewQuery(c).CurrentWorkspace().SDK("test").Generate().IsEmpty(ctx)
+	empty, err := core.NewQuery(c).CurrentWorkspace().SDK("test").Generate().Changeset().IsEmpty(ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
 	require.NoError(t, c.Close())
@@ -1739,6 +1740,60 @@ func (GeneratorsSuite) TestGeneratorArtifactEvaluation(ctx context.Context, t *t
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[{"value":{"changeset":{"isEmpty":false}}}]}}}}`, out)
 }
 
+func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *testctx.T) {
+	c, sink := connectWithTrace(ctx, t)
+	fixture := artifactViewWorkspace(t, c, `type View {
+   other: Other! { Other }
+   legacyWriter: Writer! { Package(name: "sample") }
+   packages: Packages! { Packages(names: ["sample"]) }
+ }
+ type Other { packages: Packages! { Packages(names: ["sample"]) } }
+ type Packages @collection {
+   pub names: [String!]! @keys
+   lookup(name: String!): Package! @get { Package(name: name) }
+ }
+ interface Writer { pub generate(text: String! = "fail"): Changeset! }
+ type Package implements Writer {
+   pub name: String!
+   pub generate(text: String! = "fail"): Changeset! @generate {
+     if (text == "fail") { raise "generator ran early" }
+     let before = directory
+     before.withNewFile(name, text).changes(before)
+   }
+ }`).WithNewFile("view/dagger-module.toml", "name = \"view\"\nengineVersion = \"v1.0.0-beta.26\"\n[runtime]\nsource = \"dang\"\n")
+	out, err := fixture.With(daggerQuery(`{
+   currentWorkspace { artifacts { filterUri(uri:"packages/generate/stale") { one {
+      value(arguments:"{\"text\":\"via artifact\"}") { ... on Check { error {message} } }
+   } } } }
+   packages { get(key: "sample") {
+     deferred: generate { __typename stale { __typename } }
+     generate(text: "provided") { changeset { layer { file(path: "sample") { contents } } } stale { pass } }
+   } }
+ }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"value":{"error":{"message":"generated files are not up to date"}}}}}},"packages":{"get":{"deferred":{"__typename":"Generator","stale":{"__typename":"Check"}},"generate":{"changeset":{"layer":{"file":{"contents":"provided"}}},"stale":{"pass":false}}}}}`, out)
+
+	var fix string
+	require.Eventually(t, func() bool {
+		sink.read(func(db *dagui.DB) {
+			for _, span := range db.Spans.Order {
+				if span.CheckGenerator != "" {
+					fix = span.CheckGenerator
+				}
+			}
+		})
+		return fix != ""
+	}, time.Minute, 100*time.Millisecond)
+	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri(typeAssertion:true)}}}}}`, fix)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["packages","generate"],"uri":%q}}}}}`, fix), out)
+
+	out, err = fixture.WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", "v1.0.0-beta.31").
+		With(daggerQuery(`{ legacyWriter { generate(text:"legacy") { layer { file(path:"sample") { contents } } } } }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"legacyWriter":{"generate":{"layer":{"file":{"contents":"legacy"}}}}}`, out)
+}
+
 // TestGeneratorChangesetSpanIsVisible covers the changeset Generator.sync
 // selects to run a generator: it's the work sync was asked for, so its span
 // is not internal, and frontends that hide internal spans don't hide the
@@ -1923,7 +1978,7 @@ func (GeneratorsSuite) TestGenerateRecreatesRemovedScope(ctx context.Context, t 
 				ws = ws.WithoutDirectory("nested").WithNewFile("nested/new.txt", "new")
 				want = []string{"new.txt"}
 			}
-			previous, err := ws.SDK("test").Generate().Layer().File(scope + "/previous.txt").Contents(ctx)
+			previous, err := ws.SDK("test").Generate().Changeset().Layer().File(scope + "/previous.txt").Contents(ctx)
 			require.NoError(t, err)
 			var entries []string
 			require.NoError(t, json.Unmarshal([]byte(previous), &entries))

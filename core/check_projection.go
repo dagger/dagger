@@ -80,7 +80,7 @@ func (c *Check) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, 
 		c.Generator = result.(dagql.ObjectResult[*Generator])
 		owned = append(owned, result)
 	}
-	inputs, deps, err := c.attachInputs(ctx, attach)
+	inputs, deps, err := attachFunctionInputs(ctx, c.Receiver, c.Function, c.Inputs, attach)
 	if err != nil {
 		return nil, err
 	}

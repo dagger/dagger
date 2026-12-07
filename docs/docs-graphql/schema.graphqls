@@ -8721,7 +8721,7 @@ type WorkspaceSDK implements Node {
   id: ID!
 
   """Generate the modules and clients managed by this SDK."""
-  generate: Changeset! @generate
+  generate: Generator! @generate
 
   """
   The value a setting records in this SDK's scope settings, as a native JSON value.

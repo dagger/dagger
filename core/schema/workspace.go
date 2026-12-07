@@ -653,9 +653,14 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Doc("List the functions of this module's main object, in GraphQL field form."),
 	}.Install(srv)
 	dagql.Fields[*core.WorkspaceModuleSetting]{}.Install(srv)
-	sdkGenerate := dagql.Func("generate", s.sdkGenerate).Doc("Generate the modules and clients managed by this SDK.")
+	sdkGenerate := dagql.NodeFunc("generate", func(_ context.Context, sdk dagql.ObjectResult[*core.WorkspaceSDK], _ struct{}) (*core.Generator, error) {
+		return &core.Generator{Receiver: sdk, Function: "generate"}, nil
+	}).View(AfterVersion(core.GeneratorProjectionVersion)).Doc("Generate the modules and clients managed by this SDK.")
 	sdkGenerate.Spec.Directives = append(sdkGenerate.Spec.Directives, &ast.Directive{Name: "generate"})
+	legacyGenerate := dagql.Func("generate", s.sdkGenerate).View(BeforeVersion(core.GeneratorProjectionVersion)).Doc(sdkGenerate.Spec.Description)
+	legacyGenerate.Spec.Directives = sdkGenerate.Spec.Directives
 	dagql.Fields[*core.WorkspaceSDK]{
+		legacyGenerate,
 		sdkGenerate,
 		dagql.Func("scopeSetting", s.sdkScopeSetting).
 			View(AfterVersion("v1.0.0-beta.26")).

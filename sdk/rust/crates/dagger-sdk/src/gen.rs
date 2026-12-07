@@ -21713,9 +21713,9 @@ impl WorkspaceSdk {
         query.execute(self.graphql_client.clone()).await
     }
     /// Generate the modules and clients managed by this SDK.
-    pub fn generate(&self) -> Changeset {
+    pub fn generate(&self) -> Generator {
         let query = self.selection.select("generate");
-        Changeset {
+        Generator {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),

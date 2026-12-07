@@ -3949,6 +3949,7 @@ type moduleNamespacedDefinitionArgs struct {
 // moduleDefinitionField.
 func moduleNamespacedDefinitionField(resolver dagql.NodeFuncHandler[*core.ModuleSource, moduleNamespacedDefinitionArgs, dagql.ObjectResult[*core.Module]]) dagql.Field[*core.ModuleSource] {
 	return dagql.NodeFunc("_moduleNamespacedDefinition", resolver).
+		View(AllVersion).
 		IsPersistable().
 		Doc(`The module's definition with its typedefs validated, namespaced into the module and patched.`,
 			`Keyed on the implementation-scoped source, the definition, the dependencies' introspection schema, the loaded module name, the engine version and the git source that source maps link into, so equivalent loads on different clients and engines share one result.`).
@@ -3997,7 +3998,7 @@ func (s *moduleSourceSchema) namespacedDefinition(
 			dagql.NamedInput{Name: "gitCommit", Value: dagql.String(git.Commit)},
 		)
 	}
-	if err := dag.Select(ctx, scopedSrc, &inst, dagql.Selector{Field: "_moduleNamespacedDefinition", Args: args}); err != nil {
+	if err := dag.Select(ctx, scopedSrc, &inst, dagql.Selector{Field: "_moduleNamespacedDefinition", View: call.View(core.GeneratorProjectionVersion), Args: args}); err != nil {
 		return inst, fmt.Errorf("failed to get namespaced definition for module %q: %w", mod.NameField, err)
 	}
 	return inst, nil

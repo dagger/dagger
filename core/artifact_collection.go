@@ -171,11 +171,8 @@ func (a *Artifacts) linkPlans(entry *Artifact) *artifact.Links {
 		UntypedModule:   incompleteWorkspace || artifact.PathNeedsModule(a.AllPaths, canonicalPath, false),
 		CompleteSchema:  a.CompleteSchema,
 	}
-	if entry.TypeName == "Generator" {
-		stale := *entry
-		stale.TypeName = "Check"
-		stale.Path = append(slices.Clone(entry.Path), "stale")
-		links.Stale = a.linkPlans(&stale)
+	if generator := entry.StaleGenerator(); generator != nil {
+		links.Generator = a.linkPlans(generator)
 	}
 	return links
 }
@@ -1001,16 +998,12 @@ func validateArtifactCollectionRoute(node *ModTreeNode, typ string) error {
 }
 
 // Projection changes workspace metadata, not the module function's contract.
-// Evaluating the source node still calls the original Changeset or LLM field.
+// Evaluating the source node still calls the original LLM field.
 func projectArtifactNode(node *ModTreeNode) *ModTreeNode {
-	if node == nil || node.ObjectType() == nil {
+	if node == nil || node.ObjectType() == nil || node.ObjectType().Name != "LLM" || !slices.Contains(node.Directives, "agent") {
 		return node
 	}
-	target := artifactProjectedTypeName(node)
-	if target == node.ObjectType().Name {
-		return node
-	}
-	if typ, ok := node.types[target]; ok {
+	if typ, ok := node.types["Expertise"]; ok {
 		node = node.Clone()
 		node.Type = typ
 	}
@@ -1082,21 +1075,6 @@ func (a *Artifact) setStaticDimensions() {
 
 func collectionDimensions(a *Artifact) []*ArtifactDimension {
 	return slices.DeleteFunc(a.DimensionDefinitions(), func(d *ArtifactDimension) bool { return artifact.IsStaticDimension(d.Identifier) })
-}
-
-func artifactProjectedTypeName(node *ModTreeNode) string {
-	target := node.ObjectType().Name
-	switch node.ObjectType().Name {
-	case "Changeset":
-		if slices.Contains(node.Directives, "generate") {
-			target = "Generator"
-		}
-	case "LLM":
-		if slices.Contains(node.Directives, "agent") {
-			target = "Expertise"
-		}
-	}
-	return target
 }
 
 func (a *Artifact) StaticDimensionKey(dimension string) string {
