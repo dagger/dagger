@@ -880,6 +880,7 @@ func (m *Greetings) Joined() string {
 		{name: "member name", settings: `style = "LOUD"`, args: []string{"hello", "--name", "x"}, want: "HELLO, x!"},
 		{name: "lowercase", settings: `style = "loud"`, args: []string{"hello", "--name", "x"}, want: "HELLO, x!"},
 		{name: "lowercase list elements", settings: "style = \"NORMAL\"\nstyles = [\"loud\", \"Normal\"]", args: []string{"joined"}, want: "LOUD,NORMAL"},
+		{name: "comma-separated list", settings: "style = \"NORMAL\"\nstyles = \"loud, normal\"", args: []string{"joined"}, want: "LOUD,NORMAL"},
 		{name: "invalid member", settings: `style = "QUIET"`, args: []string{"hello", "--name", "x"}, wantErr: []string{"QUIET", "should be one of LOUD,NORMAL"}},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {

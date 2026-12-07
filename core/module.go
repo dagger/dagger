@@ -472,7 +472,7 @@ func (mod *Module) enumUserInput(typeDef *TypeDef, userInput string) (string, er
 		}
 	}
 	for i, value := range values {
-		name, ok := naming.EnumMemberName(names, value)
+		name, ok := naming.EnumMemberName(names, strings.TrimSpace(value))
 		if !ok {
 			slices.Sort(names)
 			return "", fmt.Errorf("%q should be one of %s", value, strings.Join(names, ","))
