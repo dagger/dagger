@@ -90,15 +90,16 @@ Use /help for everyday commands and advanced options.`,
 		// Atomic because a second Ctrl+D exits the frontend without waiting
 		// for the run to return.
 		var resumeTrace atomic.Pointer[string]
-		// Only a new session's prompt closes its engine session while idle.
-		// A resumed one reads the history it shows from the archive, on
-		// demand, through the session it resumed in.
-		reconnectable := agentIdleDisconnect > 0 && traceID == "" && !listArchives && !agentListMode
+		// The prompt closes its engine session while idle, a resumed one
+		// too: the history it shows, read from the archive on demand, is
+		// read through whichever session is connected, rejoining a closed
+		// one (commandEngine.archiveConn).
+		reconnectable := agentIdleDisconnect > 0 && (!listArchives || pickArchive) && !agentListMode
 		err = withReconnectableEngine(
 			cmd.Context(), params, reconnectable,
 			func(ctx context.Context, eng *commandEngine) error {
 				engineClient := eng.Client()
-				source := archive.NewClient(client.EngineConn(engineClient))
+				source := archive.NewClient(eng.archiveConn())
 				if listArchives {
 					if !pickArchive {
 						return listAgentArchives(ctx, source, cmd.OutOrStdout())
