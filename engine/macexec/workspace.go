@@ -292,6 +292,15 @@ func WithWorkspaceOutputs(ctx context.Context, root string, outputs []string, ap
 	return apply(dest)
 }
 
+func verifyCapturedWorkspace(ctx context.Context, output string) (rerr error) {
+	dest, err := os.MkdirTemp(output, ".verify-workspace-")
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, os.RemoveAll(dest)) }()
+	return ExtractFullWorkspace(ctx, output, dest)
+}
+
 // ExtractFullWorkspace materializes all files in a validated workspace archive.
 // The destination must be a new, empty snapshot.
 func ExtractFullWorkspace(ctx context.Context, root, dest string) (rerr error) {

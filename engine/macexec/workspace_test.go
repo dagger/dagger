@@ -112,6 +112,28 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 	}
 }
 
+func TestCapturedWorkspaceMustRestoreBeforeSavingMachine(t *testing.T) {
+	output := t.TempDir()
+	archive := filepath.Join(output, outputArchive)
+	file, err := os.Create(archive)
+	require.NoError(t, err)
+	w := tar.NewWriter(file)
+	require.NoError(t, w.WriteHeader(&tar.Header{
+		Name: "tool", Typeflag: tar.TypeReg, Mode: 0755, Format: tar.FormatPAX,
+		PAXRecords: map[string]string{workspaceAttributePrefix + "example": "!"},
+	}))
+	require.NoError(t, w.Close())
+	require.NoError(t, file.Close())
+
+	_, _, err = validateWorkspaceOutputs(t.Context(), archive, []string{"."})
+	require.NoError(t, err)
+	require.ErrorContains(t, verifyCapturedWorkspace(t.Context(), output), "decode Mac extended attribute")
+	files, err := os.ReadDir(output)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, outputArchive, files[0].Name())
+}
+
 func TestFullMacWorkspaceCapture(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("requires the macOS tar implementation")

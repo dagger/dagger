@@ -320,6 +320,13 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if err := conn.Close(); err != nil {
 		return nil, err
 	}
+	// A file archive can pass structural checks and still fail to restore
+	// metadata on the engine filesystem. Check it before retaining the VM.
+	if action.FullWorkspace {
+		if err := verifyCapturedWorkspace(ctx, dest); err != nil {
+			return nil, errors.Join(err, finishLease(ctx, stream, false, false))
+		}
+	}
 	if err := stream.Send(&mac.LeaseRequest{CaptureMachine: true}); err != nil {
 		return nil, err
 	}
