@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"dagger.io/dagger/core"
 
@@ -81,6 +82,7 @@ func groupListedArtifacts(items []listedArtifact) []listedArtifact {
 		row := group[0]
 		if len(group) > 1 {
 			row.URI = uri
+			row.CollectionRoutes = map[string][]string{}
 			row.Presence = nil
 			row.DimensionKeys = nil
 			row.Coordinates = nil
@@ -89,6 +91,7 @@ func groupListedArtifacts(items []listedArtifact) []listedArtifact {
 					row.DimensionKeys = append(row.DimensionKeys, key)
 				} else {
 					row.Presence = append(row.Presence, key.Dimension)
+					row.CollectionRoutes[key.Dimension] = sharedKeyPrefix(group, key.Dimension)
 				}
 			}
 			for _, key := range group[0].Coordinates {
@@ -100,6 +103,34 @@ func groupListedArtifacts(items []listedArtifact) []listedArtifact {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// Keep the common dotted prefix of observed keys, for example before.*.
+func sharedKeyPrefix(group []listedArtifact, dimension string) []string {
+	var prefix []string
+	for i, item := range group {
+		index := slices.IndexFunc(item.DimensionKeys, func(key struct{ Dimension, Key string }) bool {
+			return key.Dimension == dimension
+		})
+		if index < 0 {
+			return nil
+		}
+		parts := strings.Split(item.DimensionKeys[index].Key, ".")
+		parts = parts[:len(parts)-1]
+		if i == 0 {
+			prefix = parts
+		} else {
+			n := 0
+			for n < len(prefix) && n < len(parts) && prefix[n] == parts[n] {
+				n++
+			}
+			prefix = prefix[:n]
+		}
+		if len(prefix) == 0 {
+			break
+		}
+	}
+	return prefix
 }
 
 // Report only prepared rows. Listing spans do not perform engine queries or

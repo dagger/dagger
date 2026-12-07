@@ -234,6 +234,10 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		if err != nil {
 			return "", err
 		}
+		items, err = PrepareArtifactAddresses(ctx, items, true)
+		if err != nil {
+			return "", err
+		}
 		rows, err := artifactItemRows(items, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))
 		if err != nil {
 			return "", err

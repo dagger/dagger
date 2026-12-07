@@ -500,7 +500,7 @@ func (*artifactsSchema) artifactURI(ctx context.Context, parent *core.Artifact, 
 	TypeAssertion bool `default:"false"`
 }) (string, error) {
 	if args.DimensionKeys && core.Supports(ctx, artifactDimensionViewVersion) {
-		items, err := prepareArtifactAddresses(ctx, []*core.Artifact{parent}, args.TypeAssertion)
+		items, err := core.PrepareArtifactAddresses(ctx, []*core.Artifact{parent}, args.TypeAssertion)
 		if err != nil {
 			return "", err
 		}
