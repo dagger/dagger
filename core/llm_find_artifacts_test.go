@@ -160,6 +160,15 @@ func TestFindArtifactsCanonicalRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "dag+git-ref://roster/members/head?RosterMembers=worker%20one", rows[0].Address)
+
+	templates, err := renderMatrixTemplates([]artifactRow{
+		{Address: "dag://#File&module=alpha&!roster-member"},
+		{Address: "dag://#File&module=beta&!roster-member"},
+		{Address: "dag://#File&roster-member=chief"},
+	}, scope.AllDimensions)
+	require.NoError(t, err)
+	require.Contains(t, templates, "dag://#File&module=<name>&!roster-member\ndag://#File&roster-member=<name>")
+	require.Contains(t, templates, "module=<name> — keys: alpha, beta")
 }
 
 func TestFindArtifactsInlineKeys(t *testing.T) {

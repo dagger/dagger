@@ -336,6 +336,20 @@ func (*Alpha) Verify() error { panic("check must stay deferred") }
 		}
 	}
 	require.True(t, foundBeta, "full discovery must retain the beta load failure")
+
+	t.Run("load diagnostics leave collection fields deferred", func(ctx context.Context, t *testctx.T) {
+		out, err := base.
+			WithNewFile("dagger.toml", "[modules.collections]\nsource = \"./collections\"\nmain = true\n[modules.beta]\nsource = \"./beta\"\n").
+			WithNewFile("collections/main.go", collectionGoSource+`
+func (*Collections) Unreadable() *Items { panic("unrelated collection evaluated") }
+func (*Item) Load() *dagger.File { return nil }
+`).
+			With(daggerExecFail("generate", "-l", "--require-load")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "workspace modules could not be loaded")
+		require.Contains(t, out, `loading module "/work/beta"`)
+		require.NotContains(t, out, "unrelated collection evaluated")
+	})
 }
 
 func (CollectionsSuite) TestSharedRowAndCellCheckAddresses(ctx context.Context, t *testctx.T) {

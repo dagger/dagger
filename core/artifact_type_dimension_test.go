@@ -29,6 +29,19 @@ func TestArtifactModuleSelectionBeforeExpansion(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 1)
 	require.Equal(t, "playwright", selected.Entries[0].ModuleName)
+	// The main and an installed module both provide test. A type-key
+	// filter selects both, and its emitted URI must replay both.
+	all.AllPaths = all.PathIndex()
+	filtered := all.FilterMatrixKeys("type:Check", []string{"test"})
+	uri, err := filtered.URI()
+	require.NoError(t, err)
+	address, err = dagaddress.Parse(uri)
+	require.NoError(t, err)
+	replayed, err := all.FilterURI(address)
+	require.NoError(t, err)
+	replayed, err = replayed.SchemaSelection()
+	require.NoError(t, err)
+	require.Equal(t, all.Entries, replayed.Entries)
 }
 
 func TestArtifactStaticDimensionExclusions(t *testing.T) {

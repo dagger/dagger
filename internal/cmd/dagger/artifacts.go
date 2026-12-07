@@ -332,7 +332,7 @@ func runArtifacts(cmd *cobra.Command, addresses []string) error {
 		if err := bindArtifactDimensions(flags, defs); err != nil {
 			return err
 		}
-		selected, err := commandArtifacts(ctx, ec.Dagger(), ws, cmd, addresses, false, flags...)
+		selected, err := commandArtifacts(ctx, ec.Dagger(), ws, addresses, false, flags...)
 		if err != nil {
 			return err
 		}
@@ -731,10 +731,46 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 		selected = append(selected, &artifact.Dimension{Identifier: artifact.ModuleDimension, Kind: "MODULE", Name: "module"})
 	}
 	registerArtifactDimensionHelp(cmd, dimensions, selected)
-	paths, err := readArtifactListPaths(ctx, dag, all)
+	targetTypes := []string{}
+	for _, dim := range selected {
+		if dim.Kind == "TYPE" {
+			targetTypes = append(targetTypes, dim.ItemType)
+		}
+	}
+	id, err := all.ID(ctx)
 	if err != nil {
 		return err
 	}
-	registerArtifactModuleFlags(cmd, dimensions, selected, paths)
+	type module struct{ Name string }
+	var response struct {
+		Node struct {
+			Modules     []module
+			FilterTypes struct{ Modules []module }
+		}
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $types: [String!]!) {
+  node(id: $id) { ... on Artifacts { modules { name } filterTypes(types: $types) { modules { name } } } }
+}`, Variables: map[string]any{"id": id, "types": targetTypes}}, &dagger.Response{Data: &response})
+	if err != nil {
+		return err
+	}
+	var modules, matching []string
+	for _, mod := range response.Node.Modules {
+		modules = append(modules, mod.Name)
+	}
+	for _, mod := range response.Node.FilterTypes.Modules {
+		matching = append(matching, mod.Name)
+	}
+	failures, err := artifactLoadFailures(ctx, dag, all)
+	if err != nil {
+		return err
+	}
+	for _, failure := range failures {
+		modules = append(modules, failure.ModuleName)
+		if slices.Contains(targetTypes, "Check") {
+			matching = append(matching, failure.ModuleName)
+		}
+	}
+	registerArtifactModuleFlags(cmd, dimensions, modules, matching)
 	return nil
 }

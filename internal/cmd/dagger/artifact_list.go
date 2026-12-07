@@ -83,10 +83,19 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 // reportListedArtifacts prints the listed artifacts of a workspace in the
 // format asked for. Items that share a group link are printed as one row.
 func reportListedArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, items []listedArtifact) error {
+	format, _ := cmd.Flags().GetString("format")
 	output := groupListedArtifacts(items)
-	names, err := prepareArtifactOutput(ctx, dag, ws, cmd, output)
-	if err != nil {
-		return err
+	var names map[string]string
+	if format == "table" {
+		definitions, err := artifactDimensions(ctx, dag, ws.Artifacts())
+		if err != nil {
+			return err
+		}
+		names = artifactTableNames(cmd, definitions)
+	} else if format == "cli" {
+		for i := range output {
+			output[i].CLIPath = output[i].URI
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

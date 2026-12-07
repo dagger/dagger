@@ -635,29 +635,6 @@ type ArtifactMatrix implements Node {
 }
 
 """
-A schema path and its dimensions. The path can exist even when its collections have no runtime items.
-"""
-type ArtifactPath implements Node {
-  """A unique identifier for this ArtifactPath."""
-  id: ID!
-
-  """The installed module name."""
-  moduleName: String!
-
-  """The DAG address of this path, without dimension keys."""
-  uri: String!
-
-  """The description of the field at this path."""
-  description: String!
-
-  """A module load failure for this path, or an empty string."""
-  loadError: String!
-
-  """The dimension identifiers required by this path."""
-  dimensions: [String!]!
-}
-
-"""
 A selection of workspace artifacts and their immutable collection view.
 Collection key filters replace collection references with subsets. Static
 filters change only membership. Listed types, dimensions, and keys use OR;
@@ -708,24 +685,6 @@ type Artifacts implements Node {
   or start the services.
   """
   asServices: [Service!]!
-
-  """
-  List selected schema paths, including empty collections. Does not read runtime
-  values. Applies type keys and collection presence; collection key values
-  require items.
-  """
-  pathDefinitions(
-    """Prefix each address with the workspace's Git address and commit."""
-    absolute: Boolean = false
-
-    """Include the artifact type in each address scheme."""
-    typeAssertion: Boolean = false
-
-    """
-    Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-    """
-    dimension: String
-  ): [ArtifactPath!]!
 
   """
   List dimensions on the selected schema paths, including empty collections. Does not read runtime values.

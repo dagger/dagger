@@ -32,23 +32,6 @@ func (*ArtifactDimensionKey) Type() *ast.Type {
 	return &ast.Type{NamedType: "ArtifactDimensionKey", NonNull: true}
 }
 
-// ArtifactPath describes a schema path without constructing its collections.
-type ArtifactPath struct {
-	ModuleName  string   `field:"true" doc:"The installed module name."`
-	URI         string   `field:"true" doc:"The DAG address of this path, without dimension keys."`
-	Description string   `field:"true" doc:"The description of the field at this path."`
-	LoadError   string   `field:"true" doc:"A module load failure for this path, or an empty string."`
-	Dimensions  []string `field:"true" doc:"The dimension identifiers required by this path."`
-}
-
-func (*ArtifactPath) Type() *ast.Type {
-	return &ast.Type{NamedType: "ArtifactPath", NonNull: true}
-}
-
-func (*ArtifactPath) TypeDescription() string {
-	return "A schema path and its dimensions. The path can exist even when its collections have no runtime items."
-}
-
 // Artifact holds a complete address and its deferred object value. The module
 // tree and workspace are retained so evaluation does not depend on the caller.
 //
@@ -325,52 +308,6 @@ func (a *Artifact) Description() string {
 		}
 	}
 	return a.Node.Description
-}
-
-// PathDefinitions lists the entries' schema paths, one per address (without
-// dimension keys), sorted by address. It reads no runtime values: apply
-// SchemaSelection first so the selection's filters are bound.
-func (a *Artifacts) PathDefinitions(opts ArtifactURIOpts) ([]*ArtifactPath, error) {
-	opts.DimensionKeys = false
-	paths := map[string]*ArtifactPath{}
-	for _, entry := range a.Entries {
-		uri, err := entry.URI(opts)
-		if err != nil {
-			return nil, err
-		}
-		path := paths[uri]
-		if path == nil {
-			path = &ArtifactPath{ModuleName: entry.ModuleName, URI: uri, Description: entry.Description(), Dimensions: []string{}}
-			paths[uri] = path
-		}
-		if entry.LoadFailure != nil {
-			path.LoadError = entry.LoadFailure.Message
-		}
-		for _, dimension := range entry.DimensionDefinitions() {
-			identifier := dimension.Identifier
-			moduleAxis := identifier == artifact.ModuleDimension && entry.Node != nil && entry.Node.MatrixShape.Module
-			if opts.Matrix && dimension.Kind != "COLLECTION" && !moduleAxis {
-				continue
-			}
-			if opts.Canonical {
-				switch dimension.Kind {
-				case "COLLECTION":
-					identifier = dimension.CollectionType
-				case "TYPE":
-					identifier = artifact.NameDimension
-				}
-			}
-			if !slices.Contains(path.Dimensions, identifier) {
-				path.Dimensions = append(path.Dimensions, identifier)
-			}
-		}
-	}
-	result := make([]*ArtifactPath, 0, len(paths))
-	for _, path := range paths {
-		result = append(result, path)
-	}
-	slices.SortFunc(result, func(a, b *ArtifactPath) int { return strings.Compare(a.URI, b.URI) })
-	return result, nil
 }
 
 // artifactReferenceChainKey carries the chain of artifact references being
@@ -836,6 +773,23 @@ func (a *Artifacts) FilterDimensionKeys(dimension string, keys []string) *Artifa
 }
 
 func (a *Artifacts) FilterMatrixKeys(dimension string, keys []string) *Artifacts {
+	if id, err := a.ResolveDimension(dimension); err == nil && strings.HasPrefix(id, "type:") {
+		// A filter selects every matching suffix. Store exact keys when a full
+		// path is also a suffix, so its URI replays the same selection.
+		paths := a.AllPaths.Candidates(id, nil, nil)
+		var resolved []string
+		for _, key := range keys {
+			matches := artifact.MatchTypeKey(paths, key)
+			if len(matches) > 1 && slices.Contains(matches, key) {
+				for _, match := range matches {
+					resolved = append(resolved, "/"+match)
+				}
+			} else {
+				resolved = append(resolved, key)
+			}
+		}
+		keys = resolved
+	}
 	return a.filterDimensionKeys(dimension, keys, true)
 }
 

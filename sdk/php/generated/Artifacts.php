@@ -68,27 +68,6 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-     */
-    public function pathDefinitions(
-        ?bool $absolute = false,
-        ?bool $typeAssertion = false,
-        ?string $dimension = null,
-    ): array {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('pathDefinitions');
-        if (null !== $absolute) {
-        $leafQueryBuilder->setArgument('absolute', $absolute);
-        }
-        if (null !== $typeAssertion) {
-        $leafQueryBuilder->setArgument('typeAssertion', $typeAssertion);
-        }
-        if (null !== $dimension) {
-        $leafQueryBuilder->setArgument('dimension', $dimension);
-        }
-        return (array)$this->queryLeaf($leafQueryBuilder, 'pathDefinitions');
-    }
-
-    /**
      * List dimensions on the selected schema paths, including empty collections. Does not read runtime values.
      */
     public function dimensionDefinitions(): array

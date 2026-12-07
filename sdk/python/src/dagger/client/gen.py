@@ -2185,145 +2185,6 @@ class ArtifactMatrix(Type):
 
 
 @typecheck
-class ArtifactPath(Type):
-    """A schema path and its dimensions. The path can exist even when its
-    collections have no runtime items."""
-
-    async def description(self) -> str:
-        """The description of the field at this path.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("description", _args)
-        return await _ctx.execute(str)
-
-    async def dimensions(self) -> list[str]:
-        """The dimension identifiers required by this path.
-
-        Returns
-        -------
-        list[str]
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("dimensions", _args)
-        return await _ctx.execute(list[str])
-
-    async def id(self) -> str:
-        """A unique identifier for this ArtifactPath.
-
-        Note
-        ----
-        This is lazily evaluated, no operation is actually run.
-
-        Returns
-        -------
-        str
-            The `ID` scalar type represents a unique identifier, often used to
-            refetch an object or as key for a cache. The ID type appears in a
-            JSON response as a String; however, it is not intended to be
-            human-readable. When expected as an input type, any string (such
-            as `"4"`) or integer (such as `4`) input value will be accepted as
-            an ID.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("id", _args)
-        return await _ctx.execute(str)
-
-    async def load_error(self) -> str:
-        """A module load failure for this path, or an empty string.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("loadError", _args)
-        return await _ctx.execute(str)
-
-    async def module_name(self) -> str:
-        """The installed module name.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("moduleName", _args)
-        return await _ctx.execute(str)
-
-    async def uri(self) -> str:
-        """The DAG address of this path, without dimension keys.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("uri", _args)
-        return await _ctx.execute(str)
-
-
-@typecheck
 class Artifacts(Type):
     """A selection of workspace artifacts and their immutable collection
     view. Collection key filters replace collection references with
@@ -2666,35 +2527,6 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("one", _args)
         return Artifact(_ctx)
-
-    async def path_definitions(
-        self,
-        *,
-        absolute: bool | None = False,
-        type_assertion: bool | None = False,
-        dimension: str | None = None,
-    ) -> list[ArtifactPath]:
-        """List selected schema paths, including empty collections. Does not read
-        runtime values. Applies type keys and collection presence; collection
-        key values require items.
-
-        Parameters
-        ----------
-        absolute:
-            Prefix each address with the workspace's Git address and commit.
-        type_assertion:
-            Include the artifact type in each address scheme.
-        dimension:
-            Project paths to the items of this collection dimension. Preserve
-            parent dimensions and remove descendant dimensions.
-        """
-        _args = [
-            Arg("absolute", absolute, False),
-            Arg("typeAssertion", type_assertion, False),
-            Arg("dimension", dimension, None),
-        ]
-        _ctx = self._select("pathDefinitions", _args)
-        return await _ctx.execute_object_list(ArtifactPath)
 
     async def types(self) -> list["TypeDef"]:
         """List concrete type definitions represented in this selection, sorted
@@ -21678,7 +21510,6 @@ __all__ = [
     "ArtifactDimensionKey",
     "ArtifactDimensionKind",
     "ArtifactMatrix",
-    "ArtifactPath",
     "Artifacts",
     "BuildArg",
     "Bytes",

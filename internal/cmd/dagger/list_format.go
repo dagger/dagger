@@ -288,7 +288,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	if err != nil {
 		return "", err
 	}
-	if addr.Matrix != "" {
+	if addr.Matrix != "" || item.CLIPath != "" && item.CLIPath == item.URI {
 		addr.Absolute = false
 		replay = append([]string{addr.String()}, replay...)
 	} else {

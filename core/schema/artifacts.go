@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 type artifactsSchema struct{}
@@ -25,8 +26,8 @@ type artifactsSchema struct{}
 func (s *artifactsSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ArtifactMatrix](srv).View(AfterVersion(core.ArtifactMatrixVersion)))
 	dagql.Fields[*core.ArtifactMatrix]{}.Install(srv)
-	srv.InstallObject(dagql.NewClass[*core.ArtifactPath](srv).View(AfterVersion("v1.0.0-0")))
-	dagql.Fields[*core.ArtifactPath]{}.Install(srv)
+	srv.InstallObject(dagql.NewClass[*legacyArtifactPath](srv).View(intersectViews{AfterVersion("v1.0.0-0"), BeforeVersion(core.ArtifactMatrixVersion)}))
+	dagql.Fields[*legacyArtifactPath]{}.Install(srv)
 	dimensionClass := srv.InstallObject(dagql.NewClass[*core.ArtifactDimension](srv).View(AfterVersion("v1.0.0-0"))).(dagql.Class[*core.ArtifactDimension])
 	artifactDimensionKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dimensionFields := dagql.Fields[*core.ArtifactDimension]{
@@ -83,7 +84,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("asChecks", s.asChecks).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
 		dagql.NodeFunc("asServices", s.asServices).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
-		dagql.Func("pathDefinitions", s.pathDefinitions).View(AllVersion).Doc("List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.").Args(dagql.Arg("absolute").Doc("Prefix each address with the workspace's Git address and commit."), dagql.Arg("typeAssertion").Doc("Include the artifact type in each address scheme."), dagql.Arg("dimension").Doc("Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.")),
+		dagql.Func("pathDefinitions", s.pathDefinitions).View(BeforeVersion(core.ArtifactMatrixVersion)).Doc("List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.").Args(dagql.Arg("absolute").Doc("Prefix each address with the workspace's Git address and commit."), dagql.Arg("typeAssertion").Doc("Include the artifact type in each address scheme."), dagql.Arg("dimension").Doc("Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.")),
 		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
 		dagql.Func("modules", s.modules).Doc("List the modules represented in this selection without evaluating artifact values."),
 		dagql.Func("types", s.types).Doc("List concrete type definitions represented in this selection, sorted by name with no duplicates."),
@@ -360,11 +361,27 @@ func (*artifactsSchema) dimensionDefinitions(ctx context.Context, parent *core.A
 	return definitions, nil
 }
 
+type legacyArtifactPath struct {
+	ModuleName  string   `field:"true" doc:"The installed module name."`
+	URI         string   `field:"true" doc:"The DAG address of this path, without dimension keys."`
+	Description string   `field:"true" doc:"The description of the field at this path."`
+	LoadError   string   `field:"true" doc:"A module load failure for this path, or an empty string."`
+	Dimensions  []string `field:"true" doc:"The dimension identifiers required by this path."`
+}
+
+func (*legacyArtifactPath) Type() *ast.Type {
+	return &ast.Type{NamedType: "ArtifactPath", NonNull: true}
+}
+
+func (*legacyArtifactPath) TypeDescription() string {
+	return "A schema path and its dimensions. The path can exist even when its collections have no runtime items."
+}
+
 func (*artifactsSchema) pathDefinitions(ctx context.Context, parent *core.Artifacts, args struct {
 	Absolute      bool `default:"false"`
 	TypeAssertion bool `default:"false"`
 	Dimension     dagql.Optional[dagql.String]
-}) ([]*core.ArtifactPath, error) {
+}) ([]*legacyArtifactPath, error) {
 	var err error
 	parent, err = parent.SchemaSelection()
 	if err != nil {
@@ -381,7 +398,42 @@ func (*artifactsSchema) pathDefinitions(ctx context.Context, parent *core.Artifa
 		}
 		parent = &core.Artifacts{Entries: items}
 	}
-	return parent.PathDefinitions(core.ArtifactURIOpts{Absolute: args.Absolute, TypeAssertion: args.TypeAssertion, Canonical: core.Supports(ctx, artifactDimensionViewVersion)})
+	opts := core.ArtifactURIOpts{Absolute: args.Absolute, TypeAssertion: args.TypeAssertion, Canonical: core.Supports(ctx, artifactDimensionViewVersion)}
+	paths := map[string]*legacyArtifactPath{}
+	for _, entry := range parent.Entries {
+		uri, err := entry.URI(opts)
+		if err != nil {
+			return nil, err
+		}
+		path := paths[uri]
+		if path == nil {
+			path = &legacyArtifactPath{ModuleName: entry.ModuleName, URI: uri, Description: entry.Description(), Dimensions: []string{}}
+			paths[uri] = path
+		}
+		if entry.LoadFailure != nil {
+			path.LoadError = entry.LoadFailure.Message
+		}
+		for _, dimension := range entry.DimensionDefinitions() {
+			identifier := dimension.Identifier
+			if opts.Canonical {
+				switch dimension.Kind {
+				case "COLLECTION":
+					identifier = dimension.CollectionType
+				case "TYPE":
+					identifier = artifact.NameDimension
+				}
+			}
+			if !slices.Contains(path.Dimensions, identifier) {
+				path.Dimensions = append(path.Dimensions, identifier)
+			}
+		}
+	}
+	result := make([]*legacyArtifactPath, 0, len(paths))
+	for _, path := range paths {
+		result = append(result, path)
+	}
+	slices.SortFunc(result, func(a, b *legacyArtifactPath) int { return strings.Compare(a.URI, b.URI) })
+	return result, nil
 }
 
 const artifactDimensionViewVersion = core.ArtifactTypeColumnsVersion

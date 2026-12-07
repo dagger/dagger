@@ -48,7 +48,7 @@ func (*Probe) Run() error { panic("check evaluated") }
 		WithNewFile("/work/tools/main.go", source).
 		WithWorkdir("/work")
 
-	t.Run("schema paths stay distinct without reading keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("dimension definitions do not read keys", func(ctx context.Context, t *testctx.T) {
 		ctr := base.WithNewFile("tools/main.go", strings.Replace(source,
 			`return &Modules{Names: []string{"api", "worker"}}`,
 			`panic("collection evaluated")`, 1))
@@ -57,7 +57,6 @@ func (*Probe) Run() error { panic("check evaluated") }
 		got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Check"]) {
     dimensionDefinitions { identifier name }
-    pathDefinitions { uri dimensions }
   } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 		require.NoError(t, err)
@@ -66,10 +65,6 @@ func (*Probe) Run() error { panic("check evaluated") }
 				Artifacts struct {
 					FilterTypes struct {
 						DimensionDefinitions []struct{ Identifier, Name string }
-						PathDefinitions      []struct {
-							URI        string
-							Dimensions []string
-						}
 					}
 				}
 			}
@@ -84,13 +79,6 @@ func (*Probe) Run() error { panic("check evaluated") }
 			"ToolsModules": "tools-module",
 			"ToolsCases":   "tools-probe",
 		}, dimensions)
-		require.Len(t, selection.PathDefinitions, 4)
-		for _, path := range selection.PathDefinitions {
-			require.Contains(t, path.Dimensions, "ToolsModules")
-			for _, dimension := range path.Dimensions {
-				require.False(t, strings.HasPrefix(dimension, "/"), dimension)
-			}
-		}
 		for _, platform := range []string{"linux", "windows"} {
 			_, err := ctr.With(daggerExec("check", "-l", "tools/"+platform+"/modules/cases/run", "-f=link")).Stdout(ctx)
 			requireErrOut(t, err, "collection evaluated")

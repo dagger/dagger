@@ -45,35 +45,6 @@ func TestArtifactAbsentPlanUsesCatalogAlias(t *testing.T) {
 	require.Equal(t, "dag+check://?!cell", uri)
 }
 
-func TestArtifactPathDefinitionsRetainModuleAndStructure(t *testing.T) {
-	cell := &ArtifactDimension{Identifier: "Cell", CollectionType: "Cell", Kind: "COLLECTION", Name: "cell", ItemType: "Check"}
-	parent := &Artifact{ModuleName: "alpha", TypeName: "Check", Path: []string{"shared"}}
-	child := &Artifact{ModuleName: "alpha", TypeName: "Check", Path: []string{"shared"}, Node: &ModTreeNode{CollectionDimension: cell}}
-	other := &Artifact{ModuleName: "beta", TypeName: "Check", Path: []string{"shared"}}
-	catalog := &Artifacts{CompleteSchema: true, Entries: []*Artifact{parent, child, other}, AllPaths: artifact.Paths{
-		{Module: "alpha", Type: "type:Check", Key: "shared"},
-		{Module: "alpha", Type: "type:Check", Key: "shared", Dimensions: []string{"Cell"}},
-		{Module: "beta", Type: "type:Check", Key: "shared"},
-	}}
-	require.NoError(t, catalog.NameEntries())
-	for _, opts := range []ArtifactURIOpts{{Canonical: true, TypeAssertion: true}, {Canonical: true, TypeAssertion: true, Full: true}} {
-		paths, err := catalog.PathDefinitions(opts)
-		require.NoError(t, err)
-		require.Len(t, paths, 3)
-		for _, path := range paths {
-			if opts.Canonical {
-				require.Contains(t, path.Dimensions, "name")
-				require.NotContains(t, path.Dimensions, "type:Check")
-			} else {
-				require.Contains(t, path.Dimensions, "type:Check")
-			}
-			addr, err := dagaddress.Parse(path.URI)
-			require.NoError(t, err)
-			require.Contains(t, addr.Query, dagaddress.Pair{Dimension: "module", Key: path.ModuleName, HasKey: true})
-		}
-	}
-}
-
 func TestArtifactIncompleteWorkspaceAddressKeepsModule(t *testing.T) {
 	workspace, err := dagql.NewResultForCall(&Workspace{Address: "file:///ws"}, &dagql.ResultCall{})
 	require.NoError(t, err)

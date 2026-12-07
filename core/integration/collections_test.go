@@ -1402,6 +1402,9 @@ source = "dang"
 	out, err := base.With(daggerExec("check", "-l", "--check=test", "--check=missing", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "dag://#Format.test\ndag://#Go.test\ndag://#Playwright.test\n", out)
+	out, err = base.With(daggerExec("check", "-l", "--check=test", "--skip=test", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#Format.test\ndag://#Playwright.test\n", out)
 	for _, args := range [][]string{{"check", "-l"}, {"list", "checks"}} {
 		out, err := base.With(daggerExec(append(args, "--check=missing")...)).Stdout(ctx)
 		require.NoError(t, err)

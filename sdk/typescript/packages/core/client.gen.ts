@@ -396,23 +396,6 @@ export type ArtifactsFilterTypesOpts = {
   exclude?: boolean
 }
 
-export type ArtifactsPathDefinitionsOpts = {
-  /**
-   * Prefix each address with the workspace's Git address and commit.
-   */
-  absolute?: boolean
-
-  /**
-   * Include the artifact type in each address scheme.
-   */
-  typeAssertion?: boolean
-
-  /**
-   * Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  dimension?: string
-}
-
 export type BuildArg = {
   /**
    * The build argument name.
@@ -6052,141 +6035,6 @@ export class ArtifactMatrix extends BaseClient {
 }
 
 /**
- * A schema path and its dimensions. The path can exist even when its collections have no runtime items.
- */
-export class ArtifactPath extends BaseClient {
-  private readonly _id?: ID | undefined = undefined
-  private readonly _description?: string | undefined = undefined
-  private readonly _loadError?: string | undefined = undefined
-  private readonly _moduleName?: string | undefined = undefined
-  private readonly _uri?: string | undefined = undefined
-
-  /**
-   * Constructor is used for internal usage only, do not create object from it.
-   */
-   constructor(
-    ctx?: Context,
-     _id?: ID,
-     _description?: string,
-     _loadError?: string,
-     _moduleName?: string,
-     _uri?: string,
-   ) {
-     super(ctx)
-
-     this._id = _id
-     this._description = _description
-     this._loadError = _loadError
-     this._moduleName = _moduleName
-     this._uri = _uri
-   }
-
-  /**
-   * A unique identifier for this ArtifactPath.
-   */
-  id = async (): Promise<ID> => {
-    if (this._id) {
-      return this._id
-    }
-
-    const ctx = this._ctx.select(
-      "id",
-    )
-
-    const response: Awaited<ID> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The description of the field at this path.
-   */
-  description = async (): Promise<string> => {
-    if (this._description) {
-      return this._description
-    }
-
-    const ctx = this._ctx.select(
-      "description",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The dimension identifiers required by this path.
-   */
-  dimensions = async (): Promise<string[]> => {
-    const ctx = this._ctx.select(
-      "dimensions",
-    )
-
-    const response: Awaited<string[]> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * A module load failure for this path, or an empty string.
-   */
-  loadError = async (): Promise<string> => {
-    if (this._loadError) {
-      return this._loadError
-    }
-
-    const ctx = this._ctx.select(
-      "loadError",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The installed module name.
-   */
-  moduleName = async (): Promise<string> => {
-    if (this._moduleName) {
-      return this._moduleName
-    }
-
-    const ctx = this._ctx.select(
-      "moduleName",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-
-  /**
-   * The DAG address of this path, without dimension keys.
-   */
-  uri = async (): Promise<string> => {
-    if (this._uri) {
-      return this._uri
-    }
-
-    const ctx = this._ctx.select(
-      "uri",
-    )
-
-    const response: Awaited<string> = await ctx.execute()
-
-    
-    return response
-  }
-}
-
-/**
  * A selection of workspace artifacts and their immutable collection view. Collection key filters replace collection references with subsets. Static filters change only membership. Listed types, dimensions, and keys use OR; chained filters use AND. Empty alternatives match nothing; unknown names match nothing but module load failures. Filters never change addresses or dimension identifiers. Module keys match a module's configured or kebab-case name. A module that failed to load has no schema, so its load failure stands in for whatever it would hold: a filter keeps it when the module could hold something the filter selects, and an exclusion drops it only by its own address, such as <module>/** or ?module=<module>.
  */
 export class Artifacts extends BaseClient {
@@ -6561,29 +6409,6 @@ export class Artifacts extends BaseClient {
       "one",
     )
     return new Artifact(ctx)
-  }
-
-  /**
-   * List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-   * @param opts.absolute Prefix each address with the workspace's Git address and commit.
-   * @param opts.typeAssertion Include the artifact type in each address scheme.
-   * @param opts.dimension Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  pathDefinitions = async (
-    opts?: ArtifactsPathDefinitionsOpts): Promise<ArtifactPath[]> => {
-    type pathDefinitions = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select(
-      "pathDefinitions",
-      { ...opts},
-    ).select("id")
-
-    const response: Awaited<pathDefinitions[]> = await ctx.execute()
-
-    
-    return response.map((r) => new ArtifactPath(ctx.copy().selectNode(r.id, "ArtifactPath")))
   }
 
   /**

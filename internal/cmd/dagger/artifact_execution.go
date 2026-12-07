@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/util/parallel"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/dagger/querybuilder"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/attribute"
@@ -441,13 +442,13 @@ func artifactWorkspaceConfig(ctx context.Context, ws *core.Workspace) (*workspac
 }
 
 // commandArtifacts applies shared filters to one selection of paths.
-func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
-	return commandArtifactsAt(ctx, dag, ws, cmd, addresses, nil, strict, keys...)
+func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+	return commandArtifactsAt(ctx, dag, ws, addresses, nil, strict, keys...)
 }
 
 // commandArtifactsAt is commandArtifacts listing the paths at, when there are
 // any, in place of those the addresses name: paths of what they select.
-func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
 	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return nil, err
@@ -481,29 +482,6 @@ func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Worksp
 	selection := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include})
 	if strict {
 		if err := requireArtifactModules(ctx, dag, selection, shared.DimensionFilters()); err != nil {
-			return nil, err
-		}
-	}
-	if slices.ContainsFunc(shared.Query, func(p dagaddress.Pair) bool { return p.HasKey && strings.HasPrefix(p.Dimension, "type:") }) {
-		var targets *core.Artifacts
-		if cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListCollection] != "" {
-			defs, err := artifactDimensions(ctx, dag, selection)
-			if err != nil {
-				return nil, err
-			}
-			targets = listArtifactTargets(selection, cmd, defs)
-		} else {
-			targets, err = commandArtifactTargets(ctx, dag, ws, cmd, selection)
-			if err != nil {
-				return nil, err
-			}
-		}
-		paths, err := readArtifactListPaths(ctx, dag, targets)
-		if err != nil {
-			return nil, err
-		}
-		selection, err = filterArtifactTypeKeys(selection, paths, shared)
-		if err != nil {
 			return nil, err
 		}
 	}
@@ -579,28 +557,26 @@ func requireArtifactModules(ctx context.Context, dag *dagger.Client, selection *
 type artifactLoadFailure struct{ URI, ModuleName, Description, LoadError string }
 
 func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactLoadFailure, error) {
-	// Read schema metadata so a collection's own load field stays deferred.
-	artifacts = artifacts.FilterPathPattern("*/load")
-	id, err := artifacts.ID(ctx)
+	id, err := artifacts.FilterPathPattern("*/load").ID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Node struct{ PathDefinitions []artifactLoadFailure }
+	selected := querybuilder.Query().Client(dag.GraphQLClient()).Select("node").Arg("id", id).InlineFragment("Artifacts")
+	var modules []struct{ Name string }
+	if err := selected.Select("modules").SelectFields("name").Bind(&modules).Execute(ctx); err != nil {
+		return nil, err
 	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query ArtifactLoadErrors($id: ID!) {
-  node(id: $id) { ... on Artifacts { pathDefinitions(typeAssertion: true) { uri moduleName description loadError } } }
- }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	// A healthy module can expose a collection item field called load.
+	// Remove its schema paths before items enumerates that collection.
+	for _, module := range modules {
+		selected = selected.Select("withoutUri").Arg("uri", module.Name+"/**")
+	}
+	var items []artifactLoadFailure
+	err = selected.Select("items").SelectFields("uri(typeAssertion: true)", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var failures []artifactLoadFailure
-	for _, item := range response.Node.PathDefinitions {
-		if item.LoadError != "" {
-			failures = append(failures, item)
-		}
-	}
-	return failures, nil
+	return slices.DeleteFunc(items, func(item artifactLoadFailure) bool { return item.LoadError == "" }), nil
 }
 
 // Command list output uses the same dimension flags as command execution.
@@ -637,7 +613,7 @@ func commandArtifactsWithFlagsAt(ctx context.Context, dag *dagger.Client, ws *co
 			return nil, err
 		}
 	}
-	return commandArtifactsAt(ctx, dag, ws, cmd, addresses, at, strict, keys...)
+	return commandArtifactsAt(ctx, dag, ws, addresses, at, strict, keys...)
 }
 
 func validateArtifactListFlags(cmd *cobra.Command) error {

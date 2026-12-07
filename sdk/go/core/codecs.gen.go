@@ -73,15 +73,6 @@ func (r *ArtifactMatrix) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (r *ArtifactPath) UnmarshalJSON(data []byte) error {
-	var id string
-	if err := json.Unmarshal(data, &id); err != nil {
-		return err
-	}
-	*r = ArtifactPath{query: selectNode(initRoot().QueryBuilder(), id, "ArtifactPath")}
-	return nil
-}
-
 func (r *Artifacts) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

@@ -383,7 +383,8 @@ func artifactPreviewCommand(args []string, definitions artifact.Dimensions, path
 	}
 	selectors := artifactSelectorDimensions(definitions)
 	registerArtifactDimensionHelp(cmd, selectors, selectors)
-	registerArtifactModuleFlags(cmd, definitions, definitions, paths)
+	modules := artifactPathModules(paths)
+	registerArtifactModuleFlags(cmd, definitions, modules, modules)
 	return cmd, collection, remaining, nil
 }
 
