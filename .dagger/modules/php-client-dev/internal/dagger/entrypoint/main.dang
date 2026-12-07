@@ -109,10 +109,9 @@ type Entrypoint implements ModuleEntrypoint {
           function("", typeDef.withObject("PhpClientDev"))
             .withDescription("Develop the Dagger PHP SDK (experimental)")
             .withSourceMap(sourceMap("main.go", 35, 1))
-            .withArg("workspaceDir", typeDef.withObject("Directory").withOptional(true), description: "A directory with all the files needed to develop the SDK", defaultPath: "/", ignore: ["*", "!sdk/php", "sdk/php/.changes"], sourceMap: sourceMap("main.go", 39, 2))
-            .withArg("sourcePath", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The path of the SDK source in the workspace", defaultValue: ("\"sdk/php\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 42, 2))
-            .withArg("clientDockerConfig", typeDef.withObject("Secret").withOptional(true), description: "A docker config file with credentials to install on clients.", sourceMap: sourceMap("main.go", 45, 2))
-            .withArg("ws", typeDef.withObject("Workspace"), description: "Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a\ndirect call; dependencies don't inherit it, so callers must forward it.", sourceMap: sourceMap("main.go", 48, 2))
+            .withArg("sourcePath", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The path of the SDK source in the workspace", defaultValue: ("\"sdk/php\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 38, 2))
+            .withArg("clientDockerConfig", typeDef.withObject("Secret").withOptional(true), description: "A docker config file with credentials to install on clients.", sourceMap: sourceMap("main.go", 41, 2))
+            .withArg("ws", typeDef.withObject("Workspace"), description: "Workspace to develop the client library from, also forwarded to\nengine-dev for VCS stamping. Auto-injected on a direct call;\ndependencies don't inherit it, so callers must forward it.", sourceMap: sourceMap("main.go", 45, 2))
         )
     ]
   }

@@ -33,20 +33,20 @@ type PhpClientDev struct {
 
 // Develop the Dagger PHP SDK (experimental)
 func New(
-	// A directory with all the files needed to develop the SDK
-	// +defaultPath="/"
-	// +ignore=["*", "!sdk/php", "sdk/php/.changes"]
-	workspaceDir *dagger.Directory,
 	// The path of the SDK source in the workspace
 	// +default="sdk/php"
 	sourcePath string,
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
-	// direct call; dependencies don't inherit it, so callers must forward it.
+	// Workspace to develop the client library from, also forwarded to
+	// engine-dev for VCS stamping. Auto-injected on a direct call;
+	// dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PhpClientDev {
+	workspaceDir := ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Exclude: []string{"*", "!sdk/php", "sdk/php/.changes"},
+	})
 	return &PhpClientDev{
 		Workspace:          workspaceDir,
 		OriginalWorkspace:  workspaceDir,

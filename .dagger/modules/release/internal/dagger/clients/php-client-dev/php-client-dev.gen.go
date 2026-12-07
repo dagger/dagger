@@ -303,19 +303,15 @@ func (r *PhpClientDev) AsNode() Node {
 // PhpClientDevOpts contains options for Query.PhpClientDev
 type PhpClientDevOpts struct {
 	//
-	// A directory with all the files needed to develop the SDK
-	//
-	WorkspaceDir *Directory // php-client-dev (../../main.go:39:2)
-	//
 	// The path of the SDK source in the workspace
 	//
 	//
 	// Default: "sdk/php"
-	SourcePath string // php-client-dev (../../main.go:42:2)
+	SourcePath string // php-client-dev (../../main.go:38:2)
 	//
 	// A docker config file with credentials to install on clients.
 	//
-	ClientDockerConfig *Secret // php-client-dev (../../main.go:45:2)
+	ClientDockerConfig *Secret // php-client-dev (../../main.go:41:2)
 }
 
 // Develop the Dagger PHP SDK (experimental)
@@ -323,10 +319,6 @@ func (r *Query) PhpClientDev(ws *Workspace, opts ...PhpClientDevOpts) *PhpClient
 	assertNotNil("ws", ws)
 	q := r.query.Select("phpClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
-		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
 			q = q.Arg("sourcePath", opts[i].SourcePath)
