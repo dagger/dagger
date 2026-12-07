@@ -65,10 +65,10 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
   }
 
   let httpService(body: String!): Service! {
-    Dagger.container.from("alpine:3.22")
+    Dagger.container.from("python:3.13-alpine")
       .withNewFile("/www/index.html", body)
       .withExposedPort(4242)
-      .asService(args: ["httpd", "-f", "-p", "4242", "-h", "/www"])
+      .asService(args: ["python", "-m", "http.server", "4242", "--directory", "/www"])
   }
 
   let packageBundle(resources: Directory!, info: File!): MacContainer! {
