@@ -15,8 +15,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,11 +171,11 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "generate-files")
-				require.Contains(t, out, "generate-other-files")
-				require.Contains(t, out, "empty-changeset")
-				require.Contains(t, out, "changeset-failure")
-				require.Contains(t, out, "other-generators/gen-things")
+				require.Contains(t, out, "generateFiles")
+				require.Contains(t, out, "generateOtherFiles")
+				require.Contains(t, out, "emptyChangeset")
+				require.Contains(t, out, "changesetFailure")
+				require.Contains(t, out, "otherGenerators.genThings")
 			})
 
 			t.Run("generate single", func(ctx context.Context, t *testctx.T) {
@@ -312,7 +310,7 @@ func (GeneratorsSuite) TestGenerateApplyDisposition(ctx context.Context, t *test
 			With(daggerExec("generate", "-l", "-f=link")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "generate-files")
+		require.Contains(t, out, "generateFiles")
 	})
 
 	t.Run("no apply previews without exporting", func(ctx context.Context, t *testctx.T) {
@@ -387,8 +385,8 @@ func (GeneratorsSuite) TestGeneratorsViaLegacyBlueprintConfig(ctx context.Contex
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "generate-files")
-				require.Contains(t, out, "generate-other-files")
+				require.Contains(t, out, "generateFiles")
+				require.Contains(t, out, "generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -442,8 +440,8 @@ func (GeneratorsSuite) TestGeneratorsInstalledInWorkspace(ctx context.Context, t
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-files")
-				require.Contains(t, out, "dag+generator://"+tc.path+"/generate-other-files")
+				require.Contains(t, out, "dag+generator://?name=generateFiles")
+				require.Contains(t, out, "dag+generator://?name=generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -548,8 +546,12 @@ func (m *Consumer) SyncGenerators(ctx context.Context, workspace *core.Workspace
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err)
-	goSDKGenerators := slices.Compact(slices.Sorted(slices.Values(
-		regexp.MustCompile(`go-sdk/[\w/-]+`).FindAllString(listOut, -1))))
+	var goSDKGenerators []string
+	for _, path := range listedItemPaths(ctx, t, modGen.Directory("/work").AsWorkspace(), listOut) {
+		if strings.HasPrefix(path, "go-sdk/") {
+			goSDKGenerators = append(goSDKGenerators, path)
+		}
+	}
 	require.Equal(t, []string{"go-sdk/generate"}, goSDKGenerators)
 
 	synced := modGen.With(daggerNonNestedExec("call", "sync-generators"))
@@ -1255,9 +1257,9 @@ module = "bad"
 
 	out, err := workspace.
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
-		CombinedOutput(ctx)
+		Stdout(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "bad/generate")
+	require.Contains(t, listedItemPaths(ctx, t, workspace.Directory("/work").AsWorkspace(), out), "bad/generate")
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {
@@ -1286,11 +1288,13 @@ func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context
 	})
 
 	t.Run("listing across all modules enumerates the healthy generators despite a broken module", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
+		out, err = listed.Stderr(ctx)
+		require.NoError(t, err)
 		require.Contains(t, out, "SKIPPED MODULES")
 	})
 
@@ -1347,11 +1351,11 @@ func (GeneratorsSuite) TestWorkspaceGenerateSkipsBrokenMain(ctx context.Context,
 	base := workspaceFixture(t, c, "generators-broken-entrypoint")
 
 	t.Run("listing enumerates healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
 	})
 
 	t.Run("unscoped generate runs healthy generators despite a broken main", func(ctx context.Context, t *testctx.T) {
@@ -1447,11 +1451,13 @@ func (GeneratorsSuite) TestWorkspaceGenerateReportsLoadFailureDetail(ctx context
 	})
 
 	t.Run("listing cannot classify, so it reports every skip", func(ctx context.Context, t *testctx.T) {
-		out, err := base.
-			With(daggerExec("generate", "-l", "-f=link")).
-			CombinedOutput(ctx)
+		listed := base.
+			With(daggerExec("generate", "-l", "-f=link"))
+		out, err := listed.Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out), "good/generate")
+		out, err = listed.Stderr(ctx)
+		require.NoError(t, err)
 		require.Contains(t, out, "modules/stale-build")
 		require.Equal(t, 2, strings.Count(out, "undefined: intentionallyUndefinedSymbol"), out)
 		require.Contains(t, out, "fixableUndefinedSymbol")
@@ -1695,9 +1701,9 @@ generate.skip = ["generate-other-files", "other-generators:*"]
 
 	listOut, err := ctr.With(daggerExec("generate", "-l", "-f=link")).CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, listOut, "hello-with-generators/generate-files")
-	require.NotContains(t, listOut, "hello-with-generators/generate-other-files")
-	require.NotContains(t, listOut, "hello-with-generators/other-generators/gen-things")
+	require.Contains(t, listOut, "generateFiles")
+	require.NotContains(t, listOut, "generateOtherFiles")
+	require.NotContains(t, listOut, "otherGenerators.genThings")
 }
 
 func (GeneratorsSuite) TestWorkspaceGeneratorsVisibleFromModule(ctx context.Context, t *testctx.T) {

@@ -29,8 +29,11 @@ source = "dang"
 				args := append(slices.Clone(command), "-l", "-f=link", selector)
 				out, err := listing.With(daggerExec(args...)).Stdout(ctx)
 				require.NoError(t, err, strings.Join(args, " "))
-				require.Contains(t, out, "://good/")
-				require.NotContains(t, out, "bad/load")
+				paths := listedItemPaths(ctx, t, listing.Directory("/work").AsWorkspace(), out)
+				require.NotEmpty(t, paths)
+				for _, path := range paths {
+					require.True(t, strings.HasPrefix(path, "good/"), path)
+				}
 			}
 			if command[0] != "check" {
 				args := append(slices.Clone(command), "-l", "--module=bad")

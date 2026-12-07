@@ -31,20 +31,24 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
+	format, _ := cmd.Flags().GetString("format")
+	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link"}
 	var items []listedArtifact
 	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
 		for _, dimension := range definitions {
 			if dimension.CollectionType != collectionType {
 				continue
 			}
-			projected, err := readListedArtifacts(ctx, dag, selection, absolute, dimension, false)
+			opts.dimension = dimension
+			projected, err := readListedArtifacts(ctx, dag, selection, opts)
 			if err != nil {
 				return err
 			}
 			items = append(items, projected...)
 		}
 	} else {
-		items, err = readListedArtifacts(ctx, dag, selection, absolute, nil, !all && !filtered)
+		opts.group = !all && !filtered
+		items, err = readListedArtifacts(ctx, dag, selection, opts)
 	}
 	if err != nil {
 		return err

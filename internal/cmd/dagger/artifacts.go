@@ -511,30 +511,44 @@ func (item listedArtifact) fullPath() string {
 	return ""
 }
 
+type artifactListOptions struct {
+	absolute  bool
+	group     bool
+	linksOnly bool
+	dimension *artifact.Dimension
+}
+
 // Read the same public Artifact fields for table, link, and command output.
-func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, absolute bool, dimension *artifact.Dimension, group bool) ([]listedArtifact, error) {
+func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, opts artifactListOptions) ([]listedArtifact, error) {
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
 	field := "items"
-	vars := map[string]any{"id": id, "absolute": absolute}
+	vars := map[string]any{"id": id, "absolute": opts.absolute}
 	args := "$id: ID!, $absolute: Boolean!"
-	if dimension != nil {
+	if opts.dimension != nil {
 		field = "dimensionItems(dimension: $dimension)"
 		args += ", $dimension: String!"
-		vars["dimension"] = dimension.Identifier
+		vars["dimension"] = opts.dimension.Identifier
 	}
 	groupField := ""
-	if group {
+	if opts.group {
 		groupField = "groupURI: uri(absolute: $absolute, typeAssertion: true, dimensionKeys: false)"
 	}
+	metadata, types := "", ""
+	if !opts.linksOnly {
+		metadata = `description moduleName path loadError
+			coordinates: dimensionKeys(all: true) { dimension key }`
+		if opts.dimension == nil {
+			types = "types { name }"
+		}
+	}
 	query := `query(` + args + `) { node(id: $id) { ... on Artifacts {
-		types { name }
+		` + types + `
 		items: ` + field + ` {
-			uri(absolute: $absolute, typeAssertion: true) description moduleName path loadError
-			` + groupField + `
-			coordinates: dimensionKeys(all: true) { dimension key }
+			uri(absolute: $absolute, typeAssertion: true)
+			` + groupField + " " + metadata + `
 		}
 	} } }`
 	var response struct {
@@ -556,9 +570,12 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	if err != nil {
 		return nil, err
 	}
+	if opts.linksOnly {
+		return response.Node.Items, nil
+	}
 	for i := range response.Node.Items {
 		item := &response.Node.Items[i]
-		item.CollectionItem = dimension != nil
+		item.CollectionItem = opts.dimension != nil
 		if slices.ContainsFunc(item.Coordinates, func(k struct{ Dimension, Key string }) bool { return strings.HasPrefix(k.Dimension, "type:") }) {
 			item.DimensionKeys, item.Coordinates = item.Coordinates, nil
 			continue
@@ -570,8 +587,8 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 				item.DimensionKeys = append(item.DimensionKeys, coordinate)
 			}
 		}
-		if dimension != nil {
-			item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + dimension.ItemType, strings.Join(item.Path, "/")})
+		if opts.dimension != nil {
+			item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + opts.dimension.ItemType, strings.Join(item.Path, "/")})
 			continue
 		}
 		address, err := dagaddress.Parse(item.URI)

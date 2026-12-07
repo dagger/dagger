@@ -94,10 +94,11 @@ source = "other"
 	})
 
 	t.Run("module settings keep local skip names", func(ctx context.Context, t *testctx.T) {
-		out, err := base.WithNewFile("dagger.toml", config+"\ncheck.skip = [\"verify\"]\n").
+		configured := base.WithNewFile("dagger.toml", config+"\ncheck.skip = [\"verify\"]\n")
+		out, err := configured.
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--generated=false")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, []string{"verify"}, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out))
+		require.Equal(t, []string{"verify"}, listedItemPaths(ctx, t, configured.Directory("/work").AsWorkspace(), out))
 	})
 
 	t.Run("value workspace uses its own main", func(ctx context.Context, t *testctx.T) {

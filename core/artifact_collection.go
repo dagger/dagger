@@ -616,6 +616,14 @@ func artifactCollectionKeys(ctx context.Context, artifact *Artifact) ([]collecti
 }
 
 func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjectResult, []collectionKey, error) {
+	receivers := artifactReceiversFrom(ctx)
+	if receivers == nil {
+		return readArtifactCollection(ctx, artifact)
+	}
+	return receivers.collection(ctx, artifact, readArtifactCollection)
+}
+
+func readArtifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjectResult, []collectionKey, error) {
 	ctx, err := artifact.WorkspaceContext(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -628,7 +636,6 @@ func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjec
 	if !ok {
 		return nil, nil, fmt.Errorf("returned %T instead of a collection", value.Unwrap())
 	}
-	artifactReceiversFrom(ctx).store(artifact, value)
 	keys, err := obj.collectionKeys(ctx)
 	return value, keys, err
 }
@@ -640,8 +647,9 @@ func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjec
 // also depends on the workspace and view it evaluates in, so values are kept
 // per node and per those.
 type artifactReceivers struct {
-	mu     sync.Mutex
-	values map[artifactReceiverKey]dagql.AnyObjectResult
+	mu          sync.Mutex
+	values      map[artifactReceiverKey]dagql.AnyObjectResult
+	collections map[collectionReadKey]*collectionRead
 }
 
 type artifactReceiverKey struct {
@@ -651,10 +659,55 @@ type artifactReceiverKey struct {
 	view             *ArtifactView
 }
 
+// Sibling fields have separate node trees but read the same collection.
+type collectionReadKey struct {
+	identity, rootName string
+	module             *Module
+	contextWorkspace   *Workspace
+	view               *ArtifactView
+}
+
+type collectionRead struct {
+	once  sync.Once
+	value dagql.AnyObjectResult
+	keys  []collectionKey
+	err   error
+}
+
+func (r *artifactReceivers) collection(ctx context.Context, receiver *Artifact, read func(context.Context, *Artifact) (dagql.AnyObjectResult, []collectionKey, error)) (dagql.AnyObjectResult, []collectionKey, error) {
+	identity, err := artifactCollectionIdentity(receiver)
+	if err != nil {
+		return nil, nil, err
+	}
+	root := receiver.Node
+	for root.Parent != nil {
+		root = root.Parent
+	}
+	key := collectionReadKey{identity, root.Name, root.Module.Self(), receiver.ContextWorkspace.Self(), receiver.View}
+	r.mu.Lock()
+	snapshot := r.collections[key]
+	if snapshot == nil {
+		snapshot = &collectionRead{}
+		r.collections[key] = snapshot
+	}
+	r.mu.Unlock()
+
+	snapshot.once.Do(func() {
+		snapshot.value, snapshot.keys, snapshot.err = read(ctx, receiver)
+	})
+	if snapshot.err == nil {
+		r.store(receiver, snapshot.value)
+	}
+	return snapshot.value, snapshot.keys, snapshot.err
+}
+
 type artifactReceiversKey struct{}
 
 func withArtifactReceivers(ctx context.Context) context.Context {
-	return context.WithValue(ctx, artifactReceiversKey{}, &artifactReceivers{values: map[artifactReceiverKey]dagql.AnyObjectResult{}})
+	return context.WithValue(ctx, artifactReceiversKey{}, &artifactReceivers{
+		values:      map[artifactReceiverKey]dagql.AnyObjectResult{},
+		collections: map[collectionReadKey]*collectionRead{},
+	})
 }
 
 func artifactReceiversFrom(ctx context.Context) *artifactReceivers {

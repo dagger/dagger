@@ -171,7 +171,7 @@ func (fc *FuncCommand) selectArtifactRoot(ctx context.Context, cmd *cobra.Comman
 	artifacts = artifacts.FilterTypes([]string{target})
 	// Count before evaluating: an ambiguous selection would otherwise run the
 	// module code behind every candidate just to report that it is ambiguous.
-	items, err := readListedArtifacts(ctx, dag, artifacts, false, nil, false)
+	items, err := readListedArtifacts(ctx, dag, artifacts, artifactListOptions{})
 	if err != nil {
 		return err
 	}

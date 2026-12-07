@@ -72,6 +72,25 @@ func parallelCollectionReceiver(nested bool, receiver *Artifact) string {
 	return receiver.Node.Name
 }
 
+func TestArtifactCollectionReadsKeysOncePerReceiver(t *testing.T) {
+	ctx := withArtifactReceivers(t.Context())
+	receivers := artifactReceiversFrom(ctx)
+	var calls atomic.Int32
+	read := func(context.Context, *Artifact) (dagql.AnyObjectResult, []collectionKey, error) {
+		calls.Add(1)
+		return nil, []collectionKey{{text: "child"}}, nil
+	}
+	for _, name := range []string{"a", "b", "a"} {
+		parent := &ModTreeNode{Name: "root"}
+		get := &ModTreeNode{Parent: parent, CollectionDimension: &ArtifactDimension{Identifier: "Parents"}, CollectionKey: &name}
+		child := &Artifact{Node: &ModTreeNode{Name: "children", Parent: get}}
+		_, keys, err := receivers.collection(ctx, child, read)
+		require.NoError(t, err)
+		require.Equal(t, "child", keys[0].text)
+	}
+	require.EqualValues(t, 2, calls.Load())
+}
+
 func TestArtifactCollectionParallelExpansion(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
