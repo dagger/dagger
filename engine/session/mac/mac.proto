@@ -74,8 +74,11 @@ message LeaseRequest {
   string nested_session_client_id = 12;
 }
 message ServiceBinding {
+  // Identifies connections on the wire and must appear in names if set.
   string alias = 1;
   repeated uint32 ports = 2;
+  // All guest names for one endpoint. Older clients omit this field.
+  repeated string names = 3;
 }
 message ServiceConnectionsRequest { string lease = 1; }
 message ServiceConnection {

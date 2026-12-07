@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 
 const (
 	maxServiceBindings = 64
+	maxServiceNames    = maxServiceBindings * 3
 	maxServicePorts    = 128
 	serviceAttachTime  = 15 * time.Second
 )
@@ -58,16 +60,25 @@ func validateServiceBindings(lease *LeaseRequest) error {
 		return status.Error(codes.InvalidArgument, "Mac service bindings require a private machine lease")
 	}
 	if len(lease.ServiceBindings) > maxServiceBindings {
-		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d aliases", maxServiceBindings)
+		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d endpoints", maxServiceBindings)
 	}
-	aliases := map[string]bool{}
+	seenNames := map[string]bool{}
 	portCount := 0
 	for _, binding := range lease.ServiceBindings {
 		alias := strings.ToLower(binding.GetAlias())
-		if !ValidServiceAlias(alias) || aliases[alias] {
-			return status.Errorf(codes.InvalidArgument, "invalid or duplicate Mac service alias %q", alias)
+		if max(1, len(binding.GetNames())) > maxServiceNames-len(seenNames) {
+			return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d names", maxServiceNames)
 		}
-		aliases[alias] = true
+		names := serviceBindingNames(binding)
+		if !slices.Contains(names, alias) {
+			return status.Errorf(codes.InvalidArgument, "Mac service alias %q is missing from its endpoint names", alias)
+		}
+		for _, name := range names {
+			if !ValidServiceAlias(name) || seenNames[name] {
+				return status.Errorf(codes.InvalidArgument, "invalid or duplicate Mac service name %q", name)
+			}
+			seenNames[name] = true
+		}
 		if len(binding.Ports) == 0 {
 			return status.Errorf(codes.InvalidArgument, "Mac service alias %q needs a TCP port", alias)
 		}
@@ -84,6 +95,21 @@ func validateServiceBindings(lease *LeaseRequest) error {
 		}
 	}
 	return nil
+}
+
+func serviceBindingNames(binding *ServiceBinding) []string {
+	if len(binding.GetNames()) == 0 {
+		return []string{strings.ToLower(binding.GetAlias())}
+	}
+	names := make([]string, len(binding.Names))
+	for i, name := range binding.Names {
+		names[i] = strings.ToLower(name)
+	}
+	return names
+}
+
+func serviceBindingAddress(index int) string {
+	return "127.77.0." + strconv.Itoa(index+1)
 }
 
 //go:embed worker/service-relay.pl
@@ -137,13 +163,12 @@ func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding
 	if nested {
 		args = append(args, "--nested")
 	}
-	for _, binding := range bindings {
-		args = append(args, strings.ToLower(binding.Alias))
+	for i, binding := range bindings {
 		ports := make([]string, len(binding.Ports))
 		for i, port := range binding.Ports {
 			ports[i] = strconv.FormatUint(uint64(port), 10)
 		}
-		args = append(args, strings.Join(ports, ","))
+		args = append(args, serviceBindingAddress(i), strings.Join(serviceBindingNames(binding), ","), strings.Join(ports, ","))
 	}
 	return argv(args), password, nil
 }
