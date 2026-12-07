@@ -70,7 +70,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Make a service's exposed TCP ports available to Mac commands under the given hostname.
+     * Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
      */
     public function withServiceBinding(string $alias, Service $service): MacContainer
     {
