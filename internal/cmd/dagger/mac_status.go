@@ -19,7 +19,7 @@ func newMacStatusCommand() *cobra.Command {
 	var jsonOutput, watch bool
 	cmd := &cobra.Command{
 		Use:     "status",
-		Aliases: []string{"ls", "list"},
+		Aliases: []string{"ps", "ls", "list"},
 		Short:   "Show Mac reservations on the selected VM host",
 		Long:    "Show Mac reservations on the local host. If DAGGER_MAC_HOST is set, show reservations on that host over SSH.",
 		Args:    cobra.NoArgs,
