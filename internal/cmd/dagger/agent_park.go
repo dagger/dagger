@@ -46,10 +46,6 @@ const (
 	// agentParkCheckTimeout bounds the engine round trips deciding whether
 	// a session can park.
 	agentParkCheckTimeout = time.Minute
-
-	// agentArchiveWait bounds how long a rejoin waits for the engine to
-	// finish archiving the parked session.
-	agentArchiveWait = 30 * time.Second
 )
 
 // parkFrontend is what the parker needs from the frontend: the agents'
@@ -124,6 +120,9 @@ type engineGater interface {
 
 // start starts counting idle time.
 func (p *agentParker) start() {
+	// The frontend's on-demand reads (folded spans, display text, a resumed
+	// session's history) rejoin and hold the session like the rest.
+	p.engine.setGate(p.enter)
 	if gater, ok := p.fe.(engineGater); ok {
 		gater.SetEngineGate(func(ctx context.Context) (*dagger.Client, func(), error) {
 			leave, err := p.enter(ctx)
@@ -140,6 +139,7 @@ func (p *agentParker) start() {
 
 // stop stops parking, for good.
 func (p *agentParker) stop() {
+	p.engine.setGate(nil)
 	if gater, ok := p.fe.(engineGater); ok {
 		gater.SetEngineGate(nil)
 	}
@@ -180,8 +180,12 @@ func (p *agentParker) enter(ctx context.Context) (func(), error) {
 	p.connMu.Lock()
 	defer p.connMu.Unlock()
 	p.mu.Lock()
-	parked := p.parked
+	parked, stopped := p.parked, p.stopped
 	p.mu.Unlock()
+	if parked != "" && stopped {
+		// The prompt is over: what entered late connects nothing.
+		return nil, errors.New("the session is closing")
+	}
 	if parked != "" {
 		if err := p.rejoin(ctx, parked); err != nil {
 			return nil, err
@@ -393,6 +397,8 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	defer stop()
 	rctx, span := Tracer().Start(rctx, "reconnecting to the engine", telemetry.Reveal())
 	defer telemetry.EndWithCause(span, &rerr)
+	// The rejoin holds connMu: its own reads must not wait for it.
+	rctx = withEngineHeld(rctx)
 
 	sess, err := p.engine.Connect(rctx)
 	if err != nil {
@@ -408,7 +414,9 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 			}
 		}
 	}()
-	p.awaitArchive(rctx, sess)
+	// The engine continues the trace's archive and store with the new
+	// session once the closed one has finished archiving, waiting for it as
+	// the session connects.
 	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID); err != nil {
 		return fmt.Errorf("restore the session's agents: %w", err)
 	}
@@ -419,32 +427,6 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// skipped is as stopped as its record says.
 	p.fe.SetSessionParked(parked, false)
 	return nil
-}
-
-// awaitArchive waits, bounded, for the engine to finish archiving the
-// parked session: the engine continues the trace's archive with the new
-// session only once the old one has ended, and the first agent record the
-// new session publishes decides whether it does.
-func (p *agentParker) awaitArchive(ctx context.Context, sess *client.Client) {
-	src := archive.NewClient(client.EngineConn(sess))
-	ctx, cancel := context.WithTimeout(ctx, agentArchiveWait)
-	defer cancel()
-	for {
-		_, err := src.Inspect(ctx, p.traceID)
-		var reqErr *archive.RequestError
-		if err == nil || !errors.As(err, &reqErr) || reqErr.Kind != archive.ErrorState ||
-			(reqErr.State != archive.StateActive && reqErr.State != archive.StateFinalizing) {
-			// Ended, or nothing to wait for (no archive, an engine without
-			// archives, ...).
-			return
-		}
-		select {
-		case <-ctx.Done():
-			slog.Warn("the engine is still archiving the closed session; the new session may not be archived")
-			return
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 }
 
 // rejoinEngine moves the shell to a new engine session, whose client is dag,

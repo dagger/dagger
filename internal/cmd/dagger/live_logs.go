@@ -170,6 +170,14 @@ type liveLogs struct {
 	deduped, replayed uint64
 	finished          bool
 	wake              chan struct{}
+	// suspended is set while the command's engine session is closed and
+	// it goes on (detach): nothing is read until the next session attaches,
+	// and requests accumulate. demand, when set, is told of a request made
+	// meanwhile, to connect a session that reads it; it must not block.
+	suspended bool
+	demand    func()
+	// runDone is closed once the follow of the attached session returns.
+	runDone chan struct{}
 
 	stop func()
 }
@@ -348,12 +356,30 @@ func newLiveLogs(reader tracesource.LogReader, traceID string, export sdklog.Exp
 // demand, when the session negotiated log presence, and returns the reader;
 // nil otherwise.
 func startLiveLogs(ctx context.Context, fe idtui.Frontend, client tracesource.LiveLogClient, presence bool, traceID dagui.TraceID) *liveLogs {
+	searcher, _ := client.(liveLogSearcher)
+	l := armLiveLogs(ctx, fe, presence, traceID, searcher)
+	if l != nil {
+		l.attach(ctx, tracesource.Live{Client: client})
+	}
+	return l
+}
+
+// armLiveLogs switches fe to reading the display text of traceID's spans on
+// demand, as startLiveLogs does, and returns the reader, which reads nothing
+// until a session attaches; nil when fe does not read on demand. searcher,
+// when set, serves the frontend's searches of the display text.
+//
+// The frontend is switched once for good: it forgets the display text it
+// rendered of the trace so far, which the store returns to the spans that
+// ask. A command whose sessions follow one another under one trace (see
+// commandEngine) arms one reader, and attaches each session to it.
+func armLiveLogs(ctx context.Context, fe idtui.Frontend, presence bool, traceID dagui.TraceID, searcher liveLogSearcher) *liveLogs {
 	lf, ok := fe.(idtui.LiveLogsFrontend)
 	if !ok || !presence || !traceID.IsValid() {
 		return nil
 	}
 	_, follow := lf.LiveLogs()
-	l := newLiveLogs(tracesource.Live{Client: client}, traceID.String(), nil, follow)
+	l := newLiveLogs(nil, traceID.String(), nil, follow)
 	l.frontend = lf
 	l.coverage = lf.LiveLogsCoverage
 	l.activity = lf.LiveLogsActivity
@@ -364,20 +390,113 @@ func startLiveLogs(ctx context.Context, fe idtui.Frontend, client tracesource.Li
 	l.export = lf.SetLiveLogs(traceID, l.subscribe)
 	if cf, ok := fe.(idtui.LogCacheFrontend); ok {
 		cf.SetLogRelease(traceID, l.release)
-		if searcher, ok := client.(liveLogSearcher); ok {
+		if searcher != nil {
 			cf.SetLogSearch(traceID, logSearchFunc(searcher.SearchLogs))
 		}
 	}
-	if follow {
-		ctx, cancel := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			l.run(ctx)
-		}()
-		l.stop = func() { cancel(); <-done }
-	}
 	return l
+}
+
+// attach reads from a session of the command, until it ends or detach:
+// following, the set from where the last session left it. A session that
+// continues the trace's archive appends into the same store, under the same
+// row IDs, so the cursors of an earlier session hold, and the rows it stored
+// that were not read yet are read now. Not following, finish reads at exit.
+// attach and detach take turns, and neither runs alongside finish.
+func (l *liveLogs) attach(ctx context.Context, reader tracesource.LogReader) {
+	l.mu.Lock()
+	l.reader = reader
+	l.suspended = false
+	l.mu.Unlock()
+	if !l.follow {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	l.mu.Lock()
+	l.runDone = done
+	l.mu.Unlock()
+	go func() {
+		defer close(done)
+		l.run(ctx)
+	}()
+	l.stop = func() { cancel(); <-done }
+}
+
+// detach stops reading from a session the command closes while it goes on.
+// The follow stops at its next turn, so a read under way -- a catch-up, a
+// gap read -- lands first, within ctx; then it is cut short. Requests made
+// from now on accumulate, as do the spans the follow left, and demand is
+// told: the next session that attaches reads them all.
+func (l *liveLogs) detach(ctx context.Context) {
+	l.mu.Lock()
+	l.suspended = true
+	done := l.runDone
+	l.runDone = nil
+	l.mu.Unlock()
+	l.notify()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	l.stop()
+	l.stop = func() {}
+}
+
+// storeRestarted forgets the positions of a store the next session does not
+// continue (see commandReads.storeLost): its cursors and row IDs number
+// another store's rows. The follow and the retired spans' gap reads start
+// from the new store's beginning; what was read so far stays.
+func (l *liveLogs) storeRestarted() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cursor = ""
+	for id, r := range l.retired {
+		r.cursor = ""
+		l.retired[id] = r
+	}
+	for id, r := range l.reactivated {
+		r.cursor = ""
+		l.reactivated[id] = r
+	}
+	for key := range l.seen {
+		l.forgetRowsLocked(key)
+	}
+}
+
+// isSuspended reports whether no session is attached (detach).
+func (l *liveLogs) isSuspended() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.suspended
+}
+
+// caughtUpPoll is how often caughtUp looks again.
+var caughtUpPoll = 50 * time.Millisecond
+
+// caughtUp waits until the requests made so far are read -- none pending
+// that the set has room for, nor reactivated, and no catch-up or gap read
+// under way -- or the session detaches, or ctx ends.
+func (l *liveLogs) caughtUp(ctx context.Context) {
+	ticker := time.NewTicker(caughtUpPoll)
+	defer ticker.Stop()
+	for {
+		l.mu.Lock()
+		done := l.suspended || l.finished ||
+			(len(l.catching) == 0 && l.reactivating == "" && len(l.reactivated) == 0 &&
+				(len(l.pending) == 0 || len(l.spans) >= l.maxSpans))
+		l.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // subscribe adds a span to the set. It runs on the frontend's event loop,
@@ -407,6 +526,10 @@ func (l *liveLogs) subscribe(req idtui.LogRequest) {
 	}
 	l.pending[span.SpanID] = span
 	l.notify()
+	if l.suspended && l.demand != nil {
+		// No session reads it: have one connected.
+		l.demand()
+	}
 }
 
 // notify wakes run, without blocking.
@@ -509,6 +632,11 @@ func (l *liveLogs) run(ctx context.Context) {
 		select {
 		case <-l.wake:
 		default:
+		}
+		if l.isSuspended() {
+			// The session is closing while the command goes on (detach):
+			// what is left is read by the next one.
+			return
 		}
 		// Reactivated spans have work running: they join first.
 		if err := l.reactivate(ctx); err != nil {

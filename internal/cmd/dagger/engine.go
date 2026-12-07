@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/cloud/auth"
 	"github.com/dagger/dagger/internal/cmd/dagger/llmconfig"
+	"github.com/dagger/dagger/internal/tracesource"
 	"github.com/dagger/dagger/util/cleanups"
 	telemetry "github.com/dagger/otel-go"
 	_ "github.com/dagger/otel-go/otlp" // OpenTelemetry's exporters for OTEL_EXPORTER_OTLP_*, grpc included
@@ -202,6 +204,12 @@ func withEngineAction(
 type engineSession struct {
 	*client.Client
 
+	// reads is what the frontend's on-demand reads use of the session: the
+	// client itself, but for tests.
+	reads sessionReads
+	// httpDo, when set, stands in for the client's engine HTTP transport,
+	// for tests.
+	httpDo func(*http.Request) (*http.Response, error)
 	// detach stops handing local telemetry to the session.
 	detach func()
 	// detachInterrupts stops the CLI's interrupts reaching the session.
@@ -216,12 +224,29 @@ type engineSession struct {
 // engineSessionOpts are the per-command choices openEngineSession makes.
 type engineSessionOpts struct {
 	// detachable is set for a session the command may close and replace with
-	// another under the same trace (see commandEngine). Such a session
-	// pushes all of its telemetry, display text included, and nothing is
-	// folded: what the frontend reads on demand it reads from the session's
-	// own store, which a later session of the command cannot read.
+	// another under the same trace (see commandEngine). The frontend's
+	// on-demand reads -- its folded spans and its spans' display text --
+	// outlive such a session: the command arms them once and points them at
+	// each session it connects (see commandReads), so the session starts
+	// none of its own.
 	detachable bool
+	// noLogsPresence keeps the session's log push whole: set when the
+	// command's first session did not read display text on demand, which
+	// later ones must not start doing.
+	noLogsPresence bool
 }
+
+// sessionReads is what the frontend's on-demand reads need of an engine
+// session: a *client.Client.
+type sessionReads interface {
+	liveSpanQuerier
+	tracesource.LiveLogClient
+	liveLogSearcher
+	LogsPresence() bool
+	ContinuedStore() (enginetel.LiveStoreBase, bool)
+}
+
+var _ sessionReads = (*client.Client)(nil)
 
 // openEngineSession connects an engine session for the command running
 // under ctx and wires the command's telemetry and frontend to it. Must be
@@ -231,18 +256,18 @@ func openEngineSession(ctx context.Context, params client.Params, opts engineSes
 	if err != nil {
 		return nil, err
 	}
-	params.EngineLogsPresence = !opts.detachable && liveLogsWanted(ctx)
+	params.EngineLogsPresence = !opts.noLogsPresence && liveLogsWanted(ctx)
 
 	sess, err := client.Connect(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	es := &engineSession{Client: sess}
+	es := &engineSession{Client: sess, reads: sess}
 	es.detachInterrupts = interrupts.attach(sess)
 	es.detach = cliLocalTelemetry.attach(ctx, sess)
-	traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
-	es.live = startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID)
 	if !opts.detachable {
+		traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
+		es.live = startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID)
 		es.fold = startLiveFold(Frontend, sess, traceID)
 	}
 	Frontend.SetClient(sess.Dagger())
