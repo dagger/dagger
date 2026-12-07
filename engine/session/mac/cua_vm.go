@@ -96,6 +96,7 @@ type cuaAllocation struct {
 	keyDir           string
 	proxy            *cuaSSHProxy
 	lock             *flock.Flock
+	lease            *dedicatedMacLease
 	createInProgress bool
 
 	mu       sync.Mutex
@@ -155,15 +156,12 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	g.vm = name
 	a := &cuaAllocation{fleet: c, name: g.vm, api: api}
 	if dedicated {
-		lock := flock.New(filepath.Join(dir, g.vm+".lease"))
-		if ok, err := lock.TryLock(); !ok {
-			return nil, errors.Join(errors.New("reserve a Mac VM name"), err, lock.Close())
+		if err := a.claim(ctx, dir); err != nil {
+			return nil, err
 		}
-		a.lock = lock
-		recordOwnerTrace(ctx, lock.Path())
-		c.mu.Lock()
-		c.live[a] = struct{}{}
-		c.mu.Unlock()
+		var cancel context.CancelFunc
+		ctx, cancel = a.lease.watchBoot(ctx)
+		defer cancel()
 	}
 	g.cuaAllocation = a
 	defer func() {
@@ -211,7 +209,43 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 			return nil, err
 		}
 	}
+	if dedicated {
+		if err := a.lease.ready(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return g, nil
+}
+
+func (a *cuaAllocation) claim(ctx context.Context, dir string) error {
+	record := filepath.Join(dir, a.name+".lease")
+	lease := &dedicatedMacLease{record: record, owner: record}
+	err := lease.withControl(ctx, func() error {
+		file, err := os.OpenFile(record, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return errors.Join(err, lease.remove())
+		}
+		lock := flock.New(record)
+		if ok, err := lock.TryLock(); !ok || err != nil {
+			return errors.Join(errors.New("reserve a Mac VM name"), err, lock.Close(), lease.remove())
+		}
+		if err := lease.begin(); err != nil {
+			return errors.Join(err, lock.Close(), lease.remove())
+		}
+		a.lease, a.lock = lease, lock
+		recordOwnerTrace(ctx, record)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	a.fleet.mu.Lock()
+	a.fleet.live[a] = struct{}{}
+	a.fleet.mu.Unlock()
+	return nil
 }
 
 func verifyCuaDigest(dir, name, image string) error {
@@ -242,7 +276,15 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 	if a.keyDir != "" {
 		rerr = os.RemoveAll(a.keyDir)
 	}
-	if err := deleteCuaSandbox(ctx, a.api, a.name, a.createInProgress); err != nil {
+	deleteVM := func() error { return deleteCuaSandbox(ctx, a.api, a.name, a.createInProgress) }
+	var err error
+	if a.lease == nil {
+		err = deleteVM()
+	} else {
+		err = a.lease.dispose(ctx, deleteVM)
+		rerr = errors.Join(rerr, a.lease.idle())
+	}
+	if err != nil {
 		return errors.Join(rerr, err)
 	}
 	a.disposed = true
@@ -253,7 +295,7 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 	a.fleet.mu.Lock()
 	delete(a.fleet.live, a)
 	a.fleet.mu.Unlock()
-	return errors.Join(rerr, removeCuaLease(a.lock))
+	return errors.Join(rerr, a.lock.Close())
 }
 
 func deleteCuaSandbox(ctx context.Context, api *cuaTransport, name string, cancelCreate bool) error {
@@ -286,30 +328,21 @@ func (c *cuaMachines) reap(parent context.Context, api *cuaTransport, dir string
 		if !matched || !prefix || !entry.Type().IsRegular() || !affinityID.MatchString(strings.ToUpper(id)) {
 			continue
 		}
-		lock := flock.New(filepath.Join(dir, entry.Name()))
+		record := filepath.Join(dir, entry.Name())
+		lease := dedicatedMacLease{record: record, owner: record}
+		lock := flock.New(record, flock.SetFlag(os.O_RDWR))
 		if ok, _ := lock.TryLock(); !ok {
 			_ = lock.Close()
 			continue
 		}
-		if _, err := os.Stat(lock.Path()); err != nil {
-			_ = lock.Close()
-			continue
-		}
-		if err := deleteCuaSandbox(ctx, api, name, true); err != nil {
-			_ = lock.Close()
-			continue
-		}
-		_ = os.RemoveAll(filepath.Join(dir, name))
-		_ = removeCuaLease(lock)
+		_ = lease.dispose(ctx, func() error {
+			if err := deleteCuaSandbox(ctx, api, name, true); err != nil {
+				return err
+			}
+			return os.RemoveAll(filepath.Join(dir, name))
+		})
+		_ = lock.Close()
 	}
-}
-
-func removeCuaLease(lock *flock.Flock) error {
-	err := os.Remove(lock.Path())
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	return errors.Join(err, lock.Close())
 }
 
 func (c *cuaMachines) close(ctx context.Context) error {

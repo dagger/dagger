@@ -109,6 +109,7 @@ func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 	server := grpc.NewServer()
 	RegisterMachinesServer(server, sshHostedMachines{provider})
 	RegisterInteractiveServer(server, provider)
+	RegisterManagementServer(server, provider)
 	defer server.Stop()
 	conn, peer := net.Pipe()
 	defer conn.Close()
@@ -124,6 +125,7 @@ func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 func (p *remoteVMHost) Register(server *grpc.Server) {
 	RegisterMachinesServer(server, p)
 	RegisterInteractiveServer(server, p)
+	RegisterManagementServer(server, p)
 }
 func (p *remoteVMHost) Close() error { return p.conn.Close() }
 

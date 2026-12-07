@@ -45,47 +45,19 @@ type AllocationInventory struct {
 	Warnings    []string           `json:"warnings"`
 }
 
-// CurrentAllocations reads existing records without initializing a provider,
-// changing any records, or starting VM tools.
-func CurrentAllocations(ctx context.Context) (AllocationInventory, error) {
-	if host := os.Getenv("DAGGER_MAC_HOST"); host != "" {
-		return remoteHostInventory(ctx, host)
-	}
-	return localAllocations(ctx)
-}
-
-func remoteHostInventory(ctx context.Context, host string) (AllocationInventory, error) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	cmd, err := sshVMHostCommand(ctx, host, "dagger", "internal-mac-status")
-	if err != nil {
-		return AllocationInventory{}, err
-	}
-	cmd.Stderr = os.Stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return AllocationInventory{}, fmt.Errorf("inspect Mac VM host %s: %w", host, err)
-	}
-	var inventory AllocationInventory
-	if err := json.Unmarshal(out, &inventory); err != nil {
-		return AllocationInventory{}, fmt.Errorf("read Mac VM host inventory: %w", err)
-	}
-	return inventory, nil
-}
-
 // WriteVMHostInventory serves the SSH status command without recursively
 // consulting host selection from the remote login environment.
 func WriteVMHostInventory(ctx context.Context, w io.Writer) error {
-	inventory, err := localAllocations(ctx)
+	p := newProvider(ctx, "", userconfig.Path(), os.Getenv("DAGGER_CONFIG") != "", xdg.DataHome)
+	defer p.cancel()
+	inventory, err := p.localAllocations(ctx)
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(w).Encode(inventory)
 }
 
-func localAllocations(ctx context.Context) (AllocationInventory, error) {
-	p := newProvider(ctx, "", userconfig.Path(), os.Getenv("DAGGER_CONFIG") != "", xdg.DataHome)
-	defer p.cancel()
+func (p *Provider) localAllocations(ctx context.Context) (AllocationInventory, error) {
 	cache, err := os.UserCacheDir()
 	result := AllocationInventory{
 		Allocations: []AllocationStatus{},
@@ -224,7 +196,8 @@ func (i *AllocationInventory) dedicated(dir, provider string) {
 			continue
 		}
 		row := AllocationStatus{Provider: provider, Name: name, Mode: "exclusive", State: "unknown"}
-		lockPath := filepath.Join(dir, entry.Name())
+		recordPath := filepath.Join(dir, entry.Name())
+		lockPath := recordPath
 		if provider == "lume" {
 			lockPath = lumeAllocationJournal(dir).lock(name).Path()
 		}
@@ -235,7 +208,7 @@ func (i *AllocationInventory) dedicated(dir, provider string) {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			// The journal may have disappeared since the directory listing.
-			if _, statErr := os.Lstat(filepath.Join(dir, entry.Name())); errors.Is(statErr, fs.ErrNotExist) {
+			if _, statErr := os.Lstat(recordPath); errors.Is(statErr, fs.ErrNotExist) {
 				continue
 			}
 			i.warn(name, err)
@@ -247,6 +220,11 @@ func (i *AllocationInventory) dedicated(dir, provider string) {
 			row.State = "locked"
 			row.readTraceID(lockPath)
 			// A Lume lock can belong to another VM in the same bucket.
+		}
+		if draining, err := fileExists(recordPath + dedicatedMacDraining); err != nil {
+			i.warn(name, err)
+		} else if draining {
+			row.State = "draining"
 		}
 		i.Allocations = append(i.Allocations, row)
 	}

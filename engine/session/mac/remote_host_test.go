@@ -15,8 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -30,7 +32,8 @@ func TestRemoteVMHostTransport(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("SSH VM host test uses a Unix process")
 	}
-	path := filepath.Join(t.TempDir(), "config.toml")
+	private := t.TempDir()
+	path := filepath.Join(private, "config.toml")
 	require.NoError(t, os.WriteFile(path, []byte(`[[machines]]
 os="macos"
 arch="arm64"
@@ -45,7 +48,7 @@ revision="test"
 	defer cancel()
 	ssh, err := grpc.NewClient("passthrough:///stdio", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
 		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRemoteVMHostTransport$")
-		child.Env = append(os.Environ(), "TEST_DAGGER_MAC_PROVIDER_CHILD=1", "DAGGER_CONFIG="+path)
+		child.Env = append(os.Environ(), "TEST_DAGGER_MAC_PROVIDER_CHILD=1", "DAGGER_CONFIG="+path, "HOME="+private, "XDG_CACHE_HOME="+private, "PATH="+private)
 		child.Stderr = os.Stderr
 		return startProviderSSH(child)
 	}))
@@ -60,6 +63,16 @@ revision="test"
 	client, err := grpc.NewClient("passthrough:///front", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }))
 	require.NoError(t, err)
 	defer client.Close()
+	management := NewManagementClient(client)
+	inventory, err := management.Inventory(ctx, &MachineInventoryRequest{})
+	require.NoError(t, err)
+	require.Empty(t, inventory.Machines)
+	capacity, err := management.Capacity(ctx, &MachineCapacityRequest{})
+	require.NoError(t, err)
+	require.NotEmpty(t, capacity.Host)
+	require.EqualValues(t, 0, capacity.Waiting)
+	_, err = management.StopMachine(ctx, &StopMachineRequest{Name: "unmanaged"})
+	require.Equal(t, codes.NotFound, status.Code(err))
 	machines := NewMachinesClient(client)
 	result, err := machines.Resolve(ctx, &Requirements{Arch: "arm64"})
 	require.NoError(t, err)

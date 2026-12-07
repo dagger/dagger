@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -60,7 +61,11 @@ func acquireMacWhenAvailable(
 	delay := time.Second
 	retriedSSHSetup := false
 	var probe *cuaMachines
+	var waiter *flock.Flock
 	defer func() {
+		if waiter != nil {
+			_ = waiter.Close()
+		}
 		if probe != nil {
 			probe.releaseCapacityProbe()
 		}
@@ -86,6 +91,10 @@ func acquireMacWhenAvailable(
 		failure, ok := retryable.(*macCapacityError)
 		if !ok {
 			return g, err
+		}
+		if waiter == nil {
+			// Accounting must not prevent allocation.
+			waiter, _ = registerCapacityWaiter(ctx)
 		}
 		probe, err = waitForMacCapacity(ctx, failure, delay, reclaim, occupied)
 		if err != nil {
