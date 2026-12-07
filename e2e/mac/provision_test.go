@@ -42,7 +42,7 @@ func TestGoProvision(t *testing.T) {
 	t.Parallel()
 	s := newMacSuite(t, "go")
 	mac := s.workspace(s.source, goTools(s.dag))
-	mac = macCommand(mac, true, "go", "test", "-c", "-o", "../go-provision.test", ".")
+	mac = macCommand(mac, "--clear-staging", "go", "test", "-c", "-o", "../go-provision.test", ".")
 	binary := new(core.File).WithGraphQLQuery(mac.Select("file").Arg("path", "go-provision.test"))
 	runtime := s.workspace(s.dag.Directory().WithFile("go-provision.test", binary), s.dag.Directory())
 	out := s.test(runtime, "./go-provision.test", "-test.v", "-test.run=^TestProvision$")
@@ -53,7 +53,7 @@ func TestPythonProvision(t *testing.T) {
 	t.Parallel()
 	s := newMacSuite(t, "python")
 	mac := s.workspace(s.source, pythonTools(s.dag))
-	mac = macCommand(mac, true, "uv", "sync", "--locked")
+	mac = macCommand(mac, "uv", "sync", "--locked")
 	out := s.test(mac, "uv", "run", "--no-sync", "pytest", "-v", "-x", "-m", "provision")
 	require.Regexp(t, `(?m)::test_download_bin(?:\[[^\]]+\])? PASSED\b`, out, "the Python client must run its provisioning test")
 }
@@ -108,16 +108,14 @@ func (s macSuite) workspace(source, tools *core.Directory) *querybuilder.Selecti
 func (s macSuite) yarnWorkspace() *querybuilder.Selection {
 	manifests := s.dag.Directory().WithFile("package.json", s.source.File("package.json")).
 		WithFile("yarn.lock", s.source.File("yarn.lock"))
-	mac := macCommand(s.workspace(manifests, nodeTools(s.dag)), true, "yarn", "install", "--frozen-lockfile")
+	mac := macCommand(s.workspace(manifests, nodeTools(s.dag)), "yarn", "install", "--frozen-lockfile")
 	deps := new(core.Directory).WithGraphQLQuery(mac.Select("directory").Arg("path", "src/node_modules"))
 	return s.workspace(s.source.WithDirectory("node_modules", deps), nodeTools(s.dag))
 }
 
-// Preparation saves workspace files. The release test always runs and discards its edits.
-func macCommand(mac *querybuilder.Selection, saveWorkspace bool, args ...string) *querybuilder.Selection {
+func macCommand(mac *querybuilder.Selection, args ...string) *querybuilder.Selection {
 	return mac.Select("withExec").Arg("args", append([]string{"/bin/sh", "in-workspace.sh"}, args...)).
-		Arg("discardMachineChanges", true).Arg("discardContainerChanges", !saveWorkspace).
-		Arg("disableDaggerInDagger", true).Arg("noCache", !saveWorkspace).Arg("timeoutSeconds", 3600)
+		Arg("disableDaggerInDagger", true).Arg("timeoutSeconds", 3600)
 }
 
 var sharedDocker struct {
@@ -175,7 +173,8 @@ func (s macSuite) test(mac *querybuilder.Selection, args ...string) string {
 		Select("withEnvVariable").Arg("name", "DAGGER_LEAVE_OLD_ENGINE").Arg("value", "true").
 		Select("withEnvVariable").Arg("name", "_EXPERIMENTAL_DAGGER_RUNNER_HOST").Arg("value", runnerHost)
 	var out string
-	err := macCommand(mac, false, args...).Select("stdout").Bind(&out).Execute(s.ctx)
+	err := macCommand(mac, append([]string{"--clear-staging"}, args...)...).
+		Arg("noCache", true).Select("stdout").Bind(&out).Execute(s.ctx)
 	require.NoError(t, err, "run the macOS client provisioning test")
 	verify()
 	return out
