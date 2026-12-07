@@ -255,7 +255,7 @@ During preparation, give each VM its allocation hostname and the local account `
 
 On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed VM or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
 
-Stop a private VM when its operation ends. Retain the selected disk outputs and the cached base image. Release a shared VM when its last command finishes and its idle grace period expires.
+Stop a private VM when its operation ends. Retain the selected disk outputs and the cached base image. After the last successful command, keep a shared VM available for 30 seconds by default. A compatible command can reuse it during this interval. Stop the idle VM early when another allocation needs the slot or the last owning session closes. Set `[mac].idleGracePeriod` on the VM host to change the interval. A value of `"0s"` stops the VM as soon as its last command finishes.
 
 Earlier measurements with a cached Sequoia image on an M3 Max showed 26 and 29 seconds from lease request to a ready worker. Each VM had four virtual CPUs and 8 GiB of memory. Measure private clone, boot, capture and release times separately for the current design.
 

@@ -89,30 +89,40 @@ func TestConfigRejectsWritableAndRelativeFiles(t *testing.T) {
 }
 
 func TestMacIdleGraceConfiguration(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.toml")
 	for _, tc := range []struct {
+		name       string
 		config     string
+		missing    bool
+		implicit   bool
 		grace      time.Duration
 		useDefault bool
 		invalid    bool
 	}{
-		{config: ""},
-		{config: "[mac]\nidleGracePeriod = \"0s\"\n", useDefault: true},
-		{config: "[mac]\nidleGracePeriod = \"30s\"\n", grace: 30 * time.Second, useDefault: true},
-		{config: "[mac]\nidleGracePeriod = \"-30s\"\n", invalid: true},
-		{config: "[mac]\nidleGracePeriod = \"soon\"\n", invalid: true},
+		{name: "no config", missing: true, implicit: true, grace: 30 * time.Second, useDefault: true},
+		{name: "missing explicit config", missing: true, grace: 30 * time.Second},
+		{name: "empty explicit config", grace: 30 * time.Second},
+		{name: "configured machine", config: "[[machines]]\nos = \"macos\"\n", grace: 30 * time.Second},
+		{name: "disabled", config: "[mac]\nidleGracePeriod = \"0s\"\n", useDefault: true},
+		{name: "override", config: "[mac]\nidleGracePeriod = \"1m\"\n", grace: time.Minute, useDefault: true},
+		{name: "negative", config: "[mac]\nidleGracePeriod = \"-30s\"\n", invalid: true},
+		{name: "malformed", config: "[mac]\nidleGracePeriod = \"soon\"\n", invalid: true},
 	} {
-		require.NoError(t, os.WriteFile(path, []byte(tc.config), 0600))
-		p := newProvider(t.Context(), "test-host", path, true, dir)
-		if tc.invalid {
-			require.ErrorContains(t, p.configErr, "mac.idleGracePeriod")
-		} else {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.toml")
+			if !tc.missing {
+				require.NoError(t, os.WriteFile(path, []byte(tc.config), 0600))
+			}
+			p := newProvider(t.Context(), "test-host", path, !tc.implicit, dir)
+			t.Cleanup(func() { require.NoError(t, p.Close()) })
+			require.Equal(t, tc.useDefault, p.useDefault)
+			if tc.invalid {
+				require.ErrorContains(t, p.configErr, "mac.idleGracePeriod")
+				return
+			}
 			require.NoError(t, p.configErr)
-		}
-		require.Equal(t, tc.useDefault, p.useDefault)
-		require.Equal(t, tc.grace, p.idleGracePeriod)
-		require.NoError(t, p.Close())
+			require.Equal(t, tc.grace, p.idleGracePeriod)
+		})
 	}
 }
 

@@ -234,7 +234,7 @@ type providerConfig struct {
 }
 
 func readConfig(path string) (providerConfig, error) {
-	var cfg providerConfig
+	cfg := providerConfig{idleGracePeriod: 30 * time.Second}
 	if !filepath.IsAbs(path) {
 		return cfg, errors.New("use an absolute path for the Mac user configuration")
 	}

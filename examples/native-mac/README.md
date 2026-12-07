@@ -55,6 +55,15 @@ dagger machine stop NAME
 
 Use the name in the VM column of `dagger machine ps` in place of `NAME`. Add `--watch` to `ps` to refresh the table. The `dagger mac status` and `dagger mac ps` aliases still work. Add `--json` to `ps`, `inspect`, or `capacity` to get JSON. When a reservation shows an owner trace ID, run `dagger trace ID` to see the owning call.
 
+After the last successful command, Dagger keeps a shared Mac VM idle for 30 seconds. A compatible command in the same session can reuse it. `dagger machine ps` shows `idle-grace` during this interval. Dagger can stop the VM sooner if it needs the slot. Closing the last owning session stops the VM.
+
+To change the interval, set `idleGracePeriod` in the Dagger user configuration on the VM host. Use `0s` for immediate shutdown.
+
+```toml
+[mac]
+idleGracePeriod = "1m"
+```
+
 Capacity reports the VM limit, observed running VMs, and waiting requests when these counts are available. A dash indicates an unknown count. `dagger machine stop` stops Dagger-managed VMs. It blocks new work and waits for active work to finish. Use `--force` if it is necessary to interrupt active work.
 
 To inspect a slow command, run `dagger trace ID -vvvv`. Under `withExec`, `Acquire Mac worker` measures the wait for a ready worker. A cold start includes `Boot Mac VM`. After the worker returns its timings, `Run Mac command` shows execution time inside the VM. File transfer has separate spans.

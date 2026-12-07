@@ -61,6 +61,7 @@ func acquireMacWhenAvailable(
 ) (*guest, error) {
 	delay := time.Second
 	retriedSSHSetup := false
+	retriedNestedCapacity := false
 	var probe *cuaMachines
 	var waiter *flock.Flock
 	defer func() {
@@ -93,8 +94,12 @@ func acquireMacWhenAvailable(
 		if !ok {
 			return g, err
 		}
-		// The parent Mac command may hold the slot this request needs.
+		// Reclaim an idle VM once. Waiting for capacity could block on the parent command.
 		if len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0 {
+			if !retriedNestedCapacity && ctx.Err() == nil && reclaim(ctx) {
+				retriedNestedCapacity = true
+				continue
+			}
 			return nil, err
 		}
 		if waiter == nil {

@@ -18,19 +18,25 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 	started := time.Now()
 	const name = "dagger-aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	capacity := cuaBootFailure(dir, name, started, status.Error(codes.Internal, "this Mac is already running its limit of macOS VMs"))
+	secondCapacity := fmt.Errorf("retry: %w", capacity)
 	diskLimit := status.Error(codes.ResourceExhausted, "disk quota exceeded")
 	cleanupFailure := errors.Join(capacity, errors.New("failed to delete the allocation"))
 	for _, tc := range []struct {
 		name         string
 		nested       bool
 		firstError   error
+		secondError  error
+		canReclaim   bool
 		wantError    error
 		wantAttempts int
+		wantReclaims int
 	}{
 		{
 			name:         "VM capacity",
 			firstError:   capacity,
+			canReclaim:   true,
 			wantAttempts: 2,
+			wantReclaims: 1,
 		},
 		{
 			name:         "nested request at capacity",
@@ -38,6 +44,25 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 			firstError:   capacity,
 			wantError:    capacity,
 			wantAttempts: 1,
+			wantReclaims: 1,
+		},
+		{
+			name:         "nested request reclaims an idle VM",
+			nested:       true,
+			firstError:   capacity,
+			canReclaim:   true,
+			wantAttempts: 2,
+			wantReclaims: 1,
+		},
+		{
+			name:         "nested request still at capacity after reclaiming an idle VM",
+			nested:       true,
+			firstError:   capacity,
+			secondError:  secondCapacity,
+			canReclaim:   true,
+			wantError:    secondCapacity,
+			wantAttempts: 2,
+			wantReclaims: 1,
 		},
 		{
 			name:         "nested request with capacity",
@@ -69,13 +94,19 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 				if attempts == 1 && tc.firstError != nil {
 					return nil, tc.firstError
 				}
+				if attempts == 2 && tc.secondError != nil {
+					return nil, tc.secondError
+				}
 				return wantGuest, nil
 			}, func(context.Context) bool {
 				reclaims++
-				return true
-			}, func(context.Context, *macCapacityError) bool { return false })
+				return tc.canReclaim
+			}, func(context.Context, *macCapacityError) bool {
+				t.Error("the request must return without waiting for capacity")
+				return false
+			})
 			require.Equal(t, tc.wantAttempts, attempts)
-			require.Equal(t, tc.wantAttempts-1, reclaims)
+			require.Equal(t, tc.wantReclaims, reclaims)
 			require.ErrorIs(t, err, tc.wantError)
 			if tc.wantError == nil {
 				require.Same(t, wantGuest, g)

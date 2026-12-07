@@ -53,9 +53,11 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
+	config := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(config, []byte("[mac]\nidleGracePeriod = \"0s\"\n"), 0600))
 	providers := make([]*Provider, 2)
 	for i := range providers {
-		p := newProvider(t.Context(), "host", filepath.Join(dir, "config.toml"), true, dir)
+		p := newProvider(t.Context(), "host", config, true, dir)
 		api, err := dialCua(socket, dir)
 		require.NoError(t, err)
 		p.cua.host, p.cua.dir = &cuaBootstrap{client: api}, dir
