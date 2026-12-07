@@ -3132,6 +3132,66 @@ esac
 	require.Equal(t, "onetwo", out)
 }
 
+// A session whose token the remote refuses must not get what a session with a
+// valid token read from the remote, even though both read it with implicit
+// credentials.
+func (GitSuite) TestGitImplicitCredentialsRefused(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	token := "token-" + rand.Text()
+	content := core.NewQuery(c).Directory().WithNewFile("README", "private")
+	svc, _ := gitSmartHTTPServiceDirAuth(ctx, t, c, "", makeGitDir(c, content, "main"), "",
+		core.NewQuery(c).SetSecret("refused-"+rand.Text(), token))
+	remote := "http://" + startedServiceIP(ctx, t, c, svc) + "/repo.git"
+	commit, err := core.NewQuery(c).
+		Git(remote, core.GitOpts{HTTPAuthToken: core.NewQuery(c).SetSecret("refused-read-"+rand.Text(), token)}).
+		Branch("main").
+		CommitSHA(ctx)
+	require.NoError(t, err)
+
+	// Each read is a session of its own, as two CI checks are: a nested
+	// client would join this test's session.
+	session := func(token string) *core.Container {
+		return goGitBase(t, c).
+			With(nonNestedDevEngine(c)).
+			WithExec([]string{"git", "config", "--global", "credential.helper",
+				"!f() { echo username=x-access-token; echo password=" + token + "; }; f"}).
+			WithEnvVariable("CACHEBUSTER", rand.Text())
+	}
+	readWorkspace := func(token string) (string, error) {
+		return session(token).
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithExec([]string{"dagger", "query", "-W", remote + "@" + commit}, core.ContainerWithExecOpts{
+				Stdin:                 `{currentWorkspace{directory(path: "."){entries}}}`,
+				DisableDaggerInDagger: true,
+			}).
+			Stdout(ctx)
+	}
+	execOverTree := func(token string) (string, error) {
+		return session(token).
+			With(daggerNonNestedExec("-M", "-c", fmt.Sprintf(
+				`container | from %s | with-directory /src $(git %s | ref %s | tree) | with-exec -- sh -c "head -c 16 /dev/urandom | base64" | stdout`,
+				alpineImage, remote, commit,
+			))).
+			Stdout(ctx)
+	}
+
+	entries, err := readWorkspace(token)
+	require.NoError(t, err)
+	require.Contains(t, entries, "README")
+	out, err := execOverTree(token)
+	require.NoError(t, err)
+
+	_, err = readWorkspace(token + "-wrong")
+	requireErrOut(t, err, "authentication failed")
+	// The engine's Git mirror can still give the pinned commit to a refused
+	// token, but the exec must not be the valid session's cached result.
+	refusedOut, err := execOverTree(token + "-wrong")
+	if err == nil {
+		require.NotEqual(t, out, refusedOut, "a refused token got the cached result of a session with a valid token")
+	}
+}
+
 // gitHTTPServiceAnyToken serves the repositories of dir over smart HTTP to any
 // client that sends credentials, whatever the token, and asks anonymous
 // clients for them, as a private remote does.
