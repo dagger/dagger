@@ -17,22 +17,18 @@ import (
 	"github.com/netlify/open-api/v2/go/models"
 )
 
-func New(
-	// +defaultPath="/"
-	// +ignore=[
-	// "*",
-	// "**/node_modules",
-	// "!docs",
-	// "!sdk/typescript",
-	// "!CONTRIBUTING.md"
-	// ]
-	source *dagger.Directory,
-	// +defaultPath="/docs/nginx.conf"
-	nginxConfig *dagger.File,
-) DocsDev {
+func New(ws *dagger.Workspace) DocsDev {
 	return DocsDev{
-		Source:      source,
-		NginxConfig: nginxConfig,
+		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+			Exclude: []string{
+				"*",
+				"**/node_modules",
+				"!docs",
+				"!sdk/typescript",
+				"!CONTRIBUTING.md",
+			},
+		}),
+		NginxConfig: ws.File("/docs/nginx.conf"),
 	}
 }
 
