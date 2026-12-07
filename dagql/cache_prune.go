@@ -42,7 +42,16 @@ type pruneSnapshot struct {
 	results         map[sharedResultID]pruneSnapshotResult
 	usageIdentities map[string]pruneUsageIdentityState
 	usedBytes       int64
+	// incompleteChains counts results whose snapshot parent chains the
+	// latest usage pass had not resolved, so their identities may omit
+	// layers they retain.
+	incompleteChains int
 }
+
+// prunePolicyMeasureRounds bounds how often a policy measures again while a
+// result's snapshot chain is unresolved, because it appeared after the
+// measurement or its parent lookup failed.
+const prunePolicyMeasureRounds = 3
 
 type prunePlanEntry struct {
 	candidate    pruneCandidate
@@ -225,8 +234,24 @@ func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 	compactedNeeded := false
 	for policyIdx, policy := range policies {
 		activeRoots := c.snapshotSessionResultIDs()
-		c.measureAllResultSizes(ctx)
-		snapshot := c.snapshotPruneState(activeRoots, pruneSnapshotDisk, 0)
+		var snapshot pruneSnapshot
+		for range prunePolicyMeasureRounds {
+			c.measureAllResultSizes(ctx)
+			snapshot = c.snapshotPruneState(activeRoots, pruneSnapshotDisk, 0)
+			if snapshot.incompleteChains == 0 {
+				break
+			}
+		}
+		if snapshot.incompleteChains > 0 {
+			// The simulation may credit layers these results still retain
+			// once their other holders are collected, so this policy can
+			// reclaim less than its target; the next pass measures again.
+			// Deferring instead would let a steady stream of new results,
+			// or one parent lookup that keeps failing, stop disk pruning.
+			slog.Info("dagql prune planning with unresolved snapshot chains",
+				"policyIndex", policyIdx,
+				"results", snapshot.incompleteChains)
+		}
 
 		targetBytes, _ := pruneTargetBytes(policy, snapshot.usedBytes)
 		if targetBytes <= 0 {
@@ -334,12 +359,20 @@ func (c *Cache) snapshotPruneState(activeRoots map[sharedResultID]struct{}, mode
 		return snapshot
 	}
 
+	var identitiesByResult map[sharedResultID][]string
 	if mode == pruneSnapshotDisk {
+		chains := c.usageChainsView()
+		identitiesByResult = make(map[sharedResultID][]string, len(c.resultsByID))
 		for resID, res := range c.resultsByID {
 			if res == nil {
 				continue
 			}
-			for _, usageIdentity := range cacheUsageIdentities(res) {
+			identities, incomplete := chains.expand(cacheUsageIdentities(res))
+			if incomplete {
+				snapshot.incompleteChains++
+			}
+			identitiesByResult[resID] = identities
+			for _, usageIdentity := range identities {
 				identityState := snapshot.usageIdentities[usageIdentity]
 				if identityState.ownerID == 0 || resID < identityState.ownerID {
 					identityState.ownerID = resID
@@ -392,7 +425,7 @@ func (c *Cache) snapshotPruneState(activeRoots map[sharedResultID]struct{}, mode
 			snapshotResult.directResultBytes = directResultBytes
 			snapshotResult.entry.SizeBytes = directResultBytes
 		} else {
-			usageIdentities := cacheUsageIdentities(res)
+			usageIdentities := identitiesByResult[resID]
 			sizeBytes := int64(0)
 			for _, measured := range res.cacheUsageSizeByIdentity {
 				if measured > 0 {
