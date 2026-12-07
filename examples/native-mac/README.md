@@ -25,15 +25,22 @@ Eligible `withExec` commands can share a running VM from the same base image or 
 
 ## Use a remote VM host
 
-Install the matching Dagger CLI in the noninteractive SSH command path on an Apple silicon Mac. Its login account must be able to run the VM provider. Configure the SSH alias and verify its host key in OpenSSH before use. Run this on the client:
+Use a physical Apple silicon Mac with macOS 14 or later. Enable Remote Login for the account that will run the VM provider. Install the matching Dagger CLI so that account can run `dagger` over noninteractive SSH. The account needs space in its cache directory for the runtime and VM image. [Apple Remote Login guide](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac)
+
+On the client, configure the `studio` SSH alias. Verify the Mac host key through a trusted source, then record it in the client's known hosts file. Dagger uses SSH batch mode with strict host key checking. If the client cannot get the key passphrase from its keychain, use `ssh-add` in an interactive session to load the key into a local SSH agent. Run Dagger with `SSH_AUTH_SOCK` set to that agent's socket. [OpenSSH configuration](https://man.openbsd.org/ssh_config) and [ssh-add manual](https://man.openbsd.org/ssh-add)
+
+Check that the client can run the matching CLI without a prompt. The first command prints only the remote CLI version details. The provider uses standard output to carry its protocol, so shell startup must keep standard output quiet for noninteractive commands.
 
 ```sh
+ssh -T -oBatchMode=yes -oStrictHostKeyChecking=yes -oForwardAgent=no \
+  -oClearAllForwardings=yes -oPermitLocalCommand=no studio dagger version
+
 export DAGGER_MAC_HOST=studio
+dagger -m core api call mac with-exec --args=/usr/bin/uname,-sm stdout
 dagger -m core api call mac terminal
-dagger machine ps --watch
 ```
 
-SSH starts the remote CLI allocator. The remote host downloads the VM image and manages its VMs. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
+Run `terminal` from an interactive terminal on the client. Startup shows the current stage and reports download progress when the VM runtime provides it. Only `desktop` needs Screen Sharing in the managed VM. The `with-exec` command checks VM startup and should print `Darwin arm64`. The remote CLI downloads the VM image and manages its VMs. It creates and verifies separate SSH credentials for each managed VM. If you use a custom VM entry, set `allowTerminal = true` in that entry on the remote host to permit a terminal.
 
 ## Manage VM reservations
 
@@ -60,7 +67,7 @@ dagger -m core api call mac \
   desktop up --random
 ```
 
-The desktop is a Dagger VNC Service. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed VM uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
+The desktop is a Dagger VNC Service. A desktop request enables Screen Sharing inside a private VM from the default managed provider. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed VM uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
 
 ## Open a module artifact
 

@@ -15,6 +15,8 @@ import (
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkgwpb "github.com/dagger/dagger/internal/buildkit/frontend/gateway/pb"
+	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -58,11 +60,12 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 		}
 		defer nested.close()
 	}
-	return relayMacTerminal(ctx, id, nil, func(ctx context.Context, cancel context.CancelCauseFunc, size *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error) {
+	return relayMacTerminal(ctx, id, nil, func(ctx context.Context, size *mac.TerminalSize) (macTerminalConnection, error) {
 		start := &mac.TerminalStart{
 			Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
 			Args: args, InitialSize: size,
 			WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
+			ReportProgress: true,
 		}
 		if nested != nil {
 			start.NestedSessionToken = nested.token
@@ -70,25 +73,14 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 		}
 		stream, err := openMacTerminalStream(ctx, client, start)
 		if err != nil {
-			return nil, nil, err
+			return macTerminalConnection{}, err
 		}
-		sendErr := sendMacTerminalArchive(stream, workspace)
-		closeErr := workspace.Close()
+		conn := macTerminalConnection{stream: stream, workspace: workspace}
 		workspace = nil
-		if sendErr != nil {
-			return nil, nil, errors.Join(fmt.Errorf("stage Mac terminal workspace: %w", macTerminalSendError(stream, sendErr)), closeErr)
-		}
-		if closeErr != nil {
-			return nil, nil, closeErr
-		}
 		if nested != nil {
-			stop, err := macexec.StartNestedTerminalRelay(ctx, cancel, client, stream)
-			if err != nil {
-				return nil, nil, err
-			}
-			return stream, stop, nil
+			conn.nestedClient = client
 		}
-		return stream, nil, nil
+		return conn, nil
 	})
 }
 
@@ -111,9 +103,9 @@ func macFailureShell(ctx context.Context, client mac.InteractiveClient, leaseID 
 	if err != nil {
 		return err
 	}
-	return relayMacTerminal(ctx, id, execErr, func(ctx context.Context, _ context.CancelCauseFunc, size *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error) {
+	return relayMacTerminal(ctx, id, execErr, func(ctx context.Context, size *mac.TerminalSize) (macTerminalConnection, error) {
 		stream, err := openMacFailureShell(ctx, client, leaseID, action, args, size)
-		return stream, nil, err
+		return macTerminalConnection{stream: stream}, err
 	})
 }
 
@@ -148,11 +140,17 @@ func openMacTerminalStream(ctx context.Context, client mac.InteractiveClient, st
 	return stream, nil
 }
 
+type macTerminalConnection struct {
+	stream       mac.Interactive_TerminalClient
+	workspace    *macexec.WorkspaceInput
+	nestedClient mac.MachinesClient
+}
+
 func relayMacTerminal(
 	ctx context.Context,
 	id *call.ID,
 	execErr error,
-	open func(context.Context, context.CancelCauseFunc, *mac.TerminalSize) (mac.Interactive_TerminalClient, func(), error),
+	open func(context.Context, *mac.TerminalSize) (macTerminalConnection, error),
 ) (rerr error) {
 	term, _, err := prepTerminal(ctx, id, execErr)
 	if err != nil {
@@ -162,6 +160,9 @@ func relayMacTerminal(
 	ctx, cancel := context.WithCancelCause(ctx)
 	var forwarders sync.WaitGroup
 	defer func() {
+		if cause := context.Cause(ctx); cause != nil {
+			rerr = cause
+		}
 		cancel(nil)
 		rerr = errors.Join(rerr, term.Close(exitCode))
 		forwarders.Wait()
@@ -180,12 +181,21 @@ func relayMacTerminal(
 		case <-ctx.Done():
 		}
 	})
-	stream, stopRelay, err := open(ctx, cancel, size)
+	conn, err := open(ctx, size)
 	if err != nil {
 		return err
 	}
-	if stopRelay != nil {
-		defer stopRelay()
+	stream := conn.stream
+	// Read boot progress during the upload. A cold provider does not
+	// read the archive until the VM boots, so Send can block on flow control.
+	staged := stageMacTerminalWorkspace(conn, cancel, &forwarders)
+	waitForArchive := func() bool {
+		select {
+		case <-staged:
+			return ctx.Err() == nil
+		case <-ctx.Done():
+			return false
+		}
 	}
 
 	var sendMu sync.Mutex
@@ -195,19 +205,68 @@ func relayMacTerminal(
 		return stream.Send(req)
 	}
 	forwarders.Go(func() {
-		forwardMacTerminalInput(term.Stdin, send)
+		if waitForArchive() {
+			forwardMacTerminalInput(term.Stdin, send)
+		}
 	})
 	forwarders.Go(func() {
-		forwardMacTerminalSize(ctx, term, send)
+		if waitForArchive() {
+			forwardMacTerminalSize(ctx, term, send)
+		}
 	})
-	code, err := receiveMacTerminalOutput(stream, term.Stdout)
+	var stopRelay func()
+	defer func() {
+		if stopRelay != nil {
+			stopRelay()
+		}
+	}()
+	var onReady func(*mac.TerminalReady) error
+	if conn.nestedClient != nil {
+		headers, err := stream.Header()
+		if err != nil {
+			return err
+		}
+		if len(headers.Get(mac.TerminalProgressHeader)) == 0 {
+			stopRelay, err = macexec.StartNestedTerminalRelay(ctx, cancel, conn.nestedClient, stream)
+			if err != nil {
+				return err
+			}
+		} else {
+			onReady = func(ready *mac.TerminalReady) error {
+				var err error
+				stopRelay, err = macexec.StartReadyNestedTerminalRelay(ctx, cancel, conn.nestedClient, ready)
+				return err
+			}
+		}
+	}
+	// Record provisioning progress on the public call. PTY output stays on the terminal.
+	logCtx := trace.ContextWithSpanContext(ctx, dagql.UserFacingSpanContext(ctx))
+	progress := io.MultiWriter(term.Stderr, telemetry.NewWriter(logCtx, InstrumentationLibrary))
+	code, err := receiveMacTerminalOutput(stream, term.Stdout, progress, onReady)
 	if code >= 0 {
 		exitCode = code
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
 	return err
+}
+
+func stageMacTerminalWorkspace(conn macTerminalConnection, cancel context.CancelCauseFunc, forwarders *sync.WaitGroup) <-chan struct{} {
+	staged := make(chan struct{})
+	forwarders.Go(func() {
+		defer close(staged)
+		if conn.workspace == nil {
+			return
+		}
+		sendErr := sendMacTerminalArchive(conn.stream, conn.workspace)
+		closeErr := conn.workspace.Close()
+		// Recv reports the real server status after a Send returns EOF.
+		if errors.Is(sendErr, io.EOF) {
+			return
+		}
+		if err := errors.Join(sendErr, closeErr); err != nil {
+			cancel(fmt.Errorf("stage Mac terminal workspace: %w", err))
+		}
+	})
+	return staged
 }
 
 func initialMacTerminalSize(ctx context.Context, term *engineutil.TerminalClient) (*mac.TerminalSize, error) {
@@ -296,7 +355,7 @@ func forwardMacTerminalSize(ctx context.Context, term *engineutil.TerminalClient
 	}
 }
 
-func receiveMacTerminalOutput(stream mac.Interactive_TerminalClient, stdout io.Writer) (int, error) {
+func receiveMacTerminalOutput(stream mac.Interactive_TerminalClient, stdout, stderr io.Writer, onReady func(*mac.TerminalReady) error) (int, error) {
 	code := -1
 	for {
 		res, err := stream.Recv()
@@ -310,12 +369,45 @@ func receiveMacTerminalOutput(stream mac.Interactive_TerminalClient, stdout io.W
 			return code, fmt.Errorf("Mac terminal: %w", err)
 		}
 		switch msg := res.GetMessage().(type) {
+		case *mac.TerminalResponse_Progress:
+			if err := writeMacTerminalProgress(stderr, msg.Progress); err != nil {
+				return code, err
+			}
+		case *mac.TerminalResponse_Ready:
+			if onReady != nil {
+				if err := onReady(msg.Ready); err != nil {
+					return code, err
+				}
+				onReady = nil
+			}
 		case *mac.TerminalResponse_Output:
+			if onReady != nil {
+				return code, errors.New("the Mac provider did not offer a nested terminal session")
+			}
 			if _, err := stdout.Write(msg.Output); err != nil {
 				return code, err
 			}
 		case *mac.TerminalResponse_Exit:
+			if onReady != nil {
+				return code, errors.New("the Mac provider did not offer a nested terminal session")
+			}
 			code = int(msg.Exit)
 		}
+	}
+}
+
+func writeMacTerminalProgress(stderr io.Writer, progress *mac.TerminalProgress) error {
+	switch {
+	case progress.GetBytesTotal() > 0:
+		total := progress.GetBytesTotal()
+		done := min(progress.GetBytesDone(), total)
+		_, err := fmt.Fprintf(stderr, "%s (%d%%)\r\n", progress.GetStage(), uint64(100*float64(done)/float64(total)))
+		return err
+	case progress.GetBytesDone() > 0:
+		_, err := fmt.Fprintf(stderr, "%s (%d MiB)\r\n", progress.GetStage(), progress.GetBytesDone()/(1<<20))
+		return err
+	default:
+		_, err := fmt.Fprint(stderr, progress.GetStage()+"\r\n")
+		return err
 	}
 }

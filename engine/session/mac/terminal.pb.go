@@ -94,6 +94,8 @@ type TerminalStart struct {
 	WorkspaceRoot         string            `protobuf:"bytes,9,opt,name=workspace_root,json=workspaceRoot,proto3" json:"workspace_root,omitempty"`
 	NestedSessionToken    string            `protobuf:"bytes,10,opt,name=nested_session_token,json=nestedSessionToken,proto3" json:"nested_session_token,omitempty"`
 	NestedSessionClientId string            `protobuf:"bytes,11,opt,name=nested_session_client_id,json=nestedSessionClientId,proto3" json:"nested_session_client_id,omitempty"`
+	// Older SSH proxies discard this field and keep the legacy response format.
+	ReportProgress bool `protobuf:"varint,12,opt,name=report_progress,json=reportProgress,proto3" json:"report_progress,omitempty"`
 }
 
 func (m *TerminalStart) Reset()      { *m = TerminalStart{} }
@@ -203,6 +205,13 @@ func (m *TerminalStart) GetNestedSessionClientId() string {
 		return m.NestedSessionClientId
 	}
 	return ""
+}
+
+func (m *TerminalStart) GetReportProgress() bool {
+	if m != nil {
+		return m.ReportProgress
+	}
+	return false
 }
 
 type TerminalRequest struct {
@@ -333,6 +342,8 @@ type TerminalResponse struct {
 	// Types that are valid to be assigned to Message:
 	//	*TerminalResponse_Output
 	//	*TerminalResponse_Exit
+	//	*TerminalResponse_Progress
+	//	*TerminalResponse_Ready
 	Message isTerminalResponse_Message `protobuf_oneof:"message"`
 }
 
@@ -381,9 +392,17 @@ type TerminalResponse_Output struct {
 type TerminalResponse_Exit struct {
 	Exit int32 `protobuf:"varint,2,opt,name=exit,proto3,oneof" json:"exit,omitempty"`
 }
+type TerminalResponse_Progress struct {
+	Progress *TerminalProgress `protobuf:"bytes,3,opt,name=progress,proto3,oneof" json:"progress,omitempty"`
+}
+type TerminalResponse_Ready struct {
+	Ready *TerminalReady `protobuf:"bytes,4,opt,name=ready,proto3,oneof" json:"ready,omitempty"`
+}
 
-func (*TerminalResponse_Output) isTerminalResponse_Message() {}
-func (*TerminalResponse_Exit) isTerminalResponse_Message()   {}
+func (*TerminalResponse_Output) isTerminalResponse_Message()   {}
+func (*TerminalResponse_Exit) isTerminalResponse_Message()     {}
+func (*TerminalResponse_Progress) isTerminalResponse_Message() {}
+func (*TerminalResponse_Ready) isTerminalResponse_Message()    {}
 
 func (m *TerminalResponse) GetMessage() isTerminalResponse_Message {
 	if m != nil {
@@ -406,12 +425,138 @@ func (m *TerminalResponse) GetExit() int32 {
 	return 0
 }
 
+func (m *TerminalResponse) GetProgress() *TerminalProgress {
+	if x, ok := m.GetMessage().(*TerminalResponse_Progress); ok {
+		return x.Progress
+	}
+	return nil
+}
+
+func (m *TerminalResponse) GetReady() *TerminalReady {
+	if x, ok := m.GetMessage().(*TerminalResponse_Ready); ok {
+		return x.Ready
+	}
+	return nil
+}
+
 // XXX_OneofWrappers is for the internal use of the proto package.
 func (*TerminalResponse) XXX_OneofWrappers() []interface{} {
 	return []interface{}{
 		(*TerminalResponse_Output)(nil),
 		(*TerminalResponse_Exit)(nil),
+		(*TerminalResponse_Progress)(nil),
+		(*TerminalResponse_Ready)(nil),
 	}
+}
+
+type TerminalProgress struct {
+	Stage      string `protobuf:"bytes,1,opt,name=stage,proto3" json:"stage,omitempty"`
+	BytesDone  uint64 `protobuf:"varint,2,opt,name=bytes_done,json=bytesDone,proto3" json:"bytes_done,omitempty"`
+	BytesTotal uint64 `protobuf:"varint,3,opt,name=bytes_total,json=bytesTotal,proto3" json:"bytes_total,omitempty"`
+}
+
+func (m *TerminalProgress) Reset()      { *m = TerminalProgress{} }
+func (*TerminalProgress) ProtoMessage() {}
+func (*TerminalProgress) Descriptor() ([]byte, []int) {
+	return fileDescriptor_ff8b8260c8ef16ad, []int{4}
+}
+func (m *TerminalProgress) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *TerminalProgress) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_TerminalProgress.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *TerminalProgress) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_TerminalProgress.Merge(m, src)
+}
+func (m *TerminalProgress) XXX_Size() int {
+	return m.Size()
+}
+func (m *TerminalProgress) XXX_DiscardUnknown() {
+	xxx_messageInfo_TerminalProgress.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_TerminalProgress proto.InternalMessageInfo
+
+func (m *TerminalProgress) GetStage() string {
+	if m != nil {
+		return m.Stage
+	}
+	return ""
+}
+
+func (m *TerminalProgress) GetBytesDone() uint64 {
+	if m != nil {
+		return m.BytesDone
+	}
+	return 0
+}
+
+func (m *TerminalProgress) GetBytesTotal() uint64 {
+	if m != nil {
+		return m.BytesTotal
+	}
+	return 0
+}
+
+type TerminalReady struct {
+	NestedLease string `protobuf:"bytes,1,opt,name=nested_lease,json=nestedLease,proto3" json:"nested_lease,omitempty"`
+	NestedPort  uint32 `protobuf:"varint,2,opt,name=nested_port,json=nestedPort,proto3" json:"nested_port,omitempty"`
+}
+
+func (m *TerminalReady) Reset()      { *m = TerminalReady{} }
+func (*TerminalReady) ProtoMessage() {}
+func (*TerminalReady) Descriptor() ([]byte, []int) {
+	return fileDescriptor_ff8b8260c8ef16ad, []int{5}
+}
+func (m *TerminalReady) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *TerminalReady) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_TerminalReady.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *TerminalReady) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_TerminalReady.Merge(m, src)
+}
+func (m *TerminalReady) XXX_Size() int {
+	return m.Size()
+}
+func (m *TerminalReady) XXX_DiscardUnknown() {
+	xxx_messageInfo_TerminalReady.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_TerminalReady proto.InternalMessageInfo
+
+func (m *TerminalReady) GetNestedLease() string {
+	if m != nil {
+		return m.NestedLease
+	}
+	return ""
+}
+
+func (m *TerminalReady) GetNestedPort() uint32 {
+	if m != nil {
+		return m.NestedPort
+	}
+	return 0
 }
 
 func init() {
@@ -420,52 +565,63 @@ func init() {
 	proto.RegisterMapType((map[string]string)(nil), "dagger.mac.TerminalStart.EnvEntry")
 	proto.RegisterType((*TerminalRequest)(nil), "dagger.mac.TerminalRequest")
 	proto.RegisterType((*TerminalResponse)(nil), "dagger.mac.TerminalResponse")
+	proto.RegisterType((*TerminalProgress)(nil), "dagger.mac.TerminalProgress")
+	proto.RegisterType((*TerminalReady)(nil), "dagger.mac.TerminalReady")
 }
 
 func init() { proto.RegisterFile("terminal.proto", fileDescriptor_ff8b8260c8ef16ad) }
 
 var fileDescriptor_ff8b8260c8ef16ad = []byte{
-	// 632 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x7c, 0x54, 0xcd, 0x6e, 0x13, 0x31,
-	0x10, 0x5e, 0x37, 0xff, 0xb3, 0x6d, 0xa9, 0x4c, 0x41, 0x26, 0xa0, 0x55, 0x88, 0x84, 0x14, 0xa9,
-	0x52, 0x5a, 0x02, 0x2a, 0x08, 0x6e, 0xad, 0x2a, 0xa5, 0x07, 0x2e, 0x6e, 0x0f, 0x88, 0x4b, 0xe4,
-	0xee, 0xba, 0xa9, 0xd5, 0xac, 0x1d, 0x6c, 0x27, 0x25, 0x3d, 0xf1, 0x08, 0x3c, 0x06, 0x8f, 0xc2,
-	0xb1, 0xc7, 0x8a, 0x13, 0x4d, 0x2f, 0x1c, 0x7b, 0xe7, 0x82, 0xec, 0xdd, 0xa4, 0x01, 0x15, 0x4e,
-	0x3b, 0xdf, 0xfc, 0x7c, 0x33, 0xe3, 0x6f, 0xb4, 0xb0, 0x6a, 0xb9, 0x4e, 0x85, 0x64, 0x83, 0xf6,
-	0x50, 0x2b, 0xab, 0x30, 0x24, 0xac, 0xdf, 0xe7, 0xba, 0x9d, 0xb2, 0xb8, 0x5e, 0x4b, 0x59, 0x9c,
-	0xb9, 0x9b, 0xdb, 0xb0, 0x7c, 0x98, 0x27, 0x1e, 0x88, 0x73, 0x8e, 0x31, 0x14, 0xb5, 0x3a, 0x33,
-	0x04, 0x35, 0x50, 0x6b, 0x85, 0x7a, 0xdb, 0xf9, 0x62, 0x35, 0x30, 0x64, 0x29, 0xf3, 0x39, 0xbb,
-	0xf9, 0xab, 0x00, 0x2b, 0xf3, 0x42, 0xcb, 0xb4, 0xc5, 0x0d, 0x08, 0xb9, 0x1c, 0x0b, 0xad, 0x64,
-	0xca, 0xa5, 0xf5, 0x04, 0x35, 0xba, 0xe8, 0xc2, 0xeb, 0x50, 0x32, 0x96, 0x59, 0xee, 0x89, 0x6a,
-	0x34, 0x03, 0x78, 0x03, 0xca, 0x9a, 0x0f, 0x07, 0x6c, 0x42, 0x0a, 0x8d, 0x42, 0x2b, 0xec, 0xdc,
-	0x6f, 0xdf, 0x4e, 0xda, 0xde, 0x55, 0x69, 0xca, 0x64, 0x42, 0xf3, 0x14, 0x5c, 0x87, 0x2a, 0x3b,
-	0x3e, 0x16, 0x52, 0xd8, 0x09, 0x29, 0x7a, 0x96, 0x39, 0x76, 0x63, 0x32, 0xdd, 0x37, 0xa4, 0xd4,
-	0x28, 0xb4, 0x6a, 0xd4, 0xdb, 0xf8, 0x2d, 0x2c, 0xbb, 0xa0, 0x60, 0x83, 0x9e, 0x11, 0xe7, 0x9c,
-	0x94, 0x1b, 0xa8, 0x15, 0x76, 0xc8, 0x62, 0x8b, 0xc5, 0xf5, 0x69, 0x98, 0x67, 0x3b, 0x80, 0x09,
-	0x54, 0xce, 0x94, 0x3e, 0x4d, 0x84, 0x26, 0x15, 0xdf, 0x6b, 0x06, 0xf1, 0x4b, 0x28, 0x70, 0x39,
-	0x26, 0x55, 0x3f, 0x70, 0xf3, 0x4e, 0x36, 0xf7, 0x26, 0xed, 0x3d, 0x39, 0xde, 0x93, 0x56, 0x4f,
-	0xa8, 0x4b, 0xc7, 0xcf, 0x60, 0xd5, 0x11, 0x98, 0x21, 0x8b, 0x79, 0x4f, 0x2b, 0x65, 0x49, 0xcd,
-	0xd3, 0xae, 0xcc, 0xbd, 0x54, 0x29, 0x8b, 0xb7, 0x60, 0x5d, 0x72, 0x63, 0x79, 0xd2, 0x33, 0xdc,
-	0x18, 0xa1, 0x64, 0xcf, 0xaa, 0x53, 0x2e, 0x09, 0xf8, 0x64, 0x9c, 0xc5, 0x0e, 0xb2, 0xd0, 0xa1,
-	0x8b, 0xe0, 0x57, 0x40, 0xfe, 0xaa, 0x88, 0x07, 0x82, 0x4b, 0xdb, 0x13, 0x09, 0x09, 0x7d, 0xd5,
-	0x83, 0x3f, 0xaa, 0x76, 0x7d, 0x74, 0x3f, 0xa9, 0x6f, 0x43, 0x75, 0x36, 0x22, 0x5e, 0x83, 0xc2,
-	0x29, 0x9f, 0xe4, 0xba, 0x39, 0xd3, 0xe9, 0x35, 0x66, 0x83, 0xd1, 0x5c, 0x2f, 0x0f, 0xde, 0x2c,
-	0xbd, 0x46, 0xcd, 0xef, 0x08, 0xee, 0xcd, 0x36, 0xa5, 0xfc, 0xe3, 0x88, 0x1b, 0x8b, 0x9f, 0x7b,
-	0x75, 0x75, 0xa6, 0x7c, 0xd8, 0x79, 0xf4, 0xcf, 0x57, 0xe9, 0x06, 0x34, 0xcb, 0xc4, 0x75, 0xa8,
-	0x30, 0x1d, 0x9f, 0x88, 0x71, 0xd6, 0x62, 0xb9, 0x1b, 0xd0, 0x99, 0x03, 0x3f, 0x85, 0x30, 0x37,
-	0x7b, 0x5c, 0x26, 0xa4, 0xd0, 0x40, 0xad, 0x6a, 0x37, 0xa0, 0x90, 0x3b, 0xf7, 0x64, 0x82, 0x1f,
-	0x42, 0x49, 0xc8, 0xe1, 0xc8, 0x92, 0x62, 0x5e, 0x9c, 0x41, 0xdc, 0x71, 0x17, 0xe5, 0xe5, 0x2e,
-	0xfd, 0x5f, 0xee, 0x6e, 0x40, 0xf3, 0xcc, 0x9d, 0x1a, 0x54, 0x52, 0x6e, 0x0c, 0xeb, 0xf3, 0xe6,
-	0x3b, 0x58, 0xbb, 0xdd, 0xcd, 0x0c, 0x95, 0x34, 0xee, 0x14, 0xca, 0x6a, 0x64, 0x87, 0xa3, 0x6c,
-	0x3b, 0xd7, 0x2b, 0xc7, 0x78, 0x1d, 0x8a, 0xfc, 0x93, 0xb0, 0x7e, 0x81, 0x52, 0x37, 0xa0, 0x1e,
-	0x2d, 0xd0, 0x75, 0xde, 0x43, 0xb8, 0x2f, 0x2d, 0xd7, 0x2c, 0xb6, 0x6e, 0xaf, 0x7d, 0xa8, 0xce,
-	0xd8, 0xf1, 0xe3, 0xbb, 0x06, 0xcb, 0xdf, 0xb3, 0xfe, 0xe4, 0xee, 0x60, 0x36, 0x50, 0x0b, 0x6d,
-	0xa1, 0x1d, 0x76, 0x71, 0x15, 0x05, 0x97, 0x57, 0x51, 0x70, 0x73, 0x15, 0xa1, 0xcf, 0xd3, 0x08,
-	0x7d, 0x9d, 0x46, 0xe8, 0xdb, 0x34, 0x42, 0x17, 0xd3, 0x08, 0xfd, 0x98, 0x46, 0xe8, 0xe7, 0x34,
-	0x0a, 0x6e, 0xa6, 0x11, 0xfa, 0x72, 0x1d, 0x05, 0x17, 0xd7, 0x51, 0x70, 0x79, 0x1d, 0x05, 0x1f,
-	0x36, 0xfa, 0xc2, 0x9e, 0x8c, 0x8e, 0xda, 0xb1, 0x4a, 0x37, 0xb3, 0x0e, 0xb3, 0x0f, 0x97, 0x7d,
-	0x21, 0xf9, 0x66, 0x7e, 0x43, 0x9b, 0x29, 0x8b, 0x8f, 0xca, 0xfe, 0x2f, 0xf1, 0xe2, 0xf7, 0x00,
-	0xd0, 0xf3, 0xdf, 0x0d, 0x4e, 0x04, 0x00, 0x00,
+	// 779 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x7c, 0x54, 0x4f, 0x6f, 0x1b, 0x45,
+	0x14, 0xdf, 0xad, 0xed, 0xc4, 0x7e, 0xeb, 0xa4, 0xd1, 0x10, 0xd0, 0x60, 0xca, 0xe2, 0x5a, 0x42,
+	0x58, 0xaa, 0xe4, 0x14, 0x83, 0x0a, 0x2a, 0xb7, 0x96, 0x48, 0x8e, 0xc4, 0xa1, 0x9a, 0xe4, 0x80,
+	0xb8, 0x58, 0x93, 0xdd, 0x57, 0x67, 0x14, 0xef, 0x8c, 0x99, 0x19, 0xbb, 0xb8, 0x27, 0x3e, 0x02,
+	0x1f, 0x82, 0x03, 0x1f, 0x82, 0x0f, 0xc0, 0x31, 0xc7, 0x8a, 0x13, 0x71, 0x2e, 0x1c, 0xfb, 0x11,
+	0xd0, 0xfc, 0xb1, 0x9b, 0x56, 0x2e, 0xa7, 0x7d, 0xef, 0xf7, 0x7e, 0xef, 0xff, 0x9b, 0x85, 0x7d,
+	0x8b, 0xba, 0x12, 0x92, 0x4f, 0x07, 0x33, 0xad, 0xac, 0x22, 0x50, 0xf2, 0xc9, 0x04, 0xf5, 0xa0,
+	0xe2, 0x45, 0xa7, 0x55, 0xf1, 0x22, 0xc0, 0xbd, 0x47, 0xd0, 0x3e, 0x8b, 0xc4, 0x53, 0xf1, 0x12,
+	0x09, 0x81, 0xba, 0x56, 0x2f, 0x0c, 0x4d, 0xbb, 0x69, 0x7f, 0x8f, 0x79, 0xd9, 0x61, 0x85, 0x9a,
+	0x1a, 0x7a, 0x27, 0x60, 0x4e, 0xee, 0xfd, 0x5e, 0x87, 0xbd, 0x8d, 0xa3, 0xe5, 0xda, 0x92, 0x2e,
+	0x64, 0x28, 0x17, 0x42, 0x2b, 0x59, 0xa1, 0xb4, 0x3e, 0x40, 0x8b, 0xdd, 0x86, 0xc8, 0x21, 0x34,
+	0x8c, 0xe5, 0x16, 0x7d, 0xa0, 0x16, 0x0b, 0x0a, 0x79, 0x00, 0x3b, 0x1a, 0x67, 0x53, 0xbe, 0xa4,
+	0xb5, 0x6e, 0xad, 0x9f, 0x0d, 0x3f, 0x18, 0xbc, 0xa9, 0x74, 0xf0, 0x54, 0x55, 0x15, 0x97, 0x25,
+	0x8b, 0x14, 0xd2, 0x81, 0x26, 0x7f, 0xfe, 0x5c, 0x48, 0x61, 0x97, 0xb4, 0xee, 0xa3, 0x6c, 0x74,
+	0x57, 0x26, 0xd7, 0x13, 0x43, 0x1b, 0xdd, 0x5a, 0xbf, 0xc5, 0xbc, 0x4c, 0xbe, 0x83, 0xb6, 0x33,
+	0x0a, 0x3e, 0x1d, 0x1b, 0xf1, 0x12, 0xe9, 0x4e, 0x37, 0xed, 0x67, 0x43, 0x7a, 0x3b, 0xc5, 0xed,
+	0xf6, 0x59, 0x16, 0xd9, 0x4e, 0x21, 0x14, 0x76, 0x5f, 0x28, 0x7d, 0x59, 0x0a, 0x4d, 0x77, 0x7d,
+	0xae, 0xb5, 0x4a, 0xbe, 0x86, 0x1a, 0xca, 0x05, 0x6d, 0xfa, 0x82, 0x7b, 0x5b, 0xa3, 0xb9, 0x99,
+	0x0c, 0x8e, 0xe5, 0xe2, 0x58, 0x5a, 0xbd, 0x64, 0x8e, 0x4e, 0x3e, 0x87, 0x7d, 0x17, 0xc0, 0xcc,
+	0x78, 0x81, 0x63, 0xad, 0x94, 0xa5, 0x2d, 0x1f, 0x76, 0x6f, 0x83, 0x32, 0xa5, 0x2c, 0x79, 0x08,
+	0x87, 0x12, 0x8d, 0xc5, 0x72, 0x6c, 0xd0, 0x18, 0xa1, 0xe4, 0xd8, 0xaa, 0x4b, 0x94, 0x14, 0x3c,
+	0x99, 0x04, 0xdb, 0x69, 0x30, 0x9d, 0x39, 0x0b, 0xf9, 0x06, 0xe8, 0x3b, 0x1e, 0xc5, 0x54, 0xa0,
+	0xb4, 0x63, 0x51, 0xd2, 0xcc, 0x7b, 0x7d, 0xf8, 0x96, 0xd7, 0x53, 0x6f, 0x3d, 0x29, 0xc9, 0x17,
+	0x70, 0x57, 0xe3, 0x4c, 0x69, 0x3b, 0x9e, 0x69, 0x35, 0xd1, 0x68, 0x0c, 0x6d, 0x77, 0xd3, 0x7e,
+	0x93, 0xed, 0x07, 0xf8, 0x59, 0x44, 0x3b, 0x8f, 0xa0, 0xb9, 0xee, 0x85, 0x1c, 0x40, 0xed, 0x12,
+	0x97, 0x71, 0xc1, 0x4e, 0x74, 0x8b, 0x5d, 0xf0, 0xe9, 0x7c, 0xb3, 0x58, 0xaf, 0x3c, 0xbe, 0xf3,
+	0x6d, 0xda, 0xfb, 0x3b, 0x85, 0xbb, 0xeb, 0x91, 0x30, 0xfc, 0x79, 0x8e, 0xc6, 0x92, 0x2f, 0xfd,
+	0x19, 0xe8, 0x70, 0x22, 0xd9, 0xf0, 0xe3, 0xf7, 0x8e, 0x6f, 0x94, 0xb0, 0xc0, 0x24, 0x1d, 0xd8,
+	0xe5, 0xba, 0xb8, 0x10, 0x8b, 0x90, 0xa2, 0x3d, 0x4a, 0xd8, 0x1a, 0x20, 0xf7, 0x21, 0x8b, 0xe2,
+	0x18, 0x65, 0x49, 0x6b, 0xae, 0xfe, 0x51, 0xc2, 0x20, 0x82, 0xc7, 0xb2, 0x24, 0x1f, 0x41, 0x43,
+	0xc8, 0xd9, 0xdc, 0xd2, 0x7a, 0x74, 0x0e, 0x2a, 0x19, 0xba, 0xd3, 0xf3, 0x77, 0xd1, 0xf8, 0xff,
+	0xbb, 0x18, 0x25, 0x2c, 0x32, 0x9f, 0xb4, 0x60, 0xb7, 0x42, 0x63, 0xf8, 0x04, 0x7b, 0x7f, 0xa6,
+	0x70, 0xf0, 0xa6, 0x39, 0x33, 0x53, 0xd2, 0xb8, 0xa3, 0xd9, 0x51, 0x73, 0x3b, 0x9b, 0x87, 0xf6,
+	0x5c, 0xb2, 0xa8, 0x93, 0x43, 0xa8, 0xe3, 0x2f, 0xc2, 0xfa, 0x0e, 0x1a, 0xa3, 0x84, 0x79, 0x8d,
+	0x3c, 0x86, 0xe6, 0x66, 0xf6, 0x35, 0x5f, 0xc5, 0xbd, 0x6d, 0x55, 0xac, 0x37, 0x31, 0x4a, 0xd8,
+	0x86, 0xef, 0x26, 0xa9, 0x91, 0x97, 0xe1, 0x29, 0xbc, 0x67, 0x92, 0xcc, 0x11, 0x5c, 0xcb, 0x9e,
+	0x79, 0xbb, 0xfc, 0x0b, 0x38, 0x78, 0x37, 0x7a, 0x7c, 0xa2, 0x13, 0x8c, 0xdb, 0x0d, 0x0a, 0xf9,
+	0x14, 0xe0, 0x7c, 0x69, 0xd1, 0x8c, 0x4b, 0x25, 0xc3, 0x06, 0xea, 0xac, 0xe5, 0x91, 0xef, 0x95,
+	0x44, 0xf2, 0x19, 0x64, 0xc1, 0x6c, 0x95, 0xe5, 0x53, 0xdf, 0x45, 0x9d, 0x05, 0x8f, 0x33, 0x87,
+	0xf4, 0x4e, 0x61, 0xef, 0xad, 0x72, 0xc8, 0x7d, 0x68, 0xc7, 0x83, 0x9d, 0x22, 0x37, 0xeb, 0x6c,
+	0x59, 0xc0, 0x7e, 0x70, 0x90, 0x0b, 0x1a, 0x29, 0xee, 0x10, 0xe3, 0xbf, 0x07, 0x02, 0xf4, 0x4c,
+	0x69, 0x3b, 0xfc, 0x11, 0xb2, 0x13, 0x69, 0x51, 0xf3, 0xc2, 0xba, 0x33, 0x38, 0x81, 0xe6, 0x3a,
+	0x07, 0xf9, 0x64, 0xfb, 0x20, 0xfc, 0xf9, 0x75, 0xee, 0x6d, 0x37, 0x86, 0xf5, 0xf5, 0xd3, 0x87,
+	0xe9, 0x13, 0x7e, 0x75, 0x9d, 0x27, 0xaf, 0xae, 0xf3, 0xe4, 0xf5, 0x75, 0x9e, 0xfe, 0xba, 0xca,
+	0xd3, 0x3f, 0x56, 0x79, 0xfa, 0xd7, 0x2a, 0x4f, 0xaf, 0x56, 0x79, 0xfa, 0xcf, 0x2a, 0x4f, 0xff,
+	0x5d, 0xe5, 0xc9, 0xeb, 0x55, 0x9e, 0xfe, 0x76, 0x93, 0x27, 0x57, 0x37, 0x79, 0xf2, 0xea, 0x26,
+	0x4f, 0x7e, 0x7a, 0x30, 0x11, 0xf6, 0x62, 0x7e, 0x3e, 0x28, 0x54, 0x75, 0x14, 0x32, 0xac, 0x3f,
+	0x28, 0x27, 0x42, 0xe2, 0x51, 0x7c, 0x9b, 0x47, 0x15, 0x2f, 0xce, 0x77, 0xfc, 0xdf, 0xf7, 0xab,
+	0xff, 0x06, 0x00, 0x86, 0x41, 0x16, 0x8e, 0xa6, 0x05, 0x00, 0x00,
 }
 
 func (this *TerminalSize) Equal(that interface{}) bool {
@@ -560,6 +716,9 @@ func (this *TerminalStart) Equal(that interface{}) bool {
 		return false
 	}
 	if this.NestedSessionClientId != that1.NestedSessionClientId {
+		return false
+	}
+	if this.ReportProgress != that1.ReportProgress {
 		return false
 	}
 	return true
@@ -792,6 +951,111 @@ func (this *TerminalResponse_Exit) Equal(that interface{}) bool {
 	}
 	return true
 }
+func (this *TerminalResponse_Progress) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*TerminalResponse_Progress)
+	if !ok {
+		that2, ok := that.(TerminalResponse_Progress)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Progress.Equal(that1.Progress) {
+		return false
+	}
+	return true
+}
+func (this *TerminalResponse_Ready) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*TerminalResponse_Ready)
+	if !ok {
+		that2, ok := that.(TerminalResponse_Ready)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if !this.Ready.Equal(that1.Ready) {
+		return false
+	}
+	return true
+}
+func (this *TerminalProgress) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*TerminalProgress)
+	if !ok {
+		that2, ok := that.(TerminalProgress)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Stage != that1.Stage {
+		return false
+	}
+	if this.BytesDone != that1.BytesDone {
+		return false
+	}
+	if this.BytesTotal != that1.BytesTotal {
+		return false
+	}
+	return true
+}
+func (this *TerminalReady) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*TerminalReady)
+	if !ok {
+		that2, ok := that.(TerminalReady)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.NestedLease != that1.NestedLease {
+		return false
+	}
+	if this.NestedPort != that1.NestedPort {
+		return false
+	}
+	return true
+}
 func (this *TerminalSize) GoString() string {
 	if this == nil {
 		return "nil"
@@ -807,7 +1071,7 @@ func (this *TerminalStart) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 15)
+	s := make([]string, 0, 16)
 	s = append(s, "&mac.TerminalStart{")
 	s = append(s, "Environment: "+fmt.Sprintf("%#v", this.Environment)+",\n")
 	s = append(s, "State: "+fmt.Sprintf("%#v", this.State)+",\n")
@@ -836,6 +1100,7 @@ func (this *TerminalStart) GoString() string {
 	s = append(s, "WorkspaceRoot: "+fmt.Sprintf("%#v", this.WorkspaceRoot)+",\n")
 	s = append(s, "NestedSessionToken: "+fmt.Sprintf("%#v", this.NestedSessionToken)+",\n")
 	s = append(s, "NestedSessionClientId: "+fmt.Sprintf("%#v", this.NestedSessionClientId)+",\n")
+	s = append(s, "ReportProgress: "+fmt.Sprintf("%#v", this.ReportProgress)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -895,7 +1160,7 @@ func (this *TerminalResponse) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 6)
+	s := make([]string, 0, 8)
 	s = append(s, "&mac.TerminalResponse{")
 	if this.Message != nil {
 		s = append(s, "Message: "+fmt.Sprintf("%#v", this.Message)+",\n")
@@ -918,6 +1183,45 @@ func (this *TerminalResponse_Exit) GoString() string {
 	s := strings.Join([]string{`&mac.TerminalResponse_Exit{` +
 		`Exit:` + fmt.Sprintf("%#v", this.Exit) + `}`}, ", ")
 	return s
+}
+func (this *TerminalResponse_Progress) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&mac.TerminalResponse_Progress{` +
+		`Progress:` + fmt.Sprintf("%#v", this.Progress) + `}`}, ", ")
+	return s
+}
+func (this *TerminalResponse_Ready) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&mac.TerminalResponse_Ready{` +
+		`Ready:` + fmt.Sprintf("%#v", this.Ready) + `}`}, ", ")
+	return s
+}
+func (this *TerminalProgress) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 7)
+	s = append(s, "&mac.TerminalProgress{")
+	s = append(s, "Stage: "+fmt.Sprintf("%#v", this.Stage)+",\n")
+	s = append(s, "BytesDone: "+fmt.Sprintf("%#v", this.BytesDone)+",\n")
+	s = append(s, "BytesTotal: "+fmt.Sprintf("%#v", this.BytesTotal)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *TerminalReady) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 6)
+	s = append(s, "&mac.TerminalReady{")
+	s = append(s, "NestedLease: "+fmt.Sprintf("%#v", this.NestedLease)+",\n")
+	s = append(s, "NestedPort: "+fmt.Sprintf("%#v", this.NestedPort)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
 }
 func valueToGoStringTerminal(v interface{}, typ string) string {
 	rv := reflect.ValueOf(v)
@@ -1097,6 +1401,16 @@ func (m *TerminalStart) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.ReportProgress {
+		i--
+		if m.ReportProgress {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x60
+	}
 	if len(m.NestedSessionClientId) > 0 {
 		i -= len(m.NestedSessionClientId)
 		copy(dAtA[i:], m.NestedSessionClientId)
@@ -1386,6 +1700,123 @@ func (m *TerminalResponse_Exit) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	dAtA[i] = 0x10
 	return len(dAtA) - i, nil
 }
+func (m *TerminalResponse_Progress) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *TerminalResponse_Progress) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Progress != nil {
+		{
+			size, err := m.Progress.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintTerminal(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x1a
+	}
+	return len(dAtA) - i, nil
+}
+func (m *TerminalResponse_Ready) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *TerminalResponse_Ready) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	if m.Ready != nil {
+		{
+			size, err := m.Ready.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintTerminal(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
+	return len(dAtA) - i, nil
+}
+func (m *TerminalProgress) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *TerminalProgress) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *TerminalProgress) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.BytesTotal != 0 {
+		i = encodeVarintTerminal(dAtA, i, uint64(m.BytesTotal))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.BytesDone != 0 {
+		i = encodeVarintTerminal(dAtA, i, uint64(m.BytesDone))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Stage) > 0 {
+		i -= len(m.Stage)
+		copy(dAtA[i:], m.Stage)
+		i = encodeVarintTerminal(dAtA, i, uint64(len(m.Stage)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *TerminalReady) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *TerminalReady) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *TerminalReady) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.NestedPort != 0 {
+		i = encodeVarintTerminal(dAtA, i, uint64(m.NestedPort))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.NestedLease) > 0 {
+		i -= len(m.NestedLease)
+		copy(dAtA[i:], m.NestedLease)
+		i = encodeVarintTerminal(dAtA, i, uint64(len(m.NestedLease)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintTerminal(dAtA []byte, offset int, v uint64) int {
 	offset -= sovTerminal(v)
 	base := offset
@@ -1469,6 +1900,9 @@ func (m *TerminalStart) Size() (n int) {
 	l = len(m.NestedSessionClientId)
 	if l > 0 {
 		n += 1 + l + sovTerminal(uint64(l))
+	}
+	if m.ReportProgress {
+		n += 2
 	}
 	return n
 }
@@ -1575,6 +2009,64 @@ func (m *TerminalResponse_Exit) Size() (n int) {
 	n += 1 + sovTerminal(uint64(m.Exit))
 	return n
 }
+func (m *TerminalResponse_Progress) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Progress != nil {
+		l = m.Progress.Size()
+		n += 1 + l + sovTerminal(uint64(l))
+	}
+	return n
+}
+func (m *TerminalResponse_Ready) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.Ready != nil {
+		l = m.Ready.Size()
+		n += 1 + l + sovTerminal(uint64(l))
+	}
+	return n
+}
+func (m *TerminalProgress) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Stage)
+	if l > 0 {
+		n += 1 + l + sovTerminal(uint64(l))
+	}
+	if m.BytesDone != 0 {
+		n += 1 + sovTerminal(uint64(m.BytesDone))
+	}
+	if m.BytesTotal != 0 {
+		n += 1 + sovTerminal(uint64(m.BytesTotal))
+	}
+	return n
+}
+
+func (m *TerminalReady) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.NestedLease)
+	if l > 0 {
+		n += 1 + l + sovTerminal(uint64(l))
+	}
+	if m.NestedPort != 0 {
+		n += 1 + sovTerminal(uint64(m.NestedPort))
+	}
+	return n
+}
 
 func sovTerminal(x uint64) (n int) {
 	return (math_bits.Len64(x|1) + 6) / 7
@@ -1624,6 +2116,7 @@ func (this *TerminalStart) String() string {
 		`WorkspaceRoot:` + fmt.Sprintf("%v", this.WorkspaceRoot) + `,`,
 		`NestedSessionToken:` + fmt.Sprintf("%v", this.NestedSessionToken) + `,`,
 		`NestedSessionClientId:` + fmt.Sprintf("%v", this.NestedSessionClientId) + `,`,
+		`ReportProgress:` + fmt.Sprintf("%v", this.ReportProgress) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -1714,6 +2207,49 @@ func (this *TerminalResponse_Exit) String() string {
 	}
 	s := strings.Join([]string{`&TerminalResponse_Exit{`,
 		`Exit:` + fmt.Sprintf("%v", this.Exit) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *TerminalResponse_Progress) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&TerminalResponse_Progress{`,
+		`Progress:` + strings.Replace(fmt.Sprintf("%v", this.Progress), "TerminalProgress", "TerminalProgress", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *TerminalResponse_Ready) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&TerminalResponse_Ready{`,
+		`Ready:` + strings.Replace(fmt.Sprintf("%v", this.Ready), "TerminalReady", "TerminalReady", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *TerminalProgress) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&TerminalProgress{`,
+		`Stage:` + fmt.Sprintf("%v", this.Stage) + `,`,
+		`BytesDone:` + fmt.Sprintf("%v", this.BytesDone) + `,`,
+		`BytesTotal:` + fmt.Sprintf("%v", this.BytesTotal) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *TerminalReady) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&TerminalReady{`,
+		`NestedLease:` + fmt.Sprintf("%v", this.NestedLease) + `,`,
+		`NestedPort:` + fmt.Sprintf("%v", this.NestedPort) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -2296,6 +2832,26 @@ func (m *TerminalStart) Unmarshal(dAtA []byte) error {
 			}
 			m.NestedSessionClientId = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 12:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ReportProgress", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ReportProgress = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := skipTerminal(dAtA[iNdEx:])
@@ -2606,6 +3162,297 @@ func (m *TerminalResponse) Unmarshal(dAtA []byte) error {
 				}
 			}
 			m.Message = &TerminalResponse_Exit{v}
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Progress", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &TerminalProgress{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Message = &TerminalResponse_Progress{v}
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Ready", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			v := &TerminalReady{}
+			if err := v.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			m.Message = &TerminalResponse_Ready{v}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipTerminal(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *TerminalProgress) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowTerminal
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: TerminalProgress: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: TerminalProgress: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Stage", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Stage = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BytesDone", wireType)
+			}
+			m.BytesDone = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.BytesDone |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BytesTotal", wireType)
+			}
+			m.BytesTotal = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.BytesTotal |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipTerminal(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *TerminalReady) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowTerminal
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: TerminalReady: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: TerminalReady: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NestedLease", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTerminal
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.NestedLease = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NestedPort", wireType)
+			}
+			m.NestedPort = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTerminal
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.NestedPort |= uint32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipTerminal(dAtA[iNdEx:])

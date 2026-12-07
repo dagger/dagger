@@ -46,6 +46,11 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, release()) }()
+	if g.config.usesScopedCuaRoot() {
+		if err := g.runPrivateSetup(ctx, configureScreenSharing); err != nil {
+			return fmt.Errorf("enable Screen Sharing in the Mac VM: %w", err)
+		}
+	}
 	if req.WorkspaceRoot != "" {
 		defer func() { rerr = errors.Join(rerr, g.cleanupInteractiveWorkspace(ctx, req.WorkspaceRoot)) }()
 		archive := &terminalArchive{ctx: ctx, recv: func() (*TerminalRequest, error) {
@@ -99,6 +104,23 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 	}
 	return waitForRelease(ctx, stream.Recv)
 }
+
+const configureScreenSharing = `
+set -eu
+/usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool false
+/usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement ScreenSharingReqPermEnabled -bool false
+/bin/rm -f /Library/Preferences/com.apple.VNCSettings.txt
+sharing_group=com.apple.access_screensharing
+if /usr/sbin/dseditgroup -o read "$sharing_group" >/dev/null 2>&1; then
+  /usr/sbin/dseditgroup -o delete -q "$sharing_group"
+fi
+/usr/sbin/dseditgroup -o create "$sharing_group"
+/usr/sbin/dseditgroup -o edit -a ` + cuaGuestUser + ` -t user "$sharing_group"
+/bin/launchctl enable system/com.apple.screensharing
+if ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+  /bin/launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist
+fi
+`
 
 func (p *Provider) desktopPort(m machine) (uint16, error) {
 	if m.DesktopPort != 0 {

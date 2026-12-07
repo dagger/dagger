@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	cuaPreparationRevision = "dagger-mac-cua-v2"
+	cuaPreparationRevision = "dagger-mac-cua-v3"
 	cuaStateDirectory      = "mac-cua-v1"
 	cuaGuestPrefix         = "dagger-"
 	cuaCleanupTimeout      = 45 * time.Second
@@ -143,6 +143,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	if err != nil {
 		return nil, err
 	}
+	terminalProvisioningStage(ctx, "Starting the Mac VM runtime")
 	api, err := host.Connect(ctx)
 	if err != nil {
 		return nil, err
@@ -178,6 +179,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	}
 	a.createInProgress = true
 	started := time.Now()
+	terminalProvisioningStage(ctx, "Starting the Mac VM. The first start can download a large macOS image.")
 	_, err = api.CreateSandbox(ctx, a.name, m.Image, nil, m.CPUs, m.MemoryMiB)
 	if err != nil {
 		return nil, errors.Join(c.bootFailure(dir, a.name, started, err), a.dispose(ctx), base.Close())
@@ -190,6 +192,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	if err := verifyCuaDigest(dir, a.name, m.Image); err != nil {
 		return nil, err
 	}
+	terminalProvisioningStage(ctx, "Connecting to the Mac VM")
 	if err := g.prepareCuaGuest(ctx, host); err != nil {
 		return nil, err
 	}

@@ -86,6 +86,19 @@ revision="test"
 	_, err = connect.Recv()
 	require.ErrorContains(t, err, "unknown or released Mac lease")
 	require.False(t, errors.Is(err, io.EOF))
+
+	terminal, err := NewInteractiveClient(client).Terminal(ctx)
+	require.NoError(t, err)
+	require.NoError(t, terminal.Send(&TerminalRequest{Message: &TerminalRequest_Start{Start: &TerminalStart{
+		Environment: result.Id, Args: []string{"/bin/zsh"}, InitialSize: &TerminalSize{Rows: 24, Cols: 80},
+	}}}))
+	headers, err := terminal.Header()
+	require.NoError(t, err)
+	require.Empty(t, headers.Get(NestedSessionLeaseHeader))
+	require.Empty(t, headers.Get(NestedSessionPortHeader))
+	_, err = terminal.Recv()
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.ErrorContains(t, err, "set allowTerminal in the Mac configuration")
 }
 
 func TestRemoteVMHostHeadersAndTarget(t *testing.T) {

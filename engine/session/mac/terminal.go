@@ -58,6 +58,20 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	if !m.AllowTerminal {
 		return status.Error(codes.PermissionDenied, "set allowTerminal in the Mac configuration to permit a native shell")
 	}
+	var ready *TerminalReady
+	if req.ReportProgress {
+		if err := send(ctx, func() error { return stream.SendHeader(metadata.Pairs(TerminalProgressHeader, "1")) }); err != nil {
+			return err
+		}
+		ready = &TerminalReady{}
+		progressCtx := ctx
+		ctx = withTerminalProgress(ctx, func(progress *TerminalProgress) {
+			_ = send(progressCtx, func() error {
+				return stream.Send(&TerminalResponse{Message: &TerminalResponse_Progress{Progress: progress}})
+			})
+		})
+		terminalProvisioningStage(ctx, "Allocating a Mac VM")
+	}
 	ctx, g, release, err := p.acquireInteractiveGuest(ctx, req.Environment, req.State, req.Replay, req.Affinity, req.WorkspaceRoot != "")
 	if err != nil {
 		return err
@@ -65,6 +79,7 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	defer func() { rerr = errors.Join(rerr, release()) }()
 
 	if req.Workdir != "" {
+		terminalProvisioningStage(ctx, "Staging the Mac workspace")
 		archive := &terminalArchive{ctx: ctx, recv: stream.Recv}
 		if req.WorkspaceRoot != "" {
 			defer func() { rerr = errors.Join(rerr, g.cleanupInteractiveWorkspace(ctx, req.WorkspaceRoot)) }()
@@ -92,10 +107,17 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 			delete(p.connections, g.id)
 			p.mu.Unlock()
 		}()
-		if err := stream.SendHeader(metadata.Pairs(
+		if ready != nil {
+			ready.NestedLease, ready.NestedPort = g.id, relay.nestedPort
+		} else if err := stream.SendHeader(metadata.Pairs(
 			NestedSessionLeaseHeader, g.id,
 			NestedSessionPortHeader, strconv.FormatUint(uint64(relay.nestedPort), 10),
 		)); err != nil {
+			return err
+		}
+	}
+	if ready != nil {
+		if err := send(ctx, func() error { return stream.Send(&TerminalResponse{Message: &TerminalResponse_Ready{Ready: ready}}) }); err != nil {
 			return err
 		}
 	}

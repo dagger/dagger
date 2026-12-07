@@ -12,8 +12,10 @@ import (
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -39,6 +41,60 @@ func TestApplyServiceEndpoints(t *testing.T) {
 		action := Action{ServiceEndpoints: map[string]ServiceEndpoint{"ENDPOINT": endpoint}}
 		require.Error(t, action.applyServiceEndpoints(bindings))
 		require.Empty(t, action.Env)
+	}
+}
+
+type terminalHandshakeTestServer struct {
+	mac.UnimplementedInteractiveServer
+	legacy      bool
+	flushHeader bool
+}
+
+func (s terminalHandshakeTestServer) Terminal(stream mac.Interactive_TerminalServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if s.flushHeader {
+		if err := stream.SendHeader(metadata.MD{}); err != nil {
+			return err
+		}
+	}
+	if s.legacy {
+		return stream.Send(&mac.TerminalResponse{Message: &mac.TerminalResponse_Output{Output: []byte("prompt")}})
+	}
+	return status.Error(codes.Unavailable, "Mac VM did not become ready")
+}
+
+func TestNestedMacTerminalHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		legacy      bool
+		flushHeader bool
+		want        string
+		code        codes.Code
+	}{
+		{name: "startup failure", want: "Mac VM did not become ready", code: codes.Unavailable},
+		{name: "startup failure after transport headers", flushHeader: true, want: "Mac VM did not become ready", code: codes.Unavailable},
+		{name: "legacy provider", legacy: true, want: "did not offer a nested terminal session", code: codes.Unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, timeout := context.WithTimeout(t.Context(), 3*time.Second)
+			defer timeout()
+			listener := bufconn.Listen(1 << 20)
+			server := grpc.NewServer()
+			mac.RegisterInteractiveServer(server, terminalHandshakeTestServer{legacy: tc.legacy, flushHeader: tc.flushHeader})
+			go func() { _ = server.Serve(listener) }()
+			defer server.Stop()
+			conn, err := grpc.NewClient("passthrough:///mac", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+			require.NoError(t, err)
+			defer conn.Close()
+			terminal, err := mac.NewInteractiveClient(conn).Terminal(ctx)
+			require.NoError(t, err)
+			require.NoError(t, terminal.Send(&mac.TerminalRequest{Message: &mac.TerminalRequest_Start{Start: &mac.TerminalStart{}}}))
+			_, err = StartNestedTerminalRelay(ctx, nil, mac.NewMachinesClient(conn), terminal)
+			require.ErrorContains(t, err, tc.want)
+			require.Equal(t, tc.code, status.Code(err))
+		})
 	}
 }
 

@@ -34,21 +34,27 @@ func (g *guest) configureActionRoot(ctx context.Context, root bool) error {
 	if !root {
 		return nil
 	}
-	password, err := g.scopedCuaPassword()
-	if err != nil {
-		return err
-	}
 	// The account stays in the admin group, with a random VM password.
 	// Authenticate as that account only over the provider's pinned SSH
 	// connection. Action processes never receive that password.
 	script := "set -eu\numask 077\nprintf '%s\\n' " +
 		quote(cuaGuestUser+" ALL=(ALL) NOPASSWD: ALL") + " > " + quote(scopedRootRule) +
 		"\n/bin/chmod 0440 " + quote(scopedRootRule) + "\n/usr/sbin/visudo -c >/dev/null"
-	cmd := argv([]string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script})
-	if _, err := g.runOnLease(ctx, cmd, strings.NewReader(password)); err != nil {
+	if err := g.runPrivateSetup(ctx, script); err != nil {
 		return fmt.Errorf("enable root for the private Mac action: %w", err)
 	}
 	return nil
+}
+
+// runPrivateSetup authenticates provider setup on a private VM over its pinned SSH connection.
+func (g *guest) runPrivateSetup(ctx context.Context, script string) error {
+	password, err := g.scopedCuaPassword()
+	if err != nil {
+		return err
+	}
+	cmd := []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--", "/bin/sh", "-c", script}
+	_, err = g.runOnLease(ctx, argv(cmd), strings.NewReader(password))
+	return err
 }
 
 func (g *guest) revokeActionRoot(ctx context.Context) error {
