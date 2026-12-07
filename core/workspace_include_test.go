@@ -637,3 +637,30 @@ tier = "gold"
 	require.EqualValues(t, 3, effective.Modules["api"].Settings["replicas"])
 	require.Equal(t, "gold", effective.Env["prod"].Modules["web"].Settings["tier"])
 }
+
+func TestAddressIncludedModulesGraftsFunctionSettings(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := workspace.ParseConfig([]byte(`[modules.api]
+source = "../../outside"
+
+[modules.api.functions.build.settings]
+platform = "linux/arm64"
+race = true
+
+[modules.api.objects.Go.functions.test.settings]
+short = true
+
+[env.ci.modules.api]
+source = "modules/api"
+
+[env.ci.modules.api.functions.build.settings]
+race = false
+`))
+	require.NoError(t, err)
+
+	addressIncludedModules(testGitAddresser(), cfg, nil)
+	overlay := cfg.Env["ci"].Modules["api"]
+	require.Equal(t, map[string]any{"platform": "linux/arm64", "race": false}, overlay.Functions["build"].Settings)
+	require.Equal(t, true, overlay.Objects["Go"].Functions["test"].Settings["short"])
+}

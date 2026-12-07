@@ -66,6 +66,18 @@
         },
         "settings": {
           "type": "object"
+        },
+        "functions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FunctionEntry"
+          },
+          "type": "object"
+        },
+        "objects": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ObjectEntry"
+          },
+          "type": "object"
         }
       },
       "additionalProperties": false,
@@ -84,6 +96,17 @@
       "additionalProperties": false,
       "type": "object",
       "description": "EnvOverlay is a named workspace environment overlay."
+    },
+    "FunctionEntry": {
+      "properties": {
+        "settings": {
+          "type": "object",
+          "description": "Settings are the defaults of the function's arguments, as [modules.\u003cname\u003e.settings] are those of the constructor's."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "FunctionEntry configures one function of a module."
     },
     "IncludeEntry": {
       "properties": {
@@ -108,6 +131,20 @@
         },
         "settings": {
           "type": "object"
+        },
+        "functions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FunctionEntry"
+          },
+          "type": "object",
+          "description": "Functions sets argument defaults of the main object's functions."
+        },
+        "objects": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ObjectEntry"
+          },
+          "type": "object",
+          "description": "Objects sets argument defaults of the functions of the module's other objects."
         },
         "main": {
           "type": "boolean"
@@ -146,6 +183,19 @@
       "additionalProperties": false,
       "type": "object",
       "description": "ModuleSkip carries the per-action skip patterns for a module entry."
+    },
+    "ObjectEntry": {
+      "properties": {
+        "functions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FunctionEntry"
+          },
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "ObjectEntry configures the functions of one object of a module, however the object is reached."
     },
     "PortMapping": {
       "properties": {

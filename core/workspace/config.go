@@ -2,9 +2,11 @@ package workspace
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -127,7 +129,11 @@ type ModuleEntry struct {
 	Source   string         `json:"source,omitempty" toml:"source"`
 	Pin      string         `json:"pin,omitempty" toml:"pin,omitempty"`
 	Settings map[string]any `json:"settings,omitempty" toml:"settings,omitempty"`
-	Main     bool           `json:"main,omitempty" toml:"main,omitempty"`
+	// Functions sets argument defaults of the main object's functions.
+	Functions map[string]FunctionEntry `json:"functions,omitempty" toml:"functions,omitempty"`
+	// Objects sets argument defaults of the functions of the module's other objects.
+	Objects map[string]ObjectEntry `json:"objects,omitempty" toml:"objects,omitempty"`
+	Main    bool                   `json:"main,omitempty" toml:"main,omitempty"`
 	// Entrypoint is the deprecated name for Main.
 	//
 	// Deprecated: use Main. This field will be removed after the compatibility
@@ -137,6 +143,115 @@ type ModuleEntry struct {
 	Up                ModuleSkip `json:"up,omitempty" toml:"up,omitempty"`
 	Generate          ModuleSkip `json:"generate,omitempty" toml:"generate,omitempty"`
 	Check             ModuleSkip `json:"check,omitempty" toml:"check,omitempty"`
+}
+
+// FunctionEntry configures one function of a module.
+type FunctionEntry struct {
+	// Settings are the defaults of the function's arguments, as
+	// [modules.<name>.settings] are those of the constructor's.
+	Settings map[string]any `json:"settings,omitempty" toml:"settings,omitempty"`
+}
+
+// ObjectEntry configures the functions of one object of a module, however
+// the object is reached.
+type ObjectEntry struct {
+	Functions map[string]FunctionEntry `json:"functions,omitempty" toml:"functions,omitempty"`
+}
+
+// FunctionSettings returns the entry's function settings by object name, with
+// the main object's under "".
+func (entry ModuleEntry) FunctionSettings() map[string]ObjectEntry {
+	if len(entry.Functions) == 0 {
+		return entry.Objects
+	}
+	objects := map[string]ObjectEntry{"": {Functions: entry.Functions}}
+	maps.Copy(objects, entry.Objects)
+	return objects
+}
+
+// SettingConfigPath returns the config path of a module setting named the
+// way `dagger settings` names it: <arg> for a constructor argument,
+// <function>.<arg> for an argument of a main object function, and
+// <Object>.<function>.<arg> for one of another object's function.
+func SettingConfigPath(moduleName, setting string) []string {
+	parts := strings.Split(setting, ".")
+	switch len(parts) {
+	case 2:
+		return []string{"modules", moduleName, "functions", parts[0], "settings", parts[1]}
+	case 3:
+		return []string{"modules", moduleName, "objects", parts[0], "functions", parts[1], "settings", parts[2]}
+	}
+	return []string{"modules", moduleName, "settings", setting}
+}
+
+// ModuleSettingName is the inverse of SettingConfigPath.
+func ModuleSettingName(parts []string) (moduleName, setting string, ok bool) {
+	if len(parts) == 4 && parts[0] == "modules" && parts[2] == "settings" {
+		return parts[1], parts[3], true
+	}
+	object, function, arg, ok := FunctionSettingKey(parts)
+	if !ok {
+		return "", "", false
+	}
+	return parts[1], strings.TrimPrefix(object+"."+function+"."+arg, "."), true
+}
+
+// FunctionSettingKey parses the config path of a function setting. The main
+// object's functions have the object "".
+func FunctionSettingKey(parts []string) (object, function, arg string, ok bool) {
+	switch {
+	case len(parts) == 6 && parts[0] == "modules" && parts[2] == "functions" && parts[4] == "settings":
+		return "", parts[3], parts[5], true
+	case len(parts) == 8 && parts[0] == "modules" && parts[2] == "objects" && parts[4] == "functions" && parts[6] == "settings":
+		return parts[3], parts[5], parts[7], true
+	}
+	return "", "", "", false
+}
+
+// mergeFunctionEntries returns a copy: callers merge into configs they share.
+// Names that differ only in case merge into the first, in sorted order, since
+// lookups ignore case.
+func mergeFunctionEntries(base, over map[string]FunctionEntry) map[string]FunctionEntry {
+	if len(base)+len(over) == 0 {
+		return nil
+	}
+	merged := make(map[string]FunctionEntry, len(base)+len(over))
+	for _, layer := range []map[string]FunctionEntry{base, over} {
+		for _, name := range slices.Sorted(maps.Keys(layer)) {
+			key := name
+			for existing := range merged {
+				if strings.EqualFold(existing, name) {
+					key = existing
+				}
+			}
+			settings := merged[key].Settings
+			if settings == nil {
+				settings = map[string]any{}
+			}
+			maps.Copy(settings, layer[name].Settings)
+			merged[key] = FunctionEntry{Settings: settings}
+		}
+	}
+	return merged
+}
+
+func mergeObjectEntries(base, over map[string]ObjectEntry) map[string]ObjectEntry {
+	if len(base)+len(over) == 0 {
+		return nil
+	}
+	merged := make(map[string]ObjectEntry, len(base)+len(over))
+	for _, layer := range []map[string]ObjectEntry{base, over} {
+		for _, name := range slices.Sorted(maps.Keys(layer)) {
+			key := name
+			for existing := range merged {
+				if strings.EqualFold(existing, name) {
+					key = existing
+				}
+			}
+			merged[key] = ObjectEntry{Functions: mergeFunctionEntries(merged[key].Functions, layer[name].Functions)}
+		}
+	}
+	return merged
 }
 
 // SDKEntry registers an installed module as a named SDK in this workspace.
@@ -180,8 +295,10 @@ type EnvModuleOverlay struct {
 	// [modules.<name>.source]: a workspace-relative path or a canonical ref.
 	Source string `json:"source,omitempty" toml:"source,omitempty"`
 	// Pin is the resolved version for Source, mirroring [modules.<name>.pin].
-	Pin      string         `json:"pin,omitempty" toml:"pin,omitempty"`
-	Settings map[string]any `json:"settings,omitempty" toml:"settings,omitempty"`
+	Pin       string                   `json:"pin,omitempty" toml:"pin,omitempty"`
+	Settings  map[string]any           `json:"settings,omitempty" toml:"settings,omitempty"`
+	Functions map[string]FunctionEntry `json:"functions,omitempty" toml:"functions,omitempty"`
+	Objects   map[string]ObjectEntry   `json:"objects,omitempty" toml:"objects,omitempty"`
 }
 
 // ResolveModuleEntrySource converts a workspace-config module source into the
@@ -429,6 +546,8 @@ func applyModuleOverlays(applied *Config, overlays map[string]EnvModuleOverlay, 
 		for key, value := range overlay.Settings {
 			entry.Settings[key] = value
 		}
+		entry.Functions = mergeFunctionEntries(entry.Functions, overlay.Functions)
+		entry.Objects = mergeObjectEntries(entry.Objects, overlay.Objects)
 		applied.Modules[moduleName] = entry
 	}
 	return nil
@@ -610,9 +729,11 @@ func cloneConfig(cfg *Config) *Config {
 				clonedEnv.Modules = make(map[string]EnvModuleOverlay, len(env.Modules))
 				for moduleName, overlay := range env.Modules {
 					clonedEnv.Modules[moduleName] = EnvModuleOverlay{
-						Source:   overlay.Source,
-						Pin:      overlay.Pin,
-						Settings: cloneConfigMap(overlay.Settings),
+						Source:    overlay.Source,
+						Pin:       overlay.Pin,
+						Settings:  cloneConfigMap(overlay.Settings),
+						Functions: mergeFunctionEntries(nil, overlay.Functions),
+						Objects:   mergeObjectEntries(nil, overlay.Objects),
 					}
 				}
 			}
@@ -638,6 +759,8 @@ func cloneModuleEntry(entry ModuleEntry) ModuleEntry {
 		Source:            entry.Source,
 		Pin:               entry.Pin,
 		Settings:          cloneConfigMap(entry.Settings),
+		Functions:         mergeFunctionEntries(nil, entry.Functions),
+		Objects:           mergeObjectEntries(nil, entry.Objects),
 		Main:              entry.Main,
 		Entrypoint:        entrypoint,
 		LegacyDefaultPath: entry.LegacyDefaultPath,
@@ -727,9 +850,19 @@ func writeModuleEntries(b *strings.Builder, modules map[string]ModuleEntry) bool
 			fmt.Fprintf(b, "check.skip = %s\n", formatConfigValue(entry.Check.Skip))
 		}
 		writeConfigTable(b, modulePath+".settings", entry.Settings, true)
+		writeFunctionTables(b, modulePath, entry.Functions, entry.Objects)
 	}
 
 	return true
+}
+
+func writeFunctionTables(b *strings.Builder, modulePath string, functions map[string]FunctionEntry, objects map[string]ObjectEntry) {
+	for _, name := range slices.Sorted(maps.Keys(functions)) {
+		writeConfigTable(b, modulePath+".functions."+formatConfigPathSegment(name)+".settings", functions[name].Settings, true)
+	}
+	for _, name := range slices.Sorted(maps.Keys(objects)) {
+		writeFunctionTables(b, modulePath+".objects."+formatConfigPathSegment(name), objects[name].Functions, nil)
+	}
 }
 
 func writeSDKEntries(b *strings.Builder, sdks map[string]SDKEntry) bool {
@@ -837,6 +970,7 @@ func writeEnvEntries(b *strings.Builder, envs map[string]EnvOverlay) bool {
 			} else {
 				writeConfigTable(b, modulePath+".settings", overlay.Settings, false)
 			}
+			writeFunctionTables(b, modulePath, overlay.Functions, overlay.Objects)
 		}
 	}
 
@@ -1513,6 +1647,12 @@ func setConfigValue(cfg *Config, parts []string, value any) error { //nolint:goc
 				entry.Settings = map[string]any{}
 			}
 			entry.Settings[parts[3]] = value
+		case "functions", "objects":
+			object, function, arg, ok := FunctionSettingKey(parts)
+			if !ok {
+				return fmt.Errorf("invalid key %q; expected modules.%s.functions.<function>.settings.<arg> or modules.%s.objects.<object>.functions.<function>.settings.<arg>", strings.Join(parts, "."), moduleName, moduleName)
+			}
+			entry.Functions, entry.Objects = SetFunctionSetting(entry.Functions, entry.Objects, object, function, arg, value)
 		case "up", "generate", "check":
 			if len(parts) != 4 || parts[3] != "skip" {
 				return fmt.Errorf("invalid key %q; expected modules.%s.%s.skip", strings.Join(parts, "."), moduleName, parts[2])
@@ -1571,6 +1711,12 @@ func setConfigValue(cfg *Config, parts []string, value any) error { //nolint:goc
 				module.Settings = map[string]any{}
 			}
 			module.Settings[parts[5]] = value
+		case parts[4] == "functions" || parts[4] == "objects":
+			object, function, arg, ok := FunctionSettingKey(parts[2:])
+			if !ok {
+				return fmt.Errorf("unknown config key %q", strings.Join(parts, "."))
+			}
+			module.Functions, module.Objects = SetFunctionSetting(module.Functions, module.Objects, object, function, arg, value)
 		default:
 			return fmt.Errorf("unknown config key %q", strings.Join(parts, "."))
 		}
@@ -1603,6 +1749,16 @@ func setConfigValue(cfg *Config, parts []string, value any) error { //nolint:goc
 	default:
 		return fmt.Errorf("unknown config key %q", strings.Join(parts, "."))
 	}
+}
+
+// SetFunctionSetting returns functions and objects with a setting added. The
+// object "" is the main object.
+func SetFunctionSetting(functions map[string]FunctionEntry, objects map[string]ObjectEntry, object, function, arg string, value any) (map[string]FunctionEntry, map[string]ObjectEntry) {
+	over := map[string]FunctionEntry{function: {Settings: map[string]any{arg: value}}}
+	if object != "" {
+		return functions, mergeObjectEntries(objects, map[string]ObjectEntry{object: {Functions: over}})
+	}
+	return mergeFunctionEntries(functions, over), objects
 }
 
 func validateKeyAgainstType(parts []string, t reflect.Type, fullKey, op string) error {

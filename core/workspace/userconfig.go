@@ -138,9 +138,11 @@ func mergeEnvOverlay(base, over EnvOverlay) EnvOverlay {
 	}
 	for name, overlay := range base.Modules {
 		merged.Modules[name] = EnvModuleOverlay{
-			Source:   overlay.Source,
-			Pin:      overlay.Pin,
-			Settings: cloneConfigMap(overlay.Settings),
+			Source:    overlay.Source,
+			Pin:       overlay.Pin,
+			Settings:  cloneConfigMap(overlay.Settings),
+			Functions: mergeFunctionEntries(nil, overlay.Functions),
+			Objects:   mergeObjectEntries(nil, overlay.Objects),
 		}
 	}
 	for name, overlay := range over.Modules {
@@ -159,6 +161,8 @@ func mergeEnvOverlay(base, over EnvOverlay) EnvOverlay {
 				entry.Settings[key] = value
 			}
 		}
+		entry.Functions = mergeFunctionEntries(entry.Functions, overlay.Functions)
+		entry.Objects = mergeObjectEntries(entry.Objects, overlay.Objects)
 		merged.Modules[name] = entry
 	}
 	return merged
@@ -267,8 +271,8 @@ func userOverlayKeyParts(key string) ([]string, error) {
 		}
 		rest = rest[2:]
 	}
-	if len(rest) < 4 || rest[0] != "modules" || rest[2] != "settings" {
-		return nil, fmt.Errorf("key %q cannot be stored in user-level config; only modules.<name>.settings.* and env.<name>.modules.<name>.settings.* are supported", key)
+	if _, _, ok := ModuleSettingName(rest); !ok {
+		return nil, fmt.Errorf("key %q cannot be stored in user-level config; only module settings, at top level or under env.<name>, are supported", key)
 	}
 	return parts, nil
 }

@@ -150,6 +150,8 @@ func mergeIncludedModules(merged, current *Config, currentKeys map[string]bool) 
 				entry.Settings[key] = value
 			}
 		}
+		entry.Functions = mergeFunctionEntries(entry.Functions, overlay.Functions)
+		entry.Objects = mergeObjectEntries(entry.Objects, overlay.Objects)
 		prefix := JoinConfigPath("modules", name)
 		if currentKeys[prefix+".main"] {
 			entry.Main = overlay.Main
