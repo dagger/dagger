@@ -24,15 +24,17 @@ const durableVMNamePrefix = "dagger-state-"
 const durableStateIdleTime = 30 * 24 * time.Hour
 
 type snapshotRecord struct {
-	Environment string
-	Persistent  bool
-	Allocation  *lumeAllocation
+	Environment  string
+	Persistent   bool
+	Allocation   *lumeAllocation
+	RequiresRoot bool
 }
 
 type durableState struct {
-	ID          string
-	Ready       bool
-	Environment string `json:",omitempty"`
+	ID           string
+	Ready        bool
+	Environment  string `json:",omitempty"`
+	RequiresRoot bool   `json:",omitempty"`
 }
 
 type snapshotCatalog string
@@ -168,7 +170,7 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 				if err := os.Chtimes(catalog.path(key), now, now); err != nil {
 					return nil, err
 				}
-				p.recordSnapshot(previous.ID, snapshotRecord{Environment: r.Environment, Persistent: true})
+				p.recordSnapshot(previous.ID, snapshotRecord{Environment: r.Environment, Persistent: true, RequiresRoot: m.actionStateRoot})
 				trace.SpanFromContext(ctx).SetAttributes(attribute.Bool("dagger.mac.snapshot_reused", true))
 				return &State{Id: previous.ID, Persistent: true}, nil
 			}
@@ -204,7 +206,7 @@ func (p *Provider) prepareDurable(ctx context.Context, m machine, parent string,
 	if err := catalog.write(key, state); err != nil {
 		return nil, errors.Join(err, catalog.evict(ctx, key, state))
 	}
-	p.recordSnapshot(state.ID, snapshotRecord{Environment: r.Environment, Persistent: true})
+	p.recordSnapshot(state.ID, snapshotRecord{Environment: r.Environment, Persistent: true, RequiresRoot: m.actionStateRoot})
 	return &State{Id: state.ID, Persistent: true}, nil
 }
 

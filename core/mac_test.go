@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,6 +277,106 @@ func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {
 		_, err := macCopyReplayKeys([]*mac.Command{cmd})
 		require.ErrorContains(t, err, "requires filesystem-only replay")
 	}
+}
+
+func TestMacCapturedActionCacheRevalidatesCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	provider := &macCacheTestProvider{
+		revision: "one", privateMachine: true, scope: "first-store", root: true,
+		states: make(map[string]bool),
+	}
+	var runs atomic.Int32
+	open := func() (*dagql.Cache, *dagql.Server) {
+		cache, err := dagql.NewCache(t.Context(), path, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+		srv, err := dagql.NewServer(t.Context(), &Query{})
+		require.NoError(t, err)
+		dagql.Fields[*Directory]{}.Install(srv)
+		dagql.Fields[*Query]{
+			dagql.Func("workspace", func(context.Context, *Query, struct{}) (*Directory, error) {
+				return macTestDirectory(), nil
+			}).WithInput(dagql.PerClientInput),
+			dagql.FuncWithDynamicInputs("__macAction", func(ctx context.Context, _ *Query, args MacActionArgs) (res dagql.ObjectResult[*Directory], _ error) {
+				request, spec, err := cachedMacActionInput(ctx, args)
+				if err != nil {
+					return res, err
+				}
+				id := fmt.Sprintf("test-state-%d", runs.Add(1))
+				provider.states[id] = true
+				if err := request.state.recordActionState(ctx, spec, &mac.State{Id: id, Persistent: true}); err != nil {
+					return res, err
+				}
+				return cachedMacActionResult(ctx, macTestDirectory(), false, nil)
+			}, ValidateMacActionInput).IsPersistable(),
+		}.Install(srv)
+		return cache, srv
+	}
+	selectAction := func(cache *dagql.Cache, srv *dagql.Server, provider *macCacheTestProvider, session string) (uint64, error) {
+		t.Helper()
+		ctx, _ := macCacheTestContext(t, provider)
+		ctx = dagql.ContextWithServer(dagql.ContextWithCache(ctx, cache), srv)
+		ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: session, ClientID: session})
+		var input dagql.ObjectResult[*Directory]
+		require.NoError(t, srv.Select(ctx, srv.Root(), &input, dagql.Selector{Field: "workspace"}))
+		client, err := macClientForMethod(ctx, "/dagger.mac.Machines/PinActionState")
+		require.NoError(t, err)
+		requirements := mac.Requirements{Flavor: "stable", PrivateMachine: true}
+		env, err := client.ResolveCache(ctx, &requirements)
+		require.NoError(t, err)
+		state := &resolvedMacState{
+			client: client, environment: env, requirements: requirements, recipe: &Mac{Requirements: requirements},
+			lease: &mac.LeaseRequest{Environment: env.GetId(), PrivateMachine: true, CaptureMachine: true, Root: true},
+		}
+		spec := MacActionSpec{
+			Action: macexec.Action{Args: []string{"true"}, Workdir: "."}, Workspace: "sha256:workspace",
+			Environment: env.GetId(), StateScope: env.GetActionStateScope(), Persist: true,
+			PrivateMachine: true, Root: true, CaptureMachine: true,
+		}
+		out, err := selectMacAction(ctx, input, nil, state, spec)
+		if err != nil {
+			return 0, err
+		}
+		id, err := out.ID()
+		require.NoError(t, err)
+		return id.EngineResultID(), nil
+	}
+
+	cache, srv := open()
+	first, err := selectAction(cache, srv, provider, "first")
+	require.NoError(t, err)
+	second, err := selectAction(cache, srv, provider, "second")
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	require.EqualValues(t, 1, runs.Load())
+
+	require.NoError(t, cache.Close(t.Context()))
+	cache, srv = open()
+	restarted, err := selectAction(cache, srv, provider, "after-restart")
+	require.NoError(t, err)
+	require.Equal(t, first, restarted)
+	require.EqualValues(t, 1, runs.Load())
+
+	delete(provider.states, "test-state-1")
+	replacement, err := selectAction(cache, srv, provider, "after-eviction")
+	require.NoError(t, err)
+	require.NotEqual(t, first, replacement)
+	require.EqualValues(t, 2, runs.Load())
+	reusedReplacement, err := selectAction(cache, srv, provider, "after-replacement")
+	require.NoError(t, err)
+	require.Equal(t, replacement, reusedReplacement)
+
+	provider.root = false
+	_, err = selectAction(cache, srv, provider, "root-denied")
+	require.ErrorContains(t, err, "enable allowRoot")
+	require.EqualValues(t, 2, runs.Load())
+
+	provider.root = true
+	provider.scope = "other-store"
+	other, err := selectAction(cache, srv, provider, "other-host")
+	require.NoError(t, err)
+	require.NotEqual(t, replacement, other)
+	require.EqualValues(t, 3, runs.Load())
 }
 
 func TestMacFallbackScopesExistingWorkspaceDescendants(t *testing.T) {

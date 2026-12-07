@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestLiveManagedActionState(t *testing.T) {
@@ -54,7 +52,7 @@ func TestLiveManagedActionState(t *testing.T) {
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_ = g.cuaAllocation.api.conn.Invoke(cleanup, cuaSandboxRPC+"DeleteCheckpoint", &CuaRPCSandboxRequest{Name: saved.Id}, &emptypb.Empty{})
+		_ = g.cuaAllocation.api.deleteActionCheckpoint(cleanup, saved.Id)
 		catalog, err := openActionStateCatalog("cua")
 		if err == nil {
 			_ = os.RemoveAll(filepath.Join(string(catalog), saved.Id))

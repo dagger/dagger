@@ -302,6 +302,9 @@ func (lazy *MacWorkspaceLazy) AttachDependencies(_ context.Context, attach func(
 	if err := attachMacInput(&lazy.SystemState, &deps, attach); err != nil {
 		return nil, err
 	}
+	if err := attachMacInput(&lazy.PreviousAction, &deps, attach); err != nil {
+		return nil, err
+	}
 	lazy.Services = slices.Clone(lazy.Services)
 	for i := range lazy.Services {
 		if err := attachMacInput(&lazy.Services[i].Service, &deps, attach); err != nil {
@@ -327,6 +330,7 @@ type persistedMacWorkspaceLazy struct {
 	Secrets          []uint64
 	Paths            []string
 	SystemState      uint64 `json:",omitempty"`
+	PreviousAction   uint64 `json:",omitempty"`
 	ReplaceWorkspace bool   `json:",omitempty"`
 }
 
@@ -341,6 +345,9 @@ var persistedMacWorkspaceVisitor = persistedLazyStructVisitor(func(p *persistedM
 		return err
 	}
 	if err := w.child("SystemState", &p.SystemState); err != nil {
+		return err
+	}
+	if err := w.child("PreviousAction", &p.PreviousAction); err != nil {
 		return err
 	}
 	if err := w.services("Services", p.Services); err != nil {
@@ -374,6 +381,12 @@ func (lazy *MacWorkspaceLazy) EncodePersisted(_ context.Context, enc *dagql.Pers
 	}
 	if lazy.SystemState.Self() != nil {
 		p.SystemState, err = encodePersistedObjectRef(enc, lazy.SystemState, "Mac workspace system state")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if lazy.PreviousAction.Self() != nil {
+		p.PreviousAction, err = encodePersistedObjectRef(enc, lazy.PreviousAction, "Mac workspace previous action")
 		if err != nil {
 			return nil, err
 		}
@@ -412,6 +425,10 @@ func decodeMacWorkspaceLazy(ctx context.Context, dec *dagql.PersistDecodeContext
 		return nil, err
 	}
 	lazy.SystemState, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.SystemState, "Mac workspace system state")
+	if err != nil {
+		return nil, err
+	}
+	lazy.PreviousAction, err = loadPersistedObjectResultByResultID[*Directory](ctx, dec, p.PreviousAction, "Mac workspace previous action")
 	if err != nil {
 		return nil, err
 	}

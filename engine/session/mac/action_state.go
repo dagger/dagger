@@ -19,7 +19,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const actionStateStore = "mac-action-states-v1"
+const (
+	actionStateStore       = "mac-action-states-v2"
+	legacyActionStateStore = "mac-action-states-v1"
+)
 
 func (m machine) supportsActionCapture(host string) bool {
 	return m.Provider == "cua" || m.Provider == "lume" && m.stableRevision(host)
@@ -37,7 +40,7 @@ func (p *Provider) checkPrivateLease(r *LeaseRequest) error {
 		return status.Error(codes.InvalidArgument, "a private Mac action cannot use a retained tenant lease")
 	}
 	if r.Root && !m.allowsPrivateRoot() {
-		return status.Error(codes.PermissionDenied, "enable allowRoot in the trusted Mac configuration to run this action as root")
+		return actionRootDenied()
 	}
 	if r.CaptureMachine {
 		if len(r.Secrets) != 0 {
@@ -122,6 +125,7 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 	if err := g.verify(ctx); err != nil {
 		return err
 	}
+	g.config.actionStateRoot = g.config.actionStateRoot || request.Root
 	var snapshot *State
 	if g.cuaAllocation != nil {
 		snapshot, err = captureCuaActionState(ctx, g, request.Environment)
@@ -150,72 +154,160 @@ func completeMachineCommit(release, report, rollback func() error) error {
 	return nil
 }
 
-func openActionStateCatalog(provider string) (snapshotCatalog, error) {
+func actionStateCatalogPath(provider, store string) (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
 	if provider == "cua" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return "", err
-		}
-		dir := filepath.Join(cache, "dagger", cuaStateDirectory, actionStateStore)
-		if err := makePrivateCuaDir(dir); err != nil {
-			return "", err
-		}
-		if err := checkCuaStateParents(dir); err != nil {
-			return "", err
-		}
-		return snapshotCatalog(dir), nil
+		return filepath.Abs(filepath.Join(cache, "dagger", cuaStateDirectory, store))
 	}
-	dir, err := openLumeStoreDirectory(actionStateStore)
-	return snapshotCatalog(dir), err
+	key, err := lumeStoreKey()
+	if err != nil {
+		return "", err
+	}
+	if store == legacyActionStateStore {
+		return filepath.Abs(filepath.Join(cache, "dagger", store, key))
+	}
+	return filepath.Abs(filepath.Join(cache, "dagger", store, key, actionStateHash(os.Getenv("LUME_HOME"))))
 }
 
-func capturedActionState(provider, environment, id string) (bool, error) {
-	suffix, valid := strings.CutPrefix(id, durableVMNamePrefix)
-	if !valid || !affinityID.MatchString(strings.ToUpper(suffix)) {
-		return false, nil
-	}
-	c, err := openActionStateCatalog(provider)
+func openActionStateCatalog(provider string) (snapshotCatalog, error) {
+	dir, err := actionStateCatalogPath(provider, actionStateStore)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	record, err := c.read(id)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+	if err := makePrivateCuaDir(dir); err != nil {
+		return "", err
 	}
-	if err != nil {
-		return false, err
+	if err := checkCuaStateParents(dir); err != nil {
+		return "", err
 	}
-	return record.Ready && record.ID == id && record.Environment == environment, nil
+	return snapshotCatalog(dir), nil
 }
 
-func lockCapturedActionState(ctx context.Context, provider, environment, id string) (*flock.Flock, error) {
-	c, err := openActionStateCatalog(provider)
-	if err != nil {
-		return nil, err
-	}
-	lock := c.lock(id)
-	if err := lockSnapshot(ctx, lock, true); err != nil {
-		return nil, errors.Join(err, lock.Close())
-	}
+func actionStateUnavailable() error {
+	return status.Error(codes.NotFound, "saved Mac action machine state expired or is unavailable")
+}
+
+func readCapturedActionState(c snapshotCatalog, m machine, environment, id string) (durableState, error) {
 	record, err := c.read(id)
 	if errors.Is(err, fs.ErrNotExist) || err == nil && (!record.Ready || record.Environment != environment || record.ID != id) {
-		err = status.Error(codes.NotFound, "saved Mac action machine state expired or is unavailable")
+		return durableState{}, actionStateUnavailable()
 	}
-	if err == nil {
-		now := time.Now()
-		err = os.Chtimes(c.path(id), now, now)
+	if err == nil && record.RequiresRoot && !m.allowsPrivateRoot() {
+		return durableState{}, actionRootDenied()
+	}
+	return record, err
+}
+
+func findCapturedActionState(m machine, environment, id string) (actionStateRef, durableState, error) {
+	suffix, valid := strings.CutPrefix(id, durableVMNamePrefix)
+	if !valid || !affinityID.MatchString(strings.ToUpper(suffix)) {
+		return actionStateRef{}, durableState{}, actionStateUnavailable()
+	}
+	for _, store := range []string{actionStateStore, legacyActionStateStore} {
+		dir, err := actionStateCatalogPath(m.Provider, store)
+		if err != nil {
+			return actionStateRef{}, durableState{}, err
+		}
+		info, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return actionStateRef{}, durableState{}, err
+		}
+		if err := checkPrivateActionCatalog(dir, info); err != nil {
+			return actionStateRef{}, durableState{}, err
+		}
+		ref := actionStateRef{snapshotCatalog(dir), store == legacyActionStateStore}
+		record, err := readCapturedActionState(ref.catalog, m, environment, id)
+		if err == nil && ref.legacy && m.allowsPrivateRoot() {
+			// The legacy environment ID includes the root policy. Preserve that
+			// policy when capturing a descendant without a recorded root flag.
+			record.RequiresRoot = true
+		}
+		if status.Code(err) != codes.NotFound {
+			return ref, record, err
+		}
+	}
+	return actionStateRef{}, durableState{}, actionStateUnavailable()
+}
+
+func checkPrivateActionCatalog(dir string, info fs.FileInfo) error {
+	uid, known := defaultMacOwner(info)
+	if !known || uid != os.Geteuid() || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("use a private user-owned Mac action state catalog")
+	}
+	return checkCuaStateParents(dir)
+}
+
+type actionStateRef struct {
+	catalog snapshotCatalog
+	legacy  bool
+}
+
+func (ref actionStateRef) lock(id string) *flock.Flock {
+	if ref.legacy {
+		return ref.catalog.lock(id)
+	}
+	return flock.New(ref.catalog.path(id) + ".lock")
+}
+
+func (ref actionStateRef) closeAfterCapture(lock *flock.Flock, id string) {
+	if _, err := os.Lstat(ref.catalog.path(id)); errors.Is(err, fs.ErrNotExist) {
+		_ = os.Remove(lock.Path())
+	}
+	_ = lock.Close()
+}
+
+func lockCapturedActionState(ctx context.Context, m machine, environment, id string, forPin bool) (actionStateRef, *flock.Flock, error) {
+	ref, _, err := findCapturedActionState(m, environment, id)
+	if err != nil {
+		return ref, nil, err
+	}
+	if forPin && ref.legacy {
+		return ref, nil, actionStateUnavailable()
+	}
+	lock := ref.lock(id)
+	if err := lockSnapshot(ctx, lock, true); err != nil {
+		return ref, nil, errors.Join(err, lock.Close())
+	}
+	_, err = readCapturedActionState(ref.catalog, m, environment, id)
+	if err == nil && !ref.legacy {
+		err = checkActionCheckpoint(ctx, m, ref.catalog, id)
 	}
 	if err != nil {
-		return nil, errors.Join(err, lock.Close())
+		_ = lock.Close()
+		return ref, nil, err
 	}
-	return lock, nil
+	now := time.Now()
+	if err := os.Chtimes(ref.catalog.path(id), now, now); err != nil {
+		return ref, nil, errors.Join(err, lock.Close())
+	}
+	return ref, lock, nil
+}
+
+func checkActionCheckpoint(ctx context.Context, m machine, c snapshotCatalog, id string) error {
+	var err error
+	if m.Provider == "cua" {
+		err = checkCuaActionCheckpoint(c, id)
+	} else {
+		err = requireStoppedVM(ctx, id)
+	}
+	if errors.Is(err, fs.ErrNotExist) || status.Code(err) == codes.FailedPrecondition {
+		return actionStateUnavailable()
+	}
+	return err
 }
 
 type deleteActionSnapshot func(context.Context, string) error
 
 // Collect only this provider's unused action states. The deadline bounds the
 // time an opportunistic collection can add to another build.
-func (c snapshotCatalog) collectActionStates(parent context.Context, now time.Time, remove deleteActionSnapshot) {
+func (ref actionStateRef) collectActionStates(parent context.Context, now time.Time, remove deleteActionSnapshot) {
+	c := ref.catalog
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	entries, err := os.ReadDir(string(c))
@@ -235,12 +327,13 @@ func (c snapshotCatalog) collectActionStates(parent context.Context, now time.Ti
 		if err != nil || now.Sub(info.ModTime()) < unsettledLumeCloneAge {
 			continue
 		}
-		c.collectActionState(ctx, id, now, remove)
+		ref.collectActionState(ctx, id, now, remove)
 	}
 }
 
-func (c snapshotCatalog) collectActionState(ctx context.Context, id string, now time.Time, remove deleteActionSnapshot) {
-	lock := c.lock(id)
+func (ref actionStateRef) collectActionState(ctx context.Context, id string, now time.Time, remove deleteActionSnapshot) {
+	c := ref.catalog
+	lock := ref.lock(id)
 	defer lock.Close()
 	if ok, err := lock.TryLock(); err != nil || !ok {
 		return
@@ -262,7 +355,20 @@ func (c snapshotCatalog) collectActionState(ctx context.Context, id string, now 
 	}
 	if err := remove(ctx, id); err == nil {
 		_ = os.RemoveAll(filepath.Join(string(c), id))
-		_ = os.Remove(c.path(id))
+		if err := os.Remove(c.path(id)); err == nil && !ref.legacy {
+			// Readers recheck the manifest under this lock. An ID is never reused.
+			_ = os.Remove(lock.Path())
+		}
+	}
+}
+
+func collectActionStates(ctx context.Context, provider string, c snapshotCatalog, remove deleteActionSnapshot) {
+	now := time.Now()
+	(actionStateRef{catalog: c}).collectActionStates(ctx, now, remove)
+	if dir, err := actionStateCatalogPath(provider, legacyActionStateStore); err == nil {
+		if info, err := os.Lstat(dir); err == nil && checkPrivateActionCatalog(dir, info) == nil {
+			(actionStateRef{catalog: snapshotCatalog(dir), legacy: true}).collectActionStates(ctx, now, remove)
+		}
 	}
 }
 
@@ -281,13 +387,14 @@ func captureLumeActionState(ctx context.Context, g *guest, environment string) (
 	if err != nil {
 		return nil, err
 	}
-	c.collectActionStates(ctx, time.Now(), deleteLumeActionState)
-	state := durableState{ID: durableVMNamePrefix + rand.Text(), Environment: environment}
-	lock := c.lock(state.ID)
+	collectActionStates(ctx, "lume", c, deleteLumeActionState)
+	state := durableState{ID: durableVMNamePrefix + rand.Text(), Environment: environment, RequiresRoot: g.config.actionStateRoot}
+	ref := actionStateRef{catalog: c}
+	lock := ref.lock(state.ID)
 	if err := lockSnapshot(ctx, lock, false); err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	defer lock.Close()
+	defer ref.closeAfterCapture(lock, state.ID)
 	exists, err := vmExists(ctx, state.ID)
 	if err != nil {
 		return nil, err
@@ -323,11 +430,12 @@ func discardActionState(parent context.Context, g *guest, id string) error {
 	if err != nil {
 		return err
 	}
-	lock := c.lock(id)
+	ref := actionStateRef{catalog: c}
+	lock := ref.lock(id)
 	if err := lockSnapshot(ctx, lock, false); err != nil {
 		return errors.Join(err, lock.Close())
 	}
-	defer lock.Close()
+	defer ref.closeAfterCapture(lock, id)
 	// Fence the checkpoint before deletion so a cleanup failure cannot
 	// leave an aborted action visible as a usable result.
 	if err := c.write(id, durableState{ID: id}); err != nil {

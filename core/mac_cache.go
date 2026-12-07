@@ -12,7 +12,70 @@ import (
 )
 
 const macCacheSelectorPrefix = "mac:base:"
+const macStateSelectorPrefix = "mac:state:"
 const privateMacCacheSelector = "mac:private"
+
+type macStateSelector struct {
+	Requirements *mac.Requirements
+	Environment  string
+	State        string
+	Root         bool
+}
+
+// The selector describes what to check. Its identity names the provider's
+// private store, so identical base images on different Macs cannot share it.
+func macStateObservation(requirements *mac.Requirements, env *mac.Environment, id string, asRoot bool) (dagql.ObservedInput, error) {
+	payload, err := json.Marshal(macStateSelector{requirements, env.GetId(), id, asRoot})
+	if err != nil {
+		return dagql.ObservedInput{}, err
+	}
+	observation := dagql.ObservedInput{Selector: macStateSelectorPrefix + string(payload)}
+	if env.GetId() != "" && requirements.GetPrivateMachine() && env.GetPrivateMachine() && env.GetRevision() != "" && (!asRoot || env.GetRootAllowed()) {
+		observation.Identity = env.GetActionStateScope()
+	}
+	return observation, nil
+}
+
+// ObserveMacStatePolicy records the provider and root policy of a deferred
+// action. Evaluation adds the immutable checkpoint the result actually uses.
+func ObserveMacStatePolicy(ctx context.Context, requirements *mac.Requirements, asRoot bool) error {
+	recorder, err := macObservationRecorder(ctx)
+	if err != nil || recorder == nil {
+		return err
+	}
+	client, err := macClientForMethod(ctx, "/dagger.mac.Machines/PinActionState")
+	if err != nil {
+		return ObservePrivateMac(ctx)
+	}
+	env, err := client.ResolveCache(ctx, requirements)
+	if err != nil {
+		return ObservePrivateMac(ctx)
+	}
+	observation, err := macStateObservation(requirements, env, "", asRoot)
+	if err != nil {
+		return err
+	}
+	recorder.record(observation)
+	return nil
+}
+
+func resolveMacStateObservation(ctx context.Context, client mac.Client, payload string) string {
+	var sel macStateSelector
+	if err := json.Unmarshal([]byte(payload), &sel); err != nil || !sel.Requirements.GetPrivateMachine() || sel.Environment == "" {
+		return ""
+	}
+	env, err := client.ResolveCache(ctx, sel.Requirements)
+	if err != nil || env.GetId() != sel.Environment || env.GetRevision() == "" || !env.GetPrivateMachine() ||
+		env.GetActionStateScope() == "" || sel.Root && !env.GetRootAllowed() {
+		return ""
+	}
+	if sel.State != "" || sel.Root {
+		if _, err := client.PinActionState(ctx, &mac.ActionStatePinRequest{Environment: env.GetId(), State: sel.State, Root: sel.Root}); err != nil {
+			return ""
+		}
+	}
+	return env.GetActionStateScope()
+}
 
 func ObserveMacBase(ctx context.Context, requirements *mac.Requirements) error {
 	return observeMacBase(ctx, requirements, "")
@@ -99,6 +162,15 @@ func ResolveObservedMacInputs(ctx context.Context, selectors []string) ([]string
 	identities := make([]string, len(selectors))
 	var client mac.Client
 	for i, selector := range selectors {
+		if payload, ok := strings.CutPrefix(selector, macStateSelectorPrefix); ok {
+			if client == nil {
+				client, _ = macClientForMethod(ctx, "/dagger.mac.Machines/PinActionState")
+			}
+			if client != nil {
+				identities[i] = resolveMacStateObservation(ctx, client, payload)
+			}
+			continue
+		}
 		payload, ok := strings.CutPrefix(selector, macCacheSelectorPrefix)
 		if !ok {
 			continue

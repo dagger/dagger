@@ -33,6 +33,10 @@ func (c tracingMachinesClient) ResolveCache(ctx context.Context, in *Requirement
 	return c.MachinesClient.ResolveCache(injectTrace(ctx), in, opts...)
 }
 
+func (c tracingMachinesClient) PinActionState(ctx context.Context, in *ActionStatePinRequest, opts ...grpc.CallOption) (*ActionStatePinResponse, error) {
+	return c.MachinesClient.PinActionState(injectTrace(ctx), in, opts...)
+}
+
 func (c tracingMachinesClient) Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error) {
 	return c.MachinesClient.Prepare(injectTrace(ctx), in, opts...)
 }

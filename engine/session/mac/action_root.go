@@ -4,9 +4,16 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const scopedRootRule = "/private/etc/sudoers.d/dagger-mac-action"
+
+func actionRootDenied() error {
+	return status.Error(codes.PermissionDenied, "enable allowRoot in the trusted Mac configuration to run this action as root")
+}
 
 func (m machine) allowsPrivateRoot() bool {
 	return m.AllowRoot || m.Provider == "cua" && m.managedDefault

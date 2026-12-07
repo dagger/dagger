@@ -26,9 +26,34 @@ func TestMacObservationsReachEnclosingModule(t *testing.T) {
 	// returned from cache or failed.
 	nested := dagql.ObservedInput{Selector: "mac:nested", Identity: "nested"}
 	private := dagql.ObservedInput{Selector: "mac:private"}
-	require.NoError(t, noteMacObservations(ctx, []dagql.ObservedInput{nested, private}))
+	require.NoError(t, noteMacObservations(ctx, []dagql.ObservedInput{nested, private, nested}))
 
 	require.Equal(t, []dagql.ObservedInput{nested, private}, call.macObservations.snapshot())
+}
+
+func TestMacContainerReadsObserveMaterializedActionChain(t *testing.T) {
+	srv, err := dagql.NewServer(t.Context(), &Query{})
+	require.NoError(t, err)
+	dagql.Fields[*Directory]{}.Install(srv)
+	newAction := func(name string, inputs []dagql.ObservedInput, previous dagql.ObjectResult[*Directory]) dagql.ObjectResult[*Directory] {
+		lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), PreviousAction: previous}
+		lazy.actionObservations.Store(&inputs)
+		action, err := dagql.NewObjectResultForCall(&Directory{Lazy: lazy}, srv, &dagql.ResultCall{Field: name})
+		require.NoError(t, err)
+		return action
+	}
+	saved := dagql.ObservedInput{Selector: "saved-checkpoint", Identity: "same-host"}
+	latest := dagql.ObservedInput{Selector: "latest-action", Identity: "same-host"}
+	first := newAction("first", []dagql.ObservedInput{saved}, dagql.ObjectResult[*Directory]{})
+	last := newAction("last", []dagql.ObservedInput{latest}, first)
+	container := &MacContainer{LastAction: last, SystemState: first}
+
+	for range 2 {
+		recorder := &functionCallMacObservations{}
+		ctx := context.WithValue(t.Context(), macObservationRecorderKey{}, recorder)
+		require.NoError(t, ObserveMacContainerOutputs(ctx, container))
+		require.ElementsMatch(t, []dagql.ObservedInput{saved, latest}, recorder.snapshot())
+	}
 }
 
 func TestMacObservationRequiresEnclosingFunctionLookup(t *testing.T) {

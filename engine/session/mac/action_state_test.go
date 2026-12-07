@@ -121,6 +121,7 @@ func TestPrivateMacLeasePolicy(t *testing.T) {
 
 func TestMacActionStateCollectionRespectsAgeAndActiveReaders(t *testing.T) {
 	catalog := snapshotCatalog(t.TempDir())
+	ref := actionStateRef{catalog: catalog}
 	now := time.Now()
 	expired := durableVMNamePrefix + strings.Repeat("A", 26)
 	incomplete := durableVMNamePrefix + strings.Repeat("B", 26)
@@ -137,7 +138,7 @@ func TestMacActionStateCollectionRespectsAgeAndActiveReaders(t *testing.T) {
 	abandoned := now.Add(-2 * unsettledLumeCloneAge)
 	require.NoError(t, os.Chtimes(catalog.path(incomplete), abandoned, abandoned))
 
-	lock := catalog.lock(expired)
+	lock := ref.lock(expired)
 	require.NoError(t, lockSnapshot(t.Context(), lock, true))
 	t.Cleanup(func() { _ = lock.Close() })
 	var removed []string
@@ -145,10 +146,10 @@ func TestMacActionStateCollectionRespectsAgeAndActiveReaders(t *testing.T) {
 		removed = append(removed, id)
 		return nil
 	}
-	catalog.collectActionStates(t.Context(), now, remove)
+	ref.collectActionStates(t.Context(), now, remove)
 	require.FileExists(t, catalog.path(expired))
 	require.NoError(t, lock.Close())
-	catalog.collectActionStates(t.Context(), now, remove)
+	ref.collectActionStates(t.Context(), now, remove)
 	require.ElementsMatch(t, []string{expired, incomplete}, removed)
 	require.NoFileExists(t, catalog.path(expired))
 	require.NoFileExists(t, catalog.path(incomplete))
