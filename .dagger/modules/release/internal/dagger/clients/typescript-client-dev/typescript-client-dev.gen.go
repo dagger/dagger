@@ -17,8 +17,6 @@ type TypescriptClientDevOpts struct {
 
 	BunVersion string // typescript-client-dev (../../:0:0)
 
-	WorkspaceDir *Directory // typescript-client-dev (../../:0:0)
-
 	SourcePath string // typescript-client-dev (../../:0:0)
 	//
 	// Where @dagger.io/core lives, relative to the workspace root.
@@ -41,10 +39,6 @@ func (r *Query) TypescriptClientDev(ws *Workspace, opts ...TypescriptClientDevOp
 		// `bunVersion` optional argument
 		if !querybuilder.IsZeroValue(opts[i].BunVersion) {
 			q = q.Arg("bunVersion", opts[i].BunVersion)
-		}
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
 		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
@@ -247,20 +241,9 @@ func (r *TypescriptClientDev) IsSemver(ctx context.Context, version string) (boo
 	return response, q.Execute(ctx)
 }
 
-// TypescriptClientDevLintDocsSnippetsOpts contains options for TypescriptClientDev.LintDocsSnippets
-type TypescriptClientDevLintDocsSnippetsOpts struct {
-	DocsWorkspace *Directory // typescript-client-dev (../../:0:0)
-}
-
 // Check the formatting of Typescript docs snippets
-func (r *TypescriptClientDev) LintDocsSnippets(opts ...TypescriptClientDevLintDocsSnippetsOpts) *Check { // typescript-client-dev (../../:0:0)
+func (r *TypescriptClientDev) LintDocsSnippets() *Check { // typescript-client-dev (../../:0:0)
 	q := r.query.Select("lintDocsSnippets")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `docsWorkspace` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DocsWorkspace) {
-			q = q.Arg("docsWorkspace", opts[i].DocsWorkspace)
-		}
-	}
 
 	return new(Check).WithGraphQLQuery(q)
 }
