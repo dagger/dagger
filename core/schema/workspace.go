@@ -648,6 +648,9 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("settings", s.moduleSettings).
 			DoNotCache("Reads live config and module metadata from the workspace").
 			Doc("List constructor-backed settings for this module."),
+		dagql.NodeFunc("__functionSettings", s.moduleFunctionSettings).
+			DoNotCache("Reads live config and module metadata from the workspace").
+			Doc("List the settings of this module's function arguments, keyed <function>.<arg> for the main object and <Object>.<function>.<arg> for another object."),
 		dagql.NodeFunc("functions", s.moduleFunctions).
 			DoNotCache("Reads live config and module metadata from the workspace").
 			Doc("List the functions of this module's main object, in GraphQL field form."),

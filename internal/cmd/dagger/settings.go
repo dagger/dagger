@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"dagger.io/dagger"
@@ -27,26 +28,26 @@ var workspaceSettingFields = []string{
 	"key value description",
 }
 
-func workspaceSettingsQuery(fields string) string {
+func workspaceSettingsQuery(selection string) string {
 	return `
 query WorkspaceSettings {
   currentWorkspace {
     modules {
       name
-      settings { ` + fields + ` }
+      ` + selection + `
     }
   }
 }
 `
 }
 
-func workspaceModuleSettingsQuery(fields string) string {
+func workspaceModuleSettingsQuery(selection string) string {
 	return `
 query WorkspaceModuleSettings($module: String!) {
   currentWorkspace {
     module(name: $module) {
       name
-      settings { ` + fields + ` }
+      ` + selection + `
     }
   }
 }
@@ -174,7 +175,13 @@ func runWorkspaceSettingsSession(cmd *cobra.Command, args []string, envWrite, su
 
 		switch len(args) {
 		case 0, 1:
-			return writeWorkspaceSettingsTable(cmd.OutOrStdout(), state.Settings, workspaceSettingsWide)
+			listed := slices.Clone(state.Settings)
+			for _, setting := range state.FunctionSettings {
+				if setting.Value != "" {
+					listed = append(listed, setting)
+				}
+			}
+			return writeWorkspaceSettingsTable(cmd.OutOrStdout(), listed, workspaceSettingsWide)
 		case 2:
 			setting, err := state.lookupSetting(args[1])
 			if err != nil {
@@ -346,39 +353,45 @@ func workspaceSettingWriteValue(setting workspaceSetting, args []string) (string
 }
 
 type workspaceSettingsState struct {
-	Workspace *core.Workspace
-	Module    string
-	Settings  []workspaceSetting
+	Workspace        *core.Workspace
+	Module           string
+	Settings         []workspaceSetting
+	FunctionSettings []workspaceSetting
+}
+
+type workspaceSettingsModule struct {
+	Name             string
+	Settings         []workspaceSetting
+	FunctionSettings []workspaceSetting `json:"__functionSettings"`
+}
+
+func queryWorkspaceSettingsModules(ctx context.Context, dag *dagger.Client, moduleName, selection string) ([]workspaceSettingsModule, error) {
+	if moduleName == "" {
+		var res struct {
+			CurrentWorkspace struct {
+				Modules []workspaceSettingsModule
+			}
+		}
+		err := dag.Do(ctx, &dagger.Request{Query: workspaceSettingsQuery(selection)}, &dagger.Response{Data: &res})
+		return res.CurrentWorkspace.Modules, err
+	}
+	var res struct {
+		CurrentWorkspace struct {
+			Module workspaceSettingsModule
+		}
+	}
+	err := dag.Do(ctx, &dagger.Request{
+		Query:     workspaceModuleSettingsQuery(selection),
+		Variables: map[string]any{"module": moduleName},
+	}, &dagger.Response{Data: &res})
+	return []workspaceSettingsModule{res.CurrentWorkspace.Module}, err
 }
 
 func loadWorkspaceSettingsState(ctx context.Context, dag *dagger.Client, moduleName string) (*workspaceSettingsState, error) {
-	type settingsModule struct {
-		Name     string
-		Settings []workspaceSetting
-	}
-	var modules []settingsModule
+	var modules []workspaceSettingsModule
 	var err error
 	for _, fields := range workspaceSettingFields {
-		if moduleName == "" {
-			var res struct {
-				CurrentWorkspace struct {
-					Modules []settingsModule
-				}
-			}
-			err = dag.Do(ctx, &dagger.Request{Query: workspaceSettingsQuery(fields)}, &dagger.Response{Data: &res})
-			modules = res.CurrentWorkspace.Modules
-		} else {
-			var res struct {
-				CurrentWorkspace struct {
-					Module settingsModule
-				}
-			}
-			err = dag.Do(ctx, &dagger.Request{
-				Query:     workspaceModuleSettingsQuery(fields),
-				Variables: map[string]any{"module": moduleName},
-			}, &dagger.Response{Data: &res})
-			modules = []settingsModule{res.CurrentWorkspace.Module}
-		}
+		modules, err = queryWorkspaceSettingsModules(ctx, dag, moduleName, "settings { "+fields+" }")
 		if !isUnknownGraphQLFieldError(err) {
 			break
 		}
@@ -386,31 +399,44 @@ func loadWorkspaceSettingsState(ctx context.Context, dag *dagger.Client, moduleN
 	if err != nil {
 		return nil, err
 	}
-
-	settings := make([]workspaceSetting, 0)
-	for _, module := range modules {
-		for _, setting := range module.Settings {
-			setting.Module = module.Name
-			settings = append(settings, setting)
-		}
+	// Engines that predate function settings have no __functionSettings.
+	functionModules, err := queryWorkspaceSettingsModules(ctx, dag, moduleName, "__functionSettings { "+workspaceSettingFields[0]+" }")
+	if err != nil && !isUnknownGraphQLFieldError(err) {
+		return nil, err
 	}
 
-	return &workspaceSettingsState{
+	state := &workspaceSettingsState{
 		Workspace: core.NewQuery(dag).CurrentWorkspace(),
 		Module:    moduleName,
-		Settings:  settings,
-	}, nil
+		Settings:  make([]workspaceSetting, 0),
+	}
+	for _, module := range append(modules, functionModules...) {
+		for _, setting := range module.Settings {
+			setting.Module = module.Name
+			state.Settings = append(state.Settings, setting)
+		}
+		for _, setting := range module.FunctionSettings {
+			setting.Module = module.Name
+			state.FunctionSettings = append(state.FunctionSettings, setting)
+		}
+	}
+	return state, nil
 }
 
 func (s *workspaceSettingsState) lookupSetting(name string) (workspaceSetting, error) {
-	if len(s.Settings) == 0 {
+	if len(s.Settings)+len(s.FunctionSettings) == 0 {
 		return workspaceSetting{}, fmt.Errorf("module %q has no discoverable settings", s.Module)
 	}
-	for _, setting := range s.Settings {
-		switch {
-		case strings.EqualFold(setting.Key, name):
-			return setting, nil
-		case strings.EqualFold(cliName(setting.Key), name):
+	for _, setting := range slices.Concat(s.Settings, s.FunctionSettings) {
+		keyParts, nameParts := strings.Split(setting.Key, "."), strings.Split(name, ".")
+		if len(keyParts) != len(nameParts) {
+			continue
+		}
+		matches := true
+		for i, part := range keyParts {
+			matches = matches && (strings.EqualFold(part, nameParts[i]) || strings.EqualFold(cliName(part), nameParts[i]))
+		}
+		if matches {
 			return setting, nil
 		}
 	}
@@ -418,14 +444,14 @@ func (s *workspaceSettingsState) lookupSetting(name string) (workspaceSetting, e
 }
 
 func workspaceSettingConfigKey(moduleName, settingName string) string {
-	return workspacepkg.JoinConfigPath("modules", moduleName, "settings", settingName)
+	return workspacepkg.JoinConfigPath(workspacepkg.SettingConfigPath(moduleName, settingName)...)
 }
 
 // workspaceEnvSettingConfigKey addresses a setting in an env overlay through
 // raw env.<name>.* storage, which withConfigValue writes without requiring the
 // env to pre-exist (the write creates it).
 func workspaceEnvSettingConfigKey(envName, moduleName, settingName string) string {
-	return workspacepkg.JoinConfigPath("env", envName, "modules", moduleName, "settings", settingName)
+	return workspacepkg.JoinConfigPath(append([]string{"env", envName}, workspacepkg.SettingConfigPath(moduleName, settingName)...)...)
 }
 
 // writeWorkspaceSettingsTable lists settings as a table fitted to the terminal

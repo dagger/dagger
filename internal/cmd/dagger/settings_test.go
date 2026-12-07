@@ -236,3 +236,26 @@ func TestWriteWorkspaceSettingsTableMeasuresUnicodeWidth(t *testing.T) {
 	}
 	require.Contains(t, out.String(), "…")
 }
+
+func TestWorkspaceFunctionSettingKeys(t *testing.T) {
+	state := &workspaceSettingsState{
+		Module:   "prefs",
+		Settings: []workspaceSetting{{Module: "prefs", Key: "jobs"}},
+		FunctionSettings: []workspaceSetting{
+			{Module: "prefs", Key: "buildImage.platformName"},
+			{Module: "prefs", Key: "Go.runTests.race"},
+		},
+	}
+	for name, want := range map[string]string{
+		"jobs":                      "modules.prefs.settings.jobs",
+		"build-image.platform-name": "modules.prefs.functions.buildImage.settings.platformName",
+		"go.run-tests.race":         "modules.prefs.objects.Go.functions.runTests.settings.race",
+	} {
+		setting, err := state.lookupSetting(name)
+		require.NoError(t, err, name)
+		require.Equal(t, want, workspaceSettingConfigKey(setting.Module, setting.Key))
+	}
+	require.Equal(t, "env.ci.modules.prefs.functions.build.settings.platform", workspaceEnvSettingConfigKey("ci", "prefs", "build.platform"))
+	_, err := state.lookupSetting("build.missing")
+	require.Error(t, err)
+}

@@ -228,7 +228,7 @@ source = "github.com/dagger/aws"
 		for _, args := range tests {
 			_, err := hostDaggerEnvExec(ctx, t, workdir, "--env=ci", "workspace", "config", args[0], args[1])
 			require.Error(t, err)
-			requireErrOut(t, err, `only modules.<name>.settings.* is supported`)
+			requireErrOut(t, err, `only modules.<name>.settings.*, modules.<name>.functions.* and modules.<name>.objects.* are supported`)
 		}
 	})
 

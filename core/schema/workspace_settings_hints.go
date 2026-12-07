@@ -107,15 +107,16 @@ func (s *workspaceSchema) settingHintForKey(
 		return "", constructorArgHint{}, false
 	}
 	envName := ""
-	if len(parts) == 6 && parts[0] == "env" {
+	if len(parts) > 2 && parts[0] == "env" {
 		envName = parts[1]
 		parts = parts[2:]
 	}
-	if len(parts) != 4 || parts[0] != "modules" || parts[2] != "settings" {
+	moduleName, settingName, ok := workspace.ModuleSettingName(parts)
+	if !ok {
 		return "", constructorArgHint{}, false
 	}
-	hint, ok := s.lookupSettingHint(ctx, ws, staged, envName, parts[1], parts[3])
-	return parts[1], hint, ok
+	hint, ok := s.lookupSettingHint(ctx, ws, staged, envName, moduleName, settingName)
+	return moduleName, hint, ok
 }
 
 // writeSettingValue writes value to a module setting in the TOML type its
@@ -171,12 +172,43 @@ func (s *workspaceSchema) lookupSettingHint(
 	if err != nil {
 		return constructorArgHint{}, false
 	}
-	for _, hint := range constructorHintsFromModule(mod) {
+	for _, hint := range append(constructorHintsFromModule(mod), functionHintsFromModule(mod)...) {
 		if strings.EqualFold(hint.Name, settingName) {
 			return hint, true
 		}
 	}
 	return constructorArgHint{}, false
+}
+
+// functionHintsFromModule returns the hints of the arguments of the module's
+// functions, named as workspace.SettingConfigPath names their settings.
+func functionHintsFromModule(mod *core.Module) []constructorArgHint {
+	if mod == nil {
+		return nil
+	}
+	mainObj, _ := mod.MainObject()
+	var hints []constructorArgHint
+	for _, def := range mod.ObjectDefs {
+		if !def.Self().AsObject.Valid {
+			continue
+		}
+		obj := def.Self().AsObject.Value.Self()
+		prefix := obj.OriginalName + "."
+		if mainObj != nil && obj.OriginalName == mainObj.OriginalName {
+			prefix = ""
+		}
+		for _, fn := range obj.Functions {
+			for _, arg := range fn.Self().Args {
+				hint, ok := buildHintFromArg(arg.Self())
+				if !ok {
+					continue
+				}
+				hint.Name = prefix + fn.Self().Name + "." + hint.Name
+				hints = append(hints, hint)
+			}
+		}
+	}
+	return hints
 }
 
 // mainObjectFunctionNames lists the main object's functions in GraphQL field form, sorted.
