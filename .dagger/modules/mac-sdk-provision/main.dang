@@ -7,7 +7,7 @@ type MacSdkProvision {
   The Mac must have Go, uv, Node, Yarn, and Bun. Use toolPath to add directories on the Mac to PATH.
   A docker-image:// runner uses a Docker daemon that the Mac can reach. Set dockerHost to select that daemon.
   A tcp:// runner uses a running Dagger engine that the Mac can reach.
-  Return the test output. Fail the call if a suite fails.
+  Return a success message. Fail the call if a suite fails.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub run(
