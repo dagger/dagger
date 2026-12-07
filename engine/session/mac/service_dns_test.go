@@ -38,11 +38,15 @@ func TestMacServiceDNSPreservesSettings(t *testing.T) {
 require shift;
 my $lease = '127.77.1.1';
 my @original = ('192.0.2.53', '2001:db8::53');
-die 'did not restore static DNS' unless "@{restored_servers($lease, \@original, $lease)}" eq "@original";
-die 'did not restore automatic DNS' unless @{restored_servers($lease, [], $lease)} == 0;
-die 'overrode a replacement DNS list' if defined restored_servers($lease, \@original, '192.0.2.54');
-die 'overrode automatic DNS' if defined restored_servers($lease, \@original);
-die 'lost a new DNS server' unless "@{restored_servers($lease, \@original, $lease, '192.0.2.54')}" eq '192.0.2.54';
+die 'did not restore static DNS' unless "@{restored_servers($lease, \@original, undef, $lease)}" eq "@original";
+die 'did not restore automatic DNS' unless @{restored_servers($lease, [], undef, $lease)} == 0;
+die 'overrode a replacement DNS list' if defined restored_servers($lease, \@original, undef, '192.0.2.54');
+die 'overrode automatic DNS' if defined restored_servers($lease, \@original, undef);
+die 'lost a new DNS server' unless "@{restored_servers($lease, \@original, undef, $lease, '192.0.2.54')}" eq '192.0.2.54';
+my $replacement = '127.77.1.2';
+die 'did not switch to the remaining lease DNS' unless "@{restored_servers($lease, \@original, $replacement, $lease, '192.0.2.54')}" eq "$replacement 192.0.2.54";
+die 'overrode a replacement DNS list during handoff' if defined restored_servers($lease, \@original, $replacement, '192.0.2.54');
+
 `
 	output, err := exec.CommandContext(t.Context(), perl, "-e", verify, script).CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -63,7 +67,8 @@ require shift;
 my $tcp = alias_socket('127.0.0.1', 0, Socket::SOCK_STREAM());
 my $udp = alias_socket('127.0.0.1', $tcp->sockport, Socket::SOCK_DGRAM());
 print $tcp->sockport, "\n";
-run_server($udp, $tcp, { db => '127.77.0.1', 'db.example.test' => '127.77.0.1' }, ['127.0.0.1'], $ARGV[0]);
+my %aliases = map { $_ => '127.0.0.1' } qw(db db.example.test);
+run_server($udp, $tcp, sub { $aliases{$_[0]} }, ['127.0.0.1'], $ARGV[0]);
 `
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -90,7 +95,7 @@ run_server($udp, $tcp, { db => '127.77.0.1', 'db.example.test' => '127.77.0.1' }
 			require.Equal(t, dnsmessage.RCodeSuccess, reply.RCode)
 			require.Len(t, reply.Answers, 1)
 			require.Zero(t, reply.Answers[0].Header.TTL)
-			require.Equal(t, &dnsmessage.AResource{A: [4]byte{127, 77, 0, 1}}, reply.Answers[0].Body)
+			require.Equal(t, &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}}, reply.Answers[0].Body)
 
 			reply = sendServiceDNSQuery(t, network, addr, dnsQuery(t, name, dnsmessage.TypeAAAA))
 			require.True(t, reply.Authoritative)

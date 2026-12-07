@@ -17,7 +17,7 @@ import (
 //go:embed worker/service-dns.pl
 var serviceDNSScript string
 
-func (g *guest) startServiceDNS(ctx context.Context, bindings []*ServiceBinding, rootAuthorized bool) (stop func() error, rerr error) {
+func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop func() error, rerr error) {
 	args := []string{"/usr/bin/sudo", "-n", "--"}
 	var password string
 	if !rootAuthorized && g.config.usesScopedCuaRoot() {
@@ -29,9 +29,6 @@ func (g *guest) startServiceDNS(ctx context.Context, bindings []*ServiceBinding,
 		args = []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}
 	}
 	args = append(args, "/usr/bin/perl", "-e", serviceDNSScript, "--")
-	for index, binding := range bindings {
-		args = append(args, serviceBindingAddress(index), strings.Join(serviceBindingNames(binding), ","))
-	}
 	opts, err := g.sshOptions()
 	if err != nil {
 		return nil, err

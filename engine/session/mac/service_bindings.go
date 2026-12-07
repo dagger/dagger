@@ -148,9 +148,7 @@ func serviceBindingNames(binding *ServiceBinding) []string {
 	return names
 }
 
-func serviceBindingAddress(index int) string {
-	return "127.77.0." + strconv.Itoa(index+1)
-}
+const serviceBindingAddress = "127.0.0.1"
 
 //go:embed worker/service-relay.pl
 var serviceRelayScript string
@@ -179,12 +177,13 @@ type serviceRelay struct {
 	nestedPort uint32
 	err        error
 
-	mu       sync.Mutex
-	attached bool
-	pending  map[string]pendingServiceConnection
-	stopOnce sync.Once
-	stopErr  error
-	stopDNS  func() error
+	mu        sync.Mutex
+	attached  bool
+	pending   map[string]pendingServiceConnection
+	stopOnce  sync.Once
+	stopErr   error
+	stopDNS   func() error
+	stopNames func() error
 }
 
 func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding, rootAuthorized, nested bool) (string, string, error) {
@@ -205,12 +204,12 @@ func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding
 	if nested {
 		args = append(args, "--nested")
 	}
-	for i, binding := range bindings {
+	for _, binding := range bindings {
 		ports := make([]string, len(binding.Ports))
 		for i, port := range binding.Ports {
 			ports[i] = strconv.FormatUint(uint64(port), 10)
 		}
-		args = append(args, serviceBindingAddress(i), strings.Join(serviceBindingNames(binding), ","), strings.Join(ports, ","))
+		args = append(args, serviceBindingAddress, strings.Join(serviceBindingNames(binding), ","), strings.Join(ports, ","))
 	}
 	return argv(args), password, nil
 }
@@ -271,6 +270,11 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 		_ = relay.output.Close()
 		return nil, err
 	}
+	if len(bindings) > 0 {
+		relay.stopNames = func() error {
+			return g.removeServiceBindings(context.WithoutCancel(ctx), bindings, rootAuthorized)
+		}
+	}
 	ready := make(chan struct{})
 	go relay.readEvents(&stderr, ready, nested, bindings)
 	defer func() {
@@ -288,7 +292,7 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	select {
 	case <-ready:
 		if len(bindings) > 0 {
-			relay.stopDNS, err = g.startServiceDNS(ctx, bindings, rootAuthorized)
+			relay.stopDNS, err = g.startServiceDNS(ctx, rootAuthorized)
 			if err != nil {
 				return nil, err
 			}
@@ -391,6 +395,9 @@ func (r *serviceRelay) stop() error {
 			_ = r.output.Close()
 			<-r.done
 			r.stopErr = errors.Join(r.stopErr, errors.New("timed out stopping the Mac service relay"))
+		}
+		if r.stopNames != nil {
+			r.stopErr = errors.Join(r.stopErr, r.stopNames())
 		}
 	})
 	return r.stopErr
