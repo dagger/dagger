@@ -244,7 +244,7 @@ recent release's CLI and the registry credentials, calling the same functions
 git checkout "$ENGINE_VERSION"
 W="github.com/dagger/dagger@$ENGINE_VERSION"
 
-dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --callback .dagger/modules/go-client-dev/git-filter-callback.py --github-token env://GITHUB_TOKEN
+dagger -W "$W" call go-client release --source-repo https://github.com/dagger/dagger --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
 dagger -W "$W" call php-client release --source-tag "$ENGINE_VERSION" --github-token env://GITHUB_TOKEN
 dagger -W "$W" call java-client release --source-tag "$ENGINE_VERSION" --token env://MAVEN_CENTRAL_TOKEN --signing-key env://MAVEN_SIGNING_KEY --signing-passphrase env://MAVEN_SIGNING_PASSPHRASE
 dagger -W "$W" call ruby-client release --source-tag "$ENGINE_VERSION" --api-key env://RUBYGEMS_API_KEY
@@ -260,8 +260,6 @@ dagger -W "$W" -c "rust-client | release $ENGINE_VERSION env://CARGO_REGISTRY_TO
   minutes after the report checks `☕ Java SDK`, and the Central Portal refuses
   a version it already has. A Publish run that never started, or whose report
   has no `☕ Java SDK` line, published no Java library.
-- Pass `--callback` to the Go SDK: from the CLI, its default resolves against
-  the workspace root instead of the module's directory.
 - Call the Rust SDK through `dagger -c`: `dagger call` rejects it, because its
   constructor's `workspace` argument collides with the `--workspace` flag.
 - The Helm chart's publish step is private to the `release` module. Run its
