@@ -51,15 +51,6 @@ func TestArtifactDimensionViews(t *testing.T) {
 	}
 }
 
-func TestArtifactItemProjectionView(t *testing.T) {
-	for _, version := range []string{"v1.0.0-beta.31", artifactItemProjectionVersion} {
-		view := call.View(engine.APIViewVersion(version))
-		_, srv := newNestingTestServer(t, view)
-		items := srv.SchemaForView(view).Types["Artifacts"].Fields.ForName("items")
-		require.Equal(t, version == artifactItemProjectionVersion, items.Arguments.ForName("dimension") != nil)
-	}
-}
-
 func TestArtifactDimensionMetadataByView(t *testing.T) {
 	for _, version := range []string{"v1.0.0-beta.25", "v1.0.0-beta.26", "v1.0.0-beta.27", "v1.0.0-beta.28", artifactDimensionViewVersion} {
 		t.Run(version, func(t *testing.T) {

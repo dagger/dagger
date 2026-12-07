@@ -46,10 +46,7 @@ func TestGroupListedArtifacts(t *testing.T) {
 	first := listedArtifact{URI: "dag+check://?row=top", GroupURI: group}
 	second := listedArtifact{URI: "dag+check://?row=bottom", GroupURI: group}
 	require.Equal(t, []listedArtifact{first}, groupListedArtifacts([]listedArtifact{first}))
-	first.DimensionKeys = []struct{ Dimension, Key string }{{"Rows", "before.one"}}
-	second.DimensionKeys = []struct{ Dimension, Key string }{{"Rows", "before.two"}}
 	rows := groupListedArtifacts([]listedArtifact{first, second})
 	require.Len(t, rows, 1)
 	require.Equal(t, group, rows[0].URI)
-	require.Equal(t, []string{"before"}, rows[0].CollectionRoutes["Rows"])
 }

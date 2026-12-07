@@ -108,10 +108,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			items, err := keptExpansion(ctx, parent.EvaluationItems)
 			return core.ArtifactItems{Array: items}, err
 		}), artifactsFromContent),
-		dagql.Func("items", s.items).View(BeforeVersion(artifactItemProjectionVersion)).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
-		dagql.NodeFunc("items", s.projectedItems).View(AfterVersion(artifactItemProjectionVersion)).
-			Doc("List the selected artifacts. Discover collection keys without evaluating leaf values.").
-			Args(dagql.Arg("dimension").Doc("Return the distinct parent items in this collection dimension for the selected artifacts.")),
+		dagql.Func("items", s.items).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.Func("one", s.one).View(BeforeVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact; fail if there are zero or multiple matches. Several matches are listed, one address per line."),
 		dagql.NodeFunc("one", s.selectionOne).View(AfterVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
@@ -357,7 +354,6 @@ func (*artifactsSchema) pathDefinitions(ctx context.Context, parent *core.Artifa
 }
 
 const artifactDimensionViewVersion = core.ArtifactTypeColumnsVersion
-const artifactItemProjectionVersion = "v1.0.0-beta.32"
 
 type artifactDimensionViewArgs struct {
 	All bool `default:"false"`
@@ -441,15 +437,6 @@ func (*artifactsSchema) selectionDimensionItems(ctx context.Context, parent dagq
 
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) ([]*core.Artifact, error) {
 	return parent.Items(ctx)
-}
-
-func (s *artifactsSchema) projectedItems(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], args struct {
-	Dimension dagql.Optional[dagql.String]
-}) ([]*core.Artifact, error) {
-	if args.Dimension.Valid {
-		return s.selectionDimensionItems(ctx, parent, struct{ Dimension string }{args.Dimension.Value.String()})
-	}
-	return parent.Self().Items(ctx)
 }
 
 func (*artifactsSchema) one(ctx context.Context, parent *core.Artifacts, _ struct{}) (*core.Artifact, error) {

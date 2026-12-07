@@ -476,15 +476,14 @@ func artifactURIs(ctx context.Context, dag *dagger.Client, artifacts *core.Artif
 }
 
 type listedArtifact struct {
-	ModuleFlag                 string              `json:"-"`
-	OmitTypeKey                bool                `json:"-"`
-	OmitCLITypeKey             bool                `json:"-"`
-	CLIPath                    string              `json:"-"`
-	Presence                   []string            `json:"presence,omitempty"`
-	CollectionRoutes           map[string][]string `json:"collectionRoutes,omitempty"`
-	DisplayKeys                map[string]string   `json:"-"`
-	PresenceNames              map[string]string   `json:"-"`
-	CollectionItem             bool                `json:"-"`
+	ModuleFlag                 string            `json:"-"`
+	OmitTypeKey                bool              `json:"-"`
+	OmitCLITypeKey             bool              `json:"-"`
+	CLIPath                    string            `json:"-"`
+	Presence                   []string          `json:"presence,omitempty"`
+	DisplayKeys                map[string]string `json:"-"`
+	PresenceNames              map[string]string `json:"-"`
+	CollectionItem             bool              `json:"-"`
 	URI, GroupURI, Description string
 	ModuleName                 string
 	LoadError                  string
@@ -528,7 +527,7 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	vars := map[string]any{"id": id, "absolute": opts.absolute}
 	args := "$id: ID!, $absolute: Boolean!"
 	if opts.dimension != nil {
-		field = "items(dimension: $dimension)"
+		field = "dimensionItems(dimension: $dimension)"
 		args += ", $dimension: String!"
 		vars["dimension"] = opts.dimension.Identifier
 	}
@@ -558,8 +557,14 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 	}
 	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: vars}, &dagger.Response{Data: &response})
-	if compatible := legacyItemQuery(query, err); compatible != query {
-		err = dag.Do(ctx, &dagger.Request{Query: compatible, Variables: vars}, &dagger.Response{Data: &response})
+	var httpErr *graphql.HTTPError
+	if errors.As(err, &httpErr) && len(httpErr.Response.Errors) == 1 {
+		e := httpErr.Response.Errors[0]
+		if e != nil && len(e.Path) == 0 && e.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
+			strings.HasPrefix(e.Message, `Unknown argument "all" on field "Artifact.dimensionKeys"`) {
+			query = strings.Replace(query, "dimensionKeys(all: true)", "dimensionKeys", 1)
+			err = dag.Do(ctx, &dagger.Request{Query: query, Variables: vars}, &dagger.Response{Data: &response})
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -596,29 +601,6 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 	}
 	return response.Node.Items, nil
-}
-
-// Retry only when an older engine rejects an argument during query validation.
-func legacyItemQuery(query string, err error) string {
-	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) {
-		return query
-	}
-	compatible := query
-	for _, e := range httpErr.Response.Errors {
-		if e == nil || len(e.Path) != 0 || e.Extensions["code"] != "GRAPHQL_VALIDATION_FAILED" {
-			return query
-		}
-		switch {
-		case strings.HasPrefix(e.Message, `Unknown argument "dimension" on field "Artifacts.items"`):
-			compatible = strings.Replace(compatible, "items(dimension: $dimension)", "dimensionItems(dimension: $dimension)", 1)
-		case strings.HasPrefix(e.Message, `Unknown argument "all" on field "Artifact.dimensionKeys"`):
-			compatible = strings.Replace(compatible, "dimensionKeys(all: true)", "dimensionKeys", 1)
-		default:
-			return query
-		}
-	}
-	return compatible
 }
 
 func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, dimensions, selected artifact.Dimensions, all *core.Artifacts) error {

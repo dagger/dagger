@@ -55,7 +55,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 					Dimensions []string
 					Items      []item
 				}
-				Checks struct{ Items, Rows []item }
+				Checks struct{ Items []item }
 			}
 		}
 	}
@@ -66,7 +66,6 @@ func (*Cell) Check() error { panic("check must stay deferred") }
   }
   checks: filterTypes(types: ["Check"]) {
     items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
-    rows: items(dimension: "CollectionsRows") { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
   }
 } } }`, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
@@ -95,10 +94,6 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 		}
 		return result
 	}
-	require.ElementsMatch(t, []map[string]string{
-		{"module": "collections", "CollectionsRows": "top", "name": "."},
-		{"module": "collections", "CollectionsRows": "bottom", "name": "."},
-	}, coordinateMaps(response.CurrentWorkspace.Artifacts.Checks.Rows))
 	require.ElementsMatch(t, wantCells, coordinateMaps(cells.Items))
 	require.ElementsMatch(t, wantChecks, coordinateMaps(response.CurrentWorkspace.Artifacts.Checks.Items))
 	out, err = base.With(daggerExec("list", "collections-cells", "-a")).Stdout(ctx)
