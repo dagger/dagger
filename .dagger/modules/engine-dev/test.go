@@ -119,10 +119,10 @@ func (dev *EngineDev) Test(
 	return err
 }
 
-// Run the tests of another Go module, such as the Go SDK's, in the caller's
-// container, as Test runs the engine's: each package's test binary is built
-// by dagger/go's per-package build and run with otelgotest from its package's
-// directory, several packages at once.
+// Run the tests of another Go module, such as the Go client library's, in the
+// caller's container, as Test runs the engine's: each package's test binary
+// is built by dagger/go's per-package build and run with otelgotest from its
+// package's directory, several packages at once.
 // +cache="session"
 func (dev *EngineDev) TestModule(
 	ctx context.Context,

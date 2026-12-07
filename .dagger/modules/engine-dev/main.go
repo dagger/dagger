@@ -142,7 +142,7 @@ func (dev *EngineDev) WithEngineConfig(key, value string) *EngineDev {
 
 // Build the engine with the Go builds its image's entries ship, as a release
 // does. An engine of the image's own build makes them (imageEntries). An
-// engine built without ships only the built-in SDKs' files in its entries.
+// engine built without ships only the client payloads in its entries.
 func (dev *EngineDev) WithImageEntries() *EngineDev {
 	dev.ImageEntries = true
 	return dev
@@ -170,9 +170,9 @@ func (dev *EngineDev) Container(
 	if err != nil {
 		return nil, err
 	}
-	// The built-in SDKs' files reach the engine only through its image's
+	// The client payloads reach the engine only through its image's
 	// entries, so every image ships them, made for its platform.
-	sdks, err := builder.sdkFiles(ctx)
+	payloads, err := builder.clientPayloads(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func (dev *EngineDev) Container(
 		_, err = ctr.Sync(ctx)
 		return err
 	})
-	entries, digests, err := dev.imageEntries(ctx, native, builder.Platform(), sdks, dev.ImageEntries)
+	entries, digests, err := dev.imageEntries(ctx, native, builder.Platform(), payloads, dev.ImageEntries)
 	builtErr := engineBuilt.Wait()
 	if err != nil {
 		return nil, fmt.Errorf("engine image entries: %w", err)
@@ -210,8 +210,8 @@ func (dev *EngineDev) Container(
 	if err != nil {
 		return nil, err
 	}
-	for _, sdk := range sdks {
-		ctr = ctr.WithEnvVariable(sdk.EnvName, digests[sdk.Name])
+	for _, payload := range payloads {
+		ctr = ctr.WithEnvVariable(payload.EnvName, digests[payload.Name])
 	}
 	return ctr, nil
 }
@@ -290,16 +290,17 @@ func (dev *EngineDev) goSDK(ctx context.Context) (*dagger.Directory, error) {
 }
 
 // imageEntries are the cache entries an engine image of platform ships, which
-// the engine merges at start, and the content digest of each built-in SDK's
-// files by its name. They are the SDKs' files, sdks, and the Go SDK's
-// container made from its files; and with goBuilds, what Go module runtimes
-// build with: the builds of the standard library and of what generated Go
-// module code imports, the built-in Go SDK's (goImageEntriesSeed) and
-// go-sdk's (goSDKImageEntriesSeed), gobuild's binary, which dagger/go builds
-// every runtime with, and what a fresh engine would fetch to build with them
-// (dagger/go's tree and the two images the builds run in). dagger/go declares
-// each build as made for the platform it compiles for (Directory.withPlatform),
-// so an engine of the image's platform finds the builds made for it here.
+// the engine merges at start, and the content digest of each client payload
+// by its name. They are the client payloads, payloads, and the Go SDK's
+// container made from the Go client payload; and with goBuilds, what Go
+// module runtimes build with: the builds of the standard library and of what
+// generated Go module code imports, the built-in Go SDK's
+// (goImageEntriesSeed) and go-sdk's (goSDKImageEntriesSeed), gobuild's
+// binary, which dagger/go builds every runtime with, and what a fresh engine
+// would fetch to build with them (dagger/go's tree and the two images the
+// builds run in). dagger/go declares each build as made for the platform it
+// compiles for (Directory.withPlatform), so an engine of the image's
+// platform finds the builds made for it here.
 //
 // An engine of the image's own build makes them, inside one exec, on state of
 // its own (withSeedEngine): whatever the engine running this build holds is
@@ -309,12 +310,12 @@ func (dev *EngineDev) goSDK(ctx context.Context) (*dagger.Directory, error) {
 // build is (releaseEntries), and builds whatever they don't hold; what it
 // takes from them through an equivalent result it exports under its own
 // recipe or with its contents. builder builds what runs here.
-func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platform string, sdks []sdkFiles, goBuilds bool) (*dagger.Directory, map[string]string, error) {
+func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platform string, payloads []clientPayload, goBuilds bool) (*dagger.Directory, map[string]string, error) {
 	engine, err := dev.engine(ctx, builder, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
-	ctr, exporter, err := dev.entriesTool(ctx, builder, engine, platform, sdks, goBuilds)
+	ctr, exporter, err := dev.entriesTool(ctx, builder, engine, platform, payloads, goBuilds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -323,33 +324,33 @@ func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platfo
 		seed = releaseEntries(ctx, platform)
 	}
 	const out = "/entries"
-	const sdkDigests = "/sdk-digests.json"
-	ran := dev.withSeedEngine(ctr, seed, append(exporter, "-out", out, "-sdk-digests", sdkDigests))
+	const payloadDigests = "/sdk-digests.json"
+	ran := dev.withSeedEngine(ctr, seed, append(exporter, "-out", out, "-sdk-digests", payloadDigests))
 	if err := entriesExported(ctx, ran, exporter); err != nil {
 		return nil, nil, err
 	}
-	raw, err := ran.File(sdkDigests).Contents(ctx)
+	raw, err := ran.File(payloadDigests).Contents(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	digests := map[string]string{}
 	if err := json.Unmarshal([]byte(raw), &digests); err != nil {
-		return nil, nil, fmt.Errorf("the built-in SDKs' digests: %w", err)
+		return nil, nil, fmt.Errorf("the client payloads' digests: %w", err)
 	}
-	for _, sdk := range sdks {
-		if digests[sdk.Name] == "" {
-			return nil, nil, fmt.Errorf("the built-in SDKs' digests name none for %s", sdk.Name)
+	for _, payload := range payloads {
+		if digests[payload.Name] == "" {
+			return nil, nil, fmt.Errorf("the client payloads' digests name none for %s", payload.Name)
 		}
 	}
 	return ran.Directory(out), digests, nil
 }
 
 // entriesTool is client with what cmd/engine-image-entries needs to make an
-// image of platform's entries, with the built-in SDKs' files, sdks, and with
+// image of platform's entries, with the client payloads, payloads, and with
 // goBuilds the Go builds, on the engine client is a client of, and the
 // command that makes them, but for its -out and -sdk-digests. builder builds
 // what runs here.
-func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client *dagger.Container, platform string, sdks []sdkFiles, goBuilds bool) (*dagger.Container, []string, error) {
+func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client *dagger.Container, platform string, payloads []clientPayload, goBuilds bool) (*dagger.Container, []string, error) {
 	client = client.
 		WithMountedFile("/usr/local/bin/engine-image-entries", builder.imageEntriesBinary())
 	exporter := []string{"engine-image-entries",
@@ -360,10 +361,10 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client 
 		// build.
 		"-source-date-epoch", strconv.Itoa(imageSourceDateEpoch),
 	}
-	for _, sdk := range sdks {
-		path := "/builtin-sdks/" + sdk.Name
-		client = client.WithMountedDirectory(path, sdk.Dir)
-		exporter = append(exporter, "-sdk", sdk.Name+"="+path)
+	for _, payload := range payloads {
+		path := "/builtin-sdks/" + payload.Name
+		client = client.WithMountedDirectory(path, payload.Dir)
+		exporter = append(exporter, "-sdk", payload.Name+"="+path)
 	}
 	if !goBuilds {
 		return client, exporter, nil
@@ -565,12 +566,12 @@ func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sdks, err := builder.sdkFiles(ctx)
+	payloads, err := builder.clientPayloads(ctx)
 	if err != nil {
 		return err
 	}
 	// An engine of this build, on state of its own, which it prunes.
-	ctr, exporter, err := dev.entriesTool(ctx, builder, engine, builder.Platform(), sdks, true)
+	ctr, exporter, err := dev.entriesTool(ctx, builder, engine, builder.Platform(), payloads, true)
 	if err != nil {
 		return err
 	}
@@ -596,7 +597,7 @@ echo "the two makings ship the same $(wc -l < /blobs) blobs"
 
 // The build steps that have built to different bytes before build to the
 // same bytes when they run twice: QEMU's emulators and the Go and Python
-// SDKs' files. Two engines that each build the image then hold the same
+// client payloads. Two engines that each build the image then hold the same
 // image, and the cache can serve what one built on it to the other.
 // ReleaseDryRun checks it.
 func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
@@ -801,7 +802,7 @@ func withoutOuterSession(args ...string) []string {
 }
 
 // Introspect the engine API schema, and return it as a json-encoded file.
-// This file is used by SDKs to generate clients. It is the engine's answer to
+// This file is used to generate clients. It is the engine's answer to
 // an introspection query from a client of its own version, computed
 // in-process by the introspect tool, so no engine is built or started.
 func (dev *EngineDev) IntrospectionJSON(ctx context.Context) (*dagger.File, error) {
@@ -907,7 +908,7 @@ func (dev *EngineDev) ReleaseDryRun(ctx context.Context) error {
 	return parallel.New().
 		WithJob("build the release's engine images", func(ctx context.Context) error {
 			// As Publish builds them, without pushing them.
-			// FIXME: why not from HEAD like the SDKs?
+			// FIXME: why not from HEAD like the client libraries?
 			results, err := dev.WithImageEntries().buildTargets(ctx, []string{"main"})
 			if err != nil {
 				return err

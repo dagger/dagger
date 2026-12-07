@@ -82,18 +82,18 @@ func (build *Builder) withRerun(ctr *dagger.Container) *dagger.Container {
 }
 
 // rerunOutputs are the outputs of the build steps that have built to
-// different bytes before, by what they are: QEMU's emulators, the Go SDK's
-// files and the Python SDK's.
+// different bytes before, by what they are: QEMU's emulators, the Go client
+// payload and the Python client payload.
 func (build *Builder) rerunOutputs(ctx context.Context) (map[string]*dagger.Directory, error) {
 	qemu, _ := build.qemuBins()
-	goFiles, err := build.goSDKFiles(ctx)
+	goPayload, err := build.goClientPayload(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]*dagger.Directory{
-		"QEMU's emulators":       qemu,
-		"the Go SDK's files":     goFiles,
-		"the Python SDK's files": build.pythonSDKFiles(),
+		"QEMU's emulators":          qemu,
+		"the Go client payload":     goPayload,
+		"the Python client payload": build.pythonClientPayload(),
 	}, nil
 }
 

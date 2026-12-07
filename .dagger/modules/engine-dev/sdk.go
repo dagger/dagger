@@ -21,30 +21,30 @@ import (
 	"github.com/dagger/dagger/sdk/typescript/runtime/tsdistconsts"
 )
 
-// sdkFiles are a built-in SDK's files. The engine image's entries ship them as
-// a directory, and the engine finds it by its content digest, which the
-// image gives in the variable EnvName.
-type sdkFiles struct {
-	// Name names the SDK: go, python or typescript.
+// clientPayload is the files the engine image ships for one language. The
+// image's entries ship them as a directory, and the engine finds it by its
+// content digest, which the image gives in the variable EnvName.
+type clientPayload struct {
+	// Name names the client payload: go, python or typescript.
 	Name    string
 	EnvName string
 	Dir     *dagger.Directory
 }
 
-// sdkFiles are the built-in SDKs' files, for the image of build's platform.
-func (build *Builder) sdkFiles(ctx context.Context) ([]sdkFiles, error) {
-	goFiles, err := build.goSDKFiles(ctx)
+// clientPayloads are the client payloads, for the image of build's platform.
+func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, error) {
+	goPayload, err := build.goClientPayload(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return []sdkFiles{
-		{Name: "go", EnvName: distconsts.GoSDKDigestEnvName, Dir: goFiles},
-		{Name: "python", EnvName: distconsts.PythonSDKDigestEnvName, Dir: build.pythonSDKFiles()},
-		{Name: "typescript", EnvName: distconsts.TypescriptSDKDigestEnvName, Dir: build.typescriptSDKFiles()},
+	return []clientPayload{
+		{Name: "go", EnvName: distconsts.GoSDKDigestEnvName, Dir: goPayload},
+		{Name: "python", EnvName: distconsts.PythonSDKDigestEnvName, Dir: build.pythonClientPayload()},
+		{Name: "typescript", EnvName: distconsts.TypescriptSDKDigestEnvName, Dir: build.typescriptClientPayload()},
 	}, nil
 }
 
-func (build *Builder) pythonSDKFiles() *dagger.Directory {
+func (build *Builder) pythonClientPayload() *dagger.Directory {
 	pythonImageSource := build.source.Directory("sdk/python/runtime/images/base")
 	uvImageSource := build.source.Directory("sdk/python/runtime/images/uv")
 
@@ -143,12 +143,12 @@ os.chmod(path + ".sorted", os.stat(path).st_mode)
 os.replace(path + ".sorted", path)
 `
 
-const typescriptSDKTSXVersion = "4.15.6"
+const typescriptClientPayloadTSXVersion = "4.15.6"
 
-func (build *Builder) typescriptSDKFiles() *dagger.Directory {
+func (build *Builder) typescriptClientPayload() *dagger.Directory {
 	tsxNodeModule := core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
 		From(tsdistconsts.DefaultNodeImageRef).
-		WithExec([]string{"npm", "install", "-g", fmt.Sprintf("tsx@%s", typescriptSDKTSXVersion)}).
+		WithExec([]string{"npm", "install", "-g", fmt.Sprintf("tsx@%s", typescriptClientPayloadTSXVersion)}).
 		Directory("/usr/local/lib/node_modules/tsx")
 
 	rootfs := core.NewDirectory().WithDirectory("/", build.source.Directory("sdk/typescript"), dagger.DirectoryWithDirectoryOpts{
@@ -178,13 +178,13 @@ func (build *Builder) typescriptSDKFiles() *dagger.Directory {
 		WithDirectory("/src", rootfs).
 		// Install from the committed yarn.lock (bun migrates it) instead of
 		// resolving package.json ranges against whatever is newest on npm.
-		// It's added to the builder only, so it isn't shipped in the SDK image.
+		// It's added to the builder only, so the client payload doesn't ship it.
 		WithFile("/src/yarn.lock", build.source.File("sdk/typescript/yarn.lock")).
 		WithWorkdir("/src").
 		WithExec([]string{"bun", "install", "--frozen-lockfile"}).
 		// Create introspector binary
 		WithExec([]string{"bun", "build", "src/module/entrypoint/introspection_entrypoint.ts", "--compile", "--outfile", "/bin/ts-introspector"}).
-		// Build the SDK bundled that contains the whole static library + default client
+		// Build the bundle that contains the whole static library + default client
 		// The bundle works for all runtimes as long as we target node since deno & bun have compatibility API for node.
 		WithExec([]string{"bun", "build", "./src/index.ts", "--external=typescript", "--target=node", "--outfile", "/out-node/core.js"}).
 		// Emit type declaration for these files
@@ -216,20 +216,20 @@ func (build *Builder) exportDriver() *dagger.File {
 	})
 }
 
-// goSDKFiles are the built-in Go SDK's files: the codegen binary and the
-// export driver in usr/local/bin, the SDK's Dang module in sdk/runtime, the
+// goClientPayload is the Go client payload: the codegen binary and the
+// export driver in usr/local/bin, the Go SDK module in sdk/runtime, the
 // module cache codegen starts from in go/pkg/mod, and in apk what installing
 // git and SSH adds to the Go toolchain image. The engine puts them on that
 // image (core/sdk's goSDKContainer).
-func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error) {
+func (build *Builder) goClientPayload(ctx context.Context) (*dagger.Directory, error) {
 	seedMod, libVersion, err := goModuleSeed(ctx, build.source)
 	if err != nil {
 		return nil, err
 	}
-	sdkCache := build.withRerun(core.NewContainer().From(golangImage)).
+	modCache := build.withRerun(core.NewContainer().From(golangImage)).
 		// pre-cache what module codegen downloads for a generated module (see
-		// goModuleSeed): the pinned SDK version, everything `go mod tidy`
-		// needs, and the version info `go get` reads
+		// goModuleSeed): the pinned client library version, everything
+		// `go mod tidy` needs, and the version info `go get` reads
 		WithDirectory("/seed", seedMod).
 		WithWorkdir("/seed").
 		WithExec([]string{"go", "get", "dagger.io/dagger@" + libVersion}).
@@ -260,7 +260,7 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 		// Go's checksum database answers are left out: each records the
 		// database's size and signature when it was fetched, so they would
 		// make these files different on every build.
-		WithDirectory("go/pkg/mod", sdkCache.Directory("/go/pkg/mod").WithoutDirectory("cache/download/sumdb")), nil
+		WithDirectory("go/pkg/mod", modCache.Directory("/go/pkg/mod").WithoutDirectory("cache/download/sumdb")), nil
 }
 
 // goImageEntriesSeed is the Go module whose dependencies' builds the engine
@@ -409,7 +409,7 @@ func (build *Builder) goSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.D
 // goModuleSeed returns a Go module shaped like the ones module codegen
 // generates, and the dagger.io/dagger version codegen pins in them.
 //
-// The module has the Go SDK's requirements, the SDK's go.sum, and the
+// The module has the Go client library's requirements, its go.sum, and the
 // third-party imports of generated code (sdk/go/internal/codegendeps).
 // Running codegen's
 // commands in it fills the module cache with what codegen downloads for a
