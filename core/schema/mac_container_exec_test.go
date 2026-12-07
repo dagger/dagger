@@ -163,33 +163,66 @@ func TestMacContainerServiceBinding(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, srv := env.open(t)
 	dagql.Fields[*core.Query]{
-		dagql.Func("macTestService", func(context.Context, *core.Query, struct{}) (*core.Service, error) {
-			return &core.Service{}, nil
+		dagql.Func("macTestService", func(_ context.Context, _ *core.Query, args struct{ Name string }) (*core.Service, error) {
+			return &core.Service{CustomHostname: args.Name}, nil
+		}),
+		dagql.Func("macTestTunnel", func(ctx context.Context, _ *core.Query, args struct{ Service core.ServiceID }) (*core.Service, error) {
+			upstream, err := args.Service.Load(ctx, dagql.CurrentDagqlServer(ctx))
+			return &core.Service{TunnelUpstream: upstream}, err
 		}),
 	}.Install(srv)
-	var base, bound, rebound, next dagql.ObjectResult[*core.MacContainer]
-	var service dagql.ObjectResult[*core.Service]
+	var base, bound, rebound, grouped, replaced, canonical, next dagql.ObjectResult[*core.MacContainer]
+	var service, replacement, tunnel dagql.ObjectResult[*core.Service]
 	require.NoError(t, srv.Select(ctx, srv.Root(), &base, dagql.Selector{Field: "mac"}))
-	require.NoError(t, srv.Select(ctx, srv.Root(), &service, dagql.Selector{Field: "macTestService"}))
+	selectService := func(name string) dagql.Selector {
+		return dagql.Selector{Field: "macTestService", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}}}
+	}
+	require.NoError(t, srv.Select(ctx, srv.Root(), &service, selectService("dockerd")))
+	require.NoError(t, srv.Select(ctx, srv.Root(), &replacement, selectService("registry")))
 	id, err := service.ID()
 	require.NoError(t, err)
-	bind := func(alias string) dagql.Selector {
+	require.NoError(t, srv.Select(ctx, srv.Root(), &tunnel, dagql.Selector{Field: "macTestTunnel", Args: []dagql.NamedInput{{Name: "service", Value: dagql.NewID[*core.Service](id)}}}))
+	bind := func(alias string, service dagql.ObjectResult[*core.Service]) dagql.Selector {
+		id, err := service.ID()
+		require.NoError(t, err)
 		return dagql.Selector{Field: "withServiceBinding", Args: []dagql.NamedInput{
 			{Name: "alias", Value: dagql.String(alias)}, {Name: "service", Value: dagql.NewID[*core.Service](id)},
 		}}
 	}
-	require.ErrorContains(t, srv.Select(ctx, base, &bound, bind("invalid alias")), "invalid Mac service alias")
-	require.NoError(t, srv.Select(ctx, base, &bound, bind("docker")))
+	require.ErrorContains(t, srv.Select(ctx, base, &bound, bind("invalid alias", service)), "invalid Mac service alias")
+	require.ErrorContains(t, srv.Select(ctx, base, &bound, bind("docker", tunnel)), "a host.tunnel service listens on the client host")
+	require.NoError(t, srv.Select(ctx, base, &bound, bind("docker", service)))
 	require.Empty(t, base.Self().Services)
-	require.NoError(t, srv.Select(ctx, bound, &rebound, bind("Docker")))
+	require.NoError(t, srv.Select(ctx, bound, &rebound, bind("Docker", service)))
 	require.Len(t, rebound.Self().Services, 1)
-	require.NoError(t, srv.Select(ctx, rebound, &next, dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+	require.NoError(t, srv.Select(ctx, rebound, &grouped, bind("engine", service)))
+	exec := dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
 		{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
 		{Name: "discardMachineChanges", Value: dagql.Boolean(true)},
-	}}))
+	}}
+	require.NoError(t, srv.Select(ctx, grouped, &next, exec))
 	action := next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
 	require.Len(t, action.Services, 1)
-	require.Equal(t, "docker", action.Services[0].Hostname)
+	require.Equal(t, "dockerd", action.Services[0].Hostname)
+	require.Equal(t, core.AliasSet{"docker", "engine"}, action.Services[0].Aliases)
+	require.Equal(t, []string{"docker", "engine"}, action.Spec.ServiceAliases)
 	require.NotEmpty(t, action.Spec.Nonce)
 	require.True(t, action.Spec.Action.SkipCache)
+
+	require.NoError(t, srv.Select(ctx, grouped, &replaced, bind("Docker", replacement)))
+	require.NoError(t, srv.Select(ctx, replaced, &next, exec))
+	action = next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Len(t, action.Services, 2)
+	require.Equal(t, "registry", action.Services[0].Hostname)
+	require.Equal(t, core.AliasSet{"docker"}, action.Services[0].Aliases)
+	require.Equal(t, "dockerd", action.Services[1].Hostname)
+	require.Equal(t, core.AliasSet{"engine"}, action.Services[1].Aliases)
+	require.Equal(t, "dockerd", grouped.Self().Services[0].Hostname)
+
+	require.NoError(t, srv.Select(ctx, base, &canonical, bind("", service)))
+	require.NoError(t, srv.Select(ctx, canonical, &next, bind("", service), exec))
+	action = next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Len(t, action.Services, 1)
+	require.Equal(t, "dockerd", action.Services[0].Hostname)
+	require.Empty(t, action.Services[0].Aliases)
 }

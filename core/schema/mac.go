@@ -41,8 +41,8 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.Func("withWorkdir", s.workdir).Doc("Set the working directory for later operations. The initial working directory is the container root."),
 		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for later commands."),
 		dagql.Func("withServiceBinding", s.withServiceBinding).
-			Doc("Make a service's exposed TCP ports available to Mac commands under the given hostname.").
-			Args(dagql.Arg("alias").Doc("A DNS label for the service inside the guest."), dagql.Arg("service").Doc("The service to bind.")),
+			Doc("Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.").
+			Args(dagql.Arg("alias").Doc("A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only."), dagql.Arg("service").Doc("The service to bind.")),
 		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).Doc("Supply a secret variable to later commands."),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
@@ -291,25 +291,11 @@ func (macSchema) env(_ context.Context, t *core.MacContainer, a struct{ Name, Va
 }
 
 func (macSchema) withServiceBinding(ctx context.Context, c *core.MacContainer, args containerWithServiceBindingArgs) (*core.MacContainer, error) {
-	if !mac.ValidServiceAlias(args.Alias) {
-		return nil, fmt.Errorf("invalid Mac service alias %q", args.Alias)
-	}
 	service, err := args.Service.Load(ctx, dagql.CurrentDagqlServer(ctx))
 	if err != nil {
 		return nil, err
 	}
-	cp := *c
-	cp.Services = slices.Clone(c.Services)
-	alias := strings.ToLower(args.Alias)
-	binding := core.ServiceBinding{Hostname: alias, Aliases: core.AliasSet{alias}, Service: service}
-	for i, existing := range cp.Services {
-		if existing.Hostname == alias {
-			cp.Services[i] = binding
-			return &cp, nil
-		}
-	}
-	cp.Services = append(cp.Services, binding)
-	return &cp, nil
+	return c.WithServiceBinding(ctx, service, args.Alias)
 }
 
 func (macSchema) secret(ctx context.Context, t *core.MacContainer, a struct {

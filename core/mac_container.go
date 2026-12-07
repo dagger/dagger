@@ -62,6 +62,41 @@ func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectRes
 	}
 }
 
+func (c *MacContainer) WithServiceBinding(ctx context.Context, service dagql.ObjectResult[*Service], alias string) (*MacContainer, error) {
+	if alias != "" && !mac.ValidServiceAlias(alias) {
+		return nil, fmt.Errorf("invalid Mac service alias %q", alias)
+	}
+	if err := validateMacServiceTarget(service); err != nil {
+		return nil, err
+	}
+	alias = strings.ToLower(alias)
+	binding, digest, err := newServiceBinding(ctx, service, alias)
+	if err != nil {
+		return nil, err
+	}
+	cp := *c
+	// Keep one entry per caller alias so replacing an alias does not replace
+	// the other aliases for that service. The action groups entries by service.
+	cp.Services = slices.Clone(c.Services)
+	for i, existing := range cp.Services {
+		if alias != "" && slices.Contains(existing.Aliases, alias) {
+			cp.Services[i] = binding
+			return &cp, nil
+		}
+		if alias == "" && len(existing.Aliases) == 0 {
+			existingDigest, err := existing.Service.ContentPreferredDigest(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if existingDigest == digest {
+				return &cp, nil
+			}
+		}
+	}
+	cp.Services = append(cp.Services, binding)
+	return &cp, nil
+}
+
 func (c *MacContainer) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	var deps []dagql.AnyResult
 	if err := attachMacInput(&c.Machine, &deps, attach); err != nil {
@@ -126,7 +161,14 @@ func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot, NestedSession: !a.DisableDaggerInDagger,
 	}
 	for _, binding := range c.Services {
-		spec.ServiceAliases = append(spec.ServiceAliases, binding.Hostname)
+		// The spec keeps the caller aliases aligned with the service IDs. The
+		// loader derives the canonical name from each service, including when
+		// replaying specs from before canonical names were supported.
+		alias := ""
+		if len(binding.Aliases) != 0 {
+			alias = binding.Aliases[0]
+		}
+		spec.ServiceAliases = append(spec.ServiceAliases, alias)
 	}
 	if action.SkipCache || len(spec.SecretNames) > 0 {
 		spec.Nonce = rand.Text()
@@ -222,13 +264,9 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 			return res, err
 		}
 	}
-	for i, id := range a.Services {
-		service, err := id.Load(ctx, srv)
-		if err != nil {
-			return res, err
-		}
-		alias := spec.ServiceAliases[i]
-		lazy.Services = append(lazy.Services, ServiceBinding{Service: service, Hostname: alias, Aliases: AliasSet{alias}})
+	lazy.Services, err = loadMacServiceBindings(ctx, srv, a.Services, spec.ServiceAliases)
+	if err != nil {
+		return res, err
 	}
 	for _, id := range a.Secrets {
 		secret, err := id.Load(ctx, srv)

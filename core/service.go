@@ -1719,6 +1719,22 @@ type ServiceBinding struct {
 	Aliases  AliasSet
 }
 
+func newServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (ServiceBinding, digest.Digest, error) {
+	svcDigest, err := svc.ContentPreferredDigest(ctx)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	host, err := svc.Self().Hostname(ctx, svcDigest)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	binding := ServiceBinding{Service: svc, Hostname: host}
+	if alias != "" {
+		binding.Aliases = AliasSet{alias}
+	}
+	return binding, svcDigest, nil
+}
+
 // recordBoundServiceFQDNs notes, for each freshly started binding, the fully
 // qualified name the running service registered in DNS under, so the executor
 // can resolve it directly instead of re-deriving the bare hostname against the

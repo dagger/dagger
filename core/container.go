@@ -7609,28 +7609,11 @@ func (container *Container) WithoutExposedPort(port int, protocol NetworkProtoco
 
 // mutates container caller must have handled cloning or creating a new child.
 func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (*Container, error) {
-	svcDig, err := svc.ContentPreferredDigest(ctx)
+	binding, _, err := newServiceBinding(ctx, svc, alias)
 	if err != nil {
 		return nil, err
 	}
-	host, err := svc.Self().Hostname(ctx, svcDig)
-	if err != nil {
-		return nil, err
-	}
-
-	var aliases AliasSet
-	if alias != "" {
-		aliases = AliasSet{alias}
-	}
-
-	container.Services.Merge(ServiceBindings{
-		{
-			Service:  svc,
-			Hostname: host,
-			Aliases:  aliases,
-		},
-	})
-
+	container.Services.Merge(ServiceBindings{binding})
 	return container, nil
 }
 
