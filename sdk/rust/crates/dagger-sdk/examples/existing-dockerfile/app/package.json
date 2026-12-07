@@ -44,5 +44,8 @@
   "type": "module",
   "devDependencies": {
     "@dagger.io/dagger": "^0.3.2"
+  },
+  "overrides": {
+    "body-parser": "1.20.9"
   }
 }
