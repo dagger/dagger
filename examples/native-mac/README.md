@@ -91,7 +91,7 @@ Run this command from the repository root.
 dagger -m ./examples/native-mac api call service-bindings
 ```
 
-The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a guest port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command checks both HTTP responses and prints `first` and `second` on separate lines.
+The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a guest port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command verifies that each guest port differs from 4242 and from the other guest port. It prints each URL with the response it received.
 
 ## Build and test with Xcode
 
