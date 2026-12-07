@@ -5,10 +5,13 @@ package mac
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +21,17 @@ import (
 const sharedGatewayHelperEnv = "DAGGER_TEST_SHARED_GATEWAY_HELPER"
 
 func TestMain(m *testing.M) {
+	// Live provider tests install their own executable as the Cua gateway adapter.
+	if len(os.Args) == 4 && os.Args[1] == "internal-cua-gateway" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := RunCUAGateway(ctx, os.Args[2], os.Args[3])
+		stop()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if filepath.Base(os.Args[0]) == "cua-netgw" && os.Getenv(sharedGatewayHelperEnv) == "1" {
 		// The cleanup code inspects the real process arguments, but the
 		// helper never opens a socket or starts a gateway.

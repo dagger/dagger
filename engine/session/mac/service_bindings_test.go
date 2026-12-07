@@ -140,6 +140,13 @@ allowRoot = false
 	require.NoError(t, err)
 	g.localDir, err = os.MkdirTemp("/private/tmp", "dagger-service-")
 	require.NoError(t, err)
+	readResolvers := func() string {
+		t.Helper()
+		resolvers, err := g.runOnLease(ctx, "/usr/bin/awk '/^nameserver /{print}' /etc/resolv.conf", nil)
+		require.NoError(t, err)
+		return resolvers
+	}
+	originalResolvers := readResolvers()
 
 	bindings := []*ServiceBinding{
 		{Alias: "dagger-service-one", Names: []string{"dagger-service-one", "alternate-alias", "content-id", "content-id.scope.dagger.local"}, Ports: []uint32{80}},
@@ -168,8 +175,16 @@ allowRoot = false
 	require.NoError(t, err)
 	require.Equal(t, []string{"1"}, header.Get(ServiceBindingHeader))
 
-	for _, binding := range bindings {
+	for i, binding := range bindings {
 		for _, name := range serviceBindingNames(binding) {
+			answer, err := g.runOnLease(ctx, argv([]string{"/usr/bin/dig", "+short", "+time=2", "+tries=1", name + ".", "A"}), nil)
+			require.NoError(t, err)
+			require.Equal(t, serviceBindingAddress(i), strings.TrimSpace(answer), name)
+			if name == binding.Alias {
+				answer, err = g.runOnLease(ctx, argv([]string{"/usr/bin/dig", "+tcp", "+short", "+time=2", "+tries=1", name + ".", "A"}), nil)
+				require.NoError(t, err)
+				require.Equal(t, serviceBindingAddress(i), strings.TrimSpace(answer), name)
+			}
 			result := make(chan struct {
 				body string
 				err  error
@@ -219,7 +234,8 @@ die 'service relay left the guest socket open';`
 	require.NoError(t, <-held)
 	cancelEvents()
 	require.NoError(t, g.removeServiceBindings(ctx, bindings, false))
-	_, err = g.runOnLease(ctx, "! /usr/bin/grep -F dagger-mac-service: /private/etc/hosts && ! /sbin/ifconfig lo0 | /usr/bin/grep -F 127.77.0.", nil)
+	require.Equal(t, originalResolvers, readResolvers())
+	_, err = g.runOnLease(ctx, "! /usr/bin/grep -F dagger-mac-service: /private/etc/hosts && ! /sbin/ifconfig lo0 | /usr/bin/grep -F 127.77.", nil)
 	require.NoError(t, err)
 }
 
