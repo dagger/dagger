@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/metadata"
 )
 
 func reportsMacVMCountLimit(message string) bool {
@@ -91,6 +92,10 @@ func acquireMacWhenAvailable(
 		failure, ok := retryable.(*macCapacityError)
 		if !ok {
 			return g, err
+		}
+		// The parent Mac command may hold the slot this request needs.
+		if len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0 {
+			return nil, err
 		}
 		if waiter == nil {
 			// Accounting must not prevent allocation.

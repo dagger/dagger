@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -21,6 +22,7 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 	cleanupFailure := errors.Join(capacity, errors.New("failed to delete the allocation"))
 	for _, tc := range []struct {
 		name         string
+		nested       bool
 		firstError   error
 		wantError    error
 		wantAttempts int
@@ -29,6 +31,18 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 			name:         "VM capacity",
 			firstError:   capacity,
 			wantAttempts: 2,
+		},
+		{
+			name:         "nested request at capacity",
+			nested:       true,
+			firstError:   capacity,
+			wantError:    capacity,
+			wantAttempts: 1,
+		},
+		{
+			name:         "nested request with capacity",
+			nested:       true,
+			wantAttempts: 1,
 		},
 		{
 			name:         "disk quota",
@@ -44,16 +58,24 @@ func TestMacCapacityRetryReportsOtherFailures(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var attempts int
+			ctx := t.Context()
+			if tc.nested {
+				ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(NestedMacAncestorHeader, "1"))
+			}
+			var attempts, reclaims int
 			wantGuest := &guest{}
-			g, err := acquireMacWhenAvailable(t.Context(), func(context.Context) (*guest, error) {
+			g, err := acquireMacWhenAvailable(ctx, func(context.Context) (*guest, error) {
 				attempts++
-				if attempts == 1 {
+				if attempts == 1 && tc.firstError != nil {
 					return nil, tc.firstError
 				}
 				return wantGuest, nil
-			}, func(context.Context) bool { return true }, func(context.Context, *macCapacityError) bool { return false })
+			}, func(context.Context) bool {
+				reclaims++
+				return true
+			}, func(context.Context, *macCapacityError) bool { return false })
 			require.Equal(t, tc.wantAttempts, attempts)
+			require.Equal(t, tc.wantAttempts-1, reclaims)
 			require.ErrorIs(t, err, tc.wantError)
 			if tc.wantError == nil {
 				require.Same(t, wantGuest, g)
