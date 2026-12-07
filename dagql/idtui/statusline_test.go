@@ -7,8 +7,12 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql/dagui"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/muesli/termenv"
+	"github.com/stretchr/testify/require"
 	"github.com/vito/tuist"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // TestRenderContextBar locks in the eighth-cell fill math for the status-line
@@ -183,5 +187,47 @@ func TestStatusLineSeededFromResume(t *testing.T) {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("resumed status line missing %q:\n%s", want, frame)
 		}
+	}
+}
+
+// TestStatusLineRepaintsOnTokenMetrics: token usage that arrives while
+// nothing else changes on screen (a turn's last usage, exported after its
+// spans ended) shows at once. The status line used to keep the old totals
+// until an unrelated repaint, such as an idle session reconnecting, which
+// then looked like it had spent the tokens.
+func TestStatusLineRepaintsOnTokenMetrics(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+
+	fe := newWithTerminal(io.Discard, dagui.NewDB(), tuist.NewHeadlessTerminal(120, 10))
+	fe.setupTUI()
+	fe.startShell(t.Context(), stubShellHandler{})
+	defer fe.stopShell()
+	fe.llmCostFn = func(string, string, int64, int64, int64, int64) float64 { return 0 }
+	fe.statusLine.SetData(StatusLineData{Model: "claude-test"})
+
+	export := func(writes int64) string {
+		t.Helper()
+		point := metricdata.DataPoint[int64]{
+			Attributes: attribute.NewSet(
+				attribute.String("model", "claude-test"),
+				attribute.String("provider", "anthropic"),
+				attribute.String(telemetry.MetricsSpanIDAttr, "0102030405060708"),
+			),
+			Value: writes,
+		}
+		rm := &metricdata.ResourceMetrics{ScopeMetrics: []metricdata.ScopeMetrics{{Metrics: []metricdata.Metrics{{
+			Name: telemetry.LLMInputTokensCacheWrites,
+			Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{point}},
+		}}}}}
+		require.NoError(t, fe.MetricExporter().Export(t.Context(), rm))
+		return strings.Join(fe.tui.Step(), "\n")
+	}
+
+	_ = fe.tui.Step()
+	if frame := export(50000); !strings.Contains(frame, "W50k") {
+		t.Fatalf("status line did not repaint with the new usage:\n%s", frame)
+	}
+	if frame := export(53000); !strings.Contains(frame, "W53k") {
+		t.Fatalf("status line did not repaint with more usage:\n%s", frame)
 	}
 }

@@ -47,6 +47,17 @@ type LLMTokenMetrics struct {
 	// values while streaming; keeping deltas between last values prevents repeat
 	// metric exports from being counted as new spend.
 	gaugeValues map[string]int64
+	// revision counts the changes to ByModel, so that what displays the
+	// totals can tell when to repaint (see Revision).
+	revision uint64
+}
+
+// Revision changes whenever the totals do. A display of them that is only
+// repainted on demand compares it across an export to tell whether to.
+func (m *LLMTokenMetrics) Revision() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.revision
 }
 
 // Snapshot returns a copy of the per-model metrics safe to read from any
@@ -115,6 +126,7 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 	if delta == 0 {
 		return
 	}
+	m.revision++
 
 	metrics, ok := m.ByModel[model]
 	if !ok {

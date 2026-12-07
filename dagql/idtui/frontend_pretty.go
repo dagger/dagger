@@ -3737,7 +3737,19 @@ func (fe FrontendMetricExporter) Export(ctx context.Context, resourceMetrics *me
 	// asynchronously on the UI goroutine.
 	metricsCopy := cloneResourceMetrics(resourceMetrics)
 	fe.dispatch(func() {
+		var tokens uint64
+		if fe.db.LLMTokenMetrics != nil {
+			tokens = fe.db.LLMTokenMetrics.Revision()
+		}
 		fe.db.MetricExporter().Export(ctx, metricsCopy)
+		if fe.db.LLMTokenMetrics != nil && fe.db.LLMTokenMetrics.Revision() != tokens && fe.statusLine != nil {
+			// The status line reads the token totals when it renders, but
+			// only renders when told to: without this, usage that lands
+			// after a turn's last span (a provider's final usage, the
+			// session title's request) showed up at the next unrelated
+			// repaint, crediting it to whatever caused that.
+			fe.statusLine.Update()
+		}
 		fe.Update()
 	})
 	return nil
