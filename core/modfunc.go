@@ -687,12 +687,13 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	view call.View,
 	req *dagql.CallRequest,
 ) error {
-	if ws, ok := WorkspaceFromContext(ctx); fn.metadata.IsGenerator && ok {
+	retainsWorkspace := fn.metadata.IsGenerator || (fn.metadata.IsCheck && req.Type.NamedType == "Check")
+	if ws, ok := WorkspaceFromContext(ctx); retainsWorkspace && ok {
 		id, err := ws.ID()
 		if err != nil {
 			return err
 		}
-		if err := req.SetImplicitInput(ctx, "generatorWorkspace", dagql.NewID[*Workspace](id)); err != nil {
+		if err := req.SetImplicitInput(ctx, "boundWorkspace", dagql.NewID[*Workspace](id)); err != nil {
 			return err
 		}
 	}

@@ -1556,6 +1556,31 @@ func composeArtifactAgents(ctx context.Context, c *dagger.Client, ws *core.Works
 	return core.Ref[*core.LLM](core.NewQuery(c), id), nil
 }
 
+func (ArtifactsSuite) TestProjectedArtifactsKeepBoundWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	source := dag.Directory().
+		WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
+		WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("tool/main.dang", `type Tool {
+  tools: LLM! { llm.withTools(currentNode) }
+  verify: Void @check { null }
+  generate: Changeset! @generate { directory.changes(directory) }
+}`)
+	tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
+	bound := func(marker string) *core.Artifacts {
+		return tools.WithWorkspace(dag.Directory().WithNewFile("marker", marker).AsWorkspace()).Artifacts()
+	}
+	first, second := bound("a"), bound("b")
+	for _, uri := range []string{"dag://tool/verify", "dag://tool/generate"} {
+		a, err := first.FilterURI(uri).One().Value().ID(ctx)
+		require.NoError(t, err)
+		b, err := second.FilterURI(uri).One().Value().ID(ctx)
+		require.NoError(t, err)
+		require.NotEqual(t, a, b, uri)
+	}
+}
+
 func (ArtifactsSuite) TestCheckCachePolicy(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c).

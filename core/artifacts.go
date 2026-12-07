@@ -656,14 +656,7 @@ func (a *Artifact) WorkspaceContext(ctx context.Context) (context.Context, error
 	if ws.Self() == nil {
 		ws = a.ContextWorkspace
 	}
-	if ws.Self() == nil {
-		return ctx, nil
-	}
-	ctx, err := WorkspaceClientContext(ctx, ws.Self())
-	if err != nil {
-		return nil, err
-	}
-	return WorkspaceToContext(ctx, ws), nil
+	return withWorkspaceForEvaluation(ctx, ws)
 }
 
 func (a *Artifacts) WithoutArtifacts(other *Artifacts) (*Artifacts, error) {

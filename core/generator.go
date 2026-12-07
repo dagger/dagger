@@ -36,13 +36,9 @@ func (g *Generator) Changeset(ctx context.Context) (dagql.ObjectResult[*Changese
 	}
 	var out dagql.ObjectResult[*Changeset]
 	ctx = dagql.WithResultScope(ctx, g.ResultScope())
-	if g.Workspace.Self() != nil {
-		var err error
-		ctx, err = WorkspaceClientContext(ctx, g.Workspace.Self())
-		if err != nil {
-			return out, err
-		}
-		ctx = WorkspaceToContext(ctx, g.Workspace)
+	ctx, err := withWorkspaceForEvaluation(ctx, g.Workspace)
+	if err != nil {
+		return out, err
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
