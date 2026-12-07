@@ -349,7 +349,7 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		// Should only list regular checks, no Generators section
-		require.Contains(t, out, "HelloWithGenerateChecks (1 item)")
+		require.Contains(t, out, "HelloWithGenerateChecks x1")
 		require.NotContains(t, out, "Generators")
 		require.NotContains(t, out, "emptyGenerate")
 		require.NotContains(t, out, "nonEmptyGenerate")

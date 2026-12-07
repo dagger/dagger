@@ -228,11 +228,7 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 			}
 			continue
 		}
-		unit := "items"
-		if len(group.items) == 1 {
-			unit = "item"
-		}
-		if _, err := fmt.Fprintf(out, "%s%s (%d %s)\n", indent, group.name, len(group.items), unit); err != nil {
+		if _, err := fmt.Fprintf(out, "%s%s x%d\n", indent, group.name, len(group.items)); err != nil {
 			return err
 		}
 		if err := writeMatrixRows(out, group.items, indent+"  ", expanded); err != nil {

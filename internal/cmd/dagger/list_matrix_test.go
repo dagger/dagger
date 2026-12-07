@@ -28,15 +28,15 @@ func TestMatrixTables(t *testing.T) {
 	var out bytes.Buffer
 	groups := listMatrices(items, true)
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
-	require.Equal(t, "Check\n  Cases (2 items)\n    SUITE  CASE\n    \"x4\"   x2\n\n  Docs (2 items)\n    MODULE\n    x2\n\nContainer\n  Dev (1 item)\n", out.String())
+	require.Equal(t, "Check\n  Cases x2\n    SUITE  CASE\n    \"x4\"   x2\n\n  Docs x2\n    MODULE\n    x2\n\nContainer\n  Dev x1\n", out.String())
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
-	require.Equal(t, "Cases (2 items)\n  SUITE  CASE\n  x4     a\n  x4     b\n\nDocs (2 items)\n  MODULE\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
+	require.Equal(t, "Cases x2\n  SUITE  CASE\n  x4     a\n  x4     b\n\nDocs x2\n  MODULE\n  internal-docs\n  public-docs\n\nDev x1\n", out.String())
 
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"), matrixItem(t, "Check", "dag://#Cases.test&case=a"))
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
-	require.Contains(t, out.String(), "  Cases.lint (1 item)\n\n  Cases.test (3 items)\n")
+	require.Contains(t, out.String(), "  Cases.lint x1\n\n  Cases.test x3\n")
 	require.Contains(t, out.String(), "    CASE  SUITE\n    x2    x1\n")
 }
 
