@@ -7,27 +7,30 @@ import * as os from "os"
 import * as path from "path"
 import { PassThrough } from "stream"
 
-import { _overrideCLIChecksumsURL, _overrideCLIURL, Bin } from "./bin.js"
+import {
+  _overrideCLICacheDir,
+  _overrideCLIChecksumsURL,
+  _overrideCLIURL,
+  Bin,
+} from "./bin.js"
 
 describe("CLI provisioning", function () {
   let engineConn: Bin
   let tempDir: string
-  let previousCacheHome: string | undefined
   let previousPath: string | undefined
   let server: http.Server | undefined
 
   beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dagger-test-"))
-    previousCacheHome = process.env.XDG_CACHE_HOME
     previousPath = process.env.PATH
-    process.env.XDG_CACHE_HOME = path.join(tempDir, "cache")
+    _overrideCLICacheDir(path.join(tempDir, "cache"))
     engineConn = new Bin(undefined, "unreleased")
   })
 
   afterEach(async () => {
     _overrideCLIURL("")
     _overrideCLIChecksumsURL("")
-    restoreEnv("XDG_CACHE_HOME", previousCacheHome)
+    _overrideCLICacheDir("")
     restoreEnv("PATH", previousPath)
     fs.rmSync(tempDir, { recursive: true })
 

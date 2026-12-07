@@ -30,13 +30,8 @@ func TestProvision(t *testing.T) {
 	defer cancel()
 
 	tmpdir := t.TempDir()
-	origCacheHome, cacheHomeSet := os.LookupEnv("XDG_CACHE_HOME")
-	if cacheHomeSet {
-		defer os.Setenv("XDG_CACHE_HOME", origCacheHome)
-	} else {
-		defer os.Unsetenv("XDG_CACHE_HOME")
-	}
-	os.Setenv("XDG_CACHE_HOME", tmpdir)
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_CACHE_HOME", tmpdir)
 	xdg.Reload()
 	cacheDir := filepath.Join(tmpdir, "dagger")
 
@@ -47,19 +42,24 @@ func TestProvision(t *testing.T) {
 	}
 	os.Unsetenv("DAGGER_SESSION_PORT")
 
+	binPath, binPathSet := os.LookupEnv("_EXPERIMENTAL_DAGGER_CLI_BIN")
+	if binPathSet {
+		defer os.Setenv("_EXPERIMENTAL_DAGGER_CLI_BIN", binPath)
+		require.NoError(t, os.Unsetenv("_EXPERIMENTAL_DAGGER_CLI_BIN"))
+	}
+
 	if cliURL := os.Getenv("_INTERNAL_DAGGER_TEST_CLI_URL"); cliURL != "" {
 		// If explicitly requested to test against a certain URL, use that
+		checksumsURL := os.Getenv("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL")
+		require.NotEmpty(t, checksumsURL, "a CLI archive URL requires a checksums URL")
 		engineconn.OverrideCLIArchiveURL = cliURL
-		engineconn.OverrideChecksumsURL = os.Getenv("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL")
+		engineconn.OverrideChecksumsURL = checksumsURL
 		defer func() {
 			engineconn.OverrideCLIArchiveURL = ""
 			engineconn.OverrideChecksumsURL = ""
 		}()
-	} else if binPath, ok := os.LookupEnv("_EXPERIMENTAL_DAGGER_CLI_BIN"); ok {
+	} else if binPathSet {
 		// Otherwise if _EXPERIMENTAL_DAGGER_CLI_BIN is set, create a mock http server for it
-		defer os.Setenv("_EXPERIMENTAL_DAGGER_CLI_BIN", binPath)
-		os.Unsetenv("_EXPERIMENTAL_DAGGER_CLI_BIN")
-
 		archiveName := fmt.Sprintf("dagger_v%s_%s_%s.tar.gz", engineconn.CLIVersion, runtime.GOOS, runtime.GOARCH)
 
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -96,12 +96,17 @@ func TestProvision(t *testing.T) {
 		})))
 	}
 
-	// create some garbage for the image provisioner to collect
+	// Put an old CLI in the cache to check that provisioning removes it.
 	err := os.MkdirAll(cacheDir, 0700)
 	require.NoError(t, err)
-	f, err := os.Create(filepath.Join(cacheDir, "dagger-0.0.0"))
-	require.NoError(t, err)
-	f.Close()
+	oldCLIPath := filepath.Join(cacheDir, "dagger-0.0.0")
+	require.NoError(t, os.WriteFile(oldCLIPath, nil, 0o600))
+
+	binName := "dagger-" + engineconn.CLIVersion
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	cachedCLIPath := filepath.Join(cacheDir, binName)
 
 	run := func() error {
 		c, err := Connect(ctx, WithLogOutput(os.Stderr))
@@ -119,6 +124,8 @@ func TestProvision(t *testing.T) {
 
 	// force 1 first to avoid parallel downloads
 	require.NoError(t, run())
+	require.FileExists(t, cachedCLIPath, "provisioning did not cache the requested CLI")
+	require.NoFileExists(t, oldCLIPath, "provisioning did not remove the old CLI")
 
 	parallelism := runtime.NumCPU()
 	start := make(chan struct{})
@@ -141,7 +148,7 @@ func TestProvision(t *testing.T) {
 			daggers = append(daggers, ent.Name())
 		}
 	}
-	require.Len(t, daggers, 1)
+	require.Equal(t, []string{binName}, daggers)
 }
 
 func createCLIArchive(t *testing.T, binPath string) *bytes.Buffer {
