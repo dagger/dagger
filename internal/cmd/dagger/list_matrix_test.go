@@ -25,10 +25,12 @@ func TestMatrixTables(t *testing.T) {
 		matrixItem(t, "Check", "dag://#Docs.lint&module=internal-docs"),
 		matrixItem(t, "Container", "dag://#Dev.goBase"),
 	}
+	items[0].Description = "Run the case.\nMore detail."
+	items[1].Description = items[0].Description
 	var out bytes.Buffer
 	groups := listMatrices(items, true)
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
-	require.Equal(t, "Check\n  Cases x2\n    SUITE  CASE\n    \"x4\"   x2\n\n  Docs x2\n    MODULE\n    x2\n\nContainer\n  Dev x1\n", out.String())
+	require.Equal(t, "Check\n  MATRIX  COUNT  DESCRIPTION\n  Cases   2      Run the case.\n  Docs    2\n\nContainer\n  MATRIX  COUNT  DESCRIPTION\n  Dev     1\n", out.String())
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
 	require.Equal(t, "Cases x2\n  SUITE  CASE\n  x4     a\n  x4     b\n\nDocs x2\n  MODULE\n  internal-docs\n  public-docs\n\nDev x1\n", out.String())
@@ -36,8 +38,7 @@ func TestMatrixTables(t *testing.T) {
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"), matrixItem(t, "Check", "dag://#Cases.test&case=a"))
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
-	require.Contains(t, out.String(), "  Cases.lint x1\n\n  Cases.test x3\n")
-	require.Contains(t, out.String(), "    CASE  SUITE\n    x2    x1\n")
+	require.Contains(t, out.String(), "  Cases.lint  1\n  Cases.test  3")
 }
 
 func TestMatrixLinks(t *testing.T) {

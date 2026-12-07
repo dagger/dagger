@@ -32,7 +32,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 		return err
 	}
 	format, _ := cmd.Flags().GetString("format")
-	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli", typeHeadings: artifactTypeHeadings(cmd) && format == "table"}
+	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli" || format == "table" && !all, typeHeadings: artifactTypeHeadings(cmd) && format == "table"}
 	var items []listedArtifact
 	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
 		for _, dimension := range definitions {

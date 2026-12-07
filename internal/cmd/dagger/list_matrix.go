@@ -5,12 +5,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
@@ -204,24 +204,65 @@ func matrixLinks(groups []listedMatrix, expanded bool) []listedArtifact {
 }
 
 func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bool) error {
-	var previousType string
+	writeSection := writeMatrixSummary
+	if expanded {
+		writeSection = writeExpandedMatrices
+	}
+	for len(groups) > 0 {
+		section := groups
+		indent := ""
+		if byType {
+			typ := groups[0].resultType
+			if i := slices.IndexFunc(groups, func(g listedMatrix) bool { return g.resultType != typ }); i >= 0 {
+				section = groups[:i]
+			}
+			if _, err := fmt.Fprintln(out, typ); err != nil {
+				return err
+			}
+			indent = "  "
+		}
+		if err := writeSection(out, section, indent); err != nil {
+			return err
+		}
+		groups = groups[len(section):]
+		if len(groups) > 0 {
+			if _, err := fmt.Fprintln(out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func writeMatrixSummary(out io.Writer, groups []listedMatrix, indent string) error {
+	rows := [][3]string{{"MATRIX", "COUNT", "DESCRIPTION"}}
+	nameWidth, countWidth := len("MATRIX"), len("COUNT")
+	for _, group := range groups {
+		first := group.items[0]
+		row := [3]string{group.name, strconv.Itoa(len(group.items)), firstDescriptionLine(first.Description)}
+		if first.LoadError != "" {
+			row = [3]string{first.ModuleName, "", "load: " + row[2]}
+		}
+		nameWidth = max(nameWidth, utf8.RuneCountInString(row[0]))
+		countWidth = max(countWidth, len(row[1]))
+		rows = append(rows, row)
+	}
+	for _, row := range rows {
+		line := fmt.Sprintf("%s%-*s  %-*s  %s", indent, nameWidth, row[0], countWidth, row[1], row[2])
+		if _, err := fmt.Fprintln(out, strings.TrimRight(line, " ")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeExpandedMatrices(out io.Writer, groups []listedMatrix, indent string) error {
 	for i, group := range groups {
-		newType := byType && (i == 0 || previousType != group.resultType)
 		if i > 0 {
 			if _, err := fmt.Fprintln(out); err != nil {
 				return err
 			}
 		}
-		indent := ""
-		if byType {
-			indent = "  "
-			if newType {
-				if _, err := fmt.Fprintln(out, group.resultType); err != nil {
-					return err
-				}
-			}
-		}
-		previousType = group.resultType
 		if first := group.items[0]; first.LoadError != "" {
 			if _, err := fmt.Fprintf(out, "%s%s  load  %s\n", indent, first.ModuleName, firstDescriptionLine(first.Description)); err != nil {
 				return err
@@ -231,16 +272,14 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 		if _, err := fmt.Fprintf(out, "%s%s x%d\n", indent, group.name, len(group.items)); err != nil {
 			return err
 		}
-		if err := writeMatrixRows(out, group.items, indent+"  ", expanded); err != nil {
+		if err := writeMatrixRows(out, group.items, indent+"  "); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-var matrixCountLabel = regexp.MustCompile(`^x[0-9]+$`)
-
-func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expanded bool) error {
+func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error {
 	var columns []string
 	for _, item := range items {
 		if item.Matrix == nil {
@@ -259,13 +298,6 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 	if _, err := fmt.Fprintln(w, indent+strings.ToUpper(strings.Join(columns, "\t"))); err != nil {
 		return err
 	}
-	var counts []map[string]int
-	if !expanded {
-		counts = make([]map[string]int, len(columns))
-		for i := range counts {
-			counts[i] = make(map[string]int)
-		}
-	}
 	row := make([]string, len(columns))
 	for _, item := range items {
 		clear(row)
@@ -274,29 +306,10 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string, expan
 				continue
 			}
 			value := pair.Key
-			quoteSummaryKey := !expanded && (matrixCountLabel.MatchString(value) || strings.IndexFunc(value, unicode.IsSpace) >= 0)
-			if quoteSummaryKey || value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
 			row[slices.Index(columns, pair.Dimension)] = value
-		}
-		if expanded {
-			if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
-				return err
-			}
-		} else {
-			for i, value := range row {
-				if value != "" {
-					counts[i][value]++
-				}
-			}
-		}
-	}
-	if !expanded {
-		for i, values := range counts {
-			if values[row[i]] != len(items) {
-				row[i] = "x" + strconv.Itoa(len(values))
-			}
 		}
 		if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
 			return err
