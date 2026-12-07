@@ -9,6 +9,8 @@ go test -count=1 -timeout=90m ./e2e/mac
 dagger --env=release check --go-package=e2e/mac
 ```
 
+When testing a local Dagger build, set `_EXPERIMENTAL_DAGGER_CLI_BIN` to the absolute path of the Mac-capable CLI and `DAGGER_ENGINE` to its matching engine. The Go tests share one provider session so their workspaces can use one guest VM.
+
 Select one test with `go test -run '^TestNodeProvision$' ./e2e/mac` or `dagger --env=release check --go-package=e2e/mac --go-test=TestNodeProvision`. A cold image download can take longer than the default Go test timeout. The release workflow gives each attempt a fresh test input so a previous pass cannot mask a failed publication.
 
 Each test uses a private Docker API service from the official `dagger.io/docker` module by default. The published CLI uses that service to start the selected Dagger engine. To supply a service on TCP port 2375, set the release module's `engine` setting to its Dagger address. For direct Go tests, set `DAGGER_TEST_MAC_DOCKER_HOST` to a hostname reachable from the test process.
