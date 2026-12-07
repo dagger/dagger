@@ -216,11 +216,20 @@ func TestMacContainerAbsoluteCopiesFollowWorkspaceBoundary(t *testing.T) {
 	require.False(t, outside.Machine.Self().SystemCopies[0].Home)
 	require.Empty(t, base.Self().Machine.Self().SystemCopies)
 
-	out, err := core.MacContainerExec(dagql.ContextWithServer(ctx, srv), outside, core.MacContainerExecArgs{
-		Args: []string{"true"},
-	})
+	ctx = dagql.ContextWithServer(ctx, srv)
+	args := core.MacContainerExecArgs{Args: []string{"true"}}
+	out, err := core.MacContainerExec(ctx, outside, args)
 	require.NoError(t, err)
 	require.False(t, out.LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec.AllowSharedMachine)
+
+	captured, err := core.MacContainerSystemExec(ctx, outside, args)
+	require.NoError(t, err)
+	out, err = core.MacContainerExec(ctx, captured, args)
+	require.NoError(t, err)
+	action := out.LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.True(t, action.Spec.AllowSharedMachine)
+	require.Same(t, captured.SystemState.Self(), action.SystemState.Self())
+	require.Equal(t, captured.Root, action.Spec.Action.Root)
 }
 
 func TestMacContainerSyncEvaluatesWorkspaceCommand(t *testing.T) {
