@@ -79,7 +79,7 @@ type MacContainer implements Node {
   withFile(path: String!, file: ID! @expectedType(name: "File")): MacContainer!
   withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacContainer!
   withServiceBinding(alias: String!, service: ID! @expectedType(name: "Service")): MacContainer!
-  withServiceEndpointVariable(name: String!, alias: String!, port: Int!, scheme: String! = ""): MacContainer!
+  withServiceEndpointVariable(name: String!, alias: String!, port: Int!, scheme: String = ""): MacContainer!
   withWorkdir(path: String!): MacContainer!
   withEnvVariable(name: String!, value: String!): MacContainer!
   withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!

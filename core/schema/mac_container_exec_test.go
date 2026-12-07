@@ -10,6 +10,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/stretchr/testify/require"
@@ -162,6 +163,7 @@ func TestMacContainerSyncEvaluatesAbsoluteCopySource(t *testing.T) {
 func TestMacContainerServiceBinding(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
 	dagql.Fields[*core.Query]{
 		dagql.Func("macTestService", func(_ context.Context, _ *core.Query, args struct{ Name string }) (*core.Service, error) {
 			return &core.Service{CustomHostname: args.Name}, nil
@@ -225,4 +227,41 @@ func TestMacContainerServiceBinding(t *testing.T) {
 	require.Len(t, action.Services, 1)
 	require.Equal(t, "dockerd", action.Services[0].Hostname)
 	require.Empty(t, action.Services[0].Aliases)
+
+	endpoint := func(name, alias string, port int, scheme string) dagql.Selector {
+		return dagql.Selector{Field: "withServiceEndpointVariable", Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(name)}, {Name: "alias", Value: dagql.String(alias)},
+			{Name: "port", Value: dagql.Int(port)}, {Name: "scheme", Value: dagql.String(scheme)},
+		}}
+	}
+	require.ErrorContains(t, srv.Select(ctx, grouped, &next, endpoint("invalid key", "docker", 2375, "")), "invalid environment variable name")
+	require.ErrorContains(t, srv.Select(ctx, grouped, &next, endpoint("ADDR", "invalid alias", 2375, "")), "invalid Mac service alias")
+	require.ErrorContains(t, srv.Select(ctx, grouped, &next, endpoint("ADDR", "docker", 0, "")), "invalid Mac service TCP port")
+	require.ErrorContains(t, srv.Select(ctx, grouped, &next, endpoint("ADDR", "docker", 2375, "tcp://")), "invalid Mac service endpoint scheme")
+	require.ErrorContains(t, srv.Select(ctx, base, &next, endpoint("ADDR", "docker", 2375, ""), exec), "require a service binding")
+	literal := dagql.Selector{Field: "withEnvVariable", Args: []dagql.NamedInput{
+		{Name: "name", Value: dagql.String("ADDR")}, {Name: "value", Value: dagql.String("localhost")},
+	}}
+	var configured dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, grouped, &configured, literal,
+		endpoint("ADDR", "Docker", 2375, "tcp"), endpoint("ADMIN", "engine", 2376, "")))
+	require.NotContains(t, configured.Self().Env, "ADDR")
+	require.Empty(t, grouped.Self().ServiceEndpoints)
+	require.NoError(t, srv.Select(ctx, configured, &next, exec))
+	action = next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Equal(t, map[string]macexec.ServiceEndpoint{
+		"ADDR":  {Alias: "docker", Port: 2375, Scheme: "tcp"},
+		"ADMIN": {Alias: "engine", Port: 2376},
+	}, action.Spec.Action.ServiceEndpoints)
+	require.True(t, action.Spec.Action.SkipCache)
+	require.NoError(t, srv.Select(ctx, configured, &next, literal, exec))
+	action = next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Equal(t, "localhost", action.Spec.Action.Env["ADDR"])
+	require.NotContains(t, action.Spec.Action.ServiceEndpoints, "ADDR")
+	require.Contains(t, configured.Self().ServiceEndpoints, "ADDR")
+	guestPath, err := core.MacContainerGuestPath(dagql.ContextWithServer(ctx, srv), configured.Self(), "/etc/hosts")
+	require.NoError(t, err)
+	copyAction := guestPath.Self().Lazy.(*core.MacWorkspaceLazy).Output.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Empty(t, copyAction.Services)
+	require.Empty(t, copyAction.Spec.Action.ServiceEndpoints)
 }

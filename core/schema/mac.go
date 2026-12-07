@@ -13,6 +13,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 )
 
@@ -20,6 +21,13 @@ type macSchema struct{}
 
 const macAPIViewVersion = "v1.0.0-beta.32"
 const macMachineInternalView = dagql.ExactView("internal-mac-machine")
+
+const (
+	macDestinationDoc   = "Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem."
+	macReadPathDoc      = "Path relative to the working directory, or an absolute guest path."
+	macEnvNameDoc       = "Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore."
+	macNestedSessionDoc = "Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine."
+)
 
 func (s macSchema) Install(srv *dagql.Server) {
 	view := AfterVersion(macAPIViewVersion)
@@ -30,44 +38,73 @@ func (s macSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
-			Doc("Create a Mac container. Acquire a Mac when an action is evaluated."),
+			Doc("Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.").
+			Args(
+				dagql.Arg("arch").Doc("Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture."),
+				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
+				dagql.Arg("xcodeVersion").Doc("Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional."),
+			),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
 		dagql.Func("__macWithCopy", s.guestCopy).View(macMachineInternalView).PassthroughTelemetry(),
 	}.Install(srv)
 	dagql.Fields[*core.MacContainer]{
-		dagql.Func("withDirectory", s.withDirectory).Doc("Copy a directory to a path on the Mac."),
-		dagql.Func("withFile", s.withFile).Doc("Copy a file to a path on the Mac."),
-		dagql.Func("withWorkdir", s.workdir).Doc("Set the working directory for later operations. The initial working directory is the container root."),
-		dagql.Func("withEnvVariable", s.env).Doc("Set an environment variable for later commands."),
+		dagql.Func("withDirectory", s.withDirectory).
+			Doc("Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.").
+			Args(dagql.Arg("path").Doc(macDestinationDoc), dagql.Arg("directory").Doc("Directory whose contents to copy.")),
+		dagql.Func("withFile", s.withFile).
+			Doc("Copy a Dagger file into the Mac filesystem. Include the filename in the destination.").
+			Args(dagql.Arg("path").Doc(macDestinationDoc), dagql.Arg("file").Doc("File whose contents to copy.")),
+		dagql.Func("withWorkdir", s.workdir).
+			Doc("Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.").
+			Args(dagql.Arg("path").Doc("Absolute guest path or path relative to the current working directory. Missing workspace directories are created.")),
+		dagql.Func("withEnvVariable", s.env).
+			Doc("Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.").
+			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("value").Doc("Literal value. Use withSecretVariable for credentials.")),
 		dagql.Func("withServiceBinding", s.withServiceBinding).
-			Doc("Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.").
-			Args(dagql.Arg("alias").Doc("A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only."), dagql.Arg("service").Doc("The service to bind.")),
-		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).Doc("Supply a secret variable to later commands."),
-		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
-			Doc("Run a command on a Mac. Keep container and machine changes unless requested otherwise.").
+			Doc("Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.").
 			Args(
-				dagql.Arg("args").Doc("The executable and its arguments."),
-				dagql.Arg("noCache").Doc("Run the command without reusing a cached result."),
-				dagql.Arg("timeoutSeconds").Doc("Maximum command duration in seconds. Zero uses the default of 1800 seconds."),
-				dagql.Arg("asRoot").Doc("Run the command as root. The Mac provider must permit root execution."),
-				dagql.Arg("discardMachineChanges").Doc("Discard machine changes from this command."),
-				dagql.Arg("discardContainerChanges").Doc("Discard container changes from this command."),
-				dagql.Arg("disableDaggerInDagger").Doc("Disable the nested Dagger session and its CLI in the guest."),
+				dagql.Arg("alias").Doc("Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target."),
+				dagql.Arg("service").Doc("Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here."),
 			),
-		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).Doc("Evaluate pending commands and return this Mac container."),
+		dagql.Func("withServiceEndpointVariable", s.withServiceEndpointVariable).
+			Doc("Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.").
+			Args(
+				dagql.Arg("name").Doc(macEnvNameDoc),
+				dagql.Arg("alias").Doc("Name of the service binding in this container, or its bound hostname."),
+				dagql.Arg("port").Doc("Exposed TCP port on the service. Read the allocated guest port from the variable at runtime."),
+				dagql.Arg("scheme").Doc("URL scheme, for example tcp or http. An empty scheme returns host:port."),
+			),
+		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).
+			Doc("Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.").
+			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("secret").Doc("Secret whose value the command receives.")),
+		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
+			Doc("Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.").
+			Args(
+				dagql.Arg("args").Doc("Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion."),
+				dagql.Arg("noCache").Doc("Run even if Dagger has a cached result for these inputs."),
+				dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
+				dagql.Arg("asRoot").Doc("Run as root inside the guest. Requires a provider that permits root. The discard flags still apply."),
+				dagql.Arg("discardMachineChanges").Doc("Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables."),
+				dagql.Arg("discardContainerChanges").Doc("Keep the input workspace files. Command output and the machine capture setting still apply."),
+				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
+			),
+		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).
+			Doc("Evaluate pending commands and validate staged files. Return this container, or the first error."),
 		dagql.NodeFunc("terminal", s.terminal).
 			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
-			Doc("Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.").
+			Doc("Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.").
 			Args(
-				dagql.Arg("cmd").Doc("Run these arguments instead of the default macOS shell."),
-				dagql.Arg("disableDaggerInDagger").Doc("Disable the nested Dagger session and its CLI in the guest."),
+				dagql.Arg("cmd").Doc("Executable and arguments for the interactive session. An empty list opens /bin/zsh."),
+				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
 			),
 		dagql.NodeFuncWithDynamicInputs("desktop", macContainerDesktop, observePrivateMac[*core.MacContainer]).WithInput(dagql.PerClientInput).
-			Doc("Expose the Mac desktop as a VNC service on TCP port 5900."),
-		dagql.Func("directory", s.directory).Doc("Return a directory from a path on the Mac."),
-		dagql.Func("file", s.file).Doc("Return a file from a path on the Mac."),
-		dagql.Func("stdout", s.stdout).Doc("Return standard output from the last command."),
+			Doc("Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings."),
+		dagql.Func("directory", s.directory).Doc("Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.").
+			Args(dagql.Arg("path").Doc(macReadPathDoc)),
+		dagql.Func("file", s.file).Doc("Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.").
+			Args(dagql.Arg("path").Doc(macReadPathDoc)),
+		dagql.Func("stdout", s.stdout).Doc("Read standard output from the last withExec. Fails if no command has run."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
 		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).PassthroughTelemetry(),
@@ -265,6 +302,7 @@ func (macSchema) workdir(ctx context.Context, c *core.MacContainer, a struct{ Pa
 }
 
 var macEnvName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+var macEndpointScheme = regexp.MustCompile("^[A-Za-z][A-Za-z0-9+.-]*$")
 
 func macWithEnv(t *core.MacContainer, name string) (*core.MacContainer, error) {
 	if !macEnvName.MatchString(name) {
@@ -273,6 +311,8 @@ func macWithEnv(t *core.MacContainer, name string) (*core.MacContainer, error) {
 	cp := *t
 	cp.Env = maps.Clone(t.Env)
 	cp.Secrets = maps.Clone(t.Secrets)
+	cp.ServiceEndpoints = maps.Clone(t.ServiceEndpoints)
+	delete(cp.ServiceEndpoints, name)
 	delete(cp.Env, name)
 	delete(cp.Secrets, name)
 	return &cp, nil
@@ -296,6 +336,33 @@ func (macSchema) withServiceBinding(ctx context.Context, c *core.MacContainer, a
 		return nil, err
 	}
 	return c.WithServiceBinding(ctx, service, args.Alias)
+}
+
+func (macSchema) withServiceEndpointVariable(_ context.Context, c *core.MacContainer, args struct {
+	Name, Alias string
+	Port        int
+	Scheme      string `default:""`
+}) (*core.MacContainer, error) {
+	if !mac.ValidServiceAlias(args.Alias) {
+		return nil, fmt.Errorf("invalid Mac service alias %q", args.Alias)
+	}
+	if args.Port < 1 || args.Port > 65535 {
+		return nil, fmt.Errorf("invalid Mac service TCP port %d", args.Port)
+	}
+	if args.Scheme != "" && !macEndpointScheme.MatchString(args.Scheme) {
+		return nil, fmt.Errorf("invalid Mac service endpoint scheme %q", args.Scheme)
+	}
+	cp, err := macWithEnv(c, args.Name)
+	if err != nil {
+		return nil, err
+	}
+	if cp.ServiceEndpoints == nil {
+		cp.ServiceEndpoints = make(map[string]macexec.ServiceEndpoint)
+	}
+	cp.ServiceEndpoints[args.Name] = macexec.ServiceEndpoint{
+		Alias: strings.ToLower(args.Alias), Port: uint32(args.Port), Scheme: args.Scheme,
+	}
+	return cp, nil
 }
 
 func (macSchema) secret(ctx context.Context, t *core.MacContainer, a struct {
