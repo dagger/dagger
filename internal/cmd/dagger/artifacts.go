@@ -731,10 +731,12 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 		selected = append(selected, &artifact.Dimension{Identifier: artifact.ModuleDimension, Kind: "MODULE", Name: "module"})
 	}
 	registerArtifactDimensionHelp(cmd, dimensions, selected)
-	targetTypes := []string{}
-	for _, dim := range selected {
-		if dim.Kind == "TYPE" {
-			targetTypes = append(targetTypes, dim.ItemType)
+	if len(types) == 0 {
+		types = []string{}
+		for _, dim := range selected {
+			if dim.Kind == "TYPE" {
+				types = append(types, dim.ItemType)
+			}
 		}
 	}
 	id, err := all.ID(ctx)
@@ -750,7 +752,7 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 	type scope struct {
 		Modules []struct{ Name string }
 		Static  struct {
-			Items []struct{ ModuleName, LoadError string }
+			Items []struct{ ModuleName string }
 		}
 	}
 	var response struct {
@@ -764,25 +766,25 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 }
 fragment moduleFlags on Artifacts {
   modules { name }
-  static: filterDimensions(dimensions: $collections, exclude: true) { items { moduleName loadError } }
-}`, Variables: map[string]any{"id": id, "types": targetTypes, "collections": collections}}, &dagger.Response{Data: &response})
+  static: filterDimensions(dimensions: $collections, exclude: true) { items { moduleName } }
+}`, Variables: map[string]any{"id": id, "types": types, "collections": collections}}, &dagger.Response{Data: &response})
 	if err != nil {
 		return err
 	}
-	names := func(s scope, failures bool) []string {
+	names := func(s scope) []string {
 		var names []string
 		for _, module := range s.Modules {
 			names = append(names, module.Name)
 		}
 		// Static artifacts can name a provider without a loaded Module.
 		for _, item := range s.Static.Items {
-			if item.ModuleName != "" && (item.LoadError == "" || failures) {
+			if item.ModuleName != "" {
 				names = append(names, item.ModuleName)
 			}
 		}
 		slices.Sort(names)
 		return slices.Compact(names)
 	}
-	registerArtifactModuleFlags(cmd, dimensions, names(response.Node.scope, true), names(response.Node.FilterTypes, slices.Contains(targetTypes, "Check")))
+	registerArtifactModuleFlags(cmd, dimensions, names(response.Node.scope), names(response.Node.FilterTypes))
 	return nil
 }
