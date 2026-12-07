@@ -23,7 +23,7 @@ type preloadedEngine struct {
 	id  string
 }
 
-const regctlImage = "ghcr.io/regclient/regctl:v0.11.1@sha256:a734f285c0962e46557bff24489fa0b0521455733f72d9eb30c4f7a5027aeed6"
+const regctlImage = "ghcr.io/regclient/regctl:v0.11.1"
 
 var engineExec = core.ContainerWithExecOpts{DisableDaggerInDagger: true}
 
