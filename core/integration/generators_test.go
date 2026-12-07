@@ -189,9 +189,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					With(daggerExec("generate", "generate-files", "-y", "--progress=plain"))
 				out, err := modGen.
 					CombinedOutput(ctx)
-				// require.ErrorContains(t, err, "plop")
 				require.NoError(t, err)
-				// there's no specific message when changes are applied
 				require.NotContains(t, out, "no changes to apply")
 
 				exists, err = modGen.Exists(ctx, "foo")
@@ -1744,7 +1742,6 @@ func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *test
 	c, sink := connectWithTrace(ctx, t)
 	fixture := artifactViewWorkspace(t, c, `type View {
    other: Other! { Other }
-   legacyWriter: Writer! { Package(name: "sample") }
    packages: Packages! { Packages(names: ["sample"]) }
  }
  type Other { packages: Packages! { Packages(names: ["sample"]) } }
@@ -1789,9 +1786,9 @@ func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *test
 	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["packages","generate"],"uri":%q}}}}}`, fix), out)
 
 	out, err = fixture.WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", "v1.0.0-beta.31").
-		With(daggerQuery(`{ legacyWriter { generate(text:"legacy") { layer { file(path:"sample") { contents } } } } }`)).Stdout(ctx)
+		With(daggerQuery(`{ packages { get(key:"sample") { ... on ViewWriter { generate(text:"legacy") {layer {file(path:"sample") {contents}}} } } } }`)).Stdout(ctx)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"legacyWriter":{"generate":{"layer":{"file":{"contents":"legacy"}}}}}`, out)
+	require.JSONEq(t, `{"packages":{"get":{"generate":{"layer":{"file":{"contents":"legacy"}}}}}}`, out)
 }
 
 // TestGeneratorChangesetSpanIsVisible covers the changeset Generator.sync
