@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -118,6 +119,180 @@ func TestManagerContinuesEndedArchive(t *testing.T) {
 				t.Fatalf("third = %+v", third)
 			}
 		})
+	}
+}
+
+// A later session that records into the archive's own store continues the
+// archive in place: it keeps its store, gains a segment, and keeps the start
+// time and title. Every segment survives a restart and further continuations,
+// and a manifest written before segments were counted still loads as one.
+func TestManagerContinuesIntoItsStore(t *testing.T) {
+	root := t.TempDir()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	now := start
+	config := Config{Root: root, TTL: time.Hour, Now: func() time.Time { return now }}
+	manager, err := NewManager(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := func(m *Manager) Manifest {
+		t.Helper()
+		current, err := m.Manifest(testTraceA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.BeginFinalizing(testTraceA); err != nil {
+			t.Fatal(err)
+		}
+		closed, err := m.Finalize(testTraceA, FinalizeInput{SealAt: now, StoreSizeBytes: 10, BootstrapBytes: testBootstrap(t, current, HighWater{}, now, 0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return closed
+	}
+	first, err := manager.RegisterContinuable(testTraceA, "first", testContinuation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.SegmentCount() != 1 || first.Segments != 0 {
+		t.Fatalf("first = %+v, want one implicit segment", first)
+	}
+	if err := manager.SetTitle(testTraceA, "parked session"); err != nil {
+		t.Fatal(err)
+	}
+	seal(manager)
+
+	now = now.Add(time.Minute)
+	continued, err := manager.RegisterContinuable(testTraceA, "first", testContinuation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if continued.MainClientID != "first" || continued.Segments != 2 || continued.State != StateActive ||
+		!continued.StartedAt.Equal(start) || continued.Title != "parked session" || continued.Bootstrap.File != "" {
+		t.Fatalf("continued = %+v", continued)
+	}
+	if keep := manager.KeepSet(); !keep["first"] || len(keep) != 1 {
+		t.Fatalf("keep set = %v, want the shared store", keep)
+	}
+	resealed := seal(manager)
+	if resealed.Segments != 2 || resealed.MainClientID != "first" {
+		t.Fatalf("resealed = %+v", resealed)
+	}
+
+	restarted, err := NewManager(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := restarted.Manifest(testTraceA); err != nil || recovered.Segments != 2 || recovered.State != StateClosed {
+		t.Fatalf("recovered = %+v, %v", recovered, err)
+	}
+	third, err := restarted.RegisterContinuable(testTraceA, "first", testContinuation)
+	if err != nil || third.Segments != 3 {
+		t.Fatalf("third = %+v, %v", third, err)
+	}
+}
+
+// AwaitContinuable finds the archive a reconnecting session continues,
+// waiting while the session it continues still archives, and nothing for
+// any other session.
+func TestManagerAwaitContinuable(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	manager, err := NewManager(Config{Root: t.TempDir(), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := manager.AwaitContinuable(t.Context(), testTraceA, testContinuation); ok || err != nil {
+		t.Fatalf("no archive: ok=%t err=%v", ok, err)
+	}
+	registered, err := manager.RegisterContinuable(testTraceA, "first", testContinuation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range []string{"", testOtherContinuation} {
+		if _, ok, err := manager.AwaitContinuable(t.Context(), testTraceA, hash); ok || err != nil {
+			t.Fatalf("hash %q: ok=%t err=%v", hash, ok, err)
+		}
+	}
+	// Active: the wait ends with its context.
+	short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, ok, err := manager.AwaitContinuable(short, testTraceA, testContinuation); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("active: ok=%t err=%v", ok, err)
+	}
+	// Finalizing, then sealed: the wait ends with the seal.
+	if err := manager.BeginFinalizing(testTraceA); err != nil {
+		t.Fatal(err)
+	}
+	type awaited struct {
+		manifest Manifest
+		ok       bool
+		err      error
+	}
+	result := make(chan awaited, 1)
+	go func() {
+		manifest, ok, err := manager.AwaitContinuable(t.Context(), testTraceA, testContinuation)
+		result <- awaited{manifest, ok, err}
+	}()
+	select {
+	case got := <-result:
+		t.Fatalf("returned while finalizing: %+v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if _, err := manager.Finalize(testTraceA, FinalizeInput{SealAt: now, BootstrapBytes: testBootstrap(t, registered, HighWater{}, now, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	got := <-result
+	if !got.ok || got.err != nil || got.manifest.MainClientID != "first" || got.manifest.State != StateClosed {
+		t.Fatalf("sealed: %+v", got)
+	}
+	// A telemetry-only archive is never continued.
+	sealArchive(t, manager, testTraceC, "plain", true, now, 1)
+	if _, ok, err := manager.AwaitContinuable(t.Context(), testTraceC, testContinuation); ok || err != nil {
+		t.Fatalf("telemetry-only: ok=%t err=%v", ok, err)
+	}
+}
+
+// GC that chose an ended archive spares it once a later session continued
+// it into its store, though the store and start time are unchanged: the
+// continuing session holds the store open, and the manifest it continued is
+// no longer the one GC chose.
+func TestManagerGCSparesArchiveContinuedIntoItsStore(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	var manager *Manager
+	var registerErr error
+	removeCalls := 0
+	manager, err := NewManager(Config{
+		Root: t.TempDir(), TTL: time.Hour, Now: func() time.Time { return now },
+		RemoveStore: func(clientID string) (bool, error) {
+			removeCalls++
+			_, registerErr = manager.RegisterContinuable(testTraceA, "first", testContinuation)
+			// Without the hold, the store would be gone; with it, the
+			// archive must still not be dropped under its new session.
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered, err := manager.RegisterContinuable(testTraceA, "first", testContinuation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.BeginFinalizing(testTraceA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Finalize(testTraceA, FinalizeInput{SealAt: now, BootstrapBytes: testBootstrap(t, registered, HighWater{}, now, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	if _, err := manager.GC(); err != nil {
+		t.Fatal(err)
+	}
+	if registerErr != nil || removeCalls != 1 {
+		t.Fatalf("register = %v, removes = %d", registerErr, removeCalls)
+	}
+	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.State != StateActive || manifest.Segments != 2 {
+		t.Fatalf("continued archive = %+v, %v; want it kept", manifest, err)
 	}
 }
 

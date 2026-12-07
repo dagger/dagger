@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,17 @@ type Manifest struct {
 	// ended (see RegisterContinuable). It is persisted so continuation
 	// survives an engine restart; the engine's archive API leaves it out.
 	ContinuationHash string `json:"continuationHash,omitempty"`
+
+	// Segments counts the sessions whose telemetry the archive's store holds:
+	// a session that continues the archive into its store (see
+	// RegisterContinuable) appends a segment. Zero, as in manifests written
+	// before segments were counted, means one.
+	Segments int `json:"segments,omitempty"`
+}
+
+// SegmentCount is how many sessions recorded into the archive's store.
+func (manifest Manifest) SegmentCount() int {
+	return max(manifest.Segments, 1)
 }
 
 type FailureKind string
@@ -137,6 +149,9 @@ type Manager struct {
 	mu      sync.RWMutex
 	entries map[string]*Manifest
 	corrupt map[string]error
+	// changed is closed and replaced whenever the index changes, under mu,
+	// waking AwaitContinuable.
+	changed chan struct{}
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -165,6 +180,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		root: cfg.Root, ttl: cfg.TTL, quota: cfg.QuotaBytes, now: cfg.Now,
 		removeStore: cfg.RemoveStore, storeSize: cfg.StoreSize,
 		entries: map[string]*Manifest{}, corrupt: map[string]error{},
+		changed: make(chan struct{}),
 	}
 	if err := m.load(); err != nil {
 		return nil, err
@@ -266,7 +282,7 @@ func validateManifest(manifest Manifest) error {
 	if manifest.Bootstrap.File != "" && manifest.Bootstrap.File != manifest.TraceID+".bootstrap" {
 		return errors.New("invalid bootstrap filename")
 	}
-	if manifest.HighWater.Spans < 0 || manifest.HighWater.Logs < 0 || manifest.HighWater.Metrics < 0 || manifest.SizeBytes < 0 {
+	if manifest.HighWater.Spans < 0 || manifest.HighWater.Logs < 0 || manifest.HighWater.Metrics < 0 || manifest.SizeBytes < 0 || manifest.Segments < 0 {
 		return errors.New("invalid archive bounds")
 	}
 	switch manifest.State {
@@ -294,15 +310,63 @@ func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
 // recorded in the manifest. A process like `dagger agent` closes its engine
 // session while idle and later opens a new one under the same trace, so a
 // later registration presenting the same hash continues the trace's archive
-// once its session has ended (closed, interrupted or incomplete): the new
-// archive supersedes it, keeping its start time and title, since it is the
-// same user session. The superseded store is left to store GC, as for a
-// superseded telemetry-only archive. An archive whose session is still active
-// or finalizing is never continued. A nested session that inherited the trace
-// has no token, or another one, so it is refused as by Register. An empty
-// continuationHash is Register.
-func (m *Manager) RegisterContinuable(traceID, mainClientID, continuationHash string) (Manifest, error) {
-	return m.register(traceID, mainClientID, registration{continuationHash: continuationHash})
+// once its session has ended (closed, interrupted or incomplete), keeping its
+// start time and title, since it is the same user session.
+//
+// storeID is the store the registering session's main client records into
+// (Manifest.MainClientID). A session that found the archive to continue when
+// it connected (see AwaitContinuable) records into the archive's own store,
+// after the earlier sessions' rows: the archive then keeps its store and
+// gains a segment, so every reader of the store sees every session. A
+// continuation into another store supersedes the archive instead, leaving
+// its store to store GC, as for a superseded telemetry-only archive.
+//
+// An archive whose session is still active or finalizing is never continued.
+// A nested session that inherited the trace has no token, or another one, so
+// it is refused as by Register. An empty continuationHash is Register.
+func (m *Manager) RegisterContinuable(traceID, storeID, continuationHash string) (Manifest, error) {
+	return m.register(traceID, storeID, registration{continuationHash: continuationHash})
+}
+
+// AwaitContinuable returns the archive a session whose main client presented
+// continuationHash for traceID would continue (see RegisterContinuable),
+// waiting while its session is still active or finalizing: the CLI closes a
+// session and connects the next one without waiting for the engine to seal
+// the first. ok is false when there is no archive to continue: none for the
+// trace, a telemetry-only one, or one registered with another token or none.
+// A context that ends first returns its error.
+func (m *Manager) AwaitContinuable(ctx context.Context, traceID, continuationHash string) (_ Manifest, ok bool, _ error) {
+	if continuationHash == "" {
+		return Manifest{}, false, nil
+	}
+	probe := Manifest{TraceID: traceID, ContinuationHash: continuationHash}
+	for {
+		m.mu.RLock()
+		existing, exists := m.entries[traceID]
+		var current Manifest
+		if exists {
+			current = *existing
+		}
+		changed := m.changed
+		m.mu.RUnlock()
+		if !exists || !continues(current, probe) {
+			return Manifest{}, false, nil
+		}
+		if current.State == StateClosed || current.State.Unsealed() {
+			return current, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return Manifest{}, false, fmt.Errorf("archive for trace %s is still %s: %w", traceID, current.State, context.Cause(ctx))
+		case <-changed:
+		}
+	}
+}
+
+// notifyLocked wakes AwaitContinuable. It requires mu held for writing.
+func (m *Manager) notifyLocked() {
+	close(m.changed)
+	m.changed = make(chan struct{})
 }
 
 // RegisterTelemetryOnly creates the active archive for a session that recorded
@@ -361,6 +425,10 @@ func (m *Manager) register(traceID, mainClientID string, reg registration) (Mani
 		// did, and keeps the title it was given.
 		manifest.StartedAt = superseded.StartedAt
 		manifest.Title = superseded.Title
+		if superseded.MainClientID == manifest.MainClientID {
+			// Recorded into the archive's own store: one more segment.
+			manifest.Segments = superseded.SegmentCount() + 1
+		}
 	}
 	// Unlike updates, the first write holds mu: a lookup racing a new
 	// archive waits to find it rather than missing it.
@@ -369,8 +437,11 @@ func (m *Manager) register(traceID, mainClientID string, reg registration) (Mani
 	if err := m.writeManifest(manifest); err != nil {
 		return Manifest{}, err
 	}
+	m.notifyLocked()
 	if superseded != nil {
-		// The superseded store is no longer kept, so store GC collects it.
+		// A superseded store other than the new archive's is no longer
+		// kept, so store GC collects it. The sealed bootstrap of the earlier
+		// cut goes either way: the archive seals anew when this session ends.
 		if superseded.Bootstrap.File != "" {
 			if err := os.Remove(filepath.Join(m.root, superseded.Bootstrap.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("remove superseded archive bootstrap", "traceID", traceID, "err", err)
@@ -562,6 +633,7 @@ func (m *Manager) publish(ent *Manifest, next Manifest) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	*ent = next
+	m.notifyLocked()
 }
 
 func (m *Manager) mutable(traceID string, want State) (*Manifest, error) {
@@ -703,9 +775,12 @@ func (m *Manager) delete(manifest Manifest) error {
 	var result error
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	if current, ok := m.entries[manifest.TraceID]; !ok || current.MainClientID != manifest.MainClientID || !current.StartedAt.Equal(manifest.StartedAt) {
-		// Superseded by an agent session since GC chose it: the files are
-		// the new owner's now.
+	if current, ok := m.entries[manifest.TraceID]; !ok || current.MainClientID != manifest.MainClientID || !current.StartedAt.Equal(manifest.StartedAt) ||
+		current.SegmentCount() != manifest.SegmentCount() || current.State != manifest.State {
+		// Superseded or continued by an agent session since GC chose it:
+		// the files are the new owner's now. (A session continuing the
+		// archive into its store holds the store open from when it
+		// connects, so removeStore spared that.)
 		return nil
 	}
 	if manifest.Bootstrap.File != "" {
@@ -717,6 +792,7 @@ func (m *Manager) delete(manifest Manifest) error {
 	if result == nil {
 		m.mu.Lock()
 		delete(m.entries, manifest.TraceID)
+		m.notifyLocked()
 		m.mu.Unlock()
 	}
 	return result
