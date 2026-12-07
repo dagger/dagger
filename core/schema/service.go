@@ -117,7 +117,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			),
 
 		servicePorts("Return only container ports declared before startup. Other service types return an empty list.").View(BeforeVersion(macAPIViewVersion)),
-		servicePorts("Return ports declared before startup.").View(AfterVersion(macAPIViewVersion)),
+		servicePorts("Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.").View(AfterVersion(macAPIViewVersion)),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
 			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").

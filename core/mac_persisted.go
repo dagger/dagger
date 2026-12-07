@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 )
 
@@ -137,17 +138,18 @@ func (t *MacTenant) AttachDependencyResults(_ context.Context, _ dagql.AnyResult
 }
 
 type persistedMacTenant struct {
-	Services    []persistedServiceBinding `json:",omitempty"`
-	Machine     uint64
-	Workspace   uint64
-	Last        uint64
-	Exclusive   bool
-	Affinity    string `json:",omitempty"`
-	Workdir     string
-	Env         map[string]string
-	Secrets     map[string]uint64
-	Root        string `json:",omitempty"`
-	SystemState uint64 `json:",omitempty"`
+	Services         []persistedServiceBinding          `json:",omitempty"`
+	ServiceEndpoints map[string]macexec.ServiceEndpoint `json:",omitempty"`
+	Machine          uint64
+	Workspace        uint64
+	Last             uint64
+	Exclusive        bool
+	Affinity         string `json:",omitempty"`
+	Workdir          string
+	Env              map[string]string
+	Secrets          map[string]uint64
+	Root             string `json:",omitempty"`
+	SystemState      uint64 `json:",omitempty"`
 }
 
 var persistedMacTenantVisitor = persistedStructVisitor("", func(p *persistedMacTenant, w *persistedRefWalker) error {
@@ -250,6 +252,7 @@ func (c *MacContainer) EncodePersistedObject(_ context.Context, enc *dagql.Persi
 		return dagql.PersistedObjectEncoding{}, err
 	}
 	payload.Root = c.Root
+	payload.ServiceEndpoints = c.ServiceEndpoints
 	if c.SystemState.Self() != nil {
 		payload.SystemState, err = encodePersistedObjectRef(enc, c.SystemState, "Mac container system state")
 		if err != nil {
@@ -279,7 +282,7 @@ func (*MacContainer) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 	if err != nil {
 		return nil, err
 	}
-	return &MacContainer{Services: bindings,
+	return &MacContainer{Services: bindings, ServiceEndpoints: p.ServiceEndpoints,
 		Machine: t.Machine, Workspace: t.Workspace, LastAction: t.LastAction, SystemState: state,
 		Workdir: t.Workdir, Root: p.Root, Env: t.Env, Secrets: t.Secrets,
 	}, nil

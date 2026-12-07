@@ -23,6 +23,7 @@ func newMacCommand() *cobra.Command {
 	desktop := &cobra.Command{
 		Use:   "desktop",
 		Short: "Open a Mac desktop in Screen Sharing",
+		Long:  "On a macOS client, open the guest in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if runtime.GOOS != "darwin" {

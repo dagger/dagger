@@ -24,15 +24,16 @@ import (
 
 // MacContainer is an immutable combination of a Mac system and workspace.
 type MacContainer struct {
-	Services    ServiceBindings
-	Machine     dagql.ObjectResult[*Mac]
-	Workspace   dagql.ObjectResult[*Directory]
-	LastAction  dagql.ObjectResult[*Directory]
-	SystemState dagql.ObjectResult[*Directory]
-	Workdir     string
-	Root        string
-	Env         map[string]string
-	Secrets     map[string]dagql.ObjectResult[*Secret]
+	Services         ServiceBindings
+	ServiceEndpoints map[string]macexec.ServiceEndpoint
+	Machine          dagql.ObjectResult[*Mac]
+	Workspace        dagql.ObjectResult[*Directory]
+	LastAction       dagql.ObjectResult[*Directory]
+	SystemState      dagql.ObjectResult[*Directory]
+	Workdir          string
+	Root             string
+	Env              map[string]string
+	Secrets          map[string]dagql.ObjectResult[*Secret]
 }
 
 func (*MacContainer) Type() *ast.Type {
@@ -40,11 +41,11 @@ func (*MacContainer) Type() *ast.Type {
 }
 
 func (*MacContainer) TypeDescription() string {
-	return `An immutable native macOS container with machine state and a working directory.
+	return `An immutable workspace for native macOS commands. Changes return a new MacContainer.
 
-Operations that change the container return a new value. A MacContainer provides
-no security boundary or OCI image system. Inside the guest, it provides less
-isolation and fewer namespace controls than a Linux container.`
+The workspace tracks files for input, output, and caching. Commands can also access guest files permitted to their macOS user. Use this API for trusted builds. It does not isolate untrusted code.
+
+Service endpoints are reachable inside the guest. A binding selects which endpoint a command receives. The listener port is not an access control.`
 }
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
@@ -146,9 +147,13 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 }
 
 func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) (*MacContainer, error) {
+	if len(c.ServiceEndpoints) > 0 && len(c.Services) == 0 {
+		return nil, errors.New("Mac service endpoint variables require a service binding")
+	}
 	action := macexec.Action{
 		Args: slices.Clone(a.Args), Workdir: c.Workdir, Env: maps.Clone(c.Env),
-		Root: c.Root, FullWorkspace: !a.DiscardContainerChanges, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
+		ServiceEndpoints: maps.Clone(c.ServiceEndpoints),
+		Root:             c.Root, FullWorkspace: !a.DiscardContainerChanges, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
 	if !a.DiscardMachineChanges && len(c.Secrets) != 0 {
 		return nil, errors.New("set discardMachineChanges to true when a Mac action uses secrets")
@@ -249,7 +254,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err := spec.Action.Validate(); err != nil {
 		return res, err
 	}
-	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.Action.Outputs) > 0 || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) {
+	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.Action.Outputs) > 0 || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) || (len(spec.Action.ServiceEndpoints) > 0 && len(a.Services) == 0) {
 		return res, errors.New("invalid Mac container action")
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
@@ -387,7 +392,7 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	branch := *c
-	branch.Workdir, branch.Secrets, branch.Services = ".", nil, nil
+	branch.Workdir, branch.Secrets, branch.Services, branch.ServiceEndpoints = ".", nil, nil, nil
 	if err := srv.Select(ctx, srv.Root(), &branch.Workspace, dagql.Selector{Field: "directory"}); err != nil {
 		return out, err
 	}
@@ -452,7 +457,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 		return err
 	}
 	defer detach()
-	lease.ServiceBindings = bindings
+	lease.ServiceEndpoints = bindings
 	if lazy.Spec.NestedSession {
 		var nested *macNestedSession
 		ctx, nested, err = startMacNestedSession(ctx)
