@@ -213,14 +213,12 @@ func (r *Release) Publish( //nolint:gocyclo
 		Name: "🚗 CLI",
 		Tag:  tag,
 	}
-	cliDevOpts := clidev.CLIDevOpts{
-		// Dependencies don't inherit the workspace; forward it explicitly.
-		Ws: r.Workspace,
-	}
+	cliDevOpts := clidev.CLIDevOpts{}
 	if version != "" {
 		cliDevOpts.Version = version
 	}
-	cliDev := clidev.New(cliDevOpts)
+	// Dependencies don't inherit the workspace; forward it explicitly.
+	cliDev := clidev.New(r.Workspace, cliDevOpts)
 	switch {
 	case !dryRun && len(engineArtifact.Errors) > 0:
 		// The CLI pulls the engine image matching its version on first use,

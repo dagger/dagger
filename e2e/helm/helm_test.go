@@ -1,6 +1,5 @@
 // Package helm contains e2e contract tests for Dagger's Helm chart.
 //
-//go:test:include dagger.json
 //go:test:include k3s-entrypoint.sh
 //go:test:include ../../.git
 //go:test:include ../../helm/dagger
@@ -32,7 +31,9 @@ import (
 	"testing"
 	"time"
 
-	dagger "github.com/dagger/dagger/e2e/helm/dagger"
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	clidev "github.com/dagger/dagger/e2e/helm/internal/dagger/clients/cli-dev"
 )
 
 const (
@@ -48,7 +49,7 @@ const (
 
 func TestCustomProbes(t *testing.T) {
 	ctx := t.Context()
-	dag := connect(t)
+	dag := core.NewQuery(connect(t))
 
 	customValues := `
 engine:
@@ -92,7 +93,7 @@ engine:
 // that ends before the kubelet kills it at terminationGracePeriodSeconds, and
 // leaves the flag alone where the user sets it or the engine may predate it.
 func TestGracefulStopTimeout(t *testing.T) {
-	dag := connect(t)
+	dag := core.NewQuery(connect(t))
 
 	for _, test := range []struct {
 		name      string
@@ -186,7 +187,7 @@ func TestGracefulStopTimeout(t *testing.T) {
 
 func TestPackageDryRun(t *testing.T) {
 	ctx := t.Context()
-	dag := connect(t)
+	dag := core.NewQuery(connect(t))
 
 	_, err := helmContainer(dag).
 		WithExec([]string{"helm", "package", "."}).
@@ -203,7 +204,8 @@ func TestInstallK3S(t *testing.T) {
 		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-diagnosticsReserve))
 		defer cancel()
 	}
-	dag := connect(t)
+	client := connect(t)
+	dag := core.NewQuery(client)
 
 	k3s := newK3S(dag, "helm-test")
 	k3sSvc, err := k3s.service.Start(ctx)
@@ -224,7 +226,7 @@ func TestInstallK3S(t *testing.T) {
 		WithEnvVariable("KUBECONFIG", "/.kube/config").
 		WithEnvVariable("CACHEBUSTER", time.Now().String())
 	kubectl, err := kube.
-		WithMountedFile("/usr/bin/dagger", dag.DaggerCli().Binary()).
+		WithMountedFile("/usr/bin/dagger", clidev.Connect(client).CLIDev(dag.CurrentWorkspace()).Binary()).
 		// Kubeconfig and the k3s service port can be available before API discovery is ready.
 		WithExec([]string{"sh", "-c", `
 set -eu
@@ -334,7 +336,7 @@ fi
 // logDiagnostics logs why the cluster may be stuck: the end of the k3s server
 // log and a snapshot of the cluster. It has its own time budget, since the
 // test's context may already have expired.
-func logDiagnostics(t *testing.T, k3s k3sCluster, kube *dagger.Container, engineName string) {
+func logDiagnostics(t *testing.T, k3s k3sCluster, kube *core.Container, engineName string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), diagnosticsTimeout)
 	defer cancel()
@@ -377,9 +379,9 @@ func connect(t *testing.T) *dagger.Client {
 	return dag
 }
 
-func helmContainer(dag *dagger.Client) *dagger.Container {
+func helmContainer(dag *core.Query) *core.Container {
 	chart := dag.CurrentWorkspace().
-		Directory("/", dagger.WorkspaceDirectoryOpts{Include: []string{chartPath}}).
+		Directory("/", core.WorkspaceDirectoryOpts{Include: []string{chartPath}}).
 		Directory(chartPath)
 
 	return dag.Container().
@@ -389,7 +391,7 @@ func helmContainer(dag *dagger.Client) *dagger.Container {
 		WithWorkdir("/dagger-helm")
 }
 
-func runInstallAssertions(ctx context.Context, engineName string, engineKind string, port int, kubectl *dagger.Container) error {
+func runInstallAssertions(ctx context.Context, engineName string, engineKind string, port int, kubectl *core.Container) error {
 	// Helm can report success before the controller creates its first pod.
 	for _, condition := range []string{"create", "condition=Ready"} {
 		_, err := kubectl.WithExec([]string{
@@ -446,8 +448,8 @@ func runInstallAssertions(ctx context.Context, engineName string, engineKind str
 	return nil
 }
 
-func testDaggerQuery(ctx context.Context, command string, kubectl *dagger.Container) error {
-	stdout, err := kubectl.WithExec(withoutOuterSession("sh", "-c", command), dagger.ContainerWithExecOpts{
+func testDaggerQuery(ctx context.Context, command string, kubectl *core.Container) error {
+	stdout, err := kubectl.WithExec(withoutOuterSession("sh", "-c", command), core.ContainerWithExecOpts{
 		Stdin: `{
 				container {
 					from(address:"alpine") {
