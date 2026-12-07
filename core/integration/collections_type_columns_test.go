@@ -72,7 +72,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	out, err := base.With(workspaceSelectionDaggerQuery(`{ currentWorkspace { artifacts {
   cells: filterTypes(types: ["CollectionsCell"]) {
     dimensions(all: true)
-    items { uri dimensionKeys(all: true) { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   }
   checks: filterTypes(types: ["Check"]) {
     matrices { name count }
@@ -80,7 +80,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
       items { uri }
       matrices { count }
     }
-    items { uri dimensionKeys(all: true) { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   }
 } } }`, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
@@ -142,7 +142,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 		require.True(t, exists, "CLI link is absent from API rows: %s", link)
 
 		out, err := base.With(workspaceSelectionDaggerQuery(fmt.Sprintf(`{ currentWorkspace { artifacts {
-  filterUri(uri: %q) { items { uri dimensionKeys(all: true) { dimension key } } }
+  filterUri(uri: %q) { items { uri dimensionKeys { dimension key } } }
 } } }`, link), "-m", "core")).Stdout(ctx)
 		require.NoError(t, err)
 		var replay struct {
@@ -214,21 +214,21 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
   all: artifacts { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
   } }
   module: artifacts { filterUri(uri: "dag://?module=alpha") { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
   } } }
   source: artifacts(include: ["alpha"]) { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
   } }
   empty: artifacts { filterDimensionKeys(dimension: "module", keys: []) {
     dimensions(all: true)
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
   } }
 } }`, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)

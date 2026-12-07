@@ -125,12 +125,9 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		}),
 		dagql.NodeFunc("__remoteCheck", s.remoteCheck).View(AllVersion),
 		dagql.Func("__failedCheck", s.failedCheck),
-		dagql.Func("__checkGroup", func(_ context.Context, a *core.Artifact, _ struct{}) (string, error) {
-			if a.TypeName != "Check" || !a.IsCollectionItem() {
-				return "", nil
-			}
-			return strings.Join(a.Path, "/"), nil
-		}).View(AfterVersion(checkCollectionMetadataVersion)),
+		dagql.Func("typeName", func(_ context.Context, a *core.Artifact, _ struct{}) (string, error) {
+			return a.TypeName, nil
+		}).View(AfterVersion(core.ArtifactMatrixVersion)).Doc("The GraphQL type name of the artifact value."),
 		dagql.Func("loadError", s.loadError).Doc("A module load failure, or an empty string if discovery succeeded."),
 		dagql.Func("arguments", s.arguments).Doc("The arguments accepted by the artifact field."),
 		dagql.Func("description", s.description).Doc("The description of the field that supplies this artifact."),
@@ -158,12 +155,11 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		}),
 		dagql.Func("dimensionKeys", s.legacyArtifactDimensionKeys).View(BeforeVersion(artifactDimensionViewVersion)).Doc("The module name, collection keys, and full path key in the artifact type dimension."),
 		dagql.Func("dimensionKeys", s.artifactDimensionKeys).View(AfterVersion(artifactDimensionViewVersion)).Doc("The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.").Args(dagql.Arg("all").Doc("Return all artifact coordinates, including constant dimensions.")),
-		dagql.Func("dimensionKeys", func(_ context.Context, a *core.Artifact, _ artifactDimensionViewArgs) ([]*core.ArtifactDimensionKey, error) {
+		dagql.Func("dimensionKeys", func(_ context.Context, a *core.Artifact, _ struct{}) ([]*core.ArtifactDimensionKey, error) {
 			return a.MatrixDimensionKeys(), nil
 		}).
 			View(AfterVersion(core.ArtifactMatrixVersion)).
-			Doc("The keys that select this row in its matrix.").
-			Args(dagql.Arg("all").Doc("All row keys are included.")),
+			Doc("The keys that select this row in its matrix."),
 	}.Install(srv)
 	artifactClass.Extend(dagql.FieldSpec{
 		Name: "value", Type: nodeInterfaceType{}, Args: dagql.NewInputSpecs(dagql.InputSpec{Name: "arguments", Type: core.JSON{}, Default: core.JSON("{}"), Description: "Field arguments as a JSON object."}),

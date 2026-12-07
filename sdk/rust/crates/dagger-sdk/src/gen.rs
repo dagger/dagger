@@ -1129,12 +1129,6 @@ pub struct ArtifactUriOpts {
     #[builder(setter(into, strip_option), default)]
     pub type_assertion: Option<bool>,
 }
-#[derive(Builder, Debug, PartialEq)]
-pub struct ArtifactDimensionKeysOpts {
-    /// All row keys are included.
-    #[builder(setter(into, strip_option), default)]
-    pub all: Option<bool>,
-}
 impl IntoID<Id> for Artifact {
     fn into_id(
         self,
@@ -1162,6 +1156,11 @@ impl Artifact {
     /// A unique identifier for this Artifact.
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The GraphQL type name of the artifact value.
+    pub async fn type_name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("typeName");
         query.execute(self.graphql_client.clone()).await
     }
     /// A module load failure, or an empty string if discovery succeeded.
@@ -1244,39 +1243,8 @@ impl Artifact {
         query.execute(self.graphql_client.clone()).await
     }
     /// The keys that select this row in its matrix.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn dimension_keys(&self) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
         let query = self.selection.select("dimensionKeys");
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| ArtifactDimensionKey {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("ArtifactDimensionKey"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
-    }
-    /// The keys that select this row in its matrix.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn dimension_keys_opts(
-        &self,
-        opts: ArtifactDimensionKeysOpts,
-    ) -> Result<Vec<ArtifactDimensionKey>, DaggerError> {
-        let mut query = self.selection.select("dimensionKeys");
-        if let Some(all) = opts.all {
-            query = query.arg("all", all);
-        }
         let query = query.select("id");
         let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
         Ok(ids

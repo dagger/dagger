@@ -425,7 +425,7 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
 
 	out, err = base.With(daggerQueryAt("core", `{
   currentWorkspace { artifacts { filterUri(uri: %q) { one {
-    path dimensionKeys(all: true) { dimension key } uri(typeAssertion: true)
+    path dimensionKeys { dimension key } uri(typeAssertion: true)
   } } } }
 }`, unique)).Stdout(ctx)
 	require.NoError(t, err)
@@ -439,16 +439,16 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
   currentWorkspace {
     artifacts {
       named: filterDimensionKeys(dimension: "name", keys: ["qualityTools.healthCheck"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       stale: filterDimensionKeys(dimension: "name", keys: ["generateClient.stale"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       generator: filterDimensionKeys(dimension: "name", keys: ["generateClient"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       item: filterUri(uri: "dag+selectors-suite://?selectors-suite=api.test.ts&name=.") {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
     }
     resolve(value: "dag+container://?name=qualityTools.healthCheck") {
@@ -961,13 +961,13 @@ func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
   node(id: $ws) { ... on Workspace { artifacts {
     dimensionDefinitions { identifier name kind }
     exact: filterUri(uri: "dag+file://?CollectionsItems=items.a&name=file") {
-      one { uri dimensionKeys(all: true) { dimension key } value { ... on File { contents } } }
+      one { uri dimensionKeys { dimension key } value { ... on File { contents } } }
     }
     alias: filterUri(uri: "dag+file://?collections-item=items.a&name=file") {
-      one { uri dimensionKeys(all: true) { dimension key } value { ... on File { contents } } }
+      one { uri dimensionKeys { dimension key } value { ... on File { contents } } }
     }
     emptyKey: filterUri(uri: "dag+collections-part://?CollectionsItems=items.a&CollectionsParts=&name=.") {
-      one { dimensionKeys(all: true) { dimension key } }
+      one { dimensionKeys { dimension key } }
     }
   } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
@@ -1033,8 +1033,8 @@ func (CollectionsSuite) TestDimensionItems(ctx context.Context, t *testctx.T) {
 	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts {
     selected: filterUri(uri: "items/parts?collections-item=items.a&collections-item=items.b&collections-part=x") {
-      parents: dimensionItems(dimension: "collections-item") { uri(typeAssertion: true) description path dimensionKeys(all: true) { dimension key } }
-      children: dimensionItems(dimension: "collections-part") { uri dimensionKeys(all: true) { dimension key } }
+      parents: dimensionItems(dimension: "collections-item") { uri(typeAssertion: true) description path dimensionKeys { dimension key } }
+      children: dimensionItems(dimension: "collections-part") { uri dimensionKeys { dimension key } }
       keys: dimensionKeys(dimension: "collections-part")
     }
     lazy: filterUri(uri: "items/broken?collections-item=items.b") { dimensionItems(dimension: "collections-item") { uri value { __typename } } }
@@ -1095,7 +1095,7 @@ func (CollectionsSuite) TestDimensionItems(ctx context.Context, t *testctx.T) {
 			require.Equal(t, expected, coordinates)
 
 			replay, err := testutil.QueryWithClient[json.RawMessage](c, t, fmt.Sprintf(`query($ws: ID!) {
-    node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: %q) { one { dimensionKeys(all: true) { dimension key } } } } } }
+    node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: %q) { one { dimensionKeys { dimension key } } } } } }
    }`, tc.row.URI), &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 			require.NoError(t, err)
 			var decoded struct {
@@ -1155,7 +1155,7 @@ type Part struct { Name string }
 			}
 		}
 	}](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts { dimensionItems(dimension: "ProbeParts") { dimensionKeys(all: true) { dimension key } } } } }
+  node(id: $ws) { ... on Workspace { artifacts { dimensionItems(dimension: "ProbeParts") { dimensionKeys { dimension key } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 	require.NoError(t, err)
 	require.Len(t, got.Node.Artifacts.DimensionItems, 1)

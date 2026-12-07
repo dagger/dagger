@@ -52,14 +52,10 @@ defmodule Dagger.Artifact do
   @doc """
   The keys that select this row in its matrix.
   """
-  @spec dimension_keys(t(), [{:all, boolean() | nil}]) ::
-          {:ok, [Dagger.ArtifactDimensionKey.t()]} | {:error, term()}
-  def dimension_keys(%__MODULE__{} = artifact, optional_args \\ []) do
+  @spec dimension_keys(t()) :: {:ok, [Dagger.ArtifactDimensionKey.t()]} | {:error, term()}
+  def dimension_keys(%__MODULE__{} = artifact) do
     query_builder =
-      artifact.query_builder
-      |> QB.select("dimensionKeys")
-      |> QB.maybe_put_arg("all", optional_args[:all])
-      |> QB.select("id")
+      artifact.query_builder |> QB.select("dimensionKeys") |> QB.select("id")
 
     with {:ok, items} <- Client.execute(artifact.client, query_builder) do
       {:ok,
@@ -127,6 +123,17 @@ defmodule Dagger.Artifact do
   def path(%__MODULE__{} = artifact) do
     query_builder =
       artifact.query_builder |> QB.select("path")
+
+    Client.execute(artifact.client, query_builder)
+  end
+
+  @doc """
+  The GraphQL type name of the artifact value.
+  """
+  @spec type_name(t()) :: {:ok, String.t()} | {:error, term()}
+  def type_name(%__MODULE__{} = artifact) do
+    query_builder =
+      artifact.query_builder |> QB.select("typeName")
 
     Client.execute(artifact.client, query_builder)
   end

@@ -1625,19 +1625,9 @@ class Artifact(Type):
         _ctx = self._select("description", _args)
         return await _ctx.execute(str)
 
-    async def dimension_keys(
-        self, *, all: bool | None = False
-    ) -> list["ArtifactDimensionKey"]:
-        """The keys that select this row in its matrix.
-
-        Parameters
-        ----------
-        all:
-            All row keys are included.
-        """
-        _args = [
-            Arg("all", all, False),
-        ]
+    async def dimension_keys(self) -> list["ArtifactDimensionKey"]:
+        """The keys that select this row in its matrix."""
+        _args: list[Arg] = []
         _ctx = self._select("dimensionKeys", _args)
         return await _ctx.execute_object_list(ArtifactDimensionKey)
 
@@ -1753,6 +1743,27 @@ class Artifact(Type):
         _args: list[Arg] = []
         _ctx = self._select("path", _args)
         return await _ctx.execute(list[str])
+
+    async def type_name(self) -> str:
+        """The GraphQL type name of the artifact value.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("typeName", _args)
+        return await _ctx.execute(str)
 
     async def uri(
         self,

@@ -107,7 +107,7 @@ Capture observed items in a separate response, saved as `listing.json`:
         moduleName
         path
         description
-        dimensionKeys(all: true) { dimension key }
+        dimensionKeys { dimension key }
       }
     }
   }

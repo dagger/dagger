@@ -49,7 +49,7 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 			index[link] = i
 			section := ""
 			if byType {
-				section = item.ResultType
+				section = item.TypeName
 			}
 			group := listedMatrix{Matrix: artifact.Matrix{Name: name}, resultType: section, link: link}
 			if item.LoadError != "" {

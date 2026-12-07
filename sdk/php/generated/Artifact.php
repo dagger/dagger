@@ -23,6 +23,15 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * The GraphQL type name of the artifact value.
+     */
+    public function typeName(): string
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('typeName');
+        return (string)$this->queryLeaf($leafQueryBuilder, 'typeName');
+    }
+
+    /**
      * A module load failure, or an empty string if discovery succeeded.
      */
     public function loadError(): string
@@ -102,12 +111,9 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * The keys that select this row in its matrix.
      */
-    public function dimensionKeys(?bool $all = false): array
+    public function dimensionKeys(): array
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('dimensionKeys');
-        if (true === $all) {
-        $leafQueryBuilder->setArgument('all', $all);
-        }
         return (array)$this->queryLeaf($leafQueryBuilder, 'dimensionKeys');
     }
 

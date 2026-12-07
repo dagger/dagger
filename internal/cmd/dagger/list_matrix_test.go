@@ -14,7 +14,7 @@ func matrixItem(t *testing.T, typ, uri string) listedArtifact {
 	t.Helper()
 	addr, err := dagaddress.Parse(uri)
 	require.NoError(t, err)
-	return listedArtifact{URI: uri, Matrix: addr, ResultType: typ}
+	return listedArtifact{URI: uri, Matrix: addr, TypeName: typ}
 }
 
 func TestMatrixTables(t *testing.T) {

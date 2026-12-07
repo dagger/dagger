@@ -279,13 +279,6 @@ export function AgentStateNameToValue(name: string): AgentState {
       return name as AgentState
   }
 }
-export type ArtifactDimensionKeysOpts = {
-  /**
-   * All row keys are included.
-   */
-  all?: boolean
-}
-
 export type ArtifactURIOpts = {
   /**
    * Include the workspace Git address and commit.
@@ -5439,6 +5432,7 @@ export class Artifact extends BaseClient {
   private readonly _description?: string | undefined = undefined
   private readonly _loadError?: string | undefined = undefined
   private readonly _moduleName?: string | undefined = undefined
+  private readonly _typeName?: string | undefined = undefined
   private readonly _uri?: string | undefined = undefined
 
   /**
@@ -5450,6 +5444,7 @@ export class Artifact extends BaseClient {
      _description?: string,
      _loadError?: string,
      _moduleName?: string,
+     _typeName?: string,
      _uri?: string,
    ) {
      super(ctx)
@@ -5458,6 +5453,7 @@ export class Artifact extends BaseClient {
      this._description = _description
      this._loadError = _loadError
      this._moduleName = _moduleName
+     this._typeName = _typeName
      this._uri = _uri
    }
 
@@ -5517,17 +5513,14 @@ export class Artifact extends BaseClient {
 
   /**
    * The keys that select this row in its matrix.
-   * @param opts.all All row keys are included.
    */
-  dimensionKeys = async (
-    opts?: ArtifactDimensionKeysOpts): Promise<ArtifactDimensionKey[]> => {
+  dimensionKeys = async (): Promise<ArtifactDimensionKey[]> => {
     type dimensionKeys = {
       id: ID
     }
 
     const ctx = this._ctx.select(
       "dimensionKeys",
-      { ...opts},
     ).select("id")
 
     const response: Awaited<dimensionKeys[]> = await ctx.execute()
@@ -5595,6 +5588,24 @@ export class Artifact extends BaseClient {
     )
 
     const response: Awaited<string[]> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
+   * The GraphQL type name of the artifact value.
+   */
+  typeName = async (): Promise<string> => {
+    if (this._typeName) {
+      return this._typeName
+    }
+
+    const ctx = this._ctx.select(
+      "typeName",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
 
     
     return response

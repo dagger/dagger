@@ -261,7 +261,7 @@ func (ArtifactsSuite) TestFilteredViewChecks(ctx context.Context, t *testctx.T) 
 	var query strings.Builder
 	query.WriteString("{ currentWorkspace { artifacts {")
 	for i, link := range links {
-		fmt.Fprintf(&query, "copy%d: filterUri(uri: %q) { one { dimensionKeys(all: true) { dimension key } } }", i, link)
+		fmt.Fprintf(&query, "copy%d: filterUri(uri: %q) { one { dimensionKeys { dimension key } } }", i, link)
 	}
 	query.WriteString("} } }")
 	out, err = base.With(daggerQuery(query.String())).Stdout(ctx)

@@ -2,14 +2,10 @@ package daggercmd
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"slices"
-	"strings"
 	"sync"
 
 	"dagger.io/dagger/core"
-	"github.com/Khan/genqlient/graphql"
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -28,40 +24,17 @@ type checkGroup struct {
 
 type checkGroupKey struct {
 	workspace core.ID
-	path      string
+	matrix    string
 }
 
 type checkGroups map[checkGroupKey]*checkGroup
 
 func (item artifactExecutionItem) checkGroupKey() checkGroupKey {
-	key := checkGroupKey{path: item.CheckGroup}
+	key := checkGroupKey{matrix: item.matrix}
 	if item.Workspace != nil {
 		key.workspace = item.Workspace.ID
 	}
 	return key
-}
-
-// missingQueryFields returns the fields an engine rejected a query for not
-// having, as "Type.field", when that is all it rejected the query for.
-// Hidden fields the CLI reads, such as Artifact.__checkGroup, are missing
-// from older engines.
-func missingQueryFields(err error) []string {
-	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) == 0 {
-		return nil
-	}
-	var fields []string
-	for _, gqlErr := range httpErr.Response.Errors {
-		if gqlErr == nil || len(gqlErr.Path) != 0 || gqlErr.Extensions["code"] != "GRAPHQL_VALIDATION_FAILED" {
-			return nil
-		}
-		var field, typeName string
-		if n, scanErr := fmt.Sscanf(gqlErr.Message, "Cannot query field %q on type %q.", &field, &typeName); scanErr != nil || n != 2 {
-			return nil
-		}
-		fields = append(fields, typeName+"."+field)
-	}
-	return fields
 }
 
 func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGroups {
@@ -73,38 +46,31 @@ func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGro
 			continue
 		}
 		names = append(names, addr.Matrix)
-		item.matrix = addr
-		item.CheckGroup = ""
 		if len(addr.Query) > 0 {
-			item.CheckGroup = addr.Matrix
+			item.matrix = addr.Matrix
 		}
 	}
 	labels := flattening.ShortenMatrixNames(names)
 	groups := checkGroups{}
 	for _, item := range items {
-		if item.CheckGroup == "" {
+		if item.matrix == "" {
 			continue
 		}
 		key := item.checkGroupKey()
 		group := groups[key]
 		if group == nil {
-			groupLabel := item.CheckGroup
-			isCheck := item.matrix == nil || strings.HasPrefix(item.TypeURI, "dag+check://")
+			isCheck := item.TypeName == "Check"
 			attrs := []attribute.KeyValue{
 				attribute.Bool(telemetry.UIRollUpLogsAttr, true),
 				attribute.Bool(telemetry.UIRollUpSpansAttr, true),
 			}
-			identity := item.CheckGroup
-			if item.matrix != nil {
-				groupLabel = labels[item.matrix.Matrix]
-				identity = "dag://#" + item.matrix.Matrix
-			}
+			identity := "dag://#" + item.matrix
 			if isCheck {
 				attrs = append(attrs, attribute.String(telemetry.CheckNameAttr, identity), attribute.Bool(telemetryattrs.CheckCollectionGroupAttr, true))
 			} else if slices.Contains(item.Directives, "generate") {
 				attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, identity))
 			}
-			_, span := Tracer().Start(ctx, groupLabel, trace.WithAttributes(attrs...))
+			_, span := Tracer().Start(ctx, labels[item.matrix], trace.WithAttributes(attrs...))
 			group = &checkGroup{span: span, check: isCheck}
 			groups[key] = group
 		}

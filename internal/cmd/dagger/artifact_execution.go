@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 
 	"dagger.io/dagger"
@@ -43,9 +42,8 @@ type artifactExecutionItem struct {
 	Path       []string
 	Directives []string
 	LoadError  string
-	CheckGroup string
 	Workspace  *struct{ ID core.ID }
-	TypeURI    string
+	TypeName   string
 	// ModuleName and Coordinates are read for the commands that tell checks
 	// apart across two workspaces: see readKeyedEvaluationItems.
 	ModuleName  string
@@ -54,7 +52,7 @@ type artifactExecutionItem struct {
 	// it was read in (see Artifacts.__evaluationOrder): items take the
 	// limit's slots lowest rank first.
 	StartRank int `json:"-"`
-	matrix    *dagaddress.Address
+	matrix    string
 }
 
 type artifactExecutionError struct {
@@ -88,7 +86,7 @@ func readKeyedEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts
 
 const (
 	// addressFields reads the address of each item.
-	addressFields = "uri(dimensionKeys: true)"
+	addressFields = "uri"
 	// keyFields reads what makes the key of each check.
 	keyFields = "moduleName coordinates: dimensionKeys(all: true) { dimension key }"
 )
@@ -106,25 +104,10 @@ func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts 
 			Items []artifactExecutionItem
 		}
 	}
-	optional := map[string]string{
-		"Artifact.__checkGroup": "checkGroup: __checkGroup ",
-	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		 items { id typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } ` + extraFields + ` }
-		} } }`
-	for {
-		err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-		stripped := query
-		for _, field := range missingQueryFields(err) {
-			if text := optional[field]; text != "" {
-				stripped = strings.Replace(stripped, text, "", 1)
-			}
-		}
-		if stripped == query {
-			break
-		}
-		query = stripped
-	}
+		items { id typeName path directives loadError workspace { id } ` + extraFields + ` }
+	} } }`
+	err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 	if err != nil {
 		return nil, err
 	}
@@ -151,8 +134,8 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 	jobs := parallel.New().WithFailFast(failFast)
 	jobs.Jobs = make([]parallel.Job, 0, len(items))
 	isRemote := func(item artifactExecutionItem) bool {
-		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
-		return isCheck && checksScaleOut && item.LoadError == "" && item.Workspace != nil
+		isCheck := item.TypeName == "Check"
+		return checksScaleOut && (isCheck || item.TypeName == "") && item.LoadError == "" && item.Workspace != nil
 	}
 	// Local items take the limit's slots in the engine's start order, lowest
 	// StartRank first, whether they are all of a list's items or some of
@@ -167,7 +150,7 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 	var syncFields sync.Map
 	for i, item := range items {
 		results[i].Artifact.URI, results[i].Artifact.Path = item.URI, item.Path
-		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
+		isCheck := item.TypeName == "Check"
 		remote := isRemote(item)
 		var attrs []attribute.KeyValue
 		isGenerator := slices.Contains(item.Directives, "generate")

@@ -41,7 +41,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
-	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli" || format == "table" && !all, typeHeadings: artifactTypeHeadings(cmd) && format == "table"}
+	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli" || format == "table" && !all}
 	var items []listedArtifact
 	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
 		for _, dimension := range definitions {
@@ -70,7 +70,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(items, func(item listedArtifact) bool { return item.Matrix != nil }) {
+	if slices.ContainsFunc(items, func(item listedArtifact) bool { return item.TypeName != "" }) {
 		groups := listMatrices(items, artifactTypeHeadings(cmd))
 		if err := selectMatrixLinks(cmd, groups, definitions); err != nil {
 			return err

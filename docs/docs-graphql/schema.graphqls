@@ -510,6 +510,9 @@ type Artifact implements Node {
   """A unique identifier for this Artifact."""
   id: ID!
 
+  """The GraphQL type name of the artifact value."""
+  typeName: String!
+
   """A module load failure, or an empty string if discovery succeeded."""
   loadError: String!
 
@@ -549,10 +552,7 @@ type Artifact implements Node {
   path: [String!]!
 
   """The keys that select this row in its matrix."""
-  dimensionKeys(
-    """All row keys are included."""
-    all: Boolean = false
-  ): [ArtifactDimensionKey!]!
+  dimensionKeys: [ArtifactDimensionKey!]!
 
   """The directives carried by this artifact."""
   directives: [String!]!

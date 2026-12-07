@@ -1041,6 +1041,7 @@ type Artifact struct {
 	id          *ID
 	loadError   *string
 	moduleName  *string
+	typeName    *string
 	uri         *string
 }
 
@@ -1105,21 +1106,9 @@ func (r *Artifact) Description(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// ArtifactDimensionKeysOpts contains options for Artifact.DimensionKeys
-type ArtifactDimensionKeysOpts struct {
-	// All row keys are included.
-	All bool
-}
-
 // The keys that select this row in its matrix.
-func (r *Artifact) DimensionKeys(ctx context.Context, opts ...ArtifactDimensionKeysOpts) ([]ArtifactDimensionKey, error) {
+func (r *Artifact) DimensionKeys(ctx context.Context) ([]ArtifactDimensionKey, error) {
 	q := r.query.Select("dimensionKeys")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `all` optional argument
-		if !querybuilder.IsZeroValue(opts[i].All) {
-			q = q.Arg("all", opts[i].All)
-		}
-	}
 
 	q = q.Select("id")
 
@@ -1237,6 +1226,19 @@ func (r *Artifact) Path(ctx context.Context) ([]string, error) {
 	q := r.query.Select("path")
 
 	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The GraphQL type name of the artifact value.
+func (r *Artifact) TypeName(ctx context.Context) (string, error) {
+	if r.typeName != nil {
+		return *r.typeName, nil
+	}
+	q := r.query.Select("typeName")
+
+	var response string
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)

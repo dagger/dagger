@@ -85,7 +85,7 @@ func (ArtifactsSuite) TestMetadataAndFilters(ctx context.Context, t *testctx.T) 
   node(id: $ws) { ... on Workspace { artifacts {
     types { name } uri
     containers: filterTypes(types: ["Container"]) { types { name } uri items { path dimensionKeys { dimension key } uri } }
-    nested: filterPath(path: ["docs", "source"]) { uri items { uri dimensionKeys { dimension key } fullKeys: dimensionKeys(all: true) { dimension key } } }
+    nested: filterPath(path: ["docs", "source"]) { uri items { uri typeName dimensionKeys { dimension key } } }
     sibling: filterPath(path: ["other-docs", "source"]) { items { uri } }
     optional: filterPath(path: ["optional-docs", "source"]) { items { uri } }
     list: filterPath(path: ["doc-list", "source"]) { items { uri } }
@@ -115,7 +115,7 @@ func (ArtifactsSuite) TestMetadataAndFilters(ctx context.Context, t *testctx.T) 
     {"path":["broken"],"dimensionKeys":[],"uri":"dag://#Provider.broken"},
     {"path":["consumer","base"],"dimensionKeys":[],"uri":"dag://#Consumer.base"}
   ]},
-  "nested":{"uri":"dag://docs/source","items":[{"uri":"dag://#Provider.docs.source","dimensionKeys":[],"fullKeys":[]}]},
+  "nested":{"uri":"dag://docs/source","items":[{"uri":"dag://#Provider.docs.source","typeName":"Directory","dimensionKeys":[]}]},
   "sibling":{"items":[{"uri":"dag://#Provider.otherDocs.source"}]},
   "optional":{"items":[]},"list":{"items":[]},"cycle":{"items":[]},
   "noType":{"types":[],"uri":"dag://{}","items":[]},"unknown":{"items":[]},
@@ -486,7 +486,7 @@ func (ArtifactsSuite) TestSelectorRoundTrip(ctx context.Context, t *testctx.T) {
 		Path          []string
 		DimensionKeys []struct{ Dimension, Key string }
 	}
-	const sel = "{ selector: uri items { path dimensionKeys(all: true) { dimension key } } }"
+	const sel = "{ selector: uri items { path dimensionKeys { dimension key } } }"
 	for _, tc := range []struct {
 		selection string
 		uri       string
@@ -544,7 +544,7 @@ func (ArtifactsSuite) TestSelectorRoundTrip(ctx context.Context, t *testctx.T) {
 					}
 				}
 			}](c, t, `query($ws: ID!, $uri: String!) {
-  node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: $uri) { items { path dimensionKeys(all: true) { dimension key } } } } } }
+  node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: $uri) { items { path dimensionKeys { dimension key } } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID, "uri": selected.Selector}})
 			require.NoError(t, err)
 			require.Equal(t, selected.Items, again.Node.Artifacts.FilterURI.Items)
@@ -980,7 +980,7 @@ main = true
 	require.Equal(t, "dag://#Provider.types\n", out)
 
 	out, err = reserved.With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
-  artifacts { filterUri(uri: "dag+directory://") { one { dimensionKeys(all: true) { dimension key } } } }
+  artifacts { filterUri(uri: "dag+directory://") { one { dimensionKeys { dimension key } } } }
 } }`, "-W", "/work/selected", "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"dimensionKeys":[]}}}}}`, out)

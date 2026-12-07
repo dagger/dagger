@@ -482,15 +482,15 @@ func artifactURIs(ctx context.Context, dag *dagger.Client, artifacts *core.Artif
 
 type listedArtifact struct {
 	Matrix                     *dagaddress.Address `json:"-"`
-	ResultType                 string              `json:"-"`
-	ModuleFlag                 string              `json:"-"`
-	OmitTypeKey                bool                `json:"-"`
-	OmitCLITypeKey             bool                `json:"-"`
-	CLIPath                    string              `json:"-"`
-	Presence                   []string            `json:"presence,omitempty"`
-	DisplayKeys                map[string]string   `json:"-"`
-	PresenceNames              map[string]string   `json:"-"`
-	CollectionItem             bool                `json:"-"`
+	TypeName                   string
+	ModuleFlag                 string            `json:"-"`
+	OmitTypeKey                bool              `json:"-"`
+	OmitCLITypeKey             bool              `json:"-"`
+	CLIPath                    string            `json:"-"`
+	Presence                   []string          `json:"presence,omitempty"`
+	DisplayKeys                map[string]string `json:"-"`
+	PresenceNames              map[string]string `json:"-"`
+	CollectionItem             bool              `json:"-"`
 	URI, GroupURI, Description string
 	ModuleName                 string
 	LoadError                  string
@@ -520,11 +520,10 @@ func (item listedArtifact) fullPath() string {
 }
 
 type artifactListOptions struct {
+	descriptions bool
 	absolute     bool
 	group        bool
 	linksOnly    bool
-	descriptions bool
-	typeHeadings bool
 	dimension    *artifact.Dimension
 	project      bool
 }
@@ -556,10 +555,6 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		args += ", $dimension: String!"
 		vars["dimension"] = opts.dimension.Identifier
 	}
-	typeFields := ""
-	if opts.typeHeadings {
-		typeFields = "types { name }"
-	}
 	var response struct {
 		Node struct {
 			Types []struct{ Name string }
@@ -569,39 +564,44 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	read := func(typeFields, fields string) error {
 		query := `query(` + args + `) { node(id: $id) { ... on Artifacts {
 			` + typeFields + `
-			items: ` + field + ` { uri(absolute: $absolute, typeAssertion: true) ` + fields + ` }
+			items: ` + field + ` { ` + fields + ` }
 		} } }`
 		return dag.Do(ctx, &dagger.Request{Query: query, Variables: vars}, &dagger.Response{Data: &response})
 	}
-	fields := ""
+	const rowFields = "uri(absolute: $absolute) typeName"
+	fields := rowFields
 	if opts.descriptions {
-		fields = "description"
+		fields += " description"
 	}
-	if err := read(typeFields, fields); err != nil {
-		return nil, err
-	}
-	items := response.Node.Items
-	if len(items) == 0 {
-		return nil, nil
-	}
-	isMatrix := func(item listedArtifact) bool { return strings.Contains(item.URI, "#") }
-	if slices.ContainsFunc(items, isMatrix) {
-		// A module load failure has no matrix. Keep its diagnostic alongside the other rows.
-		if !opts.linksOnly && slices.ContainsFunc(items, func(item listedArtifact) bool { return !isMatrix(item) }) {
-			if err := read(typeFields, "moduleName loadError description"); err != nil {
+	if err := read("", fields); err == nil {
+		if !opts.linksOnly && slices.ContainsFunc(response.Node.Items, func(item listedArtifact) bool {
+			return !strings.Contains(item.URI, "#")
+		}) {
+			if err := read("", rowFields+" moduleName loadError description"); err != nil {
 				return nil, err
 			}
-			items = response.Node.Items
 		}
-		return resolveMatrixListItems(ctx, dag, selection, items, response.Node.Types, opts.absolute)
+		for i := range response.Node.Items {
+			item := &response.Node.Items[i]
+			addr, err := dagaddress.Parse(item.URI)
+			if err != nil {
+				return nil, err
+			}
+			if addr.Matrix == "" {
+				item.CLIPath = item.URI
+				continue
+			}
+			item.Matrix = addr
+		}
+		return response.Node.Items, nil
+	} else if !artifactSchemaError(err, `Cannot query field "typeName" on type "Artifact".`) {
+		return nil, err
 	}
-	if opts.linksOnly && !opts.group {
-		return items, nil
-	}
-	// Older engines return path-based links. Read their display metadata.
-	fields = ""
+	// Older engines return path-based links.
+	typeFields := ""
+	fields = "uri(absolute: $absolute, typeAssertion: true)"
 	if opts.group {
-		fields = "groupURI: uri(absolute: $absolute, typeAssertion: true, dimensionKeys: false)"
+		fields += " groupURI: uri(absolute: $absolute, typeAssertion: true, dimensionKeys: false)"
 	}
 	if !opts.linksOnly {
 		fields += ` description moduleName path loadError
@@ -662,54 +662,6 @@ func artifactSchemaError(err error, prefix string) bool {
 	return gqlErr != nil && len(gqlErr.Path) == 0 &&
 		gqlErr.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
 		strings.HasPrefix(gqlErr.Message, prefix)
-}
-
-func resolveMatrixListItems(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, items []listedArtifact, types []struct{ Name string }, absolute bool) ([]listedArtifact, error) {
-	names := artifactTypesByScheme(types)
-	for i := range items {
-		item := &items[i]
-		addr, err := dagaddress.Parse(item.URI)
-		if err != nil {
-			return nil, err
-		}
-		if len(addr.Types) == 1 {
-			item.ResultType = names[addr.Types[0]]
-			if item.ResultType == "" {
-				item.ResultType = addr.Types[0]
-			}
-		}
-		if addr.Matrix == "" {
-			item.CLIPath = item.URI
-			continue
-		}
-		addr.Types = nil
-		item.Matrix = addr
-		item.URI = addr.String()
-	}
-	for _, typ := range types {
-		scheme := cliName(typ.Name)
-		if names[scheme] != "" {
-			continue
-		}
-		// HTTPClient and HttpClient, for example, share a URI scheme.
-		typed := selection.FilterTypes([]string{typ.Name})
-		rows, err := readListedArtifacts(ctx, dag, typed, artifactListOptions{absolute: absolute, linksOnly: true})
-		if err != nil {
-			return nil, err
-		}
-		exact := make(map[string]bool, len(rows))
-		for _, row := range rows {
-			if row.Matrix != nil {
-				exact[row.URI] = true
-			}
-		}
-		for i := range items {
-			if items[i].ResultType == scheme && exact[items[i].URI] {
-				items[i].ResultType = typ.Name
-			}
-		}
-	}
-	return items, nil
 }
 
 func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, dimensions, selected artifact.Dimensions, all *core.Artifacts) error {

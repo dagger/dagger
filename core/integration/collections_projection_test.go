@@ -100,7 +100,7 @@ func (*Probe) Run() error { panic("check evaluated") }
 
 			metadata, err := base.With(daggerQueryAt("core", `{
     currentWorkspace { artifacts { filterUri(uri: %q) { one {
-     dimensionKeys(all: true) { dimension key }
+     dimensionKeys { dimension key }
     } } } }
    }`, link)).Stdout(ctx)
 			require.NoError(t, err)
