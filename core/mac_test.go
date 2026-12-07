@@ -120,7 +120,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 				if err != nil {
 					return dagql.ObjectResult[*Directory]{}, err
 				}
-				// The guest is outside this cache fixture. Model its query observation.
+				// The VM is outside this cache fixture. Model its query observation.
 				queried := spec.NestedSession && spec.Action.Args[0] == "nested-query-test"
 				ctx = context.WithValue(ctx, macObservationRecorderKey{}, &functionCallMacObservations{})
 				return cachedMacActionResult(ctx, macTestDirectory(), queried, nil)
@@ -233,7 +233,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	queriedOutput := selectAction(first, firstInput, queriedSpec)
 	sibling := client(base, "first", "sibling")
 	// Workspace routing may use the same effective client while each operation
-	// holds a different parent scope for its guest's nested API.
+	// holds a different parent scope for its VM's nested API.
 	sibling = engine.ContextWithClientMetadata(sibling, &engine.ClientMetadata{SessionID: "first", ClientID: "first"})
 	siblingInput := workspace(sibling, srv)
 	firstParent, err := MacExecutionParentInput.Resolver(first, nil)

@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Keep reservations across client disconnects and guest reboots. The short
+// Keep reservations across client disconnects and VM reboots. The short
 // lockf lock serializes updates; the reservation remains until reset succeeds.
 const reservation = "/Users/Shared/.dagger-mac-leases"
 

@@ -61,6 +61,6 @@ func (p *Provider) serveFailureTerminal(ctx context.Context, ids []string, req *
 	defer stop()
 	// The action launcher has already stopped its command group. Use its
 	// workspace directly. The shell inherits only the originally approved
-	// privilege on this disposable lease. This guest cannot be captured.
+	// privilege on this disposable lease. This VM cannot be captured.
 	return socket.debug.guest.serveTerminal(ctx, req, stream, socket.debug.asRoot, socket.debug.nestedToken)
 }

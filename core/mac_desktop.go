@@ -17,7 +17,7 @@ import (
 const macDesktopPort = 5900
 
 // Start the desktop lease before the reverse tunnel. The provider exposes
-// only the guest's screen-sharing port on the CLI's loopback interface.
+// only the VM's screen-sharing port on the CLI's loopback interface.
 func (svc *Service) startMacDesktop(ctx context.Context, running *RunningService, dig digest.Digest, opts ServiceStartOpts) (rerr error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {

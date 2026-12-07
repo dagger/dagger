@@ -101,7 +101,7 @@ func startSpan(ctx context.Context, name string) (context.Context, trace.Span) {
 	return trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary).Start(ctx, name)
 }
 
-// Report the status without including errors that can contain guest output.
+// Report the status without including errors that can contain VM output.
 func endSpan(span trace.Span, err *error) {
 	if *err != nil {
 		span.SetStatus(codes.Error, status.Code(*err).String())

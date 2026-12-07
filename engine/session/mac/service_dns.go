@@ -35,8 +35,8 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 	}
 	opts = append(opts, "--", g.providerEndpoint(), g.leaseScript(argv(args)))
 
-	// Keep SSH open during cancellation so EOF can restore guest DNS before
-	// any successful capture. A cleanup timeout makes the guest uncacheable.
+	// Keep SSH open during cancellation so EOF can restore VM DNS before
+	// any successful capture. A cleanup timeout makes the VM uncacheable.
 	sshCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	cmd := exec.CommandContext(sshCtx, g.sshProgram(), opts...)
 	var stderr bytes.Buffer

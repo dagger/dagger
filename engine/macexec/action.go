@@ -141,7 +141,7 @@ func Run(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest
 type sharedContainerKey struct{}
 
 // WithSharedContainer allows a provider to put this command on a shared VM
-// with its own guest user and workspace.
+// with its own VM user and workspace.
 func WithSharedContainer(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sharedContainerKey{}, true)
 }
@@ -305,7 +305,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		if lease.GetCaptureMachine() {
 			stopRelay()
 			// EOF before the capture request tells the provider to dispose of
-			// this guest. Wait for cleanup when the client is still connected.
+			// this VM. Wait for cleanup when the client is still connected.
 			err = errors.Join(err, finishLease(ctx, stream, false, false))
 		}
 		return nil, err

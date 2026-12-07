@@ -12,7 +12,7 @@ import (
 
 // A remote provider runs in the Darwin CLI on its VM host. Keep one file
 // descriptor so a concurrent CLI upgrade cannot change the bytes staged in
-// the guest after the engine resolved the base identity.
+// the VM after the engine resolved the base identity.
 var nestedCLI = sync.OnceValues(func() (*guestCLI, error) {
 	name, err := os.Executable()
 	if err != nil {

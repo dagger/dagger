@@ -1057,7 +1057,7 @@ func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, e
 
 func (g *guest) runAt(ctx context.Context, endpoint, cmd string, stdin io.Reader) (string, error) {
 	// Client locales such as C.UTF-8 need not exist on macOS. Set the locale
-	// before running guest tools, including the worker integrity checks.
+	// before running VM tools, including the worker integrity checks.
 	opts, err := g.sshOptions()
 	if err != nil {
 		return "", err

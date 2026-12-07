@@ -76,7 +76,7 @@ func WithNestedSessionDialer(ctx context.Context, dial func(context.Context) (ne
 }
 
 // StartNestedTerminalRelay attaches the Engine after the terminal workspace
-// and its guest-side listener are ready.
+// and its VM-side listener are ready.
 func StartNestedTerminalRelay(ctx context.Context, cancelTerminal context.CancelCauseFunc, client mac.MachinesClient, terminal mac.Interactive_TerminalClient) (func(), error) {
 	headers, err := terminal.Header()
 	if err != nil {

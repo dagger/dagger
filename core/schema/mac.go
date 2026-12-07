@@ -209,7 +209,7 @@ func (macSchema) terminal(ctx context.Context, c dagql.ObjectResult[*core.MacCon
 }
 
 // workspacePath returns a relative path for an entry inside the workspace
-// or the absolute guest path for an entry outside it.
+// or the absolute VM path for an entry outside it.
 func workspacePath(root, workdir, name string) (string, error) {
 	if strings.ContainsRune(name, 0) {
 		return "", errors.New("Mac paths cannot contain NUL")

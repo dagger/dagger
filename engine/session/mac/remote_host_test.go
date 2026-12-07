@@ -78,7 +78,7 @@ revision="test"
 	require.NoError(t, err)
 	require.Equal(t, "24D70", result.MacosBuild)
 	require.NotEmpty(t, result.Id)
-	// This stream fails in the allocator before opening a guest socket. The status
+	// This stream fails in the allocator before opening a VM socket. The status
 	// must return over both hops even if the caller has already closed its upload.
 	connect, err := machines.Connect(metadata.AppendToOutgoingContext(ctx, "dagger-mac-lease", "missing"))
 	require.NoError(t, err)

@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An unauthenticated helper must never signal that guest files are available.
+// An unauthenticated helper must never signal that VM files are available.
 func TestGuestHelperHandshake(t *testing.T) {
 	requests := make(chan *http.Request, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

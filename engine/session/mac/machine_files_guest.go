@@ -10,7 +10,7 @@ import (
 //go:embed worker/machine-files.pl
 var machineFilesScript string
 
-// applyMachineFiles runs as the guest login user. VM disposal drops its
+// applyMachineFiles runs as the VM login user. VM disposal drops its
 // changes. An exclusive SSH lease keeps a journal until reservation reset.
 func (g *guest) applyMachineFiles(ctx context.Context, home bool, archive io.Reader) error {
 	base := "/"
@@ -22,7 +22,7 @@ func (g *guest) applyMachineFiles(ctx context.Context, home bool, archive io.Rea
 		journal = reservation + "/lease/machine-files"
 	}
 	// The archive is created by macexec from a Dagger Directory. Extract it
-	// into a new directory first so tar never sees existing guest symlinks.
+	// into a new directory first so tar never sees existing VM symlinks.
 	script := `set -eu
 umask 077
 stage=$(/usr/bin/mktemp -d /private/tmp/dagger-overlay.XXXXXXXX)

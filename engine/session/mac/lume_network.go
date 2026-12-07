@@ -19,7 +19,7 @@ import (
 )
 
 // Lume can attach the VM's virtual NIC to a private user-mode network.
-// Forward SSH on loopback. The guest needs no route to the host or LAN.
+// Forward SSH on loopback. The VM needs no route to the host or LAN.
 // In this mode the stopped image must already contain the worker binaries.
 type lumeGateway struct {
 	dir, socket, endpoint string

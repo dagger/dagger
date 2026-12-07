@@ -52,7 +52,7 @@ A service binding gives a command an endpoint in the VM. Any process in the VM t
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
 	// Equal selectors can share action results across sessions. The logical
-	// root also classifies absolute paths in recipes before a guest exists.
+	// root also classifies absolute paths in recipes before a VM exists.
 	requirements := machine.Self().Requirements
 	encoded, _ := json.Marshal([]string{
 		requirements.GetArch(), requirements.GetFlavor(), requirements.GetMacosVersion(), requirements.GetXcodeVersion(),
@@ -417,7 +417,7 @@ func EvaluateMacContainer(ctx context.Context, c *MacContainer) error {
 }
 
 // SyncMacContainer evaluates the container and validates machine inputs without
-// booting a guest just to apply pending file copies.
+// booting a VM just to apply pending file copies.
 func SyncMacContainer(ctx context.Context, c *MacContainer) error {
 	if err := EvaluateMacContainer(ctx, c); err != nil {
 		return err
@@ -488,7 +488,7 @@ func macWithCapturedState(ctx context.Context, machine *Mac, action dagql.Object
 	return &cp, nil
 }
 
-// MacContainerGuestPath copies an absolute guest path into a separate workspace.
+// MacContainerGuestPath copies an absolute VM path into a separate workspace.
 func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (out dagql.ObjectResult[*Directory], _ error) {
 	if !path.IsAbs(name) || path.Clean(name) != name {
 		return out, errors.New("expected a clean absolute path in the Mac VM")

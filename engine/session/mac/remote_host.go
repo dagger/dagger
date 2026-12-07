@@ -171,7 +171,7 @@ func (p *remoteVMHost) Prepare(ctx context.Context, req *Preparation) (*State, e
 }
 
 // Forward both halves independently. A caller can finish its upload and still
-// receive the command result and the final status of guest cleanup.
+// receive the command result and the final status of VM cleanup.
 func forwardMacStream[Request, Response any](server grpc.ServerStream, open func(context.Context) (grpc.ClientStream, error)) error {
 	ctx, cancel := context.WithCancel(macForwardContext(server.Context()))
 	defer cancel()

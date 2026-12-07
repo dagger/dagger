@@ -19,7 +19,7 @@ var (
 )
 
 // macVMMessage is for the managed runtime's diagnostics and progress only.
-// Caller input and guest command output can contain the same words.
+// Caller input and VM command output can contain the same words.
 func macVMMessage(message string) string {
 	message = macVMReleaseURL.ReplaceAllString(message, "<Mac VM release URL>")
 	message = macVMImageRef.ReplaceAllString(message, "macOS image")
