@@ -9,7 +9,7 @@ unset DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN _EXPERIMENTAL_DAGGER_CLI_BIN
 unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY
 export DOCKER_CONFIG="$HOME/.docker"
 
-# The SDK gives the CLI five minutes to start its engine. Pull before that timer.
+# The client gives the CLI five minutes to start its engine. Pull before that timer.
 docker pull "${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}" >&2
 
 cd src
