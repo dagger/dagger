@@ -15,7 +15,6 @@ import (
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
-	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
@@ -63,29 +62,7 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 	slices.SortFunc(groups, func(a, b listedMatrix) int {
 		return cmp.Or(strings.Compare(a.resultType, b.resultType), strings.Compare(a.link, b.link))
 	})
-	shortenMatrixNames(groups)
 	return groups
-}
-
-func shortenMatrixNames(groups []listedMatrix) {
-	sections := map[string][]string{}
-	for i := range groups {
-		if len(groups[i].items) > 0 && groups[i].items[0].Matrix == nil {
-			continue
-		}
-		section := groups[i].resultType
-		sections[section] = append(sections[section], groups[i].Name)
-	}
-	short := map[string]map[string]string{}
-	for section, names := range sections {
-		short[section] = flattening.ShortenMatrixNames(names)
-	}
-	for i := range groups {
-		section := groups[i].resultType
-		if name := short[section][groups[i].Name]; name != "" {
-			groups[i].Name = name
-		}
-	}
 }
 
 func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, cmd *cobra.Command) ([]listedMatrix, error) {
@@ -109,7 +86,6 @@ func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 	}
 	groups := response.Node.Matrices
-	shortenMatrixNames(groups)
 	failures, err := artifactLoadFailures(ctx, dag, selection)
 	if err != nil {
 		return nil, err

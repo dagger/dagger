@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
@@ -38,24 +37,14 @@ func (item artifactExecutionItem) checkGroupKey() checkGroupKey {
 }
 
 func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGroups {
-	var names []string
+	groups := checkGroups{}
 	for i := range items {
 		item := &items[i]
 		addr, err := dagaddress.Parse(item.URI)
-		if err != nil || addr.Matrix == "" {
+		if err != nil || addr.Matrix == "" || len(addr.Query) == 0 {
 			continue
 		}
-		names = append(names, addr.Matrix)
-		if len(addr.Query) > 0 {
-			item.matrix = addr.Matrix
-		}
-	}
-	labels := flattening.ShortenMatrixNames(names)
-	groups := checkGroups{}
-	for _, item := range items {
-		if item.matrix == "" {
-			continue
-		}
+		item.matrix = addr.Matrix
 		key := item.checkGroupKey()
 		group := groups[key]
 		if group == nil {
@@ -70,7 +59,7 @@ func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGro
 			} else if slices.Contains(item.Directives, "generate") {
 				attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, identity))
 			}
-			_, span := Tracer().Start(ctx, labels[item.matrix], trace.WithAttributes(attrs...))
+			_, span := Tracer().Start(ctx, item.matrix, trace.WithAttributes(attrs...))
 			group = &checkGroup{span: span, check: isCheck}
 			groups[key] = group
 		}

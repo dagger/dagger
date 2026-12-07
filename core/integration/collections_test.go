@@ -670,7 +670,7 @@ func (item *Item) Verify() error {
 		require.Len(t, strings.Split(strings.TrimSpace(out), "\n"), 3)
 		table, err := base.With(daggerExec("check", "-l", "items/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem +3(?: +[^\n]+)?\n$`, table)
+		require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem\.verify +3(?: +[^\n]+)?\n$`, table)
 		out, err = base.With(daggerExec("check", "-l", "-f=cli", "items/verify?collections-item=items.a&collections-item=items.b&collections-item=items.c")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.c'\n", out)
@@ -719,7 +719,7 @@ func (*Part) Verify() error { return nil }
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			out, err := base.With(daggerExec(tc.command, "-l", "items/"+tc.field)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem +3(?: +[^\n]+)?\n$`, out)
+			require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem\.`+tc.field+` +3(?: +[^\n]+)?\n$`, out)
 			out, err = base.With(daggerExec(tc.command, "-l", "-a", "-f=cli", "items/"+tc.field, "--collections-item=items.a")).Stdout(ctx)
 			require.NoError(t, err)
 			require.Equal(t, []string{"dag://#CollectionsItem." + tc.field + "&collections-item=items.a"}, collectionCLIFields(t, out, "dagger "+tc.command))
@@ -767,7 +767,7 @@ func (*Part) Verify() error { return nil }
 		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\ndag://#CollectionsItem.verify&collections-item=items.b\ndag://#CollectionsItem.verify&collections-item=items.c\n", out)
 		out, err = base.With(daggerExec("check", "-la", "--collections-item=items.a", "--check=items/verify", "--generated=false")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "CollectionsItem x1\n  COLLECTIONS-ITEM\n  items.a\n", out)
+		require.Equal(t, "CollectionsItem.verify x1\n  COLLECTIONS-ITEM\n  items.a\n", out)
 		// Only siblings with items produce rows.
 		out, err = base.With(daggerExec("check", "-l", "--check=verify", "-a", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
