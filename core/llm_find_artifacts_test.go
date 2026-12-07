@@ -127,7 +127,7 @@ func TestFindArtifactsItemRows(t *testing.T) {
 		keyed(scope.Entries[4], "worker one"),
 	}}
 	expanded.AllDimensions = expanded.DimensionDefinitions()
-	rows, err := artifactItemRows(expanded, tag, false)
+	rows, err := artifactItemRows(expanded.Entries, tag, false)
 	require.NoError(t, err)
 	require.Equal(t, `dag+check://?check=broken/load — LOAD ERROR: loading module "broken": boom
     syntax error
@@ -156,7 +156,7 @@ func TestFindArtifactsCanonicalRows(t *testing.T) {
 	key := "worker one"
 	entry := scope.Entries[0].Clone()
 	entry.Node.Parent.CollectionKey = &key
-	rows, err = artifactItemRows(&Artifacts{Entries: []*Artifact{entry}}, tag, true)
+	rows, err = artifactItemRows([]*Artifact{entry}, tag, true)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "dag+git-ref://roster/members/head?RosterMembers=worker%20one", rows[0].Address)
@@ -294,7 +294,6 @@ func TestParseFindArtifactsArgs(t *testing.T) {
 		Keys: map[string][]string{"member": {"chief"}, "module": {"roster"}},
 	}, args)
 	require.True(t, args.filtered())
-	require.True(t, args.keyFiltered(nil))
 
 	// A dimension implies the keys view.
 	args, err = parseFindArtifactsArgs(map[string]any{"dimension": "member"})
@@ -309,18 +308,4 @@ func TestParseFindArtifactsArgs(t *testing.T) {
 	require.ErrorContains(t, err, "keys: expected an object")
 	_, err = parseFindArtifactsArgs(map[string]any{"limit": 3})
 	require.ErrorContains(t, err, `unknown argument "limit"`)
-}
-
-func TestFindArtifactsKeyFiltered(t *testing.T) {
-	parse := func(s string) *dagaddress.Address {
-		addr, err := dagaddress.Parse(s)
-		require.NoError(t, err)
-		return addr
-	}
-	var args findArtifactsArgs
-	// Static keys filter schema paths; collection keys need items.
-	require.False(t, args.keyFiltered(parse("dag://roster/**?module=roster")))
-	require.False(t, args.keyFiltered(parse("dag://roster/members/head?member")))
-	require.True(t, args.keyFiltered(parse("dag://roster/members/head?member=chief")))
-	require.False(t, findArtifactsArgs{Keys: map[string][]string{"module": {"go"}}}.keyFiltered(nil))
 }

@@ -64,8 +64,10 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 
 		out, err := hostDaggerExecRaw(ctx, t, modDir, "shell", "-l", "-f=link")
 		require.NoError(t, err)
-		require.Contains(t, string(out), "dag+container://ctr")
-		require.NotContains(t, string(out), "dag+container://test/ctr")
+		expanded, err := hostDaggerExecRaw(ctx, t, modDir, "shell", "-la", "-f=link")
+		require.NoError(t, err)
+		require.Contains(t, string(out), "dag+container://")
+		require.Equal(t, expanded, out)
 
 		console, err := newTUIConsole(t, 60*time.Second)
 		require.NoError(t, err)

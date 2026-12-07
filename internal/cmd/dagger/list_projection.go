@@ -261,10 +261,14 @@ func (selector canonicalArtifactCLISelector) needsPath(paths []artifactListPath,
 		candidate := addresses[j].ArtifactPath(addresses[j].Types...)
 		if path.Name == "" && selector.name != "." {
 			fields := strings.Split(selector.name, ".")
-			for i, field := range fields {
-				fields[i] = cliName(field)
+			parts := strings.Split(candidate, "/")
+			if len(parts) < len(fields) {
+				continue
 			}
-			if !strings.HasSuffix("/"+candidate, "/"+strings.Join(fields, "/")) {
+			tail := parts[len(parts)-len(fields):]
+			if !slices.EqualFunc(tail, fields, func(part, field string) bool {
+				return part == cliName(field) || part == legacyCLIName(field)
+			}) {
 				continue
 			}
 		}

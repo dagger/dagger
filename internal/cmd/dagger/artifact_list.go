@@ -118,6 +118,9 @@ func reportArtifactList(ctx context.Context, cmd *cobra.Command, output []listed
 
 // Keep explicit input filters even if they include every current key.
 func artifactListHasKeyFilters(cmd *cobra.Command, definitions artifact.Dimensions) (bool, error) {
+	if cmd.Flags().Changed("skip") {
+		return true, nil
+	}
 	keys := artifactKeyFlags(cmd)
 	addresses, err := parseArtifactAddresses(cmd.Flags().Args())
 	if err != nil {

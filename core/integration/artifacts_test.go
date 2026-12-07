@@ -809,7 +809,7 @@ func (ArtifactsSuite) TestHelpProgress(ctx context.Context, t *testctx.T) {
 		result := base.With(daggerExec("-v", "list", "containers", "--by-provider", "-f=link"))
 		out, err := result.Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag+container://base")
+		require.Contains(t, out, "dag+container://?module=provider&name=base")
 		progress, err := result.Stderr(ctx)
 		require.NoError(t, err)
 		require.Contains(t, progress, "Load available types")
@@ -883,6 +883,18 @@ func (ArtifactsSuite) TestCoreSelection(ctx context.Context, t *testctx.T) {
 }}`, out)
 		})
 	}
+}
+
+// Resolve the links printed by the CLI in the workspace that supplied them.
+func listedItemPaths(ctx context.Context, t *testctx.T, ws *core.Workspace, output string) []string {
+	t.Helper()
+	var paths []string
+	for _, link := range strings.Fields(output) {
+		fields, err := ws.Artifacts().FilterURI(link).One().Path(ctx)
+		require.NoError(t, err, link)
+		paths = append(paths, strings.Join(fields, "/"))
+	}
+	return paths
 }
 
 func (ArtifactsSuite) TestArtifactsCLI(ctx context.Context, t *testctx.T) {
@@ -1403,21 +1415,21 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 	}
 	// Commands apply the workspace settings.
 	expected := map[string][]string{
-		"checks":           {"dag://verify"},
-		"withGenerated":    {"dag://gen/stale", "dag://verify"},
-		"withoutGenerated": {"dag://verify"},
-		"generators":       {"dag://gen"},
-		"services":         {"dag://serve", "dag://unmarked-service"},
-		"agents":           {"dag://assistant"},
+		"checks":           {"verify"},
+		"withGenerated":    {"gen/stale", "verify"},
+		"withoutGenerated": {"verify"},
+		"generators":       {"gen"},
+		"services":         {"serve", "unmarked-service"},
+		"agents":           {"assistant"},
 	}
 	base := nativeWorkspaceBase(t, c).WithDirectory(".", source).With(nonNestedDevEngine(c))
-	for _, tc := range []struct{ command, flag, expected, scheme string }{
-		{"check", "", "checks", "check"},
-		{"check", "--generated=true", "withGenerated", "check"},
-		{"check", "--generated=false", "withoutGenerated", "check"},
-		{"generate", "", "generators", "generator"},
-		{"start", "", "services", "service"},
-		{"agent", "", "agents", "expertise"},
+	for _, tc := range []struct{ command, flag, expected string }{
+		{"check", "", "checks"},
+		{"check", "--generated=true", "withGenerated"},
+		{"check", "--generated=false", "withoutGenerated"},
+		{"generate", "", "generators"},
+		{"start", "", "services"},
+		{"agent", "", "agents"},
 	} {
 		t.Run(tc.command+tc.flag, func(ctx context.Context, t *testctx.T) {
 			args := []string{tc.command, "-l", "-f=link"}
@@ -1426,11 +1438,7 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 			}
 			out, err := base.With(daggerNonNestedExec(args...)).Stdout(ctx)
 			require.NoError(t, err)
-			var want []string
-			for _, uri := range expected[tc.expected] {
-				want = append(want, strings.Replace(uri, "dag://", "dag+"+tc.scheme+"://", 1))
-			}
-			require.Equal(t, strings.Join(want, "\n")+"\n", out)
+			require.ElementsMatch(t, expected[tc.expected], listedItemPaths(ctx, t, source.AsWorkspace(), out))
 		})
 	}
 }

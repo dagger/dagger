@@ -455,7 +455,6 @@ func artifactTypeNames(types []commandListItem) []string {
 
 // artifactURIs prints one address per artifact, in the form filterUri accepts.
 func artifactURIs(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, absolute bool) ([]string, error) {
-
 	id, err := artifacts.ID(ctx)
 	if err != nil {
 		return nil, err
@@ -570,6 +569,10 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 			} else {
 				item.DimensionKeys = append(item.DimensionKeys, coordinate)
 			}
+		}
+		if dimension != nil {
+			item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{"type:" + dimension.ItemType, strings.Join(item.Path, "/")})
+			continue
 		}
 		address, err := dagaddress.Parse(item.URI)
 		if err != nil {

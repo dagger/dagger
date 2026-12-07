@@ -436,22 +436,7 @@ func (*artifactsSchema) selectionDimensionItems(ctx context.Context, parent dagq
 }
 
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) ([]*core.Artifact, error) {
-	expanded, err := expandArtifacts(ctx, parent)
-	if err != nil {
-		return nil, err
-	}
-	parent = expanded
-	dimensions := parent.Dimensions()
-	items := make([]*core.Artifact, 0, len(parent.Entries))
-	for _, artifact := range parent.Entries {
-		items = append(items, artifact.WithDimensionDisplay(dimensions))
-	}
-	if core.Supports(ctx, artifactDimensionViewVersion) {
-		catalog := *parent
-		catalog.Entries = items
-		catalog.PrepareAddressPlans()
-	}
-	return items, nil
+	return parent.Items(ctx)
 }
 
 func (*artifactsSchema) one(ctx context.Context, parent *core.Artifacts, _ struct{}) (*core.Artifact, error) {

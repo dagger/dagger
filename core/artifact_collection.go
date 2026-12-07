@@ -525,6 +525,25 @@ func (a *Artifacts) ExpandDimensionKeys(ctx context.Context, name string) ([]str
 	return (&Artifacts{Entries: items}).DimensionKeys(dimension), nil
 }
 
+// Items lists the selected artifacts with their display dimensions and address plans.
+func (a *Artifacts) Items(ctx context.Context) ([]*Artifact, error) {
+	expanded, err := a.Expand(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dimensions := expanded.Dimensions()
+	items := make([]*Artifact, 0, len(expanded.Entries))
+	for _, artifact := range expanded.Entries {
+		items = append(items, artifact.WithDimensionDisplay(dimensions))
+	}
+	if Supports(ctx, ArtifactTypeColumnsVersion) {
+		catalog := *expanded
+		catalog.Entries = items
+		catalog.PrepareAddressPlans()
+	}
+	return items, nil
+}
+
 // Expand evaluates only the collection receivers needed to enumerate selected
 // keys. A leaf artifact's value remains deferred.
 func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {

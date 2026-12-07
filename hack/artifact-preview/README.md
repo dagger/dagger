@@ -77,6 +77,8 @@ Capture schema metadata with this query. Save the response as `schema.json`:
         name
         collectionType
         itemType
+        keyName
+        keyDescription
       }
       types { name }
       pathDefinitions(typeAssertion: true) { moduleName uri description dimensions }
@@ -120,7 +122,7 @@ captures from engines with the old bulk listing field are also accepted.
 `--types Check Generator Container GolangPackage` retains items of those types
 and keeps all schema fields, including empty collections.
 
-For an older capture with an installed SDK provider, add `--sdk-module MODULE`.
+For a capture with an installed SDK provider, add `--sdk-module MODULE`.
 Repeat this option for more providers. This selects the engine's
 `WorkspaceSDK.generate` field at that module's root. Ordinary provider fields
 still use captured object metadata. The old capture adapter also handles the

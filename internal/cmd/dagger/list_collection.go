@@ -38,9 +38,12 @@ func prepareArtifactOutput(ctx context.Context, dag *dagger.Client, cmd *cobra.C
 	if err != nil {
 		return nil, err
 	}
-	paths, err := readArtifactListPaths(ctx, dag, all)
-	if err != nil {
-		return nil, err
+	var paths []artifactListPath
+	if format == "cli" {
+		paths, err = readArtifactListPaths(ctx, dag, all)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return prepareArtifactOutputWithSchema(cmd, items, definitions, paths)
 }
@@ -61,6 +64,7 @@ func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact,
 				names[dimension.Identifier] = dimension.Name
 			}
 		}
+		return names, nil
 	}
 	index, err := newArtifactNameIndex(paths)
 	if err != nil {
@@ -69,12 +73,10 @@ func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact,
 	if err := omitCollectionTypeKeys(items, paths); err != nil {
 		return nil, err
 	}
-	if format == "cli" {
-		types := artifactCLIOutputTypes(cmd, definitions)
-		omitArtifactCLITypeKeys(items, index, types)
-		if err := prepareCanonicalArtifactCLIPaths(items, paths, types); err != nil {
-			return nil, err
-		}
+	types := artifactCLIOutputTypes(cmd, definitions)
+	omitArtifactCLITypeKeys(items, index, types)
+	if err := prepareCanonicalArtifactCLIPaths(items, paths, types); err != nil {
+		return nil, err
 	}
 
 	moduleFlags := artifactModuleFlagNames(cmd, definitions, paths)

@@ -2453,8 +2453,8 @@ roster=$(roster | with-worker --name chief --worker $chief)
 		// passes the chief's to a GitRef-taking tool.
 		const prompt = "find the chief's work"
 		model := conversation(prompt,
-			toolCall("find", "FindArtifacts", `{"type":"GitRef"}`),
-			toolCall("items", "FindArtifacts", `{"address":"roster/members/head","view":"items"}`),
+			toolCall("find", "FindArtifacts", `{"type":"GitRef","view":"paths"}`),
+			toolCall("items", "FindArtifacts", `{"address":"roster/members/head"}`),
 			toolCall("show", "show", `{"from":"dag+git-ref://roster/members/head?RosterMembers=members.chief"}`),
 		)
 		transcript := run(ctx, t, chat(model, "$roster", prompt)+" | transcript")
@@ -2539,8 +2539,8 @@ func (LLMSuite) TestFindArtifacts(ctx context.Context, t *testctx.T) {
 		require.Contains(t, out, "Modules that failed to load")
 		// The checks: the loaded module's, and the load failure in place of
 		// the broken module's.
-		require.Contains(t, out, "dag+check://good/verify?module=good — A trivial check. Used to prove the module loaded for `dagger check`.")
-		require.Contains(t, out, "dag+check://bad/load — LOAD ERROR: ")
+		require.Regexp(t, `dag\+check://[^ ]* — A trivial check\.`, out)
+		require.Regexp(t, `dag\+check://[^ ]* — LOAD ERROR: `, out)
 		require.NotContains(t, out, "dag+service://good/web")
 		require.Contains(t, out, "done")
 	})

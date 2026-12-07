@@ -226,7 +226,8 @@ def capture_entries(metadata, listing, sdk_modules=(), selected_types=None):
     collection_ids = {d['identifier'] for d in metadata['dimensionDefinitions']
                       if d['kind'] == 'COLLECTION'}
     modern = any(not identifier.startswith('/') for identifier in collection_ids)
-    if 'types' in metadata and 'modules' in metadata and '__listing' not in metadata:
+    public_capture = 'types' in metadata and 'modules' in metadata and '__listing' not in metadata
+    if public_capture:
         paths = public_schema_rows(metadata, sdk_modules)
     if modern and any(path.get('projection') is None for path in paths):
         raise ValueError('Modern collection IDs require schema projection metadata; '
@@ -275,6 +276,16 @@ def capture_entries(metadata, listing, sdk_modules=(), selected_types=None):
             raise ValueError(f'Duplicate schema path: {key}')
         by_path[key] = (entry, dimensions)
         entries.append(entry)
+    # Public coordinates include the field route when several fields return the
+    # same collection type in one scope. Replay takes the original item keys.
+    routes = {}
+    if public_capture:
+        for entry in entries:
+            parent = None
+            for collection in entry['Collections']:
+                typ = collection['Type']
+                routes.setdefault((entry['Module'], parent, typ), set()).add(tuple(collection['Fields']))
+                parent = typ
     for item in listing:
         address = urlsplit(item['uri'])
         typ = schemes[address.scheme]
@@ -302,8 +313,20 @@ def capture_entries(metadata, listing, sdk_modules=(), selected_types=None):
             raise ValueError(f'Field description varies by item: {key}')
         entry['Description'] = description
         if selected_types is None or typ in selected_types:
-            entry['Items'].append({'Keys': [coordinates[d] for d in dimensions],
-                                   'Description': description})
+            keys = []
+            parent = None
+            for identifier, collection in zip(dimensions, entry['Collections']):
+                dimension = collection['Type']
+                value = coordinates[identifier]
+                scope = (entry['Module'], parent, dimension)
+                if len(routes.get(scope, ())) > 1 and collection['Fields']:
+                    prefix = '.'.join(collection['Fields']) + '.'
+                    if not value.startswith(prefix):
+                        raise ValueError(f'Expected key {value!r} to start with route {prefix!r}.')
+                    value = value[len(prefix):]
+                keys.append(value)
+                parent = dimension
+            entry['Items'].append({'Keys': keys, 'Description': description})
     return entries
 
 

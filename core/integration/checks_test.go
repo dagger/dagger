@@ -880,15 +880,14 @@ func (ChecksSuite) TestChecksAsToolchain(ctx context.Context, t *testctx.T) {
 				WithNewFile("dagger.toml", fmt.Sprintf(`[modules.%s]
 source = "../%s"
 `, tc.path, tc.path))
-			// list checks
-			out, err := modGen.
-				With(daggerExec("check", "-l", "-f=link")).
-				CombinedOutput(ctx)
+			// List checks and resolve their item links.
+			out, err := modGen.With(daggerExec("check", "-l", "-f=link")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "dag+check://"+tc.path+"/passing-check")
-			require.Contains(t, out, "dag+check://"+tc.path+"/failing-check")
-			require.Contains(t, out, "dag+check://"+tc.path+"/test/lint")
-			require.Contains(t, out, "dag+check://"+tc.path+"/test/unit")
+			ws := modGen.Directory("/work").AsWorkspace(core.DirectoryAsWorkspaceOpts{Cwd: "modules/app"})
+			paths := listedItemPaths(ctx, t, ws, out)
+			for _, path := range []string{"passing-check", "failing-check", "test/lint", "test/unit"} {
+				require.Contains(t, paths, tc.path+"/"+path)
+			}
 			// run a specific passing check
 			_, err = modGen.
 				With(daggerExec("--progress=report", "check", tc.path+":passing-check")).
@@ -1002,33 +1001,33 @@ name = "beta"
 	t.Run("generated=false excludes the derived check", func(ctx context.Context, t *testctx.T) {
 		out, err := generated(ctx, t, alphaOnly).
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--generated=false")).
-			CombinedOutput(ctx)
+			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.Empty(t, out)
 	})
 
 	t.Run("generated=true includes the derived check", func(ctx context.Context, t *testctx.T) {
 		out, err := generated(ctx, t, alphaOnly).
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--generated=true")).
-			CombinedOutput(ctx)
+			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "alpha-sdk/generate/stale")
+		require.Equal(t, []string{"alpha-sdk/generate/stale"}, listedItemPaths(ctx, t, generated(ctx, t, alphaOnly).Directory("/work").AsWorkspace(), out))
 	})
 
 	t.Run("check-generated false excludes the derived check", func(ctx context.Context, t *testctx.T) {
 		out, err := generated(ctx, t, "check-generated = false\n\n"+alphaOnly).
 			With(daggerNonNestedExec("check", "-l", "-f=link")).
-			CombinedOutput(ctx)
+			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.Empty(t, out)
 	})
 
 	t.Run("skip excludes the derived check", func(ctx context.Context, t *testctx.T) {
 		out, err := generated(ctx, t, alphaOnly).
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--skip", "alpha-sdk/generate")).
-			CombinedOutput(ctx)
+			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.Empty(t, out)
 	})
 
 	t.Run("a configured module skip excludes the derived check", func(ctx context.Context, t *testctx.T) {
@@ -1038,9 +1037,9 @@ skip = ["generate"]
 `
 		out, err := generated(ctx, t, config).
 			With(daggerNonNestedExec("check", "-l", "-f=link")).
-			CombinedOutput(ctx)
+			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.Empty(t, out)
 	})
 
 	t.Run("a workspace main provider drops the module prefix", func(ctx context.Context, t *testctx.T) {
@@ -1052,8 +1051,7 @@ main = true`, 1)
 			With(daggerNonNestedExec("check", "-l", "-f=link")).
 			Stdout(ctx)
 		require.NoError(t, err, out)
-		require.Equal(t, "dag+check://generate/stale\n", out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.Equal(t, []string{"generate/stale"}, listedItemPaths(ctx, t, generated(ctx, t, config).Directory("/work").AsWorkspace(), out))
 	})
 
 	t.Run("the derived check passes when the scope is generated", func(ctx context.Context, t *testctx.T) {

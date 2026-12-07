@@ -45,11 +45,11 @@ source = "other"
 	config, err := base.File("dagger.toml").Contents(ctx)
 	require.NoError(t, err)
 
-	for _, test := range []struct{ command, target, typ string }{
-		{"check", "verify", "check"},
-		{"generate", "files", "generator"},
-		{"shell", "dev", "container"},
-		{"start", "web", "service"},
+	for _, test := range []struct{ command, target string }{
+		{"check", "verify"},
+		{"generate", "files"},
+		{"shell", "dev"},
+		{"start", "web"},
 	} {
 		t.Run(test.command, func(ctx context.Context, t *testctx.T) {
 			for _, selection := range []struct {
@@ -68,38 +68,36 @@ source = "other"
 				}
 				out, err := base.With(daggerNonNestedExec(args...)).Stdout(ctx)
 				require.NoError(t, err, strings.Join(args, " "))
-				var want []string
-				for _, target := range selection.want {
-					want = append(want, "dag+"+test.typ+"://"+target)
-				}
-				require.ElementsMatch(t, want, strings.Fields(out), strings.Join(args, " "))
+				require.ElementsMatch(t, selection.want, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out))
 			}
 
 			ordinary := base.WithNewFile("dagger.toml", strings.Replace(config, "main = true", "main = false", 1))
 			out, err := ordinary.With(daggerNonNestedExec(test.command, "-l", "-f=link", test.target)).Stdout(ctx)
 			require.NoError(t, err)
-			require.NotContains(t, out, test.target)
+			require.Empty(t, out)
 
 			out, err = ordinary.WithEnvVariable("DAGGER_MODULE", "./app").
 				With(daggerNonNestedExec(test.command, "-l", "-f=link", test.target)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, test.target)
-			require.NotContains(t, out, "dag+"+test.typ+"://app/"+test.target)
-			require.NotContains(t, out, "dag+"+test.typ+"://other/"+test.target)
+			expanded, err := ordinary.WithEnvVariable("DAGGER_MODULE", "./app").
+				With(daggerNonNestedExec(test.command, "-la", "-f=link", "app:"+test.target)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Len(t, strings.Fields(out), 1)
+			require.Equal(t, expanded, out)
 		})
 	}
 
 	t.Run("caller skip only excludes the main", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerNonNestedExec("check", "-l", "-f=link", "--generated=false", "--skip=verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://other/verify\n", out)
+		require.Equal(t, []string{"other/verify"}, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out))
 	})
 
 	t.Run("module settings keep local skip names", func(ctx context.Context, t *testctx.T) {
 		out, err := base.WithNewFile("dagger.toml", config+"\ncheck.skip = [\"verify\"]\n").
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--generated=false")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://verify\n", out)
+		require.Equal(t, []string{"verify"}, listedItemPaths(ctx, t, base.Directory("/work").AsWorkspace(), out))
 	})
 
 	t.Run("value workspace uses its own main", func(ctx context.Context, t *testctx.T) {

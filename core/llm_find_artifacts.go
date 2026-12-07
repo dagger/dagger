@@ -40,7 +40,7 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 			"Address grammar: dag[+<type>]://<module>/<field>/...[?<dimension>=<key>&...], e.g. dag+git-ref://staff/members/head?member=chief. " +
 			"The path follows fields from the module; each collection on the path needs a key for its dimension; +<type> asserts the artifact's type (CLI case)." + "\n" +
 			"With no arguments: an overview of types, collections and load errors. Filters combine with AND. " +
-			"Views: paths lists each schema path once, with a <key> placeholder per dimension it still needs, then the keys a placeholder can take, up to 10 (the default); items lists every fully keyed address, ready to pass to a tool (the default once a collection key is selected); keys lists one dimension's keys.",
+			"Views: paths lists each schema path once, with a <key> placeholder per dimension it still needs, then the keys a placeholder can take, up to 10; items lists every fully keyed address, ready to pass to a tool (the default for filtered listings); keys lists one dimension's keys.",
 		ReadOnly: true,
 		Schema: map[string]any{
 			"type": "object",
@@ -106,19 +106,6 @@ type findArtifactsArgs struct {
 // explicit view, FindArtifacts gives the overview.
 func (args findArtifactsArgs) filtered() bool {
 	return args.Address != "" || args.Type != "" || len(args.Keys) > 0
-}
-
-// keyFiltered reports whether a collection key is selected, by the keys
-// argument or the address's query. Module and type keys are static.
-func (args findArtifactsArgs) keyFiltered(addr *dagaddress.Address) bool {
-	for dim := range args.Keys {
-		if !artifact.IsStaticDimension(dim) {
-			return true
-		}
-	}
-	return addr != nil && slices.ContainsFunc(addr.Query, func(p dagaddress.Pair) bool {
-		return p.HasKey && !artifact.IsStaticDimension(p.Dimension)
-	})
 }
 
 func parseFindArtifactsArgs(raw any) (findArtifactsArgs, error) {
@@ -239,24 +226,15 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		selection = selection.FilterDimensionKeys(dim, args.Keys[dim])
 	}
 
-	view := args.View
-	if view == "" {
-		// As in `dagger list`: a collection key filter only applies to
-		// runtime items, so it lists them.
-		view = findArtifactsViewPaths
-		if args.keyFiltered(addr) {
-			view = findArtifactsViewItems
-		}
-	}
-	switch view {
+	switch args.View {
 	case findArtifactsViewKeys:
 		return findArtifactKeys(ctx, selection, args.Dimension)
-	case findArtifactsViewItems:
-		expanded, err := selection.Expand(ctx)
+	case "", findArtifactsViewItems:
+		items, err := selection.Items(ctx)
 		if err != nil {
 			return "", err
 		}
-		rows, err := artifactItemRows(expanded, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))
+		rows, err := artifactItemRows(items, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))
 		if err != nil {
 			return "", err
 		}
@@ -603,9 +581,9 @@ func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, c
 
 // artifactItemRows renders expanded artifacts by their complete addresses,
 // as Artifact.uri(typeAssertion: true) prints them.
-func artifactItemRows(expanded *Artifacts, tag func(*Artifact) string, canonical bool) ([]artifactRow, error) {
-	rows := make([]artifactRow, 0, len(expanded.Entries))
-	for _, entry := range expanded.Entries {
+func artifactItemRows(items []*Artifact, tag func(*Artifact) string, canonical bool) ([]artifactRow, error) {
+	rows := make([]artifactRow, 0, len(items))
+	for _, entry := range items {
 		uri, err := entry.URI(ArtifactURIOpts{DimensionKeys: true, TypeAssertion: true, Canonical: canonical})
 		if err != nil {
 			return nil, err
