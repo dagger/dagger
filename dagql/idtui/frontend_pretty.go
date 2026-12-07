@@ -3571,6 +3571,12 @@ func (fe prettySpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.R
 // with them. ctx is passed on to the DB (e.g. dagui.FoldFill).
 func (fe *frontendPretty) exportSpansLocked(ctx context.Context, spans []sdktrace.ReadOnlySpan) {
 	fe.db.ExportSpans(ctx, spans)
+	fe.spansExportedLocked(spans)
+}
+
+// spansExportedLocked brings the view up to date with spans the DB has
+// just ingested.
+func (fe *frontendPretty) spansExportedLocked(spans []sdktrace.ReadOnlySpan) {
 	for _, s := range spans {
 		id := dagui.SpanID{SpanID: s.SpanContext().SpanID()}
 		fe.requestArrivedSpanLogs(id)

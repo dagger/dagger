@@ -670,3 +670,49 @@ func TestRowWaitsInSlicesEndAWaitThatEnded(t *testing.T) {
 		}
 	}
 }
+
+// A round over more spans than one call drops the summaries of takes
+// several calls to drop them, then computes them as a single update does.
+func TestRowWaitsDropInSlices(t *testing.T) {
+	run := newInstallSiteRun()
+	run.receive(120, 6, 4, 16)
+	spans := installSiteSpans(run)
+	if len(spans) < 4*rowWaitsDropCheck {
+		t.Fatalf("%d spans drop in one slice", len(spans))
+	}
+	now := time.Unix(1700000100, 0)
+
+	whole := NewDB()
+	if err := whole.ExportSpans(t.Context(), spans); err != nil {
+		t.Fatal(err)
+	}
+	updateRowWaits(whole, now)
+
+	db := NewDB()
+	if err := db.ExportSpans(t.Context(), spans); err != nil {
+		t.Fatal(err)
+	}
+	var dropCalls int
+	for calls, more := 0, true; more; calls++ {
+		if calls > 2*len(spans) {
+			t.Fatal("sliced updates should finish")
+		}
+		var changed []*Span
+		changed, more = db.UpdateRowWaits(now, time.Nanosecond)
+		if db.rowWaits.dropped != nil {
+			dropCalls++
+			if len(changed) > 0 || !more {
+				t.Fatal("a round still dropping summaries computed some")
+			}
+		}
+	}
+	if dropCalls < 2 {
+		t.Fatalf("summaries were dropped in %d calls short of the budget, want several", dropCalls)
+	}
+	for _, want := range whole.Spans.Order {
+		got := describeRowWaits(db.Spans.Map[want.ID].TimeBreakdown(now))
+		if exp := describeRowWaits(want.TimeBreakdown(now)); got != exp {
+			t.Fatalf("span %s (%s): in slices\n%s\nat once\n%s", want.ID, want.Name, got, exp)
+		}
+	}
+}

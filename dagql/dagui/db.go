@@ -1574,10 +1574,18 @@ func (db *DB) integrateSpan(span *Span) { //nolint: gocyclo
 				// its causes alone
 				lateLinked = true
 			}
-			markCausalBeneath(span)
-			markCausalBeneath(linked)
 			if installSite {
+				// no counts go up through it (see eachRollUpCause)
 				addToSpanSet(&span.installSites, linked)
+				if span.directCauses.Has(linked.ID) {
+					removeFromSpanSet(&span.directCauses, linked)
+				}
+			} else {
+				if !span.installedAt(linked) {
+					addToSpanSet(&span.directCauses, linked)
+				}
+				markCausalBeneath(span)
+				markCausalBeneath(linked)
 			}
 		case telemetryattrs.LinkPurposeWait:
 			if linkedCtx.TraceID == span.TraceID && linkedCtx.SpanID != span.ID &&
@@ -1751,6 +1759,9 @@ func (db *DB) linkResumedOutput(span *Span, creator *Span) {
 	changed := addToSpanSet(&creator.ChildSpans, span)
 	addToSpanSet(&creator.effectsViaLinks, span)
 	addToSpanSet(&span.causesViaLinks, creator)
+	if !span.installedAt(creator) {
+		addToSpanSet(&span.directCauses, creator)
+	}
 	markCausalBeneath(span)
 	markCausalBeneath(creator)
 	if changed {

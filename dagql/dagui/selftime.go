@@ -965,8 +965,8 @@ func resolveBlockerPath(target *Span, visit func(*Span)) *Span {
 			return target
 		}
 		var next *Span
-		for _, cause := range target.causesViaLinks.Spans() {
-			if cause != target && !target.installedAt(cause) {
+		for _, cause := range target.directCauses.Spans() {
+			if cause != target {
 				next = cause
 				break
 			}
