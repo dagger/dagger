@@ -75,9 +75,9 @@ func (fe *frontendPretty) searchScope() string {
 		// folded spans can't be read back: their names are matched, but
 		// they can't be placed, nor their logs searched
 		if fe.searchFoldedLost > 0 {
-			scope = append(scope, fmt.Sprintf("%d matching spans not loaded: %s", fe.searchFoldedLost, foldGoneReason))
+			scope = append(scope, fmt.Sprintf("%d matching spans not loaded: %s", fe.searchFoldedLost, fe.foldGoneReason()))
 		} else {
-			scope = append(scope, "folded spans' logs not searched: "+foldGoneReason)
+			scope = append(scope, "folded spans' logs not searched: "+fe.foldGoneReason())
 		}
 	}
 	if len(scope) == 0 {

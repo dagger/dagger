@@ -440,6 +440,62 @@ func TestLiveFoldSessionGone(t *testing.T) {
 	require.Equal(t, "next (0, folded spans' logs not searched: session ended)", fe.searchCountHint())
 }
 
+// TestLiveFoldSpanStoreGone checks that a frontend told its folded spans
+// can't be read back (SpanStoreGone) asks nothing more, says so where it
+// would show them, and folds nothing it receives after.
+func TestLiveFoldSpanStoreGone(t *testing.T) {
+	const n = 5000
+	tr := spanfootprint.New(n)
+	db, lf := newFoldingDB()
+	fe := newWithTerminal(io.Discard, db, tuist.NewHeadlessTerminal(200, 400))
+	lf.attach(fe)
+	store := &foldTestStore{latest: map[dagui.SpanID]sdktrace.ReadOnlySpan{}}
+	var asked atomic.Int32
+	var told atomic.Bool
+	traceID := dagui.TraceID{TraceID: tr.Stub(0, false).SpanContext().TraceID()}
+	fe.SetSpanQuery(traceID, func(ctx context.Context, ids []dagui.SpanID) ([]sdktrace.ReadOnlySpan, error) {
+		if told.Load() {
+			asked.Add(1)
+		}
+		return store.query(ctx, ids)
+	})
+	fe.SetPrimary(dagui.SpanID{SpanID: tr.SpanID(0)})
+	require.NoError(t, tr.Export(t.Context(), foldTestTee{store, fe.SpanExporter()}, 512, nil))
+	settle := func() string {
+		var frame string
+		for range 4096 {
+			lf.wait(t.Context())
+			loads := db.Fold().Loads
+			frame = strings.Join(fe.tui.Step(), "\n")
+			if db.Fold().Loads == loads && !lf.filling() {
+				break
+			}
+		}
+		return frame
+	}
+	settle()
+	require.True(t, lf.foldable(traceID))
+
+	told.Store(true)
+	fe.SpanStoreGone("new store")
+	var row *dagui.TraceRow
+	for _, r := range fe.rows.Order {
+		if !r.Expanded && db.Fold().FoldedChildren(r.Span) > 0 {
+			row = r
+			break
+		}
+	}
+	require.NotNil(t, row, "a collapsed row over folded spans")
+	fe.dispatch(func() {
+		fe.setExpanded(row.Span.ID, true)
+		fe.recalculateViewLocked()
+	})
+	require.Contains(t, settle(), "folded spans not available: new store")
+	require.Zero(t, asked.Load(), "nothing is asked once gone")
+	require.False(t, lf.foldable(traceID), "nothing folds after")
+	require.True(t, lf.retain(dagui.FoldSpan{}), "what arrives after is kept")
+}
+
 // TestLiveFoldReadRetries checks that a read of folded spans that fails is
 // asked again: the rows over them come out as a full load's.
 func TestLiveFoldReadRetries(t *testing.T) {

@@ -33,7 +33,8 @@ type SpanQueryFunc func(ctx context.Context, ids []dagui.SpanID) ([]sdktrace.Rea
 // be read back anymore.
 var ErrSpanStoreGone = errors.New("span store gone")
 
-// foldGoneReason says why folded spans can't be read back, once they can't.
+// foldGoneReason says why folded spans can't be read back, once they can't,
+// unless SpanStoreGone gave a reason.
 const foldGoneReason = "session ended"
 
 // FoldFrontend is a frontend whose DB folds the spans it doesn't render
@@ -48,6 +49,11 @@ type FoldFrontend interface {
 	// SettleFold reads back the folded spans the final render shows, while
 	// the session can still answer: call it before the session closes.
 	SettleFold(ctx context.Context)
+	// SpanStoreGone tells the frontend that what it folded can't be read
+	// back anymore, as a query answering ErrSpanStoreGone does: the view
+	// says so, with reason, where it would show folded spans, and nothing
+	// folds after.
+	SpanStoreGone(reason string)
 }
 
 // foldQueryTimeout bounds a read of folded spans.
@@ -88,7 +94,9 @@ type liveFold struct {
 	Reads, ReadSpans int
 	// gone is set once the store answered ErrSpanStoreGone: nothing is
 	// read back from then on, and the view says what that leaves out.
-	gone atomic.Bool
+	// goneReason, when set before gone, says why.
+	gone       atomic.Bool
+	goneReason string
 	// settled is set once SettleFold returns in report mode: nothing is
 	// read back after.
 	settled bool
@@ -211,14 +219,16 @@ func (lf *liveFold) attach(fe *frontendPretty) {
 }
 
 // retain is the fold policy: everything until the session can read folded
-// spans back, then what the live CLI may render.
+// spans back, then what the live CLI may render -- and everything again once
+// nothing can be read back.
 func (lf *liveFold) retain(span dagui.FoldSpan) bool {
-	return lf.query == nil || dagui.RetainRendered(span)
+	return lf.query == nil || lf.gone.Load() || dagui.RetainRendered(span)
 }
 
-// foldable folds only the live session's trace: what query reads.
+// foldable folds only the live session's trace: what query reads, while it
+// can.
 func (lf *liveFold) foldable(trace dagui.TraceID) bool {
-	return lf.query != nil && trace == lf.trace
+	return lf.query != nil && trace == lf.trace && !lf.gone.Load()
 }
 
 // load reads back the folded spans the DB retained, asynchronously. It runs
@@ -329,6 +339,27 @@ func (fe *frontendPretty) SetSpanQuery(trace dagui.TraceID, query SpanQueryFunc)
 			fe.fold.query = query
 		}
 	})
+}
+
+func (fe *frontendPretty) SpanStoreGone(reason string) {
+	lf := fe.fold
+	if lf == nil {
+		return
+	}
+	lf.mu.Lock()
+	if !lf.gone.Load() {
+		lf.goneReason = reason
+	}
+	already := lf.gone.Swap(true)
+	reads := lf.queuedReads
+	lf.queued, lf.queuedReads = nil, 0
+	lf.mu.Unlock()
+	for range reads {
+		lf.end()
+	}
+	if !already {
+		fe.dispatch(fe.foldGoneLocked)
+	}
 }
 
 func (fe *frontendPretty) folding() bool {
@@ -487,12 +518,20 @@ func (fe *frontendPretty) renderFoldGone(out TermOutput, r *renderer, row *dagui
 	}
 	fmt.Fprint(out, prefix)
 	r.fancyIndent(out, row, false, false)
-	fmt.Fprintln(out, "  "+out.String("folded spans not available: "+foldGoneReason).Faint().String())
+	fmt.Fprintln(out, "  "+out.String("folded spans not available: "+fe.foldGoneReason()).Faint().String())
 }
 
 // foldGone reports whether folded spans can't be read back anymore.
 func (fe *frontendPretty) foldGone() bool {
 	return fe.fold != nil && fe.fold.gone.Load()
+}
+
+// foldGoneReason says why folded spans can't be read back, once they can't.
+func (fe *frontendPretty) foldGoneReason() string {
+	if fe.fold != nil && fe.fold.gone.Load() && fe.fold.goneReason != "" {
+		return fe.fold.goneReason
+	}
+	return foldGoneReason
 }
 
 // foldGoneLocked brings the view up to date once folded spans can't be
