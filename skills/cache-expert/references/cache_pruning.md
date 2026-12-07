@@ -566,6 +566,35 @@ The basic idea is:
 This is how pruning avoids double-counting shared snapshots or other shared
 storage.
 
+A snapshot's owner lease retains its whole parent chain, so a result's usage
+identities are that chain, not only the snapshots its value reports. The usage
+pass resolves each snapshot's parent outside the lock and adds the ancestors as
+identities (`snapshotChains` in `dagql/cache_usage_chains.go`). Ancestors are
+sized directly by snapshot ID, since the value only knows how to size its own
+snapshots. In practice:
+
+- an image's lower layers count once, against the earliest result that retains
+  them, so the `from` result shows the whole image
+- a result stacked on others shows only its own layer while the results below
+  it are alive, and pruning it is credited with only that layer
+- once the results below are gone, the layers they left behind are charged to
+  the result still retaining them
+
+Parent links never change, so each pass reuses the links the previous pass
+resolved and keeps only the ones it visited. Prune state reads the latest
+pass's chains under the lock without resolving anything. If a result's chain
+has an unresolved link (a lookup failed, or the result appeared after the
+pass), the policy measures again, up to `prunePolicyMeasureRounds` times: a
+result missing ancestors would let the simulation credit layers it still
+retains. If one is still unresolved, the policy plans anyway and may reclaim
+less than its target. Deferring instead would let a steady stream of new
+results, or one lookup that keeps failing, stop disk pruning.
+
+One case stays uncounted. A merge snapshot's recorded usage leaves out files
+hardlinked from other merge inputs, and those inputs are not in its parent
+chain. Once the inputs' results are collected, that data stays on disk with
+the merge without being charged to it.
+
 ## Size Measurement
 
 Disk prune needs approximate physical reclaim sizes, so it measures usage before
