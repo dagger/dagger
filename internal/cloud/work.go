@@ -21,7 +21,9 @@ const (
 // executions or helper commands below it -- is new work, or repeat work when
 // the organization already ran the same work (same content-preferred digest)
 // within the repeat window before it started. Cached work is the calls whose
-// result came from the cache. The history covers Cloud Engines.
+// result came from the cache and the uses of cached results of lazy work,
+// with an estimate of the CPU time they saved: what the same work took when
+// it last ran. The history covers Cloud Engines.
 type TraceWork struct {
 	TraceID          string      `json:"traceId"`
 	RepeatWindowDays int         `json:"repeatWindowDays"`
@@ -44,7 +46,14 @@ type WorkTotals struct {
 }
 
 type CachedTotal struct {
+	// Calls are the calls whose result came from the cache.
 	Calls int `json:"calls"`
+	// Uses are the uses of cached results of lazy work.
+	Uses int `json:"uses"`
+	// CPUSeconds is the estimated CPU time the calls and uses saved.
+	CPUSeconds float64 `json:"cpuSeconds"`
+	// Unestimated counts the calls and uses whose saved CPU time is unknown.
+	Unestimated int `json:"unestimated"`
 }
 
 type WorkRun struct {

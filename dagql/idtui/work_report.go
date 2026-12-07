@@ -92,14 +92,13 @@ func (fe *frontendPretty) renderWorkSection() []string {
 }
 
 // WorkReportLines renders a trace's work: the share of each class of the
-// trace's operations, then the uncached repeat runs and the new runs with the
+// trace's CPU time, then the uncached repeat runs and the new runs with the
 // most CPU time, each with its span, so it can be shown with
 // '<command> <trace> --span <span>'.
 //
-// The operations are the runs with work, new or repeat, and the cache hits. A
-// cache hit is repeat work too: it reused a result of work that ran before.
-// So the repeat work is the uncached repeat runs, which ran again, and the
-// cache hits.
+// New and uncached repeat work is the CPU time it took. Cached work, the
+// cache hits and uses of cached results, is repeat work too: it reused work
+// that ran before, and its CPU time is an estimate of what it saved.
 func WorkReportLines(out TermOutput, agent bool, work *cloud.TraceWork, command string) []string {
 	if work == nil {
 		return nil
@@ -108,28 +107,35 @@ func WorkReportLines(out TermOutput, agent bool, work *cloud.TraceWork, command 
 		command = defaultTraceCommand
 	}
 	s := work.Summary
-	newOps, uncached, cached := s.New.Runs, s.Repeat.Runs, s.Cached.Calls
+	newCPU, uncached, cached := s.New.CPUSeconds, s.Repeat.CPUSeconds, s.Cached.CPUSeconds
 	repeat := uncached + cached
-	total := newOps + repeat
-	pct := func(n, of int) string {
+	total := newCPU + repeat
+	pct := func(n, of float64) string {
 		if of == 0 {
 			return "-"
 		}
-		return fmt.Sprintf("%.1f%%", 100*float64(n)/float64(of))
+		return fmt.Sprintf("%.1f%%", 100*n/of)
 	}
 	label := func(text string, color termenv.Color) string {
 		return out.String(fmt.Sprintf("%-10s", text)).Foreground(color).String()
 	}
 	faint := func(text string) string { return out.String(text).Faint().String() }
+	cachedOps := plural(s.Cached.Calls, "cache hit")
+	if s.Cached.Uses > 0 {
+		cachedOps += ", " + plural(s.Cached.Uses, "use") + " of cached results"
+	}
+	if s.Cached.Unestimated > 0 {
+		cachedOps += fmt.Sprintf(" (%d not estimated)", s.Cached.Unestimated)
+	}
 	body := []string{
-		fmt.Sprintf("%s %7d  %6s  %s", label("NEW", termenv.ANSICyan), newOps, pct(newOps, total),
-			faint(formatCPU(s.New.CPUSeconds)+" CPU")),
-		fmt.Sprintf("%s %7d  %6s", label("REPEAT", termenv.ANSIMagenta), repeat, pct(repeat, total)),
-		fmt.Sprintf("%s %7d  %6s  %s", label("  uncached", termenv.ANSIMagenta), uncached, pct(uncached, total),
-			faint(fmt.Sprintf("%s of repeat work, %s CPU", pct(uncached, repeat), formatCPU(s.Repeat.CPUSeconds)))),
-		fmt.Sprintf("%s %7d  %6s  %s", label("  cached", termenv.ANSIBlue), cached, pct(cached, total),
-			faint(pct(cached, repeat)+" of repeat work")),
-		faint(fmt.Sprintf("%d operations: runs that did work, and cache hits", total)),
+		fmt.Sprintf("%s %9s  %6s  %s", label("NEW", termenv.ANSICyan), formatCPU(newCPU), pct(newCPU, total),
+			faint(plural(s.New.Runs, "run"))),
+		fmt.Sprintf("%s %9s  %6s", label("REPEAT", termenv.ANSIMagenta), formatCPU(repeat), pct(repeat, total)),
+		fmt.Sprintf("%s %9s  %6s  %s", label("  uncached", termenv.ANSIMagenta), formatCPU(uncached), pct(uncached, total),
+			faint(fmt.Sprintf("%s of repeat work, %s", pct(uncached, repeat), plural(s.Repeat.Runs, "run")))),
+		fmt.Sprintf("%s %9s  %6s  %s", label("  cached", termenv.ANSIBlue), formatCPU(cached), pct(cached, total),
+			faint(fmt.Sprintf("%s of repeat work, saved: %s", pct(cached, repeat), cachedOps))),
+		faint(fmt.Sprintf("%s of CPU time; cached work is the estimated CPU time it saved", formatCPU(total))),
 	}
 	for _, class := range []string{cloud.WorkRepeat, cloud.WorkNew} {
 		var list []cloud.WorkRun
