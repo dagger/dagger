@@ -313,6 +313,46 @@ func TestCacheRejectsEmptySessionIDForOwningEntrypoints(t *testing.T) {
 	assert.ErrorContains(t, err, "empty session ID")
 }
 
+func TestSharedCallReleasesLeaseWhenLastWaiterCancelsAfterCompletion(t *testing.T) {
+	t.Parallel()
+
+	leaseProvider := &cacheTestLeaseProvider{}
+	baseCtx := ContextWithOperationLeaseProvider(cacheTestContext(t.Context()), leaseProvider)
+	cache, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	baseCtx = ContextWithCache(baseCtx, cache)
+	ctx, cancel := context.WithCancelCause(baseCtx)
+	defer cancel(nil)
+
+	// The callback finishes successfully while its only waiter is still
+	// admitted, so it delegates publication and lease release to the waiters.
+	// That waiter is then canceled before it observes completion, which is what
+	// happens to every in-flight call of a query whose client disconnects.
+	waiterDone := make(chan struct{})
+	cache.testAfterCallbackWaiterCheck = func() {
+		cancel(errors.New("client disconnected"))
+		<-waiterDone
+	}
+
+	frame := cacheTestIntCall("orphaned-completion")
+	req := &CallRequest{ResultCall: frame, ConcurrencyKey: "orphaned-completion"}
+	_, err = cache.GetOrInitCall(ctx, "session", noopTypeResolver{}, req, func(ctx context.Context) (AnyResult, error) {
+		// Materialize the lazy operation lease, as an exec does.
+		if _, err := snapshots.EnsureLease(ctx); err != nil {
+			return nil, err
+		}
+		return cacheTestIntResult(frame, 1), nil
+	})
+	close(waiterDone)
+	assert.ErrorContains(t, err, "client disconnected")
+	deadline := time.Now().Add(time.Second)
+	for leaseProvider.releases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	assert.Equal(t, int32(1), leaseProvider.releases.Load(),
+		"shared-work lease orphaned: the callback saw a waiter and the waiter left without publishing")
+}
+
 func TestAttachResultAllowsAlreadyAttachedResultWithoutFrame(t *testing.T) {
 	t.Parallel()
 
