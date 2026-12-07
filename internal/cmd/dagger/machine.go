@@ -15,12 +15,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newMacStatusCommand() *cobra.Command {
+func newMachineCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "machine", Short: "Inspect machine reservations", GroupID: "toolbox"}
+	cmd.AddCommand(newMachinePSCommand())
+	return cmd
+}
+
+func newMachinePSCommand() *cobra.Command {
 	var jsonOutput, watch bool
 	cmd := &cobra.Command{
-		Use:     "status",
-		Aliases: []string{"ps", "ls", "list"},
-		Short:   "Show Mac reservations on the selected VM host",
+		Use:     "ps",
+		Aliases: []string{"status", "ls", "list"},
+		Short:   "List machine reservations on the selected host",
 		Long:    "Show Mac reservations on the local host. If DAGGER_MAC_HOST is set, show reservations on that host over SSH.",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
