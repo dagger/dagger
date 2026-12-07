@@ -119,6 +119,11 @@ type Span struct {
 	// pending call is resolved by it. The evaluation's time belongs to the
 	// evaluated call alone.
 	installSites *SpanSet
+	// directCauses holds the causes that aren't install sites. An evaluation
+	// may be installed at thousands of sites, all of which may have started
+	// before the call it evaluates, so what reads only the direct causes
+	// must not search causesViaLinks for them.
+	directCauses *SpanSet
 
 	// credited marks a span whose Activity holds time propagated from the
 	// deferred evaluations of it or of spans beneath it, so that a span
@@ -1053,11 +1058,7 @@ func (w *rollUpWalk) enqueue(s *Span) {
 // site, and on every ancestor of each, would count one piece of work on
 // rows all over the trace that never showed its time.
 func eachRollUpCause(s, stop *Span, lazy *map[*Span]struct{}, f func(*Span)) {
-	installs := s.installSites.Len() > 0
-	for _, cause := range s.causesViaLinks.Spans() {
-		if installs && s.installedAt(cause) {
-			continue
-		}
+	for _, cause := range s.directCauses.Spans() {
 		if !cause.isLazyEvaluation() {
 			f(cause)
 			continue
