@@ -595,7 +595,7 @@ func analyzeCustomizations(toolchains []*modules.ModuleConfigDependency) []migra
 				warnings = append(warnings, migrationWarning{
 					module: tc.Name,
 					message: fmt.Sprintf(
-						"function setting %q is not supported in workspace config",
+						"function customization %q is not migrated; a default value can be set as a function setting",
 						settingName,
 					),
 					original: cust,
