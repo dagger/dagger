@@ -1,0 +1,9 @@
+kind: Added
+body: |
+  Workspace settings can set the default values of function arguments, not only those of the constructor: `[modules.<name>.functions.<function>.settings]` in `dagger.toml`, or `dagger module settings <name> <function>.<argument> <value>`.
+  The CLI, API queries and a module's calls to its own functions apply them to omitted arguments. An engine that predates them reports these tables as unknown fields.
+  `dagger module settings <name>` lists every argument of the module that a setting can set, with its object and function. `dagger module settings` lists the function settings that have a value, and points at `dagger module settings <name>` for each module that has function arguments.
+time: 2026-12-07T16:30:00Z
+custom:
+  Author: eunomie
+  PR: "15385"
