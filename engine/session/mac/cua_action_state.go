@@ -21,6 +21,7 @@ import (
 )
 
 func captureCuaActionState(ctx context.Context, g *guest, environment string) (_ *State, rerr error) {
+	defer sanitizeMacVMError(&rerr)
 	a := g.cuaAllocation
 	if err := g.shutdownForSnapshot(ctx, func(ctx context.Context) (bool, error) {
 		var response CuaRPCSandboxResponse
@@ -79,7 +80,7 @@ func captureCuaActionState(ctx context.Context, g *guest, environment string) (_
 	checkpoint := response.Checkpoint
 	if checkpoint == nil || checkpoint.Name != state.ID || checkpoint.RuntimeType != "lume" || !checkpoint.Pinned ||
 		(checkpoint.Source != a.name && checkpoint.Source != request.Name) {
-		return nil, errors.New("Cua did not return the requested macOS checkpoint")
+		return nil, errors.New("the Mac VM runtime did not return the requested checkpoint")
 	}
 	state.Ready = true
 	if err := c.write(state.ID, state); err != nil {
@@ -98,6 +99,7 @@ func (c *cuaMachines) bootFromActionState(ctx context.Context, m machine, state 
 }
 
 func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string, catalog snapshotCatalog) (_ *guest, rerr error) {
+	defer sanitizeMacVMError(&rerr)
 	host, dir, err := c.init()
 	if err != nil {
 		return nil, err
@@ -114,7 +116,7 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	g.cuaAllocation = a
 	lock := flock.New(filepath.Join(dir, name+".lease"))
 	if ok, err := lock.TryLock(); !ok {
-		return nil, errors.Join(errors.New("reserve a Cua Mac name"), err, lock.Close())
+		return nil, errors.Join(errors.New("reserve a Mac VM name"), err, lock.Close())
 	}
 	a.lock = lock
 	recordOwnerTrace(ctx, lock.Path())
@@ -169,7 +171,7 @@ func copyCuaActionCredentials(source, target, name string) error {
 	}
 	marker, names, key, _, extra, err := ssh.ParseKnownHosts([]byte(hosts))
 	if err != nil || marker != "" || len(names) != 1 || len(extra) != 0 || key.Type() != ssh.KeyAlgoED25519 {
-		return errors.New("invalid saved Cua guest host key")
+		return errors.New("invalid saved Mac VM SSH host key")
 	}
 	hostEntry := append([]byte(knownhosts.Normalize(name)+" "), ssh.MarshalAuthorizedKey(key)...)
 	if err := os.WriteFile(filepath.Join(target, "known_hosts"), hostEntry, 0600); err != nil {

@@ -45,12 +45,15 @@ func dialCua(socket, stateDir string) (*cuaTransport, error) {
 	conn, err := grpc.NewClient("passthrough:///cua",
 		grpc.WithNoProxy(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			return macVMError(invoke(ctx, method, req, reply, conn, opts...))
+		}),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		}),
 	)
 	if err != nil {
-		return nil, err
+		return nil, macVMError(err)
 	}
 	return &cuaTransport{conn: conn, stateDir: stateDir}, nil
 }
@@ -61,7 +64,7 @@ func (t *cuaTransport) daemonInfo(ctx context.Context) (*CuaRPCDaemonInfo, error
 }
 
 func (t *cuaTransport) checkRuntime(ctx context.Context) (rerr error) {
-	ctx, span := startSpan(ctx, "check Cua runtime")
+	ctx, span := startSpan(ctx, "Check Mac VM runtime")
 	defer endSpan(span, &rerr)
 
 	// Setup(lume) invokes the system installer on a fresh host in v0.31.13.
@@ -77,19 +80,20 @@ func (t *cuaTransport) checkRuntime(ctx context.Context) (rerr error) {
 			switch step.Status {
 			case 1, 2: // CHECK_STATUS_OK, CHECK_STATUS_INSTALLABLE
 				t.lumeReady.Store(step.Status == 1)
-				span.AddEvent("Lume setup", trace.WithAttributes(attribute.String("detail", step.Detail)))
+				span.AddEvent("Lume setup", trace.WithAttributes(attribute.String("detail", macVMMessage(step.Detail))))
 				return nil
 			default:
-				return status.Errorf(codes.FailedPrecondition, "cannot set up Lume through Cua: %s", step.Detail)
+				return status.Errorf(codes.FailedPrecondition, "cannot set up Lume for the Mac VM runtime: %s", macVMMessage(step.Detail))
 			}
 		}
 	}
-	return errors.New("the Cua daemon did not return a Lume setup step")
+	return errors.New("the Mac VM runtime did not return a Lume setup step")
 }
 
 func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, ports []uint32, cpus uint32, memoryMiB uint64) (_ cuaSandbox, rerr error) {
-	ctx, span := startSpan(ctx, "create Cua Mac")
+	ctx, span := startSpan(ctx, "Create Mac VM")
 	defer endSpan(span, &rerr)
+	defer sanitizeMacVMError(&rerr)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if !t.lumeReady.Load() {
@@ -159,13 +163,13 @@ func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, po
 		if progress.BytesDone != 0 || progress.BytesTotal != 0 {
 			if download == nil {
 				downloadPhase, downloadTotal = progress.Phase, progress.BytesTotal
-				download = snapshots.NewProgressTracker(ctx, downloadPhase, int64(downloadTotal), "bytes")
+				download = snapshots.NewProgressTracker(ctx, macVMMessage(downloadPhase), int64(downloadTotal), "bytes")
 			}
 			download.Update(int64(progress.BytesDone))
 		}
 		if progress.Phase != lastPhase || time.Since(lastProgress) >= 10*time.Second {
-			span.AddEvent("Cua VM progress", trace.WithAttributes(
-				attribute.String("phase", progress.Phase),
+			span.AddEvent("Mac VM progress", trace.WithAttributes(
+				attribute.String("phase", macVMMessage(progress.Phase)),
 				attribute.Float64("fraction", progress.Fraction),
 				attribute.Int64("bytes_downloaded", int64(progress.BytesDone)),
 				attribute.Int64("bytes_total", int64(progress.BytesTotal)),
@@ -185,7 +189,7 @@ func (t *cuaTransport) CancelCreateSandbox(ctx context.Context, name string) err
 
 func unpackCuaSandbox(name string, sandbox *CuaRPCSandbox) (cuaSandbox, error) {
 	if sandbox == nil || sandbox.Name != name || sandbox.Id != "local:"+name {
-		return cuaSandbox{}, errors.New("the Cua daemon did not return the requested local sandbox")
+		return cuaSandbox{}, errors.New("the Mac VM runtime did not return the requested local VM")
 	}
 	return cuaSandbox{
 		Name: sandbox.Name, ID: sandbox.Id, State: sandbox.State, Image: sandbox.Image,

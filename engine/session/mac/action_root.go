@@ -34,7 +34,7 @@ func (g *guest) configureActionRoot(ctx context.Context, root bool) error {
 	if !root {
 		return nil
 	}
-	password, err := readBootstrapFile(g.cuaAllocation.keyDir, "password")
+	password, err := g.scopedCuaPassword()
 	if err != nil {
 		return err
 	}

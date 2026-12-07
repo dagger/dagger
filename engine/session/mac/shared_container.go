@@ -32,7 +32,8 @@ func (g *guest) scopedCuaPassword() (string, error) {
 	if g.cuaAllocation != nil {
 		dir = g.cuaAllocation.keyDir
 	}
-	return readBootstrapFile(dir, "password")
+	password, err := readBootstrapFile(dir, "password")
+	return password, macVMError(err)
 }
 
 func (g *guest) runSharedContainerSetup(ctx context.Context, args []string) (string, error) {
@@ -143,7 +144,7 @@ func (g *guest) prepareSharedContainer(ctx context.Context, root string) error {
 	user := "dgl-" + strings.ToLower(g.id)
 	_, address, ok := strings.Cut(g.endpoint, "@")
 	if !ok || address == "" {
-		return errors.New("invalid shared Cua SSH endpoint")
+		return errors.New("invalid shared Mac VM SSH endpoint")
 	}
 	g.sharedContainer = &sharedContainerUser{name: user, providerEndpoint: g.endpoint, root: root}
 	args := []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",

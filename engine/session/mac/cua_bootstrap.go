@@ -45,7 +45,7 @@ var cuaDarwinRelease = cuaRelease{
 	executableSize:   174585648,
 }
 
-var errCuaSocketPermissions = errors.New("managed Cua requires a private user-owned Unix socket")
+var errCuaSocketPermissions = errors.New("the Mac VM runtime requires a private user-owned Unix socket")
 
 type cuaBootstrap struct {
 	stateDir string
@@ -155,13 +155,14 @@ func (b *cuaBootstrap) Close() error {
 }
 
 func startCuaDaemon(ctx context.Context, stateDir string) (_ *cuaTransport, rerr error) {
-	ctx, span := startSpan(ctx, "start managed Cua")
+	ctx, span := startSpan(ctx, "Start Mac VM daemon")
 	defer endSpan(span, &rerr)
+	defer sanitizeMacVMError(&rerr)
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		return nil, errors.New("managed Cua requires an Apple silicon Mac")
+		return nil, errors.New("the Mac VM runtime requires an Apple silicon Mac")
 	}
 	if !filepath.IsAbs(stateDir) {
-		return nil, errors.New("use an absolute path for Cua state")
+		return nil, errors.New("use an absolute path for Mac VM state")
 	}
 	if err := makePrivateCuaDir(stateDir); err != nil {
 		return nil, err
@@ -186,7 +187,7 @@ func startCuaDaemon(ctx context.Context, stateDir string) (_ *cuaTransport, rerr
 
 	lock, err := lockCua(ctx, filepath.Join(stateDir, "daemon.lock"))
 	if err != nil {
-		return nil, fmt.Errorf("lock Cua daemon startup: %w", err)
+		return nil, fmt.Errorf("lock the Mac VM runtime for startup: %w", err)
 	}
 	defer lock.Close()
 
@@ -197,11 +198,11 @@ func startCuaDaemon(ctx context.Context, stateDir string) (_ *cuaTransport, rerr
 	if client != nil {
 		if !validCuaExecutable(executable, cuaDarwinRelease.executableSHA256) {
 			client.conn.Close()
-			return nil, errors.New("managed Cua executable failed SHA-256 verification")
+			return nil, errors.New("the Mac VM runtime executable failed SHA-256 verification")
 		}
 		if err := refreshCUAGateway(ctx, stateDir); err != nil {
 			client.conn.Close()
-			return nil, fmt.Errorf("refresh Cua network gateway: %w", err)
+			return nil, fmt.Errorf("refresh the Mac VM network gateway: %w", err)
 		}
 		return client, nil
 	}
@@ -218,7 +219,7 @@ func startCuaDaemon(ctx context.Context, stateDir string) (_ *cuaTransport, rerr
 	}
 	gateway, err := prepareCUAGateway(ctx, stateDir)
 	if err != nil {
-		return nil, fmt.Errorf("prepare Cua network gateway: %w", err)
+		return nil, fmt.Errorf("prepare the Mac VM network gateway: %w", err)
 	}
 	return spawnCuaDaemon(ctx, stateDir, socket, executable, gateway)
 }
@@ -230,14 +231,14 @@ func checkCuaHost(ctx context.Context) error {
 		return fmt.Errorf("read macOS version: %w", err)
 	}
 	if !supportsCUARuntimeVersion(strings.TrimSpace(string(version))) {
-		return fmt.Errorf("managed Cua requires macOS %s or later", cuaMinimumRuntimeHostVersion)
+		return fmt.Errorf("the Mac VM runtime requires macOS %s or later", cuaMinimumRuntimeHostVersion)
 	}
 	hypervisor, err := exec.CommandContext(ctx, "/usr/sbin/sysctl", "-n", "kern.hv_support").Output()
 	if err != nil {
 		return fmt.Errorf("check macOS virtualization support: %w", err)
 	}
 	if strings.TrimSpace(string(hypervisor)) != "1" {
-		return errors.New("managed Cua requires macOS virtualization support on a physical Mac")
+		return errors.New("the Mac VM runtime requires macOS virtualization support on a physical Mac")
 	}
 	return nil
 }
@@ -255,7 +256,7 @@ func spawnCuaDaemon(ctx context.Context, stateDir, socket, executable, gateway s
 	logPath := filepath.Join(stateDir, "daemon.log")
 	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 	if err != nil {
-		return nil, fmt.Errorf("open Cua daemon log: %w", err)
+		return nil, fmt.Errorf("open the Mac VM runtime log: %w", err)
 	}
 	defer log.Close()
 	cmd := exec.Command(executable, "daemon", "start", "--foreground", "--socket", socket, "--loopback", "off")
@@ -266,7 +267,7 @@ func spawnCuaDaemon(ctx context.Context, stateDir, socket, executable, gateway s
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start Cua daemon: %w", err)
+		return nil, fmt.Errorf("start the Mac VM runtime: %w", err)
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -275,7 +276,7 @@ func spawnCuaDaemon(ctx context.Context, stateDir, socket, executable, gateway s
 			_ = cmd.Process.Kill()
 		}
 	}()
-	trace.SpanFromContext(ctx).AddEvent("Cua process started")
+	trace.SpanFromContext(ctx).AddEvent("Mac VM daemon started")
 
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -293,7 +294,7 @@ func spawnCuaDaemon(ctx context.Context, stateDir, socket, executable, gateway s
 		if client != nil {
 			if client.pid != cmd.Process.Pid {
 				client.conn.Close()
-				return nil, errors.New("unexpected process on the Cua daemon socket")
+				return nil, errors.New("unexpected process on the Mac VM runtime socket")
 			}
 			if err := client.checkRuntime(ctx); err != nil {
 				client.conn.Close()
@@ -303,12 +304,12 @@ func spawnCuaDaemon(ctx context.Context, stateDir, socket, executable, gateway s
 		}
 		select {
 		case <-readyCtx.Done():
-			return nil, fmt.Errorf("wait for Cua daemon (%s): %w", logPath, readyCtx.Err())
+			return nil, fmt.Errorf("wait for the Mac VM runtime (see daemon.log in the Mac VM state directory): %w", readyCtx.Err())
 		case err := <-exited:
 			if err == nil {
-				return nil, fmt.Errorf("the Cua daemon exited during startup (%s)", logPath)
+				return nil, errors.New("the Mac VM runtime exited during startup (see daemon.log in the Mac VM state directory)")
 			}
-			return nil, fmt.Errorf("the Cua daemon exited during startup (%s): %w", logPath, err)
+			return nil, fmt.Errorf("the Mac VM runtime exited during startup (see daemon.log in the Mac VM state directory): %w", err)
 		case <-ticker.C:
 		}
 	}
@@ -318,14 +319,14 @@ func lockCua(ctx context.Context, path string) (*flock.Flock, error) {
 	lock := flock.New(path)
 	locked, err := lock.TryLockContext(ctx, 100*time.Millisecond)
 	if !locked {
-		return nil, errors.Join(errors.New("could not lock Cua state"), err, lock.Close())
+		return nil, errors.Join(errors.New("could not lock Mac VM state"), err, lock.Close())
 	}
 	return lock, err
 }
 
 func makePrivateCuaDir(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
-		return fmt.Errorf("create private Cua directory: %w", err)
+		return fmt.Errorf("create a private Mac VM directory: %w", err)
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -333,7 +334,7 @@ func makePrivateCuaDir(path string) error {
 	}
 	uid, known := defaultMacOwner(info)
 	if !known || uid != os.Geteuid() || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return fmt.Errorf("use a private user-owned directory for Cua: %s", path)
+		return fmt.Errorf("use a private user-owned directory for the Mac VM runtime: %s", path)
 	}
 	return nil
 }
@@ -348,7 +349,7 @@ func checkCuaStateParents(path string) error {
 		mode := info.Mode()
 		if !known || !mode.IsDir() || (uid != os.Geteuid() && uid != 0) ||
 			(mode.Perm()&0022 != 0 && (uid != 0 || mode&os.ModeSticky == 0)) {
-			return fmt.Errorf("the Cua state directory has an unsafe parent: %s", parent)
+			return fmt.Errorf("the Mac VM state directory has an unsafe parent: %s", parent)
 		}
 		if filepath.Dir(parent) == parent {
 			return nil
@@ -403,11 +404,11 @@ func existingCuaDaemon(ctx context.Context, socket, stateDir, executable string)
 	}
 	identity, err := client.daemonInfo(probeCtx)
 	if err == nil && (identity.Version != cuaVersion || identity.SocketPath != socket || identity.LoopbackUrl != "" || identity.Executable != executable || identity.Pid == 0) {
-		err = errors.New("the Cua socket is in use by a different daemon")
+		err = errors.New("the Mac VM runtime socket is in use by a different daemon")
 	}
 	if err != nil {
 		client.conn.Close()
-		return nil, fmt.Errorf("check managed Cua daemon identity: %w", err)
+		return nil, fmt.Errorf("check the Mac VM runtime identity: %w", err)
 	}
 	client.pid = int(identity.Pid)
 	return client, nil
@@ -417,8 +418,9 @@ func installCuaExecutable(ctx context.Context, executable string, release cuaRel
 	if validCuaExecutable(executable, release.executableSHA256) {
 		return nil
 	}
-	ctx, span := startSpan(ctx, "download pinned Cua release")
+	ctx, span := startSpan(ctx, "Download Mac VM daemon")
 	defer endSpan(span, &rerr)
+	defer sanitizeMacVMError(&rerr)
 
 	archive, err := os.CreateTemp(filepath.Dir(executable), ".download-")
 	if err != nil {
@@ -432,22 +434,22 @@ func installCuaExecutable(ctx context.Context, executable string, release cuaRel
 	}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("download Cua: %w", err)
+		return fmt.Errorf("download the Mac VM runtime: %w", macVMDownloadError(err))
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("download Cua: %s", response.Status)
+		return fmt.Errorf("download the Mac VM runtime: %s", response.Status)
 	}
 	hash := sha256.New()
-	response.Body = snapshots.NewProgressReader(ctx, "Cua release", release.size, response.Body)
+	response.Body = snapshots.NewProgressReader(ctx, "Mac VM runtime", release.size, response.Body)
 	size, err := io.Copy(io.MultiWriter(archive, hash), io.LimitReader(response.Body, release.size+1))
 	if err != nil {
 		return err
 	}
 	if size != release.size || hex.EncodeToString(hash.Sum(nil)) != release.archiveSHA256 {
-		return errors.New("the Cua release archive failed SHA-256 verification")
+		return errors.New("the Mac VM runtime archive failed SHA-256 verification")
 	}
-	span.AddEvent("verified Cua release", trace.WithAttributes(attribute.Int64("bytes_downloaded", size)))
+	span.AddEvent("Verified Mac VM daemon release", trace.WithAttributes(attribute.Int64("bytes_downloaded", size)))
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -461,10 +463,10 @@ func installCuaExecutable(ctx context.Context, executable string, release cuaRel
 	tarball := tar.NewReader(io.LimitReader(unzipped, release.executableSize+64*1024))
 	header, err := tarball.Next()
 	if err != nil {
-		return fmt.Errorf("read verified Cua release: %w", err)
+		return fmt.Errorf("read the verified Mac VM runtime archive: %w", err)
 	}
 	if header.Name != "cua" || header.Typeflag != tar.TypeReg || header.Size != release.executableSize {
-		return errors.New("verified Cua release contains an invalid executable entry")
+		return errors.New("the verified Mac VM runtime archive contains an invalid executable entry")
 	}
 	bin, err := os.CreateTemp(filepath.Dir(executable), ".cua-")
 	if err != nil {
@@ -477,7 +479,7 @@ func installCuaExecutable(ctx context.Context, executable string, release cuaRel
 		return err
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != release.executableSHA256 {
-		return errors.New("the Cua executable failed SHA-256 verification")
+		return errors.New("the Mac VM runtime executable failed SHA-256 verification")
 	}
 	if err := bin.Chmod(0700); err != nil {
 		return err

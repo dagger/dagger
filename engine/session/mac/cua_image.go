@@ -104,7 +104,7 @@ func resolveCUAImage(selector, os, arch, version string, checkHost bool) (CUAIma
 		for _, image := range cuaMacImages {
 			available = append(available, image.OSVersion)
 		}
-		return CUAImage{}, fmt.Errorf("no Cua image supports host %s/%s %s (available macOS guest versions %s)", os, arch, version, strings.Join(available, ", "))
+		return CUAImage{}, fmt.Errorf("no managed macOS image supports host %s/%s %s (available macOS guest versions %s)", os, arch, version, strings.Join(available, ", "))
 	}
-	return CUAImage{}, fmt.Errorf("no Cua image for macOS %q (available versions %s)", selector, strings.Join(available, ", "))
+	return CUAImage{}, fmt.Errorf("no managed macOS image for macOS %q (available versions %s)", selector, strings.Join(available, ", "))
 }
