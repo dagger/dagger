@@ -42,7 +42,7 @@ type functionSpec struct {
 }
 
 var functions = []functionSpec{
-	{Name: "docsDev", Receiver: "DocsDev", FnName: "", Args: map[string]argumentSpec{"source": {Required: false, Default: "", Encoding: "string"}, "nginxConfig": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "docsDev", Receiver: "DocsDev", FnName: "", Args: map[string]argumentSpec{"ws": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "check", Receiver: "DocsDev", FnName: "Check", Args: map[string]argumentSpec{}},
 	{Name: "deploy", Receiver: "DocsDev", FnName: "Deploy", Args: map[string]argumentSpec{"message": {Required: true, Default: "", Encoding: "string"}, "netlifyToken": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "generateVersion", Receiver: "DocsDev", FnName: "GenerateVersion", Args: map[string]argumentSpec{"source": {Required: false, Default: "", Encoding: "string"}, "as": {Required: false, Default: "", Encoding: "string"}, "collapsePreReleases": {Required: false, Default: "true", Encoding: "json"}, "collapsePatch": {Required: false, Default: "true", Encoding: "json"}}},
