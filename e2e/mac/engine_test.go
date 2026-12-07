@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"path"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +13,6 @@ import (
 	"dagger.io/dagger/core"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -24,6 +22,8 @@ type preloadedEngine struct {
 	ref string
 	id  string
 }
+
+const regctlImage = "ghcr.io/regclient/regctl:v0.11.1@sha256:a734f285c0962e46557bff24489fa0b0521455733f72d9eb30c4f7a5027aeed6"
 
 var engineExec = core.ContainerWithExecOpts{DisableDaggerInDagger: true}
 
@@ -47,9 +47,9 @@ func preloadEngine(ctx context.Context, dag *core.Query, service *core.Service, 
 		return nil, fmt.Errorf("get the Docker server platform: %w", err)
 	}
 
-	crane := dag.Container().From("gcr.io/go-containerregistry/crane:debug")
-	raw, err := crane.WithEnvVariable("MAC_PROVISION_RESOLVE_IMAGE", rand.Text()).
-		WithExec([]string{"/ko-app/crane", "manifest", "--platform", platform, named.String()}, engineExec).Stdout(ctx)
+	regctl := dag.Container().From(regctlImage)
+	raw, err := regctl.WithEnvVariable("MAC_PROVISION_RESOLVE_IMAGE", rand.Text()).
+		WithExec([]string{"/regctl", "manifest", "get", "--format", "raw-body", "--platform", platform, named.String()}, engineExec).Stdout(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve engine image %s for %s: %w", image, platform, err)
 	}
@@ -59,14 +59,6 @@ func preloadEngine(ctx context.Context, dag *core.Query, service *core.Service, 
 	}
 	if err := manifest.Config.Digest.Validate(); err != nil {
 		return nil, fmt.Errorf("get the engine image configuration digest: %w", err)
-	}
-	for _, layer := range manifest.Layers {
-		if err := layer.Digest.Validate(); err != nil {
-			return nil, fmt.Errorf("get an engine image layer digest: %w", err)
-		}
-	}
-	if manifest.MediaType == "" {
-		manifest.MediaType = oci.MediaTypeImageManifest
 	}
 	manifestID := digest.FromString(raw)
 	pinned, err := reference.WithDigest(reference.TrimNamed(named), manifestID)
@@ -104,7 +96,10 @@ func preloadEngine(ctx context.Context, dag *core.Query, service *core.Service, 
 			return nil, fmt.Errorf("tag existing Docker image %s: %w", existing, err)
 		}
 	} else {
-		archive := cachedEngineArchive(crane, pinned.String(), engine.ref, manifestID, int64(len(raw)), manifest)
+		// The export preserves the registry manifest and supports both Docker image stores.
+		archive := regctl.
+			WithExec([]string{"/regctl", "image", "export", "--name", engine.ref, pinned.String(), "/tmp/engine.tar"}, engineExec).
+			File("/tmp/engine.tar")
 		loader := *engine
 		loader.cli = loader.cli.WithMountedFile("/engine.tar", archive)
 		if _, err := loader.run(ctx, "image", "load", "--input", "/engine.tar"); err != nil {
@@ -119,38 +114,6 @@ func preloadEngine(ctx context.Context, dag *core.Query, service *core.Service, 
 		return nil, fmt.Errorf("loaded Docker image %s has unexpected ID %s", engine.ref, engine.id)
 	}
 	return engine, nil
-}
-
-func cachedEngineArchive(crane *core.Container, pinned, localRef string, manifestID digest.Digest, manifestSize int64, manifest oci.Manifest) *core.File {
-	blobPath := func(id digest.Digest) string { return path.Join("blobs", id.Algorithm().String(), id.Encoded()) }
-	layers := make([]string, 0, len(manifest.Layers))
-	for _, layer := range manifest.Layers {
-		layers = append(layers, blobPath(layer.Digest))
-	}
-	// Include both index formats, as docker save does. OCI keeps the original
-	// registry manifest. The classic Docker store reads manifest.json instead.
-	index, _ := json.Marshal(oci.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2},
-		Manifests: []oci.Descriptor{{
-			MediaType: manifest.MediaType,
-			Digest:    manifestID,
-			Size:      manifestSize,
-			Annotations: map[string]string{
-				"io.containerd.image.name": localRef,
-				oci.AnnotationRefName:      manifestID.Encoded(),
-			},
-		}},
-	})
-	dockerManifest, _ := json.Marshal([]struct {
-		Config   string
-		RepoTags []string
-		Layers   []string
-	}{{blobPath(manifest.Config.Digest), []string{localRef}, layers}})
-	return crane.WithExec([]string{"/ko-app/crane", "pull", "--format=oci", pinned, "/image"}, engineExec).
-		WithNewFile("/image/index.json", string(index)).
-		WithNewFile("/image/manifest.json", string(dockerManifest)).
-		WithExec([]string{"tar", "-cf", "/engine.tar", "-C", "/image", "."}, engineExec).
-		File("/engine.tar")
 }
 
 func (engine *preloadedEngine) run(ctx context.Context, args ...string) (string, error) {
