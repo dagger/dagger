@@ -306,7 +306,7 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error
 				continue
 			}
 			value := pair.Key
-			if value == "" || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			if value == "" || strings.TrimSpace(value) != value || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
 			row[slices.Index(columns, pair.Dimension)] = value

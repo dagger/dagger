@@ -33,12 +33,14 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 	if !m.mayHaveArtifacts(srv) {
 		return
 	}
+	addressHelp := "A DAG address or path pattern. For example, dag+git-ref://staff/members/head?member=chief selects a GitRef. A path can be a glob such as go/**."
+	if AfterVersion(ArtifactMatrixVersion).Contains(srv.View) {
+		addressHelp = "A matrix address such as dag://#RosterMember.head. Add row keys to select an item, for example dag://#RosterMember.head&roster-member=chief. You can also use a path pattern such as go/**."
+	}
 	allTools.Add(LLMTool{
 		Name: findArtifactsToolName,
 		Description: "List the artifacts you can name by DAG address -- the values tool arguments accept as addresses (e.g. a GitRef or Directory argument) -- like `dagger list`. " +
 			"The scope is the workspace's modules plus the modules of your bound tool objects, which are read from their current state and shadow a workspace module of the same name (unless they are a fresh construction of it). Listing never evaluates an artifact's value; it only reads collections' keys." + "\n" +
-			"Address grammar: dag[+<type>]://<module>/<field>/...[?<dimension>=<key>&...], e.g. dag+git-ref://staff/members/head?member=chief. " +
-			"The path follows fields from the module; each collection on the path needs a key for its dimension; +<type> asserts the artifact's type (CLI case)." + "\n" +
 			"With no arguments: an overview of types, collections and load errors. Filters combine with AND. " +
 			"Views: paths lists each schema path once, with a <key> placeholder per dimension it still needs, then the keys a placeholder can take, up to 10; items lists every fully keyed address, ready to pass to a tool (the default for filtered listings); keys lists one dimension's keys.",
 		ReadOnly: true,
@@ -47,7 +49,7 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 			"properties": map[string]any{
 				"address": map[string]any{
 					"type":        "string",
-					"description": "A DAG address or path to select, with or without the dag:// scheme. The path may be a glob (go/**, {a,b}/*); a ?<dimension>=<key> query selects keys; dag+<type>:// keeps only that type.",
+					"description": addressHelp,
 				},
 				"type": map[string]any{
 					"type":        "string",
@@ -55,7 +57,7 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 				},
 				"keys": map[string]any{
 					"type":                 "object",
-					"description":          "Select collection keys: {\"<dimension>\": [\"<key>\", ...]}. Same as ?<dimension>=<key> in an address, without URL encoding.",
+					"description":          "Select collection keys: {\"<dimension>\": [\"<key>\", ...]}. Use literal keys without URL encoding.",
 					"additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 				"view": map[string]any{
@@ -194,7 +196,8 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 			return "", err
 		}
 		if addr.Absolute {
-			return "", fmt.Errorf("%s names a workspace at a commit; FindArtifacts lists this conversation's scope: use a relative address such as dag://%s", args.Address, addr.Path)
+			addr.Absolute = false
+			return "", fmt.Errorf("%s names a workspace at a commit; FindArtifacts lists this conversation's scope: use %s", args.Address, addr.String())
 		}
 		if addr.Path != "" {
 			// Load only the workspace modules the path can name, as
@@ -687,7 +690,7 @@ func renderArtifactKeys(name string, dim *ArtifactDimension, keys []string) stri
 		out.WriteString(key)
 		out.WriteString("\n")
 	}
-	fmt.Fprintf(&out, "Select one with ?%s=<key> in an address, or keys: {%q: [\"<key>\"]}.", name, name)
+	fmt.Fprintf(&out, "Select one with keys: {%q: [\"<key>\"]}.", name)
 	return out.String()
 }
 

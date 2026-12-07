@@ -136,33 +136,53 @@ func (a *Artifact) IsCollectionItem() bool {
 	return false
 }
 
-// URI is the artifact's DAG address. See hack/designs/collections-issue.md,
-// section 4.
+// URI returns the artifact's DAG address in the requested schema view.
 func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
-	var keys []dagaddress.Pair
-	var dimensions []string
 	addr := &dagaddress.Address{HasScheme: true}
 	if opts.Matrix {
 		addr.Matrix = a.MatrixName()
 	}
-	if opts.DimensionKeys && addr.Matrix == "" {
+	if addr.Matrix == "" {
+		a.setLegacyURISelector(addr, opts)
+	} else if opts.DimensionKeys {
+		for _, key := range a.MatrixDimensionKeys() {
+			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName(key.Dimension), Key: key.Key, HasKey: true})
+		}
+		for _, d := range a.Node.MatrixShape.Absent {
+			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName(d), Absent: true})
+		}
+	}
+	if opts.TypeAssertion {
+		addr.Types = []string{ArtifactTypeName(a.TypeName)}
+	}
+	if opts.Absolute {
+		if a.Workspace.Self() == nil {
+			return "", fmt.Errorf("%s has no absolute address: it is not a workspace artifact", addr.String())
+		}
+		workspace, commit, err := a.Workspace.Self().GitAddress()
+		if err != nil {
+			return "", err
+		}
+		addr.Absolute = true
+		addr.Workspace = workspace
+		addr.Version = commit
+	}
+	return addr.String(), nil
+}
+
+func (a *Artifact) setLegacyURISelector(addr *dagaddress.Address, opts ArtifactURIOpts) {
+	var keys []dagaddress.Pair
+	var dimensions []string
+	if opts.DimensionKeys {
 		keys, dimensions = a.uriDimensionKeys(opts.Canonical)
 	}
 	path := strings.Join(a.Path, "/")
 	shortCanonical := opts.Canonical && !opts.Full
-	usePlan := shortCanonical && opts.DimensionKeys && a.addressPlan(opts.TypeAssertion) != nil
+	plan := a.addressPlan(opts.TypeAssertion)
+	usePlan := shortCanonical && opts.DimensionKeys && plan != nil
 	switch {
-	case addr.Matrix != "":
-		if opts.DimensionKeys {
-			for _, key := range a.MatrixDimensionKeys() {
-				keys = append(keys, dagaddress.Pair{Dimension: a.dimensionName(key.Dimension), Key: key.Key, HasKey: true})
-			}
-			for _, d := range a.Node.MatrixShape.Absent {
-				keys = append(keys, dagaddress.Pair{Dimension: a.dimensionName(d), Absent: true})
-			}
-		}
 	case usePlan:
-		for _, selector := range a.addressPlan(opts.TypeAssertion).Selectors {
+		for _, selector := range plan.Selectors {
 			selector.Dimension = a.dimensionName(selector.Dimension)
 			addr.Query = append(addr.Query, selector)
 		}
@@ -190,26 +210,10 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 		key := a.uriTypeKey(path, dimensions, opts)
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName("type:" + a.TypeName), Key: key, HasKey: true})
 	}
-	if addr.Matrix == "" && (opts.Canonical || opts.TypeAssertion) && !usePlan && a.links != nil {
+	if (opts.Canonical || opts.TypeAssertion) && !usePlan && a.links != nil {
 		a.addCanonicalURIQualifiers(addr, opts)
 	}
 	addr.Query = append(addr.Query, keys...)
-	if opts.TypeAssertion {
-		addr.Types = []string{ArtifactTypeName(a.TypeName)}
-	}
-	if opts.Absolute {
-		if a.Workspace.Self() == nil {
-			return "", fmt.Errorf("%s has no absolute address: it is not a workspace artifact", addr.String())
-		}
-		workspace, commit, err := a.Workspace.Self().GitAddress()
-		if err != nil {
-			return "", err
-		}
-		addr.Absolute = true
-		addr.Workspace = workspace
-		addr.Version = commit
-	}
-	return addr.String(), nil
 }
 
 func (a *Artifact) uriTypeKey(path string, dimensions []string, opts ArtifactURIOpts) string {
@@ -344,7 +348,8 @@ func (a *Artifacts) PathDefinitions(opts ArtifactURIOpts) ([]*ArtifactPath, erro
 		}
 		for _, dimension := range entry.DimensionDefinitions() {
 			identifier := dimension.Identifier
-			if opts.Matrix && dimension.Kind != "COLLECTION" && !(identifier == artifact.ModuleDimension && entry.Node != nil && entry.Node.MatrixShape.Module) {
+			moduleAxis := identifier == artifact.ModuleDimension && entry.Node != nil && entry.Node.MatrixShape.Module
+			if opts.Matrix && dimension.Kind != "COLLECTION" && !moduleAxis {
 				continue
 			}
 			if opts.Canonical {
@@ -982,8 +987,12 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 		selected.Selector.Paths = selected.exactPaths()
 	}
 	if addr.Matrix != "" {
-		selected = selected.filter(func(e *Artifact) bool { return e.MatrixName() == addr.Matrix })
-		if selected.Selector.Matrix != "" && selected.Selector.Matrix != addr.Matrix {
+		conflict := selected.Selector.Matrix != "" && selected.Selector.Matrix != addr.Matrix
+		missing := !exact && !conflict && selected.missingMatrix([]string{addr.Matrix})
+		selected = selected.filter(func(e *Artifact) bool {
+			return e.MatrixName() == addr.Matrix || missing && e.LoadFailure != nil
+		})
+		if conflict {
 			selected.Selector.Paths = []string{}
 		}
 		selected.Selector.Matrix = addr.Matrix

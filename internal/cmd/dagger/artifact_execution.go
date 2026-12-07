@@ -147,17 +147,6 @@ func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts 
 // runArtifactItems evaluates items, as many at once as maxConcurrency says
 // (all of them for 0), and returns their results in their order.
 func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactExecutionItem, failFast bool, maxConcurrency int) ([]artifactValueResult, error) {
-	for i := range items {
-		item := &items[i]
-		addr, err := dagaddress.Parse(item.URI)
-		if err == nil && addr.Matrix != "" {
-			item.matrix = addr
-			item.CheckGroup = ""
-			if len(addr.Query) > 0 {
-				item.CheckGroup = addr.Matrix
-			}
-		}
-	}
 	groups := newCheckGroups(ctx, items)
 	defer groups.close()
 	results := make([]artifactValueResult, len(items))

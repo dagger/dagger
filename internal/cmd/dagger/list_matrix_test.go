@@ -19,7 +19,7 @@ func matrixItem(t *testing.T, typ, uri string) listedArtifact {
 
 func TestMatrixTables(t *testing.T) {
 	items := []listedArtifact{
-		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case=b"),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=%20&case=b"),
 		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case=a"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=public-docs"),
 		matrixItem(t, "Check", "dag://#Docs.lint&module=internal-docs"),
@@ -33,7 +33,7 @@ func TestMatrixTables(t *testing.T) {
 	require.Equal(t, "Check\n  MATRIX  COUNT  DESCRIPTION\n  Cases   2      Run the case.\n  Docs    2\n\nContainer\n  MATRIX  COUNT  DESCRIPTION\n  Dev     1\n", out.String())
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
-	require.Equal(t, "Cases x2\n  SUITE  CASE\n  x4     a\n  x4     b\n\nDocs x2\n  MODULE\n  internal-docs\n  public-docs\n\nDev x1\n", out.String())
+	require.Equal(t, "Cases x2\n  SUITE  CASE\n  \" \"    b\n  x4     a\n\nDocs x2\n  MODULE\n  internal-docs\n  public-docs\n\nDev x1\n", out.String())
 
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"), matrixItem(t, "Check", "dag://#Cases.test&case=a"))
 	out.Reset()

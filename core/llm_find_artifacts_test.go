@@ -272,7 +272,7 @@ func TestFindArtifactsKeys(t *testing.T) {
 	require.Equal(t, `Keys of member (RosterMember, by name: The member's name.):
 chief
 worker
-Select one with ?member=<key> in an address, or keys: {"member": ["<key>"]}.`,
+Select one with keys: {"member": ["<key>"]}.`,
 		renderArtifactKeys("member", member, []string{"chief", "worker"}))
 	require.Equal(t, `Keys of member (RosterMember, by name: The member's name.): none in this selection.`,
 		renderArtifactKeys("member", member, nil))

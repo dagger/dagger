@@ -161,7 +161,8 @@ func (a *Artifacts) MatrixDimensions() []string {
 // ArtifactIncludes separates whole matrices from the legacy path patterns.
 func ArtifactIncludes(include []string) (paths, matrices []string, err error) {
 	for _, raw := range include {
-		if !strings.HasPrefix(raw, "#") && !(dagaddress.IsAddress(raw) && strings.Contains(raw, "#")) {
+		isMatrixLink := strings.HasPrefix(raw, "#") || dagaddress.IsAddress(raw) && strings.Contains(raw, "#")
+		if !isMatrixLink {
 			paths = append(paths, raw)
 			continue
 		}
@@ -179,14 +180,29 @@ func ArtifactIncludes(include []string) (paths, matrices []string, err error) {
 	return paths, matrices, nil
 }
 
+// An unknown matrix can belong to a module whose schema failed to load.
+func (a *Artifacts) missingMatrix(matrices []string) bool {
+	if a.CompleteSchema {
+		return false
+	}
+	paths := a.AllPaths
+	if paths == nil {
+		paths = a.PathIndex()
+	}
+	return slices.ContainsFunc(matrices, func(matrix string) bool {
+		return !slices.ContainsFunc(paths, func(p artifact.Path) bool { return p.Matrix == matrix })
+	})
+}
+
 func (a *Artifacts) IncludeMatrices(paths, matrices []string) (*Artifacts, error) {
 	var patterns []string
 	for _, path := range paths {
 		patterns = append(patterns, IncludePatterns(path)...)
 	}
 	var matchErr error
+	missing := a.missingMatrix(matrices)
 	selected := a.filter(func(e *Artifact) bool {
-		if slices.Contains(matrices, e.MatrixName()) {
+		if missing && e.LoadFailure != nil || slices.Contains(matrices, e.MatrixName()) {
 			return true
 		}
 		for _, p := range patterns {

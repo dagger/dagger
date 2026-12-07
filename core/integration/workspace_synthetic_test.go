@@ -279,7 +279,7 @@ source = "./modules/bad"
 		require.NoError(t, err)
 		generators = append(generators, uri)
 	}
-	require.Equal(t, []string{"dag://good/generate?type:Generator=/good/generate&module=good"}, generators)
+	require.Equal(t, []string{"dag://#Good.generate"}, generators)
 	require.Len(t, loadFailures, 1)
 	require.Contains(t, loadFailures[0], `module "bad"`)
 

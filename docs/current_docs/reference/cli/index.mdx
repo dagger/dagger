@@ -61,7 +61,7 @@ dagger agent [FILTERS] [OPTIONS]
 ```
       --absolute              Show absolute links (alias: --abs)
       --agent string          With -r, focus this restored agent (runtime handle or name) instead of the top-level one
-  -a, --all                   Expand collections and list each item
+  -a, --all                   Expand matrices and list each item
       --backfill              With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole
   -f, --format FORMAT         Output FORMAT: table, link, or cli (requires --list) (default "table")
   -l, --list                  List available agents
@@ -345,7 +345,7 @@ dagger check [--fail-fast] [FILTERS] [OPTIONS]
 
 ```
       --absolute             Show absolute links (alias: --abs)
-  -a, --all                  Expand collections and list each item
+  -a, --all                  Expand matrices and list each item
       --allow-llm strings    List of URLs of remote modules allowed to access LLM APIs, or 'all' to allow every loaded module for the entire session
       --changed PATH         Only the checks affected by PATH, compared with the workspace without it; a directory means everything under it (repeat to name more)
       --fail-fast            Cancel remaining checks on first failure
@@ -562,7 +562,7 @@ dagger cloud checks rerun [--check NAME ...] [--failed | --all]
 
 ```
       --all                 Re-run every check, including ones that passed
-      --check stringArray   Re-run a specific check by name (repeatable; outermost checks only)
+      --check stringArray   Re-run a check by name or native CI trace ID (repeatable)
       --clean-slate         Re-run without reusing cache (experimental; requires an org feature)
       --commit string       Target a specific commit SHA instead of the current HEAD
       --dry-run             Show which checks would be re-run without triggering anything
@@ -1207,7 +1207,7 @@ dagger generate [FILTERS] [OPTIONS]
 
 ```
       --absolute        Show absolute links (alias: --abs)
-  -a, --all             Expand collections and list each item
+  -a, --all             Expand matrices and list each item
   -f, --format FORMAT   Output FORMAT: table, link, or cli (requires --list) (default "table")
   -l, --list            List available generators
       --module NAME     Select artifacts from module NAME
@@ -1389,7 +1389,7 @@ List artifacts or collection items
 
 ### Synopsis
 
-List artifacts by type or collection. Use -a to expand collections.
+List artifact matrices by result type. Use -a to list their items.
 
 ```
 dagger list [TYPE | COLLECTION]
@@ -1399,7 +1399,7 @@ dagger list [TYPE | COLLECTION]
 
 ```
       --absolute        Show absolute links (alias: --abs)
-  -a, --all             Expand collections and list each item
+  -a, --all             Expand matrices and list each item
   -f, --format FORMAT   Output FORMAT: table, link, or cli (default "table")
       --module NAME     Select artifacts from module NAME
   -t, --type TYPE       Select artifacts of this TYPE (repeat to select more)
@@ -2447,7 +2447,7 @@ dagger shell [FILTERS] [OPTIONS]
 
 ```
       --absolute             Show absolute links (alias: --abs)
-  -a, --all                  Expand collections and list each item
+  -a, --all                  Expand matrices and list each item
   -c, --command command      Run a shell command and return its exit code
       --copy [PATH=]SOURCE   Copy a directory into the container: [PATH=]SOURCE (repeatable)
   -f, --format FORMAT        Output FORMAT: table, link, or cli (requires --list) (default "table")
@@ -2489,7 +2489,7 @@ dagger start [FILTERS] [OPTIONS]
 
 ```
       --absolute        Show absolute links (alias: --abs)
-  -a, --all             Expand collections and list each item
+  -a, --all             Expand matrices and list each item
   -f, --format FORMAT   Output FORMAT: table, link, or cli (requires --list) (default "table")
   -l, --list            List available services
       --module NAME     Select artifacts from module NAME

@@ -380,6 +380,8 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
     otherKey: filterUri(uri: "dag://staff/worker?expertise=good/helper") { items { uri } }
     emptyChain: filterUri(uri: "dag://?expertise=staff/worker") { filterUri(uri: "dag://?expertise=staff/other") { uri items { uri } } }
     loaded: filterUri(uri: "dag://?expertise=good/helper") { items { uri } }
+    loadedMatrix: filterUri(uri: "dag://#Good.helper") { items { uri } }
+    missingMatrix: filterUri(uri: "dag://#Unknown.helper&module=staff") { items { uri } }
     missing: filterUri(uri: "dag://?expertise=gone/worker") { items { uri } asExpertise { __typename } }
     withoutModule: withoutUri(uri: "dag://staff/**") { items { uri } }
     withoutModuleKey: withoutUri(uri: "dag://?module=my-mod") { items { uri } }
@@ -401,6 +403,8 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
   "otherKey":{"items":[]},
   "emptyChain":{"filterUri":{"uri":"dag://{}","items":[]}},
   "loaded":{"items":[{"uri":"dag://#Good.helper"}]},
+  "loadedMatrix":{"items":[{"uri":"dag://#Good.helper"}]},
+  "missingMatrix":{"items":[{"uri":"dag://staff/load?type:Check=/staff/load"}]},
   "missing":{"items":[],"asExpertise":[]},
   "withoutModule":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"}]},
   "withoutModuleKey":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://staff/load?type:Check=/staff/load"}]},

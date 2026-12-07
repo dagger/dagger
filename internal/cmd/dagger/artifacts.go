@@ -593,51 +593,7 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 			}
 			items = response.Node.Items
 		}
-		names := artifactTypesByScheme(response.Node.Types)
-		for i := range items {
-			item := &items[i]
-			addr, err := dagaddress.Parse(item.URI)
-			if err != nil {
-				return nil, err
-			}
-			if len(addr.Types) == 1 {
-				item.ResultType = names[addr.Types[0]]
-				if item.ResultType == "" {
-					item.ResultType = addr.Types[0]
-				}
-			}
-			if addr.Matrix == "" {
-				item.CLIPath = item.URI
-				continue
-			}
-			addr.Types = nil
-			item.Matrix = addr
-			item.URI = addr.String()
-		}
-		for _, typ := range response.Node.Types {
-			scheme := cliName(typ.Name)
-			if names[scheme] != "" {
-				continue
-			}
-			// HTTPClient and HttpClient, for example, share a URI scheme.
-			typed := selection.FilterTypes([]string{typ.Name})
-			rows, err := readListedArtifacts(ctx, dag, typed, artifactListOptions{absolute: opts.absolute, linksOnly: true})
-			if err != nil {
-				return nil, err
-			}
-			exact := make(map[string]bool, len(rows))
-			for _, row := range rows {
-				if row.Matrix != nil {
-					exact[row.URI] = true
-				}
-			}
-			for i := range items {
-				if items[i].ResultType == scheme && exact[items[i].URI] {
-					items[i].ResultType = typ.Name
-				}
-			}
-		}
-		return items, nil
+		return resolveMatrixListItems(ctx, dag, selection, items, response.Node.Types, opts.absolute)
 	}
 	if opts.linksOnly && !opts.group {
 		return items, nil
@@ -656,13 +612,8 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 	}
 	response.Node.Items = nil
 	err = read(typeFields, fields)
-	var httpErr *graphql.HTTPError
-	if errors.As(err, &httpErr) && len(httpErr.Response.Errors) == 1 {
-		e := httpErr.Response.Errors[0]
-		if e != nil && len(e.Path) == 0 && e.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
-			strings.HasPrefix(e.Message, `Unknown argument "all" on field "Artifact.dimensionKeys"`) {
-			err = read(typeFields, strings.Replace(fields, "dimensionKeys(all: true)", "dimensionKeys", 1))
-		}
+	if artifactSchemaError(err, `Unknown argument "all" on field "Artifact.dimensionKeys"`) {
+		err = read(typeFields, strings.Replace(fields, "dimensionKeys(all: true)", "dimensionKeys", 1))
 	}
 	if err != nil {
 		return nil, err
@@ -700,6 +651,65 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 	}
 	return response.Node.Items, nil
+}
+
+func artifactSchemaError(err error, prefix string) bool {
+	var httpErr *graphql.HTTPError
+	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) != 1 {
+		return false
+	}
+	gqlErr := httpErr.Response.Errors[0]
+	return gqlErr != nil && len(gqlErr.Path) == 0 &&
+		gqlErr.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
+		strings.HasPrefix(gqlErr.Message, prefix)
+}
+
+func resolveMatrixListItems(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, items []listedArtifact, types []struct{ Name string }, absolute bool) ([]listedArtifact, error) {
+	names := artifactTypesByScheme(types)
+	for i := range items {
+		item := &items[i]
+		addr, err := dagaddress.Parse(item.URI)
+		if err != nil {
+			return nil, err
+		}
+		if len(addr.Types) == 1 {
+			item.ResultType = names[addr.Types[0]]
+			if item.ResultType == "" {
+				item.ResultType = addr.Types[0]
+			}
+		}
+		if addr.Matrix == "" {
+			item.CLIPath = item.URI
+			continue
+		}
+		addr.Types = nil
+		item.Matrix = addr
+		item.URI = addr.String()
+	}
+	for _, typ := range types {
+		scheme := cliName(typ.Name)
+		if names[scheme] != "" {
+			continue
+		}
+		// HTTPClient and HttpClient, for example, share a URI scheme.
+		typed := selection.FilterTypes([]string{typ.Name})
+		rows, err := readListedArtifacts(ctx, dag, typed, artifactListOptions{absolute: absolute, linksOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		exact := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			if row.Matrix != nil {
+				exact[row.URI] = true
+			}
+		}
+		for i := range items {
+			if items[i].ResultType == scheme && exact[items[i].URI] {
+				items[i].ResultType = typ.Name
+			}
+		}
+	}
+	return items, nil
 }
 
 func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, dimensions, selected artifact.Dimensions, all *core.Artifacts) error {

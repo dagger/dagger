@@ -290,18 +290,30 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	}
 	if addr.Matrix != "" {
 		addr.Absolute = false
-		for _, option := range append([]string{addr.String()}, replay...) {
-			quoted, err := shellarg.Quote(option)
-			if err != nil {
-				return "", err
-			}
-			args = append(args, quoted)
+		replay = append([]string{addr.String()}, replay...)
+	} else {
+		selectors, err := legacyArtifactCLISelectors(item, names, addr)
+		if err != nil {
+			return "", err
 		}
-		return strings.Join(args, " "), nil
+		args = append(args, selectors...)
 	}
+
+	for _, option := range replay {
+		quoted, err := shellarg.Quote(option)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, quoted)
+	}
+	return strings.Join(args, " "), nil
+}
+
+func legacyArtifactCLISelectors(item listedArtifact, names map[string]string, addr *dagaddress.Address) ([]string, error) {
+	var args []string
 	selector, err := artifactCLIPathArgument(item, addr)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if selector != "" {
 		args = append(args, selector)
@@ -328,7 +340,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			if key.Dimension == artifact.ModuleDimension && item.ModuleFlag != "" {
 				quoted, err := shellarg.Quote("--" + item.ModuleFlag)
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				args = append(args, quoted)
 				continue
@@ -346,7 +358,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			}
 			quoted, err := shellarg.Quote(value)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			args = append(args, "--"+name+"="+quoted)
 		}
@@ -354,21 +366,14 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			for _, id := range item.Presence {
 				name := item.PresenceNames[id]
 				if name == "" {
-					return "", fmt.Errorf("no collection flag for %q", id)
+					return nil, fmt.Errorf("no collection flag for %q", id)
 				}
 				args = append(args, "--"+name)
 			}
 		}
 	}
 
-	for _, option := range replay {
-		quoted, err := shellarg.Quote(option)
-		if err != nil {
-			return "", err
-		}
-		args = append(args, quoted)
-	}
-	return strings.Join(args, " "), nil
+	return args, nil
 }
 
 func artifactCLIWorkspaceArguments(addr *dagaddress.Address, options []string) ([]string, []string, error) {

@@ -2454,20 +2454,20 @@ roster=$(roster | with-worker --name chief --worker $chief)
 		const prompt = "find the chief's work"
 		model := conversation(prompt,
 			toolCall("find", "FindArtifacts", `{"type":"GitRef","view":"paths"}`),
-			toolCall("items", "FindArtifacts", `{"address":"roster/members/head"}`),
-			toolCall("show", "show", `{"from":"dag+git-ref://roster/members/head?RosterMembers=members.chief"}`),
+			toolCall("items", "FindArtifacts", `{"address":"dag://#RosterMember.head"}`),
+			toolCall("show", "show", `{"from":"dag://#RosterMember.head&roster-member=members.chief"}`),
 		)
 		transcript := run(ctx, t, chat(model, "$roster", prompt)+" | transcript")
 		// The path, with a placeholder for the member it needs, is marked as
 		// read from the bound roster...
 		require.Contains(t, transcript,
-			"dag+git-ref://roster/members/head?roster-member=<name> — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
+			"dag://#RosterMember.head&roster-member=<name> — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
 		// ...followed by the live members' keys, so the model needs no
 		// second call to learn them...
 		require.Contains(t, transcript, "roster-member=<name> — keys: members.chief, view.members.chief")
 		// ...and the items are its live members, fully keyed.
 		require.Contains(t, transcript,
-			"dag+git-ref://roster/members/head?RosterMembers=members.chief — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
+			"dag://#RosterMember.head&roster-member=members.chief — The agent's committed history: the HEAD of its workspace. [tool Roster, live]")
 		require.Contains(t, transcript, "commit "+chiefSHA)
 		require.Contains(t, transcript, "+from the chief")
 	})
@@ -2539,9 +2539,9 @@ func (LLMSuite) TestFindArtifacts(ctx context.Context, t *testctx.T) {
 		require.Contains(t, out, "Modules that failed to load")
 		// The checks: the loaded module's, and the load failure in place of
 		// the broken module's.
-		require.Regexp(t, `dag\+check://[^ ]* — A trivial check\.`, out)
-		require.Regexp(t, `dag\+check://[^ ]* — LOAD ERROR: `, out)
-		require.NotContains(t, out, "dag+service://good/web")
+		require.Contains(t, out, "dag://#Good.verify — A trivial check.")
+		require.Contains(t, out, "dag://bad/load?type:Check=/bad/load — LOAD ERROR: ")
+		require.NotContains(t, out, "dag://#Good.web")
 		require.Contains(t, out, "done")
 	})
 }
