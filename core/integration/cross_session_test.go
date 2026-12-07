@@ -95,8 +95,8 @@ type User {
 		}
 		out, err := base.With(daggerExec("check", "--progress=report")).CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Regexp(t, `one/run.*OK`, out)
-		require.Regexp(t, `two/run.*OK`, out)
+		require.Regexp(t, `dag\+check://\?module=one .*OK`, out)
+		require.Regexp(t, `dag\+check://\?module=two .*OK`, out)
 	})
 
 	t.Run("two modules under one name", func(ctx context.Context, t *testctx.T) {

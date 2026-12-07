@@ -205,23 +205,23 @@ func (ChecksSuite) TestChecksDirectSDK(ctx context.Context, t *testctx.T) {
 				With(daggerExec("--progress=report", "check", "passing-*")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Regexp(t, `passing-check.*OK`, out)
-			require.Regexp(t, `passing-container.*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=passingContainer .*OK`, out)
 			// run a specific failing check
 			out, err = modGen.
 				With(daggerExecFail("--progress=report", "check", "failing-*")).
 				CombinedOutput(ctx)
-			require.Regexp(t, "failing-check.*ERROR", out)
-			require.Regexp(t, "failing-container.*ERROR", out)
+			require.Regexp(t, `dag\+check://\?name=failingCheck .*ERROR`, out)
+			require.Regexp(t, `dag\+check://\?name=failingContainer .*ERROR`, out)
 			require.NoError(t, err)
 			// run all checks
 			out, err = modGen.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
-			require.Regexp(t, `passing-check.*OK`, out)
-			require.Regexp(t, `passing-container.*OK`, out)
-			require.Regexp(t, "failing-check.*ERROR", out)
-			require.Regexp(t, "failing-container.*ERROR", out)
+			require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=passingContainer .*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=failingCheck .*ERROR`, out)
+			require.Regexp(t, `dag\+check://\?name=failingContainer .*ERROR`, out)
 			require.NoError(t, err)
 		})
 	}
@@ -303,19 +303,19 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 				With(daggerExec("--progress=report", "check", "passing-check")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Regexp(t, `passing-check.*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
 			// run a specific failing check
 			out, err = modGen.
 				With(daggerExecFail("--progress=report", "check", "failing-check")).
 				CombinedOutput(ctx)
-			require.Regexp(t, "failing-check.*ERROR", out)
+			require.Regexp(t, `dag\+check://\?name=failingCheck .*ERROR`, out)
 			require.NoError(t, err)
 			// run all checks
 			out, err = modGen.
 				With(daggerExecFail("--progress=report", "check")).
 				CombinedOutput(ctx)
-			require.Regexp(t, `passing-check.*OK`, out)
-			require.Regexp(t, `failing-check.*ERROR`, out)
+			require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+			require.Regexp(t, `dag\+check://\?name=failingCheck .*ERROR`, out)
 			require.NoError(t, err)
 		})
 	}
@@ -368,7 +368,7 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		// The run report has to name the check as the list does.
-		require.Regexp(t, `empty-generate/stale.*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=emptyGenerate\.stale .*OK`, out)
 	})
 
 	t.Run("run non-empty generator fails", func(ctx context.Context, t *testctx.T) {
@@ -376,7 +376,7 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExecFail("--progress=report", "check", "non-empty-generate")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `non-empty-generate/stale.*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?name=nonEmptyGenerate\.stale .*ERROR`, out)
 		require.Contains(t, out, "generated files are not up to date")
 	})
 
@@ -385,14 +385,14 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExec("--progress=report", "check", "empty-generate/stale")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `empty-generate/stale.*OK`, out)
-		require.NotContains(t, out, "passing-check")
+		require.Regexp(t, `dag\+check://\?name=emptyGenerate\.stale .*OK`, out)
+		require.NotContains(t, out, "dag+check://?name=passingCheck")
 
 		out, err = modGen.
 			With(daggerExecFail("--progress=report", "check", "non-empty-generate/stale")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `non-empty-generate/stale.*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?name=nonEmptyGenerate\.stale .*ERROR`, out)
 	})
 
 	t.Run("the artifact API resolves the address it reports", func(ctx context.Context, t *testctx.T) {
@@ -426,9 +426,9 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExecFail("--progress=report", "check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `passing-check.*OK`, out)
-		require.Regexp(t, `empty-generate.*OK`, out)
-		require.Regexp(t, `non-empty-generate.*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=emptyGenerate\.stale .*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=nonEmptyGenerate\.stale .*ERROR`, out)
 	})
 
 	t.Run("run with generated=false skips generators", func(ctx context.Context, t *testctx.T) {
@@ -437,9 +437,9 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExec("--progress=report", "check", "--generated=false")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `passing-check.*OK`, out)
-		require.NotContains(t, out, "empty-generate")
-		require.NotContains(t, out, "non-empty-generate")
+		require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+		require.NotContains(t, out, "dag+check://?name=emptyGenerate.stale")
+		require.NotContains(t, out, "dag+check://?name=nonEmptyGenerate.stale")
 	})
 
 	t.Run("run with generated=true includes all checks", func(ctx context.Context, t *testctx.T) {
@@ -448,9 +448,9 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExecFail("--progress=report", "check", "--generated=true")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `empty-generate.*OK`, out)
-		require.Regexp(t, `non-empty-generate.*ERROR`, out)
-		require.Contains(t, out, "passing-check")
+		require.Regexp(t, `dag\+check://\?name=emptyGenerate\.stale .*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=nonEmptyGenerate\.stale .*ERROR`, out)
+		require.Contains(t, out, "dag+check://?name=passingCheck")
 	})
 
 	t.Run("generated requires a boolean", func(ctx context.Context, t *testctx.T) {
@@ -516,10 +516,10 @@ func (ChecksSuite) TestChecksSkipFlag(ctx context.Context, t *testctx.T) {
 			With(daggerExec("--progress=report", "check", "--skip", "failing-*")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `passing-check.*OK`, out)
-		require.Regexp(t, `passing-container.*OK`, out)
-		require.NotContains(t, out, "failing-check")
-		require.NotContains(t, out, "failing-container")
+		require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=passingContainer .*OK`, out)
+		require.NotContains(t, out, "dag+check://?name=failingCheck")
+		require.NotContains(t, out, "dag+check://?name=failingContainer")
 	})
 }
 
@@ -564,8 +564,8 @@ source = "hello-with-generate-checks"
 	t.Run("run passes by default despite stale generator", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("--progress=report", "check")).CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Regexp(t, `passing-check.*OK`, out)
-		require.NotContains(t, out, "non-empty-generate")
+		require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+		require.NotContains(t, out, "dag+check://?name=nonEmptyGenerate.stale")
 	})
 
 	t.Run("--generated=true flag overrides the config", func(ctx context.Context, t *testctx.T) {
@@ -1055,7 +1055,7 @@ main = true`, 1)
 			With(daggerNonNestedExec("--progress=report", "check", "alpha-sdk/generate")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Regexp(t, `alpha-sdk/generate/stale.*OK`, out)
+		require.Regexp(t, `dag\+check:// .*OK`, out)
 	})
 
 	t.Run("the listed name selects the derived check", func(ctx context.Context, t *testctx.T) {
@@ -1074,7 +1074,7 @@ main = true`, 1)
 			With(daggerNonNestedExec(args...)).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Regexp(t, `alpha-sdk/generate/stale.*OK`, out)
+		require.Regexp(t, `dag\+check://\?module=alpha-sdk .*OK`, out)
 
 		// Running it is what makes a stale scope fail under that name.
 		out, err = base.
@@ -1082,7 +1082,7 @@ main = true`, 1)
 			With(daggerNonNestedExecFail(args...)).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `alpha-sdk/generate/stale.*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?module=alpha-sdk .*ERROR`, out)
 	})
 
 	t.Run("skipping the listed name excludes the derived check", func(ctx context.Context, t *testctx.T) {
@@ -1090,7 +1090,7 @@ main = true`, 1)
 			With(daggerNonNestedExec("check", "-l", "-f=link", "--skip", "alpha-sdk/generate/stale")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.NotContains(t, out, "alpha-sdk/generate")
+		require.NotContains(t, out, "dag+check://")
 	})
 
 	t.Run("the derived check fails when the scope is stale", func(ctx context.Context, t *testctx.T) {
@@ -1099,7 +1099,7 @@ main = true`, 1)
 			With(daggerNonNestedExecFail("--progress=report", "check", "alpha-sdk/generate")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `alpha-sdk/generate/stale.*ERROR`, out)
+		require.Regexp(t, `dag\+check:// .*ERROR`, out)
 		require.Contains(t, out, "generated files are not up to date")
 	})
 
@@ -1133,8 +1133,8 @@ main = true`, 1)
 			With(daggerNonNestedExecFail("--progress=report", "check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `alpha-sdk/generate/stale.*ERROR`, out)
-		require.Regexp(t, `beta-sdk/generate/stale.*OK`, out)
+		require.Regexp(t, `dag\+check://\?module=alpha-sdk .*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?module=beta-sdk .*OK`, out)
 	})
 
 	t.Run("an independent SDK's check is unaffected", func(ctx context.Context, t *testctx.T) {
@@ -1143,7 +1143,7 @@ main = true`, 1)
 			With(daggerNonNestedExecFail("--progress=report", "check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `alpha-sdk/generate/stale.*ERROR`, out)
-		require.Regexp(t, `beta-sdk/generate/stale.*OK`, out)
+		require.Regexp(t, `dag\+check://\?module=alpha-sdk .*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?module=beta-sdk .*OK`, out)
 	})
 }
