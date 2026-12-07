@@ -1001,14 +1001,17 @@ type moduleNode struct {
 
 // moduleSourceNode is where a module is.
 type moduleSourceNode struct {
-	Kind            string
-	SourceSubpath   string
-	OriginalSubpath string
+	Kind              string
+	SourceRootSubpath string
+	SourceSubpath     string
+	OriginalSubpath   string
 }
 
 // sourceDirs lists the directories of the module and of those it depends on:
 // the directory its config is in, and the one its source is in, which can be
-// below it.
+// below it. A module read from a directory, as the sides of a change are, has
+// only the directory its config is in, and a source directory only when it has
+// an SDK: a module with an entrypoint has none.
 //
 // A module of the workspace has no Git source on the sides that are read: the
 // sides of a change that reads Git are copies of a tree with no URL, and so are
@@ -1019,7 +1022,7 @@ type moduleSourceNode struct {
 func (m moduleNode) sourceDirs() []string {
 	var dirs []string
 	if m.Source != nil && !strings.HasPrefix(m.Source.Kind, "GIT") {
-		for _, dir := range []string{m.Source.OriginalSubpath, m.Source.SourceSubpath} {
+		for _, dir := range []string{m.Source.SourceRootSubpath, m.Source.OriginalSubpath, m.Source.SourceSubpath} {
 			if dir != "" {
 				dirs = append(dirs, dir)
 			}
@@ -1039,10 +1042,10 @@ func moduleFacts(ctx context.Context, dag *dagger.Client, id string) (string, []
 	err := dag.Do(ctx, &dagger.Request{
 		Query: `query($id: ID!) { node(id: $id) { ... on Module {
   name
-  source { kind sourceSubpath originalSubpath }
-  dependencies { source { kind sourceSubpath originalSubpath }
-    dependencies { source { kind sourceSubpath originalSubpath }
-      dependencies { source { kind sourceSubpath originalSubpath } } } }
+  source { kind sourceRootSubpath sourceSubpath originalSubpath }
+  dependencies { source { kind sourceRootSubpath sourceSubpath originalSubpath }
+    dependencies { source { kind sourceRootSubpath sourceSubpath originalSubpath }
+      dependencies { source { kind sourceRootSubpath sourceSubpath originalSubpath } } } }
 } } }`,
 		Variables: map[string]any{"id": id},
 	}, &dagger.Response{Data: &response})

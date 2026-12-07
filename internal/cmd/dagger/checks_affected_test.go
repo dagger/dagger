@@ -53,23 +53,28 @@ func TestAffectedFlagsExcludeEachOther(t *testing.T) {
 }
 
 func TestModuleSourceDirs(t *testing.T) {
-	source := func(kind, original, subpath string) *moduleSourceNode {
-		return &moduleSourceNode{Kind: kind, OriginalSubpath: original, SourceSubpath: subpath}
+	// As the engine reads them: a module read from a directory has its root,
+	// and a source subpath when it has an SDK; a local one also has its
+	// original subpath.
+	dir := func(root, subpath string) *moduleSourceNode {
+		return &moduleSourceNode{Kind: "DIR_SOURCE", SourceRootSubpath: root, SourceSubpath: subpath}
 	}
 	app := moduleNode{
 		Name:   "app",
-		Source: source("DIR_SOURCE", "app", "app/src"),
+		Source: dir("app", "app/src"),
 		Dependencies: []moduleNode{
-			{Source: source("DIR_SOURCE", "libs/util", "libs/util")},
-			{Source: source("LOCAL_SOURCE", "", ""), Dependencies: []moduleNode{{Source: source("DIR_SOURCE", "libs/deep", "libs/deep/src")}}},
-			{Source: source("GIT_SOURCE", "sdk/go", "sdk/go"), Dependencies: []moduleNode{{Source: source("DIR_SOURCE", "libs/under-git", "libs/under-git")}}},
+			{Source: dir("libs/util", "libs/util")},
+			// A module with an entrypoint has no SDK, and so no source subpath.
+			{Source: dir("tools/entry", "")},
+			{Source: &moduleSourceNode{Kind: "LOCAL_SOURCE", SourceRootSubpath: "libs/local", OriginalSubpath: "libs/local", SourceSubpath: "libs/local"}, Dependencies: []moduleNode{{Source: dir("libs/deep", "libs/deep/src")}}},
+			{Source: &moduleSourceNode{Kind: "GIT_SOURCE", SourceRootSubpath: "sdk/go", SourceSubpath: "sdk/go"}, Dependencies: []moduleNode{{Source: dir("libs/under-git", "libs/under-git")}}},
 			{},
 		},
 	}
 	// The directory a module's config is in, which holds dagger.json, and the
 	// one its source is in, which can be below it. A module from another
 	// repository is not in the workspace, and neither are its directories.
-	require.Equal(t, []string{"app", "app/src", "libs/deep", "libs/deep/src", "libs/under-git", "libs/util"}, app.sourceDirs())
+	require.Equal(t, []string{"app", "app/src", "libs/deep", "libs/deep/src", "libs/local", "libs/under-git", "libs/util", "tools/entry"}, app.sourceDirs())
 }
 
 func TestWorkspacePath(t *testing.T) {

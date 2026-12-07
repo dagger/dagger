@@ -1087,3 +1087,59 @@ func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *tes
 	require.Contains(t, out, "since")
 	require.Contains(t, out, "changed")
 }
+
+// A module with an entrypoint has no SDK, so the engine gives a module read
+// from a directory, as the sides of a change are, no source subpath. The reason
+// still names the files of its code that changed.
+func (ChecksAffectedSuite) TestEntrypointModuleCode(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const entrypoint = `type Entrypoint implements ModuleEntrypoint {
+  pub types(workspace: Workspace!): [TypeDef!]! {
+    [
+      typeDef
+        .withObject("Tiny")
+        .withConstructor(function("", typeDef.withObject("Tiny")))
+        .withFunction(function("Verify", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true)).withCheck),
+    ]
+  }
+
+  pub call(
+    workspace: Workspace!,
+    receiverType: String!,
+    receiverValue: JSON,
+    fnName: String!,
+    fnArgs: JSON!,
+  ): JSON! {
+    if (fnName == "") {
+      ("{}" :: JSON!)
+    } else {
+      ("null" :: JSON!)
+    }
+  }
+}
+`
+	base := gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithNewFile("dagger.toml", "[modules.tiny]\nsource = \"./tiny\"\n").
+		WithNewFile("tiny/dagger-module.toml", "name = \"tiny\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n").
+		WithNewFile("tiny/entrypoint/main.dang", entrypoint).
+		WithExec([]string{"git", "branch", "-M", "main"}).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "base"})
+	edited := base.WithNewFile("tiny/entrypoint/main.dang", "# A comment.\n"+entrypoint)
+
+	t.Run("uncommitted", func(ctx context.Context, t *testctx.T) {
+		out, info := affectedList(ctx, t, edited, "--uncommitted")
+		require.Contains(t, out, "module `tiny` changed in `tiny/entrypoint/main.dang`")
+		require.Contains(t, info, "1 of 1 check is affected by 1 changed file")
+	})
+
+	t.Run("since", func(ctx context.Context, t *testctx.T) {
+		feature := edited.
+			WithExec([]string{"git", "checkout", "-b", "feature"}).
+			WithExec([]string{"git", "commit", "-am", "comment"})
+		out, _ := affectedList(ctx, t, feature, "--since=main")
+		require.Contains(t, out, "module `tiny` changed in `tiny/entrypoint/main.dang`")
+	})
+}
