@@ -361,8 +361,8 @@ func (PHPSuite) TestCheck(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Contains(t, out, "passing")
 		require.Contains(t, out, "failing")
-		require.Contains(t, out, "passing-container")
-		require.Contains(t, out, "failing-container")
+		require.Contains(t, out, "passingContainer")
+		require.Contains(t, out, "failingContainer")
 	})
 
 	t.Run("run passing checks", func(ctx context.Context, t *testctx.T) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"dagger.io/dagger"
@@ -239,18 +238,12 @@ type Case {
   verify: Void @check { null }
 }
 `)
-	for _, all := range []bool{false, true} {
-		args := []string{"check", "-l"}
-		key := "*"
-		if all {
-			args = append(args, "--all")
-			key = "unit"
-		}
-		out, err := base.With(daggerExec(args...)).Stdout(ctx)
+	for _, flag := range []string{"-l", "-la"} {
+		out, err := base.With(daggerExec("check", flag)).Stdout(ctx)
 		require.NoError(t, err)
 		require.Contains(t, out, "VIEW-CASE")
-		require.Regexp(t, `(?m)^before\.`+regexp.QuoteMeta(key)+`\s`, out)
-		require.Regexp(t, `(?m)^after\.`+regexp.QuoteMeta(key)+`\s`, out)
+		require.Regexp(t, `(?m)^before\.unit\s`, out)
+		require.Regexp(t, `(?m)^after\.unit\s`, out)
 	}
 }
 

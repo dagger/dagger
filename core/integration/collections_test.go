@@ -1375,8 +1375,8 @@ source = "dang"
 		args := []string{tc.command, "-l", "--playwright", "-f=link"}
 		out, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err, tc.command)
-		require.Contains(t, out, "://playwright/")
-		require.NotContains(t, out, "://format/")
+		require.Contains(t, out, "module=playwright")
+		require.NotContains(t, out, "module=format")
 		args[2] = "--module=playwright"
 		canonical, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err)
@@ -1392,13 +1392,13 @@ source = "dang"
 	} {
 		out, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://files/stale\ndag+check://format/files/stale\ndag+check://playwright/files/stale\n", out)
+		require.Equal(t, "dag+check://?module=format&name=files.stale\ndag+check://?module=go&name=files.stale\ndag+check://?module=playwright&name=files.stale\n", out)
 	}
 	_, err := base.With(daggerExec("check", "--check=test", "--check=stale")).Sync(ctx)
 	require.NoError(t, err)
 	out, err := base.With(daggerExec("check", "-l", "--check=test", "--check=missing", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://format/test\ndag+check://playwright/test\ndag+check://test\n", out)
+	require.Equal(t, "dag+check://?module=format&name=test\ndag+check://?module=go&name=test\ndag+check://?module=playwright&name=test\n", out)
 	for _, args := range [][]string{{"check", "-l"}, {"list", "checks"}} {
 		out, err := base.With(daggerExec(append(args, "--check=missing")...)).Stdout(ctx)
 		require.NoError(t, err)
@@ -1410,7 +1410,7 @@ source = "dang"
 	requireErrOut(t, err, "shell selection matched 2 targets")
 	out, err = base.With(daggerExec("check", "-l", "--go", "--check=test", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://test\n", out)
+	require.Equal(t, "dag+check://?module=go&name=test\n", out)
 	out, err = base.With(daggerExec("check", "-l", "--by-format", "--check=test", "-f=cli")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "dagger check --by-format --name=test\n", out)
@@ -1421,7 +1421,7 @@ source = "dang"
 	require.NoError(t, err)
 	out, err = base.With(daggerExec("check", "-l", "--go", "--playwright", "--generated=false", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://playwright/test\ndag+check://test\n", out)
+	require.Equal(t, "dag+check://?module=go&name=test\ndag+check://?module=playwright&name=test\n", out)
 	_, err = base.With(daggerExec("check", "--module=missing")).Stdout(ctx)
 	requireErrOut(t, err, "no checks selected")
 }

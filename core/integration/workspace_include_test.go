@@ -852,12 +852,12 @@ func (WorkspaceIncludeSuite) TestAConsumerSkipsTheChecksOfAnInheritedModule(ctx 
 			WithNewFile("/work/shared/example/main.dang", "type Example { pub verify: Void @check { null } }")
 	}
 
-	out, err := withModule("[[include]]\nsource = \"./common\"\n").WithExec([]string{"dagger", "check", "-l"}).Stdout(ctx)
+	out, err := withModule("[[include]]\nsource = \"./common\"\n").WithExec([]string{"dagger", "check", "-l", "-f=link"}).Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "verify")
+	require.Equal(t, "dag+check://\n", out)
 
 	skipping := withModule("[[include]]\nsource = \"./common\"\n\n[modules.example]\ncheck.skip = [\"*\"]\n")
-	out, err = skipping.WithExec([]string{"dagger", "check", "-l"}).Stdout(ctx)
+	out, err = skipping.WithExec([]string{"dagger", "check", "-l", "-f=link"}).Stdout(ctx)
 	require.NoError(t, err)
 	require.Empty(t, strings.TrimSpace(out), "every check of the module is skipped")
 

@@ -265,10 +265,10 @@ func (ElixirSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Contains(t, out, "passing-check")
-		require.Contains(t, out, "failing-check")
-		require.Contains(t, out, "passing-container")
-		require.Contains(t, out, "failing-container")
+		require.Contains(t, out, "passingCheck")
+		require.Contains(t, out, "failingCheck")
+		require.Contains(t, out, "passingContainer")
+		require.Contains(t, out, "failingContainer")
 	})
 
 	t.Run("run passing checks", func(ctx context.Context, t *testctx.T) {

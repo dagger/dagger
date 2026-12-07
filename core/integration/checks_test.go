@@ -296,8 +296,8 @@ func (ChecksSuite) TestChecksViaLegacyBlueprintConfig(ctx context.Context, t *te
 				With(daggerExec("check", "-l")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "passing-check")
-			require.Contains(t, out, "failing-check")
+			require.Contains(t, out, "passingCheck")
+			require.Contains(t, out, "failingCheck")
 			// run a specific passing check
 			out, err = modGen.
 				With(daggerExec("--progress=report", "check", "passing-check")).
@@ -332,9 +332,6 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExec("check", "-l")).
 			Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "passing-check")
-		require.Contains(t, out, "empty-generate")
-		require.Contains(t, out, "non-empty-generate")
 		require.Regexp(t, `passingCheck\s+A regular passing check`, out)
 		// Generator checks retain their stale field in the table.
 		require.Regexp(t, `emptyGenerate\.stale\s+staleness check:`, out)
@@ -348,10 +345,10 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		// Should only list regular checks, no Generators section
-		require.Contains(t, out, "passing-check")
+		require.Contains(t, out, "passingCheck")
 		require.NotContains(t, out, "Generators")
-		require.NotContains(t, out, "empty-generate")
-		require.NotContains(t, out, "non-empty-generate")
+		require.NotContains(t, out, "emptyGenerate.stale")
+		require.NotContains(t, out, "nonEmptyGenerate.stale")
 	})
 
 	t.Run("list with generated=true includes all checks", func(ctx context.Context, t *testctx.T) {
@@ -362,7 +359,7 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 		// Generated and regular checks are both included.
 		require.Regexp(t, `emptyGenerate\.stale\s+staleness check:`, out)
 		require.Regexp(t, `nonEmptyGenerate\.stale\s+staleness check:`, out)
-		require.Contains(t, out, "passing-check")
+		require.Contains(t, out, "passingCheck")
 	})
 
 	t.Run("run empty generator passes", func(ctx context.Context, t *testctx.T) {
@@ -419,8 +416,8 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			With(daggerExec("check", "-l", "empty-*")).
 			Stdout(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `staleness check:.*dag\+check://empty-generate/stale`, out)
-		require.NotContains(t, out, "passing-check")
+		require.Regexp(t, `staleness check:.*dag\+check://\?name=emptyGenerate\.stale`, out)
+		require.NotContains(t, out, "passingCheck")
 	})
 
 	t.Run("run all includes generators", func(ctx context.Context, t *testctx.T) {
