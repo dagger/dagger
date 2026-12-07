@@ -43,10 +43,45 @@ type LLMTokenMetrics struct {
 	// ByModel maps a model name to its accumulated token metrics.
 	ByModel map[string]*LLMModelMetrics
 	// gaugeValues stores the last value seen for each metric series. LLM token
-	// instruments are gauges that providers record with cumulative per-call
+	// instruments are gauges that providers record with cumulative per-request
 	// values while streaming; keeping deltas between last values prevents repeat
-	// metric exports from being counted as new spend.
-	gaugeValues map[string]int64
+	// metric exports from being counted as new spend. Each request is a series
+	// of its own (telemetryattrs.LLMRequestIDAttr), so the values are kept for
+	// the most recently updated series only; see llmGaugeValues.
+	gaugeValues llmGaugeValues
+}
+
+// llmGaugeSeriesLimit bounds how many series llmGaugeValues remembers per
+// generation. A request's series is exported only while the request streams
+// (every metric pipeline uses delta temporality), so only the series of the
+// requests in flight need remembering; the bound is far above any count of
+// concurrent requests.
+const llmGaugeSeriesLimit = 4096
+
+// llmGaugeValues remembers the last value of each recently updated gauge
+// series, in two generations: when the current one fills up, it becomes the
+// previous one and the oldest is forgotten. A series updated in either
+// generation moves to the current one, so only series left untouched for a
+// whole generation are forgotten, and memory stays bounded however long a
+// session runs and however many requests it makes.
+type llmGaugeValues struct {
+	current, previous map[string]int64
+}
+
+func (g *llmGaugeValues) swap(key string, value int64) (prev int64, seen bool) {
+	if prev, seen = g.current[key]; !seen {
+		if prev, seen = g.previous[key]; seen {
+			delete(g.previous, key)
+		}
+		if len(g.current) >= llmGaugeSeriesLimit {
+			g.previous, g.current = g.current, nil
+		}
+		if g.current == nil {
+			g.current = make(map[string]int64)
+		}
+	}
+	g.current[key] = value
+	return prev, seen
 }
 
 // Snapshot returns a copy of the per-model metrics safe to read from any
@@ -93,16 +128,11 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 	if m.ByModel == nil {
 		m.ByModel = make(map[string]*LLMModelMetrics)
 	}
-	if m.gaugeValues == nil {
-		m.gaugeValues = make(map[string]int64)
-	}
-
 	// The series is the metric and all the point's attributes, the request ID
 	// included: one request's cumulative values, however many exports carry
 	// them.
 	seriesKey := metricName + "|" + point.Attributes.Encoded(attribute.DefaultEncoder())
-	prev, seen := m.gaugeValues[seriesKey]
-	m.gaugeValues[seriesKey] = point.Value
+	prev, seen := m.gaugeValues.swap(seriesKey, point.Value)
 
 	delta := point.Value
 	if seen {
