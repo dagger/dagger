@@ -41,11 +41,9 @@ func (*MacContainer) Type() *ast.Type {
 }
 
 func (*MacContainer) TypeDescription() string {
-	return `An immutable workspace for native macOS commands. Changes return a new MacContainer.
+	return `An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs. Commands can access other guest files with their macOS user's permissions.
 
-The workspace tracks files for input, output, and caching. Commands can also access guest files permitted to their macOS user. Use this API for trusted builds. It does not isolate untrusted code.
-
-Service endpoints are reachable inside the guest. A binding selects which endpoint a command receives. The listener port is not an access control.`
+A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.`
 }
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
