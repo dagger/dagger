@@ -1,8 +1,8 @@
 """
-Test SDK downloads of the published Dagger CLI on macOS 15 for Apple silicon.
+Test client downloads of the published Dagger CLI on macOS 15 for Apple silicon.
 Each check opens an engine session through a bound Docker API service.
 """
-type MacSdkProvision {
+type MacClientProvision {
   """Docker API service on TCP port 2375. Defaults to a private Docker-in-Docker service."""
   pub engine: Service
 
@@ -17,42 +17,42 @@ type MacSdkProvision {
 
   let ws: Workspace!
 
-  """Test Go SDK provisioning."""
+  """Test Go client provisioning."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub go: Void @check {
     runSuite("go", "go", goTools)
   }
 
-  """Test Python SDK provisioning."""
+  """Test Python client provisioning."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub python: Void @check {
     runSuite("python", "python", pythonTools)
   }
 
-  """Test TypeScript SDK provisioning with Node."""
+  """Test TypeScript client provisioning with Node."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub node: Void @check {
     runSuite("node", "typescript", nodeTools)
   }
 
-  """Test TypeScript SDK provisioning with Bun."""
+  """Test TypeScript client provisioning with Bun."""
   @cache(policy: FunctionCachePolicy.NEVER)
   pub bun: Void @check {
     runSuite("bun", "typescript", bunTools)
   }
 
-  runSuite(suite: String!, sdk: String!, tools: Directory!): Void {
+  runSuite(suite: String!, client: String!, tools: Directory!): Void {
     let dockerEngine = engine ?? docker.engine(version: dockerVersion, persist: false)
     let imageTag = if (version == "head") { "main" } else { version }
     let image = if (engineImage == "") { "registry.dagger.io/engine:" + imageTag } else { engineImage }
     let releasePath = if (version.hasPrefix("v")) { "releases/" + version.trimPrefix("v") } else { "main/" + version }
     let artifacts = releaseBase.trimRight("/") + "/" + releasePath
-    let src = ws.directory("sdk/" + sdk,
+    let src = ws.directory("sdk/" + client,
       exclude: ["**/.venv", "**/node_modules", "**/dist", "**/__pycache__", "**/.pytest_cache"])
     let guest = Dagger.mac(arch: "arm64", macOSVersion: "15")
       .withServiceBinding("docker", dockerEngine)
-      .withDirectory(".sdk-tools", tools)
-      .withFile(".sdk-tools/bin/docker", dockerCLI)
+      .withDirectory(".client-tools", tools)
+      .withFile(".client-tools/bin/docker", dockerCLI)
       .withDirectory("src", src)
       .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_URL", artifacts + "/dagger_" + version + "_darwin_arm64.tar.gz")
       .withEnvVariable("_INTERNAL_DAGGER_TEST_CLI_CHECKSUMS_URL", artifacts + "/checksums.txt")

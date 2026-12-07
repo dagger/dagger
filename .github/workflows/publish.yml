@@ -179,8 +179,8 @@ jobs:
           done
           exit 1
 
-  test-provision-macos-arm64:
-    name: "Test SDK Provision / macos / arm64"
+  test-client-provision-macos-arm64:
+    name: "Test Client Provisioning / macOS / arm64"
     needs: publish
     if: |
       always() && !cancelled() &&
@@ -192,7 +192,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Test published CLI provisioning in a MacContainer
+      - name: Test client provisioning of the published CLI
         env:
           VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
           RELEASE_FQDN: ${{ vars.RELEASE_FQDN }}
@@ -200,10 +200,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dagger --env release module settings mac-sdk-provision version "$VERSION"
-          dagger --env release module settings mac-sdk-provision release-base "https://$RELEASE_FQDN/dagger"
-          dagger --env release module settings mac-sdk-provision engine-image "$ENGINE_IMAGE:$VERSION"
-          dagger --env release check mac-sdk-provision
+          dagger --env release module settings mac-client-provision version "$VERSION"
+          dagger --env release module settings mac-client-provision release-base "https://$RELEASE_FQDN/dagger"
+          dagger --env release module settings mac-client-provision engine-image "$ENGINE_IMAGE:$VERSION"
+          dagger --env release check mac-client-provision
 
   # TODO: daggerize provisioning tests
   test-provision-macos:

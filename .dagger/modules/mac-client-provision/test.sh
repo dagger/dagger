@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-tools="$PWD/.sdk-tools"
+tools="$PWD/.client-tools"
 export PATH="$tools/bin:$tools/go/bin:$tools/node/bin:$tools/yarn/bin:$PATH"
 export HOME="$PWD/home" TMPDIR="$PWD/tmp"
 mkdir -p "$HOME" "$TMPDIR"
@@ -25,8 +25,8 @@ case "${1:-}" in
     yarn "test:$1" -g 'Automatic Provisioned CLI Binary'
     ;;
   *)
-    printf 'Unknown SDK provisioning suite: %s\n' "${1:-}" >&2
+    printf 'Unknown client provisioning suite: %s\n' "${1:-}" >&2
     exit 2
     ;;
 esac >&2
-printf '%s SDK provisioning passed on %s\n' "$1" "$(uname -m)"
+printf '%s client provisioning passed on %s\n' "$1" "$(uname -m)"

@@ -1,4 +1,4 @@
-name = "mac-sdk-provision"
+name = "mac-client-provision"
 engineVersion = "v1.0.0-beta.32"
 
 [runtime]
