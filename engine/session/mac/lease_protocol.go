@@ -10,6 +10,8 @@ const (
 	// and workspace for each public container command. The engine sends the
 	// workspace root and the provider acknowledges it with "1".
 	SharedContainerHeader = "dagger-mac-shared-container"
+	// NestedMacAncestorHeader marks an action started through a running Mac action's nested client.
+	NestedMacAncestorHeader = "dagger-mac-nested-ancestor"
 	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
 	CaptureMachineHeader = "dagger-mac-capture-machine"
 	// RootLeaseHeader confirms that the allocated guest allows noninteractive sudo.

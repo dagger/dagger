@@ -16,11 +16,12 @@ import (
 // macProvisioningRoute is a sealed link to the client that started the
 // nested execution. Cross-session links also end with the exec endpoint.
 type macProvisioningRoute struct {
-	parent    *clientRecord
-	done      <-chan struct{}
-	authority string
-	used      *atomic.Bool
-	disabled  bool
+	parent         *clientRecord
+	done           <-chan struct{}
+	authority      string
+	used           *atomic.Bool
+	disabled       bool
+	nativeAncestor bool
 }
 
 func (srv *Server) newMacProvisioningRoute(ctx context.Context) (*macProvisioningRoute, error) {
@@ -32,6 +33,7 @@ func (srv *Server) newMacProvisioningRoute(ctx context.Context) (*macProvisionin
 		parent:    parent.clientRecord,
 		authority: parent.cacheMacProvisioningAuthority(),
 		used:      engine.NestedMacUse(ctx), disabled: engine.InheritedMacProvisioningDisabled(ctx),
+		nativeAncestor: engine.HasNativeMacAncestor(ctx) || parent.macProvisioningParent != nil && parent.macProvisioningParent.nativeAncestor,
 	}
 	if route.disabled {
 		route.authority = ""
@@ -95,9 +97,10 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 	if inert {
 		return nil, status.Error(codes.PermissionDenied, "SDK client access to host session attachables is denied")
 	}
-	inherited := source.macProvisioningParent != nil
+	route := source.macProvisioningParent
+	inherited := route != nil
 	if inherited {
-		source, err = source.macProvisioningParent.providerSource()
+		source, err = route.providerSource()
 		if err != nil {
 			return nil, err
 		}
@@ -120,5 +123,5 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 	if conn == nil {
 		return nil, fmt.Errorf("Mac provisioning client %q has no attachable connection", source.clientID)
 	}
-	return mac.NewTracingMachinesClient(conn), nil
+	return mac.NewTracingMachinesClient(conn, inherited && route.nativeAncestor), nil
 }

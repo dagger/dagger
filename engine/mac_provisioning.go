@@ -5,6 +5,18 @@ import (
 	"sync/atomic"
 )
 
+type nativeMacAncestorKey struct{}
+
+// WithNativeMacAncestor marks transport registration for a nested Mac client.
+func WithNativeMacAncestor(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nativeMacAncestorKey{}, true)
+}
+
+func HasNativeMacAncestor(ctx context.Context) bool {
+	native, _ := ctx.Value(nativeMacAncestorKey{}).(bool)
+	return native
+}
+
 type nestedMacUseKey struct{}
 
 // WithNestedMacUse tracks attempts to use the Mac provider through this exec.

@@ -31,7 +31,7 @@ func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientM
 		_ = listener.Close()
 		return nil, nil, fmt.Errorf("expect native nested client attachables: %w", err)
 	}
-	registrationCtx, cancelRegistration := context.WithCancel(ctx)
+	registrationCtx, cancelRegistration := context.WithCancel(engine.WithNativeMacAncestor(ctx))
 	// Requests must acquire their own scope in ServeHTTPToNestedClient. Only
 	// transport registration may use the enclosing caller's held scope.
 	serveCtx, cancelHTTP := context.WithCancel(context.Background())

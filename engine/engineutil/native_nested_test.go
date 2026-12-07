@@ -24,10 +24,13 @@ type nativeNestedTestHandler struct {
 
 type nativeNestedRegistration struct {
 	client, parent, bootstrap, session string
+	macAncestor                        bool
 }
 
 func (h *nativeNestedTestHandler) RegisterNestedClientTransportForExec(ctx context.Context, md *engine.ClientMetadata, parent, attachables string, helper bool) (*engine.NestedClientTransport, error) {
-	h.registrations <- nativeNestedRegistration{client: md.ClientID, parent: parent, bootstrap: attachables, session: md.SessionID}
+	h.registrations <- nativeNestedRegistration{
+		client: md.ClientID, parent: parent, bootstrap: attachables, session: md.SessionID, macAncestor: engine.HasNativeMacAncestor(ctx),
+	}
 	return h.nestedTransportSessionHandler.RegisterNestedClientTransportForExec(ctx, md, parent, attachables, helper)
 }
 
@@ -99,8 +102,8 @@ func TestNativeNestedAPIRequiresLeaseToken(t *testing.T) {
 	require.EqualValues(t, 4, observed.Load())
 	require.EqualValues(t, 2, handler.registered.Load())
 	require.True(t, handler.fromExecHelper.Load())
-	require.Equal(t, nativeNestedRegistration{client: "mac-helper", parent: "parent", bootstrap: "mac-helper", session: "session"}, <-handler.registrations)
-	require.Equal(t, nativeNestedRegistration{client: "guest-cli", parent: "parent", bootstrap: "mac-helper", session: "session"}, <-handler.registrations)
+	require.Equal(t, nativeNestedRegistration{client: "mac-helper", parent: "parent", bootstrap: "mac-helper", session: "session", macAncestor: true}, <-handler.registrations)
+	require.Equal(t, nativeNestedRegistration{client: "guest-cli", parent: "parent", bootstrap: "mac-helper", session: "session", macAncestor: true}, <-handler.registrations)
 	for range 5 {
 		require.False(t, <-handler.serveScopes)
 	}

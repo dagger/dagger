@@ -178,7 +178,7 @@ func macCacheTestContext(t *testing.T, provider mac.MachinesServer) (context.Con
 				if !caller.Supports(method) {
 					return nil, status.Error(codes.Unimplemented, "unsupported Mac provisioning method")
 				}
-				return mac.NewTracingMachinesClient(caller.Conn()), nil
+				return mac.NewTracingMachinesClient(caller.Conn(), false), nil
 			},
 		}},
 	})

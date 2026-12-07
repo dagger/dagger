@@ -64,7 +64,6 @@ func TestLiveSharedMacContainer(t *testing.T) {
 						stdout
 						withExec(
 							args: ["/bin/sh", "-c", "cat \"$(cat artifact-path)\""]
-
 							noCache: true
 							timeoutSeconds: 90
 						) { stdout }

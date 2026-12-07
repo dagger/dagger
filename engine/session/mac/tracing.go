@@ -17,12 +17,16 @@ const instrumentationLibrary = "dagger.io/engine.session.mac"
 type tracingMachinesClient struct {
 	MachinesClient
 	InteractiveClient
+	nestedMacAncestor bool
 }
 
 // NewTracingMachinesClient carries the Engine operation's trace to the client
 // attachable. Session attachables do not have a gRPC tracing interceptor.
-func NewTracingMachinesClient(conn *grpc.ClientConn) Client {
-	return tracingMachinesClient{MachinesClient: NewMachinesClient(conn), InteractiveClient: NewInteractiveClient(conn)}
+func NewTracingMachinesClient(conn *grpc.ClientConn, nestedMacAncestor bool) Client {
+	return tracingMachinesClient{
+		MachinesClient: NewMachinesClient(conn), InteractiveClient: NewInteractiveClient(conn),
+		nestedMacAncestor: nestedMacAncestor,
+	}
 }
 
 func (c tracingMachinesClient) Resolve(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error) {
@@ -46,6 +50,9 @@ func (c tracingMachinesClient) StageFile(ctx context.Context, opts ...grpc.CallO
 }
 
 func (c tracingMachinesClient) Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error) {
+	if c.nestedMacAncestor {
+		ctx = metadata.AppendToOutgoingContext(ctx, NestedMacAncestorHeader, "1")
+	}
 	return c.MachinesClient.Lease(injectTrace(ctx), opts...)
 }
 
