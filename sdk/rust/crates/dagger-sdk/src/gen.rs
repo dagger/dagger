@@ -12225,6 +12225,12 @@ pub struct HostServiceOpts<'a> {
     #[builder(setter(into, strip_option), default)]
     pub host: Option<&'a str>,
 }
+#[derive(Builder, Debug, PartialEq)]
+pub struct HostStopMachineOpts {
+    /// Permit stopping a machine with active operations.
+    #[builder(setter(into, strip_option), default)]
+    pub force: Option<bool>,
+}
 impl IntoID<Id> for Host {
     fn into_id(
         self,
@@ -12479,8 +12485,285 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// List machine reservations on the current client's host and report any inventory warnings.
+    pub fn machine_inventory(&self) -> HostMachineInventory {
+        let query = self.selection.select("machineInventory");
+        HostMachineInventory {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Inspect a machine reservation on the current client's host.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Exact name as reported by the machine inventory.
+    pub fn machine(&self, name: impl Into<String>) -> HostMachine {
+        let mut query = self.selection.select("machine");
+        query = query.arg("name", name.into());
+        HostMachine {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Read machine capacity from the current client's host.
+    pub fn machine_capacity(&self) -> HostMachineCapacity {
+        let query = self.selection.select("machineCapacity");
+        HostMachineCapacity {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Stop a machine reservation on the current client's host.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Exact name as reported by the machine inventory.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn stop_machine(&self, name: impl Into<String>) -> Result<Void, DaggerError> {
+        let mut query = self.selection.select("stopMachine");
+        query = query.arg("name", name.into());
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Stop a machine reservation on the current client's host.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Exact name as reported by the machine inventory.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn stop_machine_opts(
+        &self,
+        name: impl Into<String>,
+        opts: HostStopMachineOpts,
+    ) -> Result<Void, DaggerError> {
+        let mut query = self.selection.select("stopMachine");
+        query = query.arg("name", name.into());
+        if let Some(force) = opts.force {
+            query = query.arg("force", force);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
 }
 impl Node for Host {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct HostMachine {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for HostMachine {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for HostMachine {
+    fn graphql_type() -> &'static str {
+        "HostMachine"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl HostMachine {
+    /// A unique identifier for this HostMachine.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Host that supplies this machine.
+    pub async fn host(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("host");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Machine provider.
+    pub async fn provider(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("provider");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Machine name on the provider.
+    pub async fn name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("name");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Reservation mode.
+    pub async fn mode(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("mode");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// State of the reservation record.
+    pub async fn state(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("state");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Number of active operations, if known.
+    pub async fn active_operations(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("activeOperations");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Idle grace deadline in RFC 3339 format, if known.
+    pub async fn idle_until(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("idleUntil");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Trace IDs of the recorded operations.
+    pub async fn trace_i_ds(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("traceIDs");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for HostMachine {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct HostMachineCapacity {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for HostMachineCapacity {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for HostMachineCapacity {
+    fn graphql_type() -> &'static str {
+        "HostMachineCapacity"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl HostMachineCapacity {
+    /// A unique identifier for this HostMachineCapacity.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Host that supplies these machines.
+    pub async fn host(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("host");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Configured limit on running machines, if known.
+    pub async fn limit(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("limit");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Observed number of running machines, if known. More machines can be running.
+    pub async fn observed_running(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("observedRunning");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Number of requests waiting for capacity, if known.
+    pub async fn waiting(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("waiting");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Problems that limited this snapshot.
+    pub async fn warnings(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("warnings");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for HostMachineCapacity {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct HostMachineInventory {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for HostMachineInventory {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for HostMachineInventory {
+    fn graphql_type() -> &'static str {
+        "HostMachineInventory"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl HostMachineInventory {
+    /// A unique identifier for this HostMachineInventory.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Machine reservations in this snapshot.
+    pub async fn machines(&self) -> Result<Vec<HostMachine>, DaggerError> {
+        let query = self.selection.select("machines");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| HostMachine {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("HostMachine"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// Problems that limited this snapshot.
+    pub async fn warnings(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("warnings");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for HostMachineInventory {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();

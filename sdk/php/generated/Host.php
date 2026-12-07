@@ -123,4 +123,45 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
         $innerQueryBuilder->setArgument('name', $name);
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
+
+    /**
+     * List machine reservations on the current client's host and report any inventory warnings.
+     */
+    public function machineInventory(): HostMachineInventory
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machineInventory');
+        return new \Dagger\HostMachineInventory($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Inspect a machine reservation on the current client's host.
+     */
+    public function machine(string $name): HostMachine
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machine');
+        $innerQueryBuilder->setArgument('name', $name);
+        return new \Dagger\HostMachine($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Read machine capacity from the current client's host.
+     */
+    public function machineCapacity(): HostMachineCapacity
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('machineCapacity');
+        return new \Dagger\HostMachineCapacity($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Stop a machine reservation on the current client's host.
+     */
+    public function stopMachine(string $name, ?bool $force = false): void
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('stopMachine');
+        $leafQueryBuilder->setArgument('name', $name);
+        if (null !== $force) {
+        $leafQueryBuilder->setArgument('force', $force);
+        }
+        $this->queryLeaf($leafQueryBuilder, 'stopMachine');
+    }
 }

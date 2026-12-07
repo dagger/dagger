@@ -4895,6 +4895,94 @@ type Host implements Node {
     """Name of the image to access."""
     name: String!
   ): Container!
+
+  """
+  List machine reservations on the current client's host and report any inventory warnings.
+  """
+  machineInventory: HostMachineInventory! @reevaluate
+
+  """Inspect a machine reservation on the current client's host."""
+  machine(
+    """Exact name as reported by the machine inventory."""
+    name: String!
+  ): HostMachine! @reevaluate
+
+  """Read machine capacity from the current client's host."""
+  machineCapacity: HostMachineCapacity! @reevaluate
+
+  """Stop a machine reservation on the current client's host."""
+  stopMachine(
+    """Exact name as reported by the machine inventory."""
+    name: String!
+
+    """Permit stopping a machine with active operations."""
+    force: Boolean = false
+  ): Void @reevaluate
+}
+
+"""A machine reservation on the current client's host."""
+type HostMachine implements Node {
+  """A unique identifier for this HostMachine."""
+  id: ID!
+
+  """Host that supplies this machine."""
+  host: String!
+
+  """Machine provider."""
+  provider: String!
+
+  """Machine name on the provider."""
+  name: String!
+
+  """Reservation mode."""
+  mode: String!
+
+  """State of the reservation record."""
+  state: String!
+
+  """Number of active operations, if known."""
+  activeOperations: Int
+
+  """Idle grace deadline in RFC 3339 format, if known."""
+  idleUntil: String
+
+  """Trace IDs of the recorded operations."""
+  traceIDs: [String!]!
+}
+
+"""A snapshot of machine capacity on the current client's host."""
+type HostMachineCapacity implements Node {
+  """A unique identifier for this HostMachineCapacity."""
+  id: ID!
+
+  """Host that supplies these machines."""
+  host: String!
+
+  """Configured limit on running machines, if known."""
+  limit: Int
+
+  """
+  Observed number of running machines, if known. More machines can be running.
+  """
+  observedRunning: Int
+
+  """Number of requests waiting for capacity, if known."""
+  waiting: Int
+
+  """Problems that limited this snapshot."""
+  warnings: [String!]!
+}
+
+"""A snapshot of machine reservations on the current client's host."""
+type HostMachineInventory implements Node {
+  """A unique identifier for this HostMachineInventory."""
+  id: ID!
+
+  """Machine reservations in this snapshot."""
+  machines: [HostMachine!]!
+
+  """Problems that limited this snapshot."""
+  warnings: [String!]!
 }
 
 """A name parsed into words, which can be formatted in any casing."""

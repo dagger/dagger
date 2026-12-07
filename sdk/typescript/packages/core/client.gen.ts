@@ -2736,6 +2736,13 @@ export type HostServiceOpts = {
   host?: string
 }
 
+export type HostStopMachineOpts = {
+  /**
+   * Permit stopping a machine with active operations.
+   */
+  force?: boolean
+}
+
 export type HostTunnelOpts = {
   /**
    * Map each service port to the same port on the host, as if the service were running natively.
@@ -14664,6 +14671,7 @@ export class HealthcheckConfig extends BaseClient {
 export class Host extends BaseClient {
   private readonly _id?: ID | undefined = undefined
   private readonly _findUp?: string | undefined = undefined
+  private readonly _stopMachine?: Void | undefined = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
@@ -14672,11 +14680,13 @@ export class Host extends BaseClient {
     ctx?: Context,
      _id?: ID,
      _findUp?: string,
+     _stopMachine?: Void,
    ) {
      super(ctx)
 
      this._id = _id
      this._findUp = _findUp
+     this._stopMachine = _stopMachine
    }
 
   /**
@@ -14763,6 +14773,41 @@ export class Host extends BaseClient {
   }
 
   /**
+   * Inspect a machine reservation on the current client's host.
+   * @param name Exact name as reported by the machine inventory.
+   */
+  machine = (name: string): HostMachine => {
+
+    const ctx = this._ctx.select(
+      "machine",
+      { name },
+    )
+    return new HostMachine(ctx)
+  }
+
+  /**
+   * Read machine capacity from the current client's host.
+   */
+  machineCapacity = (): HostMachineCapacity => {
+
+    const ctx = this._ctx.select(
+      "machineCapacity",
+    )
+    return new HostMachineCapacity(ctx)
+  }
+
+  /**
+   * List machine reservations on the current client's host and report any inventory warnings.
+   */
+  machineInventory = (): HostMachineInventory => {
+
+    const ctx = this._ctx.select(
+      "machineInventory",
+    )
+    return new HostMachineInventory(ctx)
+  }
+
+  /**
    * Creates a service that forwards traffic to a specified address via the host.
    * @param ports Ports to expose via the service, forwarding through the host network.
    * 
@@ -14778,6 +14823,27 @@ export class Host extends BaseClient {
       { ports, ...opts },
     )
     return new Service(ctx)
+  }
+
+  /**
+   * Stop a machine reservation on the current client's host.
+   * @param name Exact name as reported by the machine inventory.
+   * @param opts.force Permit stopping a machine with active operations.
+   */
+  stopMachine = async (name: string,
+    opts?: HostStopMachineOpts): Promise<void> => {
+    if (this._stopMachine) {
+      return
+    }
+
+    const ctx = this._ctx.select(
+      "stopMachine",
+      { name, ...opts},
+    )
+
+    await ctx.execute()
+
+
   }
 
   /**
@@ -14814,6 +14880,408 @@ export class Host extends BaseClient {
       { path },
     )
     return new Socket(ctx)
+  }
+}
+
+/**
+ * A machine reservation on the current client's host.
+ */
+export class HostMachine extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _activeOperations?: number | undefined = undefined
+  private readonly _host?: string | undefined = undefined
+  private readonly _idleUntil?: string | undefined = undefined
+  private readonly _mode?: string | undefined = undefined
+  private readonly _name?: string | undefined = undefined
+  private readonly _provider?: string | undefined = undefined
+  private readonly _state?: string | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _activeOperations?: number,
+     _host?: string,
+     _idleUntil?: string,
+     _mode?: string,
+     _name?: string,
+     _provider?: string,
+     _state?: string,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._activeOperations = _activeOperations
+     this._host = _host
+     this._idleUntil = _idleUntil
+     this._mode = _mode
+     this._name = _name
+     this._provider = _provider
+     this._state = _state
+   }
+
+  /**
+   * A unique identifier for this HostMachine.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Number of active operations, if known.
+   */
+  activeOperations = async (): Promise<number> => {
+    if (this._activeOperations) {
+      return this._activeOperations
+    }
+
+    const ctx = this._ctx.select(
+      "activeOperations",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Host that supplies this machine.
+   */
+  host = async (): Promise<string> => {
+    if (this._host) {
+      return this._host
+    }
+
+    const ctx = this._ctx.select(
+      "host",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Idle grace deadline in RFC 3339 format, if known.
+   */
+  idleUntil = async (): Promise<string> => {
+    if (this._idleUntil) {
+      return this._idleUntil
+    }
+
+    const ctx = this._ctx.select(
+      "idleUntil",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Reservation mode.
+   */
+  mode = async (): Promise<string> => {
+    if (this._mode) {
+      return this._mode
+    }
+
+    const ctx = this._ctx.select(
+      "mode",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Machine name on the provider.
+   */
+  name = async (): Promise<string> => {
+    if (this._name) {
+      return this._name
+    }
+
+    const ctx = this._ctx.select(
+      "name",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Machine provider.
+   */
+  provider = async (): Promise<string> => {
+    if (this._provider) {
+      return this._provider
+    }
+
+    const ctx = this._ctx.select(
+      "provider",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * State of the reservation record.
+   */
+  state = async (): Promise<string> => {
+    if (this._state) {
+      return this._state
+    }
+
+    const ctx = this._ctx.select(
+      "state",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Trace IDs of the recorded operations.
+   */
+  traceIDs = async (): Promise<string[]> => {
+    const ctx = this._ctx.select(
+      "traceIDs",
+    )
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+
+    return response
+  }
+}
+
+/**
+ * A snapshot of machine capacity on the current client's host.
+ */
+export class HostMachineCapacity extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+  private readonly _host?: string | undefined = undefined
+  private readonly _limit?: number | undefined = undefined
+  private readonly _observedRunning?: number | undefined = undefined
+  private readonly _waiting?: number | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+     _host?: string,
+     _limit?: number,
+     _observedRunning?: number,
+     _waiting?: number,
+   ) {
+     super(ctx)
+
+     this._id = _id
+     this._host = _host
+     this._limit = _limit
+     this._observedRunning = _observedRunning
+     this._waiting = _waiting
+   }
+
+  /**
+   * A unique identifier for this HostMachineCapacity.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Host that supplies these machines.
+   */
+  host = async (): Promise<string> => {
+    if (this._host) {
+      return this._host
+    }
+
+    const ctx = this._ctx.select(
+      "host",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Configured limit on running machines, if known.
+   */
+  limit = async (): Promise<number> => {
+    if (this._limit) {
+      return this._limit
+    }
+
+    const ctx = this._ctx.select(
+      "limit",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Observed number of running machines, if known. More machines can be running.
+   */
+  observedRunning = async (): Promise<number> => {
+    if (this._observedRunning) {
+      return this._observedRunning
+    }
+
+    const ctx = this._ctx.select(
+      "observedRunning",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Number of requests waiting for capacity, if known.
+   */
+  waiting = async (): Promise<number> => {
+    if (this._waiting) {
+      return this._waiting
+    }
+
+    const ctx = this._ctx.select(
+      "waiting",
+    )
+
+    const response: Awaited<number> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Problems that limited this snapshot.
+   */
+  warnings = async (): Promise<string[]> => {
+    const ctx = this._ctx.select(
+      "warnings",
+    )
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+
+    return response
+  }
+}
+
+/**
+ * A snapshot of machine reservations on the current client's host.
+ */
+export class HostMachineInventory extends BaseClient {
+  private readonly _id?: ID | undefined = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+   constructor(
+    ctx?: Context,
+     _id?: ID,
+   ) {
+     super(ctx)
+
+     this._id = _id
+   }
+
+  /**
+   * A unique identifier for this HostMachineInventory.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select(
+      "id",
+    )
+
+    const response: Awaited<ID> = await ctx.execute()
+
+
+    return response
+  }
+
+  /**
+   * Machine reservations in this snapshot.
+   */
+  machines = async (): Promise<HostMachine[]> => {
+    type machines = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select(
+      "machines",
+    ).select("id")
+
+    const response: Awaited<machines[]> = await ctx.execute()
+
+
+    return response.map((r) => new HostMachine(ctx.copy().selectNode(r.id, "HostMachine")))
+  }
+
+  /**
+   * Problems that limited this snapshot.
+   */
+  warnings = async (): Promise<string[]> => {
+    const ctx = this._ctx.select(
+      "warnings",
+    )
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+
+    return response
   }
 }
 

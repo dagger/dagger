@@ -13286,8 +13286,9 @@ type Host struct {
 	// field again.
 	refetchID bool
 
-	findUp *string
-	id     *ID
+	findUp      *string
+	id          *ID
+	stopMachine *Void
 }
 
 func (r *Host) WithGraphQLQuery(q *querybuilder.Selection) *Host {
@@ -13455,6 +13456,37 @@ func (r *Host) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// Inspect a machine reservation on the current client's host.
+func (r *Host) Machine(name string) *HostMachine {
+	q := r.query.Select("machine")
+	q = q.Arg("name", name)
+
+	return &HostMachine{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// Read machine capacity from the current client's host.
+func (r *Host) MachineCapacity() *HostMachineCapacity {
+	q := r.query.Select("machineCapacity")
+
+	return &HostMachineCapacity{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// List machine reservations on the current client's host and report any inventory warnings.
+func (r *Host) MachineInventory() *HostMachineInventory {
+	q := r.query.Select("machineInventory")
+
+	return &HostMachineInventory{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // HostServiceOpts contains options for Host.Service
 type HostServiceOpts struct {
 	// Upstream host to forward traffic to.
@@ -13478,6 +13510,29 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 		query:     q,
 		refetchID: r.refetchID,
 	}
+}
+
+// HostStopMachineOpts contains options for Host.StopMachine
+type HostStopMachineOpts struct {
+	// Permit stopping a machine with active operations.
+	Force bool
+}
+
+// Stop a machine reservation on the current client's host.
+func (r *Host) StopMachine(ctx context.Context, name string, opts ...HostStopMachineOpts) error {
+	if r.stopMachine != nil {
+		return nil
+	}
+	q := r.query.Select("stopMachine")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `force` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Force) {
+			q = q.Arg("force", opts[i].Force)
+		}
+	}
+	q = q.Arg("name", name)
+
+	return q.Execute(ctx)
 }
 
 // HostTunnelOpts contains options for Host.Tunnel
@@ -13532,6 +13587,466 @@ func (r *Host) UnixSocket(path string) *Socket {
 // AsNode returns this Host as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Host) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A machine reservation on the current client's host.
+type HostMachine struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	activeOperations *int
+	host             *string
+	id               *ID
+	idleUntil        *string
+	mode             *string
+	name             *string
+	provider         *string
+	state            *string
+}
+
+func (r *HostMachine) WithGraphQLQuery(q *querybuilder.Selection) *HostMachine {
+	return &HostMachine{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachine that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachine) withLoadedID(q *querybuilder.Selection, id ID) *HostMachine {
+	return &HostMachine{query: q, id: &id}
+}
+
+// Number of active operations, if known.
+func (r *HostMachine) ActiveOperations(ctx context.Context) (int, error) {
+	if r.activeOperations != nil {
+		return *r.activeOperations, nil
+	}
+	q := r.query.Select("activeOperations")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Host that supplies this machine.
+func (r *HostMachine) Host(ctx context.Context) (string, error) {
+	if r.host != nil {
+		return *r.host, nil
+	}
+	q := r.query.Select("host")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this HostMachine.
+func (r *HostMachine) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachine) XXX_GraphQLType() string {
+	return "HostMachine"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachine) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachine) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachine) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Idle grace deadline in RFC 3339 format, if known.
+func (r *HostMachine) IdleUntil(ctx context.Context) (string, error) {
+	if r.idleUntil != nil {
+		return *r.idleUntil, nil
+	}
+	q := r.query.Select("idleUntil")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Reservation mode.
+func (r *HostMachine) Mode(ctx context.Context) (string, error) {
+	if r.mode != nil {
+		return *r.mode, nil
+	}
+	q := r.query.Select("mode")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Machine name on the provider.
+func (r *HostMachine) Name(ctx context.Context) (string, error) {
+	if r.name != nil {
+		return *r.name, nil
+	}
+	q := r.query.Select("name")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Machine provider.
+func (r *HostMachine) Provider(ctx context.Context) (string, error) {
+	if r.provider != nil {
+		return *r.provider, nil
+	}
+	q := r.query.Select("provider")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// State of the reservation record.
+func (r *HostMachine) State(ctx context.Context) (string, error) {
+	if r.state != nil {
+		return *r.state, nil
+	}
+	q := r.query.Select("state")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Trace IDs of the recorded operations.
+func (r *HostMachine) TraceIDs(ctx context.Context) ([]string, error) {
+	q := r.query.Select("traceIDs")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachine as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachine) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A snapshot of machine capacity on the current client's host.
+type HostMachineCapacity struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	host            *string
+	id              *ID
+	limit           *int
+	observedRunning *int
+	waiting         *int
+}
+
+func (r *HostMachineCapacity) WithGraphQLQuery(q *querybuilder.Selection) *HostMachineCapacity {
+	return &HostMachineCapacity{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachineCapacity that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachineCapacity) withLoadedID(q *querybuilder.Selection, id ID) *HostMachineCapacity {
+	return &HostMachineCapacity{query: q, id: &id}
+}
+
+// Host that supplies these machines.
+func (r *HostMachineCapacity) Host(ctx context.Context) (string, error) {
+	if r.host != nil {
+		return *r.host, nil
+	}
+	q := r.query.Select("host")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this HostMachineCapacity.
+func (r *HostMachineCapacity) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachineCapacity) XXX_GraphQLType() string {
+	return "HostMachineCapacity"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachineCapacity) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachineCapacity) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachineCapacity) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Configured limit on running machines, if known.
+func (r *HostMachineCapacity) Limit(ctx context.Context) (int, error) {
+	if r.limit != nil {
+		return *r.limit, nil
+	}
+	q := r.query.Select("limit")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Observed number of running machines, if known. More machines can be running.
+func (r *HostMachineCapacity) ObservedRunning(ctx context.Context) (int, error) {
+	if r.observedRunning != nil {
+		return *r.observedRunning, nil
+	}
+	q := r.query.Select("observedRunning")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Number of requests waiting for capacity, if known.
+func (r *HostMachineCapacity) Waiting(ctx context.Context) (int, error) {
+	if r.waiting != nil {
+		return *r.waiting, nil
+	}
+	q := r.query.Select("waiting")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Problems that limited this snapshot.
+func (r *HostMachineCapacity) Warnings(ctx context.Context) ([]string, error) {
+	q := r.query.Select("warnings")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachineCapacity as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachineCapacity) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A snapshot of machine reservations on the current client's host.
+type HostMachineInventory struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *HostMachineInventory) WithGraphQLQuery(q *querybuilder.Selection) *HostMachineInventory {
+	return &HostMachineInventory{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachineInventory that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachineInventory) withLoadedID(q *querybuilder.Selection, id ID) *HostMachineInventory {
+	return &HostMachineInventory{query: q, id: &id}
+}
+
+// A unique identifier for this HostMachineInventory.
+func (r *HostMachineInventory) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachineInventory) XXX_GraphQLType() string {
+	return "HostMachineInventory"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachineInventory) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachineInventory) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachineInventory) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Machine reservations in this snapshot.
+func (r *HostMachineInventory) Machines(ctx context.Context) ([]HostMachine, error) {
+	q := r.query.Select("machines")
+
+	q = q.Select("id")
+
+	type machines struct {
+		Id ID
+	}
+
+	convert := func(fields []machines) []HostMachine {
+		out := []HostMachine{}
+
+		for i := range fields {
+			val := HostMachine{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "HostMachine")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []machines
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Problems that limited this snapshot.
+func (r *HostMachineInventory) Warnings(ctx context.Context) ([]string, error) {
+	q := r.query.Select("warnings")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachineInventory as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachineInventory) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,

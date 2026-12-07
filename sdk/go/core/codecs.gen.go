@@ -460,6 +460,33 @@ func (r *Host) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *HostMachine) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = HostMachine{query: selectNode(initRoot().QueryBuilder(), id, "HostMachine")}
+	return nil
+}
+
+func (r *HostMachineCapacity) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = HostMachineCapacity{query: selectNode(initRoot().QueryBuilder(), id, "HostMachineCapacity")}
+	return nil
+}
+
+func (r *HostMachineInventory) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = HostMachineInventory{query: selectNode(initRoot().QueryBuilder(), id, "HostMachineInventory")}
+	return nil
+}
+
 func (r *Identifier) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {

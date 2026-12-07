@@ -12075,6 +12075,34 @@ class Host(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    def machine(self, name: str) -> "HostMachine":
+        """Inspect a machine reservation on the current client's host.
+
+        Parameters
+        ----------
+        name:
+            Exact name as reported by the machine inventory.
+        """
+        _args = [
+            Arg("name", name),
+        ]
+        _ctx = self._select("machine", _args)
+        return HostMachine(_ctx)
+
+    def machine_capacity(self) -> "HostMachineCapacity":
+        """Read machine capacity from the current client's host."""
+        _args: list[Arg] = []
+        _ctx = self._select("machineCapacity", _args)
+        return HostMachineCapacity(_ctx)
+
+    def machine_inventory(self) -> "HostMachineInventory":
+        """List machine reservations on the current client's host and report any
+        inventory warnings.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("machineInventory", _args)
+        return HostMachineInventory(_ctx)
+
     def service(
         self,
         ports: list[PortForward],
@@ -12101,6 +12129,41 @@ class Host(Type):
         ]
         _ctx = self._select("service", _args)
         return Service(_ctx)
+
+    async def stop_machine(
+        self,
+        name: str,
+        *,
+        force: bool | None = False,
+    ) -> Void | None:
+        """Stop a machine reservation on the current client's host.
+
+        Parameters
+        ----------
+        name:
+            Exact name as reported by the machine inventory.
+        force:
+            Permit stopping a machine with active operations.
+
+        Returns
+        -------
+        Void | None
+            The absence of a value.  A Null Void is used as a placeholder for
+            resolvers that do not return anything.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("force", force, False),
+        ]
+        _ctx = self._select("stopMachine", _args)
+        await _ctx.execute()
 
     def tunnel(
         self,
@@ -12150,6 +12213,406 @@ class Host(Type):
         ]
         _ctx = self._select("unixSocket", _args)
         return Socket(_ctx)
+
+
+@typecheck
+class HostMachine(Type):
+    """A machine reservation on the current client's host."""
+
+    async def active_operations(self) -> int | None:
+        """Number of active operations, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("activeOperations", _args)
+        return await _ctx.execute(int | None)
+
+    async def host(self) -> str:
+        """Host that supplies this machine.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("host", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachine.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def idle_until(self) -> str | None:
+        """Idle grace deadline in RFC 3339 format, if known.
+
+        Returns
+        -------
+        str | None
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("idleUntil", _args)
+        return await _ctx.execute(str | None)
+
+    async def mode(self) -> str:
+        """Reservation mode.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("mode", _args)
+        return await _ctx.execute(str)
+
+    async def name(self) -> str:
+        """Machine name on the provider.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("name", _args)
+        return await _ctx.execute(str)
+
+    async def provider(self) -> str:
+        """Machine provider.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("provider", _args)
+        return await _ctx.execute(str)
+
+    async def state(self) -> str:
+        """State of the reservation record.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("state", _args)
+        return await _ctx.execute(str)
+
+    async def trace_i_ds(self) -> list[str]:
+        """Trace IDs of the recorded operations.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("traceIDs", _args)
+        return await _ctx.execute(list[str])
+
+
+@typecheck
+class HostMachineCapacity(Type):
+    """A snapshot of machine capacity on the current client's host."""
+
+    async def host(self) -> str:
+        """Host that supplies these machines.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("host", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachineCapacity.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def limit(self) -> int | None:
+        """Configured limit on running machines, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("limit", _args)
+        return await _ctx.execute(int | None)
+
+    async def observed_running(self) -> int | None:
+        """Observed number of running machines, if known. More machines can be
+        running.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("observedRunning", _args)
+        return await _ctx.execute(int | None)
+
+    async def waiting(self) -> int | None:
+        """Number of requests waiting for capacity, if known.
+
+        Returns
+        -------
+        int | None
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("waiting", _args)
+        return await _ctx.execute(int | None)
+
+    async def warnings(self) -> list[str]:
+        """Problems that limited this snapshot.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("warnings", _args)
+        return await _ctx.execute(list[str])
+
+
+@typecheck
+class HostMachineInventory(Type):
+    """A snapshot of machine reservations on the current client's host."""
+
+    async def id(self) -> str:
+        """A unique identifier for this HostMachineInventory.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def machines(self) -> list[HostMachine]:
+        """Machine reservations in this snapshot."""
+        _args: list[Arg] = []
+        _ctx = self._select("machines", _args)
+        return await _ctx.execute_object_list(HostMachine)
+
+    async def warnings(self) -> list[str]:
+        """Problems that limited this snapshot.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("warnings", _args)
+        return await _ctx.execute(list[str])
 
 
 @typecheck
@@ -22028,6 +22491,9 @@ __all__ = [
     "HTTPState",
     "HealthcheckConfig",
     "Host",
+    "HostMachine",
+    "HostMachineCapacity",
+    "HostMachineInventory",
     "Identifier",
     "IdentifierWord",
     "IdentifierWordKind",
