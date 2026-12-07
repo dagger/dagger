@@ -137,11 +137,11 @@ type MacContainerExecArgs struct {
 
 // ObserveMacContainerExec qualifies module cache reuse with the selected VM.
 func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) error {
-	if a.NoCache || len(c.Secrets) != 0 || len(c.Services) != 0 {
-		return ObservePrivateMac(ctx)
-	}
 	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
 		return err
+	}
+	if a.NoCache || len(c.Secrets) != 0 || len(c.Services) != 0 {
+		return ObservePrivateMac(ctx)
 	}
 	machine := c.Machine.Self()
 	requirements := machine.Requirements
@@ -155,12 +155,15 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 // ObserveMacContainerOutputs forwards observations when a caller reads an
 // action that had already evaluated before the caller started.
 func ObserveMacContainerOutputs(ctx context.Context, c *MacContainer) error {
+	if c.LastAction.Self() == nil && c.SystemState.Self() == nil {
+		return nil
+	}
 	return observeMacActionResults(ctx, c.LastAction, c.SystemState)
 }
 
 func observeMacActionResults(ctx context.Context, actions ...dagql.ObjectResult[*Directory]) error {
 	recorder, err := macObservationRecorder(ctx)
-	if err != nil || recorder == nil {
+	if err != nil {
 		return err
 	}
 	seen := make(map[*MacWorkspaceLazy]bool)
@@ -172,11 +175,14 @@ func observeMacActionResults(ctx context.Context, actions ...dagql.ObjectResult[
 			continue
 		}
 		lazy, ok := dir.Lazy.(*MacWorkspaceLazy)
-		if !ok || seen[lazy] {
+		if !ok {
+			return errors.New("rebuild the Mac container to use action results from an earlier engine session")
+		}
+		if seen[lazy] {
 			continue
 		}
 		seen[lazy] = true
-		if inputs := lazy.actionObservations.Load(); inputs != nil {
+		if inputs := lazy.actionObservations.Load(); recorder != nil && inputs != nil {
 			recorder.record(*inputs...)
 		}
 		actions = append(actions, lazy.PreviousAction, lazy.SystemState)
@@ -389,6 +395,9 @@ func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Direc
 
 // EvaluateMacContainer evaluates the workspace and any preceding action.
 func EvaluateMacContainer(ctx context.Context, c *MacContainer) error {
+	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
+		return err
+	}
 	_, err := c.Workspace.Self().Snapshot.GetOrEval(ctx, c.Workspace.Result)
 	return err
 }
@@ -422,6 +431,9 @@ func SyncMacContainer(ctx context.Context, c *MacContainer) error {
 
 // MacContainerMachine returns the system descriptor for an interactive operation.
 func MacContainerMachine(ctx context.Context, c *MacContainer) (*Mac, error) {
+	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
+		return nil, err
+	}
 	machine := *c.Machine.Self()
 	machine.privateMachine = true
 	return macWithCapturedState(ctx, &machine, c.SystemState)
