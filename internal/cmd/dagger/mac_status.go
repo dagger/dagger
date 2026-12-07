@@ -20,7 +20,8 @@ func newMacStatusCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "status",
 		Aliases: []string{"ls", "list"},
-		Short:   "Show Mac reservations visible to this CLI host",
+		Short:   "Show Mac reservations on the selected VM host",
+		Long:    "Show Mac reservations on the local host. If DAGGER_MAC_HOST is set, show reservations on that host over SSH.",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
