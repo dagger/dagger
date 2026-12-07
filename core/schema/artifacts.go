@@ -95,11 +95,13 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.Func("filterDimensions", s.filterDimensionsLegacy).View(BeforeVersion(artifactDimensionViewVersion)).Doc("Keep artifacts selected through any listed dimension."),
 		dagql.Func("filterDimensions", s.filterDimensions).View(AfterVersion(artifactDimensionViewVersion)).Doc("Keep artifacts selected through any listed dimension.").Args(dagql.Arg("dimensions"), dagql.Arg("exclude").Doc("Remove artifacts with any listed dimension.")),
 		dagql.Func("filterDimensionKeys", s.filterDimensionKeys).View(AllVersion).Doc("Keep artifacts with any listed key in this dimension. Replace collection references with matching subsets. Skip absent keys and leave the source view unchanged."),
-		dagql.Func("filterUri", s.filterURI).
+		dagql.Func("filterUri", s.filterURI).View(AllVersion).
 			Doc("Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.",
 				"The scheme is optional. The path may be a pattern; an empty path selects all artifacts.",
 				"A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).").
 			Args(dagql.Arg("uri").Doc("A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]")),
+		dagql.Func("filterUri", s.filterURI).View(AfterVersion(core.ArtifactMatrixVersion)).
+			Doc("Select artifacts by matrix, field path, type, and dimension keys.").Args(dagql.Arg("uri").Doc("A matrix link or a path selector.")),
 		dagql.Func("dimensions", s.legacyDimensions).View(BeforeVersion(artifactDimensionViewVersion)).Doc("List dimension identifiers represented in this selection, sorted with no duplicates."),
 		dagql.NodeFunc("dimensions", s.selectionDimensions).View(AfterVersion(artifactDimensionViewVersion)).Doc("List dimensions whose cells differ across selected rows. Missing cells differ from present keys.").Args(dagql.Arg("all").Doc("List all workspace schema dimensions without runtime discovery.")),
 		dagql.NodeFunc("dimensions", s.matrixDimensions).View(AfterVersion(core.ArtifactMatrixVersion)).

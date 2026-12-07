@@ -2945,7 +2945,7 @@ export type JSONValueContentsOpts = {
 
 export type LLMArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    */
   include?: string[]
 }
@@ -4268,7 +4268,7 @@ export type Void = string & { __Void: never }
 
 export type WorkspaceArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   include?: string[]
 }
@@ -6172,12 +6172,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-   *
-   * The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-   *
-   * A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
-   * @param uri A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+   * Select artifacts by matrix, field path, type, and dimension keys.
+   * @param uri A matrix link or a path selector.
    */
   filterUri = (uri: string): Artifacts => {
     const ctx = this._ctx.select("filterUri", { uri })
@@ -13991,7 +13987,7 @@ export class LLM extends BaseClient {
    * The workspace part is the artifacts of the workspace bound with withWorkspace, as returned by Workspace.artifacts; an LLM with no bound workspace has none. A workspace module with the same name as a module with bound tool objects is omitted: the bound tools shadow it. Unless they are only a plain construction of the module, which has no state of its own: then the workspace module's artifacts are kept instead.
    *
    * Tool arguments that take an address resolve it here: a DAG address to one object, or, for Artifacts and Artifact arguments, a selection filtered like filterUri.
-   * @param opts.include Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    * @experimental
    */
   artifacts = (opts?: LLMArtifactsOpts): Artifacts => {
@@ -19123,7 +19119,7 @@ export class Workspace extends BaseClient {
    * Discover static object artifacts from workspace modules without evaluating their values.
    *
    * Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.
-   * @param opts.include Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   artifacts = (opts?: WorkspaceArtifactsOpts): Artifacts => {
     const ctx = this._ctx.select("artifacts", { ...opts })

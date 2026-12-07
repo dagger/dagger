@@ -222,11 +222,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-     *
-     * The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-     *
-     * A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+     * Select artifacts by matrix, field path, type, and dimension keys.
      */
     public function filterUri(string $uri): Artifacts
     {

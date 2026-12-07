@@ -2226,11 +2226,7 @@ func (r *Artifacts) FilterTypes(types []string, opts ...ArtifactsFilterTypesOpts
 	}
 }
 
-// Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-//
-// The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-//
-// A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+// Select artifacts by matrix, field path, type, and dimension keys.
 func (r *Artifacts) FilterURI(uri string) *Artifacts {
 	q := r.query.Select("filterUri")
 	q = q.Arg("uri", uri)
@@ -14444,7 +14440,7 @@ func (r *LLM) Agent(handle string, name string) *Agent {
 
 // LLMArtifactsOpts contains options for LLM.Artifacts
 type LLMArtifactsOpts struct {
-	// Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+	// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
 	Include []string
 }
 
@@ -21943,7 +21939,7 @@ func (r *Workspace) Address(ctx context.Context) (string, error) {
 
 // WorkspaceArtifactsOpts contains options for Workspace.Artifacts
 type WorkspaceArtifactsOpts struct {
-	// Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+	// Include whole matrix addresses or path patterns. A path selects itself and its children.
 	Include []string
 }
 

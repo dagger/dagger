@@ -2069,13 +2069,11 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-    /// The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-    /// A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
+    /// Select artifacts by matrix, field path, type, and dimension keys.
     ///
     /// # Arguments
     ///
-    /// * `uri` - A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+    /// * `uri` - A matrix link or a path selector.
     pub fn filter_uri(&self, uri: impl Into<String>) -> Artifacts {
         let mut query = self.selection.select("filterUri");
         query = query.arg("uri", uri.into());
@@ -13020,7 +13018,7 @@ pub struct Llm {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct LlmArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns, as with Workspace.artifacts.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }
@@ -19313,7 +19311,7 @@ pub struct WorkspaceConfigReadOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct WorkspaceArtifactsOpts<'a> {
-    /// Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+    /// Include whole matrix addresses or path patterns. A path selects itself and its children.
     #[builder(setter(into, strip_option), default)]
     pub include: Option<Vec<&'a str>>,
 }

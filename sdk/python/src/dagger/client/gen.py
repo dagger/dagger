@@ -2497,20 +2497,12 @@ class Artifacts(Type):
         return Artifacts(_ctx)
 
     def filter_uri(self, uri: str) -> Self:
-        """Apply a DAG address as one filter: the chain of path, type, and
-        dimension-key filters it encodes.
-
-        The scheme is optional. The path may be a pattern; an empty path
-        selects all artifacts.
-
-        A module that failed to load keeps its load failure when the module
-        could hold what the address selects, as with every filter (see
-        Artifacts).
+        """Select artifacts by matrix, field path, type, and dimension keys.
 
         Parameters
         ----------
         uri:
-            A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+            A matrix link or a path selector.
         """
         _args = [
             Arg("uri", uri),
@@ -12821,8 +12813,8 @@ class LLM(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            Workspace.artifacts. A path selects that path and its children.
+            Include whole matrix addresses or path patterns, as with
+            Workspace.artifacts.
         """
         _args = [
             Arg("include", include, None),
@@ -19008,8 +19000,8 @@ class Workspace(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            checks and services. A path selects that path and its children.
+            Include whole matrix addresses or path patterns. A path selects
+            itself and its children.
         """
         _args = [
             Arg("include", include, None),
