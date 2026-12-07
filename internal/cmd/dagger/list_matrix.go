@@ -12,6 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
@@ -20,9 +22,11 @@ import (
 )
 
 type listedMatrix struct {
-	name, resultType string
-	link, selection  string
-	items            []listedArtifact
+	artifact.Matrix
+	failedModule    string
+	resultType      string
+	link, selection string
+	items           []listedArtifact
 }
 
 func artifactTypeHeadings(cmd *cobra.Command) bool {
@@ -47,20 +51,30 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 			if byType {
 				section = item.ResultType
 			}
-			groups = append(groups, listedMatrix{name: name, resultType: section, link: link})
+			group := listedMatrix{Matrix: artifact.Matrix{Name: name}, resultType: section, link: link}
+			if item.LoadError != "" {
+				group.failedModule = item.ModuleName
+			}
+			groups = append(groups, group)
 		}
 		groups[i].items = append(groups[i].items, item)
+		groups[i].AddItem(item.Description)
 	}
 	slices.SortFunc(groups, func(a, b listedMatrix) int {
 		return cmp.Or(strings.Compare(a.resultType, b.resultType), strings.Compare(a.link, b.link))
 	})
+	shortenMatrixNames(groups)
+	return groups
+}
+
+func shortenMatrixNames(groups []listedMatrix) {
 	sections := map[string][]string{}
 	for i := range groups {
-		if groups[i].items[0].Matrix == nil {
+		if len(groups[i].items) > 0 && groups[i].items[0].Matrix == nil {
 			continue
 		}
 		section := groups[i].resultType
-		sections[section] = append(sections[section], groups[i].name)
+		sections[section] = append(sections[section], groups[i].Name)
 	}
 	short := map[string]map[string]string{}
 	for section, names := range sections {
@@ -68,24 +82,51 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 	}
 	for i := range groups {
 		section := groups[i].resultType
-		if name := short[section][groups[i].name]; name != "" {
-			groups[i].name = name
+		if name := short[section][groups[i].Name]; name != "" {
+			groups[i].Name = name
 		}
 	}
-	return groups
 }
 
-func reportArtifactMatrices(ctx context.Context, cmd *cobra.Command, items []listedArtifact, definitions artifact.Dimensions) (rerr error) {
+func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, cmd *cobra.Command) ([]listedMatrix, error) {
+	id, err := selection.ID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Node struct{ Matrices []listedMatrix }
+	}
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) {
+  node(id:$id) { ... on Artifacts { matrices { name count description } } }
+ }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	if err != nil {
+		return nil, err
+	}
+	if len(cmd.Flags().Args()) == 0 && len(artifactKeyFlags(cmd)) == 0 && !cmd.Flags().Changed("skip") && !cmd.Flags().Changed("absolute") {
+		for i := range response.Node.Matrices {
+			group := &response.Node.Matrices[i]
+			group.selection = (&dagaddress.Address{HasScheme: true, Matrix: group.Name}).String()
+		}
+	}
+	groups := response.Node.Matrices
+	shortenMatrixNames(groups)
+	failures, err := artifactLoadFailures(ctx, dag, selection)
+	if err != nil {
+		return nil, err
+	}
+	for _, failure := range failures {
+		groups = append(groups, listedMatrix{Matrix: artifact.Matrix{Name: failure.ModuleName, Description: failure.Description}, failedModule: failure.ModuleName, selection: failure.URI})
+	}
+	return groups, nil
+}
+
+func reportArtifactMatrices(ctx context.Context, cmd *cobra.Command, groups []listedMatrix) (rerr error) {
 	finishArtifactPreparation(ctx, nil)
 	ctx, span := Tracer().Start(artifactExecutionContext(ctx), "list artifacts", telemetry.Reveal())
 	defer func() { telemetry.EndWithCause(span, &rerr) }()
 	format, _ := cmd.Flags().GetString("format")
 	all, _ := cmd.Flags().GetBool("all")
 	byType := artifactTypeHeadings(cmd)
-	groups := listMatrices(items, byType)
-	if err := selectMatrixLinks(cmd, groups, definitions); err != nil {
-		return err
-	}
 	out := &lineChunks{w: cmd.OutOrStdout(), size: 32 << 10}
 	defer func() {
 		if err := out.Flush(); rerr == nil {
@@ -238,10 +279,9 @@ func writeMatrixSummary(out io.Writer, groups []listedMatrix, indent string) err
 	rows := [][3]string{{"MATRIX", "COUNT", "DESCRIPTION"}}
 	nameWidth, countWidth := len("MATRIX"), len("COUNT")
 	for _, group := range groups {
-		first := group.items[0]
-		row := [3]string{group.name, strconv.Itoa(len(group.items)), firstDescriptionLine(first.Description)}
-		if first.LoadError != "" {
-			row = [3]string{first.ModuleName, "", "load: " + row[2]}
+		row := [3]string{group.Name, strconv.Itoa(group.Count), firstDescriptionLine(group.Description)}
+		if group.failedModule != "" {
+			row = [3]string{group.failedModule, "", "load: " + row[2]}
 		}
 		nameWidth = max(nameWidth, utf8.RuneCountInString(row[0]))
 		countWidth = max(countWidth, len(row[1]))
@@ -269,7 +309,7 @@ func writeExpandedMatrices(out io.Writer, groups []listedMatrix, indent string) 
 			}
 			continue
 		}
-		if _, err := fmt.Fprintf(out, "%s%s x%d\n", indent, group.name, len(group.items)); err != nil {
+		if _, err := fmt.Fprintf(out, "%s%s x%d\n", indent, group.Name, len(group.items)); err != nil {
 			return err
 		}
 		if err := writeMatrixRows(out, group.items, indent+"  "); err != nil {

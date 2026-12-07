@@ -1876,10 +1876,11 @@ main = true
 	standalone := base.WithNewFile("dagger.toml", "[modules]\n").WithNewFile("marker", "default")
 	listed, err := standalone.With(daggerNonNestedExec("-m", "./good", "check", "-la", "-f=link", "dag://verify")).Stdout(ctx)
 	require.NoError(t, err)
-	require.NotEmpty(t, strings.TrimSpace(listed))
-	out, err = standalone.With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", "dag://verify")).CombinedOutput(ctx)
+	link := strings.TrimSpace(listed)
+	require.Equal(t, "dag://#Good.verify", link)
+	out, err = standalone.With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", link)).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, strings.TrimSpace(listed))
+	require.Contains(t, out, "Good.verify")
 	// The remote query must preserve explicit arguments and the selected overlay.
 	out, err = base.WithEnvVariable("_EXPERIMENTAL_DAGGER_CHECKS_SCALE_OUT", "1").
 		WithNewFile("scaleout.graphql", `{

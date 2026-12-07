@@ -1630,6 +1630,129 @@ func (r *ArtifactDimensionKey) AsNode() Node {
 	}
 }
 
+// Artifacts from the same field of a collection item or module.
+type ArtifactMatrix struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	count       *int
+	description *string
+	id          *ID
+	name        *string
+}
+
+func (r *ArtifactMatrix) WithGraphQLQuery(q *querybuilder.Selection) *ArtifactMatrix {
+	return &ArtifactMatrix{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ArtifactMatrix that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ArtifactMatrix) withLoadedID(q *querybuilder.Selection, id ID) *ArtifactMatrix {
+	return &ArtifactMatrix{query: q, id: &id}
+}
+
+// The number of selected artifacts in this matrix.
+func (r *ArtifactMatrix) Count(ctx context.Context) (int, error) {
+	if r.count != nil {
+		return *r.count, nil
+	}
+	q := r.query.Select("count")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The shared description of the selected items, or an empty string if their descriptions differ.
+func (r *ArtifactMatrix) Description(ctx context.Context) (string, error) {
+	if r.description != nil {
+		return *r.description, nil
+	}
+	q := r.query.Select("description")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this ArtifactMatrix.
+func (r *ArtifactMatrix) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ArtifactMatrix) XXX_GraphQLType() string {
+	return "ArtifactMatrix"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ArtifactMatrix) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ArtifactMatrix) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ArtifactMatrix) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The full matrix name.
+func (r *ArtifactMatrix) Name(ctx context.Context) (string, error) {
+	if r.name != nil {
+		return *r.name, nil
+	}
+	q := r.query.Select("name")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this ArtifactMatrix as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ArtifactMatrix) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // A schema path and its dimensions. The path can exist even when its collections have no runtime items.
 type ArtifactPath struct {
 	query *querybuilder.Selection
@@ -2305,6 +2428,39 @@ func (r *Artifacts) Items(ctx context.Context) ([]Artifact, error) {
 		return out
 	}
 	var response []items
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+func (r *Artifacts) Matrices(ctx context.Context) ([]ArtifactMatrix, error) {
+	q := r.query.Select("matrices")
+
+	q = q.Select("id")
+
+	type matrices struct {
+		Id ID
+	}
+
+	convert := func(fields []matrices) []ArtifactMatrix {
+		out := []ArtifactMatrix{}
+
+		for i := range fields {
+			val := ArtifactMatrix{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "ArtifactMatrix")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []matrices
 
 	q = q.Bind(&response)
 

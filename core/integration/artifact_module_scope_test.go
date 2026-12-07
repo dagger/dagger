@@ -35,7 +35,12 @@ source = "dang"
 					require.True(t, strings.HasPrefix(path, "good/"), path)
 				}
 			}
-			if command[0] != "check" {
+			if command[0] == "check" {
+				out, err := listing.With(daggerExec("check", "-l", "--generated=false")).Stdout(ctx)
+				require.NoError(t, err)
+				require.Regexp(t, `(?m)^Good +1\b`, out)
+				require.Regexp(t, `(?m)^bad +load:`, out)
+			} else {
 				args := append(slices.Clone(command), "-l", "--module=bad")
 				out, err := listing.With(daggerExecFail(args...)).CombinedOutput(ctx)
 				require.NoError(t, err, out)

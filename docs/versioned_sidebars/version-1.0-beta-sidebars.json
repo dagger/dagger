@@ -182,6 +182,7 @@
                 "reference/api/artifact",
                 "reference/api/artifact-dimension",
                 "reference/api/artifact-dimension-key",
+                "reference/api/artifact-matrix",
                 "reference/api/artifact-path",
                 "reference/api/artifacts",
                 "reference/api/check",

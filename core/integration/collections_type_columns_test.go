@@ -55,31 +55,51 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 					Dimensions []string
 					Items      []item
 				}
-				Checks struct{ Items []item }
+				Checks struct {
+					Items    []item
+					Matrices []struct {
+						Name  string
+						Count int
+					}
+					FilterURI struct {
+						Items    []item
+						Matrices []struct{ Count int }
+					}
+				}
 			}
 		}
 	}
 	out, err := base.With(workspaceSelectionDaggerQuery(`{ currentWorkspace { artifacts {
   cells: filterTypes(types: ["CollectionsCell"]) {
     dimensions(all: true)
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    items { uri dimensionKeys(all: true) { dimension key } }
   }
   checks: filterTypes(types: ["Check"]) {
-    items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
+    matrices { name count }
+    filterUri(uri: "dag://#CollectionsCell.check&collections-row=top") {
+      items { uri }
+      matrices { count }
+    }
+    items { uri dimensionKeys(all: true) { dimension key } }
   }
 } } }`, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal([]byte(out), &response))
 	cells := response.CurrentWorkspace.Artifacts.Cells
-	require.Equal(t, []string{"CollectionsRow", "CollectionsRows", "module", "name"}, cells.Dimensions)
+	require.Equal(t, []string{"CollectionsRow", "CollectionsRows"}, cells.Dimensions)
 	require.Len(t, cells.Items, 4)
-	require.Len(t, response.CurrentWorkspace.Artifacts.Checks.Items, 4)
-	wantCells := []map[string]string{}
-	wantChecks := []map[string]string{}
+	checks := response.CurrentWorkspace.Artifacts.Checks
+	require.Len(t, checks.Matrices, 1)
+	require.Equal(t, "CollectionsCell.check", checks.Matrices[0].Name)
+	require.Len(t, checks.Items, 4)
+	require.Equal(t, len(checks.Items), checks.Matrices[0].Count)
+	require.Len(t, checks.FilterURI.Items, 2)
+	require.Len(t, checks.FilterURI.Matrices, 1)
+	require.Equal(t, len(checks.FilterURI.Items), checks.FilterURI.Matrices[0].Count)
+	want := []map[string]string{}
 	for _, row := range []string{"top", "bottom"} {
 		for _, column := range []string{"left", "right"} {
-			wantCells = append(wantCells, map[string]string{"module": "collections", "CollectionsRows": row, "CollectionsRow": column, "name": "."})
-			wantChecks = append(wantChecks, map[string]string{"module": "collections", "CollectionsRows": row, "CollectionsRow": column, "name": "check"})
+			want = append(want, map[string]string{"CollectionsRows": row, "CollectionsRow": column})
 		}
 	}
 	coordinateMaps := func(items []item) []map[string]string {
@@ -94,12 +114,14 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 		}
 		return result
 	}
-	require.ElementsMatch(t, wantCells, coordinateMaps(cells.Items))
-	require.ElementsMatch(t, wantChecks, coordinateMaps(response.CurrentWorkspace.Artifacts.Checks.Items))
+	require.ElementsMatch(t, want, coordinateMaps(cells.Items))
+	require.ElementsMatch(t, want, coordinateMaps(response.CurrentWorkspace.Artifacts.Checks.Items))
 	out, err = base.With(daggerExec("list", "collections-cells", "-a")).Stdout(ctx)
 	require.NoError(t, err)
-	header := strings.SplitN(out, "\n", 2)[0]
-	require.ElementsMatch(t, []string{"COLLECTIONS-ROW", "COLLECTIONS-CELL", "LINK"}, strings.Fields(header))
+	lines := strings.SplitN(out, "\n", 3)
+	require.Len(t, lines, 3)
+	require.Equal(t, "CollectionsCell x4", lines[0])
+	require.Equal(t, []string{"COLLECTIONS-ROW", "COLLECTIONS-CELL"}, strings.Fields(lines[1]))
 	out, err = base.With(daggerExec("list", "collections-cells", "-a", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
 	links := strings.Split(strings.TrimSpace(out), "\n")
@@ -120,7 +142,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 		require.True(t, exists, "CLI link is absent from API rows: %s", link)
 
 		out, err := base.With(workspaceSelectionDaggerQuery(fmt.Sprintf(`{ currentWorkspace { artifacts {
-  filterUri(uri: %q) { items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } } }
+  filterUri(uri: %q) { items { uri dimensionKeys(all: true) { dimension key } } }
 } } }`, link), "-m", "core")).Stdout(ctx)
 		require.NoError(t, err)
 		var replay struct {
@@ -227,9 +249,10 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 	require.Len(t, all.Items, 4)
 	empty := decoded.CurrentWorkspace.Empty.FilterDimensionKeys
 	require.Empty(t, empty.Items)
-	require.ElementsMatch(t, []string{"AlphaPackages", "BetaDependencies", "module", "name"}, all.Dimensions)
-	for _, selected := range []selection{module, sourceSelection, empty} {
-		require.Equal(t, all.Dimensions, selected.Dimensions)
+	require.ElementsMatch(t, []string{"AlphaPackages", "BetaDependencies"}, all.Dimensions)
+	require.Empty(t, empty.Dimensions)
+	for _, selected := range []selection{module, sourceSelection} {
+		require.Equal(t, []string{"AlphaPackages"}, selected.Dimensions)
 	}
 	for _, selected := range []selection{all, module, sourceSelection} {
 		labels := map[string]string{}
@@ -256,11 +279,17 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 			require.True(t, found, "filtered coordinates are absent from full selection: %v", item.DimensionKeys)
 		}
 	}
-	for _, args := range [][]string{{"list", "files", "-a"}, {"list", "files", "-a", "--module=alpha"}} {
-		out, err := base.With(daggerExec(args...)).Stdout(ctx)
+	for _, tc := range []struct {
+		args, columns []string
+	}{
+		{[]string{"list", "files", "-a"}, []string{"ALPHA-PACKAGES", "BETA-DEPENDENCIES"}},
+		{[]string{"list", "files", "-a", "--module=alpha"}, []string{"ALPHA-PACKAGES"}},
+	} {
+		out, err := base.With(daggerExec(tc.args...)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, strings.SplitN(out, "\n", 2)[0], "ALPHA-PACKAGES")
-		require.NotContains(t, strings.SplitN(out, "\n", 2)[0], "FILE ")
+		lines := strings.SplitN(out, "\n", 3)
+		require.Len(t, lines, 3)
+		require.ElementsMatch(t, tc.columns, strings.Fields(lines[1]))
 	}
 }
 
@@ -342,19 +371,19 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 	for _, expanded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expanded=%t", expanded), func(ctx context.Context, t *testctx.T) {
 			args := []string{"check", "-l"}
-			count := 2
+			want := []string{"dag://#CollectionsRow.check", "dag://#CollectionsCell.check"}
 			if expanded {
 				args = append(args, "-a")
-				count = 3
+				want = []string{
+					"dag://#CollectionsRow.check&collections-row=top",
+					"dag://#CollectionsCell.check&collections-row=top&collections-cell=left",
+					"dag://#CollectionsCell.check&collections-row=top&collections-cell=right",
+				}
 			}
 			out, err := base.With(daggerExec(append(slices.Clone(args), "-f=link")...)).Stdout(ctx)
 			require.NoError(t, err)
 			links := strings.Split(strings.TrimSpace(out), "\n")
-			require.Len(t, links, count)
-			require.Contains(t, out, "!")
-			unique := slices.Clone(links)
-			slices.Sort(unique)
-			require.Len(t, slices.Compact(unique), count)
+			require.ElementsMatch(t, want, links)
 			for _, link := range links {
 				out, err := base.With(daggerExec(append(slices.Clone(args), "-f=link", link)...)).Stdout(ctx)
 				require.NoError(t, err)
@@ -378,7 +407,7 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 			out, err = base.With(daggerExec(append(slices.Clone(args), "-f=cli")...)).Stdout(ctx)
 			require.NoError(t, err)
 			commands := strings.Split(strings.TrimSpace(out), "\n")
-			require.Len(t, commands, count)
+			require.Len(t, commands, len(want))
 			replayed := []string{}
 			for _, command := range commands {
 				commandArgs, err := shell.Fields(command, nil)

@@ -2088,6 +2088,103 @@ class ArtifactDimensionKey(Type):
 
 
 @typecheck
+class ArtifactMatrix(Type):
+    """Artifacts from the same field of a collection item or module."""
+
+    async def count(self) -> int:
+        """The number of selected artifacts in this matrix.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("count", _args)
+        return await _ctx.execute(int)
+
+    async def description(self) -> str:
+        """The shared description of the selected items, or an empty string if
+        their descriptions differ.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("description", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this ArtifactMatrix.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def name(self) -> str:
+        """The full matrix name.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("name", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class ArtifactPath(Type):
     """A schema path and its dimensions. The path can exist even when its
     collections have no runtime items."""
@@ -2545,6 +2642,14 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("items", _args)
         return await _ctx.execute_object_list(Artifact)
+
+    async def matrices(self) -> list[ArtifactMatrix]:
+        """Group selected items by full matrix name without evaluating their
+        values. Module load failures have no matrix.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("matrices", _args)
+        return await _ctx.execute_object_list(ArtifactMatrix)
 
     async def modules(self) -> list["Module"]:
         """List the modules represented in this selection without evaluating
@@ -21572,6 +21677,7 @@ __all__ = [
     "ArtifactDimension",
     "ArtifactDimensionKey",
     "ArtifactDimensionKind",
+    "ArtifactMatrix",
     "ArtifactPath",
     "Artifacts",
     "BuildArg",

@@ -18,7 +18,7 @@ func traceArtifactList(ctx context.Context, items []listedArtifact) {
 
 func traceArtifactMatrices(ctx context.Context, groups []listedMatrix, expanded bool) {
 	for _, group := range groups {
-		ctx, matrix := startArtifactListSpan(ctx, group.name, group.selection)
+		ctx, matrix := startArtifactListSpan(ctx, group.Name, group.selection)
 		if expanded {
 			for _, item := range group.items {
 				if item.URI == group.link {

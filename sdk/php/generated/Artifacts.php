@@ -264,6 +264,15 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
+     * Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+     */
+    public function matrices(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('matrices');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'matrices');
+    }
+
+    /**
      * List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values.
      */
     public function items(): array

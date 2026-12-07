@@ -5795,6 +5795,94 @@ export class ArtifactDimensionKey extends BaseClient {
 }
 
 /**
+ * Artifacts from the same field of a collection item or module.
+ */
+export class ArtifactMatrix extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _count?: number = undefined
+  private readonly _description?: string = undefined
+  private readonly _name?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _count?: number,
+    _description?: string,
+    _name?: string,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._count = _count
+    this._description = _description
+    this._name = _name
+  }
+
+  /**
+   * A unique identifier for this ArtifactMatrix.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The number of selected artifacts in this matrix.
+   */
+  count = async (): Promise<number> => {
+    if (this._count) {
+      return this._count
+    }
+
+    const ctx = this._ctx.select("count")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The shared description of the selected items, or an empty string if their descriptions differ.
+   */
+  description = async (): Promise<string> => {
+    if (this._description) {
+      return this._description
+    }
+
+    const ctx = this._ctx.select("description")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The full matrix name.
+   */
+  name = async (): Promise<string> => {
+    if (this._name) {
+      return this._name
+    }
+
+    const ctx = this._ctx.select("name")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
  * A schema path and its dimensions. The path can exist even when its collections have no runtime items.
  */
 export class ArtifactPath extends BaseClient {
@@ -6194,6 +6282,23 @@ export class Artifacts extends BaseClient {
 
     return response.map(
       (r) => new Artifact(ctx.copy().selectNode(r.id, "Artifact")),
+    )
+  }
+
+  /**
+   * Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+   */
+  matrices = async (): Promise<ArtifactMatrix[]> => {
+    type matrices = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("matrices").select("id")
+
+    const response: Awaited<matrices[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new ArtifactMatrix(ctx.copy().selectNode(r.id, "ArtifactMatrix")),
     )
   }
 

@@ -1455,6 +1455,64 @@ impl Node for ArtifactDimensionKey {
     }
 }
 #[derive(Clone)]
+pub struct ArtifactMatrix {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ArtifactMatrix {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ArtifactMatrix {
+    fn graphql_type() -> &'static str {
+        "ArtifactMatrix"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ArtifactMatrix {
+    /// A unique identifier for this ArtifactMatrix.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The full matrix name.
+    pub async fn name(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("name");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The number of selected artifacts in this matrix.
+    pub async fn count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("count");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The shared description of the selected items, or an empty string if their descriptions differ.
+    pub async fn description(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("description");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for ArtifactMatrix {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct ArtifactPath {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -2133,6 +2191,23 @@ impl Artifacts {
                     .select("node")
                     .arg("id", &id.0)
                     .inline_fragment("Artifact"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+    pub async fn matrices(&self) -> Result<Vec<ArtifactMatrix>, DaggerError> {
+        let query = self.selection.select("matrices");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| ArtifactMatrix {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("ArtifactMatrix"),
                 graphql_client: self.graphql_client.clone(),
             })
             .collect())

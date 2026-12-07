@@ -617,6 +617,23 @@ enum ArtifactDimensionKind {
   NAME
 }
 
+"""Artifacts from the same field of a collection item or module."""
+type ArtifactMatrix implements Node {
+  """A unique identifier for this ArtifactMatrix."""
+  id: ID!
+
+  """The full matrix name."""
+  name: String!
+
+  """The number of selected artifacts in this matrix."""
+  count: Int!
+
+  """
+  The shared description of the selected items, or an empty string if their descriptions differ.
+  """
+  description: String!
+}
+
 """
 A schema path and its dimensions. The path can exist even when its collections have no runtime items.
 """
@@ -814,6 +831,11 @@ type Artifacts implements Node {
   selection's visible dimensions without evaluating item values.
   """
   dimensionItems(dimension: String!): [Artifact!]!
+
+  """
+  Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+  """
+  matrices: [ArtifactMatrix!]!
 
   """
   List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values.

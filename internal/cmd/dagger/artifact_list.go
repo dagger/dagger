@@ -23,6 +23,16 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	defer func() { finishArtifactPreparation(ctx, rerr) }()
 	absolute, _ := cmd.Flags().GetBool("absolute")
 	all, _ := cmd.Flags().GetBool("all")
+	format, _ := cmd.Flags().GetString("format")
+	if !all && format == "table" && !artifactTypeHeadings(cmd) && cmd.Annotations[artifactListCollection] == "" {
+		groups, err := readMatrixSummaries(ctx, dag, selection, cmd)
+		if err == nil {
+			return reportArtifactMatrices(ctx, cmd, groups)
+		}
+		if !artifactSchemaError(err, `Cannot query field "matrices" on type "Artifacts".`) {
+			return err
+		}
+	}
 	definitions, err := artifactDimensions(ctx, dag, selection)
 	if err != nil {
 		return err
@@ -31,7 +41,6 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	if err != nil {
 		return err
 	}
-	format, _ := cmd.Flags().GetString("format")
 	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli" || format == "table" && !all, typeHeadings: artifactTypeHeadings(cmd) && format == "table"}
 	var items []listedArtifact
 	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
@@ -62,7 +71,11 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 		return err
 	}
 	if slices.ContainsFunc(items, func(item listedArtifact) bool { return item.Matrix != nil }) {
-		return reportArtifactMatrices(ctx, cmd, items, definitions)
+		groups := listMatrices(items, artifactTypeHeadings(cmd))
+		if err := selectMatrixLinks(cmd, groups, definitions); err != nil {
+			return err
+		}
+		return reportArtifactMatrices(ctx, cmd, groups)
 	}
 	return reportListedArtifacts(ctx, dag, core.NewQuery(dag).CurrentWorkspace(), cmd, items)
 }

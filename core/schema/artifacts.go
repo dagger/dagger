@@ -23,6 +23,8 @@ import (
 type artifactsSchema struct{}
 
 func (s *artifactsSchema) Install(srv *dagql.Server) {
+	srv.InstallObject(dagql.NewClass[*core.ArtifactMatrix](srv).View(AfterVersion(core.ArtifactMatrixVersion)))
+	dagql.Fields[*core.ArtifactMatrix]{}.Install(srv)
 	srv.InstallObject(dagql.NewClass[*core.ArtifactPath](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.ArtifactPath]{}.Install(srv)
 	dimensionClass := srv.InstallObject(dagql.NewClass[*core.ArtifactDimension](srv).View(AfterVersion("v1.0.0-0"))).(dagql.Class[*core.ArtifactDimension])
@@ -117,6 +119,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("__evaluationOrder", s.evaluationOrder).
 			DoNotCache("Reads __evaluationItems, which carries the cache policy.").
 			Doc("The order to start __evaluationItems in, as 0-based indexes into it: round-robin over their address tree, as asChecks starts its checks."),
+		dagql.NodeFunc("matrices", s.matrices).View(AfterVersion(core.ArtifactMatrixVersion)).Doc("Group selected items by full matrix name without evaluating their values. Module load failures have no matrix."),
 		dagql.Func("items", s.items).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.Func("one", s.one).View(BeforeVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact; fail if there are zero or multiple matches. Several matches are listed, one address per line."),
 		dagql.NodeFunc("one", s.selectionOne).View(AfterVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
@@ -476,6 +479,30 @@ func (*artifactsSchema) selectionDimensionItems(ctx context.Context, parent dagq
 		items[i] = item.WithDimensionDisplaySource(parent)
 	}
 	return items, nil
+}
+
+func (*artifactsSchema) matrices(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) ([]*core.ArtifactMatrix, error) {
+	items, err := selectedItems(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]*core.ArtifactMatrix{}
+	var matrices []*core.ArtifactMatrix
+	for _, item := range items {
+		if item.LoadFailure != nil {
+			continue
+		}
+		name := item.MatrixName()
+		matrix := byName[name]
+		if matrix == nil {
+			matrix = &core.ArtifactMatrix{Matrix: artifact.Matrix{Name: name}}
+			byName[name] = matrix
+			matrices = append(matrices, matrix)
+		}
+		matrix.AddItem(item.Description())
+	}
+	slices.SortFunc(matrices, func(a, b *core.ArtifactMatrix) int { return strings.Compare(a.Name, b.Name) })
+	return matrices, nil
 }
 
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) ([]*core.Artifact, error) {

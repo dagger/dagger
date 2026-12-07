@@ -576,7 +576,7 @@ func requireArtifactModules(ctx context.Context, dag *dagger.Client, selection *
 	return fmt.Errorf("workspace modules could not be loaded: %s", strings.Join(messages, "\n"))
 }
 
-type artifactLoadFailure struct{ URI, LoadError string }
+type artifactLoadFailure struct{ URI, ModuleName, Description, LoadError string }
 
 func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactLoadFailure, error) {
 	// Read schema metadata so a collection's own load field stays deferred.
@@ -589,7 +589,7 @@ func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *co
 		Node struct{ PathDefinitions []artifactLoadFailure }
 	}
 	err = dag.Do(ctx, &dagger.Request{Query: `query ArtifactLoadErrors($id: ID!) {
-  node(id: $id) { ... on Artifacts { pathDefinitions(typeAssertion: true) { uri loadError } } }
+  node(id: $id) { ... on Artifacts { pathDefinitions(typeAssertion: true) { uri moduleName description loadError } } }
  }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 	if err != nil {
 		return nil, err

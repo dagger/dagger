@@ -386,6 +386,29 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
+  Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+  """
+  @spec matrices(t()) :: {:ok, [Dagger.ArtifactMatrix.t()]} | {:error, term()}
+  def matrices(%__MODULE__{} = artifacts) do
+    query_builder =
+      artifacts.query_builder |> QB.select("matrices") |> QB.select("id")
+
+    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
+      {:ok,
+       for %{"id" => id} <- items do
+         %Dagger.ArtifactMatrix{
+           query_builder:
+             QB.query()
+             |> QB.select("node")
+             |> QB.put_arg("id", id)
+             |> QB.inline_fragment("ArtifactMatrix"),
+           client: artifacts.client
+         }
+       end}
+    end
+  end
+
+  @doc """
   List the modules represented in this selection without evaluating artifact values.
   """
   @spec modules(t()) :: {:ok, [Dagger.Module.t()]} | {:error, term()}

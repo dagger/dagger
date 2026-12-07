@@ -8,9 +8,20 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 const ArtifactMatrixVersion = "v1.0.0-beta.32"
+
+type ArtifactMatrix struct{ artifact.Matrix }
+
+func (*ArtifactMatrix) Type() *ast.Type {
+	return &ast.Type{NamedType: "ArtifactMatrix", NonNull: true}
+}
+
+func (*ArtifactMatrix) TypeDescription() string {
+	return "Artifacts from the same field of a collection item or module."
+}
 
 // MatrixName identifies a field relative to its nearest collection item or module root.
 func (a *Artifact) MatrixName() string {

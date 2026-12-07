@@ -14,6 +14,18 @@ import (
 // can return and that previously had no persisted representation. Plain data
 // members are inline; separately attached results are references.
 
+func (m *ArtifactMatrix) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	return encodePersistedObjectPayload(m)
+}
+
+func (*ArtifactMatrix) DecodePersistedObject(_ context.Context, _ *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
+	var m ArtifactMatrix
+	if err := unmarshalPersistedPayload(payload, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 type persistedEnvVariablePayload struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
@@ -351,6 +363,7 @@ func (*TerminalLegacy) DecodePersistedObject(context.Context, *dagql.PersistDeco
 // persistedMetadataFamilies registers the ordinary metadata and report
 // families alongside the existing inventory.
 var persistedMetadataFamilies = []dagql.PersistedObjectFamily{
+	{Name: "core.ArtifactMatrix", Typed: (*ArtifactMatrix)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.EnvVariable", Typed: EnvVariable{}, Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.Port", Typed: Port{}, Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.SDKConfig", Typed: (*SDKConfig)(nil), Visitor: dagql.PersistedNoReferences{}},
