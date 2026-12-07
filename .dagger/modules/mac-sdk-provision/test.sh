@@ -9,14 +9,7 @@ unset DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN _EXPERIMENTAL_DAGGER_CLI_BIN
 unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY
 export DOCKER_CONFIG="$HOME/.docker"
 
-dump_engine_logs() {
-  while IFS= read -r id; do
-    docker logs "$id" >&2 || true
-  done < <(docker ps -aq --filter name=dagger-engine)
-}
-
 # The SDK gives the CLI five minutes to start its engine. Pull before that timer.
-trap dump_engine_logs EXIT
 docker pull "${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}" >&2
 
 cd src
