@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "files": {
+    "cli-dev.gen.go": "39267ad0febd4e8efb2a2546cda365f256e4875468e2c5037e74e56e3bb90a5a",
+    "dagger.gen.go": "8a65297abb8a49ca1c168094fed3bf4e7153c50929fc3e6dc0ad51369e93e142"
+  }
+}

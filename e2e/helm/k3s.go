@@ -5,21 +5,21 @@ import (
 	"fmt"
 	"time"
 
-	dagger "github.com/dagger/dagger/e2e/helm/dagger"
+	"dagger.io/dagger/core"
 )
 
 type k3sCluster struct {
-	configCache *dagger.CacheVolume
-	service     *dagger.Service
-	config      *dagger.File
+	configCache *core.CacheVolume
+	service     *core.Service
+	config      *core.File
 	// configReader mounts configCache at /cache/k3s.
-	configReader *dagger.Container
+	configReader *core.Container
 }
 
 // The k3s server log, in configCache.
 const k3sLogName = "k3s.log"
 
-func newK3S(dag *dagger.Client, name string) k3sCluster {
+func newK3S(dag *core.Query, name string) k3sCluster {
 	kubeconfigName := fmt.Sprintf("k3s-%d.yaml", time.Now().UnixNano())
 	// Each cluster owns its mutable state, even when service names match.
 	cacheKey := name + "_" + kubeconfigName
@@ -32,12 +32,10 @@ func newK3S(dag *dagger.Client, name string) k3sCluster {
 
 	k3s.service = dag.Container().
 		From("rancher/k3s:latest").
-		// Keep this asset tied to the workspace, not CurrentModule, so the
-		// client-only dagger.json does not become part of the file-loading contract.
 		// This should be "e2e/helm/k3s-entrypoint.sh"; until
 		// https://github.com/dagger/dagger/pull/13053 lands here, the path must be
 		// current-workspace relative.
-		WithFile("/usr/bin/entrypoint.sh", dag.CurrentWorkspace().File("k3s-entrypoint.sh"), dagger.ContainerWithFileOpts{
+		WithFile("/usr/bin/entrypoint.sh", dag.CurrentWorkspace().File("k3s-entrypoint.sh"), core.ContainerWithFileOpts{
 			Permissions: 0o755,
 		}).
 		WithEntrypoint([]string{"entrypoint.sh"}).
@@ -49,7 +47,7 @@ func newK3S(dag *dagger.Client, name string) k3sCluster {
 		WithExec([]string{"rm", "-rf", "/var/lib/rancher/k3s/", "/etc/rancher/k3s/k3s.yaml", kubeconfigPath}).
 		WithMountedTemp("/var/log").
 		WithExposedPort(6443).
-		AsService(dagger.ContainerAsServiceOpts{
+		AsService(core.ContainerAsServiceOpts{
 			Args: []string{
 				"sh", "-c",
 				"k3s server --debug --log /etc/rancher/k3s/" + k3sLogName + " --alsologtostderr --bind-address $(ip route | grep src | awk '{print $NF}') --write-kubeconfig " + kubeconfigPath + " --disable traefik --disable metrics-server --egress-selector-mode=disabled",
