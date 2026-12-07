@@ -1,0 +1,7 @@
+kind: Added
+body: |
+  Generated clients apply the function settings of a module that the workspace installs from a local path: each one replaces the value the client's code passes for that argument, as constructor settings do.
+time: 2026-12-07T17:00:00Z
+custom:
+  Author: eunomie
+  PR: "15386"
