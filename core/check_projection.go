@@ -15,6 +15,7 @@ import (
 // requested. It selects the check's hidden run field, which is cached like
 // the function itself, so an unchanged check is a cache hit.
 func (c *Check) runFunction(ctx context.Context) error {
+	ctx = dagql.WithResultScope(ctx, c.ResultScope())
 	ctx, err := withWorkspaceForEvaluation(ctx, c.Workspace)
 	if err != nil {
 		return err
