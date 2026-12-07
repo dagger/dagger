@@ -1,6 +1,6 @@
 # Native macOS example
 
-The Dang module builds a resource bundle using macOS tools. Its Xcode module builds Apple projects and returns test artifacts.
+The Dang module builds a resource bundle using macOS tools and checks service access from the Mac guest. Its Xcode module builds Apple projects and returns test artifacts.
 
 ## Run a command
 
@@ -82,6 +82,16 @@ cat "$result_dir/validation.txt"
 ```
 
 Expect a binary property list, the resource text, and a successful validation report.
+
+## Reach two services from a Mac command
+
+Run this command from the repository root.
+
+```sh
+dagger -m ./examples/native-mac api call service-bindings
+```
+
+The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a guest port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command checks both HTTP responses and prints `first` and `second` on separate lines.
 
 ## Build and test with Xcode
 

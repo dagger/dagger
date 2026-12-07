@@ -1,5 +1,5 @@
 """
-Build and validate a resource bundle with macOS tools.
+Build a resource bundle and check service access from a Mac guest.
 """
 type NativeMac {
   let arch: String! = ""
@@ -39,6 +39,36 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
         "/bin/sh", "-ec", "/usr/bin/uname -sm; /usr/bin/sw_vers -productVersion; /usr/bin/uuidgen",
       ], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
       .stdout
+  }
+
+  """
+  Check service access from a Mac command.
+  Bind two HTTP services that both listen on TCP port 4242.
+  Get each guest URL from an endpoint variable and check both responses.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub serviceBindings: String! {
+    machine
+      .withServiceBinding("first", httpService("first"))
+      .withServiceBinding("second", httpService("second"))
+      .withServiceEndpointVariable("FIRST_URL", "first", 4242, scheme: "http")
+      .withServiceEndpointVariable("SECOND_URL", "second", 4242, scheme: "http")
+      .withExec([
+        "/bin/sh", "-ec",
+        "first=$(/usr/bin/curl -fsS --max-time 15 \"$FIRST_URL/\")\n" +
+          "second=$(/usr/bin/curl -fsS --max-time 15 \"$SECOND_URL/\")\n" +
+          "test \"$first\" = first\n" +
+          "test \"$second\" = second\n" +
+          "printf '%s\\n' \"$first\" \"$second\"",
+      ], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
+      .stdout
+  }
+
+  let httpService(body: String!): Service! {
+    Dagger.container.from("alpine:3.22")
+      .withNewFile("/www/index.html", body)
+      .withExposedPort(4242)
+      .asService(args: ["httpd", "-f", "-p", "4242", "-h", "/www"])
   }
 
   let packageBundle(resources: Directory!, info: File!): MacContainer! {
