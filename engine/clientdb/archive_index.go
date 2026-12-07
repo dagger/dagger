@@ -131,9 +131,15 @@ func (idx *archiveLookup) addAll(rows []Log) {
 	}
 }
 
-// ControlRows selects only final received projections. Verification compares
-// them with a separately supplied, quiesced producer witness.
-func (s *DB) ControlRows(ctx context.Context, traceID string, through int64, want agentcontrol.Expectation) ([]Log, error) {
+// ControlRows selects only final received projections of traceID's agents
+// and subscriptions in session sessionID's namespace. Verification compares
+// them with a separately supplied, quiesced producer witness of that session.
+//
+// A store that a later session continued (see archive.RegisterContinuable)
+// holds several sessions' control records for one trace; each session's
+// projections are its own revision sequence, and a session that ends seals
+// only its own, the newest state of the trace's agents.
+func (s *DB) ControlRows(ctx context.Context, traceID, sessionID string, through int64, want agentcontrol.Expectation) ([]Log, error) {
 	idx := s.archiveIdx
 	idx.mu.RLock()
 	if err := idx.failures[traceID]; err != nil {
@@ -142,12 +148,12 @@ func (s *DB) ControlRows(ctx context.Context, traceID string, through int64, wan
 	}
 	var ids []int64
 	for key, id := range idx.agents {
-		if key.Trace == traceID {
+		if key.Trace == traceID && key.Session == sessionID {
 			ids = append(ids, id)
 		}
 	}
 	for key, id := range idx.edges {
-		if key.Trace == traceID {
+		if key.Trace == traceID && key.Session == sessionID {
 			ids = append(ids, id)
 		}
 	}

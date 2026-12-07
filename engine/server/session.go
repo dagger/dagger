@@ -75,6 +75,10 @@ type daggerSession struct {
 	// archivePendingTitle is a title published before the archive existed.
 	archivePendingTitle pendingArchiveTitle
 	mainClientCallerID  string
+	// mainStore is the store the main client records into: its own, or a
+	// continued archive's (see continueArchiveStore). Set while the session
+	// initializes, before any telemetry is routed.
+	mainStore mainTelemetryStore
 	// cloudClaimID is the Dagger Cloud claim the main client connected under,
 	// set when the session is initialized.
 	cloudClaimID string
@@ -813,7 +817,13 @@ func (client *clientRuntime) closeTelemetryDB() error {
 // readers that look spans and logs up by their relationships.
 // NOTE: be sure to defer closing the DB when done with it, otherwise it may leak
 func (record *clientRecord) TelemetryDB(ctx context.Context) (*clientdb.DB, error) {
-	return record.daggerSession.telemetryPubSub.srv.clientDBs.Open(ctx, record.clientID)
+	return record.daggerSession.telemetryPubSub.srv.clientDBs.Open(ctx, record.telemetryStoreID())
+}
+
+// telemetryStoreID is the store the client's telemetry is recorded in (see
+// daggerSession.telemetryStoreID).
+func (record *clientRecord) telemetryStoreID() string {
+	return record.daggerSession.telemetryStoreID(record.clientID)
 }
 
 // telemetryStore opens the client's telemetry store without building its
@@ -821,7 +831,7 @@ func (record *clientRecord) TelemetryDB(ctx context.Context) (*clientdb.DB, erro
 // are built when a reader that needs them opens it (see TelemetryDB), so a
 // session that never has one builds none. Close it when done with it.
 func (record *clientRecord) telemetryStore(ctx context.Context) (*clientdb.DB, error) {
-	return record.daggerSession.telemetryPubSub.srv.clientDBs.OpenForAppend(ctx, record.clientID)
+	return record.daggerSession.telemetryPubSub.srv.clientDBs.OpenForAppend(ctx, record.telemetryStoreID())
 }
 
 // slowDrainOp flags a shutdown-drain operation that ate a meaningful chunk of
@@ -1210,6 +1220,7 @@ func (srv *Server) initializeSessionTelemetry(sess *daggerSession, clientMetadat
 
 // requires that sess.lifecycleMu is held
 func (srv *Server) initializeDaggerSession(
+	ctx context.Context,
 	clientMetadata *engine.ClientMetadata,
 	sess *daggerSession,
 	failureCleanups *cleanups.Cleanups,
@@ -1253,6 +1264,10 @@ func (srv *Server) initializeDaggerSession(
 	failureCleanups.Add("close session resolver", sess.resolver.Close)
 	sess.dagqlCond = sync.NewCond(&sess.dagqlMu)
 	sess.telemetryPubSub = srv.telemetryPubSub
+	// The main client's store must be settled before any telemetry is
+	// routed to it, the Cloud forwarder's reads included.
+	srv.continueArchiveStore(ctx, sess, clientMetadata)
+	failureCleanups.Add("release continued telemetry store", cleanups.Infallible(sess.releaseMainTelemetryStore))
 	srv.initializeSessionTelemetry(sess, clientMetadata)
 	failureCleanups.Add("shutdown session telemetry", func() error {
 		return sess.shutdownTelemetry(context.Background())
@@ -1499,6 +1514,7 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	archiveErrs = errors.Join(archiveErrs, telemetryErr)
 	errs = errors.Join(errs, srv.finalizeSessionArchive(telemetryCtx, sess, archiveErrs))
 	srv.retireSessionTelemetryStores(sess)
+	sess.releaseMainTelemetryStore()
 	step.end()
 
 	// ensure this chan is closed even if the client never explicitly called the /shutdown endpoint
@@ -1527,16 +1543,16 @@ func (srv *Server) retireSessionTelemetryStores(sess *daggerSession) {
 		keep = srv.archives.KeepSet()
 	}
 	sess.clientMu.RLock()
-	clientIDs := make([]string, 0, len(sess.clientRecords))
+	stores := make([]string, 0, len(sess.clientRecords))
 	for clientID, record := range sess.clientRecords {
-		if !record.telemetryUnread && !keep[clientID] {
-			clientIDs = append(clientIDs, clientID)
+		if store := sess.telemetryStoreID(clientID); !record.telemetryUnread && !keep[store] {
+			stores = append(stores, store)
 		}
 	}
 	sess.clientMu.RUnlock()
-	for _, clientID := range clientIDs {
-		if err := srv.clientDBs.Retire(clientID); err != nil {
-			slog.Warn("retire client telemetry store", "session", sess.sessionID, "client", clientID, "err", err)
+	for _, store := range stores {
+		if err := srv.clientDBs.Retire(store); err != nil {
+			slog.Warn("retire client telemetry store", "session", sess.sessionID, "store", store, "err", err)
 		}
 	}
 }
@@ -2269,7 +2285,7 @@ func (srv *Server) getOrInitClient(
 
 	switch sess.state.Load() {
 	case sessionStateUninitialized:
-		if err := srv.initializeDaggerSession(opts.ClientMetadata, sess, failureCleanups); err != nil {
+		if err := srv.initializeDaggerSession(ctx, opts.ClientMetadata, sess, failureCleanups); err != nil {
 			return nil, nil, fmt.Errorf("initialize session: %w", err)
 		}
 	case sessionStateInitialized:

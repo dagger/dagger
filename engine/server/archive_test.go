@@ -196,7 +196,7 @@ func TestArchiveBootstrapSplitsLargeRecipeClosure(t *testing.T) {
 			cut, err := db.Checkpoint(t.Context())
 			require.NoError(t, err)
 
-			data, records, err := buildArchiveBootstrapWithPayloadLimit(t.Context(), db, *sess.archiveManifest, cut, want, time.Now(), maxPayloadSize)
+			data, records, err := buildArchiveBootstrapWithPayloadLimit(t.Context(), db, *sess.archiveManifest, sess.sessionID, cut, want, time.Now(), maxPayloadSize)
 			if oversized {
 				require.ErrorContains(t, err, "bootstrap log row 3")
 				require.Nil(t, data, "a single oversized recipe must not produce a partial bootstrap")
@@ -257,7 +257,7 @@ func TestArchiveBootstrapPacksSpanCarriedFrames(t *testing.T) {
 	cut, err := db.Checkpoint(t.Context())
 	require.NoError(t, err)
 
-	data, records, err := buildArchiveBootstrap(t.Context(), db, *sess.archiveManifest, cut, want, time.Now())
+	data, records, err := buildArchiveBootstrap(t.Context(), db, *sess.archiveManifest, sess.sessionID, cut, want, time.Now())
 	require.NoError(t, err)
 	require.EqualValues(t, 3, records, "the control row and both closure frames")
 	payloads := map[string]string{}
@@ -660,10 +660,10 @@ func TestArchiveReopensWithPersistedProjection(t *testing.T) {
 	reopened, err := dbs.Open(t.Context(), manifest.MainClientID)
 	require.NoError(t, err)
 	defer reopened.Close()
-	rows, err := reopened.ControlRows(t.Context(), archiveTestTrace, manifest.HighWater.Logs, want)
+	rows, err := reopened.ControlRows(t.Context(), archiveTestTrace, sess.sessionID, manifest.HighWater.Logs, want)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	data, _, err := buildArchiveBootstrap(t.Context(), reopened, manifest, clientdb.HighWater{Spans: manifest.HighWater.Spans, Logs: manifest.HighWater.Logs, Metrics: manifest.HighWater.Metrics}, want, time.Now())
+	data, _, err := buildArchiveBootstrap(t.Context(), reopened, manifest, sess.sessionID, clientdb.HighWater{Spans: manifest.HighWater.Spans, Logs: manifest.HighWater.Logs, Metrics: manifest.HighWater.Metrics}, want, time.Now())
 	require.NoError(t, err)
 	require.NotEmpty(t, data)
 }

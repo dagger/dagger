@@ -78,7 +78,7 @@ func TestArchiveIndexRevisionAndReopening(t *testing.T) {
 	want := agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{a.Key: 9}}
 	cut, err := db.Checkpoint(t.Context())
 	require.NoError(t, err)
-	rows, err := db.ControlRows(t.Context(), traceID, cut.Logs, want)
+	rows, err := db.ControlRows(t.Context(), traceID, "session", cut.Logs, want)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.EqualValues(t, 1, rows[0].ID)
@@ -86,12 +86,61 @@ func TestArchiveIndexRevisionAndReopening(t *testing.T) {
 	db, err = openStore(t.Context(), root, "client", telemetryTailBudget)
 	require.NoError(t, err)
 	defer db.Close()
-	rows, err = db.ControlRows(t.Context(), traceID, cut.Logs, want)
+	rows, err = db.ControlRows(t.Context(), traceID, "session", cut.Logs, want)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	want.Agents[a.Key] = 10
-	_, err = db.ControlRows(t.Context(), traceID, cut.Logs, want)
+	_, err = db.ControlRows(t.Context(), traceID, "session", cut.Logs, want)
 	require.Error(t, err, "latest received state is not evidence of producer completeness")
+}
+
+// A store continued by a later session holds both sessions' control records
+// for the trace. Each session seals its own namespace: the earlier session's
+// final projections neither count against the later one's witness nor block
+// its cut, and the later one's rows past the earlier cut don't block that.
+func TestArchiveControlRowsPerSession(t *testing.T) {
+	const traceID = "01000000000000000000000000000000"
+	db, err := openStore(t.Context(), t.TempDir(), "client", telemetryTailBudget)
+	require.NoError(t, err)
+	defer db.Close()
+	appendAgent := func(a agentcontrol.Agent) {
+		var attrs []*commonpb.KeyValue
+		r := a.Record()
+		r.WalkAttributes(func(kv attribute.KeyValue) bool {
+			attrs = append(attrs, &commonpb.KeyValue{Key: string(kv.Key), Value: telemetry.LogValueToPB(kv.Value)})
+			return true
+		})
+		encoded, err := MarshalProtoList(attrs)
+		require.NoError(t, err)
+		body, err := proto.Marshal(telemetry.LogValueToPB(r.Body()))
+		require.NoError(t, err)
+		_, err = db.AppendLogs([]Log{{TraceID: sql.NullString{String: traceID, Valid: true}, Attributes: encoded, Body: body}})
+		require.NoError(t, err)
+	}
+	agent := func(session, handle string, rev int64) agentcontrol.Agent {
+		return agentcontrol.Agent{Key: agentcontrol.Key{Namespace: agentcontrol.Namespace{Session: session, Trace: traceID, Incarnation: session + "-inc"}, Handle: handle}, Revision: rev, State: "IDLE", Digest: "recipe"}
+	}
+	first := agent("first", "worker", 3)
+	appendAgent(first)
+	firstCut, err := db.Checkpoint(t.Context())
+	require.NoError(t, err)
+	second := agent("second", "worker", 1)
+	appendAgent(second)
+	appendAgent(agent("second", "helper", 2))
+
+	rows, err := db.ControlRows(t.Context(), traceID, "first", firstCut.Logs, agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{first.Key: 3}})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 1, rows[0].ID)
+
+	cut, err := db.Checkpoint(t.Context())
+	require.NoError(t, err)
+	helper := agent("second", "helper", 2)
+	rows, err = db.ControlRows(t.Context(), traceID, "second", cut.Logs, agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{second.Key: 1, helper.Key: 2}})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.EqualValues(t, 2, rows[0].ID)
+	require.EqualValues(t, 3, rows[1].ID)
 }
 
 func TestAgentSpanIDs(t *testing.T) {
@@ -141,7 +190,7 @@ func TestArchiveCallPayload(t *testing.T) {
 	require.Error(t, err)
 
 	// A malformed payload fails only its own lookup, not the trace's control rows.
-	_, err = db.ControlRows(t.Context(), traceID, 4, agentcontrol.Expectation{})
+	_, err = db.ControlRows(t.Context(), traceID, "session", 4, agentcontrol.Expectation{})
 	require.NoError(t, err)
 }
 
