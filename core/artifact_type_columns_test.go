@@ -273,10 +273,29 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rest.Entries, 3)
 	}
+	item := *entries[0]
+	item.Node = item.Node.Parent
+	item.Path = []string{item.ModuleName, "before"}
+	item.TypeName = "Sample"
+	collection := item
+	collection.Node = item.Node.Parent
+	collection.TypeName = "Samples"
+	endpoints := &Artifacts{Entries: []*Artifact{&collection, &item}}
+	remaining, err := endpoints.WithoutURI(&dagaddress.Address{Matrix: "Sample"})
+	require.NoError(t, err)
+	require.Len(t, remaining.Entries, 1)
+	require.Equal(t, "Samples", remaining.Entries[0].TypeName)
+	_, err = remaining.URI()
+	require.ErrorContains(t, err, "cannot express exclusion")
 	old, err := dagaddress.Parse("dag://?sample=before.same")
 	require.NoError(t, err)
 	selected, err := all.FilterURI(old)
 	require.NoError(t, err)
+	matrix, err := selected.FilterURI(&dagaddress.Address{Matrix: "Sample.testFile"})
+	require.NoError(t, err)
+	matrix, err = matrix.BindDimensions()
+	require.NoError(t, err)
+	require.Equal(t, "dag://#Sample.testFile&sample=first.before.same&sample=second.before.same", mustSelectionURI(t, matrix))
 	selected, err = selected.expand(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 2)

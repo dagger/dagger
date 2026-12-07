@@ -184,6 +184,9 @@ func (capture *artifactPreviewCapture) parseSelection(args []string) (*artifactP
 	var address *dagaddress.Address
 	if len(addresses) == 1 {
 		address = addresses[0]
+		if address.Matrix != "" {
+			return nil, fmt.Errorf("this preview requires a v2 path selector")
+		}
 		if address.Absolute {
 			return nil, fmt.Errorf("preview does not contain workspace addresses")
 		}

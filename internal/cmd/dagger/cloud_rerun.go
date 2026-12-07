@@ -71,7 +71,7 @@ checks locally against your working tree.`,
 }
 
 func init() {
-	cloudRerunCmd.Flags().StringArrayVar(&cloudRerunChecks, "check", nil, "Re-run a specific check by name (repeatable; outermost checks only)")
+	cloudRerunCmd.Flags().StringArrayVar(&cloudRerunChecks, "check", nil, "Re-run a check by name or native CI trace ID (repeatable)")
 	cloudRerunCmd.Flags().BoolVar(&cloudRerunFailed, "failed", false, "Re-run the failed checks (the default when no --check is given)")
 	cloudRerunCmd.Flags().BoolVar(&cloudRerunAll, "all", false, "Re-run every check, including ones that passed")
 	cloudRerunCmd.Flags().StringVar(&cloudRerunCommit, "commit", "", "Target a specific commit SHA instead of the current HEAD")
@@ -116,7 +116,7 @@ func (cli *CloudCLI) Rerun(cmd *cobra.Command, _ []string) error {
 	// Re-run candidates come from the commit's full check set (including internal
 	// checks like "load"), not the visible-filtered rows, so a failed load check
 	// is re-runnable even when it hides public checks.
-	targets, err := cloudRerunTargets(latestCloudChecksByName(commit.Checks))
+	targets, err := cloudRerunTargets(commit.Checks)
 	if errors.Is(err, errNoCloudRerunTargets) {
 		fmt.Fprintln(cmd.OutOrStdout(), "No failed checks to re-run. Use --all to re-run every check, or --check NAME to pick one.")
 		return nil
@@ -249,7 +249,8 @@ func cloudRerunTargetAddresses(ctx context.Context) ([]string, error) {
 // cloudRerunTargets picks which of the commit's checks to re-run based on the
 // selector flags: explicit --check names, --all, or (the default) the failed
 // checks only.
-func cloudRerunTargets(checks []cloudapi.Check) ([]cloudapi.Check, error) {
+func cloudRerunTargets(attempts []cloudapi.Check) ([]cloudapi.Check, error) {
+	checks := latestCloudChecksByName(attempts)
 	if len(cloudRerunChecks) > 0 {
 		byName := make(map[string]cloudapi.Check, len(checks))
 		for _, c := range checks {
@@ -258,11 +259,22 @@ func cloudRerunTargets(checks []cloudapi.Check) ([]cloudapi.Check, error) {
 		var targets []cloudapi.Check
 		var missing []string
 		for _, name := range cloudRerunChecks {
-			// Accept the dag:// address the trace suggests, so the re-run command
-			// it prints works as-is. Cloud check names carry no scheme.
-			// A trace names a collection check by a projected address, whose
-			// short type key names one Cloud check by suffix.
 			key := stripDAGScheme(name)
+			if _, found := byName[key]; !found && name != "" {
+				var registered string
+				for _, attempt := range attempts {
+					if attempt.TraceID != name {
+						continue
+					}
+					if registered != "" && registered != attempt.Name {
+						return nil, fmt.Errorf("trace %s contains multiple Cloud checks; select one by name", name)
+					}
+					registered = attempt.Name
+				}
+				if registered != "" {
+					key = stripDAGScheme(registered)
+				}
+			}
 			if _, ok := byName[key]; !ok {
 				if matches := artifact.MatchTypeKey(slices.Sorted(maps.Keys(byName)), key); len(matches) == 1 {
 					key = matches[0]

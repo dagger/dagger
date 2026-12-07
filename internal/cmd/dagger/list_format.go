@@ -12,8 +12,8 @@ import (
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/internal/shellarg"
 	"github.com/spf13/cobra"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 func validateArtifactListFormat(format string) error {
@@ -291,7 +291,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	if addr.Matrix != "" {
 		addr.Absolute = false
 		for _, option := range append([]string{addr.String()}, replay...) {
-			quoted, err := quoteArtifactArgument(option)
+			quoted, err := shellarg.Quote(option)
 			if err != nil {
 				return "", err
 			}
@@ -326,7 +326,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 				continue
 			}
 			if key.Dimension == artifact.ModuleDimension && item.ModuleFlag != "" {
-				quoted, err := quoteArtifactArgument("--" + item.ModuleFlag)
+				quoted, err := shellarg.Quote("--" + item.ModuleFlag)
 				if err != nil {
 					return "", err
 				}
@@ -344,7 +344,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 			if display, ok := item.DisplayKeys[key.Dimension]; !modern && ok {
 				value = display
 			}
-			quoted, err := quoteArtifactArgument(value)
+			quoted, err := shellarg.Quote(value)
 			if err != nil {
 				return "", err
 			}
@@ -362,7 +362,7 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	}
 
 	for _, option := range replay {
-		quoted, err := quoteArtifactArgument(option)
+		quoted, err := shellarg.Quote(option)
 		if err != nil {
 			return "", err
 		}
@@ -388,7 +388,7 @@ func artifactCLIWorkspaceArguments(addr *dagaddress.Address, options []string) (
 		replay = append(replay, options[i])
 	}
 	if selected {
-		quoted, err := quoteArtifactArgument(workspace)
+		quoted, err := shellarg.Quote(workspace)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -412,20 +412,7 @@ func artifactCLIPathArgument(item listedArtifact, addr *dagaddress.Address) (str
 		}
 	}
 	if item.CLIPath != "" || len(selector.Query) > 0 {
-		return quoteArtifactArgument(selector.String())
+		return shellarg.Quote(selector.String())
 	}
 	return "", nil
-}
-
-func quoteArtifactArgument(value string) (string, error) {
-	// Quote also handles newlines, so every item stays on one physical line.
-	quoted, err := syntax.Quote(value, syntax.LangBash)
-	if err != nil {
-		return "", err
-	}
-	// Protect interactive shell history expansion too.
-	if strings.Contains(value, "!") && !strings.HasPrefix(quoted, "$'") {
-		quoted = "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
-	}
-	return quoted, nil
 }

@@ -122,7 +122,7 @@ func mergeScopeArtifacts(ctx context.Context, bound []*Artifact, shadowed, fresh
 			result.CollectionRoots = append(result.CollectionRoots, root.Clone())
 		}
 	}
-	if Supports(ctx, ArtifactTypeColumnsVersion) {
+	if len(bound) > 0 && len(workspace.AllPaths) > 0 && Supports(ctx, ArtifactTypeColumnsVersion) {
 		kept := func(p artifact.Path) bool { name := ArtifactTypeName(p.Module); return !shadowed[name] || yields[name] }
 		wsPaths := slices.DeleteFunc(slices.Clone(workspace.AllPaths), func(p artifact.Path) bool { return !kept(p) })
 		boundPaths := slices.DeleteFunc(slices.Clone(boundSchema.AllPaths), func(p artifact.Path) bool { return yields[ArtifactTypeName(p.Module)] })

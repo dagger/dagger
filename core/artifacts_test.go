@@ -53,7 +53,7 @@ func TestArtifactCurrentSpellingExecutesLegacyField(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 1)
 	require.Equal(t, []string{"e2e-tests/e2e-test"}, selected.Selector.Paths)
-	require.Equal(t, "dag://e2e-tests/e2e-test", selected.URI())
+	require.Equal(t, "dag://e2e-tests/e2e-test", mustSelectionURI(t, selected))
 	requireRoundTrip(t, all, selected)
 	var output dagql.String
 	require.NoError(t, selected.Entries[0].Node.DagqlValue(ctx, &output))
@@ -192,7 +192,7 @@ func TestArtifactCanonicalPatterns(t *testing.T) {
 	selected, err = selected.FilterPattern("*/k8s-cluster")
 	require.NoError(t, err)
 	require.Equal(t, []string{"e2e-tests/k8s-cluster"}, selected.Selector.Paths)
-	require.NotContains(t, selected.URI(), "{")
+	require.NotContains(t, mustSelectionURI(t, selected), "{")
 	requireRoundTrip(t, all, selected)
 	empty, err := selected.FilterPattern("other/*")
 	require.NoError(t, err)
@@ -221,7 +221,7 @@ func TestArtifactQuestionMarkPatternURIRoundTrip(t *testing.T) {
 	selected, err := all.FilterPattern("scan?")
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 2)
-	address, err := dagaddress.Parse(selected.URI())
+	address, err := dagaddress.Parse(mustSelectionURI(t, selected))
 	require.NoError(t, err)
 	replayed, err := all.FilterURI(address)
 	require.NoError(t, err)
@@ -310,4 +310,11 @@ func TestArtifactParentDirectivesAreImmediate(t *testing.T) {
 	require.Len(t, excluded.Entries, 2)
 	require.Equal(t, []string{"child", "grandchild"}, excluded.Entries[0].Path)
 	require.Equal(t, []string{"load"}, excluded.Entries[1].Path)
+}
+
+func mustSelectionURI(t *testing.T, a *Artifacts) string {
+	t.Helper()
+	uri, err := a.URI()
+	require.NoError(t, err)
+	return uri
 }

@@ -1761,7 +1761,8 @@ class Artifact(Type):
         dimension_keys: bool | None = True,
         type_assertion: bool | None = False,
     ) -> str:
-        """The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+        """The DAG address of this matrix row, such as
+        dag://#GolangTest.test&golang-test=TestFoo.
 
         Parameters
         ----------

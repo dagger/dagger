@@ -20,7 +20,7 @@ CHECKS  ✘ 1 failed
   ! generated files are not up to date
 
 RUN LOCALLY
-  dagger check "dag://#Viztest.generateStale.stale"
+  dagger check 'dag://#Viztest.generateStale.stale'
 
 REGENERATE
-  dagger generate "dag://#Viztest.generateStale"
+  dagger generate 'dag://#Viztest.generateStale'

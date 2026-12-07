@@ -31,6 +31,11 @@ func TestMatrixTables(t *testing.T) {
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, groups, false, true))
 	require.Equal(t, "Cases (1 item)\n  SUITE  CASE\n  go     b\n\nDocs (2 items)\n  internal-docs\n  public-docs\n\nDev (1 item)\n", out.String())
+
+	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"))
+	out.Reset()
+	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
+	require.Contains(t, out.String(), "  Cases.lint (1 item)\n  Cases.test (1 item)\n")
 }
 
 func TestMatrixLinks(t *testing.T) {

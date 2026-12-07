@@ -227,7 +227,7 @@ func TestArtifactCollectionDimensionBinding(t *testing.T) {
 		uri, err := expanded.Entries[0].URI(ArtifactURIOpts{DimensionKeys: true})
 		require.NoError(t, err)
 		require.Equal(t, "dag://?artifact-item=items&app-items-item=a", uri)
-		for _, printed := range []string{uri, expanded.URI()} {
+		for _, printed := range []string{uri, mustSelectionURI(t, expanded)} {
 			addr, err := dagaddress.Parse(printed)
 			require.NoError(t, err)
 			roundTrip, err := all.FilterURI(addr)
@@ -270,7 +270,7 @@ func TestArtifactCollectionExactEndpoints(t *testing.T) {
 	items, err := wildcard.Expand(context.Background())
 	require.NoError(t, err)
 	require.Len(t, items.Entries, 3)
-	addr, err := dagaddress.Parse(wildcard.URI())
+	addr, err := dagaddress.Parse(mustSelectionURI(t, wildcard))
 	require.NoError(t, err)
 	roundTrip, err := all.FilterURI(addr)
 	require.NoError(t, err)

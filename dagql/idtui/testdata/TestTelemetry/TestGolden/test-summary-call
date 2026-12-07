@@ -25,6 +25,6 @@ CHECKS  ✘ 1 failed
     ✔ 2 passed
 
 RUN LOCALLY
-  dagger check "testSummary"
+  dagger check testSummary
 
 Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

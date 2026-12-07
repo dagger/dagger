@@ -511,9 +511,6 @@ func (*artifactsSchema) uri(_ context.Context, parent *core.Artifacts, _ struct{
 		}
 		workspaceID = id.EngineResultID()
 	}
-	if len(parent.Selector.ExcludedURIs) > 0 {
-		return "", fmt.Errorf("one DAG address cannot express collection key exclusions")
-	}
 	bound, err := parent.BindDimensions()
 	if err != nil {
 		return "", err
@@ -525,13 +522,7 @@ func (*artifactsSchema) uri(_ context.Context, parent *core.Artifacts, _ struct{
 		}
 		return "", fmt.Errorf("one DAG address cannot express alternatives across dimensions %q", group)
 	}
-	if len(bound.Selector.IncludeMatrices) > 0 {
-		return "", fmt.Errorf("one DAG address cannot express a union of matrices and paths")
-	}
-	if bound.Selector.Matrix != "" && len(bound.Selector.Paths) > 0 {
-		return "", fmt.Errorf("one DAG address cannot express both a matrix and a path filter")
-	}
-	return bound.URI(), nil
+	return bound.URI()
 }
 
 // expandArtifacts enumerates the selected collections' keys. Each collection

@@ -28,7 +28,7 @@ func TestArtifactAbsentDimension(t *testing.T) {
 			selected, err := tc.selection.SchemaSelection()
 			require.NoError(t, err)
 			require.Len(t, selected.Entries, tc.count)
-			addr, err := dagaddress.Parse(selected.URI())
+			addr, err := dagaddress.Parse(mustSelectionURI(t, selected))
 			require.NoError(t, err)
 			roundtrip, err := all.FilterURI(addr)
 			require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestArtifactAbsentDimensionPersistence(t *testing.T) {
 	decoded, err := (&Artifacts{}).DecodePersistedObject(t.Context(), dagql.NewPersistDecodeContext(nil, 0, nil), encoded.JSON)
 	require.NoError(t, err)
 	require.Equal(t, selected.Selector, decoded.(*Artifacts).Selector)
-	require.Equal(t, "dag://?!Checks", decoded.(*Artifacts).URI())
+	require.Equal(t, "dag://?!Checks", mustSelectionURI(t, decoded.(*Artifacts)))
 }
 
 func TestArtifactAbsentDimensionLoadFailure(t *testing.T) {

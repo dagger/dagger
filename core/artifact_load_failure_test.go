@@ -42,7 +42,7 @@ func filterURI(t *testing.T, selection *Artifacts, uri string) *Artifacts {
 // requireRoundTrip checks that the selection's own address selects it again.
 func requireRoundTrip(t *testing.T, all, selected *Artifacts) {
 	t.Helper()
-	require.Equal(t, schemaPaths(t, selected), schemaPaths(t, filterURI(t, all, selected.URI())), "replaying %s", selected.URI())
+	require.Equal(t, schemaPaths(t, selected), schemaPaths(t, filterURI(t, all, mustSelectionURI(t, selected))), "replaying %s", mustSelectionURI(t, selected))
 }
 
 func TestArtifactLoadFailureFilters(t *testing.T) {

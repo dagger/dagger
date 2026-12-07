@@ -1010,11 +1010,82 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 	return selected, nil
 }
 
+func (a *Artifacts) selectorForURI() (ArtifactSelector, error) {
+	sel := a.Selector.clone()
+	if len(sel.ExcludedURIs) > 0 {
+		return sel, fmt.Errorf("one DAG address cannot express exclusion of %s", strings.Join(sel.ExcludedURIs, ", "))
+	}
+	if len(sel.IncludeMatrices) > 0 {
+		return sel, fmt.Errorf("one DAG address cannot express a union of matrices and paths")
+	}
+	if sel.Matrix == "" && !slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys }) {
+		return sel, nil
+	}
+	installs := map[string]map[string]bool{}
+	for _, root := range a.CollectionRoots {
+		node := root.Node
+		if node == nil || node.CollectionDimension == nil {
+			continue
+		}
+		id := node.CollectionDimension.CollectionType
+		if installs[id] == nil {
+			installs[id] = map[string]bool{}
+		}
+		installs[id][node.CollectionInstall] = true
+	}
+	qualified := func(f ArtifactDimensionFilter) bool {
+		prefixes := installs[f.Dimension]
+		return f.Keys != nil && (len(prefixes) > 1 || len(prefixes) == 1 && !prefixes[""])
+	}
+	if sel.Matrix == "" && slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys && qualified(f) }) {
+		selected, err := a.SchemaSelection()
+		if err != nil {
+			return sel, err
+		}
+		if len(selected.Entries) == 0 {
+			sel.Paths = []string{}
+			return sel, nil
+		}
+		sel.Matrix = selected.Entries[0].MatrixName()
+		if sel.Matrix == "" || slices.ContainsFunc(selected.Entries, func(e *Artifact) bool { return e.MatrixName() != sel.Matrix }) {
+			return sel, fmt.Errorf("one DAG address cannot express install-qualified keys across multiple matrices")
+		}
+	}
+	if sel.Matrix == "" {
+		return sel, nil
+	}
+	if len(sel.Paths) > 0 {
+		return sel, fmt.Errorf("one DAG address cannot express both a matrix and a path filter")
+	}
+	filters := sel.Dimensions
+	sel.Dimensions = nil
+	for _, f := range filters {
+		if !f.MatrixKeys && qualified(f) {
+			keys := f.Keys
+			f.Keys = []string{}
+			for _, prefix := range slices.Sorted(maps.Keys(installs[f.Dimension])) {
+				for _, k := range keys {
+					if prefix != "" {
+						k = prefix + "." + k
+					}
+					f.Keys = append(f.Keys, k)
+				}
+			}
+		}
+		f.MatrixKeys = true
+		sel.addDimension(f)
+	}
+	return sel, nil
+}
+
 // URI is the selector for the whole selection: filterUri(uri) selects the
 // same set. Include patterns and chained filters are normalized; an empty
 // selection prints as the empty alternation "{}".
-func (a *Artifacts) URI() string {
-	sel := a.Selector
+func (a *Artifacts) URI() (string, error) {
+	sel, err := a.selectorForURI()
+	if err != nil {
+		return "", err
+	}
 	addr := &dagaddress.Address{HasScheme: true, Matrix: sel.Matrix}
 	empty := sel.Paths != nil && len(sel.Paths) == 0 || sel.Types != nil && len(sel.Types) == 0
 	for _, dim := range sel.Dimensions {
@@ -1025,7 +1096,7 @@ func (a *Artifacts) URI() string {
 	if empty {
 		addr.Matrix = ""
 		addr.Path = "{}"
-		return addr.String()
+		return addr.String(), nil
 	}
 	for _, typ := range slices.Sorted(slices.Values(sel.Types)) {
 		if name := ArtifactTypeName(typ); !slices.Contains(addr.Types, name) {
@@ -1064,7 +1135,7 @@ func (a *Artifacts) URI() string {
 			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: dim.Dimension, Key: key, HasKey: true})
 		}
 	}
-	return addr.String()
+	return addr.String(), nil
 }
 
 // ErrNoArtifactMatch reports a selection that requires one artifact and has
@@ -1074,11 +1145,16 @@ var ErrNoArtifactMatch = errors.New("no artifact matches")
 // One requires exactly one artifact. Several matches are listed, one address
 // per line, so the caller can copy the correct one.
 func (a *Artifacts) One(ctx context.Context) (*Artifact, error) {
-	switch len(a.Entries) {
-	case 1:
+	if len(a.Entries) == 1 {
 		return a.Entries[0].WithDimensionDisplay(a.Dimensions()), nil
+	}
+	label, err := a.URI()
+	if err != nil {
+		label = "selection"
+	}
+	switch len(a.Entries) {
 	case 0:
-		return nil, fmt.Errorf("%w %s", ErrNoArtifactMatch, a.URI())
+		return nil, fmt.Errorf("%w %s", ErrNoArtifactMatch, label)
 	default:
 		lines := make([]string, 0, len(a.Entries))
 		for _, artifact := range a.Entries {
@@ -1088,7 +1164,7 @@ func (a *Artifacts) One(ctx context.Context) (*Artifact, error) {
 			}
 			lines = append(lines, uri)
 		}
-		return nil, fmt.Errorf("%s matches %d artifacts:\n%s", a.URI(), len(a.Entries), strings.Join(lines, "\n"))
+		return nil, fmt.Errorf("%s matches %d artifacts:\n%s", label, len(a.Entries), strings.Join(lines, "\n"))
 	}
 }
 
@@ -1520,5 +1596,12 @@ func (a *Artifacts) WithoutURI(address *dagaddress.Address) (*Artifacts, error) 
 	if err != nil {
 		return nil, err
 	}
-	return a.WithoutArtifacts(excluded)
+	remaining, err := a.WithoutArtifacts(excluded)
+	if err == nil && address.Matrix != "" {
+		excludedPaths := excluded.exactPaths()
+		if slices.ContainsFunc(remaining.Entries, func(e *Artifact) bool { return slices.Contains(excludedPaths, strings.Join(e.Path, "/")) }) {
+			remaining.Selector.ExcludedURIs = append(remaining.Selector.ExcludedURIs, address.String())
+		}
+	}
+	return remaining, err
 }

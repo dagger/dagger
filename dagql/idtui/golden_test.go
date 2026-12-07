@@ -289,7 +289,7 @@ main = true
 				require.Contains(t, out, "+stale world")
 				require.Contains(t, out, "+brand new")
 				require.Contains(t, out, "generated files are not up to date")
-				require.Contains(t, out, `dagger generate "dag://#Viztest.generateStale"`)
+				require.Contains(t, out, `dagger generate 'dag://#Viztest.generateStale'`)
 			},
 			LogTest: assertStalePatchLogged,
 		},

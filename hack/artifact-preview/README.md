@@ -1,8 +1,7 @@
-# Artifact list preview
+# Artifact list preview (v2)
 
-Replay saved workspace data without an engine. The utility calls the current
-flattening code, link pruning code, and CLI renderer. It does not evaluate leaf
-artifacts.
+Replay saved workspace data with the v2 CLI renderer. Use Dagger CLI
+`v1.0.0-beta.31` for both capture queries below.
 
 On Linux:
 
@@ -136,7 +135,6 @@ docker run --rm -i -v /tmp/artifact-preview:/preview:ro alpine:3.22 \
   /preview - check -l < input.json
 ```
 
-The utility uses the same canonical coordinates, column pruning, and table
-renderer as the CLI. Tables keep columns whose values differ in the selected
+The utility uses the v2 coordinates, column pruning, and table renderer. Tables keep columns whose values differ in the selected
 rows. Each row ends with its DAG link. Collection listings expand items by
 default. CLI format emits complete commands.

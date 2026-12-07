@@ -45,6 +45,7 @@ import (
 	"github.com/dagger/dagger/dagql/idtui/multiprefixw"
 	"github.com/dagger/dagger/engine/agentcontrol"
 	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/internal/shellarg"
 	"github.com/dagger/dagger/util/cleanups"
 	telemetry "github.com/dagger/otel-go"
 
@@ -4821,7 +4822,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	// Native CI reports a collection as its group check, so a CI re-run
 	// targets the group. Locally, each failed item is its own re-runnable
 	// check, named by the address that selects it; the group itself is only
-	// suggested when no item failed (e.g. it was cancelled before any ran).
+	// suggested for legacy groups when no item failed.
 	var ciNames []string
 	seenCI := map[string]bool{}
 	add := func(n *dagui.CheckNode) {
@@ -4832,7 +4833,10 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		if group := collectionGroupOf(n.Span); group != nil {
 			ciName = group.CheckName
 		}
-		if !seenCI[ciName] {
+		if strings.HasPrefix(ciName, "dag://#") {
+			ciName = fe.traceID
+		}
+		if ciName != "" && !seenCI[ciName] {
 			seenCI[ciName] = true
 			ciNames = append(ciNames, ciName)
 		}
@@ -4845,6 +4849,15 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 				}
 			}
 			if failedItem {
+				return
+			}
+			if strings.HasPrefix(n.Name, "dag://#") {
+				// A cancelled group may represent only part of a matrix.
+				for _, item := range n.Children {
+					if strings.HasPrefix(item.Name, n.Name+"&") {
+						addLocal(item)
+					}
+				}
 				return
 			}
 		}
@@ -4872,22 +4885,37 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		}
 	}
 
-	if len(names) == 0 {
+	if len(ciNames) == 0 && len(names) == 0 {
 		return nil
 	}
 
 	out := NewOutput(io.Discard, termenv.WithProfile(fe.profile))
 	var lines []string
 
+	appendCommand := func(lines []string, command string, args ...string) []string {
+		for _, arg := range args {
+			word, err := shellarg.Quote(arg)
+			if err != nil {
+				return lines
+			}
+			command += " " + word
+		}
+		return append(lines, command)
+	}
+
 	// Re-run the check in CI (Dagger native CI only, scoped to the trace's
 	// commit). A distinct section from the local reproduce: it kicks off a fresh
 	// Cloud run, it doesn't run anything here.
-	if fe.ciMeta != nil && fe.ciMeta.isNativeCI && fe.ciMeta.commit != "" {
+	if len(ciNames) > 0 && fe.ciMeta != nil && fe.ciMeta.isNativeCI && fe.ciMeta.commit != "" {
 		body := make([]string, 0, len(ciNames))
 		for _, name := range ciNames {
-			body = append(body, fmt.Sprintf("dagger cloud checks rerun --commit %s --check %q", fe.ciMeta.commit, name))
+			body = appendCommand(body, "dagger cloud checks rerun", "--commit", fe.ciMeta.commit, "--check", name)
 		}
 		lines = append(lines, reportSectionLines(out, fe.agentStyle(), "RE-RUN IN CI", body)...)
+	}
+
+	if len(names) == 0 {
+		return lines
 	}
 
 	// Run the check locally to reproduce (and then fix) the failure against your
@@ -4896,7 +4924,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 	heading := "RUN LOCALLY"
 	body := make([]string, 0, len(names))
 	for _, name := range names {
-		body = append(body, fmt.Sprintf("dagger check %q", name))
+		body = appendCommand(body, "dagger check", name)
 	}
 	if hook := fe.RerunSuggestion; hook != nil {
 		hookHeading, hookBody := hook(names)
@@ -4924,7 +4952,7 @@ func (fe *frontendPretty) renderRerunSection(zoomed *dagui.Span) []string {
 		}
 		body := make([]string, 0, len(generators))
 		for _, gen := range generators {
-			body = append(body, fmt.Sprintf("%s %q", cmd, gen))
+			body = appendCommand(body, cmd, gen)
 		}
 		if len(lines) > 0 {
 			lines = append(lines, "")

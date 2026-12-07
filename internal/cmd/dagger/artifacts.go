@@ -614,6 +614,29 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 			item.Matrix = addr
 			item.URI = addr.String()
 		}
+		for _, typ := range response.Node.Types {
+			scheme := cliName(typ.Name)
+			if names[scheme] != "" {
+				continue
+			}
+			// HTTPClient and HttpClient, for example, share a URI scheme.
+			typed := selection.FilterTypes([]string{typ.Name})
+			rows, err := readListedArtifacts(ctx, dag, typed, artifactListOptions{absolute: opts.absolute, linksOnly: true})
+			if err != nil {
+				return nil, err
+			}
+			exact := make(map[string]bool, len(rows))
+			for _, row := range rows {
+				if row.Matrix != nil {
+					exact[row.URI] = true
+				}
+			}
+			for i := range items {
+				if items[i].ResultType == scheme && exact[items[i].URI] {
+					items[i].ResultType = typ.Name
+				}
+			}
+		}
 		return items, nil
 	}
 	if opts.linksOnly && !opts.group {

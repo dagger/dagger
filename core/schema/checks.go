@@ -2,9 +2,9 @@ package schema
 
 import (
 	"context"
-	"github.com/dagger/dagger/core/dagaddress"
 
 	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/telemetryattrs"
