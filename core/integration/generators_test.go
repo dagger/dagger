@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/dagger/util/lockfile"
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -238,7 +239,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					}).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Regexp(t, `dag://\?name=changesetFailure.*ERROR`, out)
+				require.Regexp(t, strcase.ToCamel(tc.path)+`\.changesetFailure.*ERROR`, out)
 				require.Contains(t, out, "could not generate the changeset")
 			})
 		})
@@ -441,8 +442,9 @@ func (GeneratorsSuite) TestGeneratorsInstalledInWorkspace(ctx context.Context, t
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "dag+generator://?name=generateFiles")
-				require.Contains(t, out, "dag+generator://?name=generateOtherFiles")
+				prefix := "dag://#" + strcase.ToCamel(tc.path) + "."
+				require.Contains(t, out, prefix+"generateFiles")
+				require.Contains(t, out, prefix+"generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -1260,7 +1262,7 @@ module = "bad"
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, strings.Fields(out), "dag+generator://bad/generate?module=bad")
+	require.Contains(t, strings.Fields(out), "dag://#WorkspaceSDK.generate")
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {

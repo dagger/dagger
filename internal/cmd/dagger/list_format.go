@@ -288,6 +288,17 @@ func artifactCLIArguments(item listedArtifact, names map[string]string, options 
 	if err != nil {
 		return "", err
 	}
+	if addr.Matrix != "" {
+		addr.Absolute = false
+		for _, option := range append([]string{addr.String()}, replay...) {
+			quoted, err := quoteArtifactArgument(option)
+			if err != nil {
+				return "", err
+			}
+			args = append(args, quoted)
+		}
+		return strings.Join(args, " "), nil
+	}
 	selector, err := artifactCLIPathArgument(item, addr)
 	if err != nil {
 		return "", err

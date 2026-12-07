@@ -50,7 +50,7 @@ defmodule Dagger.Artifact do
   end
 
   @doc """
-  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+  The keys that select this row in its matrix.
   """
   @spec dimension_keys(t(), [{:all, boolean() | nil}]) ::
           {:ok, [Dagger.ArtifactDimensionKey.t()]} | {:error, term()}
@@ -132,7 +132,7 @@ defmodule Dagger.Artifact do
   end
 
   @doc """
-  The artifact's DAG address, such as dag://engine-dev/playground.
+  The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
   """
   @spec uri(t(), [
           {:absolute, boolean() | nil},

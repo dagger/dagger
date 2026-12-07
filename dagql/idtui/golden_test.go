@@ -289,7 +289,7 @@ main = true
 				require.Contains(t, out, "+stale world")
 				require.Contains(t, out, "+brand new")
 				require.Contains(t, out, "generated files are not up to date")
-				require.Contains(t, out, `dagger generate "dag+generator://?name=generateStale"`)
+				require.Contains(t, out, `dagger generate "dag://#Viztest.generateStale"`)
 			},
 			LogTest: assertStalePatchLogged,
 		},
@@ -303,7 +303,7 @@ main = true
 			Check:    true,
 			Fail:     true,
 			FuzzyTest: func(t *testctx.T, out string) {
-				require.Contains(t, out, "dag+check://?name=generateFail.stale")
+				require.Contains(t, out, "dag://#Viztest.generateFail.stale")
 				require.Contains(t, out, "boom")
 				require.NotContains(t, out, "generated files are not up to date")
 				require.NotContains(t, out, "REGENERATE")
@@ -497,7 +497,7 @@ func assertStalePatchLogged(t *testctx.T, db *dagui.DB, logs []sdklog.Record) {
 			continue
 		}
 		span := db.Spans.Map[db.LogTargetSpanID(rec)]
-		if span == nil || span.CheckName != "dag+check://?name=generateStale.stale" {
+		if span == nil || span.CheckName != "dag://#Viztest.generateStale.stale" {
 			continue
 		}
 		patches++
@@ -519,7 +519,7 @@ func assertStalePatchLogged(t *testctx.T, db *dagui.DB, logs []sdklog.Record) {
 func assertFailedGeneratorNotSuggested(t *testctx.T, db *dagui.DB) {
 	var checks int
 	for _, span := range db.Spans.Order {
-		if span.CheckName != "dag+check://?name=generateFail.stale" {
+		if span.CheckName != "dag://#Viztest.generateFail.stale" {
 			continue
 		}
 		checks++

@@ -526,21 +526,17 @@ type Artifact implements Node {
   """
   workspace: Workspace
 
-  """The artifact's DAG address, such as dag://engine-dev/playground."""
+  """
+  The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+  """
   uri(
-    """
-    Prefix the workspace's Git address and commit:
-    dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace,
-    or its workspace has no Git address.
-    """
+    """Include the workspace Git address and commit."""
     absolute: Boolean = false
 
-    """
-    Include the dimension keys as a query. Without them, the address is a path selector.
-    """
+    """Include the row keys. Set false to select the whole matrix."""
     dimensionKeys: Boolean = true
 
-    """Include the artifact type in the scheme: dag+container://."""
+    """Include the artifact type in the scheme."""
     typeAssertion: Boolean = false
   ): String!
 
@@ -552,11 +548,9 @@ type Artifact implements Node {
   """
   path: [String!]!
 
-  """
-  The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-  """
+  """The keys that select this row in its matrix."""
   dimensionKeys(
-    """Return all artifact coordinates, including constant dimensions."""
+    """All row keys are included."""
     all: Boolean = false
   ): [ArtifactDimensionKey!]!
 
@@ -811,11 +805,9 @@ type Artifacts implements Node {
     uri: String!
   ): Artifacts!
 
-  """
-  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
-  """
+  """List the dimensions of the selected matrix rows."""
   dimensions(
-    """List all workspace schema dimensions without runtime discovery."""
+    """Include dimensions of selected matrices with no rows."""
     all: Boolean = false
   ): [String!]!
 

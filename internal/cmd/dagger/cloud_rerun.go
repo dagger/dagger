@@ -253,7 +253,7 @@ func cloudRerunTargets(checks []cloudapi.Check) ([]cloudapi.Check, error) {
 	if len(cloudRerunChecks) > 0 {
 		byName := make(map[string]cloudapi.Check, len(checks))
 		for _, c := range checks {
-			byName[c.Name] = c
+			byName[stripDAGScheme(c.Name)] = c
 		}
 		var targets []cloudapi.Check
 		var missing []string
@@ -311,6 +311,11 @@ func stripDAGScheme(name string) string {
 	addr, err := dagaddress.Parse(name)
 	if err != nil {
 		return name
+	}
+	if addr.Matrix != "" {
+		addr.Types = nil
+		addr.Absolute = false
+		return strings.TrimPrefix(addr.String(), "dag://#")
 	}
 	return addr.ArtifactPath("check")
 }

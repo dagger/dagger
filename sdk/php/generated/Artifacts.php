@@ -236,7 +236,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+     * List the dimensions of the selected matrix rows.
      */
     public function dimensions(?bool $all = false): array
     {

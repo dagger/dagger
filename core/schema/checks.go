@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"github.com/dagger/dagger/core/dagaddress"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -119,7 +120,7 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			name = "generator stale"
 		}
 		var span trace.Span
-		ctx, span = core.Tracer(ctx).Start(ctx, name, trace.WithAttributes(
+		ctx, span = core.Tracer(ctx).Start(ctx, dagaddress.SpanLabel(name), trace.WithAttributes(
 			attribute.Bool(telemetry.UIRollUpLogsAttr, true),
 			attribute.Bool(telemetry.UIRollUpSpansAttr, true),
 			attribute.String(telemetry.CheckNameAttr, name),

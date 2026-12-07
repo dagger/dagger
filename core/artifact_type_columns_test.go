@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/stretchr/testify/require"
@@ -236,4 +237,57 @@ func TestArtifactSchemaKeepsOnlySelectedModulesCollections(t *testing.T) {
 	require.Equal(t, []string{"app"}, roots)
 	require.NotContains(t, nodes, "tools")
 	require.NotContains(t, nodes, "dependencies")
+}
+
+func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
+	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View(ArtifactMatrixVersion)})
+	var entries []*Artifact
+	for _, install := range []string{"first", "second"} {
+		for _, field := range []string{"before", "after"} {
+			module := &ModTreeNode{Name: install, Parent: &ModTreeNode{}}
+			collection := &ModTreeNode{Name: field, Parent: module}
+			key := "same"
+			item := &ModTreeNode{Parent: collection, Name: "get", CollectionKey: &key, CollectionDimension: &ArtifactDimension{
+				Kind: "COLLECTION", Identifier: "Samples", CollectionType: "Samples", ItemType: "Sample", KeyName: "name",
+			}}
+			entries = append(entries, &Artifact{ModuleName: install, TypeName: "File", Path: []string{install, field, "test-file"}, Node: &ModTreeNode{Name: "testFile", Parent: item}})
+		}
+	}
+	all := &Artifacts{Entries: entries, CompleteSchema: true}
+	require.NoError(t, all.SetSchema(ctx, entries))
+	for _, entry := range entries {
+		uri, err := entry.URI(ArtifactURIOpts{Matrix: true, DimensionKeys: true})
+		require.NoError(t, err)
+		require.Equal(t, "dag://#Sample.testFile&sample="+entry.ModuleName+"."+entry.Node.Parent.Parent.Name+".same", uri)
+		addr, err := dagaddress.Parse(uri)
+		require.NoError(t, err)
+		hit, err := all.FilterURI(addr)
+		require.NoError(t, err)
+		resolved, err := hit.expand(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, resolved.Entries, 1)
+		require.Equal(t, entry.Path, resolved.Entries[0].Path)
+		rest, err := all.WithoutURI(addr)
+		require.NoError(t, err)
+		rest, err = rest.expand(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, rest.Entries, 3)
+	}
+	old, err := dagaddress.Parse("dag://?sample=before.same")
+	require.NoError(t, err)
+	selected, err := all.FilterURI(old)
+	require.NoError(t, err)
+	selected, err = selected.expand(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, selected.Entries, 2)
+
+	ws := &Artifacts{Entries: entries[2:]}
+	require.NoError(t, ws.SetSchema(ctx, ws.Entries))
+	scope, err := mergeScopeArtifacts(ctx, entries[:2], nil, nil, ws, nil)
+	require.NoError(t, err)
+	for _, row := range scope.Entries {
+		keys := row.MatrixDimensionKeys()
+		require.Len(t, keys, 1)
+		require.Equal(t, row.ModuleName+"."+row.Node.Parent.Parent.Name+".same", keys[0].Key)
+	}
 }

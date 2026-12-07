@@ -1,7 +1,7 @@
 Expected stderr:
 
 CHECKS  ✘ 1 failed
-✘ dag+check://?name=generateStale.stale X.Xs ERROR
+✘ Viztest.generateStale.stale X.Xs ERROR
   ┃ diff --git a/greeting.txt b/greeting.txt
   ┃ index 94954ab..869f401 100644
   ┃ --- a/greeting.txt
@@ -20,7 +20,7 @@ CHECKS  ✘ 1 failed
   ! generated files are not up to date
 
 RUN LOCALLY
-  dagger check "dag+check://?name=generateStale.stale"
+  dagger check "dag://#Viztest.generateStale.stale"
 
 REGENERATE
-  dagger generate "dag+generator://?name=generateStale"
+  dagger generate "dag://#Viztest.generateStale"

@@ -1107,11 +1107,11 @@ func (r *Artifact) Description(ctx context.Context) (string, error) {
 
 // ArtifactDimensionKeysOpts contains options for Artifact.DimensionKeys
 type ArtifactDimensionKeysOpts struct {
-	// Return all artifact coordinates, including constant dimensions.
+	// All row keys are included.
 	All bool
 }
 
-// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+// The keys that select this row in its matrix.
 func (r *Artifact) DimensionKeys(ctx context.Context, opts ...ArtifactDimensionKeysOpts) ([]ArtifactDimensionKey, error) {
 	q := r.query.Select("dimensionKeys")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -1244,17 +1244,17 @@ func (r *Artifact) Path(ctx context.Context) ([]string, error) {
 
 // ArtifactURIOpts contains options for Artifact.URI
 type ArtifactURIOpts struct {
-	// Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+	// Include the workspace Git address and commit.
 	Absolute bool
-	// Include the dimension keys as a query. Without them, the address is a path selector.
+	// Include the row keys. Set false to select the whole matrix.
 	//
 	// Default: true
 	DimensionKeys bool
-	// Include the artifact type in the scheme: dag+container://.
+	// Include the artifact type in the scheme.
 	TypeAssertion bool
 }
 
-// The artifact's DAG address, such as dag://engine-dev/playground.
+// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
 func (r *Artifact) URI(ctx context.Context, opts ...ArtifactURIOpts) (string, error) {
 	if r.uri != nil {
 		return *r.uri, nil
@@ -2057,11 +2057,11 @@ func (r *Artifacts) DimensionKeys(ctx context.Context, dimension string) ([]stri
 
 // ArtifactsDimensionsOpts contains options for Artifacts.Dimensions
 type ArtifactsDimensionsOpts struct {
-	// List all workspace schema dimensions without runtime discovery.
+	// Include dimensions of selected matrices with no rows.
 	All bool
 }
 
-// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+// List the dimensions of the selected matrix rows.
 func (r *Artifacts) Dimensions(ctx context.Context, opts ...ArtifactsDimensionsOpts) ([]string, error) {
 	q := r.query.Select("dimensions")
 	for i := len(opts) - 1; i >= 0; i-- {

@@ -117,7 +117,7 @@ func (fe *frontendPretty) generatorStatusLine(out TermOutput, r *renderer, node 
 	return fmt.Sprintf("%s%s %s %s %s",
 		indent,
 		out.String(icon).Foreground(color).String(),
-		node.Name,
+		surfacedArtifactLabel(node.Name, node.Span),
 		out.String(dur).Faint().String(),
 		out.String(status).Foreground(color).String(),
 	)

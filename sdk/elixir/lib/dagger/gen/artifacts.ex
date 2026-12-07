@@ -191,7 +191,7 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+  List the dimensions of the selected matrix rows.
   """
   @spec dimensions(t(), [{:all, boolean() | nil}]) :: {:ok, [String.t()]} | {:error, term()}
   def dimensions(%__MODULE__{} = artifacts, optional_args \\ []) do

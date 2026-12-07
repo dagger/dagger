@@ -61,11 +61,11 @@ Modules that failed to load (they may hide artifacts of any type):
     syntax error
 
 Narrow with type (e.g. type: "Check"), address (e.g. address: "<module>/**") or keys. view: "items" lists every fully keyed address; dimension: "<collection>" lists its keys.`,
-		renderArtifactOverview(artifactOverviewOf(scope, tag, false)))
+		renderArtifactOverview(artifactOverviewOf(scope, tag, ArtifactURIOpts{TypeAssertion: true})))
 
 	require.Equal(t,
 		"No artifacts in scope: neither the workspace's modules nor your bound tool modules have any.",
-		renderArtifactOverview(artifactOverviewOf(&Artifacts{}, tag, false)))
+		renderArtifactOverview(artifactOverviewOf(&Artifacts{}, tag, ArtifactURIOpts{TypeAssertion: true})))
 }
 
 func TestFindArtifactsPathRows(t *testing.T) {
@@ -74,7 +74,7 @@ func TestFindArtifactsPathRows(t *testing.T) {
 		t.Helper()
 		selection, err := selection.SchemaSelection()
 		require.NoError(t, err)
-		rows, err := artifactPathRows(scope, selection, tag, false)
+		rows, err := artifactPathRows(scope, selection, tag, ArtifactURIOpts{TypeAssertion: true})
 		require.NoError(t, err)
 		return renderArtifactRows(rows, nil)
 	}
@@ -127,7 +127,7 @@ func TestFindArtifactsItemRows(t *testing.T) {
 		keyed(scope.Entries[4], "worker one"),
 	}}
 	expanded.AllDimensions = expanded.DimensionDefinitions()
-	rows, err := artifactItemRows(expanded.Entries, tag, false)
+	rows, err := artifactItemRows(expanded.Entries, tag, ArtifactURIOpts{TypeAssertion: true})
 	require.NoError(t, err)
 	require.Equal(t, `dag+check://?check=broken/load — LOAD ERROR: loading module "broken": boom
     syntax error
@@ -147,7 +147,7 @@ func TestFindArtifactsCanonicalRows(t *testing.T) {
 	scope.AllPaths = scope.PathIndex()
 	require.NoError(t, scope.NameEntries())
 
-	rows, err := artifactPathRows(scope, scope, tag, true)
+	rows, err := artifactPathRows(scope, scope, tag, ArtifactURIOpts{Canonical: true, TypeAssertion: true})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "dag+git-ref://roster/members/head?roster-member=<name>", rows[0].Address)
@@ -156,7 +156,7 @@ func TestFindArtifactsCanonicalRows(t *testing.T) {
 	key := "worker one"
 	entry := scope.Entries[0].Clone()
 	entry.Node.Parent.CollectionKey = &key
-	rows, err = artifactItemRows([]*Artifact{entry}, tag, true)
+	rows, err = artifactItemRows([]*Artifact{entry}, tag, ArtifactURIOpts{Canonical: true, TypeAssertion: true})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "dag+git-ref://roster/members/head?RosterMembers=worker%20one", rows[0].Address)
@@ -182,7 +182,7 @@ func TestFindArtifactsInlineKeys(t *testing.T) {
 		t.Helper()
 		selection, err := selection.SchemaSelection()
 		require.NoError(t, err)
-		rows, err := artifactPathRows(scope, selection, tag, false)
+		rows, err := artifactPathRows(scope, selection, tag, ArtifactURIOpts{TypeAssertion: true})
 		require.NoError(t, err)
 		keys, err := enumerateDimensionKeys(t.Context(), selection, rowDimensionIDs(rows), collectionKeys)
 		require.NoError(t, err)

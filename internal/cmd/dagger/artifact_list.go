@@ -32,7 +32,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 		return err
 	}
 	format, _ := cmd.Flags().GetString("format")
-	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link"}
+	opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli", typeHeadings: artifactTypeHeadings(cmd) && format == "table"}
 	var items []listedArtifact
 	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
 		for _, dimension := range definitions {
@@ -40,7 +40,15 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 				continue
 			}
 			opts.dimension = dimension
-			projected, err := readListedArtifacts(ctx, dag, selection, opts)
+			target := selection
+			opts.project, err = projectArtifactCollection(cmd, definitions, dimension)
+			if err != nil {
+				return err
+			}
+			if !opts.project {
+				target = selection.FilterTypes([]string{dimension.ItemType})
+			}
+			projected, err := readListedArtifacts(ctx, dag, target, opts)
 			if err != nil {
 				return err
 			}
@@ -52,6 +60,9 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	}
 	if err != nil {
 		return err
+	}
+	if slices.ContainsFunc(items, func(item listedArtifact) bool { return item.Matrix != nil }) {
+		return reportArtifactMatrices(ctx, cmd, items, definitions)
 	}
 	return reportListedArtifacts(ctx, dag, core.NewQuery(dag).CurrentWorkspace(), cmd, items)
 }
@@ -69,6 +80,35 @@ func reportListedArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Wor
 	}
 	collapsed := len(output) < len(items) || slices.ContainsFunc(output, func(item listedArtifact) bool { return len(item.Presence) > 0 })
 	return reportArtifactList(ctx, cmd, output, names, collapsed)
+}
+
+// A selection on descendants needs their parent items. Direct item selections
+// can use items() with the collection's item type.
+func projectArtifactCollection(cmd *cobra.Command, defs artifact.Dimensions, dimension *artifact.Dimension) (bool, error) {
+	addresses, err := parseArtifactAddresses(cmd.Flags().Args())
+	if err != nil {
+		return false, err
+	}
+	if cmd.Flags().Changed("type") {
+		return true, nil
+	}
+	selectors := artifactKeyFlags(cmd)
+	for _, addr := range addresses {
+		if addr.Path != "" || len(addr.Types) != 0 || addr.Matrix != "" && addr.Matrix != dimension.ItemType {
+			return true, nil
+		}
+		selectors = append(selectors, addr.Query...)
+	}
+	for _, pair := range selectors {
+		id, err := defs.Resolve(pair.Dimension)
+		if err != nil {
+			return false, err
+		}
+		if id != dimension.Identifier && id != artifact.ModuleDimension {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Group links come from Artifact.uri(dimensionKeys: false). A singleton always
@@ -149,6 +189,9 @@ func artifactListHasKeyFilters(cmd *cobra.Command, definitions artifact.Dimensio
 		return false, err
 	}
 	for _, address := range addresses {
+		if address.Matrix != "" {
+			continue
+		}
 		for _, pair := range address.Query {
 			dimension := pair.Dimension
 			dimension, err = definitions.Resolve(dimension)

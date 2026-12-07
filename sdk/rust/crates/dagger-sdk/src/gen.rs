@@ -1119,19 +1119,19 @@ pub struct Artifact {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactUriOpts {
-    /// Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+    /// Include the workspace Git address and commit.
     #[builder(setter(into, strip_option), default)]
     pub absolute: Option<bool>,
-    /// Include the dimension keys as a query. Without them, the address is a path selector.
+    /// Include the row keys. Set false to select the whole matrix.
     #[builder(setter(into, strip_option), default)]
     pub dimension_keys: Option<bool>,
-    /// Include the artifact type in the scheme: dag+container://.
+    /// Include the artifact type in the scheme.
     #[builder(setter(into, strip_option), default)]
     pub type_assertion: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactDimensionKeysOpts {
-    /// Return all artifact coordinates, including constant dimensions.
+    /// All row keys are included.
     #[builder(setter(into, strip_option), default)]
     pub all: Option<bool>,
 }
@@ -1206,7 +1206,7 @@ impl Artifact {
             graphql_client: self.graphql_client.clone(),
         }))
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1215,7 +1215,7 @@ impl Artifact {
         let query = self.selection.select("uri");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact's DAG address, such as dag://engine-dev/playground.
+    /// The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
     ///
     /// # Arguments
     ///
@@ -1243,7 +1243,7 @@ impl Artifact {
         let query = self.selection.select("path");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+    /// The keys that select this row in its matrix.
     ///
     /// # Arguments
     ///
@@ -1264,7 +1264,7 @@ impl Artifact {
             })
             .collect())
     }
-    /// The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
+    /// The keys that select this row in its matrix.
     ///
     /// # Arguments
     ///
@@ -1572,7 +1572,7 @@ pub struct ArtifactsFilterDimensionsOpts {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ArtifactsDimensionsOpts {
-    /// List all workspace schema dimensions without runtime discovery.
+    /// Include dimensions of selected matrices with no rows.
     #[builder(setter(into, strip_option), default)]
     pub all: Option<bool>,
 }
@@ -2085,7 +2085,7 @@ impl Artifacts {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///
@@ -2094,7 +2094,7 @@ impl Artifacts {
         let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
-    /// List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
+    /// List the dimensions of the selected matrix rows.
     ///
     /// # Arguments
     ///

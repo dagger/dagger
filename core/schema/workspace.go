@@ -607,7 +607,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Discover static object artifacts from workspace modules without evaluating their values.",
 				"Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.").
-			Args(dagql.Arg("include").Doc("Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.")),
+			Args(dagql.Arg("include").Doc("Include whole matrix addresses or path patterns. A path selects itself and its children.")),
 		dagql.NodeFunc("__doctor", s.workspaceDoctor).
 			WithInput(dagql.PerClientInput).
 			Doc("(Internal-only) Validate workspace module loading and configured settings."),

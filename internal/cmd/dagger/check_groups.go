@@ -4,23 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 
 	"dagger.io/dagger/core"
 	"github.com/Khan/genqlient/graphql"
+	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Collection items retain their own results beneath one named check. Reporting
-// the parent gives Cloud and GitHub the same check path that Native CI uses.
 type checkGroup struct {
 	span      trace.Span
 	mu        sync.Mutex
 	remaining int
 	failure   error
+	check     bool
 }
 
 type checkGroupKey struct {
@@ -62,6 +64,13 @@ func missingQueryFields(err error) []string {
 }
 
 func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGroups {
+	var names []string
+	for _, item := range items {
+		if item.matrix != nil {
+			names = append(names, item.matrix.Matrix)
+		}
+	}
+	labels := flattening.ShortenMatrixNames(names)
 	groups := checkGroups{}
 	for _, item := range items {
 		if item.CheckGroup == "" {
@@ -70,13 +79,24 @@ func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGro
 		key := item.checkGroupKey()
 		group := groups[key]
 		if group == nil {
-			_, span := Tracer().Start(ctx, item.CheckGroup, trace.WithAttributes(
-				attribute.String(telemetry.CheckNameAttr, item.CheckGroup),
-				attribute.Bool(telemetryattrs.CheckCollectionGroupAttr, true),
+			groupLabel := item.CheckGroup
+			isCheck := item.matrix == nil || strings.HasPrefix(item.TypeURI, "dag+check://")
+			attrs := []attribute.KeyValue{
 				attribute.Bool(telemetry.UIRollUpLogsAttr, true),
 				attribute.Bool(telemetry.UIRollUpSpansAttr, true),
-			))
-			group = &checkGroup{span: span}
+			}
+			identity := item.CheckGroup
+			if item.matrix != nil {
+				groupLabel = labels[item.matrix.Matrix]
+				identity = "dag://#" + item.matrix.Matrix
+			}
+			if isCheck {
+				attrs = append(attrs, attribute.String(telemetry.CheckNameAttr, identity), attribute.Bool(telemetryattrs.CheckCollectionGroupAttr, true))
+			} else if slices.Contains(item.Directives, "generate") {
+				attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, identity))
+			}
+			_, span := Tracer().Start(ctx, groupLabel, trace.WithAttributes(attrs...))
+			group = &checkGroup{span: span, check: isCheck}
 			groups[key] = group
 		}
 		group.remaining++
@@ -105,7 +125,9 @@ func (g *checkGroup) finish(err error) {
 
 func (g *checkGroup) end() {
 	g.remaining = 0
-	g.span.SetAttributes(attribute.Bool(telemetry.CheckPassedAttr, g.failure == nil))
+	if g.check {
+		g.span.SetAttributes(attribute.Bool(telemetry.CheckPassedAttr, g.failure == nil))
+	}
 	telemetry.EndWithCause(g.span, &g.failure)
 }
 

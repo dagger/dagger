@@ -21,6 +21,7 @@ import (
 
 	"dagger.io/dagger"
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/require"
 )
 
@@ -736,9 +737,10 @@ source = "../%s"
 				With(daggerExec("start", "-l", "-f=link")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "dag+service://?name=web")
-			require.Contains(t, out, "dag+service://?name=redis")
-			require.Contains(t, out, "dag+service://?name=infra.database")
+			prefix := "dag://#" + strcase.ToCamel(tc.path) + "."
+			require.Contains(t, out, prefix+"web")
+			require.Contains(t, out, prefix+"redis")
+			require.Contains(t, out, prefix+"infra.database")
 		})
 	}
 }

@@ -1628,13 +1628,12 @@ class Artifact(Type):
     async def dimension_keys(
         self, *, all: bool | None = False
     ) -> list["ArtifactDimensionKey"]:
-        """The artifact coordinates in its source selection's visible dimensions.
-        Without a source selection, return all coordinates.
+        """The keys that select this row in its matrix.
 
         Parameters
         ----------
         all:
-            Return all artifact coordinates, including constant dimensions.
+            All row keys are included.
         """
         _args = [
             Arg("all", all, False),
@@ -1762,19 +1761,16 @@ class Artifact(Type):
         dimension_keys: bool | None = True,
         type_assertion: bool | None = False,
     ) -> str:
-        """The artifact's DAG address, such as dag://engine-dev/playground.
+        """The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
 
         Parameters
         ----------
         absolute:
-            Prefix the workspace's Git address and commit:
-            dag://<workspace>@<commit>:<path>. Fails if the artifact has no
-            workspace, or its workspace has no Git address.
+            Include the workspace Git address and commit.
         dimension_keys:
-            Include the dimension keys as a query. Without them, the address
-            is a path selector.
+            Include the row keys. Set false to select the whole matrix.
         type_assertion:
-            Include the artifact type in the scheme: dag+container://.
+            Include the artifact type in the scheme.
 
         Returns
         -------
@@ -2334,13 +2330,12 @@ class Artifacts(Type):
         return await _ctx.execute(list[str])
 
     async def dimensions(self, *, all: bool | None = False) -> list[str]:
-        """List dimensions whose cells differ across selected rows. Missing cells
-        differ from present keys.
+        """List the dimensions of the selected matrix rows.
 
         Parameters
         ----------
         all:
-            List all workspace schema dimensions without runtime discovery.
+            Include dimensions of selected matrices with no rows.
 
         Returns
         -------

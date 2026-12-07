@@ -1,7 +1,7 @@
 Expected stderr:
 
 CHECKS  ✘ 1 failed
-✘ dag+check://?name=testSummary X.Xs ERROR
+✘ Viztest.testSummary X.Xs ERROR
   ! nested test failed
   TESTS
     ✘ github.com/dagger/dagger/dagql/idtui/viztest FAIL
@@ -25,4 +25,4 @@ CHECKS  ✘ 1 failed
     ✔ 2 passed
 
 RUN LOCALLY
-  dagger check "dag+check://?name=testSummary"
+  dagger check "dag://#Viztest.testSummary"

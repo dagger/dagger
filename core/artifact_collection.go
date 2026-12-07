@@ -47,6 +47,11 @@ func dimensionNames(names map[string]string, a *Artifact) map[string]string {
 	for _, dim := range a.DimensionDefinitions() {
 		own[dim.Identifier] = names[dim.Identifier]
 	}
+	if a.Node != nil {
+		for _, id := range a.Node.MatrixShape.Absent {
+			own[id] = names[id]
+		}
+	}
 	return own
 }
 
@@ -97,6 +102,7 @@ func (a *Artifacts) SetSchema(ctx context.Context, entries []*Artifact) error {
 			}
 		}
 	}
+	setMatrixShapes(a.AllPaths, entries)
 	a.SetCollectionRoots(a.ownModules(entries))
 	legacy := slices.DeleteFunc(a.AllDimensions, func(dimension *ArtifactDimension) bool {
 		return !strings.HasPrefix(dimension.Identifier, "type:")
@@ -201,7 +207,7 @@ func (a *Artifacts) PathIndex() artifact.Paths {
 		if entry.TypeName == "" {
 			continue
 		}
-		path := artifact.Path{Type: "type:" + entry.TypeName, Key: strings.Join(entry.Path, "/"), Module: entry.ModuleName}
+		path := artifact.Path{Matrix: entry.MatrixName(), Type: "type:" + entry.TypeName, Key: strings.Join(entry.Path, "/"), Module: entry.ModuleName}
 		for _, dim := range entry.DimensionDefinitions() {
 			if !artifact.IsStaticDimension(dim.Identifier) {
 				path.Dimensions = append(path.Dimensions, dim.Identifier)
@@ -269,7 +275,7 @@ func (a *Artifacts) BindDimensions() (*Artifacts, error) {
 		if err != nil {
 			return nil, err
 		}
-		bound.Selector.addDimension(ArtifactDimensionFilter{Dimension: id, Keys: filter.Keys, Absent: filter.Absent})
+		bound.Selector.addDimension(ArtifactDimensionFilter{Dimension: id, Keys: filter.Keys, Absent: filter.Absent, MatrixKeys: filter.MatrixKeys})
 	}
 	for _, group := range a.Selector.DimensionAlternatives {
 		ids := []string{}
@@ -507,10 +513,13 @@ func (a *Artifacts) ExpandDimensionKeys(ctx context.Context, name string) ([]str
 		var keys []string
 		for _, entry := range selected.Entries {
 			// A load failure the filter kept has no key of its own.
-			if !entry.hasDimension(dimension) {
-				continue
+			if Supports(ctx, ArtifactMatrixVersion) {
+				if dimension == artifact.ModuleDimension && entry.Node != nil && entry.Node.MatrixShape.Module {
+					keys = append(keys, entry.ModuleName)
+				}
+			} else if entry.hasDimension(dimension) {
+				keys = append(keys, entry.StaticDimensionKey(dimension))
 			}
-			keys = append(keys, entry.StaticDimensionKey(dimension))
 		}
 		slices.Sort(keys)
 		return slices.Compact(keys), nil
@@ -518,6 +527,18 @@ func (a *Artifacts) ExpandDimensionKeys(ctx context.Context, name string) ([]str
 	items, err := a.ExpandDimensionItems(ctx, name)
 	if err != nil {
 		return nil, err
+	}
+	if Supports(ctx, ArtifactMatrixVersion) {
+		keys := []string{}
+		for _, item := range items {
+			for _, key := range item.MatrixDimensionKeys() {
+				if key.Dimension == dimension {
+					keys = append(keys, key.Key)
+				}
+			}
+		}
+		slices.Sort(keys)
+		return slices.Compact(keys), nil
 	}
 	return (&Artifacts{Entries: items}).DimensionKeys(dimension), nil
 }
@@ -527,6 +548,9 @@ func (a *Artifacts) Items(ctx context.Context) ([]*Artifact, error) {
 	expanded, err := a.Expand(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if Supports(ctx, ArtifactMatrixVersion) {
+		return expanded.Entries, nil
 	}
 	dimensions := expanded.Dimensions()
 	items := make([]*Artifact, 0, len(expanded.Entries))
@@ -566,7 +590,7 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 	}
 	var filters []ArtifactDimensionFilter
 	for _, rule := range discovery.rules {
-		filters = append(filters, ArtifactDimensionFilter{Dimension: rule.Dimension, Keys: rule.Keys})
+		filters = append(filters, ArtifactDimensionFilter{Dimension: rule.Dimension, Keys: rule.Keys, MatrixKeys: rule.MatrixKeys})
 	}
 	rootsCtx := withArtifactReceivers(discoveryCtx)
 	for _, root := range roots {
@@ -782,9 +806,10 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 func artifactIdentity(artifact *Artifact) string {
 	// Identity uses exact dimension identifiers, independent of display aliases.
 	encoded, _ := json.Marshal(struct {
-		Path []string
-		Keys []*ArtifactDimensionKey
-	}{artifact.Path, artifact.DimensionKeys})
+		Module, Type string
+		Path         []string
+		Keys         []*ArtifactDimensionKey
+	}{artifact.ModuleName, artifact.TypeName, artifact.Path, artifact.DimensionKeys})
 	return string(encoded)
 }
 
@@ -822,7 +847,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 	var expanded []*ModTreeNode
 	if node.CollectionDimension == nil || node.CollectionKey != nil {
 		if node.CollectionDimension != nil && slices.ContainsFunc(filters, func(filter ArtifactDimensionFilter) bool {
-			return dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.coordinateKey(*node.CollectionKey))
+			return dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.filterKey(*node.CollectionKey, filter.MatrixKeys))
 		}) {
 			return nil, nil
 		}
@@ -861,7 +886,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 			for _, key := range keys {
 				keep := true
 				for _, filter := range filters {
-					if dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.coordinateKey(key.text)) {
+					if dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.filterKey(key.text, filter.MatrixKeys)) {
 						keep = false
 					}
 				}
@@ -1041,7 +1066,7 @@ func (a *Artifacts) SchemaSelection() (*Artifacts, error) {
 				return false
 			}
 			matched := has(filter.Dimension) && (!artifact.IsStaticDimension(filter.Dimension) || filter.Keys == nil ||
-				filter.Dimension == artifact.ModuleDimension && moduleKeysMatch(filter.Keys, item.ModuleName) ||
+				filter.Dimension == artifact.ModuleDimension && !filter.MatrixKeys && moduleKeysMatch(filter.Keys, item.ModuleName) ||
 				slices.Contains(filter.Keys, item.StaticDimensionKey(filter.Dimension)))
 			if !matched && (bound.exact || !item.mayHaveDimension(filter.Dimension, filter.Keys)) {
 				return false

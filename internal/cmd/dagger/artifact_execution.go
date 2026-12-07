@@ -53,6 +53,7 @@ type artifactExecutionItem struct {
 	// it was read in (see Artifacts.__evaluationOrder): items take the
 	// limit's slots lowest rank first.
 	StartRank int `json:"-"`
+	matrix    *dagaddress.Address
 }
 
 type artifactExecutionError struct {
@@ -146,6 +147,17 @@ func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts 
 // runArtifactItems evaluates items, as many at once as maxConcurrency says
 // (all of them for 0), and returns their results in their order.
 func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactExecutionItem, failFast bool, maxConcurrency int) ([]artifactValueResult, error) {
+	for i := range items {
+		item := &items[i]
+		addr, err := dagaddress.Parse(item.URI)
+		if err == nil && addr.Matrix != "" {
+			item.matrix = addr
+			item.CheckGroup = ""
+			if len(addr.Query) > 0 {
+				item.CheckGroup = addr.Matrix
+			}
+		}
+	}
 	groups := newCheckGroups(ctx, items)
 	defer groups.close()
 	results := make([]artifactValueResult, len(items))
@@ -178,11 +190,7 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 		if isGenerator {
 			attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, item.URI))
 		}
-		job := defaults.WithTracing(!isCheck).WithRollupLogs(!isGenerator).WithJob(item.URI, func(ctx context.Context) (jobErr error) {
-			if group := groups[item.checkGroupKey()]; group != nil {
-				ctx = group.context(ctx)
-				defer func() { group.finish(jobErr) }()
-			}
+		job := defaults.WithTracing(!isCheck).WithRollupLogs(!isGenerator).WithJob(dagaddress.SpanLabel(item.URI), func(ctx context.Context) error {
 			err := ctx.Err()
 			if gate != nil && !remote {
 				if err != nil {
@@ -219,7 +227,15 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 			}
 			return err
 		}, attrs...)
-		jobs.Jobs = append(jobs.Jobs, job.Jobs...)
+		task := job.Jobs[0]
+		if group := groups[item.checkGroupKey()]; group != nil {
+			run := task.Run
+			task = parallel.Job{Func: func(ctx context.Context) (err error) {
+				defer func() { group.finish(err) }()
+				return run(group.context(ctx))
+			}}
+		}
+		jobs.Jobs = append(jobs.Jobs, task)
 	}
 	if err := jobs.Run(ctx); err != nil {
 		for i := range results {
@@ -453,7 +469,7 @@ func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Worksp
 	}
 	ws = core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
 	for _, address := range parsed {
-		if len(address.Query) == 0 {
+		if address.Matrix != "" || len(address.Query) == 0 {
 			continue
 		}
 		defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths([]*dagaddress.Address{address}, keys...)}))
@@ -540,7 +556,11 @@ func sharedArtifactFilters(addresses []*dagaddress.Address) (*dagaddress.Address
 		}
 		previous = string(encoded)
 	}
-	return &dagaddress.Address{Types: slices.Clone(addresses[0].Types), Query: slices.Clone(addresses[0].Query)}, nil
+	shared := &dagaddress.Address{Types: slices.Clone(addresses[0].Types), Query: slices.Clone(addresses[0].Query)}
+	if len(addresses) == 1 {
+		shared.Matrix = addresses[0].Matrix
+	}
+	return shared, nil
 }
 
 func requireArtifactModules(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, filters []dagaddress.DimensionFilter) error {

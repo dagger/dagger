@@ -36,7 +36,7 @@ func TestArtifactDimensionDisplay(t *testing.T) {
 	returned := row.DisplayDimensionKeys(false)
 	returned[0].Key = "changed"
 	require.Equal(t, "a", source.DimensionKeys[1].Key)
-	one, err := (&Artifacts{Entries: []*Artifact{source}}).One()
+	one, err := (&Artifacts{Entries: []*Artifact{source}}).One(t.Context())
 	require.NoError(t, err)
 	require.Empty(t, one.DisplayDimensionKeys(false))
 	require.Equal(t, complete, one.DisplayDimensionKeys(true))

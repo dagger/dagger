@@ -17,6 +17,7 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 )
@@ -52,7 +53,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 	if err != nil {
 		return true, err
 	}
-	if err := artifact.AssertType(parsed.Types); err != nil {
+	if err := artifact.AssertType(ctx, parsed.Types); err != nil {
 		return true, fmt.Errorf("resolve %q: %w", addr, err)
 	}
 	if artifact.TypeName != typeName {
@@ -112,9 +113,21 @@ func resolveWorkspaceArtifact(ctx context.Context, ws dagql.ObjectResult[*core.W
 }
 
 func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
-	// An address is resolved anew by each call that loads it, such as every
-	// construction of a module with a setting that is one.
-	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
+	var artifacts *core.Artifacts
+	var err error
+	if parsed.Matrix != "" && !core.Supports(ctx, core.ArtifactTypeColumnsVersion) {
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var selected dagql.ObjectResult[*core.Artifacts]
+		if err := srv.Select(ctx, ws, &selected, dagql.Selector{Field: "artifacts", View: call.View(core.ArtifactMatrixVersion)}); err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", uri, err)
+		}
+		artifacts = selected.Self()
+	} else {
+		artifacts, err = (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}

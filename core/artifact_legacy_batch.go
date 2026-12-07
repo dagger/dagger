@@ -166,6 +166,10 @@ func legacyBatchCheck(ctx context.Context, entry *Artifact) (*Artifact, *ModTree
 	if item.CollectionKey == nil {
 		return nil, nil, "", "", fmt.Errorf("legacy batch %q has no selected key", item.CollectionDimension.Identifier)
 	}
+	replacement.LegacyBatchDimension = item.CollectionDimension
+	replacement.CollectionRoute = item.CollectionRoute
+	replacement.CollectionInstall = item.CollectionInstall
+	replacement.MatrixShape = target.MatrixShape
 	planned := *entry
 	// Retain the artifact's full path and selected view. Only its receiver
 	// changes from one item to the enclosing collection.

@@ -45,3 +45,32 @@ func CanonicalDimensions(module string, dimensions Dimensions) Dimensions {
 		QualifiedName: NameDimension, KeyName: "name",
 	})
 }
+
+// ShortenMatrixNames returns the shortest unique field prefix for each matrix in a listing.
+func ShortenMatrixNames(names []string) map[string]string {
+	labels := make(map[string]string, len(names))
+	count := map[string]int{}
+	for _, name := range names {
+		if _, seen := labels[name]; seen {
+			continue
+		}
+		labels[name] = name
+		for prefix := name; prefix != ""; {
+			count[prefix]++
+			pos := strings.LastIndexByte(prefix, '.')
+			if pos < 0 {
+				break
+			}
+			prefix = prefix[:pos]
+		}
+	}
+	for name := range labels {
+		for i := range len(name) {
+			if name[i] == '.' && count[name[:i]] == 1 {
+				labels[name] = name[:i]
+				break
+			}
+		}
+	}
+	return labels
+}

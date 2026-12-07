@@ -307,7 +307,7 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 			remoteRef := workspaceSelectionRemoteRef(ctx, t, c, planningCollectionModule(t, c, policy))
 			first := workspaceIdentityExec(ctx, t, ctr, true, "check", "-W", remoteRef, "-l", "--all", "-f=cli")
 			second := workspaceIdentityExec(ctx, t, ctr, true, "check", "-W", remoteRef, "-l", "--all", "-f=cli")
-			require.Contains(t, first, "--probe-batch=")
+			require.Contains(t, first, "dag://#ProbeBatch.verify&probe-batch=")
 			require.NotEqual(t, first, second, "the second session must list the producer's new item")
 		})
 	}

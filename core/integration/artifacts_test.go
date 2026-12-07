@@ -35,7 +35,7 @@ main = true
 settings.label = "configured"
 [modules.consumer]
 source = "./consumer"
-settings.input = "dag://provider/marker"
+settings.input = "dag://#Provider.marker"
 `).
 		WithNewFile("marker.txt", "original").
 		WithNewFile("provider/dagger-module.toml", `name = "provider"
@@ -111,19 +111,19 @@ func (ArtifactsSuite) TestMetadataAndFilters(ctx context.Context, t *testctx.T) 
   "types":[{"name":"Artifact"},{"name":"Artifacts"},{"name":"Container"},{"name":"Directory"},{"name":"File"},{"name":"ProviderDocs"}],
   "uri":"dag://",
   "containers":{"types":[{"name":"Container"}],"uri":"dag+container://","items":[
-    {"path":["base"],"dimensionKeys":[{"dimension":"module","key":"provider"},{"dimension":"name","key":"base"}],"uri":"dag://?module=provider&name=base"},
-    {"path":["broken"],"dimensionKeys":[{"dimension":"module","key":"provider"},{"dimension":"name","key":"broken"}],"uri":"dag://?name=broken"},
-    {"path":["consumer","base"],"dimensionKeys":[{"dimension":"module","key":"consumer"},{"dimension":"name","key":"base"}],"uri":"dag://?module=consumer&name=base"}
+    {"path":["base"],"dimensionKeys":[],"uri":"dag://#Provider.base"},
+    {"path":["broken"],"dimensionKeys":[],"uri":"dag://#Provider.broken"},
+    {"path":["consumer","base"],"dimensionKeys":[],"uri":"dag://#Consumer.base"}
   ]},
-  "nested":{"uri":"dag://docs/source","items":[{"uri":"dag://?name=docs.source","dimensionKeys":[],"fullKeys":[{"dimension":"module","key":"provider"},{"dimension":"name","key":"docs.source"}]}]},
-  "sibling":{"items":[{"uri":"dag://?name=otherDocs.source"}]},
+  "nested":{"uri":"dag://docs/source","items":[{"uri":"dag://#Provider.docs.source","dimensionKeys":[],"fullKeys":[]}]},
+  "sibling":{"items":[{"uri":"dag://#Provider.otherDocs.source"}]},
   "optional":{"items":[]},"list":{"items":[]},"cycle":{"items":[]},
   "noType":{"types":[],"uri":"dag://{}","items":[]},"unknown":{"items":[]},
   "noDimension":{"uri":"dag://?missing","items":[]},"noKey":{"uri":"dag://?missing=anything","items":[]},
-  "exact":{"items":[]},"colon":{"items":[]},"slash":{"items":[]},"order":{"items":[]},"prefix":{"items":[{"uri":"dag://?name=docs"}]},
-  "first":{"filterPath":{"uri":"dag+container+directory://base","items":[{"uri":"dag://?module=provider&name=base"}]}},
-  "second":{"filterTypes":{"uri":"dag+container+directory://base","items":[{"uri":"dag://?module=provider&name=base"}]}},
-  "contradiction":{"filterTypes":{"uri":"dag://{}","items":[]}},"dimensions":["module","name"],"dimensionKeys":[]
+  "exact":{"items":[]},"colon":{"items":[]},"slash":{"items":[]},"order":{"items":[]},"prefix":{"items":[{"uri":"dag://#Provider.docs"}]},
+  "first":{"filterPath":{"uri":"dag+container+directory://base","items":[{"uri":"dag://#Provider.base"}]}},
+  "second":{"filterTypes":{"uri":"dag+container+directory://base","items":[{"uri":"dag://#Provider.base"}]}},
+  "contradiction":{"filterTypes":{"uri":"dag://{}","items":[]}},"dimensions":[],"dimensionKeys":[]
 }}}`, string(*got))
 	_, err = testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterPath(path: ["absent"]) { one { uri } } } } }
@@ -132,7 +132,7 @@ func (ArtifactsSuite) TestMetadataAndFilters(ctx context.Context, t *testctx.T) 
 	_, err = testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Container"]) { one { uri } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
-	require.ErrorContains(t, err, "dag+container:// matches 3 artifacts:\ndag://?container=base\ndag://?container=broken\ndag://?container=consumer/base")
+	require.ErrorContains(t, err, "dag+container:// matches 3 artifacts:\ndag://#Provider.base\ndag://#Provider.broken\ndag://#Consumer.base")
 }
 
 func (ArtifactsSuite) TestURI(ctx context.Context, t *testctx.T) {
@@ -151,8 +151,8 @@ func (ArtifactsSuite) TestURI(ctx context.Context, t *testctx.T) {
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"node":{"artifacts":{
-  "container":{"one":{"uri":"dag://?module=provider&name=base","typed":"dag+container://?module=provider&name=base","pathOnly":"dag://base?type:Container=/base"}},
-  "docs":{"one":{"typed":"dag+provider-docs://?name=docs.again"}}
+  "container":{"one":{"uri":"dag://#Provider.base","typed":"dag+container://#Provider.base","pathOnly":"dag://#Provider.base"}},
+  "docs":{"one":{"typed":"dag+provider-docs://#Provider.docs.again"}}
 }}}`, string(*got))
 
 	replayed, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
@@ -161,7 +161,7 @@ func (ArtifactsSuite) TestURI(ctx context.Context, t *testctx.T) {
   } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"node":{"artifacts":{"filterUri":{"one":{"uri":"dag://?module=provider&name=base"}}}}}`, string(*replayed))
+	require.JSONEq(t, `{"node":{"artifacts":{"filterUri":{"one":{"uri":"dag://#Provider.base"}}}}}`, string(*replayed))
 	_, err = testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterPath(path: ["base"]) { one { uri(absolute: true) } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
@@ -195,22 +195,22 @@ func (ArtifactsSuite) TestAbsoluteURI(ctx context.Context, t *testctx.T) {
 	uri := got.CurrentWorkspace.Artifacts.FilterPath.One.URI
 	// http://<host>/repo.git@main becomes <host>/repo at the resolved commit.
 	host := strings.TrimSuffix(strings.TrimPrefix(ref, "http://"), "/repo.git@main")
-	require.Regexp(t, regexp.MustCompile(`^dag://`+regexp.QuoteMeta(host)+`/repo@[0-9a-f]{40}:\?module=provider&name=base$`), uri)
+	require.Regexp(t, regexp.MustCompile(`^dag://`+regexp.QuoteMeta(host)+`/repo@[0-9a-f]{40}#Provider\.base$`), uri)
 
 	out, err = base.With(workspaceSelectionDaggerExec("list", "-a", "-f=link", "dag://"+ref+":base")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+container://?module=provider&name=base\n", out)
+	require.Equal(t, "dag://#Provider.base\n", out)
 	out, err = base.With(workspaceSelectionDaggerExec("check", "-l", "-f=cli", "dag://"+ref+":verify")).Stdout(ctx)
 	require.NoError(t, err)
 	// The provider's generate/stale check remains in the full workspace schema.
-	require.Equal(t, "dagger check -W "+ref+" --provider --name=verify\n", out)
+	require.Equal(t, "dagger check -W "+ref+" 'dag://#Provider.verify'\n", out)
 
 	_, err = base.WithExec([]string{"sh", "-c", out}).Sync(ctx)
 	require.NoError(t, err)
 	for _, typ := range []string{"Expertise", "expertise"} {
 		out, err := base.With(workspaceSelectionDaggerExec("-W", ref, "list", "-a", "-f=link", "--type", typ)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+expertise://\n", out)
+		require.Equal(t, "dag://#Provider.assistant\n", out)
 	}
 
 	for _, tc := range []struct {
@@ -218,13 +218,13 @@ func (ArtifactsSuite) TestAbsoluteURI(ctx context.Context, t *testctx.T) {
 		links []string
 		paths [][]string
 	}{
-		{[]string{"list", "-a", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
-		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag+check://?name=verify"}, [][]string{{"verify"}}},
-		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag+generator://"}, [][]string{{"generate"}}},
-		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag+service://"}, [][]string{{"web"}}},
-		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag+expertise://"}, [][]string{{"assistant"}}},
-		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
-		{[]string{"list", "containers", "-f=link"}, []string{"dag+container://?module=consumer", "dag+container://?module=provider&name=base", "dag+container://?name=broken"}, [][]string{{"consumer", "base"}, {"base"}, {"broken"}}},
+		{[]string{"list", "-a", "-f=link", "base"}, []string{"dag://#Provider.base"}, [][]string{{"base"}}},
+		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag://#Provider.verify"}, [][]string{{"verify"}}},
+		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag://#Provider.generate"}, [][]string{{"generate"}}},
+		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag://#Provider.web"}, [][]string{{"web"}}},
+		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag://#Provider.assistant"}, [][]string{{"assistant"}}},
+		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag://#Provider.base"}, [][]string{{"base"}}},
+		{[]string{"list", "containers", "-f=link"}, []string{"dag://#Consumer.base", "dag://#Provider.base", "dag://#Provider.broken"}, [][]string{{"consumer", "base"}, {"base"}, {"broken"}}},
 	} {
 		for _, flag := range []string{"--absolute", "--abs"} {
 			t.Run(strings.Join(tc.args, " ")+" "+flag, func(ctx context.Context, t *testctx.T) {
@@ -263,7 +263,7 @@ func (ArtifactsSuite) TestAbsoluteURI(ctx context.Context, t *testctx.T) {
 } }`, uri, uri), "-W", ref, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{
-  "artifacts":{"filterUri":{"items":[{"uri":"dag://?module=provider&name=base"}]}},
+  "artifacts":{"filterUri":{"items":[{"uri":"dag://#Provider.base"}]}},
   "resolve":{"container":{"file":{"contents":"configured:original"}}}
 }}`, out)
 	_, err = base.With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
@@ -292,20 +292,20 @@ func (ArtifactsSuite) TestFilterURI(ctx context.Context, t *testctx.T) {
 		uri  string
 		want []string
 	}{
-		{"base", []string{"dag://?module=provider&name=base"}},
-		{"dag://base", []string{"dag://?module=provider&name=base"}},
-		{"provider/base", []string{"dag://?module=provider&name=base"}},
-		{"provider:base", []string{"dag://?module=provider&name=base"}},
-		{"dag://provider:docs:source", []string{"dag://?name=docs.source"}},
-		{"docs", []string{"dag://?name=docs"}},
-		{"docs/**", []string{"dag://?name=docs", "dag://?name=docs.again", "dag://?name=docs.source"}},
-		{"**/source", []string{"dag://?name=docs.source", "dag://?name=otherDocs.source"}},
-		{"{base,consumer/base}", []string{"dag://?module=provider&name=base", "dag://?module=consumer&name=base"}},
-		{"dag+container://", []string{"dag://?module=provider&name=base", "dag://?name=broken", "dag://?module=consumer&name=base"}},
-		{"dag+container+file://consumer/**", []string{"dag://?module=consumer&name=base", "dag://?name=input"}},
-		{"dag://?module=provider&name=base", []string{"dag://?module=provider&name=base"}},
-		{"dag+container://?module=consumer", []string{"dag://?module=consumer&name=base"}},
-		{"dag://?name=otherDocs.source", []string{"dag://?name=otherDocs.source"}},
+		{"base", []string{"dag://#Provider.base"}},
+		{"dag://base", []string{"dag://#Provider.base"}},
+		{"provider/base", []string{"dag://#Provider.base"}},
+		{"provider:base", []string{"dag://#Provider.base"}},
+		{"dag://provider:docs:source", []string{"dag://#Provider.docs.source"}},
+		{"docs", []string{"dag://#Provider.docs"}},
+		{"docs/**", []string{"dag://#Provider.docs", "dag://#Provider.docs.again", "dag://#Provider.docs.source"}},
+		{"**/source", []string{"dag://#Provider.docs.source", "dag://#Provider.otherDocs.source"}},
+		{"{base,consumer/base}", []string{"dag://#Provider.base", "dag://#Consumer.base"}},
+		{"dag+container://", []string{"dag://#Provider.base", "dag://#Provider.broken", "dag://#Consumer.base"}},
+		{"dag+container+file://consumer/**", []string{"dag://#Consumer.base", "dag://#Consumer.input"}},
+		{"dag://?module=provider&name=base", []string{"dag://#Provider.base"}},
+		{"dag+container://?module=consumer", []string{"dag://#Consumer.base"}},
+		{"dag://?name=otherDocs.source", []string{"dag://#Provider.otherDocs.source"}},
 		{"dag+directory://base", nil},
 		{"dag://base?missing=anything", nil},
 		{"dag://?missing", nil},
@@ -400,11 +400,11 @@ func (ArtifactsSuite) TestFilterURIUnderFailedModule(ctx context.Context, t *tes
   "otherModule":{"items":[]},
   "otherKey":{"items":[]},
   "emptyChain":{"filterUri":{"uri":"dag://{}","items":[]}},
-  "loaded":{"items":[{"uri":"dag://good/helper?module=good"}]},
+  "loaded":{"items":[{"uri":"dag://#Good.helper"}]},
   "missing":{"items":[],"asExpertise":[]},
-  "withoutModule":{"items":[{"uri":"dag://good/helper?module=good"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"}]},
-  "withoutModuleKey":{"items":[{"uri":"dag://good/helper?module=good"},{"uri":"dag://staff/load?type:Check=/staff/load"}]},
-  "withoutOne":{"items":[{"uri":"dag://good/helper?module=good"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"},{"uri":"dag://staff/load?type:Check=/staff/load"}]}
+  "withoutModule":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"}]},
+  "withoutModuleKey":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://staff/load?type:Check=/staff/load"}]},
+  "withoutOne":{"items":[{"uri":"dag://#Good.helper"},{"uri":"dag://my-mod/load?type:Check=/my-mod/load"},{"uri":"dag://staff/load?type:Check=/staff/load"}]}
 }}}`, string(*got))
 	// Converting the selection reports the load failure.
 	_, err = testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
@@ -601,7 +601,7 @@ func (ArtifactsSuite) TestValueAfterDiscoveringSessionEnds(ctx context.Context, 
   node(id: $id) { ... on Artifact { uri } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"id": artifactID}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"node":{"uri":"dag://?module=provider&name=base"}}`, string(*got))
+	require.JSONEq(t, `{"node":{"uri":"dag://#Provider.base"}}`, string(*got))
 	require.NoError(t, discoverer.Close())
 
 	got, err = testutil.QueryWithClient[json.RawMessage](consumer, t, `query($id: ID!) {
@@ -618,12 +618,12 @@ func (ArtifactsSuite) TestInclude(ctx context.Context, t *testctx.T) {
 		patterns []string
 		want     []string
 	}{
-		{[]string{"docs"}, []string{"dag://?name=docs", "dag://?name=docs.again", "dag://?name=docs.source"}},
-		{[]string{"provider/docs"}, []string{"dag://?name=docs", "dag://?name=docs.again", "dag://?name=docs.source"}},
-		{[]string{"provider:docs"}, []string{"dag://?name=docs", "dag://?name=docs.again", "dag://?name=docs.source"}},
-		{[]string{"**/source"}, []string{"dag://?name=docs.source", "dag://?name=otherDocs.source"}},
-		{[]string{"**:source"}, []string{"dag://?name=docs.source", "dag://?name=otherDocs.source"}},
-		{[]string{"base", "consumer/base"}, []string{"dag://?module=provider&name=base", "dag://?module=consumer&name=base"}},
+		{[]string{"docs"}, []string{"dag://#Provider.docs", "dag://#Provider.docs.again", "dag://#Provider.docs.source"}},
+		{[]string{"provider/docs"}, []string{"dag://#Provider.docs", "dag://#Provider.docs.again", "dag://#Provider.docs.source"}},
+		{[]string{"provider:docs"}, []string{"dag://#Provider.docs", "dag://#Provider.docs.again", "dag://#Provider.docs.source"}},
+		{[]string{"**/source"}, []string{"dag://#Provider.docs.source", "dag://#Provider.otherDocs.source"}},
+		{[]string{"**:source"}, []string{"dag://#Provider.docs.source", "dag://#Provider.otherDocs.source"}},
+		{[]string{"base", "consumer/base"}, []string{"dag://#Provider.base", "dag://#Consumer.base"}},
 	} {
 		items, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: tc.patterns}).Items(ctx)
 		require.NoError(t, err)
@@ -681,7 +681,7 @@ func (ArtifactsSuite) TestModuleBoundary(ctx context.Context, t *testctx.T) {
 	base := nativeWorkspaceBase(t, c).WithDirectory(".", artifactSource(c))
 	out, err := base.With(daggerCall("consumer", "selected", "one", "uri")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag://?module=provider&name=base", strings.TrimSpace(out))
+	require.Equal(t, "dag://#Provider.base", strings.TrimSpace(out))
 	out, err = base.With(daggerCall("consumer", "resolve", "--address=dag://provider/base", "container", "file", "--path=/marker", "contents")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Contains(t, out, "configured:original")
@@ -811,7 +811,7 @@ func (ArtifactsSuite) TestHelpProgress(ctx context.Context, t *testctx.T) {
 		result := base.With(daggerExec("-v", "list", "containers", "--by-provider", "-f=link"))
 		out, err := result.Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag+container://?module=provider&name=base")
+		require.Contains(t, out, "dag://#Provider.base")
 		progress, err := result.Stderr(ctx)
 		require.NoError(t, err)
 		require.Contains(t, progress, "Load available types")
@@ -907,7 +907,7 @@ func (ArtifactsSuite) TestArtifactsCLI(ctx context.Context, t *testctx.T) {
 			args := append([]string{"-W", "/work/selected", "list", "containers", "-f=link", "dag://provider/base"}, flags...)
 			out, err := base.With(workspaceSelectionDaggerExec(args...)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag+container://?module=provider&name=base\n", out)
+			require.Equal(t, "dag://#Provider.base\n", out)
 		}
 	})
 	t.Run("list descriptions", func(ctx context.Context, t *testctx.T) {
@@ -917,28 +917,28 @@ func (ArtifactsSuite) TestArtifactsCLI(ctx context.Context, t *testctx.T) {
 		out, err := base.WithNewFile("/work/selected/provider/main.dang", source).
 			With(workspaceSelectionDaggerExec("-W", "/work/selected", "list", "-a", "broken", "broken", "-f=cli")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger list -W /work/selected --provider --name=broken   # A container that must not run.\n", out)
+		require.Equal(t, "dagger list -W /work/selected 'dag://#Provider.broken'   # A container that must not run.\n", out)
 	})
 
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"list", "-a", "--type", "Container"}, "dag+container://?module=consumer\ndag+container://?module=provider&name=base\ndag+container://?name=broken\n"},
-		{[]string{"list", "-a", "--type", "container"}, "dag+container://?module=consumer\ndag+container://?module=provider&name=base\ndag+container://?name=broken\n"},
-		{[]string{"list", "-a", "--type", "ProviderDocs"}, "dag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\ndag+provider-docs://?name=otherDocs\ndag+provider-docs://?name=otherDocs.again\n"},
-		{[]string{"list", "-a", "--type", "provider-docs"}, "dag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\ndag+provider-docs://?name=otherDocs\ndag+provider-docs://?name=otherDocs.again\n"},
+		{[]string{"list", "-a", "--type", "Container"}, "dag://#Consumer.base\ndag://#Provider.base\ndag://#Provider.broken\n"},
+		{[]string{"list", "-a", "--type", "container"}, "dag://#Consumer.base\ndag://#Provider.base\ndag://#Provider.broken\n"},
+		{[]string{"list", "-a", "--type", "ProviderDocs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.otherDocs\ndag://#Provider.otherDocs.again\n"},
+		{[]string{"list", "-a", "--type", "provider-docs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.otherDocs\ndag://#Provider.otherDocs.again\n"},
 		{[]string{"list", "-a", "--type="}, ""},
-		{[]string{"list", "-a", "--type=", "--type=container"}, "dag+container://?module=consumer\ndag+container://?module=provider&name=base\ndag+container://?name=broken\n"},
-		{[]string{"list", "-a", "consumer", "--type", "Container", "--type", "File"}, "dag+container://?module=consumer\ndag+file://?name=input\n"},
-		{[]string{"list", "-a", "consumer", "--type", "container", "--type", "File"}, "dag+container://?module=consumer\ndag+file://?name=input\n"},
-		{[]string{"list", "-a", "docs"}, "dag+directory://?name=docs.source\ndag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\n"},
-		{[]string{"list", "-a", "dag://docs"}, "dag+directory://?name=docs.source\ndag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\n"},
-		{[]string{"list", "-a", "provider/docs"}, "dag+directory://?name=docs.source\ndag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\n"},
-		{[]string{"list", "-a", "provider:docs"}, "dag+directory://?name=docs.source\ndag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\n"},
-		{[]string{"list", "-a", "**/source"}, "dag+directory://?name=docs.source\ndag+directory://?name=otherDocs.source\n"},
-		{[]string{"list", "-a", "base", "consumer/base"}, "dag+container://?module=consumer\ndag+container://?module=provider&name=base\n"},
-		{[]string{"list", "-a", "dag+container://consumer"}, "dag+container://?module=consumer\n"},
+		{[]string{"list", "-a", "--type=", "--type=container"}, "dag://#Consumer.base\ndag://#Provider.base\ndag://#Provider.broken\n"},
+		{[]string{"list", "-a", "consumer", "--type", "Container", "--type", "File"}, "dag://#Consumer.base\ndag://#Consumer.input\n"},
+		{[]string{"list", "-a", "consumer", "--type", "container", "--type", "File"}, "dag://#Consumer.base\ndag://#Consumer.input\n"},
+		{[]string{"list", "-a", "docs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.docs.source\n"},
+		{[]string{"list", "-a", "dag://docs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.docs.source\n"},
+		{[]string{"list", "-a", "provider/docs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.docs.source\n"},
+		{[]string{"list", "-a", "provider:docs"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.docs.source\n"},
+		{[]string{"list", "-a", "**/source"}, "dag://#Provider.docs.source\ndag://#Provider.otherDocs.source\n"},
+		{[]string{"list", "-a", "base", "consumer/base"}, "dag://#Consumer.base\ndag://#Provider.base\n"},
+		{[]string{"list", "-a", "dag+container://consumer"}, "dag://#Consumer.base\n"},
 		{[]string{"list", "-a", "dag://consumer?missing=anything"}, ""},
 		{[]string{"list", "-a", "dag://?go-module=sdk/go"}, ""},
 	} {
@@ -971,15 +971,13 @@ main = true
 }`)
 	out, err := reserved.With(workspaceSelectionDaggerExec("-W", "/work/selected", "list", "-a", "types", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+directory://\n", out)
+	require.Equal(t, "dag://#Provider.types\n", out)
 
 	out, err = reserved.With(workspaceSelectionDaggerQuery(`{ currentWorkspace {
   artifacts { filterUri(uri: "dag+directory://") { one { dimensionKeys(all: true) { dimension key } } } }
 } }`, "-W", "/work/selected", "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"dimensionKeys":[
-  {"dimension":"module","key":"provider"},{"dimension":"name","key":"types"}
-]}}}}}`, out)
+	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"dimensionKeys":[]}}}}}`, out)
 }
 
 func (ArtifactsSuite) TestCLIAddressSelections(ctx context.Context, t *testctx.T) {
@@ -993,7 +991,7 @@ func (ArtifactsSuite) TestCLIAddressSelections(ctx context.Context, t *testctx.T
 		{[]string{"list", "-a", "dag+container://docs", "dag+directory://consumer"}, "", true},
 		{[]string{"list", "-a", "dag+directory://docs", "dag+container://consumer"}, "", true},
 		{[]string{"list", "-a", "dag://docs?missing=value", "consumer/base"}, "", true},
-		{[]string{"list", "-a", "docs", "docs/source"}, "dag+directory://?name=docs.source\ndag+provider-docs://?name=docs\ndag+provider-docs://?name=docs.again\n", false},
+		{[]string{"list", "-a", "docs", "docs/source"}, "dag://#Provider.docs\ndag://#Provider.docs.again\ndag://#Provider.docs.source\n", false},
 		{[]string{"list", "-a", "dag+directory://docs", "dag+container://consumer", "--type", "Directory"}, "", true},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(ctx context.Context, t *testctx.T) {
@@ -1023,7 +1021,7 @@ source = "./does-not-exist"
 		args []string
 		want string
 	}{
-		{[]string{"list", "-a", "provider/docs", "--type", "Directory"}, "dag+directory://provider/docs/source?module=provider\n"},
+		{[]string{"list", "-a", "provider/docs", "--type", "Directory"}, "dag://#Provider.docs.source\n"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(ctx context.Context, t *testctx.T) {
 			args := append([]string{"-W", "/work/selected"}, tc.args...)
@@ -1042,7 +1040,7 @@ func (ArtifactsSuite) TestResolution(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	wsID, err := artifactSource(c).AsWorkspace().ID(ctx)
 	require.NoError(t, err)
-	for _, address := range []string{"dag://base", "dag://provider/base", "dag://consumer/base", "dag://provider:base", "dag://consumer:base", "dag+container://base"} {
+	for _, address := range []string{"dag://base", "dag://provider/base", "dag://consumer/base", "dag://provider:base", "dag://consumer:base", "dag+container://base", "dag://#Provider.base", "dag://#Consumer.base"} {
 		got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!, $address: String!) {
   node(id: $ws) { ... on Workspace { resolve(value: $address) { container { file(path: "/marker") { contents } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID, "address": address}})
@@ -1066,7 +1064,7 @@ func (ArtifactsSuite) TestResolution(ctx context.Context, t *testctx.T) {
 		{"dag://broken", "artifact function was evaluated"},
 		{"dag+container://docs/source", "no artifact matches"},
 		{"dag+directory://docs/source", "artifact is a Directory, not a Container"},
-		{"dag://**/source", "matches 2 artifacts:\ndag://?directory=docs/source\ndag://?directory=other-docs/source"},
+		{"dag://**/source", "matches 2 artifacts:\ndag://#Provider.docs.source\ndag://#Provider.otherDocs.source"},
 		{"dag://", "matches 13 artifacts:\n"},
 		{"dag://github.com/dagger/dagger@main:base", "address selects another workspace; filters cannot change workspace"},
 	} {
@@ -1308,10 +1306,10 @@ More details."""
 }`, opts)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"node":{"artifacts":{"filterDirectives":{"items":[
- {"uri":"dag://?name=clean.stale","directives":["check"]},
- {"uri":"dag://?name=dirty.stale","directives":["check"]},
- {"uri":"dag://?name=failing","directives":["check"]},
- {"uri":"dag://?name=passing","directives":["check"]}
+ {"uri":"dag://#Example.clean.stale","directives":["check"]},
+ {"uri":"dag://#Example.dirty.stale","directives":["check"]},
+ {"uri":"dag://#Example.failing","directives":["check"]},
+ {"uri":"dag://#Example.passing","directives":["check"]}
  ]}}}}`, string(*metadata))
 	selected := core.Ref[*core.Workspace](core.NewQuery(c), wsID).Artifacts().FilterTypes([]string{"Check"})
 	selectionID, err := selected.ID(ctx)
@@ -1324,10 +1322,10 @@ More details."""
 }`, opts)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"node":{"items":[
- {"uri":"dag://?name=clean.stale","value":{"pass":true,"error":null}},
- {"uri":"dag://?name=dirty.stale","value":{"pass":false,"error":{"message":"generated files are not up to date"}}},
- {"uri":"dag://?name=failing","value":{"pass":false,"error":{"message":"check failed"}}},
- {"uri":"dag://?name=passing","value":{"pass":true,"error":null}}
+ {"uri":"dag://#Example.clean.stale","value":{"pass":true,"error":null}},
+ {"uri":"dag://#Example.dirty.stale","value":{"pass":false,"error":{"message":"generated files are not up to date"}}},
+ {"uri":"dag://#Example.failing","value":{"pass":false,"error":{"message":"check failed"}}},
+ {"uri":"dag://#Example.passing","value":{"pass":true,"error":null}}
  ]}}`, string(*results))
 	checks, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($selection: ID!) {
  node(id: $selection) { ... on Artifacts {
@@ -1422,11 +1420,11 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 	// Workspace artifacts omit what the skip settings skip, for every consumer.
 	// check-generated is a command default, so staleness checks remain.
 	raw := map[string][]string{
-		"rawChecks":     {"dag://?name=gen.stale", "dag://?name=verify"},
-		"rawGenerators": {"dag://?name=gen"},
-		"rawServices":   {"dag://?name=serve"},
-		"checkPaths":    {"dag://?name=gen.stale", "dag://?name=verify"},
-		"servicePaths":  {"dag://?name=serve", "dag://?name=unmarkedService"},
+		"rawChecks":     {"dag://#Probe.gen.stale", "dag://#Probe.verify"},
+		"rawGenerators": {"dag://#Probe.gen"},
+		"rawServices":   {"dag://#Probe.serve"},
+		"checkPaths":    {"dag://#Probe.gen.stale", "dag://#Probe.verify"},
+		"servicePaths":  {"dag://#Probe.serve", "dag://#Probe.unmarkedService"},
 	}
 	for name, want := range raw {
 		var names []string
@@ -1501,16 +1499,16 @@ func (ArtifactsSuite) TestParentFilters(ctx context.Context, t *testctx.T) {
 	}{
 		{"types", func(names []string, exclude bool) *core.Artifacts {
 			return all.FilterTypes(names, core.ArtifactsFilterTypesOpts{Exclude: exclude})
-		}, "Changeset", []string{"dag://?name=edit"}},
+		}, "Changeset", []string{"dag://#Provider.edit"}},
 		{"directives", func(names []string, exclude bool) *core.Artifacts {
 			return all.FilterDirectives(names, core.ArtifactsFilterDirectivesOpts{Exclude: exclude})
-		}, "check", []string{"dag://?name=gen.stale"}},
+		}, "check", []string{"dag://#Provider.gen.stale"}},
 		{"parent types", func(names []string, exclude bool) *core.Artifacts {
 			return all.FilterParentTypes(names, core.ArtifactsFilterParentTypesOpts{Exclude: exclude})
-		}, "Generator", []string{"dag://?name=gen.stale"}},
+		}, "Generator", []string{"dag://#Provider.gen.stale"}},
 		{"parent directives", func(names []string, exclude bool) *core.Artifacts {
 			return all.FilterParentDirectives(names, core.ArtifactsFilterParentDirectivesOpts{Exclude: exclude})
-		}, "generate", []string{"dag://?name=gen.stale"}},
+		}, "generate", []string{"dag://#Provider.gen.stale"}},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
 			included := tc.filter([]string{tc.match}, false)
@@ -1864,7 +1862,7 @@ main = true
 		WithNewFile("bad/main.dang", "invalid source")
 	out, err := base.With(daggerNonNestedExec("check", "--scale-out", "dag://good/verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag+check://good/verify?module=good")
+	require.Contains(t, out, "dag://#Good.verify")
 	out, err = base.With(daggerNonNestedExecFail("check", "--scale-out", "dag://good/fail")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "remote assertion")

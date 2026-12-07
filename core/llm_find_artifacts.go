@@ -206,10 +206,12 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 	if err != nil {
 		return "", err
 	}
+	matrix := Supports(ctx, ArtifactMatrixVersion)
+	uris := ArtifactURIOpts{Canonical: Supports(ctx, ArtifactTypeColumnsVersion), Matrix: matrix, TypeAssertion: !matrix}
 	if !args.filtered() && args.View == "" {
 		// The overview is the cheap first call: it reads no runtime state,
 		// not even collection keys. Narrowed listings show those.
-		return renderArtifactOverview(artifactOverviewOf(scope, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))), nil
+		return renderArtifactOverview(artifactOverviewOf(scope, boundArtifactTag, uris)), nil
 	}
 
 	selection := scope
@@ -223,7 +225,11 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		selection = selection.FilterTypeNames([]string{ArtifactTypeName(args.Type)})
 	}
 	for _, dim := range slices.Sorted(maps.Keys(args.Keys)) {
-		selection = selection.FilterDimensionKeys(dim, args.Keys[dim])
+		if matrix {
+			selection = selection.FilterMatrixKeys(dim, args.Keys[dim])
+		} else {
+			selection = selection.FilterDimensionKeys(dim, args.Keys[dim])
+		}
 	}
 
 	switch args.View {
@@ -234,11 +240,13 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		if err != nil {
 			return "", err
 		}
-		items, err = PrepareArtifactAddresses(ctx, items, true)
-		if err != nil {
-			return "", err
+		if !matrix {
+			items, err = PrepareArtifactAddresses(ctx, items, true)
+			if err != nil {
+				return "", err
+			}
 		}
-		rows, err := artifactItemRows(items, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))
+		rows, err := artifactItemRows(items, boundArtifactTag, uris)
 		if err != nil {
 			return "", err
 		}
@@ -248,7 +256,7 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		if err != nil {
 			return "", err
 		}
-		rows, err := artifactPathRows(scope, schemaSelection, boundArtifactTag, Supports(ctx, ArtifactTypeColumnsVersion))
+		rows, err := artifactPathRows(scope, schemaSelection, boundArtifactTag, uris)
 		if err != nil {
 			return "", err
 		}
@@ -515,8 +523,7 @@ func (d artifactRowDimension) placeholder() string {
 // Artifacts.pathDefinitions(typeAssertion: true) does), each with the
 // dimensions it needs. Dimension names are chosen in the whole scope, as
 // Artifact.uri names them, so a filled-in address resolves.
-func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, canonical bool) ([]artifactRow, error) {
-	opts := ArtifactURIOpts{TypeAssertion: true, Canonical: canonical}
+func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, opts ArtifactURIOpts) ([]artifactRow, error) {
 	paths, err := selection.PathDefinitions(opts)
 	if err != nil {
 		return nil, err
@@ -563,7 +570,7 @@ func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, c
 			for _, need := range row.Needs {
 				needs = append(needs, need.Identifier)
 			}
-			if addr, err := dagaddress.Parse(row.Address); err == nil && entry.TypeKeyName != "" && slices.Equal(needs, entry.projectedDimensions()) {
+			if addr, err := dagaddress.Parse(row.Address); err == nil && addr.Matrix == "" && entry.TypeKeyName != "" && slices.Equal(needs, entry.projectedDimensions()) {
 				full := strings.Join(entry.Path, "/")
 				for i, pair := range addr.Query {
 					if pair.HasKey && pair.Key == full {
@@ -573,7 +580,7 @@ func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, c
 				row.Address = addr.String()
 			}
 			sep := "?"
-			if strings.Contains(row.Address, "?") {
+			if strings.ContainsAny(row.Address, "?#") {
 				sep = "&"
 			}
 			row.Address += sep + strings.Join(query, "&")
@@ -585,10 +592,11 @@ func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, c
 
 // artifactItemRows renders expanded artifacts by their complete addresses,
 // as Artifact.uri(typeAssertion: true) prints them.
-func artifactItemRows(items []*Artifact, tag func(*Artifact) string, canonical bool) ([]artifactRow, error) {
+func artifactItemRows(items []*Artifact, tag func(*Artifact) string, opts ArtifactURIOpts) ([]artifactRow, error) {
+	opts.DimensionKeys = true
 	rows := make([]artifactRow, 0, len(items))
 	for _, entry := range items {
-		uri, err := entry.URI(ArtifactURIOpts{DimensionKeys: true, TypeAssertion: true, Canonical: canonical})
+		uri, err := entry.URI(opts)
 		if err != nil {
 			return nil, err
 		}
@@ -708,7 +716,7 @@ type artifactOverviewCollection struct {
 // artifactOverviewOf counts the scope's schema paths per type, with the
 // modules (in CLI case, as addresses spell them) that have them. It reads no
 // runtime values.
-func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string, canonical bool) artifactOverview {
+func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string, opts ArtifactURIOpts) artifactOverview {
 	var overview artifactOverview
 	counts := map[string]int{}
 	modules := map[string][]string{}
@@ -716,7 +724,7 @@ func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string, canonical 
 		module := ArtifactTypeName(entry.ModuleName)
 		if entry.LoadFailure != nil {
 			row := artifactRow{Description: entry.Description(), LoadError: entry.LoadFailure.Message, Tag: tag(entry)}
-			row.Address, _ = entry.URI(ArtifactURIOpts{TypeAssertion: true, Canonical: canonical})
+			row.Address, _ = entry.URI(opts)
 			overview.LoadErrors = append(overview.LoadErrors, row)
 			continue
 		}

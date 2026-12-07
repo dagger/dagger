@@ -238,13 +238,15 @@ type Case {
   verify: Void @check { null }
 }
 `)
-	for _, flag := range []string{"-l", "-la"} {
-		out, err := base.With(daggerExec("check", flag)).Stdout(ctx)
-		require.NoError(t, err)
-		require.Contains(t, out, "VIEW-CASE")
-		require.Regexp(t, `(?m)^before\.unit\s`, out)
-		require.Regexp(t, `(?m)^after\.unit\s`, out)
-	}
+	out, err := base.With(daggerExec("check", "-l")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ViewCase (2 items)", strings.TrimSpace(out))
+	out, err = base.With(daggerExec("check", "-la")).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"ViewCase", "(2", "items)", "VIEW-CASE", "before.unit", "after.unit"}, strings.Fields(out))
+	out, err = base.With(daggerExec("check", "-la", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"dag://#ViewCase.verify&view-case=before.unit", "dag://#ViewCase.verify&view-case=after.unit"}, strings.Fields(out))
 }
 
 func (ArtifactsSuite) TestFilteredViewChecks(ctx context.Context, t *testctx.T) {
@@ -283,9 +285,9 @@ func (ArtifactsSuite) TestFilteredViewChecks(ctx context.Context, t *testctx.T) 
 		copiedCoordinates = append(copiedCoordinates, coordinates)
 	}
 	require.ElementsMatch(t, []map[string]string{
-		{"module": "view", "ViewPackages": "left", "ViewCases": "Foo", "name": "verify"},
-		{"module": "view", "ViewPackages": "left", "ViewCases": "Bar", "name": "verify"},
-		{"module": "view", "ViewPackages": "right", "ViewCases": "Bar", "name": "verify"},
+		{"ViewPackages": "left", "ViewCases": "Foo"},
+		{"ViewPackages": "left", "ViewCases": "Bar"},
+		{"ViewPackages": "right", "ViewCases": "Bar"},
 	}, copiedCoordinates)
 
 	pathSelection := "packages/tests/verify?view-package=left&view-package=right&view-case=Foo&view-case=Bar"
@@ -377,7 +379,7 @@ type Pkg {
 				WithNewFile("dagger.toml", fmt.Sprintf("[modules.%s]\nsource = \"./view\"\n", name))
 			out, err := base.With(daggerExec("check", "-l", "--all", "-f=link")).Stdout(ctx)
 			require.NoError(t, err, out)
-			require.Equal(t, 2, strings.Count(out, "dag+check://"), out)
+			require.Equal(t, 2, strings.Count(out, "dag://#"), out)
 			out, err = base.With(daggerExec("check")).CombinedOutput(ctx)
 			require.NoError(t, err, out)
 		})

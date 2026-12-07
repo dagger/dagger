@@ -3,6 +3,7 @@ package daggercmd
 import (
 	"context"
 
+	"github.com/dagger/dagger/core/dagaddress"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -10,13 +11,31 @@ import (
 
 func traceArtifactList(ctx context.Context, items []listedArtifact) {
 	for _, item := range items {
-		// Reveal results so Cloud opens the listing. The parent also has Reveal,
-		// which stops the links from bubbling above it. These remain discovery
-		// results: do not set CheckName or CheckPassed.
-		_, span := Tracer().Start(ctx, item.URI, telemetry.Reveal(), trace.WithAttributes(
-			attribute.Bool("dagger.io/artifact.listed", true),
-			attribute.String("dagger.io/artifact.uri", item.URI),
-		))
+		_, span := startArtifactListSpan(ctx, item.URI, item.URI)
 		span.End()
 	}
+}
+
+func traceArtifactMatrices(ctx context.Context, groups []listedMatrix, expanded bool) {
+	for _, group := range groups {
+		ctx, matrix := startArtifactListSpan(ctx, group.name, group.selection)
+		if expanded {
+			for _, item := range group.items {
+				if item.URI == group.link {
+					continue
+				}
+				_, span := startArtifactListSpan(ctx, dagaddress.SpanLabel(item.URI), item.URI)
+				span.End()
+			}
+		}
+		matrix.End()
+	}
+}
+
+func startArtifactListSpan(ctx context.Context, label, uri string) (context.Context, trace.Span) {
+	attrs := []attribute.KeyValue{attribute.Bool("dagger.io/artifact.listed", true)}
+	if uri != "" {
+		attrs = append(attrs, attribute.String("dagger.io/artifact.uri", uri))
+	}
+	return Tracer().Start(ctx, label, telemetry.Reveal(), trace.WithAttributes(attrs...))
 }

@@ -84,7 +84,7 @@ func TestLiftScopeSelection(t *testing.T) {
 			return a.FilterURI(addr)
 		}),
 		dagql.Func("one", func(_ context.Context, a *Artifacts, _ struct{}) (*Artifact, error) {
-			return a.One()
+			return a.One(t.Context())
 		}),
 	}.Install(srv)
 	// recipe renders the chain of calls that produced a lifted argument.
@@ -296,12 +296,12 @@ func TestQualifyCollidingTrees(t *testing.T) {
 		return selected
 	}
 	// A qualified address names one artifact.
-	one, err := filter("dag://staff/staff-pull-tools/members/head").One()
+	one, err := filter("dag://staff/staff-pull-tools/members/head").One(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []string{"staff", "staff-pull-tools", "members", "head"}, one.Path)
 	// The plain address selects the artifact of every colliding object; where
 	// one is required, the error lists addresses that tell them apart.
-	_, err = filter("dag://staff/members/head").One()
+	_, err = filter("dag://staff/members/head").One(t.Context())
 	require.ErrorContains(t, err, "matches 2 artifacts:\ndag://?directory=staff/staff-view/members/head\ndag://?directory=staff/staff-pull-tools/members/head")
 	require.Len(t, filter("staff/members/*").Entries, 2)
 	require.Len(t, filter("staff/inbox").Entries, 1)

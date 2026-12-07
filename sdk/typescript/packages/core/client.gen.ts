@@ -281,24 +281,24 @@ export function AgentStateNameToValue(name: string): AgentState {
 }
 export type ArtifactDimensionKeysOpts = {
   /**
-   * Return all artifact coordinates, including constant dimensions.
+   * All row keys are included.
    */
   all?: boolean
 }
 
 export type ArtifactURIOpts = {
   /**
-   * Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+   * Include the workspace Git address and commit.
    */
   absolute?: boolean
 
   /**
-   * Include the dimension keys as a query. Without them, the address is a path selector.
+   * Include the row keys. Set false to select the whole matrix.
    */
   dimensionKeys?: boolean
 
   /**
-   * Include the artifact type in the scheme: dag+container://.
+   * Include the artifact type in the scheme.
    */
   typeAssertion?: boolean
 }
@@ -356,7 +356,7 @@ export function ArtifactDimensionKindNameToValue(name: string): ArtifactDimensio
 }
 export type ArtifactsDimensionsOpts = {
   /**
-   * List all workspace schema dimensions without runtime discovery.
+   * Include dimensions of selected matrices with no rows.
    */
   all?: boolean
 }
@@ -5533,8 +5533,8 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-   * @param opts.all Return all artifact coordinates, including constant dimensions.
+   * The keys that select this row in its matrix.
+   * @param opts.all All row keys are included.
    */
   dimensionKeys = async (
     opts?: ArtifactDimensionKeysOpts): Promise<ArtifactDimensionKey[]> => {
@@ -5618,10 +5618,10 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact's DAG address, such as dag://engine-dev/playground.
-   * @param opts.absolute Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
-   * @param opts.dimensionKeys Include the dimension keys as a query. Without them, the address is a path selector.
-   * @param opts.typeAssertion Include the artifact type in the scheme: dag+container://.
+   * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+   * @param opts.absolute Include the workspace Git address and commit.
+   * @param opts.dimensionKeys Include the row keys. Set false to select the whole matrix.
+   * @param opts.typeAssertion Include the artifact type in the scheme.
    */
   uri = async (
     opts?: ArtifactURIOpts): Promise<string> => {
@@ -6268,8 +6268,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
-   * @param opts.all List all workspace schema dimensions without runtime discovery.
+   * List the dimensions of the selected matrix rows.
+   * @param opts.all Include dimensions of selected matrices with no rows.
    */
   dimensions = async (
     opts?: ArtifactsDimensionsOpts): Promise<string[]> => {
