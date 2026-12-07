@@ -14,6 +14,7 @@ import (
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/engine/naming"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/attribute"
@@ -1031,32 +1032,14 @@ func (e *modEnum) ValueNames() []string {
 	return values
 }
 
-// MemberName returns the name of the member s names: the member whose name
-// is s in any case, or else the only one whose name is s once word
-// separators are ignored too. That accepts the names the legacy naming rules
-// gave the members of a module on the new rules (ARM_64 for ARM64, GIT_HUB
-// for GITHUB), which users may have typed before the module moved to the
-// new rules; the CLI resolves them and sends the canonical name.
+// MemberName returns the name of the member s names (see
+// naming.EnumMemberName); the CLI sends that canonical name.
 func (e *modEnum) MemberName(s string) (string, bool) {
+	names := make([]string, 0, len(e.Members))
 	for _, member := range e.Members {
-		if strings.EqualFold(s, member.Name) {
-			return member.Name, true
-		}
+		names = append(names, member.Name)
 	}
-	loose := func(name string) string {
-		return strings.NewReplacer("_", "", "-", "").Replace(name)
-	}
-	found := ""
-	for _, member := range e.Members {
-		if !strings.EqualFold(loose(s), loose(member.Name)) {
-			continue
-		}
-		if found != "" {
-			return "", false
-		}
-		found = member.Name
-	}
-	return found, found != ""
+	return naming.EnumMemberName(names, s)
 }
 
 type modEnumMember struct {

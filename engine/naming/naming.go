@@ -511,3 +511,31 @@ func isDigits(s string) bool {
 	}
 	return s != ""
 }
+
+// EnumMemberName returns the member of names that s names: the member whose
+// name is s in any case, or else the only one whose name is s once word
+// separators are ignored too. That accepts the names the legacy naming rules
+// gave the members of a module on the new rules (ARM_64 for ARM64, GIT_HUB
+// for GITHUB), which users may have typed before the module moved to the new
+// rules.
+func EnumMemberName(names []string, s string) (string, bool) {
+	for _, name := range names {
+		if strings.EqualFold(s, name) {
+			return name, true
+		}
+	}
+	loose := func(name string) string {
+		return strings.NewReplacer("_", "", "-", "").Replace(name)
+	}
+	found := ""
+	for _, name := range names {
+		if !strings.EqualFold(loose(s), loose(name)) {
+			continue
+		}
+		if found != "" {
+			return "", false
+		}
+		found = name
+	}
+	return found, found != ""
+}
