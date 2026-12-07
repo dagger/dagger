@@ -1,6 +1,7 @@
 package daggercmd
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"fmt"
@@ -8,12 +9,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"unicode"
 	"unicode/utf8"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	telemetry "github.com/dagger/otel-go"
@@ -221,9 +222,8 @@ func matrixLinks(groups []listedMatrix, expanded bool) []listedArtifact {
 }
 
 func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bool) error {
-	writeSection := writeMatrixSummary
 	if expanded {
-		writeSection = writeExpandedMatrices
+		return writeExpandedMatrices(out, groups)
 	}
 	for len(groups) > 0 {
 		section := groups
@@ -238,7 +238,7 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 			}
 			indent = "  "
 		}
-		if err := writeSection(out, section, indent); err != nil {
+		if err := writeMatrixSummary(out, section, indent); err != nil {
 			return err
 		}
 		groups = groups[len(section):]
@@ -272,51 +272,57 @@ func writeMatrixSummary(out io.Writer, groups []listedMatrix, indent string) err
 	return nil
 }
 
-func writeExpandedMatrices(out io.Writer, groups []listedMatrix, indent string) error {
-	for i, group := range groups {
-		if i > 0 {
-			if _, err := fmt.Fprintln(out); err != nil {
-				return err
-			}
-		}
-		if first := group.items[0]; first.LoadError != "" {
-			if _, err := fmt.Fprintf(out, "%s%s  load  %s\n", indent, first.ModuleName, firstDescriptionLine(first.Description)); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := fmt.Fprintf(out, "%s%s x%d\n", indent, group.Name, len(group.items)); err != nil {
-			return err
-		}
-		if err := writeMatrixRows(out, group.items, indent+"  "); err != nil {
-			return err
+func writeExpandedMatrices(out io.Writer, groups []listedMatrix) error {
+	w := bufio.NewWriter(out)
+	hasOutput := false
+	var failures []string
+	for _, group := range groups {
+		switch {
+		case group.failedModule != "":
+			failures = append(failures, group.failedModule+"  load  "+firstDescriptionLine(group.Description))
+		case len(group.items) == 1:
+			fmt.Fprintln(w, group.Name)
+			hasOutput = true
 		}
 	}
-	return nil
-}
-
-func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error {
-	var columns []string
-	for _, item := range items {
-		if item.Matrix == nil {
+	for _, group := range groups {
+		if len(group.items) < 2 || group.failedModule != "" {
 			continue
 		}
+		if hasOutput {
+			fmt.Fprintln(w)
+		}
+		writeMatrixRows(w, group)
+		hasOutput = true
+	}
+	if len(failures) > 0 {
+		if hasOutput {
+			fmt.Fprintln(w)
+		}
+		fmt.Fprintln(w, strings.Join(failures, "\n"))
+	}
+	return w.Flush()
+}
+
+func writeMatrixRows(out io.Writer, group listedMatrix) {
+	var columns []string
+	for _, item := range group.items {
 		for _, pair := range item.Matrix.Query {
 			if pair.HasKey && !slices.Contains(columns, pair.Dimension) {
 				columns = append(columns, pair.Dimension)
 			}
 		}
 	}
-	if len(columns) == 0 {
-		return nil
+
+	rows := make([][]string, 1, len(group.items)+1)
+	rows[0] = make([]string, len(columns))
+	widths := make([]int, len(columns))
+	for i, column := range columns {
+		rows[0][i] = strings.ToUpper(column)
+		widths[i] = ansi.StringWidth(rows[0][i])
 	}
-	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, indent+strings.ToUpper(strings.Join(columns, "\t"))); err != nil {
-		return err
-	}
-	row := make([]string, len(columns))
-	for _, item := range items {
-		clear(row)
+	for _, item := range group.items {
+		row := make([]string, len(columns))
 		for _, pair := range item.Matrix.Query {
 			if !pair.HasKey {
 				continue
@@ -325,11 +331,35 @@ func writeMatrixRows(out io.Writer, items []listedArtifact, indent string) error
 			if value == "" || strings.TrimSpace(value) != value || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
-			row[slices.Index(columns, pair.Dimension)] = value
+			i := slices.Index(columns, pair.Dimension)
+			row[i] = value
+			widths[i] = max(widths[i], ansi.StringWidth(value))
 		}
-		if _, err := fmt.Fprintln(w, indent+strings.Join(row, "\t")); err != nil {
-			return err
+		rows = append(rows, row)
+	}
+
+	width := 2 * (len(columns) - 1)
+	for _, w := range widths {
+		width += w
+	}
+	count := strconv.Itoa(len(group.items))
+	padding := max(2, width-ansi.StringWidth(group.Name)-len(count))
+	caption := group.Name + strings.Repeat(" ", padding) + count
+	rule := strings.Repeat("-", ansi.StringWidth(caption))
+	fmt.Fprintln(out, caption)
+	for i, row := range rows {
+		var line strings.Builder
+		for j, cell := range row {
+			line.WriteString(cell)
+			if j+1 < len(row) {
+				line.WriteString(strings.Repeat(" ", widths[j]-ansi.StringWidth(cell)+2))
+			}
+		}
+		fmt.Fprintln(out, strings.TrimRight(line.String(), " "))
+		if i == 0 {
+			fmt.Fprintln(out, rule)
 		}
 	}
-	return w.Flush()
+	fmt.Fprintln(out, rule)
+	fmt.Fprintln(out, caption)
 }

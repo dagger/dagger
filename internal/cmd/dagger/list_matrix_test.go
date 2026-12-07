@@ -32,10 +32,29 @@ func TestMatrixTables(t *testing.T) {
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
 	require.Equal(t, "Check\n  MATRIX      COUNT  DESCRIPTION\n  Cases.test  2      Run the case.\n  Docs.lint   2\n\nContainer\n  MATRIX      COUNT  DESCRIPTION\n  Dev.goBase  1\n", out.String())
 	out.Reset()
-	require.NoError(t, writeMatrixTables(&out, groups, false, true))
-	require.Equal(t, "Cases.test x2\n  SUITE  CASE\n  \" \"    b\n  x4     a\n\nDocs.lint x2\n  MODULE\n  internal-docs\n  public-docs\n\nDev.goBase x1\n", out.String())
+	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint&case=b"))
+	require.NoError(t, writeMatrixTables(&out, listMatrices(items, false), true, true))
+	require.Equal(t, `Cases.lint
+Dev.goBase
 
-	items = append(items, matrixItem(t, "Check", "dag://#Cases.lint"), matrixItem(t, "Check", "dag://#Cases.test&case=a"))
+Cases.test  2
+SUITE  CASE
+-------------
+" "    b
+x4     a
+-------------
+Cases.test  2
+
+Docs.lint   2
+MODULE
+-------------
+internal-docs
+public-docs
+-------------
+Docs.lint   2
+`, out.String())
+
+	items = append(items, matrixItem(t, "Check", "dag://#Cases.test&case=a"))
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
 	require.Contains(t, out.String(), "  Cases.lint  1\n  Cases.test  3")

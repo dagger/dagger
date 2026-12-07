@@ -120,7 +120,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	require.NoError(t, err)
 	lines := strings.SplitN(out, "\n", 3)
 	require.Len(t, lines, 3)
-	require.Equal(t, "CollectionsCell x4", lines[0])
+	require.Equal(t, []string{"CollectionsCell", "4"}, strings.Fields(lines[0]))
 	require.Equal(t, []string{"COLLECTIONS-ROW", "COLLECTIONS-CELL"}, strings.Fields(lines[1]))
 	out, err = base.With(daggerExec("list", "collections-cells", "-a", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)

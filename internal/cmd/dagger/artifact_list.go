@@ -71,7 +71,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 		return err
 	}
 	if slices.ContainsFunc(items, func(item listedArtifact) bool { return item.TypeName != "" }) {
-		groups := listMatrices(items, artifactTypeHeadings(cmd))
+		groups := listMatrices(items, artifactTypeHeadings(cmd) && !(all && format == "table"))
 		if err := selectMatrixLinks(cmd, groups, definitions); err != nil {
 			return err
 		}
