@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +24,45 @@ type serviceBindingDialerKey struct{}
 type nestedSessionDialerKey struct{}
 type serviceBindingDialer func(context.Context, string, uint32) (net.Conn, error)
 type nestedSessionDialer func(context.Context) (net.Conn, error)
+
+// ServiceEndpoint identifies the backend for an action environment variable.
+type ServiceEndpoint struct {
+	Alias  string
+	Port   uint32
+	Scheme string
+}
+
+func (a *Action) applyServiceEndpoints(bindings []*mac.ServiceBinding) error {
+	if len(a.ServiceEndpoints) == 0 {
+		return nil
+	}
+	byName := make(map[string]*mac.ServiceBinding)
+	for _, binding := range bindings {
+		byName[strings.ToLower(binding.GetAlias())] = binding
+		for _, name := range binding.GetNames() {
+			byName[strings.ToLower(name)] = binding
+		}
+	}
+	env := make(map[string]string, len(a.Env)+len(a.ServiceEndpoints))
+	maps.Copy(env, a.Env)
+	for name, endpoint := range a.ServiceEndpoints {
+		if _, exists := env[name]; exists {
+			return fmt.Errorf("Mac service endpoint environment variable %q is already set", name)
+		}
+		binding := byName[strings.ToLower(endpoint.Alias)]
+		i := slices.Index(binding.GetPorts(), endpoint.Port)
+		if i < 0 {
+			return fmt.Errorf("unknown Mac service endpoint %q port %d for environment variable %q", endpoint.Alias, endpoint.Port, name)
+		}
+		addr := net.JoinHostPort(endpoint.Alias, strconv.FormatUint(uint64(binding.GetFrontendPorts()[i]), 10))
+		if endpoint.Scheme != "" {
+			addr = (&url.URL{Scheme: endpoint.Scheme, Host: addr}).String()
+		}
+		env[name] = addr
+	}
+	a.Env = env
+	return nil
+}
 
 // WithServiceBindingDialer supplies the engine-side dialer for a Mac action's
 // authorized service destinations.

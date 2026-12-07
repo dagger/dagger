@@ -17,6 +17,31 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
+func TestApplyServiceEndpoints(t *testing.T) {
+	bindings := []*mac.ServiceBinding{{
+		Alias: "service", Names: []string{"service", "db.example"},
+		Ports: []uint32{5432, 5433}, FrontendPorts: []uint32{60123, 60890},
+	}}
+	original := map[string]string{"USER": "guest"}
+	action := Action{
+		Env: original,
+		ServiceEndpoints: map[string]ServiceEndpoint{
+			"DATABASE_URL":  {Alias: "db.example", Port: 5432, Scheme: "postgres"},
+			"DATABASE_HOST": {Alias: "service", Port: 5433},
+		},
+	}
+	require.NoError(t, action.applyServiceEndpoints(bindings))
+	require.Equal(t, map[string]string{
+		"USER": "guest", "DATABASE_URL": "postgres://db.example:60123", "DATABASE_HOST": "service:60890",
+	}, action.Env)
+	require.Equal(t, map[string]string{"USER": "guest"}, original)
+	for _, endpoint := range []ServiceEndpoint{{Alias: "missing", Port: 5432}, {Alias: "service", Port: 5434}} {
+		action := Action{ServiceEndpoints: map[string]ServiceEndpoint{"ENDPOINT": endpoint}}
+		require.Error(t, action.applyServiceEndpoints(bindings))
+		require.Empty(t, action.Env)
+	}
+}
+
 type serviceRelayTestServer struct {
 	mac.UnimplementedMachinesServer
 	port   uint32

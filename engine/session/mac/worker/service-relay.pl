@@ -58,7 +58,25 @@ sub update_hosts {
     rename($name, $path) or die "replace guest hosts file: $!\n";
 }
 
-# Allow the hosts-file code to be tested without a guest or root access.
+sub listen_on_available_port {
+    my ($address, $excluded) = @_;
+    my @rejected;
+    while (1) {
+        my $socket = IO::Socket::INET->new(LocalAddr => $address, LocalPort => 0, Proto => 'tcp')
+            or die "bind a guest service socket on $address: $!\n";
+        my $port = $socket->sockport();
+        if ($excluded->{$port}) {
+            # Hold the bind without listening so the kernel cannot offer it again.
+            push @rejected, $socket;
+            next;
+        }
+        $socket->listen(32) or die "listen on guest service port $port: $!\n";
+        $excluded->{$port} = 1;
+        return $socket;
+    }
+}
+
+# Allow these functions to be tested without a guest or root access.
 return 1 if caller;
 
 my ($operation, $dir, @arguments) = @ARGV;
@@ -70,7 +88,7 @@ die "invalid service bindings\n" unless ($nested || @arguments) && @arguments <=
 my $marker = "# dagger-mac-service:" . substr($dir, length('/private/tmp/dagger-mac-'));
 my $socket = "$dir/service";
 
-my (%aliases, @bindings);
+my (%aliases, %excluded_ports, @bindings);
 while (@arguments) {
     my ($address, $names, $ports) = splice(@arguments, 0, 3);
     die "invalid service address\n" unless $address eq '127.77.0.' . (1 + @bindings);
@@ -79,6 +97,7 @@ while (@arguments) {
         !grep { $_ !~ /\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/ || $aliases{$_}++ } @names;
     my @ports = split /,/, $ports;
     die "invalid service port\n" unless @ports && !grep { $_ !~ /\A[0-9]{1,5}\z/ || $_ < 1 || $_ > 65535 } @ports;
+    $excluded_ports{$_} = 1 for @ports;
     push @bindings, [\@names, $address, \@ports];
 }
 my $hosts = '/private/etc/hosts';
@@ -93,13 +112,13 @@ if ($operation eq 'remove') {
 
 my (@listeners, %routes);
 sub listen_on_loopback {
-    my ($address, $port) = @_;
-    my $listener = IO::Socket::INET->new(LocalAddr => $address, LocalPort => $port, Listen => 32, ReuseAddr => 1)
-        or die "listen on guest port $port: $!\n";
+    my ($address) = @_;
+    my $listener = listen_on_available_port($address, \%excluded_ports);
     $routes{fileno($listener)} = scalar @listeners;
     push @listeners, $listener;
     return $listener->sockport();
 }
+my @frontend_ports;
 if (@bindings) {
     open(my $interface, '-|', '/sbin/ifconfig', 'lo0') or die "read guest loopback: $!\n";
     my %addresses = map { /^\s*inet (\S+)/ ? ($1 => 1) : () } <$interface>;
@@ -110,7 +129,7 @@ if (@bindings) {
     for my $binding (@bindings) {
         my (undef, $address, $ports) = @$binding;
         system('/sbin/ifconfig', 'lo0', 'inet', $address, 'netmask', '255.255.255.255', 'alias') == 0 or die "add service address\n";
-        listen_on_loopback($address, $_) for @$ports;
+        push @frontend_ports, listen_on_loopback($address) for @$ports;
     }
     update_hosts($hosts, $operation, $marker, \@bindings);
 
@@ -122,7 +141,7 @@ if (@bindings) {
     $) = "$gid $gid";
     setgid($gid) == 0 && setuid($uid) == 0 && $> == $uid && $< == $uid or die "drop service relay privileges: $!\n";
 }
-my $nested_port = $nested ? listen_on_loopback('127.0.0.1', 0) : 0;
+my $nested_port = $nested ? listen_on_loopback('127.0.0.1') : 0;
 umask 0077;
 my $bridge = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $socket, Listen => 32)
     or die "open guest service bridge: $!\n";
@@ -133,7 +152,7 @@ my $limit = 128;
 my $sequence = 0;
 $SIG{PIPE} = 'IGNORE';
 $| = 1;
-print "READY $nested_port\n";
+print join(' ', 'READY', $nested_port, @frontend_ports), "\n";
 
 sub close_pair {
     my ($side, $peer) = @_;

@@ -106,8 +106,8 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 			return err
 		}
 	}
-	if len(request.ServiceBindings) != 0 {
-		if err := g.removeServiceBindings(ctx, request.ServiceBindings, request.Root); err != nil {
+	if len(request.ServiceEndpoints) != 0 {
+		if err := g.removeServiceBindings(ctx, request.ServiceEndpoints, request.Root); err != nil {
 			return err
 		}
 	}

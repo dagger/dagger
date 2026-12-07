@@ -31,13 +31,14 @@ import (
 )
 
 type Action struct {
-	Args, Outputs  []string
-	Workdir        string
-	Env            map[string]string
-	SkipCache      bool
-	FullWorkspace  bool   `json:",omitempty"`
-	Root           string `json:",omitempty"`
-	TimeoutSeconds int    `json:",omitempty"`
+	Args, Outputs    []string
+	Workdir          string
+	Env              map[string]string
+	ServiceEndpoints map[string]ServiceEndpoint `json:",omitempty"`
+	SkipCache        bool
+	FullWorkspace    bool   `json:",omitempty"`
+	Root             string `json:",omitempty"`
+	TimeoutSeconds   int    `json:",omitempty"`
 }
 
 // AcquireError is a provider rejection before a Mac ran the action.
@@ -141,6 +142,9 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if err := action.Validate(); err != nil {
 		return nil, err
 	}
+	if len(lease.GetServiceBindings()) != 0 {
+		return nil, errors.New("Mac service bindings require allocated frontend ports")
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	shell, _ := ctx.Value(failureShellKey{}).(failureShellFunc)
@@ -184,7 +188,14 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if port := ready.GetNestedSessionPort(); nested != (port > 0) || port > 65535 {
 		return nil, errors.New("the Mac provider did not approve the nested Dagger session for this lease")
 	}
-	if bindings := lease.GetServiceBindings(); len(bindings) > 0 || nested {
+	bindings := lease.GetServiceEndpoints()
+	if err := mac.ValidateServiceEndpoints(bindings, ready.GetServiceEndpoints(), ready.GetNestedSessionPort()); err != nil {
+		return nil, err
+	}
+	if err := action.applyServiceEndpoints(ready.GetServiceEndpoints()); err != nil {
+		return nil, err
+	}
+	if len(bindings) > 0 || nested {
 		if !lease.GetPrivateMachine() || !slices.Contains(header.Get(mac.ServiceBindingHeader), "1") {
 			return nil, errors.New("the Mac provider did not approve service bindings for this lease")
 		}

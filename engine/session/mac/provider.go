@@ -761,7 +761,7 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		return err
 	}
 	nested := r.NestedSessionToken != ""
-	services, err := g.startServiceRelay(ctx, r.ServiceBindings, r.Root, nested)
+	services, err := g.startServiceRelay(ctx, r.ServiceEndpoints, r.Root, nested)
 	if err != nil {
 		return err
 	}
@@ -770,7 +770,7 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		if err := stream.SetHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
 			return err
 		}
-		if len(r.ServiceBindings) > 0 {
+		if len(r.ServiceEndpoints) > 0 {
 			if err := stream.SetHeader(metadata.Pairs(ServiceBindingNamesHeader, "1")); err != nil {
 				return err
 			}
@@ -818,6 +818,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		}
 	}()
 	ready := &LeaseResponse{Id: g.id}
+	if services != nil {
+		ready.ServiceEndpoints = services.endpoints
+	}
 	if use == guestSecret {
 		ready.SecretFile = g.dir + "/secrets"
 	}
