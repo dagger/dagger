@@ -270,13 +270,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var workspaceDir *core.Directory
-			if inputArgs["workspaceDir"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["workspaceDir"]), &workspaceDir)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg workspaceDir", err))
-				}
-			}
 			var sourcePath string
 			if inputArgs["sourcePath"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["sourcePath"]), &sourcePath)
@@ -298,7 +291,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
 				}
 			}
-			return New(workspaceDir, sourcePath, clientDockerConfig, ws), nil
+			return New(sourcePath, clientDockerConfig, ws), nil
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

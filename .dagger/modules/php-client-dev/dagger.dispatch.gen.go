@@ -42,7 +42,7 @@ type functionSpec struct {
 }
 
 var functions = []functionSpec{
-	{Name: "phpClientDev", Receiver: "PhpClientDev", FnName: "", Args: map[string]argumentSpec{"workspaceDir": {Required: false, Default: "", Encoding: "string"}, "sourcePath": {Required: false, Default: "\"sdk/php\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "phpClientDev", Receiver: "PhpClientDev", FnName: "", Args: map[string]argumentSpec{"sourcePath": {Required: false, Default: "\"sdk/php\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "api", Receiver: "PhpClientDev", FnName: "API", Args: map[string]argumentSpec{}},
 	{Name: "baseContainer", Receiver: "PhpClientDev", FnName: "BaseContainer", Args: map[string]argumentSpec{}},
 	{Name: "changes", Receiver: "PhpClientDev", FnName: "Changes", Args: map[string]argumentSpec{}},
