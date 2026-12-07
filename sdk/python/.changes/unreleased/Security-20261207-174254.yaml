@@ -1,0 +1,6 @@
+kind: Security
+body: Require certifi 2026.10.19 or later to exclude the compromised emSign trust root (CVE-2026-144304).
+time: 2026-12-07T17:42:54Z
+custom:
+    Author: matipan
+    PR: "15377"
