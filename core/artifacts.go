@@ -174,13 +174,7 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 	case a.TypeName == "":
 		addr.Path = path
 	default:
-		key := path
-		if !opts.Full && a.TypeKeyName != "" && len(dimensions) > 0 && slices.Equal(dimensions, a.projectedDimensions()) {
-			key = a.TypeKeyName
-		}
-		if !opts.Canonical && opts.TypeAssertion && a.links != nil && (a.links.Typed == nil || strings.HasPrefix(a.links.Typed.TypeKey, "/")) {
-			key = "/" + path
-		}
+		key := a.uriTypeKey(path, dimensions, opts)
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName("type:" + a.TypeName), Key: key, HasKey: true})
 	}
 	if (opts.Canonical || opts.TypeAssertion) && !usePlan && a.links != nil {
@@ -203,6 +197,16 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 		addr.Version = commit
 	}
 	return addr.String(), nil
+}
+
+func (a *Artifact) uriTypeKey(path string, dimensions []string, opts ArtifactURIOpts) string {
+	if !opts.Canonical && opts.TypeAssertion && a.links != nil && (a.links.Typed == nil || strings.HasPrefix(a.links.Typed.TypeKey, "/")) {
+		return "/" + path
+	}
+	if !opts.Full && a.TypeKeyName != "" && len(dimensions) > 0 && slices.Equal(dimensions, a.projectedDimensions()) {
+		return a.TypeKeyName
+	}
+	return path
 }
 
 func (a *Artifact) uriDimensionKeys(canonical bool) ([]dagaddress.Pair, []string) {

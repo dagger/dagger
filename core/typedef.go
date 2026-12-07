@@ -293,17 +293,7 @@ func (fn *Function) FieldSpec(ctx context.Context, mod Mod) (dagql.FieldSpec, er
 			Type:             input,
 			Default:          defaultVal,
 			DeprecatedReason: argSelf.Deprecated,
-		}
-		// Add @expectedType directive for ID-typed arguments (objects and interfaces).
-		// Walk through list wrappers to find the underlying object/interface type.
-		expectedTypeDef := argTypeDef
-		for expectedTypeDef.Kind == TypeDefKindList && expectedTypeDef.AsList.Valid {
-			expectedTypeDef = expectedTypeDef.AsList.Value.Self().ElementTypeDef.Self()
-		}
-		if expectedTypeDef.Kind == TypeDefKindObject && expectedTypeDef.AsObject.Valid {
-			argSpec.Directives = append(argSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsObject.Value.Self().Name))
-		} else if expectedTypeDef.Kind == TypeDefKindInterface && expectedTypeDef.AsInterface.Valid {
-			argSpec.Directives = append(argSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsInterface.Value.Self().Name))
+			Directives:       argTypeDef.expectedTypeDirectives(),
 		}
 		if argSelf.SourceMap.Valid && argSelf.SourceMap.Value.Self() != nil {
 			argSpec.Directives = append(argSpec.Directives, argSelf.SourceMap.Value.Self().TypeDirective())
@@ -1049,6 +1039,20 @@ func (typeDef *TypeDef) ToTyped() dagql.Typed {
 		typed = dagql.DynamicNullable{Elem: typed}
 	}
 	return typed
+}
+
+func (typeDef *TypeDef) expectedTypeDirectives() ast.DirectiveList {
+	for typeDef.Kind == TypeDefKindList && typeDef.AsList.Valid {
+		typeDef = typeDef.AsList.Value.Self().ElementTypeDef.Self()
+	}
+	switch {
+	case typeDef.Kind == TypeDefKindObject && typeDef.AsObject.Valid:
+		return ast.DirectiveList{dagql.ExpectedTypeDirective(typeDef.AsObject.Value.Self().Name)}
+	case typeDef.Kind == TypeDefKindInterface && typeDef.AsInterface.Valid:
+		return ast.DirectiveList{dagql.ExpectedTypeDirective(typeDef.AsInterface.Value.Self().Name)}
+	default:
+		return nil
+	}
 }
 
 func (typeDef *TypeDef) ToInput() dagql.Input {

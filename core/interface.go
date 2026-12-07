@@ -389,17 +389,7 @@ func (iface *InterfaceType) Install(ctx context.Context, dag *dagql.Server) erro
 				Description:      formatGqlDescription(argMetadata.Description),
 				Type:             argMetadata.TypeDef.Self().ToInput(),
 				DeprecatedReason: argMetadata.Deprecated,
-			}
-			// Add @expectedType directive for ID-typed arguments.
-			// Walk through list wrappers to find the underlying type.
-			expectedTypeDef := argMetadata.TypeDef.Self()
-			for expectedTypeDef.Kind == TypeDefKindList && expectedTypeDef.AsList.Valid {
-				expectedTypeDef = expectedTypeDef.AsList.Value.Self().ElementTypeDef.Self()
-			}
-			if expectedTypeDef.Kind == TypeDefKindObject && expectedTypeDef.AsObject.Valid {
-				inputSpec.Directives = append(inputSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsObject.Value.Self().Name))
-			} else if expectedTypeDef.Kind == TypeDefKindInterface && expectedTypeDef.AsInterface.Valid {
-				inputSpec.Directives = append(inputSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsInterface.Value.Self().Name))
+				Directives:       argMetadata.TypeDef.Self().expectedTypeDirectives(),
 			}
 			if argMetadata.SourceMap.Valid {
 				inputSpec.Directives = append(inputSpec.Directives, argMetadata.SourceMap.Value.Self().TypeDirective())

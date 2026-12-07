@@ -595,14 +595,12 @@ func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResul
 	if err != nil {
 		return nil, err
 	}
-	switch artifact.TypeName {
-	case "Expertise":
+	if artifact.TypeName == "Expertise" {
 		if len(inputs) != 0 {
 			return nil, fmt.Errorf("artifacts of type Expertise receive their LLM through LLM.spawn(expertise:) or LLM.compose; artifact arguments are not supported")
 		}
 		err = srv.Select(ctx, parent.(dagql.AnyObjectResult), &result, dagql.Selector{Field: "__expertise"})
 		return result, err
-
 	}
 	// A conversation transform is listed without arguments because
 	// composition supplies its conversation. Evaluated on its own, say so
