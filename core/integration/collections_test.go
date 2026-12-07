@@ -552,7 +552,7 @@ func (CollectionsSuite) TestListFormats(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "containers", "-a", "items/broken?collections-item=items.a&collections-item=items.b")).Stdout(ctx)
 		require.NoError(t, err)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		require.Equal(t, []string{"CollectionsItem x2", "  COLLECTIONS-ITEM", "  items.a", "  items.b"}, lines)
+		require.Equal(t, []string{"CollectionsItem.broken x2", "  COLLECTIONS-ITEM", "  items.a", "  items.b"}, lines)
 	})
 	t.Run("collection cli filters remain unambiguous without a path", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "collections-items", "items?collections-item=items.b", "-f=cli")).Stdout(ctx)
