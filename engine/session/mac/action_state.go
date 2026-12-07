@@ -58,7 +58,7 @@ func advertisePrivateLease(ctx context.Context, stream Machines_LeaseServer, g *
 		}
 		header.Set(RootLeaseHeader, "1")
 	}
-	if r.PrivateMachine || r.Root || r.CaptureMachine {
+	if (r.PrivateMachine || r.Root || r.CaptureMachine) && !g.config.sharedContainer {
 		header.Set(PrivateMachineHeader, "1")
 	}
 	if r.CaptureMachine {

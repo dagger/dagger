@@ -22,7 +22,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 	var password string
 	if !rootAuthorized && g.config.usesScopedCuaRoot() {
 		var err error
-		password, err = readBootstrapFile(g.cuaAllocation.keyDir, "password")
+		password, err = g.scopedCuaPassword()
 		if err != nil {
 			return nil, err
 		}
@@ -33,7 +33,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, "--", g.endpoint, g.leaseScript(argv(args)))
+	opts = append(opts, "--", g.providerEndpoint(), g.leaseScript(argv(args)))
 
 	// Keep SSH open during cancellation so EOF can restore guest DNS before
 	// any successful capture. A cleanup timeout makes the guest uncacheable.

@@ -70,6 +70,50 @@ func TestMacRunNegotiatesSharedRelease(t *testing.T) {
 	}
 }
 
+func TestMacRunNegotiatesSharedContainer(t *testing.T) {
+	root := "/private/tmp/dagger-mac-container-00112233445566778899aabbccddeeff/container"
+	sharedHeaders := metadata.Pairs(mac.SharedLeaseHeader, "1", mac.SharedContainerHeader, "1")
+	privateHeaders := metadata.Pairs(mac.PrivateMachineHeader, "1")
+	for _, tc := range []struct {
+		name    string
+		headers metadata.MD
+		optIn   bool
+		debug   bool
+		wantOpt bool
+		wantErr string
+	}{
+		{"isolated provider", sharedHeaders, true, false, true, "did not approve the nested Dagger session"},
+		{"old provider", privateHeaders, true, false, true, "did not approve the nested Dagger session"},
+		{"unrequested sharing", sharedHeaders, false, false, false, "does not support private machine leases"},
+		{"debug session", privateHeaders, true, true, false, "did not approve the nested Dagger session"},
+		{"legacy sharing", metadata.Pairs(mac.SharedLeaseHeader, "1"), true, false, true, "does not support private machine leases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.optIn {
+				ctx = WithSharedContainer(ctx)
+			}
+			if tc.debug {
+				ctx = WithFailureShell(ctx, func(context.Context, mac.InteractiveClient, string, Action, error) error {
+					t.Fatal("unexpected failure shell")
+					return nil
+				})
+			}
+			stream := &testMacLeaseStream{header: tc.headers, ready: &mac.LeaseResponse{Id: "test", NestedSessionPort: 12345}}
+			client := &testMacClient{stream: stream}
+			err := Run(ctx, client, &mac.LeaseRequest{PrivateMachine: true},
+				Action{Args: []string{"/usr/bin/true"}, Workdir: ".", Root: root}, nil, t.TempDir())
+			require.ErrorContains(t, err, tc.wantErr)
+			md, _ := metadata.FromOutgoingContext(client.ctx)
+			if tc.wantOpt {
+				require.Equal(t, []string{root}, md.Get(mac.SharedContainerHeader))
+			} else {
+				require.Empty(t, md.Get(mac.SharedContainerHeader))
+			}
+		})
+	}
+}
+
 type testMacClient struct {
 	mac.MachinesClient
 	ctx    context.Context
@@ -84,6 +128,7 @@ func (c *testMacClient) Lease(ctx context.Context, _ ...grpc.CallOption) (mac.Ma
 type testMacLeaseStream struct {
 	mac.Machines_LeaseClient
 	header   metadata.MD
+	ready    *mac.LeaseResponse
 	closed   bool
 	receives int
 }
@@ -93,6 +138,9 @@ func (*testMacLeaseStream) Send(*mac.LeaseRequest) error { return nil }
 func (s *testMacLeaseStream) Recv() (*mac.LeaseResponse, error) {
 	s.receives++
 	if s.receives == 1 {
+		if s.ready != nil {
+			return s.ready, nil
+		}
 		return &mac.LeaseResponse{Id: "test"}, nil
 	}
 	return nil, io.EOF

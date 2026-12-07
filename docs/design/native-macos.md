@@ -4,7 +4,7 @@ Status: Design proposal for prototyping — December 4, 2026
 
 ## 1. Objective
 
-Add native macOS execution to Dagger Core. Use the same API for a private guest on a local VM host, a remote VM host or a managed allocator.
+Add native macOS execution to Dagger Core. Use the same API on a local VM host, a remote VM host or a managed allocator.
 
 Preserve lazy evaluation, immutable objects, incremental execution and unified traces. Keep infrastructure configuration out of application pipelines. Support Xcode, Swift, Electron and tests that require a desktop or physical hardware.
 
@@ -117,7 +117,7 @@ Resolve relative paths from the configured working directory and absolute paths 
 
 With `dagger -i`, a failed command can open a shell in its original container directory. The provider keeps the guest alive and uses the same user ID as the failed command. Closing the shell releases the guest and returns the original command error. Dagger discards all changes from the failed command and the shell. Commands with secret variables skip the failure shell.
 
-Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the private guest and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the guest. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the guest serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before machine capture.
+Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the guest and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the guest. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the guest serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before machine capture.
 
 Results from commands that use the nested API are private to that execution. Helper registration alone permits cache reuse under the usual action rules.
 
@@ -147,13 +147,15 @@ Each successful command produces one immutable MacContainer value. By default it
 
 The command runs once, including when both flags are true. Its exit status and stdout still apply. A sibling derived from the parent sees the parent's state. Independent actions must never see each other's incidental guest writes. Always start private work from a known base or restored parent. Base images and immutable snapshots can be shared. Live processes, open connections and RAM do not form part of a disk result.
 
-On a miss, run Buildbarn on the private guest, collect and validate the selected container output, stop transient workers and exclude the container and worker files from the machine snapshot. Quiesce the guest filesystems before capturing disk state. Publish one result only after every required component is ready. A canceled, failed or incomplete capture cannot become a successful cache entry. Reclaim uncommitted resources. Reject a request before execution if the provider cannot preserve the requested state.
+For an action that saves machine changes, run Buildbarn on a private guest, collect and validate the selected container output, stop transient workers and exclude the container and worker files from the machine snapshot. Quiesce the guest filesystems before capturing disk state. Publish one result only after every required component is ready. A canceled, failed or incomplete capture cannot become a successful cache entry. Reclaim uncommitted resources. Reject a request before execution if the provider cannot preserve the requested state.
 
 Include the resolved base and input machine state, container contents, working directory, environment, args, privilege, both discard flags, and relevant runner revision in the action identity. A Buildbarn file-output hit alone cannot satisfy machine capture. An enclosing DagQL cache hit must have access to every retained component. A host-local snapshot may require session-local evaluation. Only export a combined result when another Engine can validate and restore the state. An expired reference requires recomputation or an explicit failure. Keep credentials and secret-derived disk state out of reusable snapshots. A provider without private, safe handling for a secret-bearing machine capture must reject it.
 
 ## 5. Isolation and capacity
 
-The VM host owns allocations and cleanup across clients. Start commands and interactive services in private guests, including builds that discard machine changes. A dirty guest may return to capacity only after the provider verifies reset or destruction. Cloning from a stopped base or snapshot provides independent branches. When the host reaches its active VM limit, wait for capacity. A caller can cancel the wait. Independent checks can run concurrently as guest slots become available. A future warm pool can keep clean guests ready. It must preserve the same starting-state contract.
+The VM host owns allocations and cleanup across clients. Unprivileged commands that set `discardMachineChanges: true` can use one managed Cua guest in the same client session. They must start from the same base, work inside the workspace, and have no secret variables or machine changes to restore. Each command has a separate macOS user, worker, and scratch directory. Descendants keep the workspace path so generated scripts can use absolute paths. If two commands need the same workspace path at the same time, the provider runs one in another VM with the same write restrictions. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the guest share its network. Each service binding gets its own listener port.
+
+Use a private guest for machine capture, root commands, secret variables, interactive sessions, and providers that cannot isolate shared commands. Wait for capacity when all suitable guest slots are occupied. The caller can cancel the wait. Fence a guest after a cleanup failure so it cannot accept new work.
 
 Use `dagger mac status` on the allocator host to inspect reservations and owner trace IDs. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
 
@@ -245,13 +247,13 @@ Reconsider direct Lume integration if Cua repeatedly prevents Dagger from contro
 
 The local provider uses public upstream macOS images. Dagger maintains a small manifest of supported images, immutable registry digests, verified macOS builds, architecture, host compatibility, and any verified Xcode version. An omitted version prefers a supported image in the host’s macOS major version, then another compatible default. A major version such as `15` selects a supported build in that series. A more specific request such as `15.2` must match the requested release. If no image satisfies all requirements, report the available versions before downloading a runtime or booting a VM. Cua currently documents public image tags for macOS 15 and 26. A major tag alone cannot establish a particular guest build. [Cua image catalog](https://cua.ai/docs/cua-sdk/reference/os-image-catalog)
 
-Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and guest preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Each live operation uses a private guest.
+Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and guest preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Apply the placement rules in section 5 when a command needs a guest.
 
 During preparation, give each guest its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. Enable Apple Screen Sharing with registered-user authentication. Keep the generated password in the allocation's private directory on the CLI host until the allocation is removed.
 
 On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed guest or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
 
-Stop a private guest when its operation ends. Retain the selected disk outputs and the cached base image. A warm pool may preboot clean guests. The private VM contract rules out keeping a modified guest warm for a different action.
+Stop a private guest when its operation ends. Retain the selected disk outputs and the cached base image. Release a shared guest when its last command finishes and its idle grace period expires.
 
 Earlier measurements with a cached Sequoia image on an M3 Max showed 26 and 29 seconds from lease request to a ready worker. Each VM had four virtual CPUs and 8 GiB of memory. Measure private clone, boot, capture and release times separately for the current design.
 
@@ -298,13 +300,13 @@ Buildbarn implements native workspace execution in Core. It has the same archite
 The Engine must perform these functions:
 
 - Configure or connect to compatible schedulers, workers and content-addressable storage (CAS).
-- Assign each worker the selected machine state and private lease.
+- Assign each worker the selected machine state and a lease for one command.
 - Translate container commands into REAPI actions with a verified input and the selected capture policy.
 - Transfer outputs with the file metadata that native tools require.
 - Handle cancellation, timeouts, failure and retries.
 - Associate remote execution results and resource measurements with the original DagQL trace.
 
-Reserve the worker for the private guest and the state selected for this action.
+Each command owns its worker, including when several workers run in one guest.
 
 Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it with preinstalled workers. Correctness must not depend on a provider-specific bootstrap mechanism.
 
@@ -526,13 +528,13 @@ Stages describe dependencies, not delivery dates. System snapshot and replay sem
 
 ## 14. Open decisions and verification
 
-The single MacContainer type, independent capture flags, private VMs and lease lifetime are design decisions. The following items require prototype results before the team finalizes the implementation.
+The single MacContainer type, independent capture flags, guest placement and lease lifetime are design decisions. The following items require prototype results before the team finalizes the implementation.
 
 | Area | Decision or test |
 |---|---|
 | System state | Define snapshot consistency, persistent state boundaries, replay identity and cache scope for non-deterministic commands. |
 | Container files | Verify deletion, metadata, symlink handling, path resolution and action composition. |
-| Leases | Specify fencing, renewal, cleanup, provider selection and private guest scheduling. |
+| Leases | Specify fencing, renewal, cleanup, provider selection and guest scheduling. |
 | Security | Validate actual macOS isolation controls. Define a provider qualification policy for mutually untrusted workloads. |
 | Provider support | Audit Cua/Lume APIs and licensing. Test snapshot and clone performance. Confirm Namespace selectors. Verify static machine reset support. |
 | Buildbarn | Verify native worker and runner support, scheduler constraints, file metadata, cancellation and resource measurements. |

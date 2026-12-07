@@ -3,7 +3,9 @@ package mac
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +29,13 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment 
 	if !sharedKeyPattern.MatchString(environment) {
 		return nil, nil, errors.New("invalid shared Cua Mac environment ID")
 	}
-	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: environment, cua: c}
+	key := environment
+	if m.sharedContainer {
+		// These VMs run scoped provider setup and may hold nested credentials.
+		// Keep them apart from legacy workers and other provider sessions.
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte("public-container-v1\x00"+p.session+"\x00"+environment)))
+	}
+	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: c}
 	g, ref, err := pool.acquireWhenAvailable(ctx, p, m, "", c.capacityOccupied)
 	if err == nil {
 		span.SetAttributes(attribute.String("dagger.mac.vm", g.parent.vm))

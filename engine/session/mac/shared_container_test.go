@@ -1,0 +1,107 @@
+package mac
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
+)
+
+func TestSharedContainerRequiresAnUnprivilegedVMBase(t *testing.T) {
+	root := "/private/tmp/dagger-mac-container-00112233445566778899aabbccddeeff/container"
+	p := &Provider{machines: map[string]machine{
+		"managed": {Provider: "cua", managedDefault: true},
+		"cua":     {Provider: "cua", AllowRoot: true},
+		"lume":    {Provider: "lume"},
+	}}
+	container := metadata.Pairs(SafeReuseHeader, "1", SharedContainerHeader, root)
+	old := metadata.Pairs(SafeReuseHeader, "1")
+	for _, tc := range []struct {
+		name       string
+		lease      *LeaseRequest
+		headers    metadata.MD
+		shared     bool
+		sharedUser bool
+	}{
+		{"managed base", &LeaseRequest{Environment: "managed", PrivateMachine: true}, container, true, true},
+		{"connections", &LeaseRequest{
+			Environment: "managed", PrivateMachine: true,
+			ServiceEndpoints:   []*ServiceBinding{{Alias: "service", Ports: []uint32{80}}},
+			NestedSessionToken: "token", NestedSessionClientId: "client",
+		}, container, true, true},
+		{"legacy Cua lease", &LeaseRequest{Environment: "managed"}, old, true, false},
+		{"no opt-in", &LeaseRequest{Environment: "managed", PrivateMachine: true}, old, false, false},
+		{"invalid root", &LeaseRequest{Environment: "managed", PrivateMachine: true},
+			metadata.Pairs(SafeReuseHeader, "1", SharedContainerHeader, "/private/tmp"), false, false},
+		{"debugger", &LeaseRequest{Environment: "managed", PrivateMachine: true},
+			metadata.Join(container, metadata.Pairs(DebugWorkspaceHeader, root)), false, false},
+		{"root", &LeaseRequest{Environment: "managed", PrivateMachine: true, Root: true}, container, false, false},
+		{"capture", &LeaseRequest{Environment: "managed", PrivateMachine: true, CaptureMachine: true}, container, false, false},
+		{"secrets", &LeaseRequest{Environment: "managed", PrivateMachine: true, Secrets: map[string]string{"TOKEN": "secret"}}, container, false, false},
+		{"replay", &LeaseRequest{Environment: "managed", PrivateMachine: true, Replay: []*Command{{Args: []string{"true"}}}}, container, false, false},
+		{"configured Cua base", &LeaseRequest{Environment: "cua", PrivateMachine: true}, container, true, true},
+		{"Lume base", &LeaseRequest{Environment: "lume", PrivateMachine: true}, container, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, ok := p.sharedMachine(metadata.NewIncomingContext(t.Context(), tc.headers), tc.lease)
+			require.Equal(t, tc.shared, ok)
+			require.Equal(t, tc.sharedUser, m.sharedContainer)
+			require.Equal(t, tc.sharedUser, m.usesScopedCuaRoot())
+		})
+	}
+}
+
+func TestSharedContainerServiceRelayNeedsNoSudo(t *testing.T) {
+	g := &guest{dir: "/private/tmp/dagger-mac-" + strings.Repeat("A", 26),
+		config: machine{Provider: "cua", privateAction: true}}
+	bindings := []*ServiceBinding{{Alias: "service", Ports: []uint32{80}}}
+	command, password, err := g.serviceRelayCommand("listen", bindings, false, true)
+	require.NoError(t, err)
+	require.Empty(t, password)
+	require.True(t, strings.HasPrefix(command, "'/usr/bin/perl' "))
+	require.Contains(t, command, "'listen' '"+g.dir+"' '--nested' '127.0.0.1' 'service' '80'")
+}
+
+func TestSharedContainerRelaysUseDifferentGuestPorts(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the macOS guest runtime layout")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	binding := &ServiceBinding{Alias: "service", Ports: []uint32{80}}
+	openRelay := func() *serviceRelay {
+		t.Helper()
+		dir := "/private/tmp/dagger-mac-" + rand.Text()
+		require.NoError(t, os.Mkdir(dir, 0700))
+		t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+		cmd := exec.CommandContext(ctx, "/usr/bin/perl", "-e", serviceRelayScript, "--", "listen",
+			dir, "--nested", "127.0.0.1", binding.Alias, "80")
+		control, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		output, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() {
+			_ = control.Close()
+			_ = cmd.Wait()
+		})
+		lines := bufio.NewScanner(output)
+		require.True(t, lines.Scan())
+		relay := &serviceRelay{routes: []ServiceConnection{{Alias: binding.Alias, Port: 80}}}
+		require.True(t, relay.readReady(lines.Text(), true, []*ServiceBinding{binding}), lines.Text())
+		return relay
+	}
+	first, second := openRelay(), openRelay()
+	require.Len(t, map[uint32]struct{}{
+		first.nestedPort: {}, second.nestedPort: {},
+		first.endpoints[0].FrontendPorts[0]: {}, second.endpoints[0].FrontendPorts[0]: {},
+	}, 4)
+}
