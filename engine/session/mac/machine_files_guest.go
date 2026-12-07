@@ -36,7 +36,7 @@ trap '/bin/rm -rf "$stage"' EXIT
 		script = "exec " + argv([]string{"/usr/bin/lockf", "-k", reservation + "/lock", "/bin/sh", "-c", g.leaseScript(script)})
 	}
 	if _, err := g.run(ctx, script, archive); err != nil {
-		return fmt.Errorf("copy files into the Mac guest: %w", err)
+		return fmt.Errorf("copy files into the Mac VM: %w", err)
 	}
 	return nil
 }

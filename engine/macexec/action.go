@@ -189,10 +189,10 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
 	isolated := canShare && shared && slices.Equal(header.Get(mac.SharedContainerHeader), []string{"1"})
 	if lease.GetPrivateMachine() && !isolated && !slices.Contains(header.Get(mac.PrivateMachineHeader), "1") {
-		return nil, errors.New("the Mac provider does not support private machine leases")
+		return nil, errors.New("the Mac provider does not support private VM leases")
 	}
 	if lease.GetCaptureMachine() && !slices.Contains(header.Get(mac.CaptureMachineHeader), "1") {
-		return nil, errors.New("the Mac provider does not support capturing machine changes")
+		return nil, errors.New("the Mac provider does not support capturing VM changes")
 	}
 	if lease.GetRoot() && !slices.Contains(header.Get(mac.RootLeaseHeader), "1") {
 		return nil, errors.New("the Mac provider did not approve root execution")
@@ -335,15 +335,15 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	response, err := stream.Recv()
 	if err != nil {
-		return nil, fmt.Errorf("capture Mac machine changes: %w", err)
+		return nil, fmt.Errorf("capture Mac VM changes: %w", err)
 	}
 	captured := response.GetState()
 	if captured.GetId() == "" {
-		return nil, errors.New("the Mac provider returned no captured machine state")
+		return nil, errors.New("the Mac provider returned no captured VM state")
 	}
 	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
 		if err == nil {
-			err = errors.New("unexpected response after capturing Mac machine changes")
+			err = errors.New("unexpected response after capturing Mac VM changes")
 		}
 		return nil, err
 	}

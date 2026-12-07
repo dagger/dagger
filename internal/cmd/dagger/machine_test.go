@@ -53,6 +53,7 @@ func TestMachinePSQueriesHostInventory(t *testing.T) {
 	require.NoError(t, runMachinePS(t.Context(), dag, &out, &stderr, false, false))
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	require.Len(t, lines, 3)
+	require.Equal(t, "VM", strings.Fields(lines[0])[1])
 	require.Equal(t, []string{"cua", "builder", "active", "shared", "1", "-", traceID, "studio"}, strings.Fields(lines[1]))
 	require.Equal(t, []string{"lume", "vm", "unknown", "-", "-", "-", "-", "studio"}, strings.Fields(lines[2]))
 	require.Equal(t, "partial inventory\n", stderr.String())

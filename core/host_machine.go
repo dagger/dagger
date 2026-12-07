@@ -13,9 +13,9 @@ import (
 )
 
 type HostMachine struct {
-	Host             string                       `field:"true" doc:"Host that supplies this machine."`
-	Provider         string                       `field:"true" doc:"Machine provider."`
-	Name             string                       `field:"true" doc:"Machine name on the provider."`
+	Host             string                       `field:"true" doc:"Host that supplies this VM."`
+	Provider         string                       `field:"true" doc:"VM provider."`
+	Name             string                       `field:"true" doc:"VM name on the provider."`
 	Mode             string                       `field:"true" doc:"Reservation mode."`
 	State            string                       `field:"true" doc:"State of the reservation record."`
 	ActiveOperations dagql.Nullable[dagql.Int]    `field:"true" doc:"Number of active operations, if known." doNotCache:"Reads the current snapshot."`
@@ -27,7 +27,7 @@ type HostMachine struct {
 
 func (*HostMachine) Type() *ast.Type { return &ast.Type{NamedType: "HostMachine", NonNull: true} }
 func (*HostMachine) TypeDescription() string {
-	return "A machine reservation on the current client's host."
+	return "A VM reservation on the current client's host."
 }
 
 func (m *HostMachine) ValidateObjectAccess(ctx context.Context) error {
@@ -35,7 +35,7 @@ func (m *HostMachine) ValidateObjectAccess(ctx context.Context) error {
 }
 
 type HostMachineInventory struct {
-	Machines []*HostMachine `field:"true" doc:"Machine reservations in this snapshot."`
+	Machines []*HostMachine `field:"true" doc:"VM reservations in this snapshot."`
 	Warnings []string       `field:"true" doc:"Problems that limited this snapshot." doNotCache:"Reads the current snapshot."`
 
 	owner hostMachineSnapshotOwner
@@ -45,7 +45,7 @@ func (*HostMachineInventory) Type() *ast.Type {
 	return &ast.Type{NamedType: "HostMachineInventory", NonNull: true}
 }
 func (*HostMachineInventory) TypeDescription() string {
-	return "A snapshot of machine reservations on the current client's host."
+	return "A snapshot of VM reservations on the current client's host."
 }
 
 func (i *HostMachineInventory) ValidateObjectAccess(ctx context.Context) error {
@@ -53,9 +53,9 @@ func (i *HostMachineInventory) ValidateObjectAccess(ctx context.Context) error {
 }
 
 type HostMachineCapacity struct {
-	Host            string                    `field:"true" doc:"Host that supplies these machines."`
-	Limit           dagql.Nullable[dagql.Int] `field:"true" doc:"Configured limit on running machines, if known." doNotCache:"Reads the current snapshot."`
-	ObservedRunning dagql.Nullable[dagql.Int] `field:"true" doc:"Observed number of running machines, if known. More machines can be running." doNotCache:"Reads the current snapshot."`
+	Host            string                    `field:"true" doc:"Host that supplies these VMs."`
+	Limit           dagql.Nullable[dagql.Int] `field:"true" doc:"Configured limit on running VMs, if known." doNotCache:"Reads the current snapshot."`
+	ObservedRunning dagql.Nullable[dagql.Int] `field:"true" doc:"Observed number of running VMs, if known. More VMs can be running." doNotCache:"Reads the current snapshot."`
 	Waiting         dagql.Nullable[dagql.Int] `field:"true" doc:"Number of requests waiting for capacity, if known." doNotCache:"Reads the current snapshot."`
 	Warnings        []string                  `field:"true" doc:"Problems that limited this snapshot." doNotCache:"Reads the current snapshot."`
 
@@ -66,7 +66,7 @@ func (*HostMachineCapacity) Type() *ast.Type {
 	return &ast.Type{NamedType: "HostMachineCapacity", NonNull: true}
 }
 func (*HostMachineCapacity) TypeDescription() string {
-	return "A snapshot of machine capacity on the current client's host."
+	return "A snapshot of VM capacity on the current client's host."
 }
 
 func (c *HostMachineCapacity) ValidateObjectAccess(ctx context.Context) error {
@@ -81,7 +81,7 @@ type hostMachineSnapshotOwner struct {
 func (owner hostMachineSnapshotOwner) validate(ctx context.Context) error {
 	scope, ok := engine.ClientScopeFromContext(ctx)
 	if !ok || !scope.Lease().Held() || scope.ClientID() != owner.clientID || scope.SessionID() != owner.sessionID {
-		return status.Error(codes.PermissionDenied, "access to the machine snapshot requires the client that read it")
+		return status.Error(codes.PermissionDenied, "access to the VM snapshot requires the client that read it")
 	}
 	return nil
 }
@@ -117,7 +117,7 @@ func (*Host) MachineInventory(ctx context.Context) (*HostMachineInventory, error
 
 func (h *Host) Machine(ctx context.Context, name string) (*HostMachine, error) {
 	if name == "" {
-		return nil, status.Error(codes.InvalidArgument, "machine name is required")
+		return nil, status.Error(codes.InvalidArgument, "VM name is required")
 	}
 	inventory, err := h.MachineInventory(ctx)
 	if err != nil {
@@ -129,12 +129,12 @@ func (h *Host) Machine(ctx context.Context, name string) (*HostMachine, error) {
 			continue
 		}
 		if match != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "machine name %q matches multiple reservations", name)
+			return nil, status.Errorf(codes.FailedPrecondition, "VM name %q matches multiple reservations", name)
 		}
 		match = machine
 	}
 	if match == nil {
-		return nil, status.Errorf(codes.NotFound, "machine %q was not found on the current client's host", name)
+		return nil, status.Errorf(codes.NotFound, "VM %q was not found on the current client's host", name)
 	}
 	return match, nil
 }
@@ -160,7 +160,7 @@ func (*Host) MachineCapacity(ctx context.Context) (*HostMachineCapacity, error) 
 
 func (*Host) StopMachine(ctx context.Context, name string, force bool) error {
 	if name == "" {
-		return status.Error(codes.InvalidArgument, "machine name is required")
+		return status.Error(codes.InvalidArgument, "VM name is required")
 	}
 	client, _, err := hostMachineManagementClient(ctx)
 	if err != nil {
@@ -181,7 +181,7 @@ func hostMachineManagementClient(ctx context.Context) (mac.ManagementClient, hos
 	scope, ok := engine.ClientScopeFromContext(ctx)
 	var owner hostMachineSnapshotOwner
 	if !ok {
-		return nil, owner, status.Error(codes.PermissionDenied, "machine management requires a current client scope")
+		return nil, owner, status.Error(codes.PermissionDenied, "VM management requires a current client scope")
 	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -192,7 +192,7 @@ func hostMachineManagementClient(ctx context.Context) (mac.ManagementClient, hos
 		return nil, owner, err
 	}
 	if !available || conn == nil {
-		return nil, owner, status.Error(codes.Unavailable, "machine management requires an attached client")
+		return nil, owner, status.Error(codes.Unavailable, "VM management requires an attached client")
 	}
 	owner = hostMachineSnapshotOwner{clientID: scope.ClientID(), sessionID: scope.SessionID()}
 	return mac.NewManagementClient(conn), owner, nil
@@ -200,7 +200,7 @@ func hostMachineManagementClient(ctx context.Context) (mac.ManagementClient, hos
 
 func hostMachineManagementError(err error) error {
 	if status.Code(err) == codes.Unimplemented {
-		return fmt.Errorf("the current client must support machine management: %w", err)
+		return fmt.Errorf("the current client must support VM management: %w", err)
 	}
 	return err
 }

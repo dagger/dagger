@@ -8,7 +8,7 @@ type MyBuild {
       .withFile("go.tar.gz", go)
       .withDirectory("src", source.tree(discardGitDir: true))
       .withFile("build.sh", Dagger.currentModule.source.file("build.sh"))
-      .withExec(["/bin/sh", "build.sh", source.commitSha], discardMachineChanges: true, timeoutSeconds: 3600)
+      .withExec(["/bin/sh", "build.sh", source.commitSha], timeoutSeconds: 3600)
       .file("dagger")
   }
 }

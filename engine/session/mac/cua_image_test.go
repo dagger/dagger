@@ -82,7 +82,7 @@ func TestResolveCUAImageForHost(t *testing.T) {
 		t.Run(tc.os+"/"+tc.arch+"/"+tc.version, func(t *testing.T) {
 			t.Parallel()
 			image, err := ResolveCUAImageForHost("", tc.os, tc.arch, tc.version)
-			require.ErrorContains(t, err, "available macOS guest versions 26.5.2, 15.3.1")
+			require.ErrorContains(t, err, "available macOS versions 26.5.2, 15.3.1")
 			require.Empty(t, image)
 		})
 	}

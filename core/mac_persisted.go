@@ -186,7 +186,7 @@ func (t *MacTenant) EncodePersistedObject(_ context.Context, enc *dagql.PersistE
 func (t *MacTenant) persisted(enc *dagql.PersistEncodeContext) (persistedMacTenant, error) {
 	payload := persistedMacTenant{Exclusive: t.Exclusive, Affinity: t.Affinity, Workdir: t.Workdir, Env: t.Env, Secrets: make(map[string]uint64, len(t.Secrets))}
 	var err error
-	payload.Machine, err = encodePersistedObjectRef(enc, t.Machine, "Mac tenant machine")
+	payload.Machine, err = encodePersistedObjectRef(enc, t.Machine, "Mac tenant VM")
 	if err != nil {
 		return persistedMacTenant{}, err
 	}
@@ -220,7 +220,7 @@ func (*MacTenant) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 func (p *persistedMacTenant) decode(ctx context.Context, dec *dagql.PersistDecodeContext) (*MacTenant, error) {
 	t := &MacTenant{Exclusive: p.Exclusive, Affinity: p.Affinity, Workdir: p.Workdir, Env: p.Env, Secrets: make(map[string]dagql.ObjectResult[*Secret], len(p.Secrets))}
 	var err error
-	t.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac tenant machine")
+	t.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac tenant VM")
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func (lazy *MacWorkspaceLazy) EncodePersisted(_ context.Context, enc *dagql.Pers
 		}
 	}
 	if lazy.Machine.Self() != nil {
-		p.Machine, err = encodePersistedObjectRef(enc, lazy.Machine, "Mac workspace machine")
+		p.Machine, err = encodePersistedObjectRef(enc, lazy.Machine, "Mac workspace VM")
 		if err != nil {
 			return nil, err
 		}
@@ -420,7 +420,7 @@ func decodeMacWorkspaceLazy(ctx context.Context, dec *dagql.PersistDecodeContext
 	if err != nil {
 		return nil, err
 	}
-	lazy.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac workspace machine")
+	lazy.Machine, err = loadPersistedObjectResultByResultID[*Mac](ctx, dec, p.Machine, "Mac workspace VM")
 	if err != nil {
 		return nil, err
 	}

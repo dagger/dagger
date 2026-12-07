@@ -7,7 +7,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 )
 
-const hostMachineSnapshot = "Reads live machine state from the current client's host."
+const hostMachineSnapshot = "Reads live VM state from the current client's host."
 
 func installHostMachineSchema(srv *dagql.Server) {
 	view := AfterVersion(macAPIViewVersion)
@@ -19,27 +19,27 @@ func installHostMachineSchema(srv *dagql.Server) {
 		dagql.Func("machineInventory", func(ctx context.Context, host *core.Host, _ struct{}) (*core.HostMachineInventory, error) {
 			return host.MachineInventory(ctx)
 		}).View(view).WithInput(dagql.PerCallInput).NotReplayable(hostMachineSnapshot).
-			Doc("List machine reservations on the current client's host and report any inventory warnings."),
+			Doc("List VM reservations on the current client's host and report any inventory warnings."),
 		dagql.Func("machine", func(ctx context.Context, host *core.Host, args struct{ Name string }) (*core.HostMachine, error) {
 			return host.Machine(ctx, args.Name)
 		}).View(view).WithInput(dagql.PerCallInput).NotReplayable(hostMachineSnapshot).
-			Doc("Inspect a machine reservation on the current client's host.").
-			Args(dagql.Arg("name").Doc("Exact name as reported by the machine inventory.")),
+			Doc("Inspect a VM reservation on the current client's host.").
+			Args(dagql.Arg("name").Doc("Exact name as reported by the VM inventory.")),
 		dagql.Func("machineCapacity", func(ctx context.Context, host *core.Host, _ struct{}) (*core.HostMachineCapacity, error) {
 			return host.MachineCapacity(ctx)
 		}).View(view).WithInput(dagql.PerCallInput).NotReplayable(hostMachineSnapshot).
-			Doc("Read machine capacity from the current client's host."),
+			Doc("Read VM capacity from the current client's host."),
 		dagql.Func("stopMachine", func(ctx context.Context, host *core.Host, args struct {
 			Name  string
 			Force bool `default:"false"`
 		}) (dagql.Nullable[core.Void], error) {
 			return dagql.Null[core.Void](), host.StopMachine(ctx, args.Name, args.Force)
-		}).View(view).DoNotCache("Stops a machine on the current client's host.").Reevaluate().
-			NotReplayable("Stops a machine on the current client's host.").
-			Doc("Stop a machine reservation on the current client's host.").
+		}).View(view).DoNotCache("Stops a VM on the current client's host.").Reevaluate().
+			NotReplayable("Stops a VM on the current client's host.").
+			Doc("Stop a VM reservation on the current client's host.").
 			Args(
-				dagql.Arg("name").Doc("Exact name as reported by the machine inventory."),
-				dagql.Arg("force").Doc("Permit stopping a machine with active operations."),
+				dagql.Arg("name").Doc("Exact name as reported by the VM inventory."),
+				dagql.Arg("force").Doc("Permit stopping a VM with active operations."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.HostMachine]{}.Install(srv)

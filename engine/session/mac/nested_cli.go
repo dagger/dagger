@@ -38,10 +38,10 @@ type guestCLI struct {
 }
 
 func (g *guest) stageNestedCLI(ctx context.Context) (rerr error) {
-	ctx, span := startSpan(ctx, "Stage Mac guest CLI")
+	ctx, span := startSpan(ctx, "Stage CLI in Mac VM")
 	defer endSpan(span, &rerr)
 	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("the Mac VM host must run the Darwin Dagger CLI to supply the guest CLI")
+		return fmt.Errorf("the Mac VM host must run the Darwin Dagger CLI to supply the VM CLI")
 	}
 	cli, err := nestedCLI()
 	if err != nil {
@@ -52,7 +52,7 @@ func (g *guest) stageNestedCLI(ctx context.Context) (rerr error) {
 	// The provider deletes the private lease directory before capture.
 	script := "set -eu\numask 077\nmkdir " + dir + "\ncd " + dir + "\ncat > dagger\nchmod 0500 dagger"
 	if _, err := g.runOnLease(ctx, script, io.NewSectionReader(cli.file, 0, cli.size)); err != nil {
-		return fmt.Errorf("stage CLI in Mac guest: %w", err)
+		return fmt.Errorf("stage CLI in Mac VM: %w", err)
 	}
 	return nil
 }

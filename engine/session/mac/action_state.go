@@ -44,10 +44,10 @@ func (p *Provider) checkPrivateLease(r *LeaseRequest) error {
 	}
 	if r.CaptureMachine {
 		if len(r.Secrets) != 0 {
-			return status.Error(codes.InvalidArgument, "a Mac action that saves a machine cannot use secrets")
+			return status.Error(codes.InvalidArgument, "a Mac action that saves VM state cannot use secrets")
 		}
 		if !m.supportsActionCapture(p.host) {
-			return status.Error(codes.FailedPrecondition, "saving a Mac action requires a VM provider with persistent machine states")
+			return status.Error(codes.FailedPrecondition, "saving a Mac action requires a VM provider with persistent VM state")
 		}
 	}
 	return nil
@@ -86,7 +86,7 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 		return err
 	}
 	if !proto.Equal(commit, &LeaseRequest{CaptureMachine: true}) {
-		return status.Error(codes.InvalidArgument, "invalid Mac machine state commit")
+		return status.Error(codes.InvalidArgument, "invalid Mac VM state commit")
 	}
 	if err := waitForRelease(ctx, stream.Recv); err != nil {
 		return err
@@ -131,7 +131,7 @@ func (p *Provider) commitMachineState(ctx context.Context, stream Machines_Lease
 		snapshot, err = captureCuaActionState(ctx, g, request.Environment)
 	} else {
 		if err := g.shutdown(ctx); err != nil {
-			return fmt.Errorf("stop Mac before saving its machine state: %w", err)
+			return fmt.Errorf("stop Mac VM before saving its state: %w", err)
 		}
 		snapshot, err = captureLumeActionState(ctx, g, request.Environment)
 	}
@@ -190,7 +190,7 @@ func openActionStateCatalog(provider string) (_ snapshotCatalog, rerr error) {
 }
 
 func actionStateUnavailable() error {
-	return status.Error(codes.NotFound, "saved Mac action machine state expired or is unavailable")
+	return status.Error(codes.NotFound, "saved Mac action VM state expired or is unavailable")
 }
 
 func readCapturedActionState(c snapshotCatalog, m machine, environment, id string) (durableState, error) {

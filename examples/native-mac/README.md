@@ -1,21 +1,19 @@
 # Native macOS example
 
-The Dang module builds a resource bundle using macOS tools and checks service access from the Mac guest. Its Xcode module builds Apple projects and returns test artifacts.
+The Dang module builds a resource bundle using macOS tools and checks service access from the Mac VM. Its Xcode module builds Apple projects and returns test artifacts.
 
 ## Run a command
 
-Use a Dagger CLI and Engine built from this branch. On an Apple silicon Mac, the managed VM provider uses a headless guest. It downloads the runtime and base image on first use. The Sequoia base transfer is 18.42 GiB. Local use requires no prepared VM or configuration file.
+Use a Dagger CLI and Engine built from this branch. On an Apple silicon Mac, the managed VM provider uses a headless VM. It downloads the runtime and base image on first use. The Sequoia base transfer is 18.42 GiB. Local use requires no prepared VM or configuration file.
 
 ```sh
-dagger -m core api call mac with-exec --args=/usr/bin/uname,-sm --discard-machine-changes stdout
+dagger -m core api call mac with-exec --args=/usr/bin/uname,-sm stdout
 dagger -m core api call mac terminal
 ```
 
-`mac()` returns a `MacContainer`. An ordinary command runs as the guest build user and preserves both container and machine changes. Use `asRoot: true` to run with UID 0 in a guest whose provider permits it. Set `discardMachineChanges: true` for a build that only needs its container files. Set `discardContainerChanges: true` to keep the original container files. Both switches preserve the command's exit status and stdout. You can omit both to retain a tool installed outside the container and a binary built inside it from one command.
+`mac()` returns a `MacContainer`. Use `withExec` to run as the VM build user and keep changes to the workspace. Use `withSystemExec` to run as root and keep changes to both the workspace and VM state. The provider must permit root. Use `withExec` for commands that use `withSecretVariable`.
 
-For a command that uses `withSecretVariable`, set `discardMachineChanges: true`. The prototype rejects a secret-bearing disk snapshot because a command can copy its secret anywhere on the disk.
-
-Each operation starts from its input state. A fresh private guest may take time to boot. The trace reports allocation, transfer and execution. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
+Eligible `withExec` commands can share a running VM from the same base image or saved snapshot. `withSystemExec` uses a private VM. Subsequent commands can restore the saved snapshot. The trace reports allocation, transfer and execution. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
 
 ## Use a remote VM host
 
@@ -27,9 +25,9 @@ dagger -m core api call mac terminal
 dagger machine ps --watch
 ```
 
-SSH starts the remote CLI allocator. The remote host downloads the VM image and manages the guest. Guest commands run in the private VM. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
+SSH starts the remote CLI allocator. The remote host downloads the VM image and manages its VMs. An SSH endpoint from the earlier bare-metal prototype needs enrollment as a VM host.
 
-## Manage machine reservations
+## Manage VM reservations
 
 Run these commands with the same `DAGGER_MAC_HOST` setting as the Mac commands. With no setting, they use the local Mac host.
 
@@ -40,13 +38,13 @@ dagger machine capacity
 dagger machine stop NAME
 ```
 
-Use the name in the MACHINE column of `dagger machine ps` in place of `NAME`. Add `--watch` to `ps` to refresh the table. The `dagger mac status` and `dagger mac ps` aliases still work. Add `--json` to `ps`, `inspect`, or `capacity` to get JSON. When a reservation shows an owner trace ID, run `dagger trace ID` to see the owning call.
+Use the name in the VM column of `dagger machine ps` in place of `NAME`. Add `--watch` to `ps` to refresh the table. The `dagger mac status` and `dagger mac ps` aliases still work. Add `--json` to `ps`, `inspect`, or `capacity` to get JSON. When a reservation shows an owner trace ID, run `dagger trace ID` to see the owning call.
 
 Capacity reports the VM limit, observed running VMs, and waiting requests when these counts are available. A dash indicates an unknown count. `dagger machine stop` stops Dagger-managed VMs. It blocks new work and waits for active work to finish. Use `--force` if it is necessary to interrupt active work.
 
 ## Copy files and open the desktop
 
-Relative paths start in the container working directory. Absolute paths start in the guest root. The resolved location determines which discard flag applies. Files that you stage outside the container remain visible in the guest.
+Relative paths start in the container working directory. Absolute paths start in the VM filesystem root. Files that you stage outside the workspace remain visible in the VM.
 
 ```sh
 dagger -m core api call mac \
@@ -54,7 +52,7 @@ dagger -m core api call mac \
   desktop up --random
 ```
 
-The desktop is a Dagger VNC Service. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed guest uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
+The desktop is a Dagger VNC Service. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed VM uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
 
 ## Open a module artifact
 
@@ -77,7 +75,7 @@ dagger -m ./examples/native-mac api call identity
 dagger -m ./examples/native-mac api call identity
 ```
 
-Both calls print `Darwin arm64` and the macOS version for the sample configuration. Each call runs on the Mac and prints a new UUID.
+Both calls print `Darwin arm64` and the macOS version for the sample configuration. Each call runs in a Mac VM and prints a new UUID.
 
 ```sh
 result_dir=$(mktemp -d)
@@ -106,11 +104,11 @@ Run this command from the repository root.
 dagger -m ./examples/native-mac api call service-bindings
 ```
 
-The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a guest port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command verifies that each guest port differs from 4242 and from the other guest port. It prints each URL with the response it received.
+The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a VM port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command verifies that each VM port differs from 4242 and from the other VM port. It prints each URL with the response it received.
 
 ## Build and test with Xcode
 
-Install and select Xcode in the base guest image. Complete its initial setup and install the simulator runtime you need. Set `xcodeVersion` and `xcodeBuild` in its machine entry to match `xcodebuild -version`. Change the entry's `revision` to identify the new environment.
+Install and select Xcode in the base VM image. Complete its initial setup and install the simulator runtime you need. Set `xcodeVersion` and `xcodeBuild` in its VM entry to match `xcodebuild -version`. Change the entry's `revision` to identify the new environment.
 
 The [Xcode module](xcode/main.dang) uses the project or workspace, shared scheme, and chosen destination. The scheme defines the tests. Use this example with projects that can run without signing credentials. Keep the `.xctestrun` file with its build products. Use a compatible Mac and destination for all test calls.
 
@@ -144,7 +142,7 @@ dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" 
   --only-testing=ExampleTests/SampleTests
 ```
 
-Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test batch runs in a private guest and skips the cache. The `test` function fails the call if a test fails. Use `test-run` to retain diagnostics from either outcome. Export its `artifacts` directory to get the exit code, build log, and any result bundle Xcode wrote. With Xcode 16 or newer, `cases` exposes individual test identifiers and outcomes as a Dagger collection. Its `passed` check reports failures for a selected test. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
+Use test identifiers from `tests.json`. Repeat `test` with different identifiers to run more batches from the same products. Omit `--only-testing` to run all tests. Each test batch skips the cache and discards VM state changes. Eligible batches can share a VM. The `test` function fails the call if a test fails. Use `test-run` to retain diagnostics from either outcome. Export its `artifacts` directory to get the exit code, build log, and any result bundle Xcode wrote. With Xcode 16 or newer, `cases` exposes individual test identifiers and outcomes as a Dagger collection. Its `passed` check reports failures for a selected test. [Apple's Xcode command-line testing guide](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
 
 ```sh
 dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" \
@@ -159,7 +157,7 @@ dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" 
 
 ## Run the release SDK provisioning tests
 
-The module in `.dagger/modules/mac-sdk-provision` runs the release checks in a guest with Go, uv, Node, Yarn and Bun. Supply the CLI archive for that architecture and an engine endpoint reachable from inside the guest.
+The module in `.dagger/modules/mac-sdk-provision` runs the release checks in a VM with Go, uv, Node, Yarn and Bun. Supply the CLI archive for that architecture and an engine endpoint reachable from inside the VM.
 
 ```sh
 dagger -m ./.dagger/modules/mac-sdk-provision api call run \
@@ -167,4 +165,4 @@ dagger -m ./.dagger/modules/mac-sdk-provision api call run \
   --checksums-url="$CHECKSUMS_URL" --runner-host="$RUNNER_HOST"
 ```
 
-The existing hosted Intel CI job runs the same test script directly on its runner. Running that job through MacContainer requires a compatible VM host and guest image.
+The existing hosted Intel CI job runs the same test script directly on its runner. Running that job through MacContainer requires a compatible VM host and VM image.

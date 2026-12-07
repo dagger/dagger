@@ -33,14 +33,17 @@ func TestMacObservedInputsCheckCurrentProvider(t *testing.T) {
 	require.NoError(t, err)
 	mutableSelector, err := macBaseCacheSelector(mutable)
 	require.NoError(t, err)
-	selectors := []string{mutableSelector, stableSelector, macCacheSelectorPrefix + "{", otherSelector, privateMacCacheSelector}
+	selectors := []string{
+		mutableSelector, stableSelector, macCacheSelectorPrefix + "{", otherSelector, privateMacCacheSelector,
+		`mac:base:{"flavor":"stable"}`, `mac:state:{"Requirements":{"privateMachine":true},"Environment":"stable-one"}`,
+	}
 
 	identities, err := ResolveObservedMacInputs(firstContext, selectors)
 	require.NoError(t, err)
-	require.Equal(t, []string{"", "stable-one", "", "other-stable-one", ""}, identities)
+	require.Equal(t, []string{"", "stable-one", "", "other-stable-one", "", "", ""}, identities)
 	identities, err = ResolveObservedMacInputs(secondContext, selectors)
 	require.NoError(t, err)
-	require.Equal(t, []string{"", "stable-two", "", "other-stable-two", ""}, identities)
+	require.Equal(t, []string{"", "stable-two", "", "other-stable-two", "", "", ""}, identities)
 	identities, err = ResolveObservedMacInputs(legacyContext, selectors)
 	require.NoError(t, err)
 	require.Equal(t, make([]string, len(selectors)), identities)

@@ -43,9 +43,11 @@ func (*MacContainer) Type() *ast.Type {
 func (*MacContainer) TypeDescription() string {
 	return `An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
 
-Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
+Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
 
-A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.`
+Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+
+A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.`
 }
 
 func NewMacContainer(machine dagql.ObjectResult[*Mac], workspace dagql.ObjectResult[*Directory]) *MacContainer {
@@ -126,17 +128,14 @@ func (c *MacContainer) AttachDependencyResults(_ context.Context, _ dagql.AnyRes
 }
 
 type MacContainerExecArgs struct {
-	Args                    []string
-	NoCache                 bool
-	TimeoutSeconds          int
-	AsRoot                  bool
-	DiscardMachineChanges   bool
-	DiscardContainerChanges bool
-	DisableDaggerInDagger   bool
+	Args                  []string
+	NoCache               bool
+	TimeoutSeconds        int
+	DisableDaggerInDagger bool
 }
 
 // ObserveMacContainerExec qualifies module cache reuse with the selected VM.
-func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) error {
+func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs, system bool) error {
 	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
 		return err
 	}
@@ -146,8 +145,8 @@ func ObserveMacContainerExec(ctx context.Context, c *MacContainer, a MacContaine
 	machine := c.Machine.Self()
 	requirements := machine.Requirements
 	requirements.PrivateMachine = true
-	if !a.DiscardMachineChanges || a.AsRoot || c.SystemState.Self() != nil || machine.HasSystemChanges() {
-		return ObserveMacStatePolicy(ctx, &requirements, a.AsRoot)
+	if system || c.SystemState.Self() != nil || machine.HasSystemChanges() {
+		return ObserveMacStatePolicy(ctx, &requirements, system)
 	}
 	return ObserveMacBase(ctx, &requirements)
 }
@@ -190,30 +189,43 @@ func observeMacActionResults(ctx context.Context, actions ...dagql.ObjectResult[
 	return nil
 }
 
+type macContainerExecMode int
+
+const (
+	macExecWorkspace macContainerExecMode = iota
+	macExecSystem
+	macExecCopy
+)
+
 func MacContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) (*MacContainer, error) {
-	return macContainerExec(ctx, c, a, true)
+	return macContainerExec(ctx, c, a, macExecWorkspace)
 }
 
-func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs, allowSharedMachine bool) (*MacContainer, error) {
+func MacContainerSystemExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs) (*MacContainer, error) {
+	return macContainerExec(ctx, c, a, macExecSystem)
+}
+
+func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecArgs, mode macContainerExecMode) (*MacContainer, error) {
 	if len(c.ServiceEndpoints) > 0 && len(c.Services) == 0 {
 		return nil, errors.New("Mac service endpoint variables require a service binding")
 	}
 	action := macexec.Action{
 		Args: slices.Clone(a.Args), Workdir: c.Workdir, Env: maps.Clone(c.Env),
 		ServiceEndpoints: maps.Clone(c.ServiceEndpoints),
-		Root:             c.Root, FullWorkspace: !a.DiscardContainerChanges, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
+		Root:             c.Root, FullWorkspace: true, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
-	if !a.DiscardMachineChanges && len(c.Secrets) != 0 {
-		return nil, errors.New("set discardMachineChanges to true when a Mac action uses secrets")
+	system := mode == macExecSystem
+	if system && len(c.Secrets) != 0 {
+		return nil, errors.New("withSystemExec cannot use secret variables. Use withExec for commands with secrets")
 	}
 	if err := action.Validate(); err != nil {
 		return nil, err
 	}
 	spec := MacWorkspaceSpec{
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
-		CaptureMachine: !a.DiscardMachineChanges, AsRoot: a.AsRoot, NestedSession: !a.DisableDaggerInDagger,
+		CaptureMachine: system, AsRoot: system, NestedSession: !a.DisableDaggerInDagger,
 	}
-	spec.AllowSharedMachine = allowSharedMachine && spec.canShareMacContainerMachine(c.Machine.Self(), c.SystemState.Self() != nil)
+	spec.AllowSharedMachine = mode == macExecWorkspace && spec.canShareMacContainerMachine(c.Machine.Self())
 	for _, binding := range c.Services {
 		// The spec keeps the caller aliases aligned with the service IDs. The
 		// loader derives the canonical name from each service, including when
@@ -301,7 +313,7 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	}
 	if err := srv.Select(ctx, c.Workspace, &cp.Workspace, dagql.Selector{Field: "__macContainerWorkspace", Args: []dagql.NamedInput{
 		{Name: "action", Value: dagql.NewID[*Directory](id)},
-		{Name: "discard", Value: dagql.Boolean(a.DiscardContainerChanges)},
+		{Name: "discard", Value: dagql.Boolean(false)},
 	}}); err != nil {
 		return nil, err
 	}
@@ -311,9 +323,9 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	return &cp, nil
 }
 
-func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac, hasCapturedState bool) bool {
+func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac) bool {
 	return !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
-		!hasCapturedState && !machine.HasSystemChanges() && !path.IsAbs(spec.Action.Workdir)
+		!machine.HasSystemChanges() && !path.IsAbs(spec.Action.Workdir)
 }
 
 type macContainerActionArgs struct {
@@ -341,7 +353,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err != nil {
 		return res, err
 	}
-	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self(), a.SystemState.Valid) {
+	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self()) {
 		return res, errors.New("invalid shared Mac container action")
 	}
 	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Parent: parent, Machine: machine, Spec: spec}
@@ -461,7 +473,7 @@ func macWithCapturedState(ctx context.Context, machine *Mac, action dagql.Object
 		}
 		return json.Unmarshal(data, state)
 	}); err != nil {
-		return nil, fmt.Errorf("read retained Mac machine state: %w", err)
+		return nil, fmt.Errorf("read retained Mac VM state: %w", err)
 	}
 	if state.ID == "" || state.Environment == "" {
 		return nil, errors.New("the Mac action returned an invalid retained system state")
@@ -477,10 +489,10 @@ func macWithCapturedState(ctx context.Context, machine *Mac, action dagql.Object
 // MacContainerGuestPath copies an absolute guest path into a separate workspace.
 func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (out dagql.ObjectResult[*Directory], _ error) {
 	if !path.IsAbs(name) || path.Clean(name) != name {
-		return out, errors.New("expected a clean absolute Mac guest path")
+		return out, errors.New("expected a clean absolute path in the Mac VM")
 	}
 	if name == "/" || name == c.Root || strings.HasPrefix(c.Root, name+"/") {
-		return out, errors.New("cannot copy a Mac guest directory that contains the container workspace")
+		return out, errors.New("cannot copy a directory in the Mac VM that contains the container workspace")
 	}
 	if err := EvaluateMacContainer(ctx, c); err != nil {
 		return out, err
@@ -492,8 +504,8 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 		return out, err
 	}
 	result, err := macContainerExec(ctx, &branch, MacContainerExecArgs{
-		Args: []string{"/bin/cp", "-pRH", name, "result"}, DiscardMachineChanges: true, NoCache: true,
-	}, false)
+		Args: []string{"/bin/cp", "-pRH", name, "result"}, NoCache: true,
+	}, macExecCopy)
 	if err != nil {
 		return out, err
 	}
@@ -534,7 +546,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	}
 	defer func() { rerr = errors.Join(rerr, state.closeCopies()) }()
 	if lazy.Spec.CaptureMachine && !state.environment.GetCaptureMachine() {
-		return errors.New("the Mac provider cannot retain machine changes. Set discardMachineChanges to true to discard them")
+		return errors.New("the Mac provider cannot retain VM changes. Use withExec to keep only workspace changes")
 	}
 	lease := state.lease
 	// Ask for a disposable VM by default. The execution protocol can accept
@@ -543,11 +555,12 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	lease.CaptureMachine = lazy.Spec.CaptureMachine
 	lease.Root = lazy.Spec.AsRoot
 	lease.Secrets = values
-	needsScope := lazy.Spec.CaptureMachine || lazy.Spec.AsRoot || machine.HasSystemChanges()
+	needsScope := lazy.Spec.CaptureMachine || lazy.Spec.AsRoot || machine.HasSystemChanges() || lease.State != ""
 	var scope string
 	if needsScope {
 		scope = state.environment.GetActionStateScope()
 	}
+	allowShared := lazy.Spec.AllowSharedMachine && len(lease.Replay) == 0 && (lease.State == "" || scope != "")
 	if lazy.mayPersistMacContainerAction() && state.environment.GetRevision() != "" && (!needsScope || scope != "") {
 		privateInput, err := lazy.macContainerInputsArePrivate(ctx, machine)
 		if err != nil {
@@ -561,7 +574,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 			}
 			return dir.cachedMacAction(ctx, lazy.Parent, &state, MacActionSpec{
 				Action: lazy.Spec.Action, NestedSession: lazy.Spec.NestedSession,
-				AllowSharedMachine: lazy.Spec.AllowSharedMachine, StateScope: scope,
+				AllowSharedMachine: allowShared, StateScope: scope,
 				CaptureMachine: lease.CaptureMachine, Root: lease.Root,
 			})
 		}
@@ -596,7 +609,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 		lease.NestedSessionToken = nested.token
 		lease.NestedSessionClientId = nested.clientID
 	}
-	if lazy.Spec.AllowSharedMachine {
+	if allowShared {
 		ctx = macexec.WithSharedContainer(ctx)
 	}
 	_, err = dir.runPackedMacActionWithCapture(ctx, packed, state.client, lease, lazy.Spec.Action, state.captureMetadata())
@@ -645,7 +658,7 @@ func saveMacCapturedState(root string, state *mac.State, recipe *macCapturedStat
 		return nil
 	}
 	if recipe == nil {
-		return errors.New("missing Mac machine recipe for captured state")
+		return errors.New("missing Mac VM recipe for captured state")
 	}
 	metadata := *recipe
 	metadata.ID = state.GetId()

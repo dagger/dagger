@@ -49,7 +49,7 @@ func (m *Mac) HasSystemChanges() bool {
 }
 
 func (*Mac) Type() *ast.Type         { return &ast.Type{NamedType: "Mac", NonNull: true} }
-func (*Mac) TypeDescription() string { return "An immutable native macOS machine configuration." }
+func (*Mac) TypeDescription() string { return "An immutable native macOS VM configuration." }
 
 func MacClient(ctx context.Context) (mac.Client, error) {
 	return macClientForMethod(ctx, "/dagger.mac.Machines/Resolve")
@@ -65,7 +65,7 @@ func macClientForMethod(ctx context.Context, method string) (mac.Client, error) 
 		return nil, err
 	}
 	if bk == nil || bk.GetMacProvisioningClient == nil {
-		return nil, errors.New("Mac machines require an attached client")
+		return nil, errors.New("Mac VMs require an attached client")
 	}
 	return bk.GetMacProvisioningClient(ctx, method)
 }
@@ -109,12 +109,12 @@ func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr 
 		return state, errors.New("Mac provider returned an empty environment ID")
 	}
 	if requirements.GetPrivateMachine() && !env.GetPrivateMachine() {
-		return state, errors.New("the Mac provider does not support private machine environments")
+		return state, errors.New("the Mac provider does not support private VMs")
 	}
 	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env, requirements: requirements, recipe: m}
 	if m.capturedState != nil {
 		if m.capturedState.Environment != env.Id || m.capturedState.Scope != "" && m.capturedState.Scope != env.GetActionStateScope() {
-			return state, errors.New("the retained Mac machine state belongs to a different provider environment")
+			return state, errors.New("the retained Mac VM state belongs to a different provider environment")
 		}
 		state.lease.State = m.capturedState.ID
 	}
@@ -420,8 +420,8 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 		spec.Action.SkipCache || len(spec.Action.ServiceEndpoints) > 0 {
 		return request, spec, errors.New("cached Mac action requires a matching shareable lease")
 	}
-	if spec.AllowSharedMachine && (!lease.PrivateMachine || lease.State != "" || len(lease.Replay) != 0 || !mac.ValidContainerRoot(spec.Action.Root) || spec.Root || spec.CaptureMachine) {
-		return request, spec, errors.New("cached Mac action requires a base VM for shared placement")
+	if spec.AllowSharedMachine && (!lease.PrivateMachine || (lease.State != "" && spec.StateScope == "") || len(lease.Replay) != 0 || !mac.ValidContainerRoot(spec.Action.Root) || spec.Root || spec.CaptureMachine) {
+		return request, spec, errors.New("shared Mac execution requires a base image or a scoped snapshot")
 	}
 	if err := request.state.validateActionRecipe(spec); err != nil {
 		return request, spec, err
@@ -432,7 +432,7 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 func (state *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
 	if spec.StateScope == "" {
 		if spec.Root || spec.CaptureMachine || spec.ReplayDigest != "" || spec.AppliedCopies != 0 || spec.AppliedCommands != 0 {
-			return errors.New("cached Mac action requires a provider scope for machine changes")
+			return errors.New("cached Mac action requires a provider scope for VM changes")
 		}
 		keys, err := macCopyReplayKeys(state.lease.Replay)
 		if err != nil {
@@ -443,12 +443,12 @@ func (state *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
 		}
 		return nil
 	}
-	if !spec.PrivateMachine || spec.AllowSharedMachine || state.recipe == nil ||
+	if !spec.PrivateMachine || (spec.AllowSharedMachine && spec.State == "") || state.recipe == nil ||
 		spec.StateScope != state.environment.GetActionStateScope() || state.environment.GetRevision() == "" || !spec.Persist ||
 		len(spec.CopyReplay) != 0 || spec.ReplayDigest != macActionReplayDigest(state.lease.Replay) ||
 		spec.AppliedCopies != len(state.recipe.SystemCopies) || spec.AppliedCommands != len(state.recipe.System) ||
 		spec.CaptureMachine && !state.environment.GetCaptureMachine() {
-		return errors.New("cached Mac action requires a matching provider and machine recipe")
+		return errors.New("cached Mac action requires a matching provider and VM recipe")
 	}
 	if spec.Root && !state.environment.GetRootAllowed() {
 		return status.Error(codes.PermissionDenied, "enable allowRoot in the trusted Mac configuration to run this action as root")
@@ -588,7 +588,7 @@ func (state *resolvedMacState) recordActionState(ctx context.Context, spec MacAc
 	id := spec.State
 	if spec.CaptureMachine {
 		if !captured.GetPersistent() || captured.GetId() == "" {
-			return errors.New("the Mac provider did not return a durable machine state")
+			return errors.New("the Mac provider did not return a durable VM state")
 		}
 		id = captured.GetId()
 		if err := state.pinActionState(ctx, id, spec.Root); err != nil {

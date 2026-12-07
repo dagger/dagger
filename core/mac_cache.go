@@ -11,8 +11,10 @@ import (
 	"github.com/dagger/dagger/engine/session/mac"
 )
 
-const macCacheSelectorPrefix = "mac:base:"
-const macStateSelectorPrefix = "mac:state:"
+// Version the observations so module calls cannot reuse results from the
+// earlier withExec API, which captured the VM filesystem by default.
+const macCacheSelectorPrefix = "mac:v2:base:"
+const macStateSelectorPrefix = "mac:v2:state:"
 const privateMacCacheSelector = "mac:private"
 
 type macStateSelector struct {

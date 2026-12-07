@@ -44,7 +44,7 @@ type machineCapacity struct {
 }
 
 func newMachineCommand() *cobra.Command {
-	cmd := &cobra.Command{Use: "machine", Short: "Manage machine reservations", GroupID: "toolbox"}
+	cmd := &cobra.Command{Use: "machine", Short: "Manage VM reservations", GroupID: "toolbox"}
 	cmd.AddCommand(newMachinePSCommand(), newMachineInspectCommand(), newMachineCapacityCommand(), newMachineStopCommand())
 	return cmd
 }
@@ -54,8 +54,8 @@ func newMachinePSCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ps",
 		Aliases: []string{"status", "ls", "list"},
-		Short:   "List machine reservations on the selected host",
-		Long:    "Show machine reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.",
+		Short:   "List VM reservations on the selected host",
+		Long:    "Show VM reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Write snapshots as they arrive. The engine frontend replays
@@ -122,8 +122,8 @@ func newMachineInspectCommand() *cobra.Command {
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "inspect NAME",
-		Short: "Show details for a machine reservation",
-		Long:  "Use the name in the MACHINE column of dagger machine ps. Use dagger trace with an owner trace ID to inspect its call.",
+		Short: "Show details for a VM reservation",
+		Long:  "Use the name in the VM column of dagger machine ps. Use dagger trace with an owner trace ID to inspect its call.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withMachineEngine(cmd, func(ctx context.Context, dag *dagger.Client) error {
@@ -147,7 +147,7 @@ func newMachineInspectCommand() *cobra.Command {
 		},
 		Annotations: map[string]string{progressDefaultKey: "plain"},
 	}
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print machine details as JSON")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print VM details as JSON")
 	setCommandCapabilities(cmd, mayCallEngine)
 	return cmd
 }
@@ -196,8 +196,8 @@ func newMachineStopCommand() *cobra.Command {
 	var force bool
 	cmd := &cobra.Command{
 		Use:   "stop NAME",
-		Short: "Stop a managed machine",
-		Long:  "Use the name in the MACHINE column of dagger machine ps. Stop blocks new work and waits for active work to finish. Use --force to allow interruption of active work.",
+		Short: "Stop a managed VM",
+		Long:  "Use the name in the VM column of dagger machine ps. Stop blocks new work and waits for active work to finish. Use --force to allow interruption of active work.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withMachineEngine(cmd, func(ctx context.Context, dag *dagger.Client) error {
@@ -228,15 +228,15 @@ func withMachineEngine(cmd *cobra.Command, run func(context.Context, *dagger.Cli
 
 func printMachineInventory(w io.Writer, inventory machineInventory) error {
 	if len(inventory.Allocations) == 0 {
-		message := "No machine reservations or SSH pool endpoints found."
+		message := "No VM reservations or SSH pool endpoints found."
 		if len(inventory.Warnings) != 0 {
-			message = "No machine records to display. Some sources could not be read."
+			message = "No VM records to display. Some sources could not be read."
 		}
 		_, err := fmt.Fprintln(w, message)
 		return err
 	}
 	table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(table, "PROVIDER\tMACHINE\tSTATE\tMODE\tACTIVE\tIDLE UNTIL\tTRACE\tHOST")
+	fmt.Fprintln(table, "PROVIDER\tVM\tSTATE\tMODE\tACTIVE\tIDLE UNTIL\tTRACE\tHOST")
 	for _, machine := range inventory.Allocations {
 		until, mode, traceIDs := "-", machine.Mode, "-"
 		if mode == "" {

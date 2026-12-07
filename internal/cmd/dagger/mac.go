@@ -23,7 +23,7 @@ func newMacCommand() *cobra.Command {
 	desktop := &cobra.Command{
 		Use:   "desktop",
 		Short: "Open a Mac desktop in Screen Sharing",
-		Long:  "On a macOS client, open the guest in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.",
+		Long:  "On a macOS client, open the VM in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if runtime.GOOS != "darwin" {
@@ -63,12 +63,12 @@ func openMacDesktop(cmd *cobra.Command) error {
 		},
 	}, func(ctx context.Context, ec *client.Client) error {
 		dag := core.NewQuery(ec.Dagger())
-		desktop := dag.Mac().Desktop()
+		desktop := dag.Mac().Desktop().WithTCPPort("vnc", 0)
 		tunnel, err := dag.Host().Tunnel(desktop).Start(ctx)
 		if err != nil {
 			return err
 		}
-		endpoint, err := tunnel.Endpoint(ctx)
+		endpoint, err := tunnel.Address(ctx, "vnc")
 		if err != nil {
 			return err
 		}

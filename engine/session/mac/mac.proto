@@ -4,13 +4,13 @@ option go_package = "github.com/dagger/dagger/engine/session/mac";
 
 service Machines {
   rpc Resolve(Requirements) returns (Environment);
-  // ResolveCache identifies a stable base without contacting or starting a guest.
+  // ResolveCache identifies a stable base without contacting or starting a VM.
   rpc ResolveCache(Requirements) returns (Environment);
   // PinActionState verifies access and keeps an action checkpoint for this session.
   rpc PinActionState(ActionStatePinRequest) returns (ActionStatePinResponse);
   rpc Prepare(Preparation) returns (State);
   rpc StageFile(stream StageFileRequest) returns (StageFileResponse);
-  // The stream owns one operation. An affinity holds its guest across operations.
+  // The stream owns one operation. An affinity retains its VM across operations.
   // Closing the send side ends the operation. The final status reports cleanup.
   rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
   rpc Connect(stream Bytes) returns (stream Bytes);
@@ -74,8 +74,8 @@ message LeaseRequest {
   bool exclusive = 4;
   map<string, string> secrets = 5;
   string affinity = 6;
-  // The initial request reserves a private guest. A second request with only
-  // this field set commits the machine state after outputs are validated.
+  // The initial request reserves a private VM. A second request with only
+  // this field set commits VM state after the provider validates the outputs.
   bool capture_machine = 7;
   bool root = 8;
   bool private_machine = 9;
@@ -84,7 +84,7 @@ message LeaseRequest {
   // Runtime-only credential for an Engine session reachable through the lease.
   string nested_session_token = 11;
   string nested_session_client_id = 12;
-  // Backend destinations for which the provider allocates guest listeners.
+  // Backend destinations for which the provider allocates listeners in the VM.
   repeated ServiceBinding service_endpoints = 13;
 }
 message ServiceBinding {
@@ -92,9 +92,9 @@ message ServiceBinding {
   string alias = 1;
   // Backend TCP ports. ServiceConnection reports a port from this list.
   repeated uint32 ports = 2;
-  // All guest names for one endpoint. Older clients omit this field.
+  // All names in the VM for one endpoint. Older clients omit this field.
   repeated string names = 3;
-  // Guest TCP listener ports, in the same order as the backend ports.
+  // TCP listener ports in the VM, in the same order as the backend ports.
   repeated uint32 frontend_ports = 4;
 }
 message ServiceConnectionsRequest { string lease = 1; }
@@ -108,7 +108,7 @@ message LeaseResponse {
   string secret_file = 2;
   State state = 3;
   uint32 nested_session_port = 4;
-  // The requested service endpoints with their allocated guest listener ports.
+  // The requested service endpoints with their allocated listener ports in the VM.
   repeated ServiceBinding service_endpoints = 5;
 }
 message Bytes { bytes data = 1; bool eof = 2; }

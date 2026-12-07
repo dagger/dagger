@@ -86,7 +86,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
-     * Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+     * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
      */
     public function mac(?string $arch = '', ?string $macOSVersion = '', ?string $xcodeVersion = ''): MacContainer
     {

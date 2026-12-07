@@ -223,11 +223,11 @@ func ConfigureCUAGateway(path string) error {
 			// Cua can check its token-protected guest service for readiness.
 			forwards = append(forwards, map[string]string{"host": forward.Host, "guest": forward.Guest})
 		default:
-			return fmt.Errorf("unexpected guest port in Mac VM network gateway: %s", port)
+			return fmt.Errorf("unexpected VM port in Mac VM network gateway: %s", port)
 		}
 	}
 	if guestIP == "" {
-		return errors.New("the Mac VM network gateway has no guest SSH endpoint")
+		return errors.New("the Mac VM network gateway has no SSH endpoint for the VM")
 	}
 	// Give only the CLI a route into this VM. The peer entry is a private
 	// local identity. It does not refer to another VM or expose a listener.
@@ -357,7 +357,7 @@ func dialCUAGuestSSH(ctx context.Context, home, vmName string) (net.Conn, error)
 		_, err = io.ReadFull(conn, ack[:])
 	}
 	if err == nil && string(ack[:]) != "OK\n" {
-		err = errors.New("the Mac VM network gateway could not reach guest SSH")
+		err = errors.New("the Mac VM network gateway could not reach SSH on the VM")
 	}
 	if err == nil {
 		err = conn.SetDeadline(time.Time{})

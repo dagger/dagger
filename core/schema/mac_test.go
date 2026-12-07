@@ -161,7 +161,6 @@ func TestMacExecSeparatesHeldParents(t *testing.T) {
 		var result dagql.ObjectResult[*core.MacContainer]
 		require.NoError(t, dag.Select(ctx, base, &result, dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
 			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
-			{Name: "discardMachineChanges", Value: dagql.Boolean(true)},
 		}}))
 		id, err := result.Self().LastAction.ID()
 		require.NoError(t, err)
@@ -323,14 +322,19 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 				require.NotNil(t, schemaField(container, field))
 			}
 			require.Equal(t, "MacContainer", schemaField(container, "sync").TypeRef.OfType.Name)
-			for _, field := range []string{"withSystemExec", "tenant", "release"} {
+			for _, field := range []string{"tenant", "release"} {
 				require.Nil(t, schemaField(container, field))
 			}
-			exec := schemaField(container, "withExec")
-			for _, arg := range []string{"discardContainerChanges", "discardMachineChanges"} {
-				require.Equal(t, "false", *schemaArgument(t, exec, arg).DefaultValue)
+			for _, name := range []string{"withExec", "withSystemExec"} {
+				exec := schemaField(container, name)
+				require.NotNil(t, exec)
+				require.Equal(t, "MacContainer", exec.TypeRef.OfType.Name)
+				require.Len(t, exec.Args, 4)
+				require.False(t, schemaArgument(t, exec, "args").IsOptional())
+				require.Equal(t, "false", *schemaArgument(t, exec, "noCache").DefaultValue)
+				require.Equal(t, "0", *schemaArgument(t, exec, "timeoutSeconds").DefaultValue)
+				require.Equal(t, "false", *schemaArgument(t, exec, "disableDaggerInDagger").DefaultValue)
 			}
-			require.False(t, slices.ContainsFunc(exec.Args, func(arg codegenintrospection.InputValue) bool { return arg.Name == "outputPaths" }))
 			require.Equal(t, "Directory", schemaArgument(t, schemaField(container, "withDirectory"), "directory").Directives.ExpectedType())
 			require.Equal(t, "File", schemaArgument(t, schemaField(container, "withFile"), "file").Directives.ExpectedType())
 			require.Equal(t, "Secret", schemaArgument(t, schemaField(container, "withSecretVariable"), "secret").Directives.ExpectedType())

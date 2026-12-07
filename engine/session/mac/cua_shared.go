@@ -13,7 +13,58 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
-func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
+// Hold a VM lease while waiting for an inherited workspace path. This keeps
+// the VM alive across consecutive commands even when idle grace is zero.
+func (p *Provider) acquireSharedCuaWorkspace(ctx context.Context, m machine, environment, state, root string) (*guest, *sharedMacPoolRef, func(), error) {
+	for {
+		g, ref, err := p.acquireSharedCua(ctx, m, environment, state)
+		if err != nil || state == "" {
+			return g, ref, nil, err
+		}
+		unlock, err := p.lockSnapshotWorkspace(ctx, ref.name, root)
+		if err == nil {
+			var vm sharedMacVM
+			vm, err = ref.pool.read()
+			if err == nil && vm.Name == ref.name && !vm.Draining {
+				return g, ref, unlock, nil
+			}
+			unlock()
+		}
+		g.cuaSSH.close()
+		if err := errors.Join(err, ref.release(ctx, true)); err != nil {
+			return nil, nil, nil, err
+		}
+		// The prior command failed or was canceled. Start on a clean fork.
+	}
+}
+
+func (p *Provider) lockSnapshotWorkspace(ctx context.Context, vm, root string) (func(), error) {
+	for ctx.Err() == nil {
+		unlock, wait := p.tryLockWorkspace(vm, root)
+		if unlock != nil {
+			return unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-wait:
+		}
+	}
+	return nil, ctx.Err()
+}
+
+func (p *Provider) tryLockWorkspace(vm, root string) (unlock func(), wait <-chan struct{}) {
+	key := [2]string{vm, root}
+	released := make(chan struct{})
+	if prior, busy := p.sharedRoots.LoadOrStore(key, released); busy {
+		return nil, prior.(chan struct{})
+	}
+	return func() {
+		p.sharedRoots.Delete(key)
+		close(released)
+	}, nil
+}
+
+func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment, state string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
 	ctx, span := startSpan(ctx, "Acquire shared Mac VM")
 	defer endSpan(span, &rerr)
 	defer sanitizeMacVMError(&rerr)
@@ -30,26 +81,41 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment 
 	if !sharedKeyPattern.MatchString(environment) {
 		return nil, nil, errors.New("invalid shared Mac VM environment ID")
 	}
+	var catalog snapshotCatalog
+	if state != "" {
+		ref, lock, err := lockCapturedActionState(ctx, m, environment, state, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer lock.Close()
+		catalog = ref.catalog
+	}
 	key := environment
 	if m.sharedContainer {
 		// These VMs run scoped provider setup and may hold nested credentials.
 		// Keep them apart from legacy workers and other provider sessions.
-		key = fmt.Sprintf("%x", sha256.Sum256([]byte("public-container-v1\x00"+p.session+"\x00"+environment)))
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte("public-container-v2\x00"+p.session+"\x00"+environment+"\x00"+state)))
 	}
-	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: c}
-	g, ref, err := pool.acquireWhenAvailable(ctx, p, m, "", c.capacityOccupied)
+	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: c, catalog: catalog}
+	g, ref, err := pool.acquireWhenAvailable(ctx, p, m, state, c.capacityOccupied)
 	if err == nil {
 		span.SetAttributes(attribute.String("dagger.mac.vm", g.parent.vm))
 	}
 	return g, ref, err
 }
 
-func (pool sharedMacPool) bootCua(ctx context.Context, m machine) (sharedMacVM, error) {
+func (pool sharedMacPool) bootCua(ctx context.Context, m machine, state string) (sharedMacVM, error) {
 	vm := sharedMacVM{Name: lumeSharedPrefix + strings.ToLower(rand.Text())}
 	if err := pool.write(vm); err != nil {
 		return vm, err
 	}
-	g, err := pool.cua.bootNamed(ctx, m, vm.Name, false)
+	var g *guest
+	var err error
+	if state == "" {
+		g, err = pool.cua.bootNamed(ctx, m, vm.Name, false)
+	} else {
+		g, err = pool.cua.forkActionState(ctx, m, state, vm.Name, pool.catalog, false)
+	}
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cuaCleanupTimeout)
 		defer cancel()

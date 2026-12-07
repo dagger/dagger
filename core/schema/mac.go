@@ -23,14 +23,20 @@ const macAPIViewVersion = "v1.0.0-beta.32"
 const macMachineInternalView = dagql.ExactView("internal-mac-machine")
 
 const (
-	macDestinationDoc   = "Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem."
-	macReadPathDoc      = "Path relative to the working directory, or an absolute guest path."
+	macDestinationDoc   = "Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem."
+	macReadPathDoc      = "Path relative to the working directory, or an absolute VM path."
 	macEnvNameDoc       = "Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore."
-	macNestedSessionDoc = "Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine."
+	macNestedSessionDoc = "Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine."
 )
 
 func (s macSchema) Install(srv *dagql.Server) {
 	view := AfterVersion(macAPIViewVersion)
+	execArgs := []dagql.Argument{
+		dagql.Arg("args").Doc("Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion."),
+		dagql.Arg("noCache").Doc("Run even if Dagger has a cached result for these inputs."),
+		dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
+		dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
+	}
 	srv.InstallObject(dagql.NewClass[*core.Mac](srv).View(macMachineInternalView))
 	srv.InstallObject(dagql.NewClass[*core.MacContainer](srv).View(view))
 	dagql.Fields[*core.Query]{
@@ -40,11 +46,11 @@ func (s macSchema) Install(srv *dagql.Server) {
 			NotReplayable("Requires a live Mac provisioning authority.").PassthroughTelemetry(),
 		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
-			Doc("Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.").
+			Doc("Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.").
 			Args(
-				dagql.Arg("arch").Doc("Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture."),
+				dagql.Arg("arch").Doc("Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture."),
 				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
-				dagql.Arg("xcodeVersion").Doc("Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional."),
+				dagql.Arg("xcodeVersion").Doc("Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{
@@ -59,14 +65,14 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("path").Doc(macDestinationDoc), dagql.Arg("file").Doc("File whose contents to copy.")),
 		dagql.Func("withWorkdir", s.workdir).
 			Doc("Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.").
-			Args(dagql.Arg("path").Doc("Absolute guest path or path relative to the current working directory. Missing workspace directories are created.")),
+			Args(dagql.Arg("path").Doc("Absolute VM path or path relative to the current working directory. Missing workspace directories are created.")),
 		dagql.Func("withEnvVariable", s.env).
 			Doc("Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.").
 			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("value").Doc("Literal value. Use withSecretVariable for credentials.")),
 		dagql.Func("withServiceBinding", s.withServiceBinding).
-			Doc("Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.").
+			Doc("Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.").
 			Args(
-				dagql.Arg("alias").Doc("Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target."),
+				dagql.Arg("alias").Doc("Hostname in the VM for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target."),
 				dagql.Arg("service").Doc("Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here."),
 			),
 		dagql.Func("withServiceEndpointVariable", s.withServiceEndpointVariable).
@@ -74,23 +80,18 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("name").Doc(macEnvNameDoc),
 				dagql.Arg("alias").Doc("Name of the service binding in this container, or its bound hostname."),
-				dagql.Arg("port").Doc("Exposed TCP port on the service. Read the allocated guest port from the variable at runtime."),
+				dagql.Arg("port").Doc("Exposed TCP port on the service. Read the allocated VM port from the variable at runtime."),
 				dagql.Arg("scheme").Doc("URL scheme, for example tcp or http. An empty scheme returns host:port."),
 			),
 		dagql.FuncWithDynamicInputs("withSecretVariable", s.secret, observePrivateMac[*core.MacContainer]).
-			Doc("Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.").
+			Doc("Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.").
 			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("secret").Doc("Secret whose value the command receives.")),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
-			Doc("Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.").
-			Args(
-				dagql.Arg("args").Doc("Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion."),
-				dagql.Arg("noCache").Doc("Run even if Dagger has a cached result for these inputs."),
-				dagql.Arg("timeoutSeconds").Doc("Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200."),
-				dagql.Arg("asRoot").Doc("Run as root inside the guest. Requires a provider that permits root. The discard flags still apply."),
-				dagql.Arg("discardMachineChanges").Doc("Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables."),
-				dagql.Arg("discardContainerChanges").Doc("Keep the input workspace files. Command output and the machine capture setting still apply."),
-				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
-			),
+			Doc("Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.").
+			Args(execArgs...),
+		dagql.FuncWithDynamicInputs("withSystemExec", s.systemExec, s.observeSystemExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
+			Doc("Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.").
+			Args(execArgs...),
 		dagql.NodeFuncWithDynamicInputs("sync", s.sync, observeMacOutputs).DoNotCache(syncDoNotCacheReason).
 			Doc("Evaluate pending commands and validate staged files. Return this container, or the first error."),
 		dagql.NodeFunc("terminal", s.terminal).
@@ -106,7 +107,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("path").Doc(macReadPathDoc)),
 		dagql.FuncWithDynamicInputs("file", s.file, observeMacOutputs).Doc("Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.").
 			Args(dagql.Arg("path").Doc(macReadPathDoc)),
-		dagql.FuncWithDynamicInputs("stdout", s.stdout, observeMacOutputs).Doc("Read standard output from the last withExec. Fails if no command has run."),
+		dagql.FuncWithDynamicInputs("stdout", s.stdout, observeMacOutputs).Doc("Read standard output from the last command. Fails if no command has run."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
 		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).PassthroughTelemetry(),
@@ -161,21 +162,30 @@ func observePrivateMac[T dagql.Typed, A any](ctx context.Context, _ dagql.Object
 }
 
 type macExecArgs struct {
-	Args                    []string
-	NoCache                 bool `default:"false"`
-	TimeoutSeconds          int  `default:"0"`
-	AsRoot                  bool `default:"false"`
-	DiscardMachineChanges   bool `default:"false"`
-	DiscardContainerChanges bool `default:"false"`
-	DisableDaggerInDagger   bool `default:"false"`
+	Args                  []string
+	NoCache               bool `default:"false"`
+	TimeoutSeconds        int  `default:"0"`
+	DisableDaggerInDagger bool `default:"false"`
 }
 
 func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
 	return core.MacContainerExec(ctx, c, core.MacContainerExecArgs(a))
 }
 
-func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, _ *dagql.CallRequest) error {
-	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a))
+func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, req *dagql.CallRequest) error {
+	// Earlier versions of withExec captured the VM filesystem by default.
+	if err := req.SetImplicitInput(ctx, "macContainerExecVersion", dagql.Int(2)); err != nil {
+		return err
+	}
+	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a), false)
+}
+
+func (macSchema) systemExec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
+	return core.MacContainerSystemExec(ctx, c, core.MacContainerExecArgs(a))
+}
+
+func (macSchema) observeSystemExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, _ *dagql.CallRequest) error {
+	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a), true)
 }
 
 func (macSchema) sync(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ struct{}) (dagql.ObjectResult[*core.MacContainer], error) {

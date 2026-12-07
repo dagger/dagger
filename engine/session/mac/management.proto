@@ -2,7 +2,7 @@ syntax = "proto3";
 package dagger.mac;
 option go_package = "github.com/dagger/dagger/engine/session/mac";
 
-// The client session owns this service. It manages machines on its selected host.
+// The client session owns this service. It manages VMs on its selected host.
 service Management {
   rpc Inventory(MachineInventoryRequest) returns (MachineInventoryResponse);
   rpc Capacity(MachineCapacityRequest) returns (MachineCapacity);

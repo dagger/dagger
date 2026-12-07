@@ -8,15 +8,15 @@ type NativeXcode {
 
   new(
     """
-    Exact Xcode version installed in the guest, for example 16.4.
+    Exact Xcode version installed in the VM, for example 16.4.
     """
     xcodeVersion: String!,
     """
-    Guest CPU architecture, for example arm64. Leave empty to accept any architecture.
+    VM CPU architecture, for example arm64. Leave empty to accept any architecture.
     """
     arch: String! = "",
     """
-    Guest macOS version. Leave empty to accept any version.
+    VM macOS version. Leave empty to accept any version.
     """
     macOSVersion: String! = "",
   ) {
@@ -100,7 +100,7 @@ Compile tests and return the products with the .xctestrun file.
       .withExec(testCommand(xctestrun, destination) + [
         "-enumerate-tests", "-test-enumeration-format", "json",
         "-test-enumeration-output-path", "tests.json",
-      ], discardMachineChanges: true, noCache: true)
+      ], noCache: true)
       .file("tests.json")
   }
 
@@ -161,7 +161,7 @@ Compile tests and return the products with the .xctestrun file.
       .withFile("run-tests.py", Dagger.currentModule.source.file("run-tests.py"))
       .withExec(
         ["/usr/bin/python3", "run-tests.py"] + testCommand(xctestrun, destination) + filters,
-        discardMachineChanges: true, noCache: true,
+        noCache: true,
       )
       .directory("report")
     NativeXcodeTestRun(report)
@@ -188,7 +188,7 @@ Compile tests and return the products with the .xctestrun file.
         "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
         "-destination", destination, "-derivedDataPath", ".native-mac-build",
         "CODE_SIGNING_ALLOWED=NO",
-      ], discardMachineChanges: true)
+      ])
       .directory(".native-mac-build/Build/Products")
   }
 

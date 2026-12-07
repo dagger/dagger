@@ -85,7 +85,7 @@ func acquireMacWhenAvailable(
 		retryable := retryableMacFailure(err)
 		if retryable == errCuaSSHSetupTimeout && !retriedSSHSetup {
 			retriedSSHSetup = true
-			trace.SpanFromContext(ctx).AddEvent("Retry Mac guest after SSH setup timeout")
+			trace.SpanFromContext(ctx).AddEvent("Retry Mac VM after SSH setup timeout")
 			continue
 		}
 		failure, ok := retryable.(*macCapacityError)
@@ -112,7 +112,7 @@ func waitForMacCapacity(
 	reclaim func(context.Context) bool,
 	occupied func(context.Context, *macCapacityError) bool,
 ) (_ *cuaMachines, rerr error) {
-	ctx, span := startSpan(ctx, "Wait for Mac guest capacity")
+	ctx, span := startSpan(ctx, "Wait for Mac VM capacity")
 	defer endSpan(span, &rerr)
 	// Reclaim only when capacity is needed. Poll between attempts so
 	// release by another client can unblock us without a local signal.

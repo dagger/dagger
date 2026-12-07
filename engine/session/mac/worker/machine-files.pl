@@ -124,7 +124,7 @@ sub restore {
         my $parent = dirname($path);
         my $real = abs_path($parent);
         # If the leased workload replaced a parent with a symlink, never
-        # follow it and overwrite a different guest path during cleanup.
+        # follow it and overwrite a different VM path during cleanup.
         die "rollback parent changed: $parent" if defined($real) && $real ne $parent;
         if (-e "$record/directory") {
             my $errors;
