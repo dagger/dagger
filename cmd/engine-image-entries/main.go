@@ -12,13 +12,15 @@
 // code imports, as dagger/go builds them, with the module downloads and the
 // tools those builds read, dagger/go's gobuild binary, and what a fresh
 // engine would otherwise fetch to build with them: dagger/go's checkout, the
-// golang image the builds run in and the image gobuild runs in.
+// golang image the builds compile in, as its tag resolves when the image is
+// made, and the image gobuild runs in.
 //
 // For those it loads the built-in Go SDK module from -builtin-go-sdk, and
 // dagger/go as that module's dependency go, and fails unless
 // -entrypoint-dagger-go, the dagger/go go-sdk's generated modules depend on,
 // names the same, so that every result is the one their builds look up; and
-// unless dagger/go builds in the Go SDK's image (distconsts.GoSDKGolangImage).
+// unless dagger/go's tools run in the Go SDK's image
+// (distconsts.GoSDKGolangImage).
 // It takes what codegen's archives of each Go module in -seed read from the
 // cache (archiveBuilds of its root package, its dependencies alone, without
 // tests), at -go-version with the Go SDK's build flags
@@ -158,7 +160,7 @@ func run(ctx context.Context, sdks []string, sdkDigests string, seeds, entrypoin
 		if err != nil {
 			return err
 		}
-		// The Go builds' golang image is the SDK's too: each result once.
+		// The Go builds' golang image is the SDK's while its tag resolves to that digest: each result once.
 		for _, id := range builds {
 			if !slices.Contains(results, id) {
 				results = append(results, id)
@@ -292,16 +294,18 @@ func goBuildResults(do func(string, map[string]any, any) error, seeds, entrypoin
 	}
 	var goImage struct {
 		Go struct {
-			Image string `json:"image"`
+			Image     string `json:"image"`
+			ToolImage string `json:"toolImage"`
 		} `json:"go"`
 	}
-	if err := do(`query($version: String!) { go(version: $version) { image(version: $version) } }`, map[string]any{"version": goVersion}, &goImage); err != nil {
+	if err := do(`query($version: String!) { go(version: $version) { image(version: $version) toolImage } }`, map[string]any{"version": goVersion}, &goImage); err != nil {
 		return nil, fmt.Errorf("the golang image: %w", err)
 	}
-	// The Go SDK's container starts from the image dagger/go builds in, so
-	// the two share it.
-	if goImage.Go.Image != distconsts.GoSDKGolangImage {
-		return nil, fmt.Errorf("dagger/go builds Go %s in %s, and the Go SDK's container starts from %s (distconsts.GoSDKGolangImage): move them together", goVersion, goImage.Go.Image, distconsts.GoSDKGolangImage)
+	// The Go SDK's container starts from the image dagger/go's tools run in,
+	// so the two share it. The builds compile in Go.image, a tag, which
+	// resolves here to the patch the image ships.
+	if goImage.Go.ToolImage != distconsts.GoSDKGolangImage {
+		return nil, fmt.Errorf("dagger/go's tools run in %s, and the Go SDK's container starts from %s (distconsts.GoSDKGolangImage): move them together", goImage.Go.ToolImage, distconsts.GoSDKGolangImage)
 	}
 	var golang struct {
 		Container struct {
