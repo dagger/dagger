@@ -108,8 +108,6 @@ type ArtifactURIOpts struct {
 }
 
 // IsCollectionItem reports whether the artifact runs under a collection member.
-// Inspect the receiver path, not address keys: a legacy whole-collection check
-// can retain selected keys without executing as an individual item.
 func (a *Artifact) IsCollectionItem() bool {
 	for node := a.Node; node != nil; node = node.Parent {
 		if node.CollectionDimension != nil && node.CollectionKey != nil {

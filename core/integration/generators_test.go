@@ -1749,6 +1749,37 @@ func (GeneratorsSuite) TestGeneratorArtifactEvaluation(ctx context.Context, t *t
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[{"value":{"changeset":{"isEmpty":false}}}]}}}}`, out)
 }
 
+func (GeneratorsSuite) TestCollectionAndItemGenerators(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  packages: Pkgs! { Pkgs(names: ["a", "b", "c"]) }
+}
+type Pkgs @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Pkg! @get { Pkg(name: name) }
+  generate: Changeset! @generate {
+    directory.withNewFile("batch-" + names.join("-") + ".txt", "x").changes(directory)
+  }
+}
+type Pkg {
+  pub name: String!
+  generate: Changeset! @generate {
+    directory.withNewFile("item-" + name + ".txt", "x").changes(directory)
+  }
+}`).WithNewFile("view/dagger-module.toml", `name = "view"
+engineVersion = "v1.0.0-beta.21"
+[runtime]
+source = "dang"
+`)
+	files, err := base.With(daggerExec("generate", "-y")).Directory(".").Entries(ctx)
+	require.NoError(t, err)
+	require.Subset(t, files, []string{"batch-a-b-c.txt", "item-a.txt", "item-b.txt", "item-c.txt"})
+
+	checks, err := base.Directory(".").AsWorkspace().Artifacts().FilterTypes([]string{"Check"}).AsChecks(ctx)
+	require.NoError(t, err)
+	require.Len(t, checks, 4)
+}
+
 func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *testctx.T) {
 	c, sink := connectWithTrace(ctx, t)
 	fixture := artifactViewWorkspace(t, c, `type View {

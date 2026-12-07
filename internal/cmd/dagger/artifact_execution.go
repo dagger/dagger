@@ -104,19 +104,13 @@ func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts 
 	var response struct {
 		Selection struct {
 			Items []artifactExecutionItem
-			Order []int
 		}
 	}
-	// Older engines lack the hidden fields: without __checkGroup they keep
-	// their existing reporting, and without __evaluationOrder items start in
-	// list order.
 	optional := map[string]string{
-		"Artifact.__checkGroup":       "checkGroup: __checkGroup ",
-		"Artifacts.__evaluationOrder": "order: __evaluationOrder",
+		"Artifact.__checkGroup": "checkGroup: __checkGroup ",
 	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		 items: __evaluationItems { id typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } ` + extraFields + ` }
-		 order: __evaluationOrder
+		 items { id typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } ` + extraFields + ` }
 		} } }`
 	for {
 		err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
@@ -135,7 +129,7 @@ func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts 
 		return nil, err
 	}
 	items := response.Selection.Items
-	ranks, err := startRanks(response.Selection.Order, len(items))
+	ranks, err := startRanks(nil, len(items))
 	if err != nil {
 		return nil, err
 	}

@@ -40,10 +40,6 @@ func (a *Artifact) MatrixName() string {
 			break
 		}
 		path = append(path, node.Name)
-		if node.LegacyBatchDimension != nil {
-			path = append(path, node.LegacyBatchDimension.ItemType)
-			break
-		}
 	}
 	slices.Reverse(path)
 	return strings.Join(path, ".")
@@ -129,11 +125,6 @@ var matrixInstallEscaper = strings.NewReplacer("%", "%25", ".", "%2E")
 func (a *Artifact) MatrixDimensionKeys() []*ArtifactDimensionKey {
 	keys := []*ArtifactDimensionKey{}
 	for node := a.Node; node != nil; node = node.Parent {
-		if d := node.LegacyBatchDimension; d != nil {
-			for _, key := range slices.Backward(node.LegacyBatchKeys) {
-				keys = append(keys, &ArtifactDimensionKey{Dimension: d.CollectionType, Key: node.filterKey(key, true)})
-			}
-		}
 		if d := node.CollectionDimension; d != nil && node.CollectionKey != nil {
 			keys = append(keys, &ArtifactDimensionKey{Dimension: d.CollectionType, Key: node.filterKey(*node.CollectionKey, true)})
 		}

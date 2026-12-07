@@ -778,7 +778,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 			}
 			templateNames := dimensionNames(names, template)
 			for _, node := range nodes {
-				item := template.Clone()
+				item := *template
 				item.Node = node
 				item.DimensionKeys = []*ArtifactDimensionKey{}
 				for n := node; n != nil; n = n.Parent {
@@ -789,7 +789,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 				slices.Reverse(item.DimensionKeys)
 				item.setStaticDimensions()
 				item.DimensionNames = templateNames
-				entries[i] = append(entries[i], item)
+				entries[i] = append(entries[i], item.Clone())
 			}
 			return nil
 		})

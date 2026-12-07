@@ -32,12 +32,10 @@ type ModTreeNode struct {
 	CollectionDimension *ArtifactDimension
 	// CollectionRoute is the field route that prefixes this collection's
 	// keys in flattened coordinates. CollectionKey remains the author's key.
-	CollectionRoute      []string
-	CollectionInstall    string
-	MatrixShape          artifactMatrixShape
-	CollectionKey        *string
-	LegacyBatchDimension *ArtifactDimension
-	LegacyBatchKeys      []string
+	CollectionRoute   []string
+	CollectionInstall string
+	MatrixShape       artifactMatrixShape
+	CollectionKey     *string
 }
 
 // Path is the names of the nodes from the root's children down to this one,
@@ -252,11 +250,6 @@ func (node *ModTreeNode) dagqlValue(ctx context.Context, dest any, leafArgs []da
 			parentArgs, leafArgs = leafArgs, nil
 		}
 		if err := node.Parent.dagqlValue(ctx, &parentObjValue, parentArgs); err != nil {
-			return err
-		}
-		var err error
-		parentObjValue, err = node.legacyBatchReceiver(ctx, parentObjValue)
-		if err != nil {
 			return err
 		}
 		fn, _ := parentObjType.FunctionByName(node.Name)
@@ -614,7 +607,6 @@ type persistedModTreeNode struct {
 	CollectionInstall      string              `json:"collectionInstall,omitempty"`
 	CollectionRoute        []string            `json:"collectionRoute,omitempty"`
 	CollectionKey          *string             `json:"collectionKey,omitempty"`
-	LegacyBatchDimension   *ArtifactDimension  `json:"legacyBatchDimension,omitempty"`
 	LegacyBatchKeys        []string            `json:"legacyBatchKeys,omitempty"`
 	RootValueResultID      uint64              `json:"rootValueResultID,omitempty"`
 	ID                     int                 `json:"id"`
@@ -663,18 +655,16 @@ func (enc *persistedModTreeEncoder) Add(node *ModTreeNode) (int, error) {
 	id := len(enc.tree.Nodes) + 1
 	enc.ids[node] = id
 	persisted := persistedModTreeNode{
-		CollectionDimension:  node.CollectionDimension,
-		CollectionRoute:      node.CollectionRoute,
-		CollectionInstall:    node.CollectionInstall,
-		MatrixShape:          node.MatrixShape,
-		LegacyBatchDimension: node.LegacyBatchDimension,
-		CollectionKey:        node.CollectionKey,
-		LegacyBatchKeys:      slices.Clone(node.LegacyBatchKeys),
-		ID:                   id,
-		ParentID:             parentID,
-		Name:                 node.Name,
-		Description:          node.Description,
-		Directives:           node.Directives,
+		CollectionDimension: node.CollectionDimension,
+		CollectionRoute:     node.CollectionRoute,
+		CollectionInstall:   node.CollectionInstall,
+		MatrixShape:         node.MatrixShape,
+		CollectionKey:       node.CollectionKey,
+		ID:                  id,
+		ParentID:            parentID,
+		Name:                node.Name,
+		Description:         node.Description,
+		Directives:          node.Directives,
 	}
 	if node.RootValue != nil {
 		persisted.RootValueResultID, err = encodePersistedObjectRef(enc.encCtx, node.RootValue, "artifact root value")
@@ -712,6 +702,9 @@ func decodePersistedModTree(ctx context.Context, dec *dagql.PersistDecodeContext
 	serverByModuleID := map[uint64]*dagql.Server{}
 
 	for _, persisted := range tree.Nodes {
+		if len(persisted.LegacyBatchKeys) > 0 {
+			return nil, fmt.Errorf("cannot restore a legacy batched artifact")
+		}
 		if persisted.ID == 0 {
 			return nil, fmt.Errorf("decode persisted mod tree: zero node ID")
 		}
@@ -720,16 +713,14 @@ func decodePersistedModTree(ctx context.Context, dec *dagql.PersistDecodeContext
 		}
 
 		node := &ModTreeNode{
-			CollectionDimension:  persisted.CollectionDimension,
-			CollectionRoute:      persisted.CollectionRoute,
-			CollectionInstall:    persisted.CollectionInstall,
-			MatrixShape:          persisted.MatrixShape,
-			LegacyBatchDimension: persisted.LegacyBatchDimension,
-			CollectionKey:        persisted.CollectionKey,
-			LegacyBatchKeys:      slices.Clone(persisted.LegacyBatchKeys),
-			Name:                 persisted.Name,
-			Description:          persisted.Description,
-			Directives:           persisted.Directives,
+			CollectionDimension: persisted.CollectionDimension,
+			CollectionRoute:     persisted.CollectionRoute,
+			CollectionInstall:   persisted.CollectionInstall,
+			MatrixShape:         persisted.MatrixShape,
+			CollectionKey:       persisted.CollectionKey,
+			Name:                persisted.Name,
+			Description:         persisted.Description,
+			Directives:          persisted.Directives,
 		}
 		if persisted.RootValueResultID != 0 {
 			value, err := loadPersistedResultByResultID(ctx, dec, persisted.RootValueResultID, "artifact root value")
