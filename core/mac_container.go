@@ -225,7 +225,7 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
 		CaptureMachine: system, AsRoot: system, NestedSession: !a.DisableDaggerInDagger,
 	}
-	spec.AllowSharedMachine = mode == macExecWorkspace && spec.canShareMacContainerMachine(c.Machine.Self())
+	spec.AllowSharedMachine = mode == macExecWorkspace && spec.canShareMacContainerMachine(c.Machine.Self(), c.SystemState.Self() != nil)
 	for _, binding := range c.Services {
 		// The spec keeps the caller aliases aligned with the service IDs. The
 		// loader derives the canonical name from each service, including when
@@ -323,9 +323,11 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	return &cp, nil
 }
 
-func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac) bool {
+func (spec MacWorkspaceSpec) canShareMacContainerMachine(machine *Mac, hasSystemState bool) bool {
+	// A lazy checkpoint can cover the VM recipe. Only the resolved lease can
+	// confirm that no changes remain to replay.
 	return !spec.CaptureMachine && !spec.AsRoot && len(spec.SecretNames) == 0 &&
-		!machine.HasSystemChanges() && !path.IsAbs(spec.Action.Workdir)
+		(hasSystemState || !machine.HasSystemChanges()) && !path.IsAbs(spec.Action.Workdir)
 }
 
 type macContainerActionArgs struct {
@@ -353,7 +355,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err != nil {
 		return res, err
 	}
-	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self()) {
+	if spec.AllowSharedMachine && !spec.canShareMacContainerMachine(machine.Self(), a.SystemState.Valid) {
 		return res, errors.New("invalid shared Mac container action")
 	}
 	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Parent: parent, Machine: machine, Spec: spec}
@@ -560,7 +562,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	if needsScope {
 		scope = state.environment.GetActionStateScope()
 	}
-	allowShared := lazy.Spec.AllowSharedMachine && len(lease.Replay) == 0 && (lease.State == "" || scope != "")
+	allowShared := lazy.Spec.AllowSharedMachine && len(lease.Replay) == 0 && (!needsScope || (lease.State != "" && scope != ""))
 	if lazy.mayPersistMacContainerAction() && state.environment.GetRevision() != "" && (!needsScope || scope != "") {
 		privateInput, err := lazy.macContainerInputsArePrivate(ctx, machine)
 		if err != nil {
