@@ -23,13 +23,25 @@ import (
 
 // clientPayload is the files the engine image ships for one language. The
 // image's entries ship them as a directory, and the engine finds it by its
-// content digest, which the image gives in the variable EnvName.
+// content digest, which the image gives in each of the variables EnvNames.
 type clientPayload struct {
 	// Name names the client payload: go, python or typescript.
-	Name    string
-	EnvName string
-	Dir     *dagger.Directory
+	Name string
+	// EnvNames are the image's variables that give the digest: the one the
+	// engine reads, then the one no engine reads yet.
+	EnvNames []string
+	Dir      *dagger.Directory
 }
+
+// The image's variables that give a client payload's digest, which no engine
+// reads yet: the engine reads the DAGGER_*_SDK_DIGEST ones. An engine can
+// read these only from an image that has them, so the image must have them
+// before the engine changes, and the others can go only after it.
+const (
+	goClientPayloadDigestEnvName         = "DAGGER_GO_CLIENT_PAYLOAD_DIGEST"
+	pythonClientPayloadDigestEnvName     = "DAGGER_PYTHON_CLIENT_PAYLOAD_DIGEST"
+	typescriptClientPayloadDigestEnvName = "DAGGER_TYPESCRIPT_CLIENT_PAYLOAD_DIGEST"
+)
 
 // clientPayloads are the client payloads, for the image of build's platform.
 func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, error) {
@@ -38,9 +50,21 @@ func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, erro
 		return nil, err
 	}
 	return []clientPayload{
-		{Name: "go", EnvName: distconsts.GoSDKDigestEnvName, Dir: goPayload},
-		{Name: "python", EnvName: distconsts.PythonSDKDigestEnvName, Dir: build.pythonClientPayload()},
-		{Name: "typescript", EnvName: distconsts.TypescriptSDKDigestEnvName, Dir: build.typescriptClientPayload()},
+		{
+			Name:     "go",
+			EnvNames: []string{distconsts.GoSDKDigestEnvName, goClientPayloadDigestEnvName},
+			Dir:      goPayload,
+		},
+		{
+			Name:     "python",
+			EnvNames: []string{distconsts.PythonSDKDigestEnvName, pythonClientPayloadDigestEnvName},
+			Dir:      build.pythonClientPayload(),
+		},
+		{
+			Name:     "typescript",
+			EnvNames: []string{distconsts.TypescriptSDKDigestEnvName, typescriptClientPayloadDigestEnvName},
+			Dir:      build.typescriptClientPayload(),
+		},
 	}, nil
 }
 

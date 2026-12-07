@@ -211,7 +211,9 @@ func (dev *EngineDev) Container(
 		return nil, err
 	}
 	for _, payload := range payloads {
-		ctr = ctr.WithEnvVariable(payload.EnvName, digests[payload.Name])
+		for _, name := range payload.EnvNames {
+			ctr = ctr.WithEnvVariable(name, digests[payload.Name])
+		}
 	}
 	return ctr, nil
 }
