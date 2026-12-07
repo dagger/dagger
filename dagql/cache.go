@@ -1368,7 +1368,9 @@ func (c *Cache) captureSessionResultInstallSpan(ctx context.Context, sessionID s
 	if shared == nil || shared.id == 0 {
 		return
 	}
-	spanCtx := trace.SpanContextFromContext(ctx)
+	// Dependency attachment can run under a profiling span. Link later
+	// evaluation to the API call that installed the result.
+	spanCtx := UserFacingSpanContext(ctx)
 	if !spanCtx.IsValid() {
 		return
 	}
