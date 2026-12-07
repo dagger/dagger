@@ -1,5 +1,5 @@
 """
-Build a resource bundle and check service access from a Mac guest.
+Build a resource bundle and check service access from a Mac VM.
 """
 type NativeMac {
   let arch: String! = ""
@@ -37,14 +37,14 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
     machine
       .withExec([
         "/bin/sh", "-ec", "/usr/bin/uname -sm; /usr/bin/sw_vers -productVersion; /usr/bin/uuidgen",
-      ], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
+      ], noCache: true)
       .stdout
   }
 
   """
   Check service access from a Mac command.
   Bind two HTTP services that both listen on TCP port 4242.
-  Return each allocated guest URL and verify which service answers.
+  Return each allocated VM URL and verify which service answers.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub serviceBindings: String! {
@@ -54,7 +54,7 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
       .withServiceEndpointVariable("FIRST_URL", "first", 4242, scheme: "http")
       .withServiceEndpointVariable("SECOND_URL", "second", 4242, scheme: "http")
       .withFile("check.sh", Dagger.currentModule.source.file("check-service-bindings.sh"))
-      .withExec(["/bin/sh", "check.sh"], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
+      .withExec(["/bin/sh", "check.sh"], noCache: true)
       .stdout
   }
 
@@ -74,10 +74,10 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
         "/bin/mkdir -p NativeInfo.bundle/Contents/Resources\n" +
           "/usr/bin/plutil -convert binary1 -o NativeInfo.bundle/Contents/Info.plist Info.plist\n" +
           "/bin/cp -R resources/. NativeInfo.bundle/Contents/Resources/",
-      ], discardMachineChanges: true)
+      ])
       .withExec([
         "/bin/sh", "-ec",
         "/usr/bin/plutil -lint NativeInfo.bundle/Contents/Info.plist > validation.txt",
-      ], discardMachineChanges: true)
+      ])
   }
 }

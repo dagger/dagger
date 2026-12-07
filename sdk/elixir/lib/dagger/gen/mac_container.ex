@@ -3,9 +3,11 @@ defmodule Dagger.MacContainer do
   @moduledoc """
   An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
 
-  Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
+  Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
 
-  A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
+  Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+
+  A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
   """
 
   use Dagger.Core.Base, kind: :object, name: "MacContainer"
@@ -73,7 +75,7 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Read standard output from the last withExec. Fails if no command has run.
+  Read standard output from the last command. Fails if no command has run.
   """
   @spec stdout(t()) :: {:ok, String.t()} | {:error, term()}
   def stdout(%__MODULE__{} = mac_container) do
@@ -150,14 +152,11 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+  Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
   """
   @spec with_exec(t(), [String.t()], [
           {:no_cache, boolean() | nil},
           {:timeout_seconds, integer() | nil},
-          {:as_root, boolean() | nil},
-          {:discard_machine_changes, boolean() | nil},
-          {:discard_container_changes, boolean() | nil},
           {:disable_dagger_in_dagger, boolean() | nil}
         ]) :: Dagger.MacContainer.t()
   def with_exec(%__MODULE__{} = mac_container, args, optional_args \\ []) do
@@ -167,9 +166,6 @@ defmodule Dagger.MacContainer do
       |> QB.put_arg("args", args)
       |> QB.maybe_put_arg("noCache", optional_args[:no_cache])
       |> QB.maybe_put_arg("timeoutSeconds", optional_args[:timeout_seconds])
-      |> QB.maybe_put_arg("asRoot", optional_args[:as_root])
-      |> QB.maybe_put_arg("discardMachineChanges", optional_args[:discard_machine_changes])
-      |> QB.maybe_put_arg("discardContainerChanges", optional_args[:discard_container_changes])
       |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
 
     %Dagger.MacContainer{
@@ -196,7 +192,7 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+  Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
   """
   @spec with_secret_variable(t(), String.t(), Dagger.Secret.t()) :: Dagger.MacContainer.t()
   def with_secret_variable(%__MODULE__{} = mac_container, name, secret) do
@@ -213,7 +209,7 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
+  Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
   """
   @spec with_service_binding(t(), String.t(), Dagger.Service.t()) :: Dagger.MacContainer.t()
   def with_service_binding(%__MODULE__{} = mac_container, alias, service) do
@@ -249,6 +245,29 @@ defmodule Dagger.MacContainer do
       |> QB.put_arg("alias", alias)
       |> QB.put_arg("port", port)
       |> QB.maybe_put_arg("scheme", optional_args[:scheme])
+
+    %Dagger.MacContainer{
+      query_builder: query_builder,
+      client: mac_container.client
+    }
+  end
+
+  @doc """
+  Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+  """
+  @spec with_system_exec(t(), [String.t()], [
+          {:no_cache, boolean() | nil},
+          {:timeout_seconds, integer() | nil},
+          {:disable_dagger_in_dagger, boolean() | nil}
+        ]) :: Dagger.MacContainer.t()
+  def with_system_exec(%__MODULE__{} = mac_container, args, optional_args \\ []) do
+    query_builder =
+      mac_container.query_builder
+      |> QB.select("withSystemExec")
+      |> QB.put_arg("args", args)
+      |> QB.maybe_put_arg("noCache", optional_args[:no_cache])
+      |> QB.maybe_put_arg("timeoutSeconds", optional_args[:timeout_seconds])
+      |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
 
     %Dagger.MacContainer{
       query_builder: query_builder,

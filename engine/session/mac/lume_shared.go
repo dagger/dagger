@@ -23,9 +23,10 @@ const lumeSharedStore = "mac-shared-v1"
 var sharedKeyPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
 type sharedMacPool struct {
-	dir string
-	key string
-	cua *cuaMachines
+	dir     string
+	key     string
+	cua     *cuaMachines
+	catalog snapshotCatalog
 }
 
 type sharedMacVM struct {
@@ -227,7 +228,7 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 
 func (pool sharedMacPool) boot(ctx context.Context, p *Provider, m machine, parent string) (sharedMacVM, error) {
 	if pool.cua != nil {
-		return pool.bootCua(ctx, m)
+		return pool.bootCua(ctx, m, parent)
 	}
 	vm := sharedMacVM{Name: lumeSharedPrefix + rand.Text()}
 	exists, err := vmExists(ctx, vm.Name)

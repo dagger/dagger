@@ -170,7 +170,7 @@ func traceSSHReset(ctx context.Context, output string) {
 		end := now.Add(time.Duration(stage.end-guestEnd) * time.Millisecond)
 		_, span := tracer.Start(ctx, stage.name, trace.WithTimestamp(start))
 		if stage.failed {
-			span.SetStatus(codes.Error, "guest check failed")
+			span.SetStatus(codes.Error, "VM check failed")
 		}
 		span.End(trace.WithTimestamp(end))
 	}

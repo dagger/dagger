@@ -74,7 +74,7 @@ func TestHostMachineCurrentClient(t *testing.T) {
 	query(ctxB, inventory, `{"host":{"machineInventory":{"machines":[{"host":"host-b","name":"guest","provider":"cua","state":"1","mode":"shared","activeOperations":0,"idleUntil":null,"traceIDs":[]}],"warnings":["sample warning"]}}}`)
 	query(ctxA, inventory, `{"host":{"machineInventory":{"machines":[{"host":"host-a","name":"guest","provider":"cua","state":"2","mode":"shared","activeOperations":0,"idleUntil":null,"traceIDs":[]}],"warnings":["sample warning"]}}}`)
 	_, err = dag.Query(ctxInert, inventory, nil)
-	require.ErrorContains(t, err, "machine management attachable is unavailable")
+	require.ErrorContains(t, err, "VM management attachable is unavailable")
 	query(ctxB, `{host {machineCapacity {host limit observedRunning waiting warnings}}}`, `{"host":{"machineCapacity":{"host":"host-b","limit":2,"observedRunning":null,"waiting":0,"warnings":[]}}}`)
 	query(ctxB, `{host {machine(name:"guest") {host state}}}`, `{"host":{"machine":{"host":"host-b","state":"2"}}}`)
 
@@ -112,7 +112,7 @@ func TestHostMachineCurrentClient(t *testing.T) {
 	}
 
 	_, err = dag.Query(ctxInert, `{host {stopMachine(name:"guest", force:true)}}`, nil)
-	require.ErrorContains(t, err, "machine management attachable is unavailable")
+	require.ErrorContains(t, err, "VM management attachable is unavailable")
 	query(ctxB, `{host {stopMachine(name:"guest", force:true)}}`, `{"host":{"stopMachine":null}}`)
 	select {
 	case request := <-b.stops:
@@ -136,7 +136,7 @@ func (s *machineManagementTestServer) SpecificClientAttachableConn(_ context.Con
 	if conn := s.connections[id]; opts.CurrentClientOnly && conn != nil {
 		return conn, true, nil
 	}
-	return nil, false, status.Error(codes.PermissionDenied, "machine management attachable is unavailable")
+	return nil, false, status.Error(codes.PermissionDenied, "VM management attachable is unavailable")
 }
 
 type machineManagementTestProvider struct {

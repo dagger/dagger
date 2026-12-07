@@ -98,7 +98,7 @@ defmodule Dagger.Host do
   end
 
   @doc """
-  Inspect a machine reservation on the current client's host.
+  Inspect a VM reservation on the current client's host.
   """
   @spec machine(t(), String.t()) :: Dagger.HostMachine.t()
   def machine(%__MODULE__{} = host, name) do
@@ -112,7 +112,7 @@ defmodule Dagger.Host do
   end
 
   @doc """
-  Read machine capacity from the current client's host.
+  Read VM capacity from the current client's host.
   """
   @spec machine_capacity(t()) :: Dagger.HostMachineCapacity.t()
   def machine_capacity(%__MODULE__{} = host) do
@@ -126,7 +126,7 @@ defmodule Dagger.Host do
   end
 
   @doc """
-  List machine reservations on the current client's host and report any inventory warnings.
+  List VM reservations on the current client's host and report any inventory warnings.
   """
   @spec machine_inventory(t()) :: Dagger.HostMachineInventory.t()
   def machine_inventory(%__MODULE__{} = host) do
@@ -157,7 +157,7 @@ defmodule Dagger.Host do
   end
 
   @doc """
-  Stop a machine reservation on the current client's host.
+  Stop a VM reservation on the current client's host.
   """
   @spec stop_machine(t(), String.t(), [{:force, boolean() | nil}]) :: :ok | {:error, term()}
   def stop_machine(%__MODULE__{} = host, name, optional_args \\ []) do

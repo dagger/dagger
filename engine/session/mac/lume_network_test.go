@@ -21,7 +21,7 @@ func TestLumeDetachedBootReportsCapacity(t *testing.T) {
 	require.NoError(t, os.WriteFile(logPath, []byte(log), 0600))
 	err := g.waitForLumeSSH(t.Context(), logPath)
 	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	require.ErrorContains(t, err, "limit for active virtual machines")
+	require.ErrorContains(t, err, "limit for active VMs")
 }
 
 func TestLumeBootLogWaitsThroughRecoverableErrors(t *testing.T) {

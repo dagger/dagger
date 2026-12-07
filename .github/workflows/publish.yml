@@ -271,7 +271,7 @@ jobs:
           bun-version: 1.3.0
 
       # The hosted Intel runner cannot supply private Apple silicon VMs. Run
-      # the same provisioning script that the MacContainer module runs in a guest.
+      # the same provisioning script that the MacContainer module runs in a VM.
       - name: Run SDK provisioning on the Intel Mac
         shell: bash
         working-directory: ${{ runner.temp }}

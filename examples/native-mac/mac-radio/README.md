@@ -2,7 +2,7 @@
 
 Turn a text bulletin into a radio broadcast. A Mac records it with `say`, encodes the recording with `afconvert`, and puts the offline player on a read-only disk image with `hdiutil`. The local Dang module is in [station/main.dang](station/main.dang).
 
-Use the CLI and engine from this branch. The module uses the first configured Mac that meets the requirements. See the [provider setup](../README.md#configure-a-provider). The guest needs only the built-in macOS tools.
+Use the CLI and engine from this branch. The module uses the first configured Mac VM that meets the requirements. See the [provider setup](../README.md#configure-a-provider). The VM needs only the built-in macOS tools.
 
 Run these commands from this workspace.
 
@@ -36,6 +36,6 @@ file out/dagger
 ./out/dagger version
 ```
 
-The module checks out a pinned commit from `dagger/dagger`. A Linux container fetches the Go modules for the Darwin build. Dagger downloads the official Go 1.27.4 archive for Apple silicon and checks its SHA-256 digest. The Mac unpacks Go into a temporary directory, compiles `./cmd/dagger`, and runs the new CLI. This works on a guest with no Go installation, Xcode, or internet connection.
+The module checks out a pinned commit from `dagger/dagger`. A Linux container fetches the Go modules for the Darwin build. Dagger downloads the official Go 1.27.4 archive for Apple silicon and checks its SHA-256 digest. The VM unpacks Go into a temporary directory, compiles `./cmd/dagger`, and runs the new CLI. This works on a VM with no Go installation, Xcode, or internet connection.
 
 Use `--commit=<full-git-sha>` to build another revision that supports Go 1.27.4. Allow time for the first build. Run the same command again to use the cached executable.

@@ -398,7 +398,7 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly, privat
 	if private && runtime.GOOS == "darwin" {
 		cli, err := nestedCLI()
 		if err != nil {
-			return nil, fmt.Errorf("resolve Mac guest CLI: %w", err)
+			return nil, fmt.Errorf("resolve Mac VM CLI: %w", err)
 		}
 		identity = append(identity, cli.digest)
 	}
@@ -757,11 +757,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	m, useShared := p.sharedMachine(ctx, r)
 	workspaceRoot := sharedContainerRequestRoot(ctx)
 	var workspaceBusy bool
-	if useShared && m.sharedContainer {
-		key := r.Environment + "\x00" + workspaceRoot
-		_, workspaceBusy = p.sharedRoots.LoadOrStore(key, struct{}{})
-		if !workspaceBusy {
-			defer p.sharedRoots.Delete(key)
+	if useShared && m.sharedContainer && r.State == "" {
+		unlock, _ := p.tryLockWorkspace(r.Environment, workspaceRoot)
+		workspaceBusy = unlock == nil
+		if unlock != nil {
+			defer unlock()
 		}
 	}
 	switch {
@@ -779,7 +779,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		case "lume":
 			g, ref, err = p.acquireSharedLume(ctx, r.Environment, r.State)
 		case "cua":
-			g, ref, err = p.acquireSharedCua(ctx, m, r.Environment)
+			var releaseRoot func()
+			g, ref, releaseRoot, err = p.acquireSharedCuaWorkspace(ctx, m, r.Environment, r.State, workspaceRoot)
+			if releaseRoot != nil {
+				defer releaseRoot()
+			}
 		}
 		if err != nil {
 			return err
@@ -920,7 +924,7 @@ func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine,
 	}
 	m, _, err := p.lookup(r.Environment, r.State)
 	if r.PrivateMachine {
-		if err != nil || m.Provider != "cua" || r.State != "" ||
+		if err != nil || m.Provider != "cua" || (r.State != "" && p.snapshotRecord(r.State).Environment != "") ||
 			sharedContainerRequestRoot(ctx) == "" ||
 			len(metadata.ValueFromIncomingContext(ctx, DebugWorkspaceHeader)) != 0 {
 			return machine{}, false

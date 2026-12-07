@@ -12,18 +12,18 @@ use Socket qw(SOCK_STREAM SHUT_WR);
 
 sub update_hosts {
     my ($path, $operation, $marker, $bindings) = @_;
-    sysopen(my $original, $path, O_RDONLY | O_NOFOLLOW) or die "open guest hosts file: $!\n";
+    sysopen(my $original, $path, O_RDONLY | O_NOFOLLOW) or die "open VM hosts file: $!\n";
     my @info = stat($original);
-    die "invalid guest hosts file\n" unless -f _ && $info[4] == $> && $info[3] == 1;
+    die "invalid VM hosts file\n" unless -f _ && $info[4] == $> && $info[3] == 1;
     my @lines = <$original>;
-    close($original) or die "close guest hosts file: $!\n";
+    close($original) or die "close VM hosts file: $!\n";
     if ($operation eq 'start') {
         my %aliases = map { $_ => 1 } map { @{$_->[0]} } @$bindings;
         for my $line (@lines) {
             my ($entry, $comment) = split /#/, $line, 2;
             my ($address, @names) = split ' ', $entry // '';
             next if ($address // '') eq '127.0.0.1' && ($comment // '') =~ /\A dagger-mac-service:[A-Z2-7]+(?::no-newline)?\s*\z/;
-            die "service alias already exists in the guest hosts file\n" if grep { $aliases{lc $_} } @names;
+            die "service alias already exists in the VM hosts file\n" if grep { $aliases{lc $_} } @names;
         }
         my $suffix = @lines && $lines[-1] !~ /\n\z/ ? ':no-newline' : '';
         for my $binding (@$bindings) {
@@ -52,18 +52,18 @@ sub update_hosts {
         @lines = @kept;
     }
     my ($next, $name) = tempfile('dagger-hosts-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
-    close($next) or die "close replacement guest hosts file: $!\n";
+    close($next) or die "close replacement VM hosts file: $!\n";
     # Keep the file's ACL and extended attributes when replacing its contents.
-    system('/bin/cp', '-p', $path, $name) == 0 or die "copy guest hosts file metadata\n";
-    open($next, '>', $name) or die "open replacement guest hosts file: $!\n";
+    system('/bin/cp', '-p', $path, $name) == 0 or die "copy VM hosts file metadata\n";
+    open($next, '>', $name) or die "open replacement VM hosts file: $!\n";
     for my $index (0 .. $#lines) {
-        print {$next} $lines[$index] or die "write guest hosts file: $!\n";
-        print {$next} "\n" or die "write guest hosts file: $!\n" if $index < $#lines && $lines[$index] !~ /\n\z/;
+        print {$next} $lines[$index] or die "write VM hosts file: $!\n";
+        print {$next} "\n" or die "write VM hosts file: $!\n" if $index < $#lines && $lines[$index] !~ /\n\z/;
     }
-    close($next) or die "close updated guest hosts file: $!\n";
+    close($next) or die "close updated VM hosts file: $!\n";
     # Keep the current times so a command's own edits keep their timestamp.
-    system('/usr/bin/touch', '-r', $path, $name) == 0 or die "preserve guest hosts file times\n";
-    rename($name, $path) or die "replace guest hosts file: $!\n";
+    system('/usr/bin/touch', '-r', $path, $name) == 0 or die "preserve VM hosts file times\n";
+    rename($name, $path) or die "replace VM hosts file: $!\n";
 }
 
 sub listen_on_available_port {
@@ -71,20 +71,20 @@ sub listen_on_available_port {
     my @rejected;
     while (1) {
         my $socket = IO::Socket::INET->new(LocalAddr => $address, LocalPort => 0, Proto => 'tcp')
-            or die "bind a guest service socket on $address: $!\n";
+            or die "bind a VM service socket on $address: $!\n";
         my $port = $socket->sockport();
         if ($excluded->{$port}) {
             # Hold the bind without listening so the kernel cannot offer it again.
             push @rejected, $socket;
             next;
         }
-        $socket->listen(32) or die "listen on guest service port $port: $!\n";
+        $socket->listen(32) or die "listen on VM service port $port: $!\n";
         $excluded->{$port} = 1;
         return $socket;
     }
 }
 
-# Allow these functions to be tested without a guest or root access.
+# Allow these functions to be tested without a VM or root access.
 return 1 if caller;
 
 my ($operation, $dir, @arguments) = @ARGV;
@@ -142,7 +142,7 @@ if (@bindings) {
         update_lease_hosts();
 
         my ($uid, $gid) = @ENV{qw(SUDO_UID SUDO_GID)};
-        die "the Mac service relay requires a non-root guest account\n"
+        die "the Mac service relay requires a non-root VM account\n"
             unless defined($uid) && $uid =~ /\A[1-9][0-9]*\z/ && defined($gid) && $gid =~ /\A[1-9][0-9]*\z/;
         # Do not accept a connection until this process drops root.
         $) = "$gid $gid";
@@ -152,7 +152,7 @@ if (@bindings) {
 my $nested_port = $nested ? listen_on_loopback('127.0.0.1') : 0;
 umask 0077;
 my $bridge = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $socket, Listen => 32)
-    or die "open guest service bridge: $!\n";
+    or die "open VM service bridge: $!\n";
 my $readable = IO::Select->new(\*STDIN, $bridge, @listeners);
 my $writable = IO::Select->new();
 my (%pending, %handshakes, %active);
@@ -225,7 +225,7 @@ while (1) {
         next unless defined($fd);
         if ($fd == fileno(STDIN)) {
             if (!sysread(STDIN, my $unused, 1)) {
-                unlink($socket) or die "remove guest service socket: $!\n";
+                unlink($socket) or die "remove VM service socket: $!\n";
                 exit 0;
             }
         } elsif ($fd == fileno($bridge)) {

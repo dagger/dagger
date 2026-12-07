@@ -1,12 +1,12 @@
 """
-Test SDK provisioning on a prepared Mac.
+Test SDK provisioning in a prepared Mac VM.
 """
 type MacSdkProvision {
   """
   Download the selected CLI, check its checksum, and test engine access from Go, Python, Node, and Bun.
-  The Mac must have Go, uv, Node, Yarn, and Bun. Use toolPath to add directories on the Mac to PATH.
-  A docker-image:// runner uses a Docker daemon that the Mac can reach. Set dockerHost to select that daemon.
-  A tcp:// runner uses a running Dagger engine that the Mac can reach.
+  The VM must have Go, uv, Node, Yarn, and Bun. Use toolPath to add VM directories to PATH.
+  A docker-image:// runner uses a Docker daemon that the VM can reach. Set dockerHost to select that daemon.
+  A tcp:// runner uses a running Dagger engine that the VM can reach.
   Return a success message. Fail the call if a suite fails.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
@@ -39,7 +39,7 @@ type MacSdkProvision {
       .withFile("run.sh", Dagger.currentModule.source.file("run.sh"))
       .withExec([
         "/bin/bash", "run.sh", cliURL, checksumsURL, runnerHost, toolPath, dockerHost,
-      ], discardMachineChanges: true, discardContainerChanges: true, noCache: true, timeoutSeconds: 3600)
+      ], noCache: true, timeoutSeconds: 3600)
       .stdout
   }
 }

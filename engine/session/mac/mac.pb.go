@@ -602,8 +602,8 @@ type LeaseRequest struct {
 	Exclusive   bool              `protobuf:"varint,4,opt,name=exclusive,proto3" json:"exclusive,omitempty"`
 	Secrets     map[string]string `protobuf:"bytes,5,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
 	Affinity    string            `protobuf:"bytes,6,opt,name=affinity,proto3" json:"affinity,omitempty"`
-	// The initial request reserves a private guest. A second request with only
-	// this field set commits the machine state after outputs are validated.
+	// The initial request reserves a private VM. A second request with only
+	// this field set commits VM state after the provider validates the outputs.
 	CaptureMachine bool `protobuf:"varint,7,opt,name=capture_machine,json=captureMachine,proto3" json:"capture_machine,omitempty"`
 	Root           bool `protobuf:"varint,8,opt,name=root,proto3" json:"root,omitempty"`
 	PrivateMachine bool `protobuf:"varint,9,opt,name=private_machine,json=privateMachine,proto3" json:"private_machine,omitempty"`
@@ -612,7 +612,7 @@ type LeaseRequest struct {
 	// Runtime-only credential for an Engine session reachable through the lease.
 	NestedSessionToken    string `protobuf:"bytes,11,opt,name=nested_session_token,json=nestedSessionToken,proto3" json:"nested_session_token,omitempty"`
 	NestedSessionClientId string `protobuf:"bytes,12,opt,name=nested_session_client_id,json=nestedSessionClientId,proto3" json:"nested_session_client_id,omitempty"`
-	// Backend destinations for which the provider allocates guest listeners.
+	// Backend destinations for which the provider allocates listeners in the VM.
 	ServiceEndpoints []*ServiceBinding `protobuf:"bytes,13,rep,name=service_endpoints,json=serviceEndpoints,proto3" json:"service_endpoints,omitempty"`
 }
 
@@ -745,9 +745,9 @@ type ServiceBinding struct {
 	Alias string `protobuf:"bytes,1,opt,name=alias,proto3" json:"alias,omitempty"`
 	// Backend TCP ports. ServiceConnection reports a port from this list.
 	Ports []uint32 `protobuf:"varint,2,rep,packed,name=ports,proto3" json:"ports,omitempty"`
-	// All guest names for one endpoint. Older clients omit this field.
+	// All names in the VM for one endpoint. Older clients omit this field.
 	Names []string `protobuf:"bytes,3,rep,name=names,proto3" json:"names,omitempty"`
-	// Guest TCP listener ports, in the same order as the backend ports.
+	// TCP listener ports in the VM, in the same order as the backend ports.
 	FrontendPorts []uint32 `protobuf:"varint,4,rep,packed,name=frontend_ports,json=frontendPorts,proto3" json:"frontend_ports,omitempty"`
 }
 
@@ -918,7 +918,7 @@ type LeaseResponse struct {
 	SecretFile        string `protobuf:"bytes,2,opt,name=secret_file,json=secretFile,proto3" json:"secret_file,omitempty"`
 	State             *State `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
 	NestedSessionPort uint32 `protobuf:"varint,4,opt,name=nested_session_port,json=nestedSessionPort,proto3" json:"nested_session_port,omitempty"`
-	// The requested service endpoints with their allocated guest listener ports.
+	// The requested service endpoints with their allocated listener ports in the VM.
 	ServiceEndpoints []*ServiceBinding `protobuf:"bytes,5,rep,name=service_endpoints,json=serviceEndpoints,proto3" json:"service_endpoints,omitempty"`
 }
 
@@ -2173,13 +2173,13 @@ const _ = grpc.SupportPackageIsVersion4
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://godoc.org/google.golang.org/grpc#ClientConn.NewStream.
 type MachinesClient interface {
 	Resolve(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error)
-	// ResolveCache identifies a stable base without contacting or starting a guest.
+	// ResolveCache identifies a stable base without contacting or starting a VM.
 	ResolveCache(ctx context.Context, in *Requirements, opts ...grpc.CallOption) (*Environment, error)
 	// PinActionState verifies access and keeps an action checkpoint for this session.
 	PinActionState(ctx context.Context, in *ActionStatePinRequest, opts ...grpc.CallOption) (*ActionStatePinResponse, error)
 	Prepare(ctx context.Context, in *Preparation, opts ...grpc.CallOption) (*State, error)
 	StageFile(ctx context.Context, opts ...grpc.CallOption) (Machines_StageFileClient, error)
-	// The stream owns one operation. An affinity holds its guest across operations.
+	// The stream owns one operation. An affinity retains its VM across operations.
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(ctx context.Context, opts ...grpc.CallOption) (Machines_LeaseClient, error)
 	Connect(ctx context.Context, opts ...grpc.CallOption) (Machines_ConnectClient, error)
@@ -2428,13 +2428,13 @@ func (x *machinesDesktopClient) Recv() (*DesktopResponse, error) {
 // MachinesServer is the server API for Machines service.
 type MachinesServer interface {
 	Resolve(context.Context, *Requirements) (*Environment, error)
-	// ResolveCache identifies a stable base without contacting or starting a guest.
+	// ResolveCache identifies a stable base without contacting or starting a VM.
 	ResolveCache(context.Context, *Requirements) (*Environment, error)
 	// PinActionState verifies access and keeps an action checkpoint for this session.
 	PinActionState(context.Context, *ActionStatePinRequest) (*ActionStatePinResponse, error)
 	Prepare(context.Context, *Preparation) (*State, error)
 	StageFile(Machines_StageFileServer) error
-	// The stream owns one operation. An affinity holds its guest across operations.
+	// The stream owns one operation. An affinity retains its VM across operations.
 	// Closing the send side ends the operation. The final status reports cleanup.
 	Lease(Machines_LeaseServer) error
 	Connect(Machines_ConnectServer) error

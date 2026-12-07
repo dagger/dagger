@@ -39,7 +39,7 @@ func TestLiveSharedMacContainer(t *testing.T) {
 
 	root := core.NewQuery(client).Mac(core.MacOpts{MacOSVersion: "15.3.1"})
 	port, token := strconv.Itoa(30000+rand.IntN(10000)), cryptorand.Text()
-	opts := core.MacContainerWithExecOpts{DiscardMachineChanges: true, NoCache: true, TimeoutSeconds: 90}
+	opts := core.MacContainerWithExecOpts{NoCache: true, TimeoutSeconds: 90}
 	roles := []string{"listen", "connect"}
 	ids := make([]core.ID, len(roles))
 	for i, role := range roles {
@@ -64,7 +64,7 @@ func TestLiveSharedMacContainer(t *testing.T) {
 						stdout
 						withExec(
 							args: ["/bin/sh", "-c", "cat \"$(cat artifact-path)\""]
-							discardMachineChanges: true
+
 							noCache: true
 							timeoutSeconds: 90
 						) { stdout }
@@ -80,9 +80,9 @@ func TestLiveSharedMacContainer(t *testing.T) {
 	connector := strings.Fields(calls[1].Node.Stdout)
 	require.Len(t, listener, 3)
 	require.Len(t, connector, 3)
-	require.Equal(t, listener[0], connector[0], "guest hostname")
-	require.NotEqual(t, listener[1], connector[1], "guest user IDs")
-	require.NotEqual(t, listener[2], connector[2], "guest workspace paths")
+	require.Equal(t, listener[0], connector[0], "VM hostname")
+	require.NotEqual(t, listener[1], connector[1], "VM user IDs")
+	require.NotEqual(t, listener[2], connector[2], "VM workspace paths")
 	for i, role := range roles {
 		require.Equal(t, role, calls[i].Node.WithExec.Stdout)
 	}
@@ -99,7 +99,7 @@ local $SIG{ALRM} = sub { die "Timed out waiting for the peer Mac command\n"; };
 alarm 75;
 if ($role eq "listen") {
     my $listener = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $port, Listen => 1)
-        or die "Open guest loopback listener: $!\n";
+        or die "Open VM loopback listener: $!\n";
     my $peer = $listener->accept() or die "Accept peer Mac command: $!\n";
     my $received = <$peer>;
     defined($received) && $received eq "$token\n" or die "Incorrect peer token\n";

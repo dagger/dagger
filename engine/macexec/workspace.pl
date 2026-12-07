@@ -7,7 +7,7 @@ use File::Path qw(remove_tree);
 use POSIX qw(WNOHANG _exit setpgid);
 use Time::HiRes qw(sleep time);
 
-# Reserve each input name on the actual guest filesystem. Exclusive creation
+# Reserve each input name on the actual VM filesystem. Exclusive creation
 # detects aliases from its case and Unicode rules before tar could overwrite
 # a file or merge two directories. Hard links also reserve independent names.
 sub reserve_input_paths {
@@ -26,7 +26,7 @@ sub reserve_input_paths {
                 next;
             }
         }
-        die "Mac input path collision at '$name' on the guest filesystem\n" if $! == EEXIST;
+        die "Mac input path collision at '$name' on the VM filesystem\n" if $! == EEXIST;
         die "Create Mac input path '$name': $!\n";
     }
     close $manifest or die "Close Mac input paths: $!\n";
@@ -147,7 +147,7 @@ sub remove_container_workspace {
     chdir $control or die "Open Mac action control directory: $!\n";
     remove_tree($container_root, {error => \my $errors});
     die "Remove Mac container workspace\n" if @$errors || lstat($container_root);
-    # A sibling of the workspace is part of the guest's filesystem.
+    # A sibling of the workspace is part of the VM's filesystem.
     rmdir $container_dir or $! == ENOTEMPTY || $! == EEXIST || $! == ENOENT
         or die "Remove empty Mac container parent: $!\n";
 }

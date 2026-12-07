@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A snapshot of machine reservations on the current client's host.
+ * A snapshot of VM reservations on the current client's host.
  */
 class HostMachineInventory extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -23,7 +23,7 @@ class HostMachineInventory extends Client\AbstractObject implements Client\IdAbl
     }
 
     /**
-     * Machine reservations in this snapshot.
+     * VM reservations in this snapshot.
      */
     public function machines(): array
     {

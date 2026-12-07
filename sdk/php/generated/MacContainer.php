@@ -11,9 +11,11 @@ namespace Dagger;
 /**
  * An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
  *
- * Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
+ * Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
  *
- * A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
+ * Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+ *
+ * A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
  */
 class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -70,7 +72,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
+     * Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
      */
     public function withServiceBinding(string $alias, Service $service): MacContainer
     {
@@ -100,7 +102,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+     * Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
      */
     public function withSecretVariable(string $name, Secret $secret): MacContainer
     {
@@ -111,15 +113,12 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+     * Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
      */
     public function withExec(
         array $args,
         ?bool $noCache = false,
         ?int $timeoutSeconds = 0,
-        ?bool $asRoot = false,
-        ?bool $discardMachineChanges = false,
-        ?bool $discardContainerChanges = false,
         ?bool $disableDaggerInDagger = false,
     ): MacContainer {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
@@ -130,14 +129,28 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
         if (null !== $timeoutSeconds) {
         $innerQueryBuilder->setArgument('timeoutSeconds', $timeoutSeconds);
         }
-        if (null !== $asRoot) {
-        $innerQueryBuilder->setArgument('asRoot', $asRoot);
+        if (null !== $disableDaggerInDagger) {
+        $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
         }
-        if (null !== $discardMachineChanges) {
-        $innerQueryBuilder->setArgument('discardMachineChanges', $discardMachineChanges);
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+     */
+    public function withSystemExec(
+        array $args,
+        ?bool $noCache = false,
+        ?int $timeoutSeconds = 0,
+        ?bool $disableDaggerInDagger = false,
+    ): MacContainer {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withSystemExec');
+        $innerQueryBuilder->setArgument('args', $args);
+        if (null !== $noCache) {
+        $innerQueryBuilder->setArgument('noCache', $noCache);
         }
-        if (null !== $discardContainerChanges) {
-        $innerQueryBuilder->setArgument('discardContainerChanges', $discardContainerChanges);
+        if (null !== $timeoutSeconds) {
+        $innerQueryBuilder->setArgument('timeoutSeconds', $timeoutSeconds);
         }
         if (null !== $disableDaggerInDagger) {
         $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
@@ -199,7 +212,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Read standard output from the last withExec. Fails if no command has run.
+     * Read standard output from the last command. Fails if no command has run.
      */
     public function stdout(): string
     {

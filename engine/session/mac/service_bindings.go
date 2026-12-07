@@ -60,7 +60,7 @@ func validateServiceBindings(lease *LeaseRequest) error {
 		return nil
 	}
 	if !lease.PrivateMachine || lease.Affinity != "" {
-		return status.Error(codes.InvalidArgument, "Mac service bindings require a private machine lease")
+		return status.Error(codes.InvalidArgument, "Mac service bindings require a private VM lease")
 	}
 	if len(lease.ServiceEndpoints) > maxServiceBindings {
 		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d endpoints", maxServiceBindings)
@@ -125,11 +125,11 @@ func ValidateServiceEndpoints(requested, allocated []*ServiceBinding, nestedPort
 		want := requested[i]
 		if binding.GetAlias() != want.GetAlias() || !slices.Equal(binding.GetNames(), want.GetNames()) ||
 			!slices.Equal(binding.GetPorts(), want.GetPorts()) || len(binding.GetFrontendPorts()) != len(want.GetPorts()) {
-			return fmt.Errorf("the Mac provider did not allocate all guest ports for service %q", want.GetAlias())
+			return fmt.Errorf("the Mac provider did not allocate all VM ports for service %q", want.GetAlias())
 		}
 		for _, port := range binding.GetFrontendPorts() {
 			if port == 0 || port > 65535 || used[port] {
-				return fmt.Errorf("the Mac provider allocated an invalid or conflicting guest port %d for service %q", port, want.GetAlias())
+				return fmt.Errorf("the Mac provider allocated an invalid or conflicting VM port %d for service %q", port, want.GetAlias())
 			}
 			used[port] = true
 		}

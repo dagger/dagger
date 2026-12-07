@@ -114,7 +114,7 @@ func (srv *Server) macProvisioningClient(ctx context.Context, method string) (ma
 		return nil, status.Error(codes.Unavailable, "the parent Mac provisioning attachable is unavailable")
 	}
 	if !caller.Supports(method) {
-		return nil, errors.New("this Dagger client does not supply Mac machines")
+		return nil, errors.New("this Dagger client does not supply Mac VMs")
 	}
 	conn := caller.Conn()
 	if conn == nil {

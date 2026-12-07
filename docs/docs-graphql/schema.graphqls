@@ -4897,41 +4897,41 @@ type Host implements Node {
   ): Container!
 
   """
-  List machine reservations on the current client's host and report any inventory warnings.
+  List VM reservations on the current client's host and report any inventory warnings.
   """
   machineInventory: HostMachineInventory! @reevaluate
 
-  """Inspect a machine reservation on the current client's host."""
+  """Inspect a VM reservation on the current client's host."""
   machine(
-    """Exact name as reported by the machine inventory."""
+    """Exact name as reported by the VM inventory."""
     name: String!
   ): HostMachine! @reevaluate
 
-  """Read machine capacity from the current client's host."""
+  """Read VM capacity from the current client's host."""
   machineCapacity: HostMachineCapacity! @reevaluate
 
-  """Stop a machine reservation on the current client's host."""
+  """Stop a VM reservation on the current client's host."""
   stopMachine(
-    """Exact name as reported by the machine inventory."""
+    """Exact name as reported by the VM inventory."""
     name: String!
 
-    """Permit stopping a machine with active operations."""
+    """Permit stopping a VM with active operations."""
     force: Boolean = false
   ): Void @reevaluate
 }
 
-"""A machine reservation on the current client's host."""
+"""A VM reservation on the current client's host."""
 type HostMachine implements Node {
   """A unique identifier for this HostMachine."""
   id: ID!
 
-  """Host that supplies this machine."""
+  """Host that supplies this VM."""
   host: String!
 
-  """Machine provider."""
+  """VM provider."""
   provider: String!
 
-  """Machine name on the provider."""
+  """VM name on the provider."""
   name: String!
 
   """Reservation mode."""
@@ -4950,20 +4950,18 @@ type HostMachine implements Node {
   traceIDs: [String!]!
 }
 
-"""A snapshot of machine capacity on the current client's host."""
+"""A snapshot of VM capacity on the current client's host."""
 type HostMachineCapacity implements Node {
   """A unique identifier for this HostMachineCapacity."""
   id: ID!
 
-  """Host that supplies these machines."""
+  """Host that supplies these VMs."""
   host: String!
 
-  """Configured limit on running machines, if known."""
+  """Configured limit on running VMs, if known."""
   limit: Int
 
-  """
-  Observed number of running machines, if known. More machines can be running.
-  """
+  """Observed number of running VMs, if known. More VMs can be running."""
   observedRunning: Int
 
   """Number of requests waiting for capacity, if known."""
@@ -4973,12 +4971,12 @@ type HostMachineCapacity implements Node {
   warnings: [String!]!
 }
 
-"""A snapshot of machine reservations on the current client's host."""
+"""A snapshot of VM reservations on the current client's host."""
 type HostMachineInventory implements Node {
   """A unique identifier for this HostMachineInventory."""
   id: ID!
 
-  """Machine reservations in this snapshot."""
+  """VM reservations in this snapshot."""
   machines: [HostMachine!]!
 
   """Problems that limited this snapshot."""
@@ -5902,14 +5900,13 @@ type ListTypeDef implements Node {
 An immutable workspace for trusted native macOS builds. Changes return a new
 MacContainer. The workspace tracks inputs and outputs.
 
-Eligible unprivileged builds can share a virtual machine when they discard
-machine changes. On a shared machine, each command can write only in its
-workspace and its own temporary directory. Use TMPDIR for temporary files. On a
-private machine, commands can access other guest files with their macOS user's
-permissions.
+Use withExec for unprivileged commands that keep workspace changes. Eligible
+commands can share a VM. In a shared VM, each command can write only in its
+workspace and in its own temporary directory. Use TMPDIR for temporary files.
 
-A service binding gives a command a guest-local endpoint. Any process in the
-guest that knows the address and port can connect.
+Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+
+A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
 """
 type MacContainer implements Node {
   """A unique identifier for this MacContainer."""
@@ -5920,8 +5917,8 @@ type MacContainer implements Node {
   """
   withDirectory(
     """
-    Destination relative to the working directory, or an absolute guest path.
-    Paths outside the workspace change the guest filesystem.
+    Destination relative to the working directory, or an absolute VM path. Paths
+    outside the workspace change the VM filesystem.
     """
     path: String!
 
@@ -5934,8 +5931,8 @@ type MacContainer implements Node {
   """
   withFile(
     """
-    Destination relative to the working directory, or an absolute guest path.
-    Paths outside the workspace change the guest filesystem.
+    Destination relative to the working directory, or an absolute VM path. Paths
+    outside the workspace change the VM filesystem.
     """
     path: String!
 
@@ -5948,7 +5945,7 @@ type MacContainer implements Node {
   """
   withWorkdir(
     """
-    Absolute guest path or path relative to the current working directory. Missing workspace directories are created.
+    Absolute VM path or path relative to the current working directory. Missing workspace directories are created.
     """
     path: String!
   ): MacContainer!
@@ -5967,14 +5964,14 @@ type MacContainer implements Node {
   ): MacContainer!
 
   """
-  Bind a service for later withExec calls. Use withServiceEndpointVariable to
-  give a command its guest address and allocated TCP port. Service bindings
-  bypass command result caching.
+  Bind a service for later commands. Use withServiceEndpointVariable to give a
+  command its VM address and allocated TCP port. Service bindings bypass command
+  result caching.
   """
   withServiceBinding(
     """
-    Guest hostname for the service. An empty alias uses the service hostname.
-    Binding the same alias again replaces its target.
+    Hostname in the VM for the service. An empty alias uses the service
+    hostname. Binding the same alias again replaces its target.
     """
     alias: String!
 
@@ -5999,7 +5996,7 @@ type MacContainer implements Node {
     alias: String!
 
     """
-    Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+    Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
     """
     port: Int!
 
@@ -6010,8 +6007,7 @@ type MacContainer implements Node {
   ): MacContainer!
 
   """
-  Pass a secret to later commands as an environment variable. Set
-  discardMachineChanges on those commands. A terminal omits secret variables.
+  Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
   """
   withSecretVariable(
     """
@@ -6024,9 +6020,9 @@ type MacContainer implements Node {
   ): MacContainer!
 
   """
-  Run a command in the working directory. By default the result keeps both
-  workspace files and guest filesystem changes. Use stdout, file, directory, or
-  sync to evaluate it.
+  Run a command as the unprivileged VM user in the working directory. Keep
+  changes to the workspace and discard other VM changes. Eligible commands can
+  share a VM. Use TMPDIR for temporary files.
   """
   withExec(
     """
@@ -6043,25 +6039,32 @@ type MacContainer implements Node {
     timeoutSeconds: Int = 0
 
     """
-    Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     """
-    asRoot: Boolean = false
+    disableDaggerInDagger: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  """
+  Run a command as root inside a private VM in the working directory. Keep
+  workspace and VM filesystem changes. Requires a provider that permits root and
+  VM state capture. Secret variables are not supported.
+  """
+  withSystemExec(
+    """
+    Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+    """
+    args: [String!]!
+
+    """Run even if Dagger has a cached result for these inputs."""
+    noCache: Boolean = false
 
     """
-    Keep the input guest filesystem state outside the workspace. Eligible
-    unprivileged commands can share a virtual machine. On a shared machine, the
-    command can write only in the workspace and its own temporary directory. Use
-    TMPDIR for temporary files. Required with secret variables.
+    Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
     """
-    discardMachineChanges: Boolean = false
+    timeoutSeconds: Int = 0
 
     """
-    Keep the input workspace files. Command output and the machine capture setting still apply.
-    """
-    discardContainerChanges: Boolean = false
-
-    """
-    Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     """
     disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate(when: ["noCache"])
@@ -6083,7 +6086,7 @@ type MacContainer implements Node {
     cmd: [String!] = []
 
     """
-    Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     """
     disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate
@@ -6099,7 +6102,7 @@ type MacContainer implements Node {
   Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
   """
   directory(
-    """Path relative to the working directory, or an absolute guest path."""
+    """Path relative to the working directory, or an absolute VM path."""
     path: String!
   ): Directory!
 
@@ -6107,12 +6110,12 @@ type MacContainer implements Node {
   Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
   """
   file(
-    """Path relative to the working directory, or an absolute guest path."""
+    """Path relative to the working directory, or an absolute VM path."""
     path: String!
   ): File!
 
   """
-  Read standard output from the last withExec. Fails if no command has run.
+  Read standard output from the last command. Fails if no command has run.
   """
   stdout: String!
 }
@@ -6867,11 +6870,11 @@ type Query implements Node {
   changeset: Changeset!
 
   """
-  Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+  Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
   """
   mac(
     """
-    Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+    Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
     """
     arch: String = ""
 
@@ -6883,7 +6886,7 @@ type Query implements Node {
     macOSVersion: String = ""
 
     """
-    Required Xcode version. Configure a guest with this version installed. The
+    Required Xcode version. Configure a VM with this version installed. The
     built-in image does not supply Xcode. Leave empty if Xcode is optional.
     """
     xcodeVersion: String = ""

@@ -31,7 +31,7 @@ dagger [options] [subcommand | file...]
 * [dagger list](#dagger-list)	 - List artifacts or collection items
 * [dagger lock](#dagger-lock)	 - Manage Dagger lockfiles
 * [dagger mac](#dagger-mac)	 - Use a native Mac
-* [dagger machine](#dagger-machine)	 - Manage machine reservations
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 * [dagger module](#dagger-module)	 - Install, use, and develop Dagger modules
 * [dagger sdk](#dagger-sdk)	 - Inspect and configure SDKs
 * [dagger settings](#dagger-settings)	 - Get, set, or unset module settings (use --env for an env overlay)
@@ -1556,7 +1556,7 @@ Use a native Mac
 
 * [dagger](#dagger)	 - A tool to run composable workflows in containers
 * [dagger mac desktop](#dagger-mac-desktop)	 - Open a Mac desktop in Screen Sharing
-* [dagger mac ps](#dagger-mac-ps)	 - List machine reservations on the selected host
+* [dagger mac ps](#dagger-mac-ps)	 - List VM reservations on the selected host
 
 ## dagger mac desktop
 
@@ -1564,7 +1564,7 @@ Open a Mac desktop in Screen Sharing
 
 ### Synopsis
 
-On a macOS client, open the guest in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.
+On a macOS client, open the VM in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.
 
 ```
 dagger mac desktop
@@ -1591,11 +1591,11 @@ dagger mac desktop
 
 ## dagger mac ps
 
-List machine reservations on the selected host
+List VM reservations on the selected host
 
 ### Synopsis
 
-Show machine reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
+Show VM reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
 
 ```
 dagger mac ps
@@ -1624,7 +1624,7 @@ dagger mac ps
 
 ## dagger machine
 
-Manage machine reservations
+Manage VM reservations
 
 ### Options inherited from parent commands
 
@@ -1636,9 +1636,9 @@ Manage machine reservations
 
 * [dagger](#dagger)	 - A tool to run composable workflows in containers
 * [dagger machine capacity](#dagger-machine-capacity)	 - Show capacity on the selected host
-* [dagger machine inspect](#dagger-machine-inspect)	 - Show details for a machine reservation
-* [dagger machine ps](#dagger-machine-ps)	 - List machine reservations on the selected host
-* [dagger machine stop](#dagger-machine-stop)	 - Stop a managed machine
+* [dagger machine inspect](#dagger-machine-inspect)	 - Show details for a VM reservation
+* [dagger machine ps](#dagger-machine-ps)	 - List VM reservations on the selected host
+* [dagger machine stop](#dagger-machine-stop)	 - Stop a managed VM
 
 ## dagger machine capacity
 
@@ -1670,15 +1670,15 @@ dagger machine capacity
 
 ### SEE ALSO
 
-* [dagger machine](#dagger-machine)	 - Manage machine reservations
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 
 ## dagger machine inspect
 
-Show details for a machine reservation
+Show details for a VM reservation
 
 ### Synopsis
 
-Use the name in the MACHINE column of dagger machine ps. Use dagger trace with an owner trace ID to inspect its call.
+Use the name in the VM column of dagger machine ps. Use dagger trace with an owner trace ID to inspect its call.
 
 ```
 dagger machine inspect NAME
@@ -1687,7 +1687,7 @@ dagger machine inspect NAME
 ### Options
 
 ```
-      --json   Print machine details as JSON
+      --json   Print VM details as JSON
 ```
 
 ### Options inherited from parent commands
@@ -1702,15 +1702,15 @@ dagger machine inspect NAME
 
 ### SEE ALSO
 
-* [dagger machine](#dagger-machine)	 - Manage machine reservations
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 
 ## dagger machine ps
 
-List machine reservations on the selected host
+List VM reservations on the selected host
 
 ### Synopsis
 
-Show machine reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
+Show VM reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
 
 ```
 dagger machine ps
@@ -1735,15 +1735,15 @@ dagger machine ps
 
 ### SEE ALSO
 
-* [dagger machine](#dagger-machine)	 - Manage machine reservations
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 
 ## dagger machine stop
 
-Stop a managed machine
+Stop a managed VM
 
 ### Synopsis
 
-Use the name in the MACHINE column of dagger machine ps. Stop blocks new work and waits for active work to finish. Use --force to allow interruption of active work.
+Use the name in the VM column of dagger machine ps. Stop blocks new work and waits for active work to finish. Use --force to allow interruption of active work.
 
 ```
 dagger machine stop NAME
@@ -1767,7 +1767,7 @@ dagger machine stop NAME
 
 ### SEE ALSO
 
-* [dagger machine](#dagger-machine)	 - Manage machine reservations
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 
 ## dagger module
 

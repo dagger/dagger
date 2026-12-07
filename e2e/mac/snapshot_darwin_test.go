@@ -56,7 +56,7 @@ func TestLiveRootSnapshotCache(t *testing.T) {
 	writeConfig := func(allowRoot bool) {
 		require.NoError(t, os.WriteFile(config, fmt.Appendf(nil, `
 [mac]
-idleGracePeriod = "0s"
+idleGracePeriod = "1m"
 
 [[machines]]
 os = "macos"
@@ -90,7 +90,7 @@ source = "dang"
 type SnapshotTest {
   pub token(machineFile: String!): String! {
     Dagger.mac(macOSVersion: "15.3.1")
-      .withExec(["/bin/sh", "-ceu", %q, "snapshot-test", machineFile, %q], asRoot: true, disableDaggerInDagger: true)
+      .withSystemExec(["/bin/sh", "-ceu", %q, "snapshot-test", machineFile, %q], disableDaggerInDagger: true)
       .stdout
   }
 }
@@ -120,7 +120,7 @@ type SnapshotTest {
 	}
 	parent := func(client *dagger.Client) *core.MacContainer {
 		return core.NewQuery(client).Mac(core.MacOpts{MacOSVersion: "15.3.1"}).
-			WithExec([]string{"/bin/sh", "-ceu", rootAction, "snapshot-test", machineFile, workspaceFile}, core.MacContainerWithExecOpts{AsRoot: true, DisableDaggerInDagger: true})
+			WithSystemExec([]string{"/bin/sh", "-ceu", rootAction, "snapshot-test", machineFile, workspaceFile}, core.MacContainerWithSystemExecOpts{DisableDaggerInDagger: true})
 	}
 	readParent := func(client *dagger.Client) string {
 		t.Helper()
@@ -163,20 +163,23 @@ type SnapshotTest {
 			! /usr/bin/sudo -n -- /usr/bin/true
 			test "$(/bin/cat "$1")" = "$3"
 			test "$(/bin/cat "$2")" = "$3"
-			printf '%s' "$4" > "$1"
+			if (printf '%s' "$4" > "$1") 2>/dev/null; then
+				echo "withExec wrote outside the workspace" >&2
+				exit 1
+			fi
 			printf '%s' "$4" > "$2"
 			/usr/sbin/sysctl -n kern.bootsessionuuid
 		`, "snapshot-test", machineFile, workspaceFile, token, mutation}, core.MacContainerWithExecOpts{
-			NoCache: true, DisableDaggerInDagger: true, DiscardMachineChanges: true, DiscardContainerChanges: true,
+			NoCache: true, DisableDaggerInDagger: true,
 		})
 		boot, err := result.Stdout(ctx)
 		require.NoError(t, err)
 		require.NotEmpty(t, strings.TrimSpace(boot))
 		return boot
 	}
-	require.NotEqual(t, fork("first fork"), fork("second fork"), "each action starts in a separate VM")
+	require.Equal(t, fork("first fork"), fork("second fork"), "eligible commands from the same snapshot share a VM")
 	require.NoError(t, client.Close())
-	t.Log("Reused the root action after restart and restored two independent forks")
+	t.Log("Reused the system action after restart and isolated two workspaces in one VM")
 
 	writeConfig(false)
 	const rootDenied = `allowRoot|does not permit root execution`

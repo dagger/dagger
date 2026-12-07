@@ -251,7 +251,7 @@ func (g *guest) waitForLumeSSH(ctx context.Context, bootLog string) error {
 		case <-time.After(time.Second):
 		}
 	}
-	return fmt.Errorf("wait for guest SSH: %w", errors.Join(wait.Err(), last))
+	return fmt.Errorf("wait for SSH on the VM: %w", errors.Join(wait.Err(), last))
 }
 
 func lumeBootFailure(bootLog string) error {
@@ -276,7 +276,7 @@ func lumeBootFailure(bootLog string) error {
 
 func lumeRunFailure(output string) error {
 	if reportsMacVMCountLimit(output) {
-		return &macCapacityError{err: status.Error(codes.ResourceExhausted, "the macOS host reached its limit for active virtual machines")}
+		return &macCapacityError{err: status.Error(codes.ResourceExhausted, "the macOS host reached its limit for active VMs")}
 	}
 	for line := range strings.SplitSeq(output, "\n") {
 		if _, message, ok := strings.Cut(line, "ERROR: Failed to run VM error="); ok {

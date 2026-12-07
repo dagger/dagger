@@ -532,7 +532,7 @@ defmodule Dagger.Client do
   end
 
   @doc """
-  Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+  Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
   """
   @spec mac(t(), [
           {:arch, String.t() | nil},

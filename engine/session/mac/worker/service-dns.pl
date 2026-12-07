@@ -26,7 +26,7 @@ sub read_command {
 sub primary_service_id {
     my $global = read_command("show State:/Network/Global/IPv4\nshow State:/Network/Global/IPv6\n", '/usr/sbin/scutil');
     my ($id) = $global =~ /^\s*PrimaryService\s*:\s*([a-fA-F0-9-]+)\s*$/m;
-    defined $id or die "cannot find the primary Mac guest network service\n";
+    defined $id or die "cannot find the primary Mac VM network service\n";
     return $id;
 }
 
@@ -41,13 +41,13 @@ sub resolvers {
     my $file;
     if (!open($file, '<', '/etc/resolv.conf')) {
         return () if $!{ENOENT};
-        die "read guest DNS resolver list: $!\n";
+        die "read VM DNS resolver list: $!\n";
     }
     my @servers;
     while (<$file>) {
         push @servers, $1 if /^\s*nameserver\s+(\S+)/;
     }
-    close($file) or die "close guest DNS resolver list: $!\n";
+    close($file) or die "close VM DNS resolver list: $!\n";
     return @servers;
 }
 
@@ -59,7 +59,7 @@ sub configured_servers {
     for my $address (@servers) {
         my ($ip) = split /%/, $address, 2;
         inet_pton(AF_INET, $ip) || inet_pton(AF_INET6, $ip)
-            or die "cannot read the configured Mac guest DNS servers\n";
+            or die "cannot read the configured Mac VM DNS servers\n";
     }
     return @servers;
 }
@@ -67,7 +67,7 @@ sub configured_servers {
 sub configure_servers {
     my ($service, @servers) = @_;
     my $result = read_command(undef, '/usr/sbin/networksetup', '-setdnsservers', $service, @servers ? @servers : 'Empty');
-    $result =~ /\S/ and die "cannot set Mac guest DNS servers: $result\n";
+    $result =~ /\S/ and die "cannot set Mac VM DNS servers: $result\n";
 }
 
 sub verify_resolver {
@@ -80,7 +80,7 @@ sub verify_resolver {
             : !$active{$address} && (!defined($replacement) || $active{$replacement});
         select(undef, undef, undef, 0.1);
     }
-    die "Mac guest resolver did not apply service DNS configuration\n";
+    die "Mac VM resolver did not apply service DNS configuration\n";
 }
 
 sub restored_servers {
@@ -264,7 +264,7 @@ sub drop_privileges {
     my $gid = $ENV{SUDO_GID} // 0;
     if (!$uid) {
         my @nobody = getpwnam('nobody');
-        @nobody or die "cannot find the unprivileged Mac guest DNS account\n";
+        @nobody or die "cannot find the unprivileged Mac VM DNS account\n";
         ($uid, $gid) = @nobody[2, 3];
     }
     $) = "$gid $gid";
@@ -326,7 +326,7 @@ sub run_lease {
     my $registry = read_registry();
     my $service_id = defined($registry) ? $registry->{service_id} : primary_service_id();
     my $service = service_name($service_id);
-    defined $service or die "cannot find the name of the primary Mac guest network service\n";
+    defined $service or die "cannot find the name of the primary Mac VM network service\n";
     $registry //= {
         service_id => $service_id,
         upstreams => [resolvers()],
@@ -407,7 +407,7 @@ sub run_lease {
                         $replacement = $remaining[0];
                         configure_servers($current_name, @$restored);
                         join("\n", configured_servers($current_name)) eq join("\n", @$restored)
-                            or die "could not verify Mac guest DNS settings after cleanup\n";
+                            or die "could not verify Mac VM DNS settings after cleanup\n";
                     }
                 }
                 verify_resolver($address, 0, $replacement);

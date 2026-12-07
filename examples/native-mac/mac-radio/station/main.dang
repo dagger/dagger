@@ -23,7 +23,7 @@ type MacRadio {
       .withFile("build-inputs.tar.gz", inputs)
       .withFile("build-cli.sh", scripts.file("build-cli.sh"))
       .withExec(["/bin/sh", "build-cli.sh", revision.sha],
-        discardMachineChanges: true, timeoutSeconds: 3600)
+        timeoutSeconds: 3600)
       .file("dagger")
   }
 
@@ -32,7 +32,6 @@ type MacRadio {
       .withFile("broadcast.txt", script)
       .withExec(
         ["/usr/bin/say", "-f", "broadcast.txt", "-o", "on-air.aiff"],
-        discardMachineChanges: true,
       )
   }
 
@@ -58,7 +57,6 @@ type MacRadio {
       .withExec(
         ["/usr/bin/hdiutil", "create", "-srcfolder", "album", "-volname", "Mac Radio",
           "-format", "UDZO", "-fs", "HFS+", "MacRadio.dmg"],
-        discardMachineChanges: true,
       )
       .file("MacRadio.dmg")
   }
@@ -68,7 +66,6 @@ type MacRadio {
       .withDirectory("album", sleeve)
       .withExec(
         ["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", "on-air.aiff", "album/on-air.m4a"],
-        discardMachineChanges: true,
       )
   }
 }

@@ -105,7 +105,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 				cancel()
 				_ = output.Close()
 				<-done
-				stopErr = errors.New("timed out restoring guest DNS")
+				stopErr = errors.New("timed out restoring VM DNS")
 			}
 		})
 		return stopErr

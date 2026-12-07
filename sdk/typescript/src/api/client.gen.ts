@@ -2751,7 +2751,7 @@ export type HostServiceOpts = {
 
 export type HostStopMachineOpts = {
   /**
-   * Permit stopping a machine with active operations.
+   * Permit stopping a VM with active operations.
    */
   force?: boolean
 }
@@ -3382,7 +3382,7 @@ export type MacContainerTerminalOpts = {
   cmd?: string[]
 
   /**
-   * Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */
   disableDaggerInDagger?: boolean
 }
@@ -3399,22 +3399,7 @@ export type MacContainerWithExecOpts = {
   timeoutSeconds?: number
 
   /**
-   * Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
-   */
-  asRoot?: boolean
-
-  /**
-   * Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
-   */
-  discardMachineChanges?: boolean
-
-  /**
-   * Keep the input workspace files. Command output and the machine capture setting still apply.
-   */
-  discardContainerChanges?: boolean
-
-  /**
-   * Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */
   disableDaggerInDagger?: boolean
 }
@@ -3424,6 +3409,23 @@ export type MacContainerWithServiceEndpointVariableOpts = {
    * URL scheme, for example tcp or http. An empty scheme returns host:port.
    */
   scheme?: string
+}
+
+export type MacContainerWithSystemExecOpts = {
+  /**
+   * Run even if Dagger has a cached result for these inputs.
+   */
+  noCache?: boolean
+
+  /**
+   * Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
 }
 
 export type ModuleServeOpts = {
@@ -3823,7 +3825,7 @@ export type ClientLLMOpts = {
 
 export type ClientMacOpts = {
   /**
-   * Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   * Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
    */
   arch?: string
 
@@ -3833,7 +3835,7 @@ export type ClientMacOpts = {
   macOSVersion?: string
 
   /**
-   * Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   * Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
    */
   xcodeVersion?: string
 }
@@ -13374,8 +13376,8 @@ export class Host extends BaseClient {
   }
 
   /**
-   * Inspect a machine reservation on the current client's host.
-   * @param name Exact name as reported by the machine inventory.
+   * Inspect a VM reservation on the current client's host.
+   * @param name Exact name as reported by the VM inventory.
    */
   machine = (name: string): HostMachine => {
     const ctx = this._ctx.select("machine", { name })
@@ -13383,7 +13385,7 @@ export class Host extends BaseClient {
   }
 
   /**
-   * Read machine capacity from the current client's host.
+   * Read VM capacity from the current client's host.
    */
   machineCapacity = (): HostMachineCapacity => {
     const ctx = this._ctx.select("machineCapacity")
@@ -13391,7 +13393,7 @@ export class Host extends BaseClient {
   }
 
   /**
-   * List machine reservations on the current client's host and report any inventory warnings.
+   * List VM reservations on the current client's host and report any inventory warnings.
    */
   machineInventory = (): HostMachineInventory => {
     const ctx = this._ctx.select("machineInventory")
@@ -13413,9 +13415,9 @@ export class Host extends BaseClient {
   }
 
   /**
-   * Stop a machine reservation on the current client's host.
-   * @param name Exact name as reported by the machine inventory.
-   * @param opts.force Permit stopping a machine with active operations.
+   * Stop a VM reservation on the current client's host.
+   * @param name Exact name as reported by the VM inventory.
+   * @param opts.force Permit stopping a VM with active operations.
    */
   stopMachine = async (
     name: string,
@@ -13460,7 +13462,7 @@ export class Host extends BaseClient {
 }
 
 /**
- * A machine reservation on the current client's host.
+ * A VM reservation on the current client's host.
  */
 export class HostMachine extends BaseClient {
   private readonly _id?: ID = undefined
@@ -13529,7 +13531,7 @@ export class HostMachine extends BaseClient {
   }
 
   /**
-   * Host that supplies this machine.
+   * Host that supplies this VM.
    */
   host = async (): Promise<string> => {
     if (this._host) {
@@ -13574,7 +13576,7 @@ export class HostMachine extends BaseClient {
   }
 
   /**
-   * Machine name on the provider.
+   * VM name on the provider.
    */
   name = async (): Promise<string> => {
     if (this._name) {
@@ -13589,7 +13591,7 @@ export class HostMachine extends BaseClient {
   }
 
   /**
-   * Machine provider.
+   * VM provider.
    */
   provider = async (): Promise<string> => {
     if (this._provider) {
@@ -13631,7 +13633,7 @@ export class HostMachine extends BaseClient {
 }
 
 /**
- * A snapshot of machine capacity on the current client's host.
+ * A snapshot of VM capacity on the current client's host.
  */
 export class HostMachineCapacity extends BaseClient {
   private readonly _id?: ID = undefined
@@ -13676,7 +13678,7 @@ export class HostMachineCapacity extends BaseClient {
   }
 
   /**
-   * Host that supplies these machines.
+   * Host that supplies these VMs.
    */
   host = async (): Promise<string> => {
     if (this._host) {
@@ -13691,7 +13693,7 @@ export class HostMachineCapacity extends BaseClient {
   }
 
   /**
-   * Configured limit on running machines, if known.
+   * Configured limit on running VMs, if known.
    */
   limit = async (): Promise<number> => {
     if (this._limit) {
@@ -13706,7 +13708,7 @@ export class HostMachineCapacity extends BaseClient {
   }
 
   /**
-   * Observed number of running machines, if known. More machines can be running.
+   * Observed number of running VMs, if known. More VMs can be running.
    */
   observedRunning = async (): Promise<number> => {
     if (this._observedRunning) {
@@ -13748,7 +13750,7 @@ export class HostMachineCapacity extends BaseClient {
 }
 
 /**
- * A snapshot of machine reservations on the current client's host.
+ * A snapshot of VM reservations on the current client's host.
  */
 export class HostMachineInventory extends BaseClient {
   private readonly _id?: ID = undefined
@@ -13778,7 +13780,7 @@ export class HostMachineInventory extends BaseClient {
   }
 
   /**
-   * Machine reservations in this snapshot.
+   * VM reservations in this snapshot.
    */
   machines = async (): Promise<HostMachine[]> => {
     type machines = {
@@ -15761,9 +15763,11 @@ export class ListTypeDef extends BaseClient {
 /**
  * An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
  *
- * Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
+ * Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
  *
- * A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
+ * Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+ *
+ * A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
  */
 export class MacContainer extends BaseClient {
   private readonly _id?: ID = undefined
@@ -15804,7 +15808,7 @@ export class MacContainer extends BaseClient {
 
   /**
    * Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
-   * @param path Path relative to the working directory, or an absolute guest path.
+   * @param path Path relative to the working directory, or an absolute VM path.
    */
   directory = (path: string): Directory => {
     const ctx = this._ctx.select("directory", { path })
@@ -15813,7 +15817,7 @@ export class MacContainer extends BaseClient {
 
   /**
    * Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
-   * @param path Path relative to the working directory, or an absolute guest path.
+   * @param path Path relative to the working directory, or an absolute VM path.
    */
   file = (path: string): File => {
     const ctx = this._ctx.select("file", { path })
@@ -15821,7 +15825,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Read standard output from the last withExec. Fails if no command has run.
+   * Read standard output from the last command. Fails if no command has run.
    */
   stdout = async (): Promise<string> => {
     if (this._stdout) {
@@ -15846,7 +15850,7 @@ export class MacContainer extends BaseClient {
   /**
    * Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
    * @param opts.cmd Executable and arguments for the interactive session. An empty list opens /bin/zsh.
-   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */
   terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
     const ctx = this._ctx.select("terminal", { ...opts })
@@ -15855,7 +15859,7 @@ export class MacContainer extends BaseClient {
 
   /**
    * Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
-   * @param path Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+   * @param path Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
    * @param directory Directory whose contents to copy.
    */
   withDirectory = (path: string, directory: Directory): MacContainer => {
@@ -15874,14 +15878,11 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+   * Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
    * @param args Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
    * @param opts.noCache Run even if Dagger has a cached result for these inputs.
    * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
-   * @param opts.asRoot Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
-   * @param opts.discardMachineChanges Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
-   * @param opts.discardContainerChanges Keep the input workspace files. Command output and the machine capture setting still apply.
-   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */
   withExec = (
     args: string[],
@@ -15893,7 +15894,7 @@ export class MacContainer extends BaseClient {
 
   /**
    * Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
-   * @param path Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+   * @param path Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
    * @param file File whose contents to copy.
    */
   withFile = (path: string, file: File): MacContainer => {
@@ -15902,7 +15903,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+   * Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
    * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
    * @param secret Secret whose value the command receives.
    */
@@ -15912,8 +15913,8 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
-   * @param alias Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
+   * Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
+   * @param alias Hostname in the VM for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
    * @param service Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
    */
   withServiceBinding = (alias: string, service: Service): MacContainer => {
@@ -15925,7 +15926,7 @@ export class MacContainer extends BaseClient {
    * Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
    * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
    * @param alias Name of the service binding in this container, or its bound hostname.
-   * @param port Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+   * @param port Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
    * @param opts.scheme URL scheme, for example tcp or http. An empty scheme returns host:port.
    */
   withServiceEndpointVariable = (
@@ -15944,8 +15945,23 @@ export class MacContainer extends BaseClient {
   }
 
   /**
+   * Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+   * @param args Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+   * @param opts.noCache Run even if Dagger has a cached result for these inputs.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  withSystemExec = (
+    args: string[],
+    opts?: MacContainerWithSystemExecOpts,
+  ): MacContainer => {
+    const ctx = this._ctx.select("withSystemExec", { args, ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
    * Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
-   * @param path Absolute guest path or path relative to the current working directory. Missing workspace directories are created.
+   * @param path Absolute VM path or path relative to the current working directory. Missing workspace directories are created.
    */
   withWorkdir = (path: string): MacContainer => {
     const ctx = this._ctx.select("withWorkdir", { path })
@@ -18083,10 +18099,10 @@ export class Client extends BaseClient {
   }
 
   /**
-   * Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
-   * @param opts.arch Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+   * @param opts.arch Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
    * @param opts.macOSVersion Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
-   * @param opts.xcodeVersion Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   * @param opts.xcodeVersion Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
    */
   mac = (opts?: ClientMacOpts): MacContainer => {
     const ctx = this._ctx.select("mac", { ...opts })

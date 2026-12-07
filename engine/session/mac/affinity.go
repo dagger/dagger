@@ -72,7 +72,7 @@ func (p *Provider) acquireGuest(ctx context.Context, environment, state string, 
 		return nil, nil, nil, status.Error(codes.FailedPrecondition, "this Mac tenant lease was released")
 	}
 	if found && !a.matches(environment, state, replay) {
-		return nil, nil, nil, status.Error(codes.FailedPrecondition, "this Mac tenant lease requires its original machine state")
+		return nil, nil, nil, status.Error(codes.FailedPrecondition, "this Mac tenant lease requires its original VM state")
 	}
 	if !found {
 		a.acquire(ctx, p)

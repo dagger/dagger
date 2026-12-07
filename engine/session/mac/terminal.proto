@@ -22,7 +22,7 @@ message TerminalStart {
   string affinity = 4;
   repeated string args = 5;
   TerminalSize initial_size = 6;
-  // Empty means a machine terminal with no workspace archive.
+  // Empty means a VM terminal with no workspace archive.
   string workdir = 7;
   map<string, string> env = 8;
   string workspace_root = 9;

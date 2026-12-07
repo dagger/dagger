@@ -93,11 +93,11 @@ func (c *cuaMachines) bootFromActionState(ctx context.Context, m machine, state 
 		return c.boot(ctx, m)
 	}
 	return c.acquireWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
-		return c.forkActionState(ctx, m, state, cuaGuestPrefix+strings.ToLower(rand.Text()), catalog)
+		return c.forkActionState(ctx, m, state, cuaGuestPrefix+strings.ToLower(rand.Text()), catalog, true)
 	})
 }
 
-func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string, catalog snapshotCatalog) (_ *guest, rerr error) {
+func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string, catalog snapshotCatalog, dedicated bool) (_ *guest, rerr error) {
 	defer sanitizeMacVMError(&rerr)
 	host, dir, err := c.init()
 	if err != nil {
@@ -107,14 +107,21 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	if err != nil {
 		return nil, err
 	}
-	c.reap(ctx, api, dir)
-	c.reapShared(ctx, false)
+	if dedicated {
+		c.reap(ctx, api, dir)
+		c.reapShared(ctx, false)
+	}
 	g := newGuest(m)
 	g.vm = name
 	a := &cuaAllocation{fleet: c, name: name, api: api}
 	g.cuaAllocation = a
-	if err := a.claim(ctx, dir); err != nil {
-		return nil, err
+	if dedicated {
+		if err := a.claim(ctx, dir); err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = a.lease.watchBoot(ctx)
+		defer cancel()
 	}
 	defer func() {
 		if rerr != nil {
@@ -127,8 +134,6 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	if err := api.conn.Invoke(ctx, cuaSandboxRPC+"ForkSandbox", request, &response); err != nil {
 		return nil, c.bootFailure(dir, name, started, err)
 	}
-	ctx, cancel := a.lease.watchBoot(ctx)
-	defer cancel()
 	c.trackRunning(name)
 	if _, err := unpackCuaSandbox(name, response.Sandbox); err != nil {
 		return nil, err
@@ -156,8 +161,15 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	if err := g.installCuaWorker(ctx, host); err != nil {
 		return nil, err
 	}
-	if err := a.lease.ready(ctx); err != nil {
-		return nil, err
+	if m.sharedContainer {
+		if err := g.installSharedContainerWorker(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if dedicated {
+		if err := a.lease.ready(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return g, nil
 }

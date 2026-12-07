@@ -59,6 +59,45 @@ func TestSharedContainerRequiresAnUnprivilegedVMBase(t *testing.T) {
 	}
 }
 
+func TestSharedContainerFromSystemSnapshot(t *testing.T) {
+	actionPinTestHome(t)
+	machine := actionPinTestCua
+	machine.AllowRoot = true
+	p, env := actionPinTestEnvironment(t, "host", machine, false)
+	state := durableState{ID: durableVMNamePrefix + strings.Repeat("a", 26), Environment: env.Id, Ready: true, RequiresRoot: true}
+	makeActionPinTestCheckpoint(t, state)
+	root := "/private/tmp/dagger-mac-container-00112233445566778899aabbccddeeff/container"
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(SafeReuseHeader, "1", SharedContainerHeader, root))
+	request := &LeaseRequest{PrivateMachine: true, Environment: env.Id, State: state.ID}
+	config, shared := p.sharedMachine(ctx, request)
+	require.True(t, shared)
+	require.True(t, config.sharedContainer)
+	require.True(t, config.actionStateRoot)
+
+	denied, env := actionPinTestEnvironment(t, "host", actionPinTestCua, false)
+	request.Environment = env.Id
+	_, shared = denied.sharedMachine(ctx, request)
+	require.False(t, shared)
+}
+
+func TestSharedSnapshotWorkspaceWait(t *testing.T) {
+	p := &Provider{}
+	unlock, err := p.lockSnapshotWorkspace(t.Context(), "vm", "/one")
+	require.NoError(t, err)
+	other, err := p.lockSnapshotWorkspace(t.Context(), "vm", "/two")
+	require.NoError(t, err)
+	other()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err = p.lockSnapshotWorkspace(ctx, "vm", "/one")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	unlock()
+	next, err := p.lockSnapshotWorkspace(t.Context(), "vm", "/one")
+	require.NoError(t, err)
+	next()
+}
+
 func TestSharedContainerServiceRelayNeedsNoSudo(t *testing.T) {
 	g := &guest{dir: "/private/tmp/dagger-mac-" + strings.Repeat("A", 26),
 		config: machine{Provider: "cua", privateAction: true}}

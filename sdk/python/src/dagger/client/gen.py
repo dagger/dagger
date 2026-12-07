@@ -12076,12 +12076,12 @@ class Host(Type):
         return await _ctx.execute(str)
 
     def machine(self, name: str) -> "HostMachine":
-        """Inspect a machine reservation on the current client's host.
+        """Inspect a VM reservation on the current client's host.
 
         Parameters
         ----------
         name:
-            Exact name as reported by the machine inventory.
+            Exact name as reported by the VM inventory.
         """
         _args = [
             Arg("name", name),
@@ -12090,13 +12090,13 @@ class Host(Type):
         return HostMachine(_ctx)
 
     def machine_capacity(self) -> "HostMachineCapacity":
-        """Read machine capacity from the current client's host."""
+        """Read VM capacity from the current client's host."""
         _args: list[Arg] = []
         _ctx = self._select("machineCapacity", _args)
         return HostMachineCapacity(_ctx)
 
     def machine_inventory(self) -> "HostMachineInventory":
-        """List machine reservations on the current client's host and report any
+        """List VM reservations on the current client's host and report any
         inventory warnings.
         """
         _args: list[Arg] = []
@@ -12136,14 +12136,14 @@ class Host(Type):
         *,
         force: bool | None = False,
     ) -> Void | None:
-        """Stop a machine reservation on the current client's host.
+        """Stop a VM reservation on the current client's host.
 
         Parameters
         ----------
         name:
-            Exact name as reported by the machine inventory.
+            Exact name as reported by the VM inventory.
         force:
-            Permit stopping a machine with active operations.
+            Permit stopping a VM with active operations.
 
         Returns
         -------
@@ -12217,7 +12217,7 @@ class Host(Type):
 
 @typecheck
 class HostMachine(Type):
-    """A machine reservation on the current client's host."""
+    """A VM reservation on the current client's host."""
 
     async def active_operations(self) -> int | None:
         """Number of active operations, if known.
@@ -12241,7 +12241,7 @@ class HostMachine(Type):
         return await _ctx.execute(int | None)
 
     async def host(self) -> str:
-        """Host that supplies this machine.
+        """Host that supplies this VM.
 
         Returns
         -------
@@ -12332,7 +12332,7 @@ class HostMachine(Type):
         return await _ctx.execute(str)
 
     async def name(self) -> str:
-        """Machine name on the provider.
+        """VM name on the provider.
 
         Returns
         -------
@@ -12353,7 +12353,7 @@ class HostMachine(Type):
         return await _ctx.execute(str)
 
     async def provider(self) -> str:
-        """Machine provider.
+        """VM provider.
 
         Returns
         -------
@@ -12418,10 +12418,10 @@ class HostMachine(Type):
 
 @typecheck
 class HostMachineCapacity(Type):
-    """A snapshot of machine capacity on the current client's host."""
+    """A snapshot of VM capacity on the current client's host."""
 
     async def host(self) -> str:
-        """Host that supplies these machines.
+        """Host that supplies these VMs.
 
         Returns
         -------
@@ -12470,7 +12470,7 @@ class HostMachineCapacity(Type):
         return await _ctx.execute(str)
 
     async def limit(self) -> int | None:
-        """Configured limit on running machines, if known.
+        """Configured limit on running VMs, if known.
 
         Returns
         -------
@@ -12491,8 +12491,7 @@ class HostMachineCapacity(Type):
         return await _ctx.execute(int | None)
 
     async def observed_running(self) -> int | None:
-        """Observed number of running machines, if known. More machines can be
-        running.
+        """Observed number of running VMs, if known. More VMs can be running.
 
         Returns
         -------
@@ -12557,7 +12556,7 @@ class HostMachineCapacity(Type):
 
 @typecheck
 class HostMachineInventory(Type):
-    """A snapshot of machine reservations on the current client's host."""
+    """A snapshot of VM reservations on the current client's host."""
 
     async def id(self) -> str:
         """A unique identifier for this HostMachineInventory.
@@ -12588,7 +12587,7 @@ class HostMachineInventory(Type):
         return await _ctx.execute(str)
 
     async def machines(self) -> list[HostMachine]:
-        """Machine reservations in this snapshot."""
+        """VM reservations in this snapshot."""
         _args: list[Arg] = []
         _ctx = self._select("machines", _args)
         return await _ctx.execute_object_list(HostMachine)
@@ -14958,13 +14957,13 @@ class ListTypeDef(Type):
 class MacContainer(Type):
     """An immutable workspace for trusted native macOS builds. Changes
     return a new MacContainer. The workspace tracks inputs and outputs.
-    Eligible unprivileged builds can share a virtual machine when they
-    discard machine changes. On a shared machine, each command can write
-    only in its workspace and its own temporary directory. Use TMPDIR for
-    temporary files. On a private machine, commands can access other guest
-    files with their macOS user's permissions.  A service binding gives a
-    command a guest-local endpoint. Any process in the guest that knows
-    the address and port can connect. """
+    Use withExec for unprivileged commands that keep workspace changes.
+    Eligible commands can share a VM. In a shared VM, each command can
+    write only in its workspace and in its own temporary directory. Use
+    TMPDIR for temporary files.  Use withSystemExec to run as root in a
+    private VM and keep both workspace and VM filesystem changes.  A
+    service binding gives a command an endpoint in the VM. Any process in
+    the VM that knows the address and port can connect."""
 
     def desktop(self) -> "Service":
         """Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it
@@ -14982,7 +14981,7 @@ class MacContainer(Type):
         Parameters
         ----------
         path:
-            Path relative to the working directory, or an absolute guest path.
+            Path relative to the working directory, or an absolute VM path.
         """
         _args = [
             Arg("path", path),
@@ -14997,7 +14996,7 @@ class MacContainer(Type):
         Parameters
         ----------
         path:
-            Path relative to the working directory, or an absolute guest path.
+            Path relative to the working directory, or an absolute VM path.
         """
         _args = [
             Arg("path", path),
@@ -15034,7 +15033,7 @@ class MacContainer(Type):
         return await _ctx.execute(str)
 
     async def stdout(self) -> str:
-        """Read standard output from the last withExec. Fails if no command has
+        """Read standard output from the last command. Fails if no command has
         run.
 
         Returns
@@ -15079,8 +15078,8 @@ class MacContainer(Type):
             Executable and arguments for the interactive session. An empty
             list opens /bin/zsh.
         disable_dagger_in_dagger:
-            Omit the nested Dagger session and its CLI. By default the guest
-            can call the parent Dagger engine.
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
         """
         _args = [
             Arg("cmd", [] if cmd is None else cmd, []),
@@ -15096,9 +15095,8 @@ class MacContainer(Type):
         Parameters
         ----------
         path:
-            Destination relative to the working directory, or an absolute
-            guest path. Paths outside the workspace change the guest
-            filesystem.
+            Destination relative to the working directory, or an absolute VM
+            path. Paths outside the workspace change the VM filesystem.
         directory:
             Directory whose contents to copy.
         """
@@ -15134,14 +15132,11 @@ class MacContainer(Type):
         *,
         no_cache: bool | None = False,
         timeout_seconds: int | None = 0,
-        as_root: bool | None = False,
-        discard_machine_changes: bool | None = False,
-        discard_container_changes: bool | None = False,
         disable_dagger_in_dagger: bool | None = False,
     ) -> Self:
-        """Run a command in the working directory. By default the result keeps
-        both workspace files and guest filesystem changes. Use stdout, file,
-        directory, or sync to evaluate it.
+        """Run a command as the unprivileged VM user in the working directory.
+        Keep changes to the workspace and discard other VM changes. Eligible
+        commands can share a VM. Use TMPDIR for temporary files.
 
         Parameters
         ----------
@@ -15153,29 +15148,14 @@ class MacContainer(Type):
         timeout_seconds:
             Command timeout in seconds. Zero selects the default of 1800
             seconds. Maximum 7200.
-        as_root:
-            Run as root inside the guest. Requires a provider that permits
-            root. The discard flags still apply.
-        discard_machine_changes:
-            Keep the input guest filesystem state outside the workspace.
-            Eligible unprivileged commands can share a virtual machine. On a
-            shared machine, the command can write only in the workspace and
-            its own temporary directory. Use TMPDIR for temporary files.
-            Required with secret variables.
-        discard_container_changes:
-            Keep the input workspace files. Command output and the machine
-            capture setting still apply.
         disable_dagger_in_dagger:
-            Omit the nested Dagger session and its CLI. By default the guest
-            can call the parent Dagger engine.
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
         """
         _args = [
             Arg("args", args),
             Arg("noCache", no_cache, False),
             Arg("timeoutSeconds", timeout_seconds, 0),
-            Arg("asRoot", as_root, False),
-            Arg("discardMachineChanges", discard_machine_changes, False),
-            Arg("discardContainerChanges", discard_container_changes, False),
             Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
         ]
         _ctx = self._select("withExec", _args)
@@ -15188,9 +15168,8 @@ class MacContainer(Type):
         Parameters
         ----------
         path:
-            Destination relative to the working directory, or an absolute
-            guest path. Paths outside the workspace change the guest
-            filesystem.
+            Destination relative to the working directory, or an absolute VM
+            path. Paths outside the workspace change the VM filesystem.
         file:
             File whose contents to copy.
         """
@@ -15202,9 +15181,8 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_secret_variable(self, name: str, secret: "Secret") -> Self:
-        """Pass a secret to later commands as an environment variable. Set
-        discardMachineChanges on those commands. A terminal omits secret
-        variables.
+        """Pass a secret to later withExec commands as an environment variable. A
+        terminal omits secret variables.
 
         Parameters
         ----------
@@ -15222,15 +15200,16 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_service_binding(self, alias: str, service: "Service") -> Self:
-        """Bind a service for later withExec calls. Use
-        withServiceEndpointVariable to give a command its guest address and
-        allocated TCP port. Service bindings bypass command result caching.
+        """Bind a service for later commands. Use withServiceEndpointVariable to
+        give a command its VM address and allocated TCP port. Service bindings
+        bypass command result caching.
 
         Parameters
         ----------
         alias:
-            Guest hostname for the service. An empty alias uses the service
-            hostname. Binding the same alias again replaces its target.
+            Hostname in the VM for the service. An empty alias uses the
+            service hostname. Binding the same alias again replaces its
+            target.
         service:
             Dagger service with at least one exposed TCP port. If using
             host.tunnel elsewhere, pass the original service here.
@@ -15263,8 +15242,8 @@ class MacContainer(Type):
             Name of the service binding in this container, or its bound
             hostname.
         port:
-            Exposed TCP port on the service. Read the allocated guest port
-            from the variable at runtime.
+            Exposed TCP port on the service. Read the allocated VM port from
+            the variable at runtime.
         scheme:
             URL scheme, for example tcp or http. An empty scheme returns
             host:port.
@@ -15278,6 +15257,41 @@ class MacContainer(Type):
         _ctx = self._select("withServiceEndpointVariable", _args)
         return MacContainer(_ctx)
 
+    def with_system_exec(
+        self,
+        args: list[str],
+        *,
+        no_cache: bool | None = False,
+        timeout_seconds: int | None = 0,
+        disable_dagger_in_dagger: bool | None = False,
+    ) -> Self:
+        """Run a command as root inside a private VM in the working directory.
+        Keep workspace and VM filesystem changes. Requires a provider that
+        permits root and VM state capture. Secret variables are not supported.
+
+        Parameters
+        ----------
+        args:
+            Executable and arguments. Use an explicit shell such as /bin/sh -c
+            for pipes or variable expansion.
+        no_cache:
+            Run even if Dagger has a cached result for these inputs.
+        timeout_seconds:
+            Command timeout in seconds. Zero selects the default of 1800
+            seconds. Maximum 7200.
+        disable_dagger_in_dagger:
+            Omit the nested Dagger session and its CLI. By default the VM can
+            call the parent Dagger engine.
+        """
+        _args = [
+            Arg("args", args),
+            Arg("noCache", no_cache, False),
+            Arg("timeoutSeconds", timeout_seconds, 0),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+        ]
+        _ctx = self._select("withSystemExec", _args)
+        return MacContainer(_ctx)
+
     def with_workdir(self, path: str) -> Self:
         """Set the working directory for later commands, terminals, and path
         arguments. It starts at the workspace root.
@@ -15285,7 +15299,7 @@ class MacContainer(Type):
         Parameters
         ----------
         path:
-            Absolute guest path or path relative to the current working
+            Absolute VM path or path relative to the current working
             directory. Missing workspace directories are created.
         """
         _args = [
@@ -17851,20 +17865,20 @@ class Query(Root):
         mac_os_version: str | None = "",
         xcode_version: str | None = "",
     ) -> MacContainer:
-        """Create an empty native macOS workspace. Dagger acquires a matching
-        guest when an operation needs it.
+        """Create an empty native macOS workspace. Dagger acquires a matching VM
+        when an operation needs it.
 
         Parameters
         ----------
         arch:
-            Required guest CPU architecture, for example arm64. Leave empty to
+            Required VM CPU architecture, for example arm64. Leave empty to
             accept any available architecture.
         mac_os_version:
             Required macOS version. Leave empty to accept any available
             version. The built-in image provider accepts 15 or 15.3.1. Other
             providers match the configured version exactly.
         xcode_version:
-            Required Xcode version. Configure a guest with this version
+            Required Xcode version. Configure a VM with this version
             installed. The built-in image does not supply Xcode. Leave empty
             if Xcode is optional.
         """

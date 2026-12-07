@@ -88,7 +88,7 @@ type TerminalStart struct {
 	Affinity    string        `protobuf:"bytes,4,opt,name=affinity,proto3" json:"affinity,omitempty"`
 	Args        []string      `protobuf:"bytes,5,rep,name=args,proto3" json:"args,omitempty"`
 	InitialSize *TerminalSize `protobuf:"bytes,6,opt,name=initial_size,json=initialSize,proto3" json:"initial_size,omitempty"`
-	// Empty means a machine terminal with no workspace archive.
+	// Empty means a VM terminal with no workspace archive.
 	Workdir               string            `protobuf:"bytes,7,opt,name=workdir,proto3" json:"workdir,omitempty"`
 	Env                   map[string]string `protobuf:"bytes,8,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
 	WorkspaceRoot         string            `protobuf:"bytes,9,opt,name=workspace_root,json=workspaceRoot,proto3" json:"workspace_root,omitempty"`

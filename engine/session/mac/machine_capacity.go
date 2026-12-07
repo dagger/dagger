@@ -102,7 +102,7 @@ func observeRunningMacs(ctx context.Context, stateDir string, warnings []string)
 		data, err := cmd.Output()
 		var guests []vmState
 		if err != nil || json.Unmarshal(data, &guests) != nil {
-			warnings = append(warnings, "could not read running guests from a Mac VM store")
+			warnings = append(warnings, "could not read running VMs from a Mac VM store")
 			return
 		}
 		observed = true

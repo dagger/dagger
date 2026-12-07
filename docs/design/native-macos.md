@@ -8,7 +8,7 @@ Add native macOS execution to Dagger Core. Use the same API on a local VM host, 
 
 Preserve lazy evaluation, immutable objects, incremental execution and unified traces. Keep infrastructure configuration out of application pipelines. Support Xcode, Swift, Electron and tests that require a desktop or physical hardware.
 
-The public Core type is `MacContainer`. A value describes persistent guest disk state and a managed container directory. Buildbarn runs commands on the guest. The provider owns the VM and its snapshots.
+The public Core type is `MacContainer`. A value describes persistent VM disk state and a managed container directory. Buildbarn runs commands on the VM. The provider owns the VM and its snapshots.
 
 Windows can follow the same model. Linux keeps its existing `Container` API and BuildKit execution backend.
 
@@ -23,11 +23,11 @@ Out of scope: a public VM orchestration API, a common VM image format, and a sep
 | Term | Meaning |
 |---|---|
 | MacContainer | An immutable description of a macOS execution environment. |
-| Container root | The actual guest directory that holds the managed files for a MacContainer. Its absolute path can be generated. |
-| Machine state | The persistent guest files and settings outside the container root. |
+| Container root | The actual VM directory that holds the managed files for a MacContainer. Its absolute path can be generated. |
+| VM state | The persistent VM files and settings outside the container root. |
 | VM host | The Mac that runs the hypervisor and owns the base image cache and allocation records. |
-| Lease | A private reservation for one guest. The provider releases it when the operation ends. |
-| Snapshot | A provider-managed reference to restorable guest disk state. |
+| Lease | A reservation for one operation on a VM. The provider releases it when the operation ends. |
+| Snapshot | A provider-managed reference to restorable VM disk state. |
 
 ### 2.2 Execution backends
 
@@ -39,14 +39,14 @@ The macOS backend uses Buildbarn inside a VM. Linux keeps the BuildKit-backed OC
 flowchart TD
     M[Xcode and other modules] --> Q[Core: MacContainer]
     Q --> E[Engine: DAG, cache and scheduling]
-    E --> A[Machine provider interface]
+    E --> A[VM provider interface]
     A --> P[Engine-native providers]
     A --> S[Client session attachable]
     S --> C[CLI or Cloud virtual client]
     C --> G[Local provider, managed allocator or gateway]
-    P --> H[Allocated Mac]
+    P --> H[Allocated Mac VM]
     G --> H
-    E <-->|Guest setup and snapshots| H
+    E <-->|VM setup and snapshots| H
     E <-->|REAPI container actions and CAS| H
 ```
 
@@ -55,7 +55,7 @@ flowchart TD
 | Modules | Interpret native project configuration and compose Core objects. |
 | Engine | Evaluate the DAG. Resolve state identity. Select providers. Schedule work. Manage caching and traces. |
 | Buildbarn | Execute native container actions through the Remote Execution API (REAPI). |
-| Provider | Resolve environments. Acquire machines. Enforce lease rights. Restore state. Release capacity. |
+| Provider | Resolve environments. Acquire VMs. Enforce lease rights. Restore state. Release capacity. |
 | Session attachable | Supply provider operations and network access through the attached client. |
 | Cloud | Manage fleet capacity, client contexts, authorization and gateway routes. |
 
@@ -88,9 +88,13 @@ type MacContainer implements Node {
     args: [String!]!
     noCache: Boolean = false
     timeoutSeconds: Int = 0
-    asRoot: Boolean = false
-    discardMachineChanges: Boolean = false
-    discardContainerChanges: Boolean = false
+    disableDaggerInDagger: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  withSystemExec(
+    args: [String!]!
+    noCache: Boolean = false
+    timeoutSeconds: Int = 0
     disableDaggerInDagger: Boolean = false
   ): MacContainer! @reevaluate(when: ["noCache"])
 
@@ -109,7 +113,7 @@ extend type Artifacts {
 
 A call to `mac()` describes a value. Allocate VM capacity on evaluation when necessary. Resolve the requested architecture, macOS version and Xcode version before an environment-dependent cache lookup. A module can return, accept, select or fork any number of these values. A module can expose one as a shell artifact. `dagger shell dev` opens the artifact named `dev`.
 
-A nested Dagger client in a Linux `Container.withExec` uses the Mac provider selected by its parent. This includes a test that opens a fresh session with `daggerInDaggerNewSession`. The engine records the route when it creates the exec endpoint. The route ends when the endpoint closes. Host machine inventory, capacity and stop requests use the requesting client's own connection.
+A nested Dagger client in a Linux `Container.withExec` uses the Mac provider selected by its parent. This includes a test that opens a fresh session with `daggerInDaggerNewSession`. The engine records the route when it creates the exec endpoint. The route ends when the endpoint closes. Host VM inventory, capacity and stop requests use the requesting client's own connection.
 
 A Linux exec that requests an inherited Mac provider or reads its cached output produces output scoped to the client that owns that provider. Automatic remote cache export excludes this output. If two clients select the same pending exec and one uses its Mac provider, the other may receive a cache access error. The other client can select the exec again to run it with its own provider. Ordinary Linux execs continue to share cached output.
 
@@ -117,13 +121,13 @@ Nested clients in a long-running Linux service started with `Container.asService
 
 ### 3.2 Paths and interactive access
 
-Resolve relative paths from the configured working directory and absolute paths from the guest filesystem root. Classify the resulting path by its location relative to the actual container root. For a container rooted at `/private/tmp/example/container`, a relative `../settings` is a machine path. An absolute `/private/tmp/example/container/bin/tool` is a container path. Treat filesystem aliases consistently. Protect artifact transfers against symlinks that would redirect the copy or extraction outside its intended tree. Record a container path relative to its root in content cache keys.
+Resolve relative paths from the configured working directory and absolute paths from the VM filesystem root. Classify the resulting path by its location relative to the actual container root. For a container rooted at `/private/tmp/example/container`, a relative `../settings` is a VM path. An absolute `/private/tmp/example/container/bin/tool` is a container path. Treat filesystem aliases consistently. Protect artifact transfers against symlinks that would redirect the copy or extraction outside its intended tree. Record a container path relative to its root in content cache keys.
 
-`withFile` and `withDirectory` stage their inputs lazily. `file` and `directory` read the selected value's files. A copy to `/Users/dagger/Desktop/demo.txt` must be visible in Finder after starting its desktop. `terminal()` starts at the configured container working directory. Exiting discards interactive edits. A VNC Service owns its live guest for the service lifetime. Independent interactive operations can use distinct guests. `sync` forces evaluation without opening a shell.
+`withFile` and `withDirectory` stage their inputs lazily. `file` and `directory` read the selected value's files. A copy to `/Users/dagger/Desktop/demo.txt` must be visible in Finder after starting its desktop. `terminal()` starts at the configured container working directory. Exiting discards interactive edits. A VNC Service owns its live VM for the service lifetime. Independent interactive operations can use distinct VMs. `sync` forces evaluation without opening a shell.
 
-With `dagger -i`, a failed command can open a shell in its original container directory. The provider keeps the guest alive and uses the same user ID as the failed command. Closing the shell releases the guest and returns the original command error. Dagger discards all changes from the failed command and the shell. Commands with secret variables skip the failure shell.
+With `dagger -i`, a failed command can open a shell in its original container directory. The provider keeps the VM alive and uses the same user ID as the failed command. Closing the shell releases the VM and returns the original command error. Dagger discards all changes from the failed command and the shell. Commands with secret variables skip the failure shell.
 
-Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the guest and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the guest. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the guest serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before machine capture.
+Mac commands and terminals receive a nested Dagger session by default. The provider copies its Darwin CLI into the VM and adds its directory to `PATH`. The CLI and SDKs reach the parent engine through a loopback port in the VM. The provider carries that traffic over SSH and the Dagger session. The engine gives each operation a new token and registers its nested client under the caller. A helper inside the VM serves files and sockets for that client. For example, a nested CLI can import a file from its Mac working directory. The lease owns the helper, CLI, token, and relay. The provider removes them before VM state capture.
 
 Results from commands that use the nested API are private to that execution. Helper registration alone permits cache reuse under the usual action rules.
 
@@ -133,52 +137,42 @@ Set `disableDaggerInDagger: true` to run a command or open a terminal without th
 
 ```typescript
 const base = dag.mac({ macOSVersion: "15" }).withDirectory("src", source)
-const build = base.withWorkdir("src").withExec(
-  ["make", "cli"],
-  { discardMachineChanges: true },
-)
+const build = base.withWorkdir("src").withExec(["make", "cli"])
 return build.file("bin/dagger")
 ```
 
-## 4. Machine and container state
+## 4. VM and container state
 
-Each successful command produces one immutable MacContainer value. By default it captures both the complete container directory and persistent machine changes. File creation, edits, metadata changes and deletions belong to the selected result. Privilege and capture are independent. `asRoot` sets the command's UID to zero inside the guest. Dagger passes the argument list unchanged, including any explicit use of sudo. Guest privilege policy governs sudo. Neither the command nor the guest receives host credentials.
+Each successful command produces an immutable MacContainer value. `withExec` runs as the VM build user and saves workspace changes. The returned value keeps the input VM state. `withSystemExec` runs as root inside a private VM and saves both workspace and VM state changes. The provider must permit root. Use `withExec` for commands with secret variables.
 
-| discardMachineChanges | discardContainerChanges | Returned filesystem state |
-|---|---|---|
-| false | false | New machine and new container |
-| false | true | New machine and original container |
-| true | false | Original machine and new container |
-| true | true | Original machine and original container |
+A sibling derived from the parent sees the parent's state. Independent operations cannot see each other's incidental VM writes. Base images and saved snapshots can be reused. A snapshot stores disk state and excludes live processes, open connections, and RAM.
 
-The command runs once, including when both flags are true. Its exit status and stdout still apply. A sibling derived from the parent sees the parent's state. Independent actions must never see each other's incidental guest writes. Always start private work from a known base or restored parent. Base images and immutable snapshots can be shared. Live processes, open connections and RAM do not form part of a disk result.
+For `withSystemExec`, run Buildbarn on a private VM. Collect and validate the workspace output, stop transient workers, and exclude the workspace and worker files from the VM snapshot. Stop writes to the VM filesystem before capturing disk state. Publish one result only after every required component is ready. A canceled, failed or incomplete capture cannot become a successful cache entry. Reclaim uncommitted resources. Reject a request before execution if the provider cannot preserve the requested state.
 
-For an action that saves machine changes, run Buildbarn on a private guest, collect and validate the selected container output, stop transient workers and exclude the container and worker files from the machine snapshot. Quiesce the guest filesystems before capturing disk state. Publish one result only after every required component is ready. A canceled, failed or incomplete capture cannot become a successful cache entry. Reclaim uncommitted resources. Reject a request before execution if the provider cannot preserve the requested state.
-
-Include the resolved base and input machine state, container contents, working directory, environment, args, privilege, both discard flags, and relevant runner revision in the action identity. A Buildbarn file-output hit alone cannot satisfy machine capture. An enclosing DagQL cache hit must have access to every retained component. A provider can reuse a snapshot across sessions on the same host. The Engine checks the provider’s private store, the selected base, root permission and checkpoint availability before it accepts a cache hit. The provider pins the checkpoint for the session so cleanup cannot remove it during use. If the checkpoint is missing, rerun the command. The VM disk stays on its provider host. Keep credentials and secret-derived disk state out of reusable snapshots. A provider without private, safe handling for a secret-bearing machine capture must reject it.
+Include the resolved base and input VM state, container contents, working directory, environment, args, execution method, and relevant runner revision in the action identity. A Buildbarn file-output hit alone cannot satisfy VM state capture. An enclosing DagQL cache hit must have access to every retained component. A provider can restore a saved snapshot across sessions on the same host. The Engine checks the provider’s private store, the selected base, root permission and checkpoint availability before it accepts a cache hit. The provider pins the checkpoint for the session so cleanup cannot remove it during use. If the checkpoint is missing, rerun the command. The VM disk stays on its provider host. Keep credentials and secret-derived disk state out of reusable snapshots. A provider without private, safe handling for a secret-bearing VM state capture must reject it.
 
 ## 5. Isolation and capacity
 
-The VM host owns allocations and cleanup across clients. Unprivileged commands that set `discardMachineChanges: true` can use one managed Cua guest in the same client session. They must start from the same base, work inside the workspace, and have no secret variables or machine changes to restore. Each command has a separate macOS user, worker, and scratch directory. Descendants keep the workspace path so generated scripts can use absolute paths. If two commands need the same workspace path at the same time, the provider runs one in another VM with the same write restrictions. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the guest share its network. Each service binding gets its own listener port.
+The VM host owns allocations and cleanup across clients. Eligible `withExec` commands in the same client session can share a running VM from the same base image or saved snapshot. They must use a workspace-relative working directory and cannot use secret variables. Provider support and available capacity determine placement. Each command has a separate macOS user, worker, and scratch directory. Descendants keep the workspace path so generated scripts can use absolute paths. If two commands need the same workspace path at the same time, the provider runs one in another VM with the same write restrictions. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the VM share its network. Each service binding gets its own listener port.
 
-Use a private guest for machine capture, root commands, secret variables, interactive sessions, and providers that cannot isolate shared commands. Wait for capacity when all suitable guest slots are occupied. The caller can cancel the wait. Fence a guest after a cleanup failure so it cannot accept new work.
+Use a private VM for `withSystemExec`, commands with secret variables, interactive sessions, and providers that cannot isolate shared commands. Wait for capacity when all suitable VM slots are occupied. The caller can cancel the wait. Fence a VM after a cleanup failure so it cannot accept new work.
 
-The Core Host API reports reservations and owner trace IDs for the allocator selected by the current client. Use `dagger machine ps` to list reservations, `dagger machine inspect NAME` for one reservation, and `dagger machine capacity` for VM counts. Use `dagger machine stop NAME` to stop a managed machine. Stop blocks new work and waits for active work to finish. The `--force` flag permits the stop to interrupt active work. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
+The Core Host API reports reservations and owner trace IDs for the allocator selected by the current client. Use `dagger machine ps` to list reservations, `dagger machine inspect NAME` for one reservation, and `dagger machine capacity` for VM counts. Use `dagger machine stop NAME` to stop a managed VM. Stop blocks new work and waits for active work to finish. The `--force` flag permits the stop to interrupt active work. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
 
-## 6. Machine acquisition
+## 6. VM acquisition
 
 ### 6.1 Lease lifecycle
 
-Acquire capacity rather than provision VMs. A provider can boot a local or remote VM or request a private VM from an allocator. A pool can contain one machine.
+Request a VM lease from the provider. A provider can boot a local or remote VM or request a private VM from an allocator. A pool can contain one VM.
 
-The Engine selects a compatible provider and requests a lease. The provider controls availability, reservations, reset and capacity release. The Engine controls the lease lifetime and machine-state dependencies.
+The Engine selects a compatible provider and requests a lease. The provider controls availability, reservations, reset and capacity release. The Engine controls the lease lifetime and VM state dependencies.
 
 On evaluation, the Engine performs these steps:
 
 1. Resolve environment identity without a reservation, if possible.
 2. Check the applicable caches.
 3. Resolve independent inputs before requesting scarce capacity.
-4. Acquire capacity only for work that requires a machine.
+4. Acquire capacity only for work that requires a VM.
 5. Execute the work and collect outputs.
 6. Release the lease when no remaining consumer requires its live state.
 
@@ -206,21 +200,21 @@ MachineLease {
 | Operation | Contract |
 |---|---|
 | `ResolveEnvironment(requirements)` | Return a compatible base identity and capabilities without a lease when possible. |
-| `Acquire(environment, mode, state, requestID)` | Allocate a private compatible VM and restore the requested state. |
-| `Connect(lease, endpoint)` | Open an authorized stream to a machine endpoint. |
-| `Forward(lease, serviceHandle)` | Expose a specific authorized Engine service to the machine. |
+| `Acquire(environment, mode, state, requestID)` | Reserve a compatible VM and restore the requested state when necessary. |
+| `Connect(lease, endpoint)` | Open an authorized stream to a VM endpoint. |
+| `Forward(lease, serviceHandle)` | Expose a specific authorized Engine service to the VM. |
 | `Renew(lease)` | Extend or confirm a lease if the provider requires renewal. |
 | `Release(lease)` | Clean up the allocation and return capacity. |
 
-`Acquire` must support cancellation and idempotent retries. `Release` must be idempotent. A lease must identify the allocation, not only the physical machine.
+`Acquire` must support cancellation and idempotent retries. `Release` must be idempotent. A lease must identify its allocation.
 
 Providers can add snapshot operations to create, inspect, retain and release references. `Acquire` can accept a snapshot reference as the requested state. The Engine, not the provider, controls replay of system commands.
 
-Use the same contract for Engine-native providers and the Mac session attachable. The attachable supplies allocation and connectivity, not arbitrary commands on the provider host. The Engine runs SSH commands on the allocated guest through the authorized connection.
+Use the same contract for Engine-native providers and the Mac session attachable. The attachable supplies allocation and connectivity, not arbitrary commands on the provider host. The Engine runs SSH commands on the allocated VM through the authorized connection.
 
 ### 6.3 Remote VM hosts
 
-`DAGGER_MAC_HOST=studio` selects the trusted SSH host named `studio`. Use the matching Dagger CLI on the remote VM host. SSH transports the provider protocol over standard input and output. The remote allocator resolves supported images, owns its own capacity, runs the VM, and reclaims it after disconnect. Application commands execute in the guest. Guest-side workers have no access to the SSH connection to the VM host. The host key must be known to the client.
+`DAGGER_MAC_HOST=studio` selects the trusted SSH host named `studio`. Use the matching Dagger CLI on the remote VM host. SSH transports the provider protocol over standard input and output. The remote allocator resolves supported images, owns its own capacity, runs the VM, and reclaims it after disconnect. Application commands execute in the VM. VM workers have no access to the SSH connection to the VM host. The host key must be known to the client.
 
 ## 7. Providers and configuration
 
@@ -243,7 +237,7 @@ A provider maps macOS and Xcode selectors to available images. A provider-specif
 
 On a supported Apple silicon host, a Dagger installation is sufficient to request a local Mac. The user can run `dagger -m core api call mac terminal` without provider configuration, a separate runtime installation, or a prepared VM.
 
-Keep the Cua daemon for the prototype. Dagger selects the image, caches immutable bases and snapshots, and caches action results. When an action needs a VM, the CLI downloads and verifies a pinned Cua executable and starts it on a private Unix socket. Cua installs a pinned Lume release and calls Lume to pull the image, clone the base, and start the VM. Lume runs the guest using Apple’s Virtualization.framework. Concurrent callers share initialization. VM setup runs headlessly and reports progress in the Dagger trace. [Lume architecture](https://cua.ai/docs/lume)
+Keep the Cua daemon for the prototype. Dagger selects the image, caches immutable bases and snapshots, and caches action results. When an action needs a VM, the CLI downloads and verifies a pinned Cua executable and starts it on a private Unix socket. Cua installs a pinned Lume release and calls Lume to pull the image, clone the base, and start the VM. Lume runs the VM using Apple’s Virtualization.framework. Concurrent callers share initialization. VM setup runs headlessly and reports progress in the Dagger trace. [Lume architecture](https://cua.ai/docs/lume)
 
 The pinned Sequoia image transfers 19.78 GB (18.42 GiB) on first use. Lume verifies individual chunks and can reuse completed chunks across attempts. Cua 0.31.13 disables this cache in its private Lume configuration. The prototype reuses a completed base, but an interrupted first pull can download the entire image again. [Cua configuration](https://github.com/trycua/cua/blob/cua-sdk-v0.31.13/libs/cua/crates/cua-vmm/src/lume/builtin.rs#L609-L645) · [Lume chunk cache](https://github.com/trycua/cua/blob/lume-v0.7.0/libs/lume/src/ContainerRegistry/ImageContainerRegistry.swift#L888-L906)
 
@@ -251,25 +245,25 @@ Before shipping, show the compressed transfer size before the image pull starts.
 
 Reconsider direct Lume integration if Cua repeatedly prevents Dagger from controlling local VM behavior through its API or configuration. Dagger could still install Lume automatically. It would then own runtime installation, the image pull and clone sequence, progress reporting, and cleanup after a failed request. Both approaches need the same image bytes on an empty host.
 
-The local provider uses public upstream macOS images. Dagger maintains a small manifest of supported images, immutable registry digests, verified macOS builds, architecture, host compatibility, and any verified Xcode version. An omitted version prefers a supported image in the host’s macOS major version, then another compatible default. A major version such as `15` selects a supported build in that series. A more specific request such as `15.2` must match the requested release. If no image satisfies all requirements, report the available versions before downloading a runtime or booting a VM. Cua currently documents public image tags for macOS 15 and 26. A major tag alone cannot establish a particular guest build. [Cua image catalog](https://cua.ai/docs/cua-sdk/reference/os-image-catalog)
+The local provider uses public upstream macOS images. Dagger maintains a small manifest of supported images, immutable registry digests, verified macOS builds, architecture, host compatibility, and any verified Xcode version. An omitted version prefers a supported image in the host’s macOS major version, then another compatible default. A major version such as `15` selects a supported build in that series. A more specific request such as `15.2` must match the requested release. If no image satisfies all requirements, report the available versions before downloading a runtime or booting a VM. Cua currently documents public image tags for macOS 15 and 26. A major tag alone cannot establish a particular VM build. [Cua image catalog](https://cua.ai/docs/cua-sdk/reference/os-image-catalog)
 
-Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and guest preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Apply the placement rules in section 5 when a command needs a guest.
+Resolve the base from manifest metadata before the DagQL cache lookup. Include the immutable base digest and VM preparation revision in the environment identity. A cache hit can complete without starting Cua or downloading the image. On a miss, pull the pinned base, prepare the Dagger worker, and reuse the base on subsequent calls. Apply the placement rules in section 5 when a command needs a VM.
 
-During preparation, give each guest its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. Enable Apple Screen Sharing with registered-user authentication. Keep the generated password in the allocation's private directory on the CLI host until the allocation is removed.
+During preparation, give each VM its allocation hostname and the local account `dagger` with home `/Users/dagger`. Rotate the image password and pin SSH keys before the CLI opens a session. Enable Apple Screen Sharing with registered-user authentication. Keep the generated password in the allocation's private directory on the CLI host until the allocation is removed.
 
-On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed guest or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
+On macOS, `dagger mac desktop` opens the same loopback service tunnel as the Core API. Screen Sharing receives the username and prompts for the password. For a managed VM or a registration with a saved desktop password, the CLI copies the password to the host clipboard for up to 90 seconds. The password stays out of command arguments, GraphQL results, and traces. The host's Universal Clipboard settings apply.
 
-Stop a private guest when its operation ends. Retain the selected disk outputs and the cached base image. Release a shared guest when its last command finishes and its idle grace period expires.
+Stop a private VM when its operation ends. Retain the selected disk outputs and the cached base image. Release a shared VM when its last command finishes and its idle grace period expires.
 
 Earlier measurements with a cached Sequoia image on an M3 Max showed 26 and 29 seconds from lease request to a ready worker. Each VM had four virtual CPUs and 8 GiB of memory. Measure private clone, boot, capture and release times separately for the current design.
 
 Use the local provider on a trusted Mac. Cua exposes its control API through a private Unix socket. Its current Lume backend also exposes a host-local HTTP control port without authentication. Other accounts with access to that host must be trusted.
 
-Verify first use with the release CLI on an Apple silicon Mac under a standard user account with Gatekeeper enabled and an empty runtime cache. The shell must open without an administrator password or a security override. Open a guest shell, run two independent branches and verify their files stay separate, and repeat after a CLI restart. Check a missing exact version and a remote cache hit with no local VM. Record the fetched image digest, actual guest build, and whether a host window opened.
+Verify first use with the release CLI on an Apple silicon Mac under a standard user account with Gatekeeper enabled and an empty runtime cache. The shell must open without an administrator password or a security override. Open a VM shell, run two independent branches and verify their files stay separate, and repeat after a CLI restart. Check a missing exact version and a remote cache hit with no local VM. Record the fetched image digest, actual VM build, and whether a host window opened.
 
 ### 7.3 Client configuration
 
-Optional user `config.toml` entries describe machines available to the client. The client can supply this configuration to trusted Engine provider code as necessary.
+Optional user `config.toml` entries describe VMs available to the client. The client can supply this configuration to trusted Engine provider code as necessary.
 
 ```toml
 [[machines]]
@@ -295,7 +289,7 @@ This is illustrative syntax. A single endpoint can describe a pool of one. Admin
 
 The Engine must select only providers that satisfy the explicit requirements. Provider precedence, queue policy and fallback among equivalent providers remain open decisions.
 
-Keep credentials out of configuration files and logs. Use scoped credentials, agent delegation or short-lived authorization as applicable. Application modules and guest workloads must not receive cloud provider credentials.
+Keep credentials out of configuration files and logs. Use scoped credentials, agent delegation or short-lived authorization as applicable. Application modules and VM workloads must not receive cloud provider credentials.
 
 Treat configuration supplied by untrusted repository code as a request, not as infrastructure authorization.
 
@@ -306,31 +300,31 @@ Buildbarn implements native workspace execution in Core. It has the same archite
 The Engine must perform these functions:
 
 - Configure or connect to compatible schedulers, workers and content-addressable storage (CAS).
-- Assign each worker the selected machine state and a lease for one command.
+- Assign each worker the selected VM state and a lease for one command.
 - Translate container commands into REAPI actions with a verified input and the selected capture policy.
 - Transfer outputs with the file metadata that native tools require.
 - Handle cancellation, timeouts, failure and retries.
 - Associate remote execution results and resource measurements with the original DagQL trace.
 
-Each command owns its worker, including when several workers run in one guest.
+Each command owns its worker, including when several workers run in one VM.
 
 Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it with preinstalled workers. Correctness must not depend on a provider-specific bootstrap mechanism.
 
 ### 8.1 Cache and telemetry
 
-The action identity must include the machine-state identity, container input identity, command, environment, discard flags and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
+The action identity must include the VM state identity, container input identity, command, environment, execution method and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
 
-A module function can select one or more Macs in its body. The engine records each selector and the identity of the pinned environment that satisfied it. An enclosing module function inherits these observations, including when a child call hits the cache. Before reusing the module result, the engine asks the current client to resolve each selector from provider metadata. This check must not start a VM or contact an SSH guest. A different identity requires a new result. A change to an unselected machine does not affect the key.
+A module function can select one or more Mac VMs in its body. The engine records each selector and the identity of the pinned environment that satisfied it. An enclosing module function inherits these observations, including when a child call hits the cache. Before reusing the module result, the engine asks the current client to resolve each selector from provider metadata. This check must not start a VM or contact an SSH VM. A different identity requires a new result. A change to an unselected VM does not affect the key.
 
-If the client cannot verify a stable base, the module result is private to that execution. Private VM actions, including root commands, can reuse a result if the current provider can validate and pin its machine state. A cached root action or its descendant still requires permission to run root commands. Each continuation gets an independent clone of the saved disk. Secrets, interactive work, uncached actions and commands that use their nested Dagger session remain private. A cached container action can still supply the compiled output when the engine must recreate a session-bound file handle. Modules need no special function cache annotation or machine argument.
+If the client cannot verify a stable base, the module result is private to that execution. Private VM actions, including root commands, can reuse a result if the current provider can validate and pin its VM state. A cached root action or its descendant still requires permission to run root commands. Eligible `withExec` continuations can share a running VM from the saved snapshot. `withSystemExec` continuations use an independent VM. Results from actions with secrets, interactive work, uncached actions and commands that use their nested Dagger session remain private to that execution. A cached container action can still supply the compiled output when the engine must recreate a session-bound file handle. Modules need no special function cache annotation or VM argument.
 
 Hardware-dependent tests and commands that observe mutable external state need a conservative cache policy. Exclusive occupancy alone does not make these commands deterministic.
 
-Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, machine startup, worker setup, data transfer and execution separately.
+Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, VM startup, worker setup, data transfer and execution separately.
 
-To group commands by guest, find the `Acquire shared Mac VM` span under each `MacContainer.withExec` call and read its `dagger.mac.vm` attribute. The managed provider records this name on shared VM allocations. A command served from the Dagger cache has no allocation span.
+To group commands by VM, find the `Acquire shared Mac VM` span under each `MacContainer.withExec` call and read its `dagger.mac.vm` attribute. The managed provider records this name on shared VM allocations. A command served from the Dagger cache has no allocation span.
 
-Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private guest.
+Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private VM.
 
 Associate command logs and resource measurements with the public `MacContainer.withExec` call. For a private command, stream stdout and stderr as the command writes them. A command with secret variables buffers both streams until Dagger can redact the complete output. Retain the final stdout for `stdout()`. Use the Engine trace clock for display and the worker clock for elapsed time.
 
@@ -343,12 +337,12 @@ The provider configures workers on the allocated VM. The worker needs authentica
 A candidate path for local or remote Cua control is:
 
 ```text
-Engine <-> session <-> CLI <-> SSH <-> VM host allocator <-> guest Mac
+Engine <-> session <-> CLI <-> SSH <-> VM host allocator <-> Mac VM
 ```
 
-The CLI forwards the provider protocol over SSH to a matching CLI on the remote VM host. Use separate guest SSH connections and reverse tunnels for authorized Engine services. Prefer direct authenticated data connections when available, particularly for large artifacts.
+The CLI forwards the provider protocol over SSH to a matching CLI on the remote VM host. Use separate VM SSH connections and reverse tunnels for authorized Engine services. Prefer direct authenticated data connections when available, particularly for large artifacts.
 
-The default local Cua guest can resolve public DNS names and make outbound HTTPS connections. Its gateway blocks access to private networks. The explicit Lume `gateway` mode is a restricted network for workloads that receive their inputs through Dagger.
+The default local Cua VM can resolve public DNS names and make outbound HTTPS connections. Its gateway blocks access to private networks. The explicit Lume `gateway` mode is a restricted network for workloads that receive their inputs through Dagger.
 
 Control access does not establish worker data access. NAT does not establish egress isolation. Test both directions through remote hosts and restrictive networks.
 
@@ -356,11 +350,11 @@ Restrict connections to authorized endpoints and services. Do not expose the Eng
 
 ### 9.1 Service bindings and exposed ports
 
-Use `withServiceBinding("docker", service)` to select a Dagger service. Give its endpoint to a client with `withServiceEndpointVariable("DOCKER_HOST", "docker", 2375, scheme: "tcp")`. The port argument selects the TCP port exposed by the service. Each command gets a guest listener port when it starts. Read the variable inside the command. A later command can receive a different port.
+Use `withServiceBinding("docker", service)` to select a Dagger service. Give its endpoint to a client with `withServiceEndpointVariable("DOCKER_HOST", "docker", 2375, scheme: "tcp")`. The port argument selects the TCP port exposed by the service. Each command gets a VM listener port when it starts. Read the variable inside the command. A later command can receive a different port.
 
-The provider publishes the alias, the service hostname, and its full Dagger DNS name in the guest. The port selects the backend. Two clients can use the same name with different ports. The engine checks the selected service and its exposed port before forwarding traffic through SSH and the Dagger session. The guest listener accepts connections from processes that can reach its address. Giving a command an endpoint does not authenticate the connecting process. The provider releases the listener when the command ends.
+The provider publishes the alias, the service hostname, and its full Dagger DNS name in the VM. The port selects the backend. Two clients can use the same name with different ports. The engine checks the selected service and its exposed port before forwarding traffic through SSH and the Dagger session. The VM listener accepts connections from processes that can reach its address. Giving a command an endpoint does not authenticate the connecting process. The provider releases the listener when the command ends.
 
-A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general guest port exposure are future work. The existing `desktop` service exposes VNC.
+A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general VM port exposure are future work. The existing `desktop` service exposes VNC.
 
 ## 10. Dagger Cloud and client contexts
 
@@ -368,7 +362,7 @@ Cloud supports the same Core API for interactive sessions and unattended Cloud C
 
 Cloud supplies a virtual client with normal session attachables. The virtual client can route allocation requests to managed capacity or to an authorized customer gateway. Engine-native providers remain available when infrastructure policy permits them.
 
-A customer can bind a flavor to managed machines, BYOC capacity or a private hardware pool. Pipeline code does not select the allocator.
+A customer can bind a flavor to managed VMs, BYOC capacity or a private hardware pool. Pipeline code does not select the allocator.
 
 ### 10.1 Gateway
 
@@ -380,7 +374,7 @@ dagger gateway --context hardware-lab
 
 The gateway connects outbound to Cloud. It supplies the same client attachables as an interactive CLI. It does not run the DAG and is not a remote Engine.
 
-The gateway can expose authorized machine providers, secret stores, Git and registry access, private services, LLM endpoints and filesystem resources. Enable each capability explicitly. Do not expose the CLI host's full environment, SSH agent or network by default.
+The gateway can expose authorized VM providers, secret stores, Git and registry access, private services, LLM endpoints and filesystem resources. Enable each capability explicitly. Do not expose the CLI host's full environment, SSH agent or network by default.
 
 Use the same `[[machines]]` configuration for an interactive CLI and a gateway. A separate gateway allocation protocol is unnecessary.
 
@@ -417,7 +411,7 @@ clientBindings:
     context: corporate
 ```
 
-The selected context supplies the normal attachable operations. The requested architecture and OS and toolchain versions select a compatible guest. A secret name selects a secret. The pipeline does not select a context or gateway.
+The selected context supplies the normal attachable operations. The requested architecture and OS and toolchain versions select a compatible VM. A secret name selects a secret. The pipeline does not select a context or gateway.
 
 Do not merge contexts implicitly. Untrusted PR changes must not grant additional capabilities. If a context is unavailable, wait or fail according to trusted policy. Never substitute a more privileged context.
 
@@ -439,7 +433,7 @@ sequenceDiagram
         C->>A: Acquire authorized capacity
         A-->>C: Lease and connection
         C-->>E: Lease and connection
-        E->>W: Prepare machine or execute action
+        E->>W: Prepare VM or execute action
         W-->>E: Result and measurements
         E->>C: Release
         C->>A: Release
@@ -511,7 +505,7 @@ Native-First Composition uses the native toolchain configuration as the source o
 
 The module must expose lazy build artifacts and checks. Separate test compilation from execution. Use native Xcode operations to enumerate tests and run selected batches. Validate compiled test artifact portability, simulator behavior and test result attribution.
 
-Use a native configuration extension only for requirements that Xcode cannot express. Examples include exclusive machine access and a hardware flavor. Validate the extension point before standardizing its syntax.
+Use a native configuration extension only for requirements that Xcode cannot express. Examples include exclusive VM access and a hardware flavor. Validate the extension point before standardizing its syntax.
 
 DAG links let modules consume artifacts from other modules. Explicit contextual arguments carry the effective target platform where necessary. The module maps native configuration to Core requirements. The provider does not interpret Xcode configuration or DAG links.
 
@@ -524,9 +518,9 @@ Start with a known Mac and a small set of native commands. Prove the state and l
 | Stage | Deliverable | Acceptance test |
 |---|---|---|
 | 1. Container execution | Buildbarn worker and `MacContainer` | Execute a native command. Capture outputs and metadata. Compose two actions. Verify independent branches, cancellation and traces. |
-| 2. Allocation | Local provider and remote VM host | Two independent Engines cannot reserve the same exclusive capacity. Cancelled or disconnected clients cannot leave unsafe reusable machines. |
-| 3. System state | `MacContainer.withExec()` and VM capture | Prepare a Mac, branch into two states, restore each state, and verify cache reuse. Verify that an unsupported provider fails before execution. |
-| 4. Capture modes | Independent machine and container discard flags | Exercise all four combinations and branch isolation. Verify release after failed capture. |
+| 2. Allocation | Local provider and remote VM host | Two independent Engines cannot reserve the same exclusive capacity. Cancelled or disconnected clients cannot leave unsafe reusable VMs. |
+| 3. System state | `MacContainer.withSystemExec()` and VM capture | Prepare a Mac, branch into two states, restore each state, and verify cache reuse. Verify that an unsupported provider fails before execution. |
+| 4. Capture modes | Workspace and VM state | Verify scope for both execution methods and branch isolation. Verify release after failed capture. |
 | 5. Network and managed provider | Mac attachable and Namespace candidate | Run through a remote CLI host. Validate worker data access, scoped credentials, and cloud environment selectors. |
 | 6. Xcode | Native Xcode module | Compile once and execute selected test batches. Report individual test results. Run the same project on compatible local and managed Macs. |
 | 7. Cloud | Managed allocator, virtual client, gateway and contexts | Run an unattended Check against a private hardware flavor. Retrieve an authorized private secret. Deny unauthorized access and release capacity after failure. |
@@ -536,15 +530,15 @@ Stages describe dependencies, not delivery dates. System snapshot and replay sem
 
 ## 14. Open decisions and verification
 
-The single MacContainer type, independent capture flags, guest placement and lease lifetime are design decisions. The following items require prototype results before the team finalizes the implementation.
+The single MacContainer type, the two execution methods, VM placement and lease lifetime are design decisions. The following items require prototype results before the team finalizes the implementation.
 
 | Area | Decision or test |
 |---|---|
 | System state | Define snapshot consistency, persistent state boundaries, replay identity and cache scope for non-deterministic commands. |
 | Container files | Verify deletion, metadata, symlink handling, path resolution and action composition. |
-| Leases | Specify fencing, renewal, cleanup, provider selection and guest scheduling. |
+| Leases | Specify fencing, renewal, cleanup, provider selection and VM scheduling. |
 | Security | Validate actual macOS isolation controls. Define a provider qualification policy for mutually untrusted workloads. |
-| Provider support | Audit Cua/Lume APIs and licensing. Test snapshot and clone performance. Confirm Namespace selectors. Verify static machine reset support. |
+| Provider support | Audit Cua/Lume APIs and licensing. Test snapshot and clone performance. Confirm Namespace selectors. Verify reset support for a registered SSH host. |
 | Buildbarn | Verify native worker and runner support, scheduler constraints, file metadata, cancellation and resource measurements. |
 | Network | Prove local, remote-host and Cloud connections under failure and restrictive network policies. |
 | Cloud | Specify context authorization, equivalent gateway failover, capability scopes and active-session revocation. |

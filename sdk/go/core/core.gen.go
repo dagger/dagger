@@ -13456,7 +13456,7 @@ func (r *Host) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Inspect a machine reservation on the current client's host.
+// Inspect a VM reservation on the current client's host.
 func (r *Host) Machine(name string) *HostMachine {
 	q := r.query.Select("machine")
 	q = q.Arg("name", name)
@@ -13467,7 +13467,7 @@ func (r *Host) Machine(name string) *HostMachine {
 	}
 }
 
-// Read machine capacity from the current client's host.
+// Read VM capacity from the current client's host.
 func (r *Host) MachineCapacity() *HostMachineCapacity {
 	q := r.query.Select("machineCapacity")
 
@@ -13477,7 +13477,7 @@ func (r *Host) MachineCapacity() *HostMachineCapacity {
 	}
 }
 
-// List machine reservations on the current client's host and report any inventory warnings.
+// List VM reservations on the current client's host and report any inventory warnings.
 func (r *Host) MachineInventory() *HostMachineInventory {
 	q := r.query.Select("machineInventory")
 
@@ -13514,11 +13514,11 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 
 // HostStopMachineOpts contains options for Host.StopMachine
 type HostStopMachineOpts struct {
-	// Permit stopping a machine with active operations.
+	// Permit stopping a VM with active operations.
 	Force bool
 }
 
-// Stop a machine reservation on the current client's host.
+// Stop a VM reservation on the current client's host.
 func (r *Host) StopMachine(ctx context.Context, name string, opts ...HostStopMachineOpts) error {
 	if r.stopMachine != nil {
 		return nil
@@ -13593,7 +13593,7 @@ func (r *Host) AsNode() Node {
 	}
 }
 
-// A machine reservation on the current client's host.
+// A VM reservation on the current client's host.
 type HostMachine struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -13639,7 +13639,7 @@ func (r *HostMachine) ActiveOperations(ctx context.Context) (int, error) {
 	return response, q.Execute(ctx)
 }
 
-// Host that supplies this machine.
+// Host that supplies this VM.
 func (r *HostMachine) Host(ctx context.Context) (string, error) {
 	if r.host != nil {
 		return *r.host, nil
@@ -13724,7 +13724,7 @@ func (r *HostMachine) Mode(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// Machine name on the provider.
+// VM name on the provider.
 func (r *HostMachine) Name(ctx context.Context) (string, error) {
 	if r.name != nil {
 		return *r.name, nil
@@ -13737,7 +13737,7 @@ func (r *HostMachine) Name(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// Machine provider.
+// VM provider.
 func (r *HostMachine) Provider(ctx context.Context) (string, error) {
 	if r.provider != nil {
 		return *r.provider, nil
@@ -13782,7 +13782,7 @@ func (r *HostMachine) AsNode() Node {
 	}
 }
 
-// A snapshot of machine capacity on the current client's host.
+// A snapshot of VM capacity on the current client's host.
 type HostMachineCapacity struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -13812,7 +13812,7 @@ func (r *HostMachineCapacity) withLoadedID(q *querybuilder.Selection, id ID) *Ho
 	return &HostMachineCapacity{query: q, id: &id}
 }
 
-// Host that supplies these machines.
+// Host that supplies these VMs.
 func (r *HostMachineCapacity) Host(ctx context.Context) (string, error) {
 	if r.host != nil {
 		return *r.host, nil
@@ -13871,7 +13871,7 @@ func (r *HostMachineCapacity) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Configured limit on running machines, if known.
+// Configured limit on running VMs, if known.
 func (r *HostMachineCapacity) Limit(ctx context.Context) (int, error) {
 	if r.limit != nil {
 		return *r.limit, nil
@@ -13884,7 +13884,7 @@ func (r *HostMachineCapacity) Limit(ctx context.Context) (int, error) {
 	return response, q.Execute(ctx)
 }
 
-// Observed number of running machines, if known. More machines can be running.
+// Observed number of running VMs, if known. More VMs can be running.
 func (r *HostMachineCapacity) ObservedRunning(ctx context.Context) (int, error) {
 	if r.observedRunning != nil {
 		return *r.observedRunning, nil
@@ -13929,7 +13929,7 @@ func (r *HostMachineCapacity) AsNode() Node {
 	}
 }
 
-// A snapshot of machine reservations on the current client's host.
+// A snapshot of VM reservations on the current client's host.
 type HostMachineInventory struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -14001,7 +14001,7 @@ func (r *HostMachineInventory) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Machine reservations in this snapshot.
+// VM reservations in this snapshot.
 func (r *HostMachineInventory) Machines(ctx context.Context) ([]HostMachine, error) {
 	q := r.query.Select("machines")
 
@@ -16962,9 +16962,11 @@ func (r *ListTypeDef) AsNode() Node {
 
 // An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
 //
-// Eligible unprivileged builds can share a virtual machine when they discard machine changes. On a shared machine, each command can write only in its workspace and its own temporary directory. Use TMPDIR for temporary files. On a private machine, commands can access other guest files with their macOS user's permissions.
+// Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
 //
-// A service binding gives a command a guest-local endpoint. Any process in the guest that knows the address and port can connect.
+// Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+//
+// A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
 type MacContainer struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -17077,7 +17079,7 @@ func (r *MacContainer) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Read standard output from the last withExec. Fails if no command has run.
+// Read standard output from the last command. Fails if no command has run.
 func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
 	if r.stdout != nil {
 		return *r.stdout, nil
@@ -17104,7 +17106,7 @@ func (r *MacContainer) Sync() *MacContainer {
 type MacContainerTerminalOpts struct {
 	// Executable and arguments for the interactive session. An empty list opens /bin/zsh.
 	Cmd []string
-	// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
 	DisableDaggerInDagger bool
 }
 
@@ -17159,17 +17161,11 @@ type MacContainerWithExecOpts struct {
 	NoCache bool
 	// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
 	TimeoutSeconds int
-	// Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
-	AsRoot bool
-	// Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
-	DiscardMachineChanges bool
-	// Keep the input workspace files. Command output and the machine capture setting still apply.
-	DiscardContainerChanges bool
-	// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
 	DisableDaggerInDagger bool
 }
 
-// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+// Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
 func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts) *MacContainer {
 	q := r.query.Select("withExec")
 	refetchID := r.refetchID
@@ -17182,18 +17178,6 @@ func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts)
 		// `timeoutSeconds` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
 			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
-		}
-		// `asRoot` optional argument
-		if !querybuilder.IsZeroValue(opts[i].AsRoot) {
-			q = q.Arg("asRoot", opts[i].AsRoot)
-		}
-		// `discardMachineChanges` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DiscardMachineChanges) {
-			q = q.Arg("discardMachineChanges", opts[i].DiscardMachineChanges)
-		}
-		// `discardContainerChanges` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DiscardContainerChanges) {
-			q = q.Arg("discardContainerChanges", opts[i].DiscardContainerChanges)
 		}
 		// `disableDaggerInDagger` optional argument
 		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
@@ -17221,7 +17205,7 @@ func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
 	}
 }
 
-// Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+// Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
 func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacContainer {
 	assertNotNil("secret", secret)
 	q := r.query.Select("withSecretVariable")
@@ -17234,7 +17218,7 @@ func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacConta
 	}
 }
 
-// Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
+// Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
 func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacContainer {
 	assertNotNil("service", service)
 	q := r.query.Select("withServiceBinding")
@@ -17269,6 +17253,43 @@ func (r *MacContainer) WithServiceEndpointVariable(name string, alias string, po
 	return &MacContainer{
 		query:     q,
 		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerWithSystemExecOpts contains options for MacContainer.WithSystemExec
+type MacContainerWithSystemExecOpts struct {
+	// Run even if Dagger has a cached result for these inputs.
+	NoCache bool
+	// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+	TimeoutSeconds int
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+	DisableDaggerInDagger bool
+}
+
+// Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+func (r *MacContainer) WithSystemExec(args []string, opts ...MacContainerWithSystemExecOpts) *MacContainer {
+	q := r.query.Select("withSystemExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+	}
+	q = q.Arg("args", args)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: refetchID,
 	}
 }
 
@@ -20195,15 +20216,15 @@ func (r *Query) LLMContent() *LLMContent {
 
 // MacOpts contains options for Query.Mac
 type MacOpts struct {
-	// Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+	// Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
 	Arch string
 	// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
 	MacOSVersion string
-	// Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+	// Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
 	XcodeVersion string
 }
 
-// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
 func (r *Query) Mac(opts ...MacOpts) *MacContainer {
 	q := r.query.Select("mac")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -28169,7 +28190,7 @@ func NewLLMContent() *LLMContent {
 	return root.LLMContent()
 }
 
-// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
 func Mac(opts ...MacOpts) *MacContainer {
 	root := initRoot()
 	return root.Mac(opts...)

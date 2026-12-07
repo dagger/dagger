@@ -165,7 +165,7 @@ func (g *guest) connectCuaSSH(dir, name string) error {
 	return nil
 }
 
-var errCuaSSHSetup = errors.New("guest did not confirm Mac VM SSH setup")
+var errCuaSSHSetup = errors.New("Mac VM did not confirm SSH setup")
 var errCuaSSHSetupTimeout = fmt.Errorf("SSH setup timed out: %w", context.DeadlineExceeded)
 
 func cuaSSHSetupCommandError(ctx context.Context, stage string, err error) error {
@@ -184,8 +184,8 @@ func cuaSSHSetupResult(result []byte) (stage, confirmation string) {
 	for line := range strings.SplitSeq(strings.TrimSpace(string(result)), "\n") {
 		step, ok := strings.CutPrefix(line, "dagger-ssh-step ")
 		switch step {
-		case "find setup share", "set guest hostname", "end image desktop session", "rename guest account",
-			"update guest groups", "install SSH keys", "check SSH settings", "change guest password",
+		case "find setup share", "set VM hostname", "end image desktop session", "rename VM account",
+			"update VM account groups", "install SSH keys", "check SSH settings", "change VM password",
 			"configure sudo", "enable Screen Sharing":
 			if ok && !confirmed {
 				stage = step
@@ -220,7 +220,7 @@ for _ in $(/usr/bin/seq 1 60); do
   /bin/sleep 1
 done
 test -s "$share/nonce"
-step 'set guest hostname'
+step 'set VM hostname'
 for name in ComputerName LocalHostName HostName; do
   /usr/sbin/scutil --set "$name" "$guest_hostname"
 done
@@ -240,7 +240,7 @@ for _ in $(/usr/bin/seq 1 30); do
   /bin/sleep 1
 done
 if /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then exit 1; fi
-step 'rename guest account'
+step 'rename VM account'
 old_home=$(/usr/bin/dscl . -read "/Users/$image_user" NFSHomeDirectory)
 old_home=${old_home#NFSHomeDirectory: }
 home=/Users/$guest_user
@@ -250,7 +250,7 @@ test ! -e "$home"
 /usr/bin/dscl . -change "/Users/$image_user" NFSHomeDirectory "$old_home" "$home"
 /usr/bin/dscl . -change "/Users/$image_user" RecordName "$image_user" "$guest_user"
 /usr/bin/dscl . -create "/Users/$guest_user" RealName Dagger
-step 'update guest groups'
+step 'update VM account groups'
 groups=$(/usr/bin/dscl . -search /Groups GroupMembership "$image_user")
 # dscl prints a header for each group followed by the members on separate lines.
 printf '%s\n' "$groups" | /usr/bin/awk '/^[^[:space:]]+[[:space:]]+GroupMembership[[:space:]]*=/ {print $1}' | while read -r group; do
@@ -282,7 +282,7 @@ X11Forwarding no
 SSHD
 step 'check SSH settings'
 /usr/sbin/sshd -t
-step 'change guest password'
+step 'change VM password'
 password=$(/bin/cat "$share/password")
 /usr/bin/dscl . -passwd "/Users/$guest_user" "$bootstrap_password" "$password" >/dev/null
 /usr/bin/dscl . -authonly "$guest_user" "$password" >/dev/null

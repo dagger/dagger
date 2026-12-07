@@ -12227,7 +12227,7 @@ pub struct HostServiceOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct HostStopMachineOpts {
-    /// Permit stopping a machine with active operations.
+    /// Permit stopping a VM with active operations.
     #[builder(setter(into, strip_option), default)]
     pub force: Option<bool>,
 }
@@ -12485,7 +12485,7 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// List machine reservations on the current client's host and report any inventory warnings.
+    /// List VM reservations on the current client's host and report any inventory warnings.
     pub fn machine_inventory(&self) -> HostMachineInventory {
         let query = self.selection.select("machineInventory");
         HostMachineInventory {
@@ -12494,11 +12494,11 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Inspect a machine reservation on the current client's host.
+    /// Inspect a VM reservation on the current client's host.
     ///
     /// # Arguments
     ///
-    /// * `name` - Exact name as reported by the machine inventory.
+    /// * `name` - Exact name as reported by the VM inventory.
     pub fn machine(&self, name: impl Into<String>) -> HostMachine {
         let mut query = self.selection.select("machine");
         query = query.arg("name", name.into());
@@ -12508,7 +12508,7 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Read machine capacity from the current client's host.
+    /// Read VM capacity from the current client's host.
     pub fn machine_capacity(&self) -> HostMachineCapacity {
         let query = self.selection.select("machineCapacity");
         HostMachineCapacity {
@@ -12517,22 +12517,22 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Stop a machine reservation on the current client's host.
+    /// Stop a VM reservation on the current client's host.
     ///
     /// # Arguments
     ///
-    /// * `name` - Exact name as reported by the machine inventory.
+    /// * `name` - Exact name as reported by the VM inventory.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn stop_machine(&self, name: impl Into<String>) -> Result<Void, DaggerError> {
         let mut query = self.selection.select("stopMachine");
         query = query.arg("name", name.into());
         query.execute(self.graphql_client.clone()).await
     }
-    /// Stop a machine reservation on the current client's host.
+    /// Stop a VM reservation on the current client's host.
     ///
     /// # Arguments
     ///
-    /// * `name` - Exact name as reported by the machine inventory.
+    /// * `name` - Exact name as reported by the VM inventory.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub async fn stop_machine_opts(
         &self,
@@ -12589,17 +12589,17 @@ impl HostMachine {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Host that supplies this machine.
+    /// Host that supplies this VM.
     pub async fn host(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("host");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Machine provider.
+    /// VM provider.
     pub async fn provider(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("provider");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Machine name on the provider.
+    /// VM name on the provider.
     pub async fn name(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("name");
         query.execute(self.graphql_client.clone()).await
@@ -12672,17 +12672,17 @@ impl HostMachineCapacity {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Host that supplies these machines.
+    /// Host that supplies these VMs.
     pub async fn host(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("host");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Configured limit on running machines, if known.
+    /// Configured limit on running VMs, if known.
     pub async fn limit(&self) -> Result<isize, DaggerError> {
         let query = self.selection.select("limit");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Observed number of running machines, if known. More machines can be running.
+    /// Observed number of running VMs, if known. More VMs can be running.
     pub async fn observed_running(&self) -> Result<isize, DaggerError> {
         let query = self.selection.select("observedRunning");
         query.execute(self.graphql_client.clone()).await
@@ -12740,7 +12740,7 @@ impl HostMachineInventory {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Machine reservations in this snapshot.
+    /// VM reservations in this snapshot.
     pub async fn machines(&self) -> Result<Vec<HostMachine>, DaggerError> {
         let query = self.selection.select("machines");
         let query = query.select("id");
@@ -14901,18 +14901,21 @@ pub struct MacContainerWithServiceEndpointVariableOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct MacContainerWithExecOpts {
-    /// Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
-    #[builder(setter(into, strip_option), default)]
-    pub as_root: Option<bool>,
-    /// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+    /// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     #[builder(setter(into, strip_option), default)]
     pub disable_dagger_in_dagger: Option<bool>,
-    /// Keep the input workspace files. Command output and the machine capture setting still apply.
+    /// Run even if Dagger has a cached result for these inputs.
     #[builder(setter(into, strip_option), default)]
-    pub discard_container_changes: Option<bool>,
-    /// Keep the input guest filesystem state outside the workspace. Eligible unprivileged commands can share a virtual machine. On a shared machine, the command can write only in the workspace and its own temporary directory. Use TMPDIR for temporary files. Required with secret variables.
+    pub no_cache: Option<bool>,
+    /// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
     #[builder(setter(into, strip_option), default)]
-    pub discard_machine_changes: Option<bool>,
+    pub timeout_seconds: Option<isize>,
+}
+#[derive(Builder, Debug, PartialEq)]
+pub struct MacContainerWithSystemExecOpts {
+    /// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+    #[builder(setter(into, strip_option), default)]
+    pub disable_dagger_in_dagger: Option<bool>,
     /// Run even if Dagger has a cached result for these inputs.
     #[builder(setter(into, strip_option), default)]
     pub no_cache: Option<bool>,
@@ -14925,7 +14928,7 @@ pub struct MacContainerTerminalOpts<'a> {
     /// Executable and arguments for the interactive session. An empty list opens /bin/zsh.
     #[builder(setter(into, strip_option), default)]
     pub cmd: Option<Vec<&'a str>>,
-    /// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
+    /// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     #[builder(setter(into, strip_option), default)]
     pub disable_dagger_in_dagger: Option<bool>,
 }
@@ -14962,7 +14965,7 @@ impl MacContainer {
     ///
     /// # Arguments
     ///
-    /// * `path` - Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+    /// * `path` - Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
     /// * `directory` - Directory whose contents to copy.
     pub fn with_directory(
         &self,
@@ -14988,7 +14991,7 @@ impl MacContainer {
     ///
     /// # Arguments
     ///
-    /// * `path` - Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+    /// * `path` - Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
     /// * `file` - File whose contents to copy.
     pub fn with_file(&self, path: impl Into<String>, file: impl IntoID<Id>) -> MacContainer {
         let mut query = self.selection.select("withFile");
@@ -15010,7 +15013,7 @@ impl MacContainer {
     ///
     /// # Arguments
     ///
-    /// * `path` - Absolute guest path or path relative to the current working directory. Missing workspace directories are created.
+    /// * `path` - Absolute VM path or path relative to the current working directory. Missing workspace directories are created.
     pub fn with_workdir(&self, path: impl Into<String>) -> MacContainer {
         let mut query = self.selection.select("withWorkdir");
         query = query.arg("path", path.into());
@@ -15040,11 +15043,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
+    /// Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
     ///
     /// # Arguments
     ///
-    /// * `alias` - Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
+    /// * `alias` - Hostname in the VM for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
     /// * `service` - Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
     pub fn with_service_binding(
         &self,
@@ -15072,7 +15075,7 @@ impl MacContainer {
     ///
     /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
     /// * `alias` - Name of the service binding in this container, or its bound hostname.
-    /// * `port` - Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+    /// * `port` - Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn with_service_endpoint_variable(
         &self,
@@ -15096,7 +15099,7 @@ impl MacContainer {
     ///
     /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
     /// * `alias` - Name of the service binding in this container, or its bound hostname.
-    /// * `port` - Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+    /// * `port` - Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn with_service_endpoint_variable_opts<'a>(
         &self,
@@ -15118,7 +15121,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+    /// Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
     ///
     /// # Arguments
     ///
@@ -15144,7 +15147,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+    /// Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
     ///
     /// # Arguments
     ///
@@ -15162,7 +15165,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+    /// Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
     ///
     /// # Arguments
     ///
@@ -15184,14 +15187,54 @@ impl MacContainer {
         if let Some(timeout_seconds) = opts.timeout_seconds {
             query = query.arg("timeoutSeconds", timeout_seconds);
         }
-        if let Some(as_root) = opts.as_root {
-            query = query.arg("asRoot", as_root);
+        if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
+            query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
         }
-        if let Some(discard_machine_changes) = opts.discard_machine_changes {
-            query = query.arg("discardMachineChanges", discard_machine_changes);
+        MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
         }
-        if let Some(discard_container_changes) = opts.discard_container_changes {
-            query = query.arg("discardContainerChanges", discard_container_changes);
+    }
+    /// Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec(&self, args: Vec<impl Into<String>>) -> MacContainer {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_system_exec_opts(
+        &self,
+        args: Vec<impl Into<String>>,
+        opts: MacContainerWithSystemExecOpts,
+    ) -> MacContainer {
+        let mut query = self.selection.select("withSystemExec");
+        query = query.arg(
+            "args",
+            args.into_iter().map(|i| i.into()).collect::<Vec<String>>(),
+        );
+        if let Some(no_cache) = opts.no_cache {
+            query = query.arg("noCache", no_cache);
+        }
+        if let Some(timeout_seconds) = opts.timeout_seconds {
+            query = query.arg("timeoutSeconds", timeout_seconds);
         }
         if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
             query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
@@ -15256,7 +15299,7 @@ impl MacContainer {
     ///
     /// # Arguments
     ///
-    /// * `path` - Path relative to the working directory, or an absolute guest path.
+    /// * `path` - Path relative to the working directory, or an absolute VM path.
     pub fn directory(&self, path: impl Into<String>) -> Directory {
         let mut query = self.selection.select("directory");
         query = query.arg("path", path.into());
@@ -15270,7 +15313,7 @@ impl MacContainer {
     ///
     /// # Arguments
     ///
-    /// * `path` - Path relative to the working directory, or an absolute guest path.
+    /// * `path` - Path relative to the working directory, or an absolute VM path.
     pub fn file(&self, path: impl Into<String>) -> File {
         let mut query = self.selection.select("file");
         query = query.arg("path", path.into());
@@ -15280,7 +15323,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Read standard output from the last withExec. Fails if no command has run.
+    /// Read standard output from the last command. Fails if no command has run.
     pub async fn stdout(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("stdout");
         query.execute(self.graphql_client.clone()).await
@@ -16965,13 +17008,13 @@ pub struct Query {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct QueryMacOpts<'a> {
-    /// Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+    /// Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
     #[builder(setter(into, strip_option), default)]
     pub arch: Option<&'a str>,
     /// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
     #[builder(setter(into, strip_option), default)]
     pub mac_os_version: Option<&'a str>,
-    /// Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+    /// Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
     #[builder(setter(into, strip_option), default)]
     pub xcode_version: Option<&'a str>,
 }
@@ -17226,7 +17269,7 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+    /// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
     ///
     /// # Arguments
     ///
@@ -17239,7 +17282,7 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+    /// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
     ///
     /// # Arguments
     ///

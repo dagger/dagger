@@ -125,7 +125,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List machine reservations on the current client's host and report any inventory warnings.
+     * List VM reservations on the current client's host and report any inventory warnings.
      */
     public function machineInventory(): HostMachineInventory
     {
@@ -134,7 +134,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Inspect a machine reservation on the current client's host.
+     * Inspect a VM reservation on the current client's host.
      */
     public function machine(string $name): HostMachine
     {
@@ -144,7 +144,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Read machine capacity from the current client's host.
+     * Read VM capacity from the current client's host.
      */
     public function machineCapacity(): HostMachineCapacity
     {
@@ -153,7 +153,7 @@ class Host extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Stop a machine reservation on the current client's host.
+     * Stop a VM reservation on the current client's host.
      */
     public function stopMachine(string $name, ?bool $force = false): void
     {

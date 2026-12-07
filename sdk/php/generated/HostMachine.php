@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A machine reservation on the current client's host.
+ * A VM reservation on the current client's host.
  */
 class HostMachine extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -23,7 +23,7 @@ class HostMachine extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Host that supplies this machine.
+     * Host that supplies this VM.
      */
     public function host(): string
     {
@@ -32,7 +32,7 @@ class HostMachine extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Machine provider.
+     * VM provider.
      */
     public function provider(): string
     {
@@ -41,7 +41,7 @@ class HostMachine extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Machine name on the provider.
+     * VM name on the provider.
      */
     public function name(): string
     {

@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A snapshot of machine capacity on the current client's host.
+ * A snapshot of VM capacity on the current client's host.
  */
 class HostMachineCapacity extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -23,7 +23,7 @@ class HostMachineCapacity extends Client\AbstractObject implements Client\IdAble
     }
 
     /**
-     * Host that supplies these machines.
+     * Host that supplies these VMs.
      */
     public function host(): string
     {
@@ -32,7 +32,7 @@ class HostMachineCapacity extends Client\AbstractObject implements Client\IdAble
     }
 
     /**
-     * Configured limit on running machines, if known.
+     * Configured limit on running VMs, if known.
      */
     public function limit(): int
     {
@@ -41,7 +41,7 @@ class HostMachineCapacity extends Client\AbstractObject implements Client\IdAble
     }
 
     /**
-     * Observed number of running machines, if known. More machines can be running.
+     * Observed number of running VMs, if known. More VMs can be running.
      */
     public function observedRunning(): int
     {

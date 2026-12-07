@@ -72,7 +72,7 @@ func (p *Provider) Desktop(stream Machines_DesktopServer) (rerr error) {
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
 		}
-		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v. Check Screen Sharing in System Settings > General > Sharing on the Mac guest", port, err)
+		return status.Errorf(codes.Unavailable, "Mac Screen Sharing did not respond on port %d: %v. Check Screen Sharing in System Settings > General > Sharing in the Mac VM", port, err)
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
