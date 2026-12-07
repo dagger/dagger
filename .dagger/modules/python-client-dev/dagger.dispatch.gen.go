@@ -42,14 +42,14 @@ type functionSpec struct {
 }
 
 var functions = []functionSpec{
-	{Name: "pythonClientDev", Receiver: "PythonClientDev", FnName: "", Args: map[string]argumentSpec{"workspaceDir": {Required: false, Default: "", Encoding: "string"}, "sourcePath": {Required: false, Default: "\"sdk/python\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "pythonClientDev", Receiver: "PythonClientDev", FnName: "", Args: map[string]argumentSpec{"sourcePath": {Required: false, Default: "\"sdk/python\"", Encoding: "string"}, "clientDockerConfig": {Required: false, Default: "", Encoding: "string"}, "ws": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "build", Receiver: "PythonClientDev", FnName: "Build", Args: map[string]argumentSpec{"version": {Required: false, Default: "\"0.0.0\"", Encoding: "string"}}},
 	{Name: "clientLibrary", Receiver: "PythonClientDev", FnName: "ClientLibrary", Args: map[string]argumentSpec{}},
 	{Name: "devContainer", Receiver: "PythonClientDev", FnName: "DevContainer", Args: map[string]argumentSpec{}},
 	{Name: "docs", Receiver: "PythonClientDev", FnName: "Docs", Args: map[string]argumentSpec{}},
 	{Name: "libraries", Receiver: "PythonClientDev", FnName: "Libraries", Args: map[string]argumentSpec{"version": {Required: true, Default: "", Encoding: "string"}}},
 	{Name: "lint", Receiver: "PythonClientDev", FnName: "Lint", Args: map[string]argumentSpec{"paths": {Required: false, Default: "[]", Encoding: "json"}}},
-	{Name: "lintDocsSnippets", Receiver: "PythonClientDev", FnName: "LintDocsSnippets", Args: map[string]argumentSpec{"workspace": {Required: false, Default: "", Encoding: "string"}}},
+	{Name: "lintDocsSnippets", Receiver: "PythonClientDev", FnName: "LintDocsSnippets", Args: map[string]argumentSpec{}},
 	{Name: "provision", Receiver: "PythonClientDev", FnName: "Provision", Args: map[string]argumentSpec{"cliBin": {Required: false, Default: "", Encoding: "string"}, "runnerHost": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "publish", Receiver: "PythonClientDev", FnName: "Publish", Args: map[string]argumentSpec{"token": {Required: false, Default: "", Encoding: "string"}, "clientsCoreToken": {Required: false, Default: "", Encoding: "string"}, "version": {Required: false, Default: "\"0.0.0\"", Encoding: "string"}, "url": {Required: false, Default: "", Encoding: "string"}}},
 	{Name: "python310", Receiver: "PythonClientDev", FnName: "Python310", Args: map[string]argumentSpec{}},

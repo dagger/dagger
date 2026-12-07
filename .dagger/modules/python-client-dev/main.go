@@ -31,37 +31,36 @@ type PythonClientDev struct {
 }
 
 func New(
-	// A workspace containing the SDK source code and other relevant files
-	// +defaultPath="/"
-	// +ignore=[
-	//   "*",
-	//   "!sdk/python/*.toml",
-	//   "!sdk/python/*.lock",
-	//   "!sdk/python/*/*.toml",
-	//   "!sdk/python/*/*.lock",
-	//   "!sdk/python/.python-version",
-	//   "!sdk/python/dev/src/**/*.py",
-	//   "!sdk/python/docs/**/*.py",
-	//   "!sdk/python/docs/**/*.rst",
-	//   "!sdk/python/runtime/images",
-	//   "!sdk/python/src/**/*.py",
-	//   "!sdk/python/src/**/py.typed",
-	//   "!sdk/python/tests/**/*.py",
-	//   "!sdk/python/codegen/**/*.py",
-	//   "!sdk/python/README.md",
-	//   "!sdk/python/LICENSE"
-	// ]
-	workspaceDir *dagger.Directory,
-
 	// +default="sdk/python"
 	sourcePath string,
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
+	// Workspace containing the client library source code and other relevant
+	// files, also forwarded to engine-dev for VCS stamping. Auto-injected on a
 	// direct call; dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PythonClientDev {
+	workspaceDir := ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Exclude: []string{
+			"*",
+			"!sdk/python/*.toml",
+			"!sdk/python/*.lock",
+			"!sdk/python/*/*.toml",
+			"!sdk/python/*/*.lock",
+			"!sdk/python/.python-version",
+			"!sdk/python/dev/src/**/*.py",
+			"!sdk/python/docs/**/*.py",
+			"!sdk/python/docs/**/*.rst",
+			"!sdk/python/runtime/images",
+			"!sdk/python/src/**/*.py",
+			"!sdk/python/src/**/py.typed",
+			"!sdk/python/tests/**/*.py",
+			"!sdk/python/codegen/**/*.py",
+			"!sdk/python/README.md",
+			"!sdk/python/LICENSE",
+		},
+	})
 	return &PythonClientDev{
 		BaseContainer: wolfi.New().
 			Container(wolfi.WolfiContainerOpts{Packages: []string{"libgcc"}}).
@@ -97,17 +96,15 @@ var supportedVersions = []string{"3.14", "3.13", "3.12", "3.11", "3.10"}
 
 // Lint the Python snippets in the documentation
 // +check
-func (t PythonClientDev) LintDocsSnippets(
-	ctx context.Context,
-	// +defaultPath="/"
-	// +ignore=[
-	//  "*",
-	//  "!docs/current_docs/**/*.py",
-	//  "!docs/current_docs/**/.ruff.toml",
-	//  "!.ruff.toml"
-	// ]
-	workspace *dagger.Directory,
-) error {
+func (t PythonClientDev) LintDocsSnippets(ctx context.Context) error {
+	workspace := t.Ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Exclude: []string{
+			"*",
+			"!docs/current_docs/**/*.py",
+			"!docs/current_docs/**/.ruff.toml",
+			"!.ruff.toml",
+		},
+	})
 	// Preserve same file hierarchy for docs because of extend rules in .ruff.toml
 	_, err := t.WithDirectory(workspace).lint([]string{"../../docs"}).Sync(ctx)
 	return err
