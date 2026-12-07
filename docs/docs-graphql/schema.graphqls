@@ -5835,10 +5835,12 @@ type MacContainer implements Node {
   withEnvVariable(name: String!, value: String!): MacContainer!
 
   """
-  Make a service's exposed TCP ports available to Mac commands under the given hostname.
+  Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
   """
   withServiceBinding(
-    """A DNS label for the service inside the guest."""
+    """
+    A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only.
+    """
     alias: String!
 
     """The service to bind."""

@@ -17308,8 +17308,8 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Make a service's exposed TCP ports available to Mac commands under the given hostname.
-   * @param alias A DNS label for the service inside the guest.
+   * Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
+   * @param alias A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only.
    * @param service The service to bind.
    */
   withServiceBinding = (alias: string, service: Service): MacContainer => {

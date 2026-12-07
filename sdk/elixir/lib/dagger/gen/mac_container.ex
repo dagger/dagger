@@ -215,7 +215,7 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Make a service's exposed TCP ports available to Mac commands under the given hostname.
+  Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
   """
   @spec with_service_binding(t(), String.t(), Dagger.Service.t()) :: Dagger.MacContainer.t()
   def with_service_binding(%__MODULE__{} = mac_container, alias, service) do

@@ -14681,13 +14681,14 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_service_binding(self, alias: str, service: "Service") -> Self:
-        """Make a service's exposed TCP ports available to Mac commands under the
-        given hostname.
+        """Make a service's exposed TCP ports and hostname available to Mac
+        commands. An alias adds another name for the same service.
 
         Parameters
         ----------
         alias:
-            A DNS label for the service inside the guest.
+            A hostname for the service inside the guest. Use an empty string to
+            bind the service by its hostname only.
         service:
             The service to bind.
         """

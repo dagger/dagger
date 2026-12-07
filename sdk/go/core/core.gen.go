@@ -16719,7 +16719,7 @@ func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacConta
 	}
 }
 
-// Make a service's exposed TCP ports available to Mac commands under the given hostname.
+// Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
 func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacContainer {
 	assertNotNil("service", service)
 	q := r.query.Select("withServiceBinding")

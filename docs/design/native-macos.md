@@ -345,7 +345,9 @@ Restrict connections to authorized endpoints and services. Do not expose the Eng
 
 ### 9.1 Service bindings and exposed ports
 
-`mac().withServiceBinding("docker", service)` makes the service's exposed TCP ports available to commands in the guest. The engine starts the service at evaluation. The provider assigns the alias a guest-local address. A relay accepts connections on that address and sends them through SSH and the Mac session. The engine checks the alias and port against the binding before opening each connection. The lease owns the relay. The provider removes its listeners and hostname entries before it captures machine state.
+A Mac command can reach a bound service by the caller's alias, the hostname returned by `service.hostname()`, or its full Dagger DNS name. For example, `mac().withServiceBinding("docker", service)` makes `docker` and the service name resolve to the same guest address. Additional aliases for that service use the same address and exposed TCP ports. An empty alias binds the service by its own name. The engine gets the full name from the running service. It includes the session or module domain. If two services have the same short hostname, use their full names or give them distinct aliases.
+
+The provider installs the names in the private guest's hosts file and answers DNS queries for them. The relay forwards connections over SSH and the Dagger session. The engine checks the binding and port before it opens the connection. The provider removes the relay and its name records before it captures machine state.
 
 A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general guest port exposure are future work. The existing `desktop` service exposes VNC.
 
