@@ -19,7 +19,6 @@ const (
 	engineTOMLPath       = "/etc/dagger/engine.toml"
 	engineJSONPath       = "/etc/dagger/engine.json"
 	engineEntrypointPath = "/usr/local/bin/dagger-entrypoint.sh"
-	cliPath              = DaggerCLIPath
 )
 
 const engineEntrypointTmpl = `#!/bin/sh
@@ -110,7 +109,7 @@ func generateEntrypoint() (*dagger.File, error) {
 	tmpl := template.Must(template.New("entrypoint").Parse(engineEntrypointTmpl))
 	buf := new(bytes.Buffer)
 	err := tmpl.Execute(buf, entrypointTmplParams{
-		EngineBin:    EngineServerPath,
+		EngineBin:    engineServerPath,
 		EngineConfig: engineTOMLPath,
 	})
 	if err != nil {

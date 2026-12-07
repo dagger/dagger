@@ -21,23 +21,23 @@ import (
 	"github.com/dagger/dagger/sdk/typescript/runtime/tsdistconsts"
 )
 
-// SDKFiles are a built-in SDK's files. The engine image's entries ship them as
+// sdkFiles are a built-in SDK's files. The engine image's entries ship them as
 // a directory, and the engine finds it by its content digest, which the
 // image gives in the variable EnvName.
-type SDKFiles struct {
+type sdkFiles struct {
 	// Name names the SDK: go, python or typescript.
 	Name    string
 	EnvName string
 	Dir     *dagger.Directory
 }
 
-// SDKFiles are the built-in SDKs' files, for the image of build's platform.
-func (build *Builder) SDKFiles(ctx context.Context) ([]SDKFiles, error) {
+// sdkFiles are the built-in SDKs' files, for the image of build's platform.
+func (build *Builder) sdkFiles(ctx context.Context) ([]sdkFiles, error) {
 	goFiles, err := build.goSDKFiles(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return []SDKFiles{
+	return []sdkFiles{
 		{Name: "go", EnvName: distconsts.GoSDKDigestEnvName, Dir: goFiles},
 		{Name: "python", EnvName: distconsts.PythonSDKDigestEnvName, Dir: build.pythonSDKFiles()},
 		{Name: "typescript", EnvName: distconsts.TypescriptSDKDigestEnvName, Dir: build.typescriptSDKFiles()},
@@ -143,12 +143,12 @@ os.chmod(path + ".sorted", os.stat(path).st_mode)
 os.replace(path + ".sorted", path)
 `
 
-const TypescriptSDKTSXVersion = "4.15.6"
+const typescriptSDKTSXVersion = "4.15.6"
 
 func (build *Builder) typescriptSDKFiles() *dagger.Directory {
 	tsxNodeModule := core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
 		From(tsdistconsts.DefaultNodeImageRef).
-		WithExec([]string{"npm", "install", "-g", fmt.Sprintf("tsx@%s", TypescriptSDKTSXVersion)}).
+		WithExec([]string{"npm", "install", "-g", fmt.Sprintf("tsx@%s", typescriptSDKTSXVersion)}).
 		Directory("/usr/local/lib/node_modules/tsx")
 
 	rootfs := core.NewDirectory().WithDirectory("/", build.source.Directory("sdk/typescript"), dagger.DirectoryWithDirectoryOpts{
@@ -192,7 +192,7 @@ func (build *Builder) typescriptSDKFiles() *dagger.Directory {
 		WithExec([]string{"bun", "x", "rollup", "-c", "rollup.dts.config.mjs", "-o", "/out-node/core.d.ts"})
 
 	return rootfs.
-		WithFile("codegen", build.CodegenBinary()).
+		WithFile("codegen", build.codegenBinary()).
 		// We need to mount the typescript library because bun will not be able to resolve the
 		// typescript library when introspecting the user's module.
 		// TODO: As a follow up, this also enable skipping dependencies installation inside the module
@@ -203,16 +203,16 @@ func (build *Builder) typescriptSDKFiles() *dagger.Directory {
 		WithDirectory("bundled_lib", bunBuilderCtr.Directory("/out-node"))
 }
 
-// ExportDriver is golangci-lint's export driver: a GOPACKAGESDRIVER that
+// exportDriver is golangci-lint's export driver: a GOPACKAGESDRIVER that
 // serves a program loading Go packages, such as codegen, the export data of
 // what they import from dagger/go's archives, so the go command compiles none
 // of it.
-func (build *Builder) ExportDriver() *dagger.File {
+func (build *Builder) exportDriver() *dagger.File {
 	return goBinary(releaseSource(
-		"https://github.com/dagger/golangci-lint/archive/"+GolangciLintCommit+".tar.gz",
-		GolangciLintChecksum,
+		"https://github.com/dagger/golangci-lint/archive/"+golangciLintCommit+".tar.gz",
+		golangciLintChecksum,
 	).Directory("helpers/export-driver"), ".", build.platformSpec, golang.GoOpts{
-		Version: GolangVersion,
+		Version: golangVersion,
 	})
 }
 
@@ -226,7 +226,7 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 	if err != nil {
 		return nil, err
 	}
-	sdkCache := build.withRerun(core.NewContainer().From(GolangImage)).
+	sdkCache := build.withRerun(core.NewContainer().From(golangImage)).
 		// pre-cache what module codegen downloads for a generated module (see
 		// goModuleSeed): the pinned SDK version, everything `go mod tidy`
 		// needs, and the version info `go get` reads
@@ -238,7 +238,7 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 
 	// golangci-lint's export driver serves codegen the export data of what a
 	// module imports from dagger/go's archives, so no Go build cache ships.
-	exportDriver := build.ExportDriver()
+	exportDriver := build.exportDriver()
 
 	// Installed here, for the image's platform, so no engine installs them:
 	// the engine copies in what the install added.
@@ -249,7 +249,7 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 		// apk's log records when the install ran, so it would make these
 		// files different on every build.
 		WithDirectory("apk", toolchain.Rootfs().Diff(withGitAndSSH.Rootfs()).WithoutFile("var/log/apk.log")).
-		WithFile("usr/local/bin/codegen", build.CodegenBinary()).
+		WithFile("usr/local/bin/codegen", build.codegenBinary()).
 		WithFile("usr/local/bin/export-driver", exportDriver).
 		// The Go SDK module, which the engine loads for every module with the
 		// Go runtime. It depends on dagger/go by go-sdk's pin, and builds
@@ -263,20 +263,20 @@ func (build *Builder) goSDKFiles(ctx context.Context) (*dagger.Directory, error)
 		WithDirectory("go/pkg/mod", sdkCache.Directory("/go/pkg/mod").WithoutDirectory("cache/download/sumdb")), nil
 }
 
-// GoImageEntriesSeed is the Go module whose dependencies' builds the engine
+// goImageEntriesSeed is the Go module whose dependencies' builds the engine
 // image ships for Go module runtimes: a module as module codegen generates
 // one (goModuleSeed), tidied with the dagger.io/dagger version codegen pins,
 // whose main package imports every package of the standard library a build
 // can import and everything generated module code imports. The builds of what its
 // root package imports are what every Go module's codegen and runtime build
 // read first: the standard library and the constant dependencies.
-func (build *Builder) GoImageEntriesSeed(ctx context.Context) (*dagger.Directory, error) {
+func (build *Builder) goImageEntriesSeed(ctx context.Context) (*dagger.Directory, error) {
 	seedMod, libVersion, err := goModuleSeed(ctx, build.source)
 	if err != nil {
 		return nil, err
 	}
 	stdList, err := core.NewContainer().
-		From(GolangImage).
+		From(golangImage).
 		WithEnvVariable("CGO_ENABLED", "0").
 		WithExec([]string{"go", "list", "-e", "-f", "{{if and (not .Incomplete) (ne .Name \"main\") (not .Error)}}{{.ImportPath}}{{end}}", "std"}).
 		Stdout(ctx)
@@ -304,7 +304,7 @@ func (build *Builder) GoImageEntriesSeed(ctx context.Context) (*dagger.Directory
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(GolangImage).
+		From(golangImage).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithDirectory("/seed", seedMod.WithNewFile("main.go", mainGo.String())).
 		WithWorkdir("/seed").
@@ -328,8 +328,8 @@ type GoSDKVersions struct {
 	DaggerGo string `toml:"daggerGo"`
 }
 
-// ReadGoSDKVersions reads go-sdk's versions.toml from goSDK, go-sdk's tree.
-func ReadGoSDKVersions(ctx context.Context, goSDK *dagger.Directory) (GoSDKVersions, error) {
+// readGoSDKVersions reads go-sdk's versions.toml from goSDK, go-sdk's tree.
+func readGoSDKVersions(ctx context.Context, goSDK *dagger.Directory) (GoSDKVersions, error) {
 	var versions GoSDKVersions
 	contents, err := goSDK.File("versions.toml").Contents(ctx)
 	if err != nil {
@@ -341,11 +341,11 @@ func ReadGoSDKVersions(ctx context.Context, goSDK *dagger.Directory) (GoSDKVersi
 	return versions, nil
 }
 
-// GoSDKImageEntriesSeed is the Go module whose dependencies' builds the
+// goSDKImageEntriesSeed is the Go module whose dependencies' builds the
 // engine image ships for the modules go-sdk generates: one that imports
 // what their generated code imports, tidied with the dagger.io/dagger
 // version they pin, libVersion (go-sdk's defaultTarget), and sdk/go's
-// requirements. GoImageEntriesSeed has the standard library's.
+// requirements. goImageEntriesSeed has the standard library's.
 //
 // goSDK is go-sdk's tree. Its generated-imports.txt lists what a new
 // module's generated code imports besides the standard library, which
@@ -356,7 +356,7 @@ func ReadGoSDKVersions(ctx context.Context, goSDK *dagger.Directory) (GoSDKVersi
 // release, whose go.mod requires them, and the seed needs no requirements of
 // its own. Until then a new go-sdk module on the released target's lower
 // requirements misses these builds.
-func (build *Builder) GoSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.Directory, libVersion string) (*dagger.Directory, error) {
+func (build *Builder) goSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.Directory, libVersion string) (*dagger.Directory, error) {
 	importList, err := goSDK.File("generated-imports.txt").Contents(ctx)
 	if err != nil {
 		return nil, err
@@ -396,7 +396,7 @@ func (build *Builder) GoSDKImageEntriesSeed(ctx context.Context, goSDK *dagger.D
 	}
 	mainGo.WriteString(")\n\nfunc main() {}\n")
 	return core.NewContainer().
-		From(GolangImage).
+		From(golangImage).
 		WithEnvVariable("GOPROXY", seedGoProxy).
 		WithNewFile("/seed/go.mod", string(goMod)).
 		WithNewFile("/seed/main.go", mainGo.String()).

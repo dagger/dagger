@@ -34,17 +34,17 @@ func (build *Builder) xxToolchain(tools, libs []string) *dagger.Container {
 		sysroot = "/" + alpineTriples[target]
 	}
 	return build.withRerun(alpine.New(alpine.AlpineOpts{
-		Branch: AlpineVersion,
+		Branch: alpineVersion,
 		Arch:   host,
 		// xx-verify runs file, and would otherwise install it with apk.
 		Packages: append([]string{"file"}, tools...),
 	}).Container()).
 		WithDirectory(sysroot, alpine.New(alpine.AlpineOpts{
-			Branch:   AlpineVersion,
+			Branch:   alpineVersion,
 			Arch:     target,
 			Packages: libs,
 		}).Directory()).
-		WithDirectory("/", core.NewContainer().From(XxImage).Rootfs()).
+		WithDirectory("/", core.NewContainer().From(xxImage).Rootfs()).
 		WithEnvVariable("BUILDPLATFORM", "linux/"+host).
 		WithEnvVariable("TARGETPLATFORM", string(build.platform))
 }

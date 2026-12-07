@@ -104,7 +104,7 @@ func (dev *EngineDev) vcs(ctx context.Context) (commit string, dirty bool) {
 // workspace's git commit.
 func (dev *EngineDev) builder(ctx context.Context, version string) *Builder {
 	commit, dirty := dev.vcs(ctx)
-	return NewBuilder(dev.Source, version, commit, dirty)
+	return newBuilder(dev.Source, version, commit, dirty)
 }
 
 // Creates a complete end-to-end build environment with CLI and engine for interactive testing
@@ -161,10 +161,10 @@ func (dev *EngineDev) Container(
 ) (*dagger.Container, error) {
 	builder := dev.builder(ctx, version)
 	if platform != "" {
-		builder = builder.WithPlatform(platform)
+		builder = builder.withPlatform(platform)
 	}
 	if gpuSupport {
-		builder = builder.WithGPUSupport()
+		builder = builder.withGPUSupport()
 	}
 	base, err := dev.engineBase(ctx, builder)
 	if err != nil {
@@ -172,7 +172,7 @@ func (dev *EngineDev) Container(
 	}
 	// The built-in SDKs' files reach the engine only through its image's
 	// entries, so every image ships them, made for its platform.
-	sdks, err := builder.SDKFiles(ctx)
+	sdks, err := builder.sdkFiles(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (dev *EngineDev) engineBase(ctx context.Context, builder *Builder) (*dagger
 		return nil, err
 	}
 
-	ctr, err := builder.EngineBase(ctx)
+	ctr, err := builder.engineBase(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -262,11 +262,11 @@ func (dev *EngineDev) engineBase(ctx context.Context, builder *Builder) (*dagger
 }
 
 // withEngine is ctr with the binaries a commit of the source changes: the
-// engine's (builder's WithEngineBinaries), then the CLI. They are the image's
+// engine's (builder's withEngineBinaries), then the CLI. They are the image's
 // last layers, so that an image of another commit shares every layer below
 // them.
 func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, builder *Builder, platform dagger.Platform, version string) (*dagger.Container, error) {
-	ctr, err := builder.WithEngineBinaries(ctx, ctr)
+	ctr, err := builder.withEngineBinaries(ctx, ctr)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +274,7 @@ func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, bui
 		Platform: platform,
 	})
 	return ctr.
-		WithFile(cliPath, cli).
+		WithFile(daggerCLIPath, cli).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", distconsts.DefaultEngineSockAddr), nil
 }
 
@@ -294,8 +294,8 @@ func (dev *EngineDev) goSDK(ctx context.Context) (*dagger.Directory, error) {
 // files by its name. They are the SDKs' files, sdks, and the Go SDK's
 // container made from its files; and with goBuilds, what Go module runtimes
 // build with: the builds of the standard library and of what generated Go
-// module code imports, the built-in Go SDK's (GoImageEntriesSeed) and
-// go-sdk's (GoSDKImageEntriesSeed), gobuild's binary, which dagger/go builds
+// module code imports, the built-in Go SDK's (goImageEntriesSeed) and
+// go-sdk's (goSDKImageEntriesSeed), gobuild's binary, which dagger/go builds
 // every runtime with, and what a fresh engine would fetch to build with them
 // (dagger/go's tree and the two images the builds run in). dagger/go declares
 // each build as made for the platform it compiles for (Directory.withPlatform),
@@ -309,7 +309,7 @@ func (dev *EngineDev) goSDK(ctx context.Context) (*dagger.Directory, error) {
 // build is (releaseEntries), and builds whatever they don't hold; what it
 // takes from them through an equivalent result it exports under its own
 // recipe or with its contents. builder builds what runs here.
-func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platform string, sdks []SDKFiles, goBuilds bool) (*dagger.Directory, map[string]string, error) {
+func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platform string, sdks []sdkFiles, goBuilds bool) (*dagger.Directory, map[string]string, error) {
 	engine, err := dev.engine(ctx, builder, "", "")
 	if err != nil {
 		return nil, nil, err
@@ -349,9 +349,9 @@ func (dev *EngineDev) imageEntries(ctx context.Context, builder *Builder, platfo
 // goBuilds the Go builds, on the engine client is a client of, and the
 // command that makes them, but for its -out and -sdk-digests. builder builds
 // what runs here.
-func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client *dagger.Container, platform string, sdks []SDKFiles, goBuilds bool) (*dagger.Container, []string, error) {
+func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client *dagger.Container, platform string, sdks []sdkFiles, goBuilds bool) (*dagger.Container, []string, error) {
 	client = client.
-		WithMountedFile("/usr/local/bin/engine-image-entries", builder.ImageEntriesBinary())
+		WithMountedFile("/usr/local/bin/engine-image-entries", builder.imageEntriesBinary())
 	exporter := []string{"engine-image-entries",
 		"-go-version", distconsts.GolangVersion,
 		"-platform", platform,
@@ -368,7 +368,7 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client 
 	if !goBuilds {
 		return client, exporter, nil
 	}
-	seed, err := builder.GoImageEntriesSeed(ctx)
+	seed, err := builder.goImageEntriesSeed(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -376,11 +376,11 @@ func (dev *EngineDev) entriesTool(ctx context.Context, builder *Builder, client 
 	if err != nil {
 		return nil, nil, err
 	}
-	goSDKVersions, err := ReadGoSDKVersions(ctx, goSDK)
+	goSDKVersions, err := readGoSDKVersions(ctx, goSDK)
 	if err != nil {
 		return nil, nil, err
 	}
-	seedGoSDK, err := builder.GoSDKImageEntriesSeed(ctx, goSDK, goSDKVersions.DefaultTarget)
+	seedGoSDK, err := builder.goSDKImageEntriesSeed(ctx, goSDK, goSDKVersions.DefaultTarget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -483,7 +483,7 @@ func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cm
 		ctr = ctr.WithEnvVariable("SEED_ENTRIES_NONE", seed.none)
 	}
 	return ctr.
-		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", cliPath).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", daggerCLIPath).
 		WithMountedDirectory(distconsts.EngineDefaultStateDir, core.NewDirectory()).
 		WithExec(
 			withoutOuterSession(append([]string{"sh", "-c", seedEngineScript, "seed-engine", nested.NetworkCidr()}, cmd...)...),
@@ -565,7 +565,7 @@ func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sdks, err := builder.SDKFiles(ctx)
+	sdks, err := builder.sdkFiles(ctx)
 	if err != nil {
 		return err
 	}
@@ -604,7 +604,7 @@ func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
 	var runs [2]map[string]*dagger.Directory
 	for i := range runs {
 		var err error
-		runs[i], err = builder.WithRerun(strconv.Itoa(i + 1)).RerunOutputs(ctx)
+		runs[i], err = builder.WithRerun(strconv.Itoa(i + 1)).rerunOutputs(ctx)
 		if err != nil {
 			return err
 		}
@@ -848,8 +848,8 @@ func (dev *EngineDev) introspectContainer(ctx context.Context) (*dagger.Containe
 		// Built without the source's commit: the schema doesn't read it, and
 		// a stamp would rebuild the tool, and rerun everything generated
 		// from its schema, on every commit.
-		builder := NewBuilder(dev.Source, "", "", false)
-		introspect = builder.IntrospectBinary()
+		builder := newBuilder(dev.Source, "", "", false)
+		introspect = builder.introspectBinary()
 		_, err := introspect.Sync(egctx)
 		return err
 	})
@@ -868,8 +868,8 @@ func (dev *EngineDev) introspectContainer(ctx context.Context) (*dagger.Containe
 // from dagger/go's archives, so the go command compiles none of it.
 func (dev *EngineDev) ExportDriver() *dagger.File {
 	// Unstamped: the driver doesn't read the commit.
-	builder := NewBuilder(dev.Source, "", "", false)
-	return builder.ExportDriver()
+	builder := newBuilder(dev.Source, "", "", false)
+	return builder.exportDriver()
 }
 
 var targets = []struct {
@@ -930,7 +930,7 @@ func (dev *EngineDev) onlyEngineStamped(ctx context.Context, image *dagger.Conta
 		return nil
 	}
 	_, err := image.WithExec([]string{"sh", "-c", onlyEngineStampedScript, "sh",
-		commit, EngineServerPath, cliPath,
+		commit, engineServerPath, daggerCLIPath,
 	}).Sync(ctx)
 	var execErr *dagger.ExecError
 	if errors.As(err, &execErr) {

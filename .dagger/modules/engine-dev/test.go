@@ -27,8 +27,8 @@ import (
 // List all core engine tests
 func (dev *EngineDev) Tests(ctx context.Context) (string, error) {
 	// Unstamped: listing tests builds nothing.
-	builder := NewBuilder(dev.Source, "", "", false)
-	tests, err := builder.Tests(ctx)
+	builder := newBuilder(dev.Source, "", "", false)
+	tests, err := builder.tests(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -147,8 +147,8 @@ func (dev *EngineDev) TestModule(
 	testVerbose bool,
 ) error {
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder := NewBuilder(dev.Source, "", "", false)
-	otelgotest, err := builder.Otelgotest(ctx)
+	builder := newBuilder(dev.Source, "", "", false)
+	otelgotest, err := builder.otelgotest(ctx)
 	if err != nil {
 		return err
 	}
@@ -402,8 +402,8 @@ func (dev *EngineDev) test(
 		source, moduleDir = dev.Source, testSourcePath
 		commit, dirty = dev.vcs(ctx)
 	}
-	builder := NewBuilder(source, "", commit, dirty)
-	tests, err := builder.Tests(ctx)
+	builder := newBuilder(source, "", commit, dirty)
+	tests, err := builder.tests(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +474,7 @@ func (dev *EngineDev) test(
 			watchArgs = append(watchArgs, "--")
 			args = append(watchArgs, args...)
 		}
-		binaries[i] = builder.TestBinary(dir, dirs, opts.race)
+		binaries[i] = builder.testBinary(dir, dirs, opts.race)
 		runs[i] = container.
 			WithMountedFile(testBinaryPath, binaries[i]).
 			WithWorkdir(path.Join(moduleDir, dir)).
@@ -788,8 +788,8 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 	}
 
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder := NewBuilder(dev.Source, "", "", false)
-	otelgotest, err := builder.Otelgotest(ctx)
+	builder := newBuilder(dev.Source, "", "", false)
+	otelgotest, err := builder.otelgotest(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -824,7 +824,7 @@ const testGoModuleDownloadsPath = "/go-module-downloads"
 // once, keyed by its path, version and checksums, so the directory is a
 // result on every engine that has it, with no cache volume.
 func (dev *EngineDev) goModuleDownloads() *dagger.Directory {
-	return golang.New(golang.GoOpts{Version: GolangVersion}).
+	return golang.New(golang.GoOpts{Version: golangVersion}).
 		ModuleProxy(dev.Source.File("go.sum"))
 }
 
@@ -865,7 +865,7 @@ func (dev *EngineDev) GoEnv(
 	}
 	base := wolfi.New().
 		Container(wolfi.WolfiContainerOpts{Packages: []string{
-			"go-" + GolangVersion,
+			"go-" + golangVersion,
 			"ca-certificates",
 			// a C toolchain, for cgo and the race detector
 			"build-base",
