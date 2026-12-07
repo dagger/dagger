@@ -32,7 +32,8 @@ Compile tests and return the products with the .xctestrun file.
   }
 
   """
-List the tests in the compiled products as JSON.
+  List the tests in the compiled products as JSON.
+  Give the .xctestrun path relative to the products directory.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub enumerateTests(products: Directory!, xctestrun: String!, destination: String!): File! {
@@ -45,7 +46,8 @@ List the tests in the compiled products as JSON.
   }
 
   """
-Run compiled tests and return the result bundle. An empty list runs all tests.
+  Run compiled tests and return the result bundle. An empty list runs all tests.
+  Fail the call if any test fails. Use testRun to keep the report after a failure.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub test(
@@ -60,7 +62,9 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
   }
 
   """
-  Run a test batch once and retain its log, result bundle, and individual test outcomes.
+  Run compiled tests and return a report for success or failure.
+  Export artifacts to get the exit code, build log, and any result bundle that Xcode produced.
+  Use cases to inspect individual test outcomes when they are available.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub testRun(
@@ -81,7 +85,7 @@ Run compiled tests and return the result bundle. An empty list runs all tests.
   }
 
   """
-  Open a saved test-run report without running Xcode again.
+  Read a report saved from testRun.artifacts without running Xcode again.
   """
   pub readTestRun(artifacts: Directory!): NativeXcodeTestRun! {
     NativeXcodeTestRun(artifacts)

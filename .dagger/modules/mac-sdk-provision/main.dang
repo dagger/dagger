@@ -3,10 +3,11 @@ Test SDK provisioning on a prepared Mac.
 """
 type MacSdkProvision {
   """
-  Download the selected CLI and connect to its engine from Go, Python, Node, and Bun.
-  The Mac must have Go, uv, Node, Yarn, and Bun. Use toolPath to add directories
-  on the Mac to PATH. A docker-image:// runner also requires a running Docker
-  daemon. A tcp:// runner uses an engine that is already running.
+  Download the selected CLI, check its checksum, and test engine access from Go, Python, Node, and Bun.
+  The Mac must have Go, uv, Node, Yarn, and Bun. Use toolPath to add directories on the Mac to PATH.
+  A docker-image:// runner uses a Docker daemon that the Mac can reach. Set dockerHost to select that daemon.
+  A tcp:// runner uses a running Dagger engine that the Mac can reach.
+  Return the test output. Fail the call if a suite fails.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub run(
