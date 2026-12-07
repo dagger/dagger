@@ -409,6 +409,7 @@ type pendingModule struct {
 	ConfigDefaults     map[string]any
 	DefaultsFromDotEnv bool
 	ArgCustomizations  []*modules.ModuleConfigArgument
+	FunctionDefaults   map[string]workspace.ObjectEntry
 
 	// If set, load this module's implementation from Ref but resolve
 	// +defaultPath inputs from this source ref instead.
@@ -532,6 +533,7 @@ func workspaceConfigPendingModules(
 			DisableFindUp:      true,
 			ConfigDefaults:     entry.Settings,
 			DefaultsFromDotEnv: cfg.DefaultsFromDotEnv,
+			FunctionDefaults:   entry.FunctionSettings(),
 			legacyFieldPolicy:  legacyWorkspaceFieldPolicyRejectAsWorkspace,
 		}
 
@@ -2379,6 +2381,7 @@ func asModuleArgsForPendingModule(mod pendingModule) ([]dagql.NamedInput, error)
 		mod.ConfigDefaults,
 		mod.DefaultsFromDotEnv,
 		mod.ArgCustomizations,
+		mod.FunctionDefaults,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("build asModule args for %q: %w", mod.Ref, err)

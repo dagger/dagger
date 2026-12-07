@@ -15,6 +15,7 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/dagger/dagger/core/modules"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
@@ -103,6 +104,20 @@ type Module struct {
 	// Typed map: strings, bools, ints, floats as-is from TOML.
 	// When set, constructor args are resolved from this map first.
 	WorkspaceConfig map[string]any
+
+	// Workspace settings of the module's functions by object name, with the
+	// main object's under "" (see workspace.ModuleEntry.FunctionSettings).
+	WorkspaceFunctionConfig map[string]workspace.ObjectEntry
+
+	// Whether a function setting resolves to an object, such as a secret or a
+	// directory, under the calling client. A self call resolves it in an inner
+	// call, which the outer call's inputs don't cover, so a module with self
+	// calls keys its calls per client. Constructor settings set no key, which
+	// would stop results over a pinned setting from being reused across
+	// sessions. A call's receiver comes from the constructor call that
+	// resolved them, except in a self call of the constructor that omits one:
+	// the outer call's key does not see what that inner call resolves.
+	WorkspaceObjectSettings bool
 
 	// When true and workspace settings are set, also load .env defaults
 	// for args not found in those settings. Off by default.
@@ -493,6 +508,7 @@ func (mod *Module) enumUserInput(typeDef *TypeDef, userInput string) (string, er
 
 // ApplyWorkspaceDefaultsToTypeDefs updates constructor arg typedefs based on
 // workspace settings, so that --help displays the correct default values.
+// Function settings update the arg typedefs of their functions the same way.
 // For primitive types (string, int, bool, float), it sets arg.DefaultValue
 // to the JSON representation. For object types (Secret, Directory, etc.) and
 // lists of them, it marks the arg as optional (since a default will be
@@ -500,23 +516,34 @@ func (mod *Module) enumUserInput(typeDef *TypeDef, userInput string) (string, er
 //
 //nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *dagql.Server) error {
-	if mod.WorkspaceConfig == nil {
-		return nil
+	type target struct {
+		obj      int
+		field    string
+		fn       dagql.ObjectResult[*Function]
+		settings map[string]any
 	}
+	var targets []target
 	for i, objDef := range mod.ObjectDefs {
-		typeDef := objDef.Self()
-		if !typeDef.AsObject.Valid {
+		if !objDef.Self().AsObject.Valid {
 			continue
 		}
-		objTypeDef := typeDef.AsObject.Value
-		obj := objTypeDef.Self()
-		if !obj.Constructor.Valid {
-			continue
+		obj := objDef.Self().AsObject.Value.Self()
+		if obj.Constructor.Valid && mod.WorkspaceConfig != nil {
+			targets = append(targets, target{i, "__withConstructor", obj.Constructor.Value, mod.WorkspaceConfig})
 		}
-		updatedConstructor := obj.Constructor.Value
-		for _, arg := range obj.Constructor.Value.Self().Args {
+		for _, fn := range obj.Functions {
+			if settings := mod.workspaceFunctionSettings(obj, fn.Self()); settings != nil {
+				targets = append(targets, target{i, "__withFunction", fn, settings})
+			}
+		}
+	}
+	for _, t := range targets {
+		objDef := mod.ObjectDefs[t.obj]
+		objTypeDef := objDef.Self().AsObject.Value
+		updatedFn := t.fn
+		for _, arg := range t.fn.Self().Args {
 			argSelf := arg.Self()
-			val, ok := lookupConfigCaseInsensitive(mod.WorkspaceConfig, argSelf.OriginalName, argSelf.Name)
+			val, ok := lookupConfigCaseInsensitive(t.settings, argSelf.OriginalName, argSelf.Name)
 			if !ok {
 				continue
 			}
@@ -524,6 +551,7 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 			// Object and object-list settings are addresses that resolve at
 			// call time, so they have no default value to show.
 			if argSelf.TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(argSelf.TypeDef.Self()) {
+				mod.WorkspaceObjectSettings = mod.WorkspaceObjectSettings || t.field == "__withFunction"
 				if !argSelf.TypeDef.Self().Optional {
 					var updatedTypeDef dagql.ObjectResult[*TypeDef]
 					if err := dag.Select(ctx, argSelf.TypeDef, &updatedTypeDef, dagql.Selector{
@@ -613,26 +641,26 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 			if err != nil {
 				return fmt.Errorf("workspace default arg %q id: %w", argSelf.Name, err)
 			}
-			if err := dag.Select(ctx, updatedConstructor, &updatedConstructor, dagql.Selector{
+			if err := dag.Select(ctx, updatedFn, &updatedFn, dagql.Selector{
 				Field: "__withArg",
 				Args:  []dagql.NamedInput{{Name: "arg", Value: argID}},
 			}); err != nil {
-				return fmt.Errorf("workspace default constructor arg %q: %w", argSelf.Name, err)
+				return fmt.Errorf("workspace default function arg %q: %w", argSelf.Name, err)
 			}
 		}
-		if sameAttachedResult(updatedConstructor, obj.Constructor.Value) {
+		if sameAttachedResult(updatedFn, t.fn) {
 			continue
 		}
-		constructorID, err := ResultIDInput(updatedConstructor)
+		fnID, err := ResultIDInput(updatedFn)
 		if err != nil {
-			return fmt.Errorf("workspace default constructor id: %w", err)
+			return fmt.Errorf("workspace default function id: %w", err)
 		}
 		updatedObjectTypeDef := objTypeDef
 		if err := dag.Select(ctx, updatedObjectTypeDef, &updatedObjectTypeDef, dagql.Selector{
-			Field: "__withConstructor",
-			Args:  []dagql.NamedInput{{Name: "function", Value: constructorID}},
+			Field: t.field,
+			Args:  []dagql.NamedInput{{Name: "function", Value: fnID}},
 		}); err != nil {
-			return fmt.Errorf("workspace default constructor: %w", err)
+			return fmt.Errorf("workspace default function: %w", err)
 		}
 		if sameAttachedResult(updatedObjectTypeDef, objTypeDef) {
 			continue
@@ -641,7 +669,7 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 		if err != nil {
 			return fmt.Errorf("workspace default object typedef id: %w", err)
 		}
-		if err := dag.Select(ctx, objDef, &mod.ObjectDefs[i], dagql.Selector{
+		if err := dag.Select(ctx, objDef, &mod.ObjectDefs[t.obj], dagql.Selector{
 			Field: "__withObjectTypeDef",
 			Args:  []dagql.NamedInput{{Name: "objectTypeDef", Value: objectTypeDefID}},
 		}); err != nil {
@@ -649,6 +677,19 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 		}
 	}
 	return nil
+}
+
+func (mod *Module) workspaceFunctionSettings(obj *ObjectTypeDef, fn *Function) map[string]any {
+	if len(mod.WorkspaceFunctionConfig) == 0 || obj == nil {
+		return nil
+	}
+	names := []string{obj.OriginalName, obj.Name}
+	if main, ok := mod.MainObject(); ok && main.OriginalName == obj.OriginalName {
+		names = []string{""}
+	}
+	objEntry, _ := lookupConfigCaseInsensitive(mod.WorkspaceFunctionConfig, names...)
+	fnEntry, _ := lookupConfigCaseInsensitive(objEntry.Functions, fn.OriginalName, fn.Name)
+	return fnEntry.Settings
 }
 
 func functionResultByOriginalName(namer Namer, obj *ObjectTypeDef, name string) (dagql.ObjectResult[*Function], bool) {
@@ -1182,28 +1223,30 @@ func (mod *Module) InitializeResultReference(self dagql.AnyResult) {
 }
 
 type persistedModulePayload struct {
-	SourceResultID                uint64                          `json:"sourceResultID,omitempty"`
-	ContextSourceResultID         uint64                          `json:"contextSourceResultID,omitempty"`
-	RuntimeResultID               uint64                          `json:"runtimeResultID,omitempty"`
-	DefinitionResultID            uint64                          `json:"definitionResultID,omitempty"`
-	DepModuleResultIDs            []uint64                        `json:"depModuleResultIDs,omitempty"`
-	HasEntrypointDeps             bool                            `json:"hasEntrypointDeps,omitempty"`
-	EntrypointDepModuleResultIDs  []uint64                        `json:"entrypointDepModuleResultIDs,omitempty"`
-	IncludeSelfInDeps             bool                            `json:"includeSelfInDeps,omitempty"`
-	NameField                     string                          `json:"nameField,omitempty"`
-	OriginalName                  string                          `json:"originalName,omitempty"`
-	SDKConfig                     *SDKConfig                      `json:"sdkConfig,omitempty"`
-	Description                   string                          `json:"description,omitempty"`
-	ObjectDefResultIDs            []uint64                        `json:"objectDefResultIDs,omitempty"`
-	InterfaceDefResultIDs         []uint64                        `json:"interfaceDefResultIDs,omitempty"`
-	EnumDefResultIDs              []uint64                        `json:"enumDefResultIDs,omitempty"`
-	LegacyDefaultPath             bool                            `json:"legacyDefaultPath,omitempty"`
-	LegacyArgCustomizations       []*modules.ModuleConfigArgument `json:"legacyArgCustomizations,omitempty"`
-	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
-	WorkspaceSettings             string                          `json:"workspaceSettings,omitempty"`
-	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
-	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
-	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
+	SourceResultID                uint64                           `json:"sourceResultID,omitempty"`
+	ContextSourceResultID         uint64                           `json:"contextSourceResultID,omitempty"`
+	RuntimeResultID               uint64                           `json:"runtimeResultID,omitempty"`
+	DefinitionResultID            uint64                           `json:"definitionResultID,omitempty"`
+	DepModuleResultIDs            []uint64                         `json:"depModuleResultIDs,omitempty"`
+	HasEntrypointDeps             bool                             `json:"hasEntrypointDeps,omitempty"`
+	EntrypointDepModuleResultIDs  []uint64                         `json:"entrypointDepModuleResultIDs,omitempty"`
+	IncludeSelfInDeps             bool                             `json:"includeSelfInDeps,omitempty"`
+	NameField                     string                           `json:"nameField,omitempty"`
+	OriginalName                  string                           `json:"originalName,omitempty"`
+	SDKConfig                     *SDKConfig                       `json:"sdkConfig,omitempty"`
+	Description                   string                           `json:"description,omitempty"`
+	ObjectDefResultIDs            []uint64                         `json:"objectDefResultIDs,omitempty"`
+	InterfaceDefResultIDs         []uint64                         `json:"interfaceDefResultIDs,omitempty"`
+	EnumDefResultIDs              []uint64                         `json:"enumDefResultIDs,omitempty"`
+	LegacyDefaultPath             bool                             `json:"legacyDefaultPath,omitempty"`
+	LegacyArgCustomizations       []*modules.ModuleConfigArgument  `json:"legacyArgCustomizations,omitempty"`
+	WorkspaceConfig               map[string]any                   `json:"workspaceConfig,omitempty"`
+	WorkspaceSettings             string                           `json:"workspaceSettings,omitempty"`
+	WorkspaceFunctionConfig       map[string]workspace.ObjectEntry `json:"workspaceFunctionConfig,omitempty"`
+	WorkspaceObjectSettings       bool                             `json:"workspaceObjectSettings,omitempty"`
+	DefaultsFromDotEnv            bool                             `json:"defaultsFromDotEnv,omitempty"`
+	DisableDefaultFunctionCaching bool                             `json:"disableDefaultFunctionCaching,omitempty"`
+	AsModuleVariantDigest         string                           `json:"asModuleVariantDigest,omitempty"`
 }
 
 func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -1305,6 +1348,8 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.LegacyArgCustomizations = mod.LegacyArgCustomizations
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
 	persisted.WorkspaceSettings = mod.WorkspaceSettings
+	persisted.WorkspaceFunctionConfig = mod.WorkspaceFunctionConfig
+	persisted.WorkspaceObjectSettings = mod.WorkspaceObjectSettings
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1431,6 +1476,8 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		LegacyArgCustomizations:       persisted.LegacyArgCustomizations,
 		WorkspaceConfig:               persisted.WorkspaceConfig,
 		WorkspaceSettings:             persisted.WorkspaceSettings,
+		WorkspaceFunctionConfig:       persisted.WorkspaceFunctionConfig,
+		WorkspaceObjectSettings:       persisted.WorkspaceObjectSettings,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,
