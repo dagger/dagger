@@ -1352,6 +1352,10 @@ type Cache struct {
 	snapshotManager bkcache.SnapshotManager
 	snapshotGC      func(context.Context) error
 
+	// testAfterCallbackWaiterCheck is nil in production. Tests use it to
+	// pause a shared call's callback right after it checked for waiters.
+	testAfterCallbackWaiterCheck func()
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -1827,6 +1831,10 @@ type ongoingCall struct {
 	sharedWorkCtx              context.Context
 	releaseSharedWorkLeaseFn   func(context.Context) error
 	releaseSharedWorkLeaseOnce sync.Once
+	// fnDone is set under callsMu once the callback has returned. A callback
+	// that returns successfully while waiters remain delegates publication and
+	// lease release to them, so the last waiter to leave must check it.
+	fnDone bool
 
 	res *sharedResult
 }
@@ -3771,8 +3779,12 @@ func (c *Cache) getOrInitCall(
 		oc.val = val
 
 		c.callsMu.Lock()
+		oc.fnDone = true
 		noWaiters := oc.waiters == 0
 		c.callsMu.Unlock()
+		if c.testAfterCallbackWaiterCheck != nil {
+			c.testAfterCallbackWaiterCheck()
+		}
 		if err != nil || noWaiters {
 			_ = oc.releaseSharedWorkLease(context.WithoutCancel(oc.sharedWorkCtx))
 		}
@@ -3944,11 +3956,21 @@ func (c *Cache) wait(
 		oc.waiters--
 		lastWaiter := oc.waiters == 0
 		releaseHandoff := lastWaiter && oc.handoffHoldActive
+		// The callback releases the shared lease itself only if it finishes
+		// with an error or with no waiters left. If it already finished
+		// successfully while this waiter was admitted, it delegated release to
+		// the waiters, and the last one leaving without publishing must do it
+		// or the lease is orphaned. Both sides decide under callsMu, so
+		// exactly one of them observes the other's state.
+		orphaned := lastWaiter && oc.fnDone
 		if lastWaiter {
 			delete(c.ongoingCalls, oc.callConcurrencyKeys)
 			oc.cancel(canceledErr)
 		}
 		c.callsMu.Unlock()
+		if orphaned {
+			_ = oc.releaseSharedWorkLease(context.WithoutCancel(oc.sharedWorkCtx))
+		}
 		if releaseHandoff {
 			if relErr := c.releaseOngoingCallHandoff(ctx, oc); relErr != nil {
 				return nil, errors.Join(canceledErr, relErr)
