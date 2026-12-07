@@ -79,6 +79,7 @@ type MacContainer implements Node {
   withFile(path: String!, file: ID! @expectedType(name: "File")): MacContainer!
   withDirectory(path: String!, directory: ID! @expectedType(name: "Directory")): MacContainer!
   withServiceBinding(alias: String!, service: ID! @expectedType(name: "Service")): MacContainer!
+  withServiceEndpointVariable(name: String!, alias: String!, port: Int!, scheme: String! = ""): MacContainer!
   withWorkdir(path: String!): MacContainer!
   withEnvVariable(name: String!, value: String!): MacContainer!
   withSecretVariable(name: String!, secret: ID! @expectedType(name: "Secret")): MacContainer!
@@ -345,9 +346,9 @@ Restrict connections to authorized endpoints and services. Do not expose the Eng
 
 ### 9.1 Service bindings and exposed ports
 
-A Mac command can reach a bound service by the caller's alias, the hostname returned by `service.hostname()`, or its full Dagger DNS name. For example, `mac().withServiceBinding("docker", service)` makes `docker` and the service name resolve to the same guest address. Additional aliases for that service use the same address and exposed TCP ports. An empty alias binds the service by its own name. The engine gets the full name from the running service. It includes the session or module domain. If two services have the same short hostname, use their full names or give them distinct aliases.
+Use `withServiceBinding("docker", service)` to select a Dagger service. Give its endpoint to a client with `withServiceEndpointVariable("DOCKER_HOST", "docker", 2375, scheme: "tcp")`. The port argument selects the TCP port exposed by the service. Each command gets a guest listener port when it starts. Read the variable inside the command. A later command can receive a different port.
 
-The provider installs the names in the private guest's hosts file and answers DNS queries for them. The relay forwards connections over SSH and the Dagger session. The engine checks the binding and port before it opens the connection. The provider removes the relay and its name records before it captures machine state.
+The provider publishes the alias, the service hostname, and its full Dagger DNS name in the guest. The port selects the backend. Two clients can use the same name with different ports. The engine checks the selected service and its exposed port before forwarding traffic through SSH and the Dagger session. The guest listener accepts connections from processes that can reach its address. Giving a command an endpoint does not authenticate the connecting process. The provider releases the listener when the command ends.
 
 A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general guest port exposure are future work. The existing `desktop` service exposes VNC.
 
