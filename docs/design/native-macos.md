@@ -109,6 +109,12 @@ extend type Artifacts {
 
 A call to `mac()` describes a value. Allocate VM capacity on evaluation when necessary. Resolve the requested architecture, macOS version and Xcode version before an environment-dependent cache lookup. A module can return, accept, select or fork any number of these values. A module can expose one as a shell artifact. `dagger shell dev` opens the artifact named `dev`.
 
+A nested Dagger client in a Linux `Container.withExec` uses the Mac provider selected by its parent. This includes a test that opens a fresh session with `daggerInDaggerNewSession`. The engine records the route when it creates the exec endpoint. The route ends when the endpoint closes. Host machine inventory, capacity and stop requests use the requesting client's own connection.
+
+A Linux exec that requests an inherited Mac provider or reads its cached output produces output scoped to the client that owns that provider. Automatic remote cache export excludes this output. If two clients select the same pending exec and one uses its Mac provider, the other may receive a cache access error. The other client can select the exec again to run it with its own provider. Ordinary Linux execs continue to share cached output.
+
+Nested clients in a long-running Linux service started with `Container.asService` can make ordinary Dagger requests and open independent sessions. They cannot inherit the Mac provider or read its scoped cached output. A service can accept requests from several callers, and the engine cannot yet track which responses depend on the provider.
+
 ### 3.2 Paths and interactive access
 
 Resolve relative paths from the configured working directory and absolute paths from the guest filesystem root. Classify the resulting path by its location relative to the actual container root. For a container rooted at `/private/tmp/example/container`, a relative `../settings` is a machine path. An absolute `/private/tmp/example/container/bin/tool` is a container path. Treat filesystem aliases consistently. Protect artifact transfers against symlinks that would redirect the copy or extraction outside its intended tree. Record a container path relative to its root in content cache keys.
@@ -121,7 +127,7 @@ Mac commands and terminals receive a nested Dagger session by default. The provi
 
 Results from commands that use the nested API are private to that execution. Helper registration alone permits cache reuse under the usual action rules.
 
-Set `disableDaggerInDagger: true` to run a command or open a terminal without this session. The SDK release checks use this option to test provisioning their own CLI and engine.
+Set `disableDaggerInDagger: true` to run a command or open a terminal without this session. The client release checks use this option to test provisioning their own CLI and engine.
 
 ### 3.3 Example
 

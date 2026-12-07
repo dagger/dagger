@@ -36,6 +36,8 @@ func (s macSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.FuncWithDynamicInputs("__macAction", core.RunCachedMacAction, core.ValidateMacActionInput).IsPersistable().NotReplayable("Mac actions require a resolved provider").PassthroughTelemetry(),
 		dagql.NodeFunc("__macPrivateWorkspace", core.MacPrivateWorkspaceMarker).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
+		dagql.NodeFunc("__macProvisioningResource", core.MacProvisioningResourceMarker).WithInput(dagql.PerCallInput).
+			NotReplayable("Requires a live Mac provisioning authority.").PassthroughTelemetry(),
 		dagql.Func("__macMachine", s.machine).View(macMachineInternalView).WithInput(dagql.PerClientInput).PassthroughTelemetry(),
 		dagql.FuncWithDynamicInputs("mac", s.container, s.observeContainer).View(view).WithInput(dagql.PerClientInput).
 			Doc("Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.").

@@ -61,24 +61,29 @@ type PersistedPartsDescription struct {
 	SnapshotLinks []PersistedSnapshotRefLink
 }
 type PartSourceLease struct {
-	cache      *Cache
-	source     *sharedResult
-	sourceID   uint64
-	offerOwner *offerOwner
-	descriptor PartDescriptor
-	target     PersistedPartAddress
-	offer      *PersistedPartOffer
-	readiness  PartReadiness
-	route      CacheHitRoute
-	offerRev   uint64
-	delegation *partDelegationProof
-	record     PersistedRecord
-	version    capturedRowRevision
-	facts      partSourceFacts
-	lookup     partLookup
-	sessionID  string
-	once       sync.Once
-	releaseErr error
+	cache        *Cache
+	source       *sharedResult
+	sourceID     uint64
+	offerOwner   *offerOwner
+	descriptor   PartDescriptor
+	target       PersistedPartAddress
+	offer        *PersistedPartOffer
+	readiness    PartReadiness
+	route        CacheHitRoute
+	offerRev     uint64
+	delegation   *partDelegationProof
+	record       PersistedRecord
+	version      capturedRowRevision
+	facts        partSourceFacts
+	lookup       partLookup
+	sessionID    string
+	macAuthority string
+	once         sync.Once
+	releaseErr   error
+}
+
+func (source *PartSourceLease) resourceScope() resultResourceScope {
+	return resultResourceScope{sessionID: source.sessionID, macAuthority: source.macAuthority}
 }
 
 func (s *PartSourceLease) Descriptor() PartDescriptor {
@@ -182,8 +187,8 @@ func (c *Cache) partFactsLocked(row *sharedResult) partSourceFacts {
 
 // This collector deliberately does not call or change ordinary early-return
 // lookup helpers. Every route is collected before availability is ranked.
-func (c *Cache) collectPartCandidatesLocked(receiver *sharedResult, l partLookup, sessionID string) []partCandidate {
-	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool { return c.sessionSatisfiesResourceRequirementsLocked(sessionID, row) })
+func (c *Cache) collectPartCandidatesLocked(receiver *sharedResult, l partLookup, scope resultResourceScope) []partCandidate {
+	return c.collectPartCandidatesWithAdmissionLocked(receiver, l, func(row *sharedResult) bool { return c.resultResourcesSatisfiedLocked(scope, row) })
 }
 
 func (c *Cache) collectPartCandidatesWithAdmissionLocked(receiver *sharedResult, l partLookup, allowed func(*sharedResult) bool) []partCandidate {
@@ -246,12 +251,12 @@ func partSession(ctx context.Context) (string, error) {
 	}
 	return md.SessionID, nil
 }
-func (c *Cache) offerAllowedLocked(session string, owner *offerOwner) bool {
-	if session == "" || owner == nil || c.offerOwners[owner.id] != owner {
+func (c *Cache) offerAllowedLocked(scope resultResourceScope, owner *offerOwner) bool {
+	if scope.sessionID == "" || owner == nil || c.offerOwners[owner.id] != owner {
 		return false
 	}
 	for _, dep := range owner.deps {
-		if c.resultsByID[dep.id] != dep || !c.sessionSatisfiesResourceRequirementsLocked(session, dep) {
+		if c.resultsByID[dep.id] != dep || !c.resultResourcesSatisfiedLocked(scope, dep) {
 			return false
 		}
 	}
@@ -353,6 +358,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		return nil, nil, err
 	}
 	row := receiver.cacheSharedResult()
+	scope := resultResourceScopeFromContext(ctx, session)
 	lookup, err := c.partLookupFor(row)
 	if err != nil {
 		return nil, nil, err
@@ -361,7 +367,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 	wcprof.Lock(ctx, &row.partGateCell().scanMu, "dagql.partGate.scanMu")
 	defer row.partGateCell().scanMu.Unlock()
 	c.lockGraphForCtx(ctx, workPart)
-	candidates := c.collectPartCandidatesLocked(row, lookup, session)
+	candidates := c.collectPartCandidatesLocked(row, lookup, scope)
 	held := 0
 	defer func() {
 		for i := range candidates[:held] {
@@ -381,7 +387,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		candidate.facts = c.partFactsLocked(candidate.row)
 		c.incrementIncomingOwnershipLocked(ctx, candidate.row)
 		held++
-		if offer := candidate.row.partOfferLocked(key); offer != nil && c.offerAllowedLocked(session, offer.owner) {
+		if offer := candidate.row.partOfferLocked(key); offer != nil && c.offerAllowedLocked(scope, offer.owner) {
 			copies, err := clonePartOffers([]PersistedPartOffer{offer.record()})
 			if err != nil {
 				c.egraphMu.Unlock()
@@ -450,7 +456,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 	c.lockGraphForCtx(ctx, workPart)
 	for i := range candidates {
 		candidate := &candidates[i]
-		if candidate.facts != c.partFactsLocked(candidate.row) || !c.sessionSatisfiesResourceRequirementsLocked(session, candidate.row) {
+		if candidate.facts != c.partFactsLocked(candidate.row) || !c.resultResourcesSatisfiedLocked(scope, candidate.row) {
 			c.egraphMu.Unlock()
 			return nil, candidates, partRefused("scan: candidate facts or session")
 		}
@@ -461,7 +467,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 	}
 	selected := &candidates[best]
 	eligible := false
-	for _, current := range c.collectPartCandidatesLocked(row, lookup, session) {
+	for _, current := range c.collectPartCandidatesLocked(row, lookup, scope) {
 		if current.row == selected.row {
 			eligible = true
 			break
@@ -471,7 +477,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		c.egraphMu.Unlock()
 		return nil, candidates, partRefused("scan: selected row no longer a candidate")
 	}
-	source = &PartSourceLease{cache: c, sourceID: uint64(selected.row.id), target: clonePartAddress(address), readiness: rank, route: selected.route, record: selected.record, version: selected.version, facts: selected.facts, lookup: lookup, sessionID: session, offerRev: selected.facts.offers}
+	source = &PartSourceLease{cache: c, sourceID: uint64(selected.row.id), target: clonePartAddress(address), readiness: rank, route: selected.route, record: selected.record, version: selected.version, facts: selected.facts, lookup: lookup, sessionID: session, macAuthority: scope.macAuthority, offerRev: selected.facts.offers}
 	if rank == PartReady {
 		source.source = selected.row
 		selected.row = nil
@@ -480,7 +486,7 @@ func (c *Cache) scanPartSources(ctx context.Context, receiver AnyResult, address
 		slices.Sort(source.descriptor.DependencyIDs)
 		source.descriptor.DependencyIDs = slices.Compact(source.descriptor.DependencyIDs)
 	} else {
-		if !c.offerAllowedLocked(session, selected.owner) {
+		if !c.offerAllowedLocked(scope, selected.owner) {
 			c.egraphMu.Unlock()
 			return nil, candidates, partRefused("scan: offer owner not allowed")
 		}
@@ -576,5 +582,5 @@ func partCanReselect(err error) bool {
 }
 
 func (c *Cache) partSourceReferenceAllowedLocked(source *PartSourceLease, dep *sharedResult) bool {
-	return source.sessionID != "" && c.sessionSatisfiesResourceRequirementsLocked(source.sessionID, dep)
+	return source.sessionID != "" && c.resultResourcesSatisfiedLocked(source.resourceScope(), dep)
 }

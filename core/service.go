@@ -1053,7 +1053,7 @@ func (svc *Service) startContainer(
 	runErr := make(chan error)
 	go func() {
 		err := bk.Run(
-			ctx,
+			engine.WithoutInheritedMacProvisioning(ctx),
 			svcID,
 			p.Root,
 			p.Mounts,

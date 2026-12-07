@@ -214,6 +214,9 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 		if res == nil || res.id == 0 || c.resultsByID[res.id] != res {
 			return blocked(id, blockedRow{row: id, err: fmt.Errorf("transfer capture: unregistered row")})
 		}
+		if selection.ExcludeMacProvisioningResults && res.macProvisioningScoped.Load() {
+			return blocked(id, blockedRow{row: id, err: errors.New("Mac provisioning output is private to the caller")})
+		}
 		switch seen[res.id] {
 		case 1:
 			return blocked(res.id, blockedRow{row: res.id, err: fmt.Errorf("transfer capture: ownership cycle at %d", res.id)})
