@@ -257,7 +257,9 @@ func TestDesktopForwardsVNCAndClosesConnections(t *testing.T) {
 	t.Cleanup(cancel)
 	done := make(chan struct{})
 	go func() {
-		serveDesktop(ctx, listener, socket)
+		serveDesktop(ctx, listener, func(ctx context.Context, viewer *net.TCPConn) {
+			proxyDesktop(ctx, viewer, socket)
+		})
 		close(done)
 	}()
 	conn, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
@@ -268,7 +270,7 @@ func TestDesktopForwardsVNCAndClosesConnections(t *testing.T) {
 	_, err = io.ReadFull(conn, banner[:])
 	require.NoError(t, err)
 	require.Equal(t, "RFB 003.008\n", string(banner[:]))
-	cancel()
+	require.NoError(t, listener.Close())
 	select {
 	case <-done:
 	case <-time.After(time.Second):

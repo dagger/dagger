@@ -67,7 +67,9 @@ dagger -m core api call mac \
   desktop up --random
 ```
 
-The desktop is a Dagger VNC Service. A desktop request enables Screen Sharing inside a private VM from the default managed provider. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed VM uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
+The desktop is a Dagger VNC Service. On a remote Mac host, viewers use the existing provider SSH connection. TCP forwarding can stay disabled in that host’s SSH server.
+
+A desktop request enables Screen Sharing inside a private VM from the default managed provider. On a local macOS client, `dagger mac desktop` opens Screen Sharing for a default MacContainer. A managed VM uses the generated account credentials. The CLI copies the password to the clipboard for up to 90 seconds when the desktop helper supplies it.
 
 ## Open a module artifact
 

@@ -9,20 +9,21 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // A single SSH connection carries the Mac provider protocol for one client
 // session. The remote CLI owns all VM records, image downloads and cleanup.
 type remoteVMHost struct {
-	host        string
 	credentials DesktopCredentialsHandler
 	conn        *grpc.ClientConn
 	machines    MachinesClient
@@ -68,7 +69,7 @@ func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCr
 	if err != nil {
 		return nil, err
 	}
-	p := &remoteVMHost{host: host, credentials: desktop, conn: conn, machines: NewMachinesClient(conn), interactive: NewInteractiveClient(conn)}
+	p := &remoteVMHost{credentials: desktop, conn: conn, machines: NewMachinesClient(conn), interactive: NewInteractiveClient(conn)}
 	context.AfterFunc(ctx, func() { _ = p.Close() })
 	return p, nil
 }
@@ -117,6 +118,11 @@ func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 	RegisterMachinesServer(server, sshHostedMachines{provider})
 	RegisterInteractiveServer(server, provider)
 	RegisterManagementServer(server, provider)
+	serveVMHostTransport(ctx, in, out, server, transport)
+	return provider.Close()
+}
+
+func serveVMHostTransport(ctx context.Context, in io.Reader, out io.Writer, server *grpc.Server, transport *http2.Server) {
 	defer server.Stop()
 	conn, peer := net.Pipe()
 	defer conn.Close()
@@ -126,7 +132,6 @@ func serveVMHost(ctx context.Context, hostID string, in io.Reader, out io.Writer
 	go func() { _, _ = io.Copy(peer, in); _ = peer.Close() }()
 	go func() { _, _ = io.Copy(out, peer); _ = peer.Close() }()
 	transport.ServeConn(conn, &http2.ServeConnOpts{Context: ctx, Handler: server})
-	return provider.Close()
 }
 
 func (p *remoteVMHost) Register(server *grpc.Server) {
@@ -145,6 +150,9 @@ func (p *remoteVMHost) Close() error {
 func macForwardHeaders(md metadata.MD) metadata.MD {
 	out := metadata.MD{}
 	for k, values := range md {
+		if k == DesktopStreamHeader {
+			continue // Desktop forwarding metadata stays on the SSH hop.
+		}
 		if strings.HasPrefix(k, "dagger-mac-") || k == "traceparent" || k == "tracestate" {
 			out[k] = values
 		}
@@ -200,15 +208,8 @@ func forwardMacStream[Request, Response any](server grpc.ServerStream, open func
 	if err != nil {
 		return err
 	}
-	if sshDesktop, ok := server.(*remoteDesktopStream); ok && sshDesktop.credentials != nil {
-		users, passwords := headers.Get(desktopSSHUser), headers.Get(desktopSSHPass)
-		if len(users) == 1 && len(passwords) <= 1 {
-			var password []byte
-			if len(passwords) == 1 {
-				password = []byte(passwords[0])
-			}
-			sshDesktop.credentials(users[0], password, nil)
-		}
+	if desktop, ok := server.(*remoteDesktopStream); ok {
+		desktop.receiveHeaders(headers)
 	}
 	if err := server.SendHeader(macForwardHeaders(headers)); err != nil {
 		return err
@@ -266,8 +267,14 @@ func (p *remoteVMHost) ServiceConnect(stream Machines_ServiceConnectServer) erro
 	return forwardMacStream[Bytes, Bytes](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.machines.ServiceConnect(ctx) })
 }
 func (p *remoteVMHost) Desktop(stream Machines_DesktopServer) error {
-	bridge := &remoteDesktopStream{Machines_DesktopServer: stream, host: p.host, credentials: p.credentials}
+	bridge := &remoteDesktopStream{Machines_DesktopServer: stream, machines: p.machines, credentials: p.credentials}
+	defer func() {
+		if bridge.stop != nil {
+			bridge.stop()
+		}
+	}()
 	return forwardMacStream[DesktopRequest, DesktopResponse](bridge, func(ctx context.Context) (grpc.ClientStream, error) {
+		ctx = metadata.AppendToOutgoingContext(ctx, DesktopStreamHeader, "1")
 		if p.credentials != nil {
 			ctx = metadata.AppendToOutgoingContext(ctx, desktopSSHRequest, "1")
 		}
@@ -278,70 +285,95 @@ func (p *remoteVMHost) Terminal(stream Interactive_TerminalServer) error {
 	return forwardMacStream[TerminalRequest, TerminalResponse](stream, func(ctx context.Context) (grpc.ClientStream, error) { return p.interactive.Terminal(ctx) })
 }
 
-// The port returned by a remote desktop is on the VM host's loopback. Give
-// the engine a new listener on the *client's* loopback for its host service.
+// Keep the Engine's loopback endpoint on the client. Give each viewer a
+// scoped stream over the same SSH connection that holds the desktop lease.
 type remoteDesktopStream struct {
 	Machines_DesktopServer
-	host        string
+	machines    MachinesClient
 	credentials DesktopCredentialsHandler
+	supported   bool
+	stop        func()
 }
 
-func (s *remoteDesktopStream) SendHeader(md metadata.MD) error {
-	return s.Machines_DesktopServer.SendHeader(macForwardHeaders(md))
+func (s *remoteDesktopStream) receiveHeaders(md metadata.MD) {
+	s.supported = slices.Equal(md.Get(DesktopStreamHeader), []string{"1"})
+	if s.credentials == nil || !s.supported {
+		return
+	}
+	users, passwords := md.Get(desktopSSHUser), md.Get(desktopSSHPass)
+	if len(users) == 1 && len(passwords) <= 1 {
+		var password []byte
+		if len(passwords) == 1 {
+			password = []byte(passwords[0])
+		}
+		s.credentials(users[0], password, nil)
+	}
 }
+
 func (s *remoteDesktopStream) SendMsg(msg any) error {
 	ready, ok := msg.(*DesktopResponse)
-	if !ok || ready.Port < 1 || ready.Port > 65535 {
-		return errors.New("invalid remote desktop port")
+	if !ok || ready.Id == "" || s.stop != nil {
+		return errors.New("invalid remote Mac desktop lease")
 	}
-	port := strconv.FormatUint(uint64(ready.Port), 10)
+	if !s.supported && ready.Port > 0 && ready.Port <= 65535 {
+		return status.Error(codes.FailedPrecondition, "the remote Mac provider does not support forwarding Screen Sharing over its SSH connection. Update Dagger on the Mac VM host")
+	}
+	if !s.supported || ready.Port != 0 {
+		return errors.New("invalid remote Mac desktop lease")
+	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return err
 	}
-	ctx := s.Context()
-	context.AfterFunc(ctx, func() { _ = listener.Close() })
+	ctx, cancel := context.WithCancel(s.Context())
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(DesktopStreamHeader, "1", LeaseHeader, ready.Id))
+	serveDone := make(chan struct{})
+	s.stop = func() {
+		cancel()
+		<-serveDone
+	}
 	go func() {
-		for {
-			viewer, err := listener.AcceptTCP()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer viewer.Close()
-				cmd, err := sshVMHostForward(ctx, s.host, port)
-				if err != nil {
-					return
-				}
-				_ = runSSHDesktopViewer(cmd, viewer)
-			}()
-		}
+		defer close(serveDone)
+		serveDesktop(ctx, listener, func(ctx context.Context, viewer *net.TCPConn) {
+			_ = forwardRemoteDesktopViewer(ctx, s.machines, viewer)
+		})
 	}()
 	ready.Port = uint32(listener.Addr().(*net.TCPAddr).Port)
 	return s.Machines_DesktopServer.Send(ready)
 }
 
-func runSSHDesktopViewer(cmd *exec.Cmd, viewer *net.TCPConn) error {
-	// Give SSH the socket directly. Copying from a net.Conn through exec.Cmd
-	// can leave Wait blocked on a viewer that never closes its write side.
-	socket, err := viewer.File()
+func forwardRemoteDesktopViewer(ctx context.Context, machines MachinesClient, viewer *net.TCPConn) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopViewer := context.AfterFunc(ctx, func() { _ = viewer.Close() })
+	defer stopViewer()
+	stream, err := machines.Connect(ctx)
 	if err != nil {
 		return err
 	}
-	defer socket.Close()
-	cmd.Stdin, cmd.Stdout = socket, socket
-	return cmd.Run()
+	headers, err := stream.Header()
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(headers.Get(DesktopStreamHeader), []string{"1"}) {
+		return errors.New("the remote Mac provider did not accept the desktop viewer")
+	}
+	stopStream := context.AfterFunc(stream.Context(), cancel)
+	defer stopStream()
+	return sshforward.Copy(ctx, desktopViewerConn{viewer, cancel}, stream, stream.CloseSend)
 }
 
-func sshVMHostForward(ctx context.Context, host, port string) (*exec.Cmd, error) {
-	cmd, err := sshVMHostCommand(ctx, host)
-	if err != nil {
-		return nil, err
+type desktopViewerConn struct {
+	*net.TCPConn
+	cancel context.CancelFunc
+}
+
+func (conn desktopViewerConn) Read(buf []byte) (int, error) {
+	n, err := conn.TCPConn.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		conn.cancel()
 	}
-	// -W opens one direct-tcpip channel to the selected remote loopback port.
-	options := []string{"-W", net.JoinHostPort("127.0.0.1", port)}
-	cmd.Args = slices.Insert(cmd.Args, 1, options...)
-	return cmd, nil
+	return n, err
 }
 
 // These credentials travel only between the remote allocator and the local

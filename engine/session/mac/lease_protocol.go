@@ -1,6 +1,10 @@
 package mac
 
 const (
+	// LeaseHeader selects a lease on the Mac Connect stream.
+	LeaseHeader = "dagger-mac-lease"
+	// DesktopStreamHeader negotiates VNC bytes over Connect instead of a TCP port.
+	DesktopStreamHeader = "dagger-mac-desktop-stream"
 	// SafeReuseHeader indicates that the engine signals a clean completion
 	// by closing the send side only after a verified shared action.
 	SafeReuseHeader = "dagger-mac-safe-reuse"

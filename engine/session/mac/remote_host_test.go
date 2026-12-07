@@ -1,6 +1,7 @@
 package mac
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +105,7 @@ revision="test"
 }
 
 func TestRemoteVMHostHeadersAndTarget(t *testing.T) {
-	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", NestedMacAncestorHeader, "1", "authorization", "secret", desktopSSHUser, "username", desktopSSHPass, "private", "traceparent", "trace"))
+	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", NestedMacAncestorHeader, "1", "authorization", "secret", DesktopStreamHeader, "1", desktopSSHRequest, "1", desktopSSHUser, "username", desktopSSHPass, "private", "traceparent", "trace"))
 	require.Equal(t, metadata.Pairs("dagger-mac-lease", "id", NestedMacAncestorHeader, "1", "traceparent", "trace"), md)
 	for _, invalid := range []string{"-Fconfig", "user@host command", "host\nother", "ssh://user@host"} {
 		_, err := sshVMHostCommand(t.Context(), invalid, "dagger", "internal-mac-provider")
@@ -110,38 +113,205 @@ func TestRemoteVMHostHeadersAndTarget(t *testing.T) {
 	}
 }
 
-func TestSSHDesktopViewerClosesAfterSSHExit(t *testing.T) {
+func TestRemoteDesktopSharesSSHConnection(t *testing.T) {
+	if mode := os.Getenv("TEST_DAGGER_REMOTE_DESKTOP_MODE"); mode != "" {
+		server := grpc.NewServer()
+		RegisterMachinesServer(server, &remoteDesktopTestProvider{mode: mode, signals: os.Getenv("TEST_DAGGER_REMOTE_DESKTOP_SIGNALS")})
+		serveVMHostTransport(context.Background(), os.Stdin, os.Stdout, server, &http2.Server{})
+		os.Exit(0)
+	}
 	if runtime.GOOS == "windows" {
-		t.Skip("test uses a Unix process")
+		t.Skip("SSH VM host test uses a Unix process")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	defer listener.Close()
-	viewer, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
-	require.NoError(t, err)
-	defer viewer.Close()
-	conn, err := listener.AcceptTCP()
-	require.NoError(t, err)
-	defer conn.Close()
-	finished := make(chan error, 1)
-	go func() {
-		err := runSSHDesktopViewer(exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1"), conn)
-		_ = conn.Close()
-		finished <- err
-	}()
-	select {
-	case err := <-finished:
-		var exit *exec.ExitError
-		require.ErrorAs(t, err, &exit)
-		require.Equal(t, 1, exit.ExitCode())
-	case <-ctx.Done():
-		t.Fatal("SSH exited but the desktop viewer did not close")
+	for _, mode := range []string{"stream", "legacy", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			private := t.TempDir()
+			invocations := filepath.Join(private, "invocations")
+			signals := filepath.Join(private, "signals")
+			t.Setenv("PATH", private)
+			t.Setenv("DAGGER_MAC_HOST", "test-vm-host")
+			t.Setenv("TEST_DAGGER_REMOTE_DESKTOP_MODE", mode)
+			t.Setenv("TEST_DAGGER_REMOTE_DESKTOP_SIGNALS", signals)
+			t.Setenv("TEST_DAGGER_REMOTE_DESKTOP_INVOCATIONS", invocations)
+			t.Setenv("TEST_DAGGER_REMOTE_DESKTOP_BINARY", os.Args[0])
+			require.NoError(t, os.WriteFile(filepath.Join(private, "ssh"), []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_DAGGER_REMOTE_DESKTOP_INVOCATIONS"
+case "$*" in
+  *' dagger internal-mac-provider') exec "$TEST_DAGGER_REMOTE_DESKTOP_BINARY" -test.run='^TestRemoteDesktopSharesSSHConnection$';;
+  *) exit 99;;
+esac
+`), 0700))
+			creds := make(chan [2]string, 1)
+			proxy, err := NewVMHostAttachable(ctx, "test-client", func(user string, password []byte, _ error) {
+				creds <- [2]string{user, string(password)}
+			})
+			require.NoError(t, err)
+			defer proxy.Close()
+			listener := bufconn.Listen(1 << 20)
+			front := grpc.NewServer()
+			proxy.Register(front)
+			go front.Serve(listener)
+			defer front.Stop()
+			client, err := grpc.NewClient("passthrough:///front", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return listener.DialContext(ctx)
+			}))
+			require.NoError(t, err)
+			defer client.Close()
+			// Caller-supplied private flags and lease data must not select a viewer stream.
+			desktop, err := NewMachinesClient(client).Desktop(metadata.AppendToOutgoingContext(ctx, DesktopStreamHeader, "0", LeaseHeader, "wrong"))
+			require.NoError(t, err)
+			require.NoError(t, desktop.Send(&DesktopRequest{}))
+			ready, err := desktop.Recv()
+			switch mode {
+			case "legacy":
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				require.ErrorContains(t, err, "Update Dagger on the Mac VM host")
+			case "failure":
+				require.Equal(t, codes.Unavailable, status.Code(err))
+				require.ErrorContains(t, err, "Screen Sharing startup failed")
+			case "stream":
+				require.NoError(t, err)
+				require.Positive(t, ready.Port)
+				headers, err := desktop.Header()
+				require.NoError(t, err)
+				for _, key := range []string{DesktopStreamHeader, desktopSSHUser, desktopSSHPass} {
+					require.Empty(t, headers.Get(key))
+				}
+				select {
+				case got := <-creds:
+					require.Equal(t, [2]string{"test-user", "test-password"}, got)
+				case <-ctx.Done():
+					t.Fatal("desktop callback did not receive the credentials")
+				}
+				checkRemoteDesktopViewers(t, ctx, desktop, ready.Port, signals)
+			}
+			log, err := os.ReadFile(invocations)
+			require.NoError(t, err)
+			require.Equal(t, 1, strings.Count(string(log), "\n"), "only the provider process may use SSH")
+			require.Contains(t, string(log), "test-vm-host dagger internal-mac-provider")
+			require.NotContains(t, string(log), "-W")
+		})
 	}
-	require.NoError(t, viewer.SetReadDeadline(time.Now().Add(time.Second)))
-	_, err = viewer.Read(make([]byte, 1))
+}
+
+func checkRemoteDesktopViewers(t *testing.T, ctx context.Context, desktop Machines_DesktopClient, port uint32, signals string) {
+	t.Helper()
+	addr := (&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}).String()
+	dial := func() (*net.TCPConn, *bufio.Reader) {
+		t.Helper()
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, conn.SetDeadline(deadline))
+		reader := bufio.NewReader(conn)
+		banner, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		require.Equal(t, "RFB 003.008\n", banner)
+		return conn.(*net.TCPConn), reader
+	}
+	clientFirst, clientFirstRead := dial()
+	providerFirst, providerFirstRead := dial()
+	_, err := io.WriteString(clientFirst, "client-first")
+	require.NoError(t, err)
+	require.NoError(t, clientFirst.CloseWrite())
+	echo, err := io.ReadAll(clientFirstRead)
+	require.NoError(t, err)
+	require.Equal(t, "echo", string(echo))
+
+	_, err = io.WriteString(providerFirst, "provider-first")
+	require.NoError(t, err)
+	_, err = providerFirstRead.ReadByte()
 	require.ErrorIs(t, err, io.EOF)
+	_, err = io.WriteString(providerFirst, "after-eof")
+	require.NoError(t, err)
+	require.NoError(t, providerFirst.CloseWrite())
+	require.Eventually(t, func() bool {
+		data, _ := os.ReadFile(signals)
+		return string(data) == "after-eof"
+	}, 3*time.Second, 10*time.Millisecond)
+
+	_, active := dial()
+	require.NoError(t, desktop.CloseSend())
+	_, err = desktop.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	_, err = active.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+	if conn != nil {
+		conn.Close()
+	}
+	require.Error(t, err, "the desktop listener must close with its lease")
+}
+
+type remoteDesktopTestProvider struct {
+	UnimplementedMachinesServer
+	mode    string
+	signals string
+}
+
+func (p remoteDesktopTestProvider) Desktop(stream Machines_DesktopServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if p.mode == "failure" {
+		return status.Error(codes.Unavailable, "Screen Sharing startup failed")
+	}
+	ready := &DesktopResponse{Id: "test-desktop"}
+	if p.mode == "legacy" {
+		ready.Port = 5900
+	} else {
+		if !slices.Equal(metadata.ValueFromIncomingContext(stream.Context(), DesktopStreamHeader), []string{"1"}) ||
+			!slices.Equal(metadata.ValueFromIncomingContext(stream.Context(), desktopSSHRequest), []string{"1"}) {
+			return status.Error(codes.InvalidArgument, "invalid desktop negotiation")
+		}
+		if err := stream.SendHeader(metadata.Pairs(DesktopStreamHeader, "1", desktopSSHUser, "test-user", desktopSSHPass, "test-password")); err != nil {
+			return err
+		}
+	}
+	if err := stream.Send(ready); err != nil {
+		return err
+	}
+	return waitForRelease(stream.Context(), stream.Recv)
+}
+
+func (p remoteDesktopTestProvider) Connect(stream Machines_ConnectServer) error {
+	if !slices.Equal(metadata.ValueFromIncomingContext(stream.Context(), DesktopStreamHeader), []string{"1"}) ||
+		!slices.Equal(metadata.ValueFromIncomingContext(stream.Context(), LeaseHeader), []string{"test-desktop"}) {
+		return status.Error(codes.InvalidArgument, "invalid viewer lease metadata")
+	}
+	if err := stream.SendHeader(metadata.Pairs(DesktopStreamHeader, "1")); err != nil {
+		return err
+	}
+	if err := stream.Send(&Bytes{Data: []byte("RFB 003.008\n")}); err != nil {
+		return err
+	}
+	data, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if string(data.Data) == "provider-first" {
+		if err := stream.Send(&Bytes{Eof: true}); err != nil {
+			return err
+		}
+		var body []byte
+		for {
+			data, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return os.WriteFile(p.signals, body, 0600)
+			}
+			if err != nil {
+				return err
+			}
+			body = append(body, data.Data...)
+		}
+	}
+	if err := waitForRelease(stream.Context(), stream.Recv); err != nil {
+		return err
+	}
+	return stream.Send(&Bytes{Data: []byte("echo"), Eof: true})
 }
 
 func TestRemoteVMHostClosesAfterMissedPing(t *testing.T) {
