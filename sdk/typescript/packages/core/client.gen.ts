@@ -3345,46 +3345,53 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
 }
 export type MacContainerTerminalOpts = {
   /**
-   * Run these arguments instead of the default macOS shell.
+   * Executable and arguments for the interactive session. An empty list opens /bin/zsh.
    */
   cmd?: string[]
 
   /**
-   * Disable the nested Dagger session and its CLI in the guest.
+   * Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
    */
   disableDaggerInDagger?: boolean
 }
 
 export type MacContainerWithExecOpts = {
   /**
-   * Run the command without reusing a cached result.
+   * Run even if Dagger has a cached result for these inputs.
    */
   noCache?: boolean
 
   /**
-   * Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+   * Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
    */
   timeoutSeconds?: number
 
   /**
-   * Run the command as root. The Mac provider must permit root execution.
+   * Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
    */
   asRoot?: boolean
 
   /**
-   * Discard machine changes from this command.
+   * Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
    */
   discardMachineChanges?: boolean
 
   /**
-   * Discard container changes from this command.
+   * Keep the input workspace files. Command output and the machine capture setting still apply.
    */
   discardContainerChanges?: boolean
 
   /**
-   * Disable the nested Dagger session and its CLI in the guest.
+   * Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
    */
   disableDaggerInDagger?: boolean
+}
+
+export type MacContainerWithServiceEndpointVariableOpts = {
+  /**
+   * URL scheme, for example tcp or http. An empty scheme returns host:port.
+   */
+  scheme?: string
 }
 
 export type ModuleServeOpts = {
@@ -3781,8 +3788,19 @@ export type ClientLLMOpts = {
 }
 
 export type ClientMacOpts = {
+  /**
+   * Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   */
   arch?: string
+
+  /**
+   * Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
+   */
   macOSVersion?: string
+
+  /**
+   * Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   */
   xcodeVersion?: string
 }
 
@@ -3970,7 +3988,7 @@ export type ServiceEndpointOpts = {
 
 export type ServicePortsOpts = {
   /**
-   * Return ports declared before startup.
+   * Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
    */
   declared?: boolean
 }
@@ -6248,7 +6266,7 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+   * Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
    */
   asMacContainers = async (): Promise<MacContainer[]> => {
     type asMacContainers = {
@@ -17120,11 +17138,11 @@ export class ListTypeDef extends BaseClient {
 }
 
 /**
- * An immutable native macOS container with machine state and a working directory.
+ * An immutable workspace for native macOS commands. Changes return a new MacContainer.
  * 
- * Operations that change the container return a new value. A MacContainer provides
- * no security boundary or OCI image system. Inside the guest, it provides less
- * isolation and fewer namespace controls than a Linux container.
+ * The workspace tracks files for input, output, and caching. Commands can also access guest files permitted to their macOS user. Use this API for trusted builds. It does not isolate untrusted code.
+ * 
+ * Service endpoints are reachable inside the guest. A binding selects which endpoint a command receives. The listener port is not an access control.
  */
 export class MacContainer extends BaseClient {
   private readonly _id?: ID | undefined = undefined
@@ -17163,7 +17181,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Expose the Mac desktop as a VNC service on TCP port 5900.
+   * Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
    */
   desktop = (): Service => {
 
@@ -17174,7 +17192,8 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Return a directory from a path on the Mac.
+   * Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
+   * @param path Path relative to the working directory, or an absolute guest path.
    */
   directory = (path: string): Directory => {
 
@@ -17186,7 +17205,8 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Return a file from a path on the Mac.
+   * Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
+   * @param path Path relative to the working directory, or an absolute guest path.
    */
   file = (path: string): File => {
 
@@ -17198,7 +17218,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Return standard output from the last command.
+   * Read standard output from the last withExec. Fails if no command has run.
    */
   stdout = async (): Promise<string> => {
     if (this._stdout) {
@@ -17216,7 +17236,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Evaluate pending commands and return this Mac container.
+   * Evaluate pending commands and validate staged files. Return this container, or the first error.
    */
   sync = (): MacContainer => {
 
@@ -17227,9 +17247,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
-   * @param opts.cmd Run these arguments instead of the default macOS shell.
-   * @param opts.disableDaggerInDagger Disable the nested Dagger session and its CLI in the guest.
+   * Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
+   * @param opts.cmd Executable and arguments for the interactive session. An empty list opens /bin/zsh.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
    */
   terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
 
@@ -17241,7 +17261,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Copy a directory to a path on the Mac.
+   * Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
+   * @param path Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+   * @param directory Directory whose contents to copy.
    */
   withDirectory = (path: string, directory: Directory): MacContainer => {
 
@@ -17253,7 +17275,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Set an environment variable for later commands.
+   * Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param value Literal value. Use withSecretVariable for credentials.
    */
   withEnvVariable = (name: string, value: string): MacContainer => {
 
@@ -17265,14 +17289,14 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Run a command on a Mac. Keep container and machine changes unless requested otherwise.
-   * @param args The executable and its arguments.
-   * @param opts.noCache Run the command without reusing a cached result.
-   * @param opts.timeoutSeconds Maximum command duration in seconds. Zero uses the default of 1800 seconds.
-   * @param opts.asRoot Run the command as root. The Mac provider must permit root execution.
-   * @param opts.discardMachineChanges Discard machine changes from this command.
-   * @param opts.discardContainerChanges Discard container changes from this command.
-   * @param opts.disableDaggerInDagger Disable the nested Dagger session and its CLI in the guest.
+   * Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
+   * @param args Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+   * @param opts.noCache Run even if Dagger has a cached result for these inputs.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   * @param opts.asRoot Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
+   * @param opts.discardMachineChanges Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
+   * @param opts.discardContainerChanges Keep the input workspace files. Command output and the machine capture setting still apply.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
    */
   withExec = (args: string[], opts?: MacContainerWithExecOpts): MacContainer => {
 
@@ -17284,7 +17308,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Copy a file to a path on the Mac.
+   * Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
+   * @param path Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+   * @param file File whose contents to copy.
    */
   withFile = (path: string, file: File): MacContainer => {
 
@@ -17296,7 +17322,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Supply a secret variable to later commands.
+   * Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param secret Secret whose value the command receives.
    */
   withSecretVariable = (name: string, secret: Secret): MacContainer => {
 
@@ -17308,9 +17336,9 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
-   * @param alias A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only.
-   * @param service The service to bind.
+   * Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
+   * @param alias Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
+   * @param service Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
    */
   withServiceBinding = (alias: string, service: Service): MacContainer => {
 
@@ -17322,7 +17350,24 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Set the working directory for later operations. The initial working directory is the container root.
+   * Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param alias Name of the service binding in this container, or its bound hostname.
+   * @param port Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+   * @param opts.scheme URL scheme, for example tcp or http. An empty scheme returns host:port.
+   */
+  withServiceEndpointVariable = (name: string, alias: string, port: number, opts?: MacContainerWithServiceEndpointVariableOpts): MacContainer => {
+
+    const ctx = this._ctx.select(
+      "withServiceEndpointVariable",
+      { name, alias, port, ...opts },
+    )
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
+   * @param path Absolute guest path or path relative to the current working directory. Missing workspace directories are created.
    */
   withWorkdir = (path: string): MacContainer => {
 
@@ -19893,7 +19938,10 @@ export class Client extends BaseClient {
   }
 
   /**
-   * Create a Mac container. Acquire a Mac when an action is evaluated.
+   * Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
+   * @param opts.arch Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   * @param opts.macOSVersion Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
+   * @param opts.xcodeVersion Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
    */
   mac = (opts?: ClientMacOpts): MacContainer => {
 
@@ -20852,7 +20900,7 @@ export class Service extends BaseClient {
 
   /**
    * Retrieves the list of ports provided by the service.
-   * @param opts.declared Return ports declared before startup.
+   * @param opts.declared Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
    */
   ports = async (
     opts?: ServicePortsOpts): Promise<Port[]> => {

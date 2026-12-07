@@ -223,11 +223,11 @@ func LLMContent() *core.LLMContent {
 	return core.NewLLMContent()
 }
 
-// Describe a Mac. Acquire capacity when a tenant action is evaluated.
+// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
 //
-// Deprecated: use dagger.io/dagger/core.NewMac instead.
-func Mac(opts ...core.MacOpts) *core.Mac {
-	return core.NewMac(opts...)
+// Deprecated: use dagger.io/dagger/core.Mac instead.
+func Mac(opts ...core.MacOpts) *core.MacContainer {
+	return core.Mac(opts...)
 }
 
 // Create a new module.

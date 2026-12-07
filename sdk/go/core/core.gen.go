@@ -1944,7 +1944,7 @@ func (r *Artifacts) AsGenerators(ctx context.Context) ([]Generator, error) {
 	return convert(response), nil
 }
 
-// Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+// Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
 func (r *Artifacts) AsMacContainers(ctx context.Context) ([]MacContainer, error) {
 	q := r.query.Select("asMacContainers")
 
@@ -16445,11 +16445,11 @@ func (r *ListTypeDef) AsNode() Node {
 	}
 }
 
-// An immutable native macOS container with machine state and a working directory.
+// An immutable workspace for native macOS commands. Changes return a new MacContainer.
 //
-// Operations that change the container return a new value. A MacContainer provides
-// no security boundary or OCI image system. Inside the guest, it provides less
-// isolation and fewer namespace controls than a Linux container.
+// The workspace tracks files for input, output, and caching. Commands can also access guest files permitted to their macOS user. Use this API for trusted builds. It does not isolate untrusted code.
+//
+// Service endpoints are reachable inside the guest. A binding selects which endpoint a command receives. The listener port is not an access control.
 type MacContainer struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -16484,7 +16484,7 @@ func (r *MacContainer) withLoadedID(q *querybuilder.Selection, id ID) *MacContai
 	return &MacContainer{query: q, id: &id}
 }
 
-// Expose the Mac desktop as a VNC service on TCP port 5900.
+// Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
 func (r *MacContainer) Desktop() *Service {
 	q := r.query.Select("desktop")
 
@@ -16494,7 +16494,7 @@ func (r *MacContainer) Desktop() *Service {
 	}
 }
 
-// Return a directory from a path on the Mac.
+// Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
 func (r *MacContainer) Directory(path string) *Directory {
 	q := r.query.Select("directory")
 	q = q.Arg("path", path)
@@ -16505,7 +16505,7 @@ func (r *MacContainer) Directory(path string) *Directory {
 	}
 }
 
-// Return a file from a path on the Mac.
+// Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
 func (r *MacContainer) File(path string) *File {
 	q := r.query.Select("file")
 	q = q.Arg("path", path)
@@ -16562,7 +16562,7 @@ func (r *MacContainer) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Return standard output from the last command.
+// Read standard output from the last withExec. Fails if no command has run.
 func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
 	if r.stdout != nil {
 		return *r.stdout, nil
@@ -16575,7 +16575,7 @@ func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
 	return response, q.Execute(ctx)
 }
 
-// Evaluate pending commands and return this Mac container.
+// Evaluate pending commands and validate staged files. Return this container, or the first error.
 func (r *MacContainer) Sync() *MacContainer {
 	q := r.query.Select("sync")
 
@@ -16587,13 +16587,13 @@ func (r *MacContainer) Sync() *MacContainer {
 
 // MacContainerTerminalOpts contains options for MacContainer.Terminal
 type MacContainerTerminalOpts struct {
-	// Run these arguments instead of the default macOS shell.
+	// Executable and arguments for the interactive session. An empty list opens /bin/zsh.
 	Cmd []string
-	// Disable the nested Dagger session and its CLI in the guest.
+	// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
 	DisableDaggerInDagger bool
 }
 
-// Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+// Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
 func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer {
 	q := r.query.Select("terminal")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -16613,7 +16613,7 @@ func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer 
 	}
 }
 
-// Copy a directory to a path on the Mac.
+// Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
 func (r *MacContainer) WithDirectory(path string, directory *Directory) *MacContainer {
 	assertNotNil("directory", directory)
 	q := r.query.Select("withDirectory")
@@ -16626,7 +16626,7 @@ func (r *MacContainer) WithDirectory(path string, directory *Directory) *MacCont
 	}
 }
 
-// Set an environment variable for later commands.
+// Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
 func (r *MacContainer) WithEnvVariable(name string, value string) *MacContainer {
 	q := r.query.Select("withEnvVariable")
 	q = q.Arg("name", name)
@@ -16640,21 +16640,21 @@ func (r *MacContainer) WithEnvVariable(name string, value string) *MacContainer 
 
 // MacContainerWithExecOpts contains options for MacContainer.WithExec
 type MacContainerWithExecOpts struct {
-	// Run the command without reusing a cached result.
+	// Run even if Dagger has a cached result for these inputs.
 	NoCache bool
-	// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+	// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
 	TimeoutSeconds int
-	// Run the command as root. The Mac provider must permit root execution.
+	// Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
 	AsRoot bool
-	// Discard machine changes from this command.
+	// Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
 	DiscardMachineChanges bool
-	// Discard container changes from this command.
+	// Keep the input workspace files. Command output and the machine capture setting still apply.
 	DiscardContainerChanges bool
-	// Disable the nested Dagger session and its CLI in the guest.
+	// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
 	DisableDaggerInDagger bool
 }
 
-// Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
 func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts) *MacContainer {
 	q := r.query.Select("withExec")
 	refetchID := r.refetchID
@@ -16693,7 +16693,7 @@ func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts)
 	}
 }
 
-// Copy a file to a path on the Mac.
+// Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
 func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
 	assertNotNil("file", file)
 	q := r.query.Select("withFile")
@@ -16706,7 +16706,7 @@ func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
 	}
 }
 
-// Supply a secret variable to later commands.
+// Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
 func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacContainer {
 	assertNotNil("secret", secret)
 	q := r.query.Select("withSecretVariable")
@@ -16719,7 +16719,7 @@ func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacConta
 	}
 }
 
-// Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
+// Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
 func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacContainer {
 	assertNotNil("service", service)
 	q := r.query.Select("withServiceBinding")
@@ -16732,7 +16732,32 @@ func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacCo
 	}
 }
 
-// Set the working directory for later operations. The initial working directory is the container root.
+// MacContainerWithServiceEndpointVariableOpts contains options for MacContainer.WithServiceEndpointVariable
+type MacContainerWithServiceEndpointVariableOpts struct {
+	// URL scheme, for example tcp or http. An empty scheme returns host:port.
+	Scheme string
+}
+
+// Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+func (r *MacContainer) WithServiceEndpointVariable(name string, alias string, port int, opts ...MacContainerWithServiceEndpointVariableOpts) *MacContainer {
+	q := r.query.Select("withServiceEndpointVariable")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `scheme` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Scheme) {
+			q = q.Arg("scheme", opts[i].Scheme)
+		}
+	}
+	q = q.Arg("name", name)
+	q = q.Arg("alias", alias)
+	q = q.Arg("port", port)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
 func (r *MacContainer) WithWorkdir(path string) *MacContainer {
 	q := r.query.Select("withWorkdir")
 	q = q.Arg("path", path)
@@ -19655,14 +19680,15 @@ func (r *Query) LLMContent() *LLMContent {
 
 // MacOpts contains options for Query.Mac
 type MacOpts struct {
+	// Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
 	Arch string
-
+	// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
 	MacOSVersion string
-
+	// Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
 	XcodeVersion string
 }
 
-// Create a Mac container. Acquire a Mac when an action is evaluated.
+// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
 func (r *Query) Mac(opts ...MacOpts) *MacContainer {
 	q := r.query.Select("mac")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -20940,7 +20966,7 @@ func (r *Service) MarshalJSON() ([]byte, error) {
 
 // ServicePortsOpts contains options for Service.Ports
 type ServicePortsOpts struct {
-	// Return ports declared before startup.
+	// Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
 	Declared bool
 }
 
@@ -27628,7 +27654,7 @@ func NewLLMContent() *LLMContent {
 	return root.LLMContent()
 }
 
-// Create a Mac container. Acquire a Mac when an action is evaluated.
+// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
 func Mac(opts ...MacOpts) *MacContainer {
 	root := initRoot()
 	return root.Mac(opts...)

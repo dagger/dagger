@@ -2283,8 +2283,9 @@ class Artifacts(Type):
         return await _ctx.execute_object_list(Generator)
 
     async def as_mac_containers(self) -> list["MacContainer"]:
-        """Evaluate the selected artifacts as Mac containers. Fail if any
-        artifact has a different type or its module failed to load.
+        """Evaluate the selected artifacts and return their MacContainer values.
+        Fails if a selected artifact has another type or its module cannot
+        load.
         """
         _args: list[Arg] = []
         _ctx = self._select("asMacContainers", _args)
@@ -14492,21 +14493,32 @@ class ListTypeDef(Type):
 
 @typecheck
 class MacContainer(Type):
-    """An immutable native macOS container with machine state and a
-    working directory.  Operations that change the container return a new
-    value. A MacContainer provides no security boundary or OCI image
-    system. Inside the guest, it provides less isolation and fewer
-    namespace controls than a Linux container.
-    """
+    """An immutable workspace for native macOS commands. Changes return a
+    new MacContainer.  The workspace tracks files for input, output, and
+    caching. Commands can also access guest files permitted to their macOS
+    user. Use this API for trusted builds. It does not isolate untrusted
+    code.  Service endpoints are reachable inside the guest. A binding
+    selects which endpoint a command receives. The listener port is not an
+    access control."""
 
     def desktop(self) -> "Service":
-        """Expose the Mac desktop as a VNC service on TCP port 5900."""
+        """Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it
+        to connect a VNC viewer. Desktop edits are discarded when the service
+        stops. Requires a container without service bindings.
+        """
         _args: list[Arg] = []
         _ctx = self._select("desktop", _args)
         return Service(_ctx)
 
     def directory(self, path: str) -> Directory:
-        """Return a directory from a path on the Mac."""
+        """Read a directory from the resulting Mac filesystem as a Dagger
+        Directory. Use . for the working directory.
+
+        Parameters
+        ----------
+        path:
+            Path relative to the working directory, or an absolute guest path.
+        """
         _args = [
             Arg("path", path),
         ]
@@ -14514,7 +14526,14 @@ class MacContainer(Type):
         return Directory(_ctx)
 
     def file(self, path: str) -> File:
-        """Return a file from a path on the Mac."""
+        """Read a file from the resulting Mac filesystem as a Dagger File for
+        export or use by another module.
+
+        Parameters
+        ----------
+        path:
+            Path relative to the working directory, or an absolute guest path.
+        """
         _args = [
             Arg("path", path),
         ]
@@ -14550,7 +14569,8 @@ class MacContainer(Type):
         return await _ctx.execute(str)
 
     async def stdout(self) -> str:
-        """Return standard output from the last command.
+        """Read standard output from the last withExec. Fails if no command has
+        run.
 
         Returns
         -------
@@ -14571,7 +14591,9 @@ class MacContainer(Type):
         return await _ctx.execute(str)
 
     def sync(self) -> Self:
-        """Evaluate pending commands and return this Mac container."""
+        """Evaluate pending commands and validate staged files. Return this
+        container, or the first error.
+        """
         _args: list[Arg] = []
         _ctx = self._select("sync", _args)
         return MacContainer(_ctx)
@@ -14582,15 +14604,18 @@ class MacContainer(Type):
         cmd: list[str] | None = None,
         disable_dagger_in_dagger: bool | None = False,
     ) -> Self:
-        """Open a native terminal in this Mac container. Discard terminal changes
-        on exit. Secret variables are excluded.
+        """Open an interactive shell in the working directory. Edits are
+        discarded on exit. Secret variables are omitted. Requires a container
+        without service bindings.
 
         Parameters
         ----------
         cmd:
-            Run these arguments instead of the default macOS shell.
+            Executable and arguments for the interactive session. An empty
+            list opens /bin/zsh.
         disable_dagger_in_dagger:
-            Disable the nested Dagger session and its CLI in the guest.
+            Omit the nested Dagger session and its CLI. By default the guest
+            can call the parent Dagger engine.
         """
         _args = [
             Arg("cmd", [] if cmd is None else cmd, []),
@@ -14600,7 +14625,18 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_directory(self, path: str, directory: Directory) -> Self:
-        """Copy a directory to a path on the Mac."""
+        """Copy the contents of a Dagger directory into the Mac filesystem.
+        Entries at other paths are preserved.
+
+        Parameters
+        ----------
+        path:
+            Destination relative to the working directory, or an absolute
+            guest path. Paths outside the workspace change the guest
+            filesystem.
+        directory:
+            Directory whose contents to copy.
+        """
         _args = [
             Arg("path", path),
             Arg("directory", directory),
@@ -14609,7 +14645,17 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_env_variable(self, name: str, value: str) -> Self:
-        """Set an environment variable for later commands."""
+        """Set a literal environment variable for later commands and terminals.
+        Replaces any previous setting for this name.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        value:
+            Literal value. Use withSecretVariable for credentials.
+        """
         _args = [
             Arg("name", name),
             Arg("value", value),
@@ -14628,27 +14674,33 @@ class MacContainer(Type):
         discard_container_changes: bool | None = False,
         disable_dagger_in_dagger: bool | None = False,
     ) -> Self:
-        """Run a command on a Mac. Keep container and machine changes unless
-        requested otherwise.
+        """Run a command in the working directory. By default the result keeps
+        both workspace files and guest filesystem changes. Use stdout, file,
+        directory, or sync to evaluate it.
 
         Parameters
         ----------
         args:
-            The executable and its arguments.
+            Executable and arguments. Use an explicit shell such as /bin/sh -c
+            for pipes or variable expansion.
         no_cache:
-            Run the command without reusing a cached result.
+            Run even if Dagger has a cached result for these inputs.
         timeout_seconds:
-            Maximum command duration in seconds. Zero uses the default of 1800
-            seconds.
+            Command timeout in seconds. Zero selects the default of 1800
+            seconds. Maximum 7200.
         as_root:
-            Run the command as root. The Mac provider must permit root
-            execution.
+            Run as root inside the guest. Requires a provider that permits
+            root. The discard flags still apply.
         discard_machine_changes:
-            Discard machine changes from this command.
+            Keep the input guest filesystem state outside the workspace. The
+            command can still write there while it runs. Required with secret
+            variables.
         discard_container_changes:
-            Discard container changes from this command.
+            Keep the input workspace files. Command output and the machine
+            capture setting still apply.
         disable_dagger_in_dagger:
-            Disable the nested Dagger session and its CLI in the guest.
+            Omit the nested Dagger session and its CLI. By default the guest
+            can call the parent Dagger engine.
         """
         _args = [
             Arg("args", args),
@@ -14663,7 +14715,18 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_file(self, path: str, file: File) -> Self:
-        """Copy a file to a path on the Mac."""
+        """Copy a Dagger file into the Mac filesystem. Include the filename in
+        the destination.
+
+        Parameters
+        ----------
+        path:
+            Destination relative to the working directory, or an absolute
+            guest path. Paths outside the workspace change the guest
+            filesystem.
+        file:
+            File whose contents to copy.
+        """
         _args = [
             Arg("path", path),
             Arg("file", file),
@@ -14672,7 +14735,18 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_secret_variable(self, name: str, secret: "Secret") -> Self:
-        """Supply a secret variable to later commands."""
+        """Pass a secret to later commands as an environment variable. Set
+        discardMachineChanges on those commands. A terminal omits secret
+        variables.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        secret:
+            Secret whose value the command receives.
+        """
         _args = [
             Arg("name", name),
             Arg("secret", secret),
@@ -14681,16 +14755,18 @@ class MacContainer(Type):
         return MacContainer(_ctx)
 
     def with_service_binding(self, alias: str, service: "Service") -> Self:
-        """Make a service's exposed TCP ports and hostname available to Mac
-        commands. An alias adds another name for the same service.
+        """Bind a service for later withExec calls. Use
+        withServiceEndpointVariable to give a command its guest address and
+        allocated TCP port. Service bindings bypass command result caching.
 
         Parameters
         ----------
         alias:
-            A hostname for the service inside the guest. Use an empty string to
-            bind the service by its hostname only.
+            Guest hostname for the service. An empty alias uses the service
+            hostname. Binding the same alias again replaces its target.
         service:
-            The service to bind.
+            Dagger service with at least one exposed TCP port. If using
+            host.tunnel elsewhere, pass the original service here.
         """
         _args = [
             Arg("alias", alias),
@@ -14699,9 +14775,51 @@ class MacContainer(Type):
         _ctx = self._select("withServiceBinding", _args)
         return MacContainer(_ctx)
 
+    def with_service_endpoint_variable(
+        self,
+        name: str,
+        alias: str,
+        port: int,
+        *,
+        scheme: str | None = "",
+    ) -> Self:
+        """Set a command variable to a bound service endpoint. Each command gets
+        its own listener port. For a Docker client, use name DOCKER_HOST,
+        alias docker, port 2375, and scheme tcp.
+
+        Parameters
+        ----------
+        name:
+            Environment variable name, for example HOME. Use letters, digits,
+            and underscores, starting with a letter or underscore.
+        alias:
+            Name of the service binding in this container, or its bound
+            hostname.
+        port:
+            Exposed TCP port on the service. Read the allocated guest port
+            from the variable at runtime.
+        scheme:
+            URL scheme, for example tcp or http. An empty scheme returns
+            host:port.
+        """
+        _args = [
+            Arg("name", name),
+            Arg("alias", alias),
+            Arg("port", port),
+            Arg("scheme", scheme, ""),
+        ]
+        _ctx = self._select("withServiceEndpointVariable", _args)
+        return MacContainer(_ctx)
+
     def with_workdir(self, path: str) -> Self:
-        """Set the working directory for later operations. The initial working
-        directory is the container root.
+        """Set the working directory for later commands, terminals, and path
+        arguments. It starts at the workspace root.
+
+        Parameters
+        ----------
+        path:
+            Absolute guest path or path relative to the current working
+            directory. Missing workspace directories are created.
         """
         _args = [
             Arg("path", path),
@@ -17266,7 +17384,23 @@ class Query(Root):
         mac_os_version: str | None = "",
         xcode_version: str | None = "",
     ) -> MacContainer:
-        """Create a Mac container. Acquire a Mac when an action is evaluated."""
+        """Create an empty native macOS workspace. Dagger acquires a matching
+        guest when an operation needs it.
+
+        Parameters
+        ----------
+        arch:
+            Required guest CPU architecture, for example arm64. Leave empty to
+            accept any available architecture.
+        mac_os_version:
+            Required macOS version. Leave empty to accept any available
+            version. The built-in image provider accepts 15 or 15.3.1. Other
+            providers match the configured version exactly.
+        xcode_version:
+            Required Xcode version. Configure a guest with this version
+            installed. The built-in image does not supply Xcode. Leave empty
+            if Xcode is optional.
+        """
         _args = [
             Arg("arch", arch, ""),
             Arg("macOSVersion", mac_os_version, ""),
@@ -18302,7 +18436,9 @@ class Service(Type):
         Parameters
         ----------
         declared:
-            Return ports declared before startup.
+            Return ports declared before startup, including exposed container
+            ports and the Mac desktop VNC port. Returns an empty list for
+            tunnels.
         """
         _args = [
             Arg("declared", declared, False),

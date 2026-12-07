@@ -1673,7 +1673,7 @@ impl Artifacts {
             })
             .collect())
     }
-    /// Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+    /// Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
     pub async fn as_mac_containers(&self) -> Result<Vec<MacContainer>, DaggerError> {
         let query = self.selection.select("asMacContainers");
         let query = query.select("id");
@@ -14611,32 +14611,38 @@ pub struct MacContainer {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct MacContainerWithServiceEndpointVariableOpts<'a> {
+    /// URL scheme, for example tcp or http. An empty scheme returns host:port.
+    #[builder(setter(into, strip_option), default)]
+    pub scheme: Option<&'a str>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct MacContainerWithExecOpts {
-    /// Run the command as root. The Mac provider must permit root execution.
+    /// Run as root inside the guest. Requires a provider that permits root. The discard flags still apply.
     #[builder(setter(into, strip_option), default)]
     pub as_root: Option<bool>,
-    /// Disable the nested Dagger session and its CLI in the guest.
+    /// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
     #[builder(setter(into, strip_option), default)]
     pub disable_dagger_in_dagger: Option<bool>,
-    /// Discard container changes from this command.
+    /// Keep the input workspace files. Command output and the machine capture setting still apply.
     #[builder(setter(into, strip_option), default)]
     pub discard_container_changes: Option<bool>,
-    /// Discard machine changes from this command.
+    /// Keep the input guest filesystem state outside the workspace. The command can still write there while it runs. Required with secret variables.
     #[builder(setter(into, strip_option), default)]
     pub discard_machine_changes: Option<bool>,
-    /// Run the command without reusing a cached result.
+    /// Run even if Dagger has a cached result for these inputs.
     #[builder(setter(into, strip_option), default)]
     pub no_cache: Option<bool>,
-    /// Maximum command duration in seconds. Zero uses the default of 1800 seconds.
+    /// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
     #[builder(setter(into, strip_option), default)]
     pub timeout_seconds: Option<isize>,
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct MacContainerTerminalOpts<'a> {
-    /// Run these arguments instead of the default macOS shell.
+    /// Executable and arguments for the interactive session. An empty list opens /bin/zsh.
     #[builder(setter(into, strip_option), default)]
     pub cmd: Option<Vec<&'a str>>,
-    /// Disable the nested Dagger session and its CLI in the guest.
+    /// Omit the nested Dagger session and its CLI. By default the guest can call the parent Dagger engine.
     #[builder(setter(into, strip_option), default)]
     pub disable_dagger_in_dagger: Option<bool>,
 }
@@ -14669,7 +14675,12 @@ impl MacContainer {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Copy a directory to a path on the Mac.
+    /// Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+    /// * `directory` - Directory whose contents to copy.
     pub fn with_directory(
         &self,
         path: impl Into<String>,
@@ -14690,7 +14701,12 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Copy a file to a path on the Mac.
+    /// Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Destination relative to the working directory, or an absolute guest path. Paths outside the workspace change the guest filesystem.
+    /// * `file` - File whose contents to copy.
     pub fn with_file(&self, path: impl Into<String>, file: impl IntoID<Id>) -> MacContainer {
         let mut query = self.selection.select("withFile");
         query = query.arg("path", path.into());
@@ -14707,7 +14723,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Set the working directory for later operations. The initial working directory is the container root.
+    /// Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute guest path or path relative to the current working directory. Missing workspace directories are created.
     pub fn with_workdir(&self, path: impl Into<String>) -> MacContainer {
         let mut query = self.selection.select("withWorkdir");
         query = query.arg("path", path.into());
@@ -14717,7 +14737,12 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Set an environment variable for later commands.
+    /// Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    /// * `value` - Literal value. Use withSecretVariable for credentials.
     pub fn with_env_variable(
         &self,
         name: impl Into<String>,
@@ -14732,12 +14757,12 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
+    /// Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
     ///
     /// # Arguments
     ///
-    /// * `alias` - A hostname for the service inside the guest. Use an empty string to bind the service by its hostname only.
-    /// * `service` - The service to bind.
+    /// * `alias` - Guest hostname for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
+    /// * `service` - Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
     pub fn with_service_binding(
         &self,
         alias: impl Into<String>,
@@ -14758,7 +14783,64 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Supply a secret variable to later commands.
+    /// Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    /// * `alias` - Name of the service binding in this container, or its bound hostname.
+    /// * `port` - Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        port: isize,
+    ) -> MacContainer {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("port", port);
+        MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    /// * `alias` - Name of the service binding in this container, or its bound hostname.
+    /// * `port` - Exposed TCP port on the service. Read the allocated guest port from the variable at runtime.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable_opts<'a>(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        port: isize,
+        opts: MacContainerWithServiceEndpointVariableOpts<'a>,
+    ) -> MacContainer {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("port", port);
+        if let Some(scheme) = opts.scheme {
+            query = query.arg("scheme", scheme);
+        }
+        MacContainer {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    /// * `secret` - Secret whose value the command receives.
     pub fn with_secret_variable(
         &self,
         name: impl Into<String>,
@@ -14779,11 +14861,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+    /// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
     ///
     /// # Arguments
     ///
-    /// * `args` - The executable and its arguments.
+    /// * `args` - Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn with_exec(&self, args: Vec<impl Into<String>>) -> MacContainer {
         let mut query = self.selection.select("withExec");
@@ -14797,11 +14879,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+    /// Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
     ///
     /// # Arguments
     ///
-    /// * `args` - The executable and its arguments.
+    /// * `args` - Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
     pub fn with_exec_opts(
         &self,
@@ -14837,7 +14919,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Evaluate pending commands and return this Mac container.
+    /// Evaluate pending commands and validate staged files. Return this container, or the first error.
     pub fn sync(&self) -> MacContainer {
         let query = self.selection.select("sync");
         MacContainer {
@@ -14846,7 +14928,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+    /// Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
     ///
     /// # Arguments
     ///
@@ -14859,7 +14941,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+    /// Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
     ///
     /// # Arguments
     ///
@@ -14878,7 +14960,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Expose the Mac desktop as a VNC service on TCP port 5900.
+    /// Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
     pub fn desktop(&self) -> Service {
         let query = self.selection.select("desktop");
         Service {
@@ -14887,7 +14969,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Return a directory from a path on the Mac.
+    /// Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Path relative to the working directory, or an absolute guest path.
     pub fn directory(&self, path: impl Into<String>) -> Directory {
         let mut query = self.selection.select("directory");
         query = query.arg("path", path.into());
@@ -14897,7 +14983,11 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Return a file from a path on the Mac.
+    /// Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Path relative to the working directory, or an absolute guest path.
     pub fn file(&self, path: impl Into<String>) -> File {
         let mut query = self.selection.select("file");
         query = query.arg("path", path.into());
@@ -14907,7 +14997,7 @@ impl MacContainer {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Return standard output from the last command.
+    /// Read standard output from the last withExec. Fails if no command has run.
     pub async fn stdout(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("stdout");
         query.execute(self.graphql_client.clone()).await
@@ -16592,10 +16682,13 @@ pub struct Query {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct QueryMacOpts<'a> {
+    /// Required guest CPU architecture, for example arm64. Leave empty to accept any available architecture.
     #[builder(setter(into, strip_option), default)]
     pub arch: Option<&'a str>,
+    /// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
     #[builder(setter(into, strip_option), default)]
     pub mac_os_version: Option<&'a str>,
+    /// Required Xcode version. Configure a guest with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
     #[builder(setter(into, strip_option), default)]
     pub xcode_version: Option<&'a str>,
 }
@@ -16850,7 +16943,7 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create a Mac container. Acquire a Mac when an action is evaluated.
+    /// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
     ///
     /// # Arguments
     ///
@@ -16863,7 +16956,7 @@ impl Query {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Create a Mac container. Acquire a Mac when an action is evaluated.
+    /// Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
     ///
     /// # Arguments
     ///
@@ -18158,7 +18251,7 @@ pub struct Service {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct ServicePortsOpts {
-    /// Return ports declared before startup.
+    /// Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
     #[builder(setter(into, strip_option), default)]
     pub declared: Option<bool>,
 }
