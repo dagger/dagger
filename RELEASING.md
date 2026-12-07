@@ -399,7 +399,7 @@ after a successful publish job.
 
   ```console
   dagger generate 'release:*target-version' -y
-  dagger generate 'dag://?golang-package=sdk/go/engineconn&name=generate' -y
+  dagger generate 'dag://?go-package=sdk/go/engineconn&name=generate' -y
   ```
 
   The second command runs only the Go generator of `sdk/go/engineconn`, which
