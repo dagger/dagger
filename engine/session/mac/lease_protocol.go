@@ -6,7 +6,7 @@ const (
 	SafeReuseHeader = "dagger-mac-safe-reuse"
 	// SharedLeaseHeader identifies an allocation that uses that protocol.
 	SharedLeaseHeader = "dagger-mac-shared-lease"
-	// SharedContainerHeader negotiates a shared VM with a separate guest user
+	// SharedContainerHeader negotiates a shared VM with a separate user
 	// and workspace for each public container command. The engine sends the
 	// workspace root and the provider acknowledges it with "1".
 	SharedContainerHeader = "dagger-mac-shared-container"
@@ -14,7 +14,7 @@ const (
 	NestedMacAncestorHeader = "dagger-mac-nested-ancestor"
 	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
 	CaptureMachineHeader = "dagger-mac-capture-machine"
-	// RootLeaseHeader confirms that the allocated guest allows noninteractive sudo.
+	// RootLeaseHeader confirms that the allocated VM allows noninteractive sudo.
 	RootLeaseHeader = "dagger-mac-root"
 	// PrivateMachineHeader confirms that the action owns a disposable VM.
 	PrivateMachineHeader = "dagger-mac-private-machine"
@@ -27,7 +27,7 @@ const (
 	LiveOutputHeader = "dagger-mac-live-output"
 	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
 	OutputChannelHeader = "dagger-mac-output-channel"
-	// ServiceBindingHeader confirms that the guest has configured its service listeners.
+	// ServiceBindingHeader confirms that the VM has configured its service listeners.
 	ServiceBindingHeader = "dagger-mac-service-bindings"
 	// ServiceBindingNamesHeader confirms support for several names per endpoint.
 	ServiceBindingNamesHeader = "dagger-mac-service-binding-names"
@@ -39,6 +39,6 @@ const (
 	NestedSessionRoute = "dagger:nested-session"
 	// NestedSessionLeaseHeader identifies an interactive nested session's private lease.
 	NestedSessionLeaseHeader = "dagger-mac-nested-lease"
-	// NestedSessionPortHeader contains that lease's guest loopback port.
+	// NestedSessionPortHeader contains that lease's VM loopback port.
 	NestedSessionPortHeader = "dagger-mac-nested-port"
 )

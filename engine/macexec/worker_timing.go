@@ -11,7 +11,7 @@ type workerPhases struct {
 }
 
 // placeWorkerPhases keeps worker spans inside the engine's Execute RPC.
-// Buildbarn's timestamps share the guest clock, which can differ from the
+// Buildbarn's timestamps share the VM clock, which can differ from the
 // engine clock. Shift the phases together so their durations and gaps survive.
 func placeWorkerPhases(request *command.TimeInterval, phases workerPhases) workerPhases {
 	if !validInterval(request) {

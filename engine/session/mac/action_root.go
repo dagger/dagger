@@ -20,7 +20,7 @@ func (m machine) allowsPrivateRoot() bool {
 }
 
 func (m machine) usesScopedCuaRoot() bool {
-	// A private guest's random password also authorizes provider setup. The
+	// A private VM's random password also authorizes provider setup. The
 	// lease policy separately controls whether an action may run as root.
 	return m.Provider == "cua" && m.privateAction
 }
@@ -38,7 +38,7 @@ func (g *guest) configureActionRoot(ctx context.Context, root bool) error {
 	if err != nil {
 		return err
 	}
-	// The account stays in the admin group, with a random guest password.
+	// The account stays in the admin group, with a random VM password.
 	// Authenticate as that account only over the provider's pinned SSH
 	// connection. Action processes never receive that password.
 	script := "set -eu\numask 077\nprintf '%s\\n' " +

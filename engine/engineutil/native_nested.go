@@ -12,8 +12,8 @@ import (
 	"github.com/dagger/dagger/engine"
 )
 
-// StartNativeNestedClient serves one leased guest's nested engine API on
-// loopback. The guest runs the normal exec session helper to supply attachables.
+// StartNativeNestedClient serves one leased VM's nested engine API on
+// loopback. The VM runs the normal exec session helper to supply attachables.
 func (c *Client) StartNativeNestedClient(ctx context.Context, md *engine.ClientMetadata, onUse func()) (func(context.Context) (net.Conn, error), func(), error) {
 	if c.Opts == nil || c.SessionHandler == nil || md == nil || md.ClientID == "" || md.ClientSecretToken == "" {
 		return nil, nil, fmt.Errorf("missing native nested client configuration")

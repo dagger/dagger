@@ -17,8 +17,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// The commands meet over guest loopback. This proves they were active on the
-// same guest and needs only one free guest slot and no auxiliary service.
+// The commands meet over VM loopback. This proves they were active on the
+// same VM and needs only one free VM slot and no auxiliary service.
 func TestLiveSharedMacContainer(t *testing.T) {
 	if os.Getenv("DAGGER_TEST_LIVE_SHARED_MAC") != "1" {
 		t.Skip("requires a cached managed Sequoia image and one free VM slot")

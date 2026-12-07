@@ -73,7 +73,7 @@ func prepareCUAGateway(ctx context.Context, stateDir string) (string, error) {
 }
 
 func cuaGatewayLauncher(dir string) string {
-	// Cua starts a gateway before booting each guest. Configure its SSH
+	// Cua starts a gateway before booting each VM. Configure its SSH
 	// ingress before publishing readiness or opening any network listeners.
 	return "#!/bin/sh\nset -eu\n[ \"$#\" -eq 2 ] && [ \"$1\" = -config ] || exit 2\n" +
 		"exec " + quote(filepath.Join(dir, gatewayAdapter)) + " internal-cua-gateway \"$2\" " + quote(filepath.Join(dir, "cua-netgw")) + "\n"
@@ -220,7 +220,7 @@ func ConfigureCUAGateway(path string) error {
 			}
 			guestIP = ip
 		case "3211":
-			// Cua can check its token-protected guest service for readiness.
+			// Cua can check its token-protected VM service for readiness.
 			forwards = append(forwards, map[string]string{"host": forward.Host, "guest": forward.Guest})
 		default:
 			return fmt.Errorf("unexpected VM port in Mac VM network gateway: %s", port)

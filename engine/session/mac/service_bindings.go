@@ -35,7 +35,7 @@ const (
 
 var macServiceLabel = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 
-// ValidServiceAlias reports whether an alias can be used as a guest hostname.
+// ValidServiceAlias reports whether an alias can be used as a VM hostname.
 func ValidServiceAlias(alias string) bool {
 	name := strings.ToLower(alias)
 	if len(name) == 0 || len(name) > 253 ||
@@ -103,7 +103,7 @@ func validateServiceBindings(lease *LeaseRequest) error {
 	return nil
 }
 
-// ValidateServiceEndpoints checks that the provider assigned one unique guest
+// ValidateServiceEndpoints checks that the provider assigned one unique VM
 // port per backend, without reusing any backend port or the nested session port.
 func ValidateServiceEndpoints(requested, allocated []*ServiceBinding, nestedPort uint32) error {
 	if len(allocated) != len(requested) {

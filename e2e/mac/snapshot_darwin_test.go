@@ -251,7 +251,7 @@ func findRootSnapshotTestCheckpoint(t *testing.T, token string) rootSnapshotTest
 			matching = append(matching, id)
 		}
 	}
-	require.Len(t, matching, 1, "find the checkpoint that came from this test's guest")
+	require.Len(t, matching, 1, "find the checkpoint that came from this test's VM")
 	return rootSnapshotTestCheckpoint{stateDir: stateDir, id: matching[0]}
 }
 

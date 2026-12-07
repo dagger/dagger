@@ -37,7 +37,7 @@ type Mac struct {
 	privateMachine bool
 }
 
-// MacSystemCopy is the overlay of consecutive copies to the same guest root.
+// MacSystemCopy is the overlay of consecutive copies to the same VM root.
 type MacSystemCopy struct {
 	AfterCommands int
 	Home          bool

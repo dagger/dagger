@@ -116,7 +116,7 @@ func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, po
 	}
 
 	// A macOS VM starts with no host display in Lume. The Cua headless
-	// field would add guest environment changes via the image's SSH user.
+	// field would add VM environment changes via the image's SSH user.
 	request := &CuaRPCCreateStreamRequest{Create: &CuaRPCCreateRequest{
 		Name: name, Image: image, Os: "macos", Location: "local", Kind: "vm", Runtime: "lume",
 		Ports: ports, Cpus: cpus, MemoryMb: memoryMiB,

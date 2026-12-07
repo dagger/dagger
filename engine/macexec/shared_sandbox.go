@@ -10,7 +10,7 @@ import (
 
 var sharedLeaseID = regexp.MustCompile(`^[A-Z2-7]{26,64}$`)
 
-// Apply the guest's write restrictions before Perl loads the workspace runner
+// Apply the VM's write restrictions before Perl loads the workspace runner
 // or any part of the command environment. Child processes inherit the profile.
 const sharedWorkspaceProfile = `(version 1)
 (allow default)

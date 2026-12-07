@@ -63,7 +63,7 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 		"password":        []byte(initialPassword + "\n"),
 		"nonce":           []byte(nonce + "\n"),
 	} {
-		// The parent of the share is private on the host. The guest can
+		// The parent of the share is private on the host. The VM can
 		// read these even when its user has a different numerical UID.
 		if err := os.WriteFile(filepath.Join(share, name), data, 0644); err != nil {
 			return err

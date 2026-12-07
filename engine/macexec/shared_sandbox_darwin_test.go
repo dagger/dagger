@@ -22,7 +22,7 @@ func TestSharedMacWorkspaceWriteScope(t *testing.T) {
 	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(filepath.Dir(root))) })
 
-	// Use a writable directory owned by the test process. Only the guest
+	// Use a writable directory owned by the test process. Only the VM
 	// profile prevents the command from writing to it.
 	other := t.TempDir()
 	src := t.TempDir()

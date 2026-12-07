@@ -27,7 +27,7 @@ func (g *guest) installCuaWorker(ctx context.Context, host *cuaBootstrap) (rerr 
 		return fmt.Errorf("stage Mac VM worker in the VM setup share: %w", err)
 	}
 	defer func() { rerr = errors.Join(rerr, os.RemoveAll(stage)) }()
-	// The share's host parent is private. Give the guest build user read
+	// The share's host parent is private. Give the VM build user read
 	// access even if its numerical UID differs from the host's.
 	if err := os.Chmod(stage, 0755); err != nil {
 		return err

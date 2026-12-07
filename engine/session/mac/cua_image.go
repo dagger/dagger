@@ -12,7 +12,7 @@ const (
 	cuaMinimumRuntimeHostVersion = "14.0.0"
 )
 
-// CUAImage identifies a public macOS VM image and its guest and host requirements.
+// CUAImage identifies a public macOS image and the requirements for running it.
 type CUAImage struct {
 	Reference      string
 	Digest         string
@@ -45,7 +45,7 @@ func supportsCUARuntimeVersion(version string) bool {
 
 // Images in preference order. The minimum host versions come from the
 // MinimumSupportedOS field in each image's Lume hardware model.
-// The SystemVersion.plist files in the first disk layers identify the guest
+// The SystemVersion.plist files in the first disk layers identify the VM
 // versions and builds. The Cua doctor report also confirms Tahoe's architecture.
 var cuaMacImages = [...]CUAImage{
 	{

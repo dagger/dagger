@@ -45,7 +45,7 @@ func TestMachineCaptureRequiresExplicitCommitAndEOF(t *testing.T) {
 				tc.messages = tc.messages[1:]
 				return r, nil
 			}}
-			// These interrupted streams must return before using a guest.
+			// These interrupted streams must return before using a VM.
 			p := &Provider{}
 			err := p.commitMachineState(t.Context(), stream, nil, nil, func() error {
 				t.Fatal("the provider completed an invalid commit")
