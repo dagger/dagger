@@ -17,14 +17,18 @@ docker pull "${_EXPERIMENTAL_DAGGER_RUNNER_HOST#docker-image://}" >&2
 cd src
 case "${1:-}" in
   go)
-    go test -v -p 1 -count=1 -run '^TestProvision$' .
+    go test -v -p 1 -count=1 -run '^TestProvision$' . | tee "$TMPDIR/go-provision.log"
+    grep -q '^--- PASS: TestProvision (' "$TMPDIR/go-provision.log" || {
+      echo "The Go provisioning test did not pass or did not run." >&2
+      exit 1
+    }
     ;;
   python)
     uv run pytest -xm provision
     ;;
   node|bun)
     yarn install --frozen-lockfile
-    yarn "test:$1" -g 'Automatic Provisioned CLI Binary'
+    yarn "test:$1" --fail-zero --forbid-pending -g 'Automatic Provisioned CLI Binary'
     ;;
   *)
     printf 'Unknown client provisioning suite: %s\n' "${1:-}" >&2
