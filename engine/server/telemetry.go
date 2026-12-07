@@ -1487,6 +1487,7 @@ var liveTelemetryFeatures = strings.Join([]string{
 	enginetel.LiveFeatureLogSearch,
 	enginetel.LiveFeatureFlush,
 	enginetel.LiveFeatureSpanQuery,
+	enginetel.LiveFeatureStoreContinuation,
 }, ",")
 
 // liveStreamOptions vary a live stream.
@@ -1501,7 +1502,9 @@ type liveStreamOptions struct {
 	// one that names no cursor starts at the stream's row it selects from
 	// the client's clientRecord.liveStreamBase, rather than at the start of
 	// the store. A continuing session's main client is thus pushed only its
-	// own segment; reads of what came before are on demand.
+	// own segment; reads of what came before are on demand. The hello
+	// frame names that start, and a client that named no cursor counts
+	// from it: the data and terminal cursors that follow are above it.
 	from func(clientdb.HighWater) int64
 }
 
@@ -1585,7 +1588,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 	defer db.Close()
 
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set(enginetel.LiveFeaturesHeader, liveTelemetryFeatures)
+	record.setLiveTelemetryHeaders(w.Header())
 	w.Header().Set(engine.ClientTelemetryIngestHeader, engine.ClientTelemetryIngestStore)
 	if sess := record.daggerSession; sess != nil && sess.publishesToCloud() {
 		w.Header().Set(engine.CloudTelemetryPublisherHeader, engine.CloudTelemetryPublisherEngine)

@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/clientdb"
 	"github.com/dagger/dagger/engine/slog"
+	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -39,6 +42,8 @@ type mainTelemetryStore struct {
 	// session's archive is registered: archive GC never removes an open
 	// store, so the ended archive it continues can't be collected under it.
 	hold *clientdb.DB
+	// release ends the session's claim on the store (continuedStoreClaims).
+	release func()
 }
 
 // telemetryStoreID is the store that receives the telemetry routed to
@@ -70,6 +75,19 @@ func (record *clientRecord) liveStreamBase() clientdb.HighWater {
 	return sess.mainStore.base
 }
 
+// setLiveTelemetryHeaders sets the headers every live telemetry response
+// carries: the engine's live features, and for a main client that continued
+// an earlier session's store, where its own rows start.
+func (record *clientRecord) setLiveTelemetryHeaders(h http.Header) {
+	h.Set(enginetel.LiveFeaturesHeader, liveTelemetryFeatures)
+	sess := record.daggerSession
+	if sess == nil || record.clientID != sess.mainClientCallerID || sess.mainStore.id == "" {
+		return
+	}
+	base := sess.mainStore.base
+	h.Set(enginetel.LiveStoreBaseHeader, enginetel.LiveStoreBase{Spans: base.Spans, Logs: base.Logs, Metrics: base.Metrics}.String())
+}
+
 // continueArchiveStore decides, as a session initializes, whether its main
 // client continues a trace's archive into the archive's own store: it does
 // when the main client declares the archive's trace as its primary trace
@@ -78,8 +96,11 @@ func (record *clientRecord) liveStreamBase() clientdb.HighWater {
 // reconnects a parked session. A predecessor that is still active or
 // finalizing is waited for, within archiveContinuationWait, so that one
 // session at a time records into the store and the predecessor seals its own
-// cut. Anything else leaves the main client its own store: the archive is
-// then continued as before, by superseding it, if at all.
+// cut. So is an earlier continuing session that still holds the store
+// without having registered the archive (its rejoin failed before it restored
+// an agent, say), which the archive's state doesn't show. Anything else
+// leaves the main client its own store: the archive is then continued as
+// before, by superseding it, if at all.
 func (srv *Server) continueArchiveStore(ctx context.Context, sess *daggerSession, md *engine.ClientMetadata) {
 	if srv.archives == nil || srv.clientDBs == nil || md == nil || md.ArchiveContinuationToken == "" {
 		return
@@ -91,39 +112,91 @@ func (srv *Server) continueArchiveStore(ctx context.Context, sess *daggerSession
 	hash := archiveContinuationHash(md.ArchiveContinuationToken)
 	waitCtx, cancel := context.WithTimeout(ctx, archiveContinuationWait)
 	defer cancel()
+	lg := slog.With("session", sess.sessionID, "traceID", traceID)
 	manifest, ok, err := srv.archives.AwaitContinuable(waitCtx, traceID.String(), hash)
 	if err != nil {
-		slog.Warn("not continuing the trace's archive store: its previous session is still archiving", "session", sess.sessionID, "traceID", traceID, "err", err)
+		lg.Warn("not continuing the trace's archive store: its previous session is still archiving", "err", err)
 		return
 	}
 	if !ok {
 		return
 	}
+	release, err := srv.continuedStores.claim(waitCtx, manifest.MainClientID)
+	if err != nil {
+		lg.Warn("not continuing the trace's archive store: its previous session still records into it", "err", err)
+		return
+	}
+	// The session that held the store may have registered the archive
+	// before it released it: look again, now that nothing else records.
+	if current, ok, err := srv.archives.AwaitContinuable(waitCtx, traceID.String(), hash); err != nil || !ok || current.MainClientID != manifest.MainClientID {
+		release()
+		lg.Warn("not continuing the trace's archive store: it changed while its previous session ended", "err", err)
+		return
+	}
 	hold, err := srv.clientDBs.OpenForAppend(ctx, manifest.MainClientID)
 	if err != nil {
-		slog.Warn("not continuing the trace's archive store", "session", sess.sessionID, "traceID", traceID, "err", err)
+		release()
+		lg.Warn("not continuing the trace's archive store", "err", err)
 		return
 	}
 	// GC may have collected the archive while the store was opened; the
 	// store is held from here on, so it can't any more.
 	if current, err := srv.archives.Manifest(traceID.String()); err != nil || current.MainClientID != manifest.MainClientID {
 		_ = hold.Close()
+		release()
 		return
 	}
-	sess.mainStore = mainTelemetryStore{id: manifest.MainClientID, base: hold.HighWater(), hold: hold}
-	slog.Debug("continuing the trace's archive store", "session", sess.sessionID, "traceID", traceID,
-		"store", manifest.MainClientID, "segment", manifest.SegmentCount()+1, "base", sess.mainStore.base)
+	sess.mainStore = mainTelemetryStore{id: manifest.MainClientID, base: hold.HighWater(), hold: hold, release: release}
+	lg.Debug("continuing the trace's archive store", "store", manifest.MainClientID, "base", sess.mainStore.base)
 }
 
-// releaseMainTelemetryStore drops the session's hold on a continued store,
-// once its archive is final.
+// releaseMainTelemetryStore drops the session's hold and claim on a
+// continued store, once its archive is final.
 func (sess *daggerSession) releaseMainTelemetryStore() {
-	hold := sess.mainStore.hold
-	sess.mainStore.hold = nil
-	if hold == nil {
-		return
+	hold, release := sess.mainStore.hold, sess.mainStore.release
+	sess.mainStore.hold, sess.mainStore.release = nil, nil
+	if hold != nil {
+		if err := hold.Close(); err != nil {
+			slog.Warn("release continued telemetry store", "session", sess.sessionID, "store", sess.mainStore.id, "err", err)
+		}
 	}
-	if err := hold.Close(); err != nil {
-		slog.Warn("release continued telemetry store", "session", sess.sessionID, "store", sess.mainStore.id, "err", err)
+	if release != nil {
+		release()
+	}
+}
+
+// continuedStoreClaims tracks which session records into each continued
+// archive store, so that sessions continuing one take turns.
+type continuedStoreClaims struct {
+	mu     sync.Mutex
+	claims map[string]chan struct{} // store -> closed when released
+}
+
+// claim takes store, waiting for the session holding it to release it, or
+// for ctx to end. Call release once the session's archive is final.
+func (c *continuedStoreClaims) claim(ctx context.Context, store string) (release func(), _ error) {
+	for {
+		c.mu.Lock()
+		held, ok := c.claims[store]
+		if !ok {
+			if c.claims == nil {
+				c.claims = map[string]chan struct{}{}
+			}
+			released := make(chan struct{})
+			c.claims[store] = released
+			c.mu.Unlock()
+			return sync.OnceFunc(func() {
+				c.mu.Lock()
+				delete(c.claims, store)
+				c.mu.Unlock()
+				close(released)
+			}), nil
+		}
+		c.mu.Unlock()
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
 	}
 }

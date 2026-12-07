@@ -84,10 +84,13 @@ type Manifest struct {
 	// survives an engine restart; the engine's archive API leaves it out.
 	ContinuationHash string `json:"continuationHash,omitempty"`
 
-	// Segments counts the sessions whose telemetry the archive's store holds:
-	// a session that continues the archive into its store (see
-	// RegisterContinuable) appends a segment. Zero, as in manifests written
-	// before segments were counted, means one.
+	// Segments counts the sessions that registered the archive into its
+	// store: a session that continues the archive into its store (see
+	// RegisterContinuable) appends a segment. A continuing session that
+	// never registers (it recorded no agent state) leaves its rows in the
+	// store, past the sealed cut, uncounted; the next segment's cut covers
+	// them. Zero, as in manifests written before segments were counted,
+	// means one.
 	Segments int `json:"segments,omitempty"`
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,9 +42,14 @@ const (
 // streams have ended, so a subscription drains what is stored and ends.
 func continuingSession(t *testing.T, srv *Server, token string) (*daggerSession, *clientRecord) {
 	t.Helper()
+	return continuingSessionNamed(t, srv, "rejoined", token)
+}
+
+func continuingSessionNamed(t *testing.T, srv *Server, id, token string) (*daggerSession, *clientRecord) {
+	t.Helper()
 	ended := make(chan struct{})
 	close(ended)
-	sess := &daggerSession{sessionID: "rejoined", mainClientCallerID: "rejoined-main", clientRecords: map[string]*clientRecord{}, telemetryEnded: ended}
+	sess := &daggerSession{sessionID: id, mainClientCallerID: id + "-main", clientRecords: map[string]*clientRecord{}, telemetryEnded: ended}
 	sess.telemetryPubSub = NewPubSub(srv)
 	md := &engine.ClientMetadata{ClientSecretToken: "secret", ArchiveContinuationToken: token, PrimaryTraceID: archiveTestTrace}
 	shutdown := make(chan struct{})
@@ -57,8 +63,16 @@ func continuingSession(t *testing.T, srv *Server, token string) (*daggerSession,
 
 // liveRead requests one of a client's live telemetry endpoints and returns
 // its frames' span names (traces) or log bodies (logs) with the cursor of its
-// hello frame. cursor, when not negative, resumes there.
+// hello frame. cursor, when not negative, resumes there. It checks the
+// frames' cursors as the engine client does: each data frame's above the
+// last, counting from the cursor it asked for (the hello frame's for none),
+// and the terminal frame's the last one's.
 func liveRead(t *testing.T, handler func(http.ResponseWriter, *http.Request, *clientRecord) error, record *clientRecord, method, path string, body any, cursor int64) (values []string, spans []string, hello int64) {
+	values, spans, hello, _ = liveReadWithHeaders(t, handler, record, method, path, body, cursor)
+	return values, spans, hello
+}
+
+func liveReadWithHeaders(t *testing.T, handler func(http.ResponseWriter, *http.Request, *clientRecord) error, record *clientRecord, method, path string, body any, cursor int64) (values []string, spans []string, hello int64, header http.Header) {
 	t.Helper()
 	ts := httptest.NewServer(httpHandlerFunc(handler, record))
 	t.Cleanup(ts.Close)
@@ -78,16 +92,34 @@ func liveRead(t *testing.T, handler func(http.ResponseWriter, *http.Request, *cl
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	header = resp.Header
 	hello = -1
+	clientCursor := max(cursor, 0)
+	// Only the pushes' cursors count from the client's: a query's frames
+	// carry its own read positions.
+	push := method == http.MethodGet
 	for {
 		kind, frameCursor, payload, err := enginetel.ReadLiveFrame(resp.Body)
 		require.NoError(t, err)
 		switch kind {
 		case enginetel.LiveFrameHello:
 			hello = frameCursor
+			if cursor < 0 {
+				// Named none: the stream starts where it says.
+				clientCursor = frameCursor
+			} else {
+				require.Equal(t, cursor, frameCursor, "hello cursor")
+			}
 			continue
 		case enginetel.LiveFrameTerminal:
-			return values, spans, hello
+			if push {
+				require.Equal(t, clientCursor, frameCursor, "terminal cursor")
+			}
+			return values, spans, hello, header
+		}
+		if push {
+			require.Greater(t, frameCursor, clientCursor, "data frame cursor")
+			clientCursor = frameCursor
 		}
 		var traces coltracepb.ExportTraceServiceRequest
 		if path == "/v1/traces" || path == enginetel.LiveSpanQueryPath {
@@ -143,6 +175,20 @@ func TestArchiveContinuesIntoItsStore(t *testing.T) {
 	require.Equal(t, segment1End, rejoined.mainStore.base)
 	require.Equal(t, "main", record.telemetryStoreID())
 
+	// Before it records anything, its pushes carry nothing. Their hello
+	// frame names its segment's start, which a client that named no cursor
+	// counts from, and their terminal frame agrees.
+	names, _, hello, header := liveReadWithHeaders(t, rejoined.telemetryPubSub.TracesSubscribeHandler, record, http.MethodGet, "/v1/traces", nil, -1)
+	require.Empty(t, names)
+	require.Equal(t, segment1End.Spans, hello)
+	require.Contains(t, strings.Split(header.Get(enginetel.LiveFeaturesHeader), ","), enginetel.LiveFeatureStoreContinuation)
+	base, err := enginetel.ParseLiveStoreBase(header.Get(enginetel.LiveStoreBaseHeader))
+	require.NoError(t, err)
+	require.Equal(t, enginetel.LiveStoreBase{Spans: segment1End.Spans, Logs: segment1End.Logs, Metrics: segment1End.Metrics}, base)
+	bodies, _, hello := liveRead(t, rejoined.telemetryPubSub.LogsSubscribeHandler, record, http.MethodGet, "/v1/logs?display=presence", nil, -1)
+	require.Empty(t, bodies)
+	require.Equal(t, segment1End.Logs, hello)
+
 	// Its telemetry, routed as usual, lands in that store, and its first
 	// agent control record continues the archive into it.
 	origin := attribute.String(telemetryattrs.TelemetryOriginClientIDAttr, record.clientID)
@@ -176,15 +222,15 @@ func TestArchiveContinuesIntoItsStore(t *testing.T) {
 	require.Zero(t, size, "the continuing main client has no store of its own")
 
 	// Live reads see segment 1 on demand, with its row IDs unchanged.
-	names, _, _ := liveRead(t, rejoined.telemetryPubSub.SpansQueryHandler, record, http.MethodPost, enginetel.LiveSpanQueryPath,
+	names, _, _ = liveRead(t, rejoined.telemetryPubSub.SpansQueryHandler, record, http.MethodPost, enginetel.LiveSpanQueryPath,
 		clientdb.SpanQuery{Spans: []string{segment1Span}}, -1)
 	require.Equal(t, []string{"segment 1"}, names)
-	bodies, _, _ := liveRead(t, rejoined.telemetryPubSub.LogsQueryHandler, record, http.MethodPost, "/v1/logs/query",
+	bodies, _, _ = liveRead(t, rejoined.telemetryPubSub.LogsQueryHandler, record, http.MethodPost, "/v1/logs/query",
 		archive.LogQuery{Spans: []archive.LogSpan{{SpanID: segment1Span}}}, -1)
 	require.Equal(t, []string{"segment 1 output"}, bodies)
 
 	// Live pushes start at segment 2.
-	names, _, hello := liveRead(t, rejoined.telemetryPubSub.TracesSubscribeHandler, record, http.MethodGet, "/v1/traces", nil, -1)
+	names, _, hello = liveRead(t, rejoined.telemetryPubSub.TracesSubscribeHandler, record, http.MethodGet, "/v1/traces", nil, -1)
 	require.Equal(t, segment1End.Spans, hello)
 	require.Equal(t, []string{"segment 2"}, names)
 	bodies, _, hello = liveRead(t, rejoined.telemetryPubSub.LogsSubscribeHandler, record, http.MethodGet, "/v1/logs", nil, -1)
@@ -274,6 +320,28 @@ func TestArchiveContinuationWaitsForItsPredecessor(t *testing.T) {
 		rejoined := <-done
 		require.Equal(t, "main", rejoined.mainStore.id)
 	})
+	t.Run("unregistered predecessor", func(t *testing.T) {
+		// A continuing session whose rejoin failed before it restored an
+		// agent never registers the archive, which stays closed; the next
+		// one still waits for it to let go of the store.
+		srv, first, _, _ := archiveFixtureWithContinuation(t, token)
+		require.NoError(t, srv.finalizeSessionArchive(t.Context(), first, nil))
+		failed, _ := continuingSessionNamed(t, srv, "failed", token)
+		require.Equal(t, "main", failed.mainStore.id)
+		done := make(chan *daggerSession)
+		go func() {
+			sess, _ := continuingSessionNamed(t, srv, "retried", token)
+			done <- sess
+		}()
+		select {
+		case <-done:
+			t.Fatal("two sessions record into the store at once")
+		case <-time.After(50 * time.Millisecond):
+		}
+		failed.releaseMainTelemetryStore()
+		retried := <-done
+		require.Equal(t, "main", retried.mainStore.id)
+	})
 	t.Run("other token", func(t *testing.T) {
 		srv, first, _, _ := archiveFixtureWithContinuation(t, token)
 		require.NoError(t, srv.finalizeSessionArchive(t.Context(), first, nil))
@@ -281,5 +349,11 @@ func TestArchiveContinuationWaitsForItsPredecessor(t *testing.T) {
 		require.Empty(t, other.mainStore.id)
 		require.Equal(t, record.clientID, record.telemetryStoreID())
 		require.Equal(t, clientdb.HighWater{}, record.liveStreamBase())
+		// The engine still lists the feature; the session says it didn't
+		// continue a store by leaving out its base.
+		_, _, hello, header := liveReadWithHeaders(t, other.telemetryPubSub.TracesSubscribeHandler, record, http.MethodGet, "/v1/traces", nil, -1)
+		require.Zero(t, hello)
+		require.Contains(t, strings.Split(header.Get(enginetel.LiveFeaturesHeader), ","), enginetel.LiveFeatureStoreContinuation)
+		require.Empty(t, header.Get(enginetel.LiveStoreBaseHeader))
 	})
 }
