@@ -167,7 +167,7 @@ source = "dagger.io/sdk/dang@main"
 check.skip = ["generate/stale"]
 
 [modules.go-sdk]
-source = "github.com/dagger/go-sdk@v1.10.0"
+source = "github.com/dagger/go-sdk@8f1d9885a7070bacadfca982e346c95f2c57d2ec"
 
 [modules.go-sdk.settings]
 lock = true
