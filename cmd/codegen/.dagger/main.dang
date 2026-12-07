@@ -1,15 +1,25 @@
 type Codegen {
-  pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!cmd/codegen",
-    "!go.mod",
-    "!go.sum",
-    "!**/*.go",
-    "!sdk/go",
-    "!**/*.graphql",
-    "!**/*.gtpl",
-    "!**/*.tmpl",
-  ])
+  pub source: Directory!
+
+  new(
+    """
+    Workspace to read the codegen source from
+    """
+    ws: Workspace!,
+  ) {
+    self.source = ws.directory("/", exclude: [
+      "*",
+      "!cmd/codegen",
+      "!go.mod",
+      "!go.sum",
+      "!**/*.go",
+      "!sdk/go",
+      "!**/*.graphql",
+      "!**/*.gtpl",
+      "!**/*.tmpl",
+    ])
+    self
+  }
 
   pub binary: File! {
     # The source is the build's workspace, so the build is keyed by its
