@@ -1073,81 +1073,18 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 					continue
 				}
 
-				hash := sha256.Sum256([]byte(credentials.Password))
-				secretName := hex.EncodeToString(hash[:])
-				var authToken dagql.ObjectResult[*core.Secret]
-				if err := srv.Select(authCtx, srv.Root(), &authToken,
-					dagql.Selector{
-						Field: "setSecret",
-						Args: []dagql.NamedInput{
-							{
-								Name:  "name",
-								Value: dagql.NewString(secretName),
-							},
-							{
-								Name:  "plaintext",
-								Value: dagql.NewString(credentials.Password),
-							},
-						},
-					},
-				); err != nil {
-					return inst, fmt.Errorf("failed to create a new secret with the git auth token: %w", err)
+				creds := implicitGitCredentials{
+					srv:           srv,
+					parent:        parent,
+					authCtx:       authCtx,
+					view:          curCall.View,
+					remote:        remote,
+					args:          args,
+					serviceHostID: experimentalServiceHostID,
+					username:      credentials.Username,
+					password:      credentials.Password,
 				}
-				authTokenID, err := authToken.ID()
-				if err != nil {
-					return inst, fmt.Errorf("git auth token ID: %w", err)
-				}
-
-				// reinvoke this API with the token as an explicit arg so it shows up in the DAG
-				selectArgs := []dagql.NamedInput{
-					{
-						Name:  "url",
-						Value: dagql.NewString(remote.String()),
-					},
-					{
-						Name:  "httpAuthToken",
-						Value: dagql.Opt(dagql.NewID[*core.Secret](authTokenID)),
-					},
-				}
-				// Omit blank username; adding it would change the selector hash and kill cache hits.
-				// Entire tokens have no username: credential helpers must print
-				// one for git, but it is never sent.
-				if credentials.Username != "" && remote.Scheme != gitutil.EntireProtocol {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "httpAuthUsername",
-						Value: dagql.NewString(credentials.Username),
-					})
-				}
-				if args.KeepGitDir.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "keepGitDir",
-						Value: dagql.Opt(args.KeepGitDir.Value),
-					})
-				}
-				if args.Commit != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "commit",
-						Value: dagql.NewString(args.Commit),
-					})
-				}
-				if args.Ref != "" {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "ref",
-						Value: dagql.NewString(args.Ref),
-					})
-				}
-				if args.ExperimentalServiceHost.Valid {
-					selectArgs = append(selectArgs, dagql.NamedInput{
-						Name:  "experimentalServiceHost",
-						Value: dagql.Opt(dagql.NewID[*core.Service](experimentalServiceHostID)),
-					})
-				}
-				err = srv.Select(ctx, parent, &inst, dagql.Selector{
-					Field: "git",
-					Args:  selectArgs,
-					View:  curCall.View,
-				})
-				return inst, err
+				return creds.repository(ctx)
 			}
 			// no candidate client provided credentials; proceed unauthenticated
 			break
@@ -1167,6 +1104,153 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		}
 	}
 	return inst, err
+}
+
+// implicitGitCredentials are the credentials a client's credential helper gave
+// for a remote that a git() call reads without an explicit token.
+type implicitGitCredentials struct {
+	srv    *dagql.Server
+	parent dagql.ObjectResult[*core.Query]
+	// authCtx is the context of the client that gave the credentials.
+	authCtx       context.Context
+	view          call.View
+	remote        *gitutil.GitURL
+	args          gitArgs
+	serviceHostID *call.ID
+	username      string
+	password      string
+}
+
+// repository returns the repository that the git() call reads with these
+// credentials.
+//
+// The credentials become a secret, and a secret's name is its cache identity
+// (setSecret). A name per token keeps everything downstream of the checkout
+// apart from sessions with other tokens, but credentials rotate, such as CI
+// tokens that expire within the hour, so then every new token misses the cache.
+// So once the token has listed the remote, the secret is named after the
+// repository instead, and sessions whose own tokens can list it share results.
+//
+// The listing comes before the session binds the shared name: a session that
+// has the name gets the results that other sessions made under it, so the
+// token the remote refuses, or a token for another repository, must never get
+// it. Any failure keeps the name per token, without a shared cache.
+func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
+	tokenHash := sha256.Sum256([]byte(creds.password))
+	inst, err := creds.repositoryWithSecret(ctx, hex.EncodeToString(tokenHash[:]))
+	if err != nil {
+		return inst, err
+	}
+	backend, ok := inst.Self().Backend.(*core.RemoteGitRepository)
+	if !ok {
+		return inst, nil
+	}
+	// One ls-remote, cached for the session. A remote such as GitHub answers
+	// "Repository not found" to a token without access, not an auth error, so
+	// every error counts.
+	listing, err := backend.Remote(ctx)
+	if err != nil {
+		slog.Debug("git credentials did not list the remote; the cache is not shared with other tokens",
+			"remote", creds.remote.RedactedRemote(), "error", err)
+		return inst, nil
+	}
+	shared, err := creds.repositoryWithSecret(ctx, gitCredentialSecretName(creds.remote))
+	if err != nil {
+		return inst, err
+	}
+	if backend, ok := shared.Self().Backend.(*core.RemoteGitRepository); ok {
+		// The same credentials listed it in this session.
+		if err := backend.PrimeRemote(ctx, listing); err != nil {
+			return shared, err
+		}
+	}
+	return shared, nil
+}
+
+// repositoryWithSecret binds the credentials in the session as the secret
+// named secretName, then calls git() again with that secret as an explicit
+// argument, so that it shows in the DAG.
+func (creds implicitGitCredentials) repositoryWithSecret(ctx context.Context, secretName string) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
+	var authToken dagql.ObjectResult[*core.Secret]
+	if err := creds.srv.Select(creds.authCtx, creds.srv.Root(), &authToken,
+		dagql.Selector{
+			Field: "setSecret",
+			Args: []dagql.NamedInput{
+				{
+					Name:  "name",
+					Value: dagql.NewString(secretName),
+				},
+				{
+					Name:  "plaintext",
+					Value: dagql.NewString(creds.password),
+				},
+			},
+		},
+	); err != nil {
+		return inst, fmt.Errorf("failed to create a new secret with the git auth token: %w", err)
+	}
+	authTokenID, err := authToken.ID()
+	if err != nil {
+		return inst, fmt.Errorf("git auth token ID: %w", err)
+	}
+
+	selectArgs := []dagql.NamedInput{
+		{
+			Name:  "url",
+			Value: dagql.NewString(creds.remote.String()),
+		},
+		{
+			Name:  "httpAuthToken",
+			Value: dagql.Opt(dagql.NewID[*core.Secret](authTokenID)),
+		},
+	}
+	// Omit blank username; adding it would change the selector hash and kill cache hits.
+	// Entire tokens have no username: credential helpers must print
+	// one for git, but it is never sent.
+	if creds.username != "" && creds.remote.Scheme != gitutil.EntireProtocol {
+		selectArgs = append(selectArgs, dagql.NamedInput{
+			Name:  "httpAuthUsername",
+			Value: dagql.NewString(creds.username),
+		})
+	}
+	if creds.args.KeepGitDir.Valid {
+		selectArgs = append(selectArgs, dagql.NamedInput{
+			Name:  "keepGitDir",
+			Value: dagql.Opt(creds.args.KeepGitDir.Value),
+		})
+	}
+	if creds.args.Commit != "" {
+		selectArgs = append(selectArgs, dagql.NamedInput{
+			Name:  "commit",
+			Value: dagql.NewString(creds.args.Commit),
+		})
+	}
+	if creds.args.Ref != "" {
+		selectArgs = append(selectArgs, dagql.NamedInput{
+			Name:  "ref",
+			Value: dagql.NewString(creds.args.Ref),
+		})
+	}
+	if creds.args.ExperimentalServiceHost.Valid {
+		selectArgs = append(selectArgs, dagql.NamedInput{
+			Name:  "experimentalServiceHost",
+			Value: dagql.Opt(dagql.NewID[*core.Service](creds.serviceHostID)),
+		})
+	}
+	err = creds.srv.Select(ctx, creds.parent, &inst, dagql.Selector{
+		Field: "git",
+		Args:  selectArgs,
+		View:  creds.view,
+	})
+	return inst, err
+}
+
+// gitCredentialSecretName names the secret that a session binds once its own
+// credentials have listed remote. Two remotes need two names, since a session
+// binds one value per name and client.
+func gitCredentialSecretName(remote *gitutil.GitURL) string {
+	path := strings.TrimSuffix(strings.Trim(remote.Path, "/"), ".git")
+	return "git-credential:" + remote.Scheme + "://" + strings.ToLower(remote.Host) + "/" + path
 }
 
 // gitPerClientInput is dagql.PerClientInput, except that resolving a remote an

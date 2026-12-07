@@ -236,6 +236,17 @@ func (repo *RemoteGitRepository) PrimePublicRemote(ctx context.Context, remote *
 		repo.AuthHeader.Self() != nil || repo.SSHAuthSocket.Self() != nil || len(repo.Services) != 0 {
 		return nil
 	}
+	return repo.PrimeRemote(ctx, remote)
+}
+
+// PrimeRemote stores remote as this session's listing of repo, so that repo
+// does not list the remote again. The caller must have listed the same remote
+// in this session with the same credentials and services as repo. Existing
+// metadata (including an in-flight load) wins.
+func (repo *RemoteGitRepository) PrimeRemote(ctx context.Context, remote *gitutil.Remote) error {
+	if remote == nil {
+		return nil
+	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // Priming is optional when the context has no engine cache.
