@@ -308,7 +308,11 @@ The Engine must perform these functions:
 - Handle cancellation, timeouts, failure and retries.
 - Associate remote execution results and resource measurements with the original DagQL trace.
 
-Each command owns its worker, including when several workers run in one VM.
+The prototype starts a private Buildbarn stack for each command. A local macOS test with the pinned binaries ran two uncached commands through successive runners at the same Unix socket. Storage, scheduler, and worker kept running. Both commands used the same macOS account.
+
+For shared VMs, a candidate design keeps storage, scheduler, and worker running for the VM's lifetime. The provider assigns each active command a runner slot and a fresh macOS user. It must bind the action to that lease and reject late work after release. Buildbarn configures each runner endpoint when the worker starts. The runner's command request carries paths and arguments but has no lease or user field. [Pinned runner protocol](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/pkg/proto/runner/runner.proto)
+
+Before adopting this design, test two concurrent users and reuse a slot after cancellation. Each user must see only its own command files and logs. Keep the shared cache and control sockets private to the provider. The native worker hardlinks cached inputs, so changing ownership on those files also changes the cache. Measure time to obtain a worker and return the result, including the cost of staging private files.
 
 Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it with preinstalled workers. Correctness must not depend on a provider-specific bootstrap mechanism.
 
