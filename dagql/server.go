@@ -1613,6 +1613,9 @@ func (s *Server) LoadType(ctx context.Context, id *call.ID) (ret AnyResult, rerr
 		if id.Type() != nil && res.Type() != nil && res.Type().Name() != id.Type().NamedType() {
 			return nil, fmt.Errorf("load %s: expected %s, got %s", idInputDebugString(id), id.Type().ToAST(), res.Type())
 		}
+		if err := validateObjectAccess(ctx, res); err != nil {
+			return nil, err
+		}
 		return res, nil
 	}
 
@@ -1666,6 +1669,11 @@ func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
 	state.mu.Unlock()
 
 	future.res, future.err = state.loadRecipeVertex(id)
+	if future.err == nil && future.res != nil {
+		if future.err = validateObjectAccess(state.ctx, future.res); future.err != nil {
+			future.res = nil
+		}
+	}
 	close(future.done)
 	return future.res, future.err
 }

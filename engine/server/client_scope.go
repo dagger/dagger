@@ -194,6 +194,7 @@ func (srv *Server) registerNestedClientTransport(
 		parentClientIDs:           parentIDs,
 		attachablesClientID:       attachablesClientID,
 		attachablesFromExecHelper: fromExecHelper,
+		attachablesFromParent:     hostFromParent,
 		hostServiceProxyClientID:  hostServiceProxyClientID,
 		inertAttachables:          inertAttachables,
 		accepting:                 true,

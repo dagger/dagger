@@ -380,6 +380,9 @@ type clientRecord struct {
 	// attachablesClientID.
 	attachablesFromExecHelper bool
 
+	// attachablesFromParent marks a nested transport with inherited host access.
+	attachablesFromParent bool
+
 	// Synthetic clients may route host services through this stable ancestor ID.
 	hostServiceProxyClientID string
 
@@ -4309,31 +4312,49 @@ func (srv *Server) clientAttachableCallerWithin(
 }
 
 func (srv *Server) SpecificClientAttachableConn(ctx context.Context, clientID string, opts core.SpecificClientAttachableConnOpts) (*grpc.ClientConn, bool, error) {
-	record, err := srv.clientRecordFromContext(ctx)
-	if err != nil {
-		return nil, false, err
+	var caller engineutil.SessionCaller
+	var err error
+	if opts.CurrentClientOnly {
+		caller, err = srv.currentClientAttachableCaller(ctx, clientID, opts.IfAvailable)
+	} else {
+		record, lookupErr := srv.clientRecordFromContext(ctx)
+		if lookupErr != nil {
+			return nil, false, lookupErr
+		}
+		requested, lookupErr := srv.clientRecordFromIDs(record.daggerSession.sessionID, clientID)
+		if lookupErr != nil {
+			return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, lookupErr)
+		}
+		wait := func(ctx context.Context, id string) (engineutil.SessionCaller, error) {
+			return srv.clientAttachableCaller(ctx, record.daggerSession.sessionID, id, false)
+		}
+		caller, _, err = record.daggerSession.resolveClientAttachableCaller(ctx, requested, opts.IfAvailable, wait)
 	}
-	requested, err := srv.clientRecordFromIDs(record.daggerSession.sessionID, clientID)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, err)
 	}
-	wait := func(ctx context.Context, id string) (engineutil.SessionCaller, error) {
-		caller, err := srv.clientAttachableCaller(ctx, record.daggerSession.sessionID, id, false)
-		return caller, err
-	}
-	caller, ok, err := record.daggerSession.resolveClientAttachableCaller(ctx, requested, opts.IfAvailable, wait)
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, err)
-	}
-	if !ok {
+	if caller == nil {
 		return nil, false, nil
 	}
-
 	conn := caller.Conn()
 	if conn == nil {
 		return nil, false, fmt.Errorf("session attachable conn for client %q was nil", clientID)
 	}
 	return conn, true, nil
+}
+
+func (srv *Server) currentClientAttachableCaller(ctx context.Context, clientID string, ifAvailable bool) (engineutil.SessionCaller, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client.daggerSession.scopeMu.Lock()
+	inherited := client.attachablesFromParent || client.hostServiceProxyClientID != ""
+	client.daggerSession.scopeMu.Unlock()
+	if client.clientID != clientID || inherited {
+		return nil, status.Error(codes.PermissionDenied, "access requires the current client's own attachables")
+	}
+	return srv.clientAttachableCallerWithin(ctx, client.daggerSession.sessionID, clientID, ifAvailable, defaultAttachablesWait)
 }
 
 // SessionScopedContext returns a context that lives for the remainder of the

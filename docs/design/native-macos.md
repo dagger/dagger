@@ -157,7 +157,7 @@ The VM host owns allocations and cleanup across clients. Unprivileged commands t
 
 Use a private guest for machine capture, root commands, secret variables, interactive sessions, and providers that cannot isolate shared commands. Wait for capacity when all suitable guest slots are occupied. The caller can cancel the wait. Fence a guest after a cleanup failure so it cannot accept new work.
 
-Use `dagger machine ps` on the allocator host to inspect reservations and owner trace IDs. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
+The Core Host API reports reservations and owner trace IDs for the allocator selected by the current client. Use `dagger machine ps` to list reservations, `dagger machine inspect NAME` for one reservation, and `dagger machine capacity` for VM counts. Use `dagger machine stop NAME` to stop a managed machine. Stop blocks new work and waits for active work to finish. The `--force` flag permits the stop to interrupt active work. A client disconnect must trigger cleanup or leave a fenced reservation that a later allocator can recover. Physical Mac hosts can provide VMs over SSH. A bare-metal build account with an operator-supplied reset script cannot provide the MacContainer contract.
 
 ## 6. Machine acquisition
 

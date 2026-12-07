@@ -170,6 +170,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
 			),
 	}.Install(srv)
+	installHostMachineSchema(srv)
 }
 
 type bundledDirectoryArgs struct {
