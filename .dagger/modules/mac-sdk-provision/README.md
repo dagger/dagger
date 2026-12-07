@@ -1,6 +1,6 @@
 # Test SDK provisioning on macOS
 
-The `release` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. Each check runs one SDK suite in a fresh macOS 15 Apple silicon guest. The SDK downloads the published macOS CLI, checks its checksum, and opens a Dagger engine session. Node and Bun run the same TypeScript tests with different runtimes.
+The `release` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. Each check runs one SDK suite in its own macOS 15 Apple silicon workspace. Compatible checks can share a guest VM. The SDK downloads the published macOS CLI, checks its checksum, and opens a Dagger engine session. Node and Bun run the same TypeScript tests with different runtimes.
 
 Use a CLI and engine that support `MacContainer.withServiceBinding` and `MacContainer.withServiceEndpointVariable`. From the repository root, list the checks and run one check.
 
