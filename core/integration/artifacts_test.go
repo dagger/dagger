@@ -1716,16 +1716,18 @@ main = true
 		WithNewFile("bad/main.dang", "invalid source")
 	out, err := base.With(daggerNonNestedExec("check", "--scale-out", "dag://good/verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag://?check=good/verify")
+	require.Contains(t, out, "dag+check://good/verify?module=good")
 	out, err = base.With(daggerNonNestedExecFail("check", "--scale-out", "dag://good/fail")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "remote assertion")
 	// -m adds a module outside the workspace configuration.
-	out, err = base.WithNewFile("dagger.toml", "[modules]\n").
-		WithNewFile("marker", "default").
-		With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", "dag://verify")).CombinedOutput(ctx)
+	standalone := base.WithNewFile("dagger.toml", "[modules]\n").WithNewFile("marker", "default")
+	listed, err := standalone.With(daggerNonNestedExec("-m", "./good", "check", "-la", "-f=link", "dag://verify")).Stdout(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, strings.TrimSpace(listed))
+	out, err = standalone.With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", "dag://verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag://?check=verify")
+	require.Contains(t, out, strings.TrimSpace(listed))
 	// The remote query must preserve explicit arguments and the selected overlay.
 	out, err = base.WithEnvVariable("_EXPERIMENTAL_DAGGER_CHECKS_SCALE_OUT", "1").
 		WithNewFile("scaleout.graphql", `{
