@@ -11,7 +11,7 @@ import (
 )
 
 func (g *guest) installCuaWorker(ctx context.Context, host *cuaBootstrap) (rerr error) {
-	ctx, span := startSpan(ctx, "Install Cua Mac worker")
+	ctx, span := startSpan(ctx, "Install Mac worker")
 	defer endSpan(span, &rerr)
 
 	a := g.cuaAllocation
@@ -24,7 +24,7 @@ func (g *guest) installCuaWorker(ctx context.Context, host *cuaBootstrap) (rerr 
 	}
 	stage, err := os.MkdirTemp(host.setupDir(a.name), "dagger-worker-")
 	if err != nil {
-		return fmt.Errorf("stage Cua Mac worker in the VM setup share: %w", err)
+		return fmt.Errorf("stage Mac VM worker in the VM setup share: %w", err)
 	}
 	defer func() { rerr = errors.Join(rerr, os.RemoveAll(stage)) }()
 	// The share's host parent is private. Give the guest build user read
@@ -39,7 +39,7 @@ func (g *guest) installCuaWorker(ctx context.Context, host *cuaBootstrap) (rerr 
 	_, err = run(ctx, strings.NewReader(installWorker), "/usr/bin/env", "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
 		"/bin/sh", "-s", "--", cache, "", stage)
 	if err := errors.Join(err, lock.Close()); err != nil {
-		return fmt.Errorf("cache Cua Mac worker on the host: %w", err)
+		return fmt.Errorf("cache Mac VM worker on the host: %w", err)
 	}
 
 	const installFromShare = `
@@ -55,7 +55,7 @@ exit 1
 	command := argv([]string{"/bin/sh", "-c", installFromShare, "--",
 		"/Volumes/My Shared Files/setup/" + name, "/Volumes/My Shared Files/" + name})
 	if _, err := g.run(ctx, command, strings.NewReader(installWorker)); err != nil {
-		return fmt.Errorf("install Cua Mac worker from the setup share: %w", err)
+		return fmt.Errorf("install Mac VM worker from the setup share: %w", err)
 	}
 	return nil
 }

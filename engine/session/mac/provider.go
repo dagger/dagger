@@ -291,7 +291,7 @@ func (m machine) validate() error {
 		}
 	case "cua":
 		if m.Arch != "arm64" || m.Image == "" || m.Revision == "" || m.MacOSBuild == "" {
-			return errors.New("use a supported Apple silicon macOS image with Cua")
+			return errors.New("use a supported Apple silicon macOS image with the managed Mac VM provider")
 		}
 	default:
 		return fmt.Errorf("unsupported Mac provider %q", m.Provider)
@@ -368,11 +368,11 @@ func (p *Provider) resolve(ctx context.Context, req *Requirements, cacheOnly boo
 		return nil, cuaErr
 	}
 	if directSSH {
-		return nil, status.Error(codes.FailedPrecondition, "MacContainer requires a disposable VM. Configure a Cua or Lume VM host instead of a direct SSH execution guest")
+		return nil, status.Error(codes.FailedPrecondition, "MacContainer requires a disposable VM. Configure a managed Mac VM or Lume host")
 	}
 	if p.useDefault {
 		if errors.Is(p.defaultErr, errNoPreparedDefaultMac) {
-			return nil, status.Errorf(codes.NotFound, "the default Cua Mac uses arch %q and flavor %q", "arm64", "default")
+			return nil, status.Errorf(codes.NotFound, "the default managed Mac VM uses arch %q and flavor %q", "arm64", "default")
 		}
 		return nil, status.Errorf(codes.NotFound, "the prepared default Mac does not match arch %q, flavor %q, macOS %q, Xcode %q", req.Arch, req.Flavor, req.MacosVersion, req.XcodeVersion)
 	}
@@ -447,7 +447,7 @@ func (p *Provider) resolveDefaultMac(ctx context.Context, cacheOnly bool) (machi
 		if supportsCuaHost() {
 			return managedDefaultMac(), nil
 		}
-		return machine{}, status.Error(codes.FailedPrecondition, "the local Cua Mac provider requires Apple silicon macOS")
+		return machine{}, status.Error(codes.FailedPrecondition, "the managed Mac VM provider requires Apple silicon macOS")
 	}
 	if p.defaultErr != nil {
 		return machine{}, fmt.Errorf("read the default Mac registration: %w", p.defaultErr)

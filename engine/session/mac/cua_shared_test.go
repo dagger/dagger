@@ -3,6 +3,7 @@
 package mac
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -72,16 +76,26 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	require.NoError(t, pool.write(sharedMacVM{Name: name, Ready: true, IdleUntil: time.Now().Add(time.Minute)}))
 	require.NoError(t, pool.pin(first, name))
 	m := machine{OS: "macos", Provider: "cua", Arch: "arm64"}
-	g1, ref1, err := first.acquireSharedCua(t.Context(), m, key)
+	spans := tracetest.NewSpanRecorder()
+	traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	t.Cleanup(func() { require.NoError(t, traces.Shutdown(context.Background())) })
+	ctx, parent := traces.Tracer("test").Start(t.Context(), "Mac operation")
+	defer parent.End()
+	g1, ref1, err := first.acquireSharedCua(ctx, m, key)
 	require.NoError(t, err)
 	defer g1.cuaSSH.close()
-	g2, ref2, err := second.acquireSharedCua(t.Context(), m, key)
+	g2, ref2, err := second.acquireSharedCua(ctx, m, key)
 	require.NoError(t, err)
 	defer g2.cuaSSH.close()
 	require.Equal(t, name, g1.parent.vm)
 	require.Equal(t, name, g2.parent.vm)
 	require.NotEqual(t, g1.endpoint, g2.endpoint)
 	require.NoError(t, g2.config.verifyRegistrationPin())
+	require.Len(t, spans.Ended(), 2)
+	for _, span := range spans.Ended() {
+		require.Equal(t, "Acquire shared Mac VM", span.Name())
+		require.Contains(t, span.Attributes(), attribute.String("dagger.mac.vm", name))
+	}
 
 	require.NoError(t, ref1.release(t.Context(), true))
 	require.NoError(t, first.Close())

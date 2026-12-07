@@ -103,8 +103,12 @@ func endSpan(span trace.Span, err *error) {
 }
 
 func machineAttributes(m machine) []attribute.KeyValue {
+	provider := m.Provider
+	if provider == "cua" {
+		provider = "managed"
+	}
 	return []attribute.KeyValue{
-		attribute.String("dagger.mac.provider", m.Provider),
+		attribute.String("dagger.mac.provider", provider),
 		attribute.String("dagger.mac.arch", m.Arch),
 	}
 }

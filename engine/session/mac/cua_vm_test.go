@@ -13,11 +13,44 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+func TestManagedMacTraceAttributes(t *testing.T) {
+	image, err := ResolveCUAImage("26")
+	require.NoError(t, err)
+	m := machine{
+		OS: "macos", Provider: "cua", Arch: image.Architecture,
+		Image: image.Reference, Revision: cuaPreparationRevision, MacOSBuild: image.OSBuild,
+	}
+	spans := tracetest.NewSpanRecorder()
+	traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	t.Cleanup(func() { require.NoError(t, traces.Shutdown(context.Background())) })
+	ctx, parent := traces.Tracer("test").Start(t.Context(), "Mac operation")
+	p := &Provider{machines: make(map[string]machine)}
+	env, err := p.environment(ctx, m, false, false)
+	require.NoError(t, err)
+	require.Equal(t, m, p.machines[env.Id])
+	c := mockCuaBootDaemon(t, func(_, _ string) error {
+		return status.Error(codes.InvalidArgument, "stop before guest setup")
+	})
+	_, err = c.bootNamed(ctx, m, "dagger-test", false)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	parent.End()
+	ended := spans.Ended()
+	require.Len(t, ended, 4)
+	require.Equal(t, "Delete Mac VM", ended[1].Name())
+	require.Equal(t, "Boot Mac VM", ended[2].Name())
+	require.Contains(t, ended[2].Attributes(), attribute.String("dagger.mac.image", "macos:"+image.tag+"@"+image.Digest))
+	require.Contains(t, ended[3].Attributes(), attribute.String("dagger.mac.provider", "managed"))
+	require.Contains(t, ended[3].Attributes(), attribute.String("dagger.mac.arch", image.Architecture))
+}
 
 func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {
 	var attempts atomic.Int32

@@ -113,7 +113,12 @@ func (c *cuaMachines) replaceCapacitySignal() chan struct{} {
 }
 
 func cuaBootFailure(dir, name string, started time.Time, err error) error {
-	rpc := status.Convert(err)
+	// Use the runtime's original VM names when checking which VMs hold capacity.
+	cause := err
+	if diagnostic, ok := err.(*macVMRuntimeError); ok {
+		cause = diagnostic.cause
+	}
+	rpc := status.Convert(cause)
 	message := rpc.Message()
 	if reportsMacVMCountLimit(message) || strings.Contains(message, "this Mac is already running its limit of macOS VMs") {
 		return &macCapacityError{err: err}

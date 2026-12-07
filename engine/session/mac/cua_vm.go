@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -33,10 +34,10 @@ func supportsCuaHost() bool {
 
 func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, error) {
 	if !supportsCuaHost() {
-		return machine{}, status.Error(codes.FailedPrecondition, "the local Cua Mac provider requires Apple silicon macOS")
+		return machine{}, status.Error(codes.FailedPrecondition, "the managed Mac VM provider requires Apple silicon macOS")
 	}
 	if m.Image != "" || m.Revision != "" || m.MacOSBuild != "" || m.XcodeBuild != "" {
-		return machine{}, status.Error(codes.InvalidArgument, "use macOS and Xcode versions to select a Cua image")
+		return machine{}, status.Error(codes.InvalidArgument, "use macOS and Xcode versions to select a managed macOS image")
 	}
 	hostVersion, err := run(ctx, nil, "/usr/bin/sw_vers", "-productVersion")
 	if err != nil {
@@ -51,7 +52,7 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 		return machine{}, status.Error(codes.NotFound, err.Error())
 	}
 	if !image.MatchesOSVersion(m.MacOSVersion) {
-		return machine{}, status.Errorf(codes.NotFound, "Cua macOS %q does not match the configured version %q", image.OSVersion, m.MacOSVersion)
+		return machine{}, status.Errorf(codes.NotFound, "managed macOS image %q does not match the configured version %q", image.OSVersion, m.MacOSVersion)
 	}
 	for _, version := range []string{req.GetXcodeVersion(), m.XcodeVersion} {
 		if version != "" && version != image.XcodeVersion {
@@ -59,14 +60,14 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 			if available == "" {
 				available = "none verified"
 			}
-			return machine{}, status.Errorf(codes.NotFound, "Cua macOS %s does not provide Xcode %q (available Xcode: %s)", image.OSVersion, version, available)
+			return machine{}, status.Errorf(codes.NotFound, "managed macOS image %s does not provide Xcode %q (available Xcode: %s)", image.OSVersion, version, available)
 		}
 	}
 	if m.Memory != "" {
 		const mib = 1 << 20
 		bytes, err := units.RAMInBytes(strings.ReplaceAll(m.Memory, "iB", "B"))
 		if err != nil || bytes < mib || bytes%mib != 0 {
-			return machine{}, status.Error(codes.InvalidArgument, "configure Cua memory as a whole number of MiB")
+			return machine{}, status.Error(codes.InvalidArgument, "configure Mac VM memory as a whole number of MiB")
 		}
 		m.Memory, m.MemoryMiB = "", uint64(bytes/mib)
 	}
@@ -110,10 +111,10 @@ func (c *cuaMachines) init() (*cuaBootstrap, string, error) {
 	}
 	dir, err := openPrivateMacDirectory(cuaStateDirectory)
 	if err != nil {
-		return nil, "", err
+		return nil, "", macVMError(err)
 	}
 	if err := makePrivateCuaDir(filepath.Join(dir, "shared")); err != nil {
-		return nil, "", err
+		return nil, "", macVMError(err)
 	}
 	c.host, c.dir = newCuaBootstrap(dir), dir
 	c.live = make(map[*cuaAllocation]struct{})
@@ -133,9 +134,10 @@ func (c *cuaMachines) acquireWhenAvailable(ctx context.Context, acquire func(con
 }
 
 func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, dedicated bool) (_ *guest, rerr error) {
-	ctx, span := startSpan(ctx, "Boot Cua Mac")
+	ctx, span := startSpan(ctx, "Boot Mac VM")
 	defer endSpan(span, &rerr)
-	span.SetAttributes(attribute.String("dagger.mac.image", m.Image))
+	defer sanitizeMacVMError(&rerr)
+	span.SetAttributes(attribute.String("dagger.mac.image", path.Base(m.Image)))
 	host, dir, err := c.init()
 	if err != nil {
 		return nil, err
@@ -155,7 +157,7 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 	if dedicated {
 		lock := flock.New(filepath.Join(dir, g.vm+".lease"))
 		if ok, err := lock.TryLock(); !ok {
-			return nil, errors.Join(errors.New("reserve a Cua Mac name"), err, lock.Close())
+			return nil, errors.Join(errors.New("reserve a Mac VM name"), err, lock.Close())
 		}
 		a.lock = lock
 		recordOwnerTrace(ctx, lock.Path())
@@ -216,10 +218,10 @@ func verifyCuaDigest(dir, name, image string) error {
 	_, expected, _ := strings.Cut(image, "@")
 	digest, err := os.ReadFile(filepath.Join(dir, "lume", name, ".manifest-digest"))
 	if err != nil {
-		return fmt.Errorf("read the Cua Mac image digest: %w", err)
+		return fmt.Errorf("read the Mac VM image digest: %w", err)
 	}
 	if expected == "" || !strings.EqualFold(strings.TrimSpace(string(digest)), expected) {
-		return fmt.Errorf("image digest for the Cua Mac does not match %q", expected)
+		return fmt.Errorf("Mac VM image digest does not match %q", expected)
 	}
 	return nil
 }
@@ -232,8 +234,9 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), cuaCleanupTimeout)
 	defer cancel()
-	ctx, span := startSpan(ctx, "Delete Cua Mac")
+	ctx, span := startSpan(ctx, "Delete Mac VM")
 	defer endSpan(span, &rerr)
+	defer sanitizeMacVMError(&rerr)
 	a.proxy.close()
 	a.proxy = nil
 	if a.keyDir != "" {
@@ -256,11 +259,11 @@ func (a *cuaAllocation) dispose(parent context.Context) (rerr error) {
 func deleteCuaSandbox(ctx context.Context, api *cuaTransport, name string, cancelCreate bool) error {
 	if cancelCreate {
 		if err := api.CancelCreateSandbox(ctx, name); err != nil && status.Code(err) != codes.NotFound {
-			return fmt.Errorf("cancel Cua Mac %q: %w", name, err)
+			return fmt.Errorf("cancel Mac VM %q: %w", name, err)
 		}
 	}
 	if err := api.DeleteSandbox(ctx, name); err != nil && status.Code(err) != codes.NotFound {
-		return fmt.Errorf("delete Cua Mac %q: %w", name, err)
+		return fmt.Errorf("delete Mac VM %q: %w", name, err)
 	}
 	return nil
 }

@@ -172,7 +172,10 @@ func actionStateCatalogPath(provider, store string) (string, error) {
 	return filepath.Abs(filepath.Join(cache, "dagger", store, key, actionStateHash(os.Getenv("LUME_HOME"))))
 }
 
-func openActionStateCatalog(provider string) (snapshotCatalog, error) {
+func openActionStateCatalog(provider string) (_ snapshotCatalog, rerr error) {
+	if provider == "cua" {
+		defer sanitizeMacVMError(&rerr)
+	}
 	dir, err := actionStateCatalogPath(provider, actionStateStore)
 	if err != nil {
 		return "", err
@@ -201,7 +204,10 @@ func readCapturedActionState(c snapshotCatalog, m machine, environment, id strin
 	return record, err
 }
 
-func findCapturedActionState(m machine, environment, id string) (actionStateRef, durableState, error) {
+func findCapturedActionState(m machine, environment, id string) (_ actionStateRef, _ durableState, rerr error) {
+	if m.Provider == "cua" {
+		defer sanitizeMacVMError(&rerr)
+	}
 	suffix, valid := strings.CutPrefix(id, durableVMNamePrefix)
 	if !valid || !affinityID.MatchString(strings.ToUpper(suffix)) {
 		return actionStateRef{}, durableState{}, actionStateUnavailable()
@@ -262,7 +268,10 @@ func (ref actionStateRef) closeAfterCapture(lock *flock.Flock, id string) {
 	_ = lock.Close()
 }
 
-func lockCapturedActionState(ctx context.Context, m machine, environment, id string, forPin bool) (actionStateRef, *flock.Flock, error) {
+func lockCapturedActionState(ctx context.Context, m machine, environment, id string, forPin bool) (_ actionStateRef, _ *flock.Flock, rerr error) {
+	if m.Provider == "cua" {
+		defer sanitizeMacVMError(&rerr)
+	}
 	ref, _, err := findCapturedActionState(m, environment, id)
 	if err != nil {
 		return ref, nil, err
@@ -423,7 +432,10 @@ func captureLumeActionState(ctx context.Context, g *guest, environment string) (
 	return &State{Id: state.ID, Persistent: true}, nil
 }
 
-func discardActionState(parent context.Context, g *guest, id string) error {
+func discardActionState(parent context.Context, g *guest, id string) (rerr error) {
+	if g.config.Provider == "cua" {
+		defer sanitizeMacVMError(&rerr)
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Minute)
 	defer cancel()
 	c, err := openActionStateCatalog(g.config.Provider)

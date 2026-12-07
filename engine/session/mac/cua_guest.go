@@ -28,7 +28,7 @@ const cuaGuestUser = "dagger"
 // the private gateway socket for this allocation. Before opening the regular
 // worker transport, replace the credentials and pin the new SSH server key.
 func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr error) {
-	ctx, span := startSpan(ctx, "Prepare Cua Mac SSH")
+	ctx, span := startSpan(ctx, "Prepare Mac SSH")
 	defer endSpan(span, &rerr)
 	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Minute, errCuaSSHSetupTimeout)
 	defer cancel()
@@ -39,7 +39,7 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 	}
 	share := filepath.Join(host.setupDir(a.name), "dagger-ssh")
 	if err := os.Mkdir(share, 0755); err != nil {
-		return fmt.Errorf("stage Cua Mac SSH keys in the VM setup share: %w", err)
+		return fmt.Errorf("stage Mac VM SSH keys in the VM setup share: %w", err)
 	}
 	defer func() { rerr = errors.Join(rerr, os.RemoveAll(share)) }()
 
@@ -86,7 +86,7 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // The private Unix gateway binds this bootstrap connection to the VM.
 	})
 	if err != nil {
-		return fmt.Errorf("reach the Cua Mac through its private gateway: %w", err)
+		return fmt.Errorf("reach the Mac VM through its private gateway: %w", err)
 	}
 	defer client.Close()
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
@@ -118,7 +118,7 @@ func (g *guest) prepareCuaGuest(ctx context.Context, host *cuaBootstrap) (rerr e
 	}
 	verified, err := waitForCuaSSH(ctx, dial, pinned)
 	if err != nil {
-		return fmt.Errorf("verify new Cua Mac SSH credentials: %w", err)
+		return fmt.Errorf("verify new Mac VM SSH credentials: %w", err)
 	}
 	_ = verified.Close()
 	if err := os.WriteFile(filepath.Join(a.keyDir, "password"), []byte(initialPassword+"\n"), 0600); err != nil {
@@ -142,7 +142,7 @@ func (g *guest) connectCuaSSH(dir, name string) error {
 	if data, err := readBootstrapFile(keyDir, "username"); err == nil {
 		user = strings.TrimSuffix(data, "\n")
 		if user != cuaGuestUser {
-			return fmt.Errorf("unexpected Cua Mac account %q", user)
+			return fmt.Errorf("unexpected Mac VM account %q", user)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -165,7 +165,7 @@ func (g *guest) connectCuaSSH(dir, name string) error {
 	return nil
 }
 
-var errCuaSSHSetup = errors.New("guest did not confirm Cua SSH setup")
+var errCuaSSHSetup = errors.New("guest did not confirm Mac VM SSH setup")
 var errCuaSSHSetupTimeout = fmt.Errorf("SSH setup timed out: %w", context.DeadlineExceeded)
 
 func cuaSSHSetupCommandError(ctx context.Context, stage string, err error) error {
@@ -176,7 +176,7 @@ func cuaSSHSetupCommandError(ctx context.Context, stage string, err error) error
 	if context.Cause(ctx) == errCuaSSHSetupTimeout && errors.As(err, &missing) {
 		err = errCuaSSHSetupTimeout
 	}
-	return fmt.Errorf("%s in the Cua Mac: %w", stage, err)
+	return fmt.Errorf("%s in the Mac VM: %w", stage, err)
 }
 
 func cuaSSHSetupResult(result []byte) (stage, confirmation string) {

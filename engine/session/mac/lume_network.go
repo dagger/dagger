@@ -105,7 +105,7 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		}
 	}
 	if err = gw.process.Start(); err != nil {
-		return nil, fmt.Errorf("start cua-netgw: %w", err)
+		return nil, fmt.Errorf("start the Mac VM network gateway: %w", macVMError(err))
 	}
 	go func() { gw.done <- gw.process.Wait(); close(gw.done) }()
 	if sharedGatewayDir(vm) != "" {
@@ -122,11 +122,11 @@ func startLumeGateway(ctx context.Context, vm, user string) (_ *lumeGateway, rer
 		select {
 		case err := <-gw.done:
 			if err != nil {
-				return nil, fmt.Errorf("cua-netgw exited before startup: %w", err)
+				return nil, fmt.Errorf("the Mac VM network gateway exited before startup: %w", err)
 			}
-			return nil, errors.New("cua-netgw exited before startup")
+			return nil, errors.New("the Mac VM network gateway exited before startup")
 		case <-timer.C:
-			return nil, errors.New("timed out starting cua-netgw")
+			return nil, errors.New("timed out starting the Mac VM network gateway")
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(50 * time.Millisecond):

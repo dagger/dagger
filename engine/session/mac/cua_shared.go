@@ -14,8 +14,9 @@ import (
 )
 
 func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
-	ctx, span := startSpan(ctx, "Acquire shared Cua Mac")
+	ctx, span := startSpan(ctx, "Acquire shared Mac VM")
 	defer endSpan(span, &rerr)
+	defer sanitizeMacVMError(&rerr)
 	c := &p.cua
 	host, dir, err := c.init()
 	if err != nil {
@@ -27,7 +28,7 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment 
 	}
 	c.reap(ctx, api, dir)
 	if !sharedKeyPattern.MatchString(environment) {
-		return nil, nil, errors.New("invalid shared Cua Mac environment ID")
+		return nil, nil, errors.New("invalid shared Mac VM environment ID")
 	}
 	key := environment
 	if m.sharedContainer {
@@ -78,7 +79,7 @@ func (c *cuaMachines) disposeShared(parent context.Context, name string) error {
 		return err
 	}
 	c.trackDisposed(name)
-	return os.RemoveAll(filepath.Join(dir, name))
+	return macVMError(os.RemoveAll(filepath.Join(dir, name)))
 }
 
 func (c *cuaMachines) reapShared(ctx context.Context, reclaimIdle bool) bool {
