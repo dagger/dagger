@@ -551,12 +551,14 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 		return localCacheStateResetReason("dagql_" + string(resetReason)), nil
 	}
 	// NewCache has restored durable snapshot owners, and this server has not
-	// admitted any new work yet.
+	// admitted any new work yet. A lease left behind only keeps its data on
+	// disk until a later restart releases it, so a failure here doesn't stop
+	// the engine from starting.
 	if err := bkcache.ReleaseOperationLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous operation leases: %w", err)
+		slog.Error("failed to release previous operation leases", "error", err)
 	}
 	if err := resolver.ReleasePullLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
-		return localCacheStateResetNone, fmt.Errorf("release previous image pull leases: %w", err)
+		slog.Error("failed to release previous image pull leases", "error", err)
 	}
 
 	return localCacheStateResetNone, nil
