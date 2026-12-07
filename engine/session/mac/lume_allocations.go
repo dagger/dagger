@@ -38,6 +38,14 @@ func openLumeAllocationJournal() (lumeAllocationJournal, error) {
 }
 
 func openLumeStoreDirectory(kind string) (string, error) {
+	key, err := lumeStoreKey()
+	if err != nil {
+		return "", err
+	}
+	return openPrivateMacDirectory(filepath.Join(kind, key))
+}
+
+func lumeStoreKey() (string, error) {
 	bin, err := exec.LookPath("lume")
 	if err != nil {
 		return "", err
@@ -48,7 +56,7 @@ func openLumeStoreDirectory(kind string) (string, error) {
 	}
 	// Keep a local Lume installation separate from remote CLI wrappers.
 	key := sha256.Sum256([]byte(bin))
-	return openPrivateMacDirectory(fmt.Sprintf("%s/%x", kind, key))
+	return fmt.Sprintf("%x", key), nil
 }
 
 func (j lumeAllocationJournal) path(vm string) string {

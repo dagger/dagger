@@ -896,6 +896,58 @@ func (x *CuaRPCCheckpointResponse) GetCheckpoint() *CuaRPCCheckpoint {
 	return nil
 }
 
+type CuaRPCPinCheckpointRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Pinned        bool                   `protobuf:"varint,2,opt,name=pinned,proto3" json:"pinned,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CuaRPCPinCheckpointRequest) Reset() {
+	*x = CuaRPCPinCheckpointRequest{}
+	mi := &file_cua_transport_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CuaRPCPinCheckpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CuaRPCPinCheckpointRequest) ProtoMessage() {}
+
+func (x *CuaRPCPinCheckpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cua_transport_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CuaRPCPinCheckpointRequest.ProtoReflect.Descriptor instead.
+func (*CuaRPCPinCheckpointRequest) Descriptor() ([]byte, []int) {
+	return file_cua_transport_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *CuaRPCPinCheckpointRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CuaRPCPinCheckpointRequest) GetPinned() bool {
+	if x != nil {
+		return x.Pinned
+	}
+	return false
+}
+
 type CuaRPCForkRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Source        string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
@@ -906,7 +958,7 @@ type CuaRPCForkRequest struct {
 
 func (x *CuaRPCForkRequest) Reset() {
 	*x = CuaRPCForkRequest{}
-	mi := &file_cua_transport_proto_msgTypes[14]
+	mi := &file_cua_transport_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -918,7 +970,7 @@ func (x *CuaRPCForkRequest) String() string {
 func (*CuaRPCForkRequest) ProtoMessage() {}
 
 func (x *CuaRPCForkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cua_transport_proto_msgTypes[14]
+	mi := &file_cua_transport_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -931,7 +983,7 @@ func (x *CuaRPCForkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CuaRPCForkRequest.ProtoReflect.Descriptor instead.
 func (*CuaRPCForkRequest) Descriptor() ([]byte, []int) {
-	return file_cua_transport_proto_rawDescGZIP(), []int{14}
+	return file_cua_transport_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *CuaRPCForkRequest) GetSource() string {
@@ -1030,7 +1082,10 @@ const file_cua_transport_proto_rawDesc = "" +
 	"\x18CuaRPCCheckpointResponse\x12D\n" +
 	"\n" +
 	"checkpoint\x18\x01 \x01(\v2$.dagger.mac.cuawire.CuaRPCCheckpointR\n" +
-	"checkpoint\"?\n" +
+	"checkpoint\"H\n" +
+	"\x1aCuaRPCPinCheckpointRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
+	"\x06pinned\x18\x02 \x01(\bR\x06pinned\"?\n" +
 	"\x11CuaRPCForkRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04nameB-Z+github.com/dagger/dagger/engine/session/macb\x06proto3"
@@ -1047,7 +1102,7 @@ func file_cua_transport_proto_rawDescGZIP() []byte {
 	return file_cua_transport_proto_rawDescData
 }
 
-var file_cua_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_cua_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_cua_transport_proto_goTypes = []any{
 	(*CuaRPCDaemonInfo)(nil),           // 0: dagger.mac.cuawire.CuaRPCDaemonInfo
 	(*CuaRPCSetupRequest)(nil),         // 1: dagger.mac.cuawire.CuaRPCSetupRequest
@@ -1063,14 +1118,15 @@ var file_cua_transport_proto_goTypes = []any{
 	(*CuaRPCCheckpointRequest)(nil),    // 11: dagger.mac.cuawire.CuaRPCCheckpointRequest
 	(*CuaRPCCheckpoint)(nil),           // 12: dagger.mac.cuawire.CuaRPCCheckpoint
 	(*CuaRPCCheckpointResponse)(nil),   // 13: dagger.mac.cuawire.CuaRPCCheckpointResponse
-	(*CuaRPCForkRequest)(nil),          // 14: dagger.mac.cuawire.CuaRPCForkRequest
-	nil,                                // 15: dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
-	nil,                                // 16: dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
+	(*CuaRPCPinCheckpointRequest)(nil), // 14: dagger.mac.cuawire.CuaRPCPinCheckpointRequest
+	(*CuaRPCForkRequest)(nil),          // 15: dagger.mac.cuawire.CuaRPCForkRequest
+	nil,                                // 16: dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
+	nil,                                // 17: dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
 }
 var file_cua_transport_proto_depIdxs = []int32{
 	2,  // 0: dagger.mac.cuawire.CuaRPCSetupResponse.steps:type_name -> dagger.mac.cuawire.CuaRPCSetupStep
-	15, // 1: dagger.mac.cuawire.CuaRPCSandbox.endpoints:type_name -> dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
-	16, // 2: dagger.mac.cuawire.CuaRPCSandbox.provider_details:type_name -> dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
+	16, // 1: dagger.mac.cuawire.CuaRPCSandbox.endpoints:type_name -> dagger.mac.cuawire.CuaRPCSandbox.EndpointsEntry
+	17, // 2: dagger.mac.cuawire.CuaRPCSandbox.provider_details:type_name -> dagger.mac.cuawire.CuaRPCSandbox.ProviderDetailsEntry
 	5,  // 3: dagger.mac.cuawire.CuaRPCSandboxResponse.sandbox:type_name -> dagger.mac.cuawire.CuaRPCSandbox
 	4,  // 4: dagger.mac.cuawire.CuaRPCCreateStreamRequest.create:type_name -> dagger.mac.cuawire.CuaRPCCreateRequest
 	8,  // 5: dagger.mac.cuawire.CuaRPCCreateStreamResponse.progress:type_name -> dagger.mac.cuawire.CuaRPCProgress
@@ -1094,7 +1150,7 @@ func file_cua_transport_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cua_transport_proto_rawDesc), len(file_cua_transport_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   17,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

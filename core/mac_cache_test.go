@@ -94,6 +94,10 @@ type macCacheTestProvider struct {
 	mac.UnimplementedMachinesServer
 	resolveCalls   atomic.Int32
 	cacheCalls     atomic.Int32
+	pinCalls       atomic.Int32
+	scope          string
+	root           bool
+	states         map[string]bool
 	revision       string
 	privateMachine bool
 }
@@ -107,7 +111,7 @@ func (p *macCacheTestProvider) ResolveCache(_ context.Context, req *mac.Requirem
 	p.cacheCalls.Add(1)
 	switch req.GetFlavor() {
 	case "stable", "other-stable":
-		return &mac.Environment{Id: req.GetFlavor() + "-" + p.revision, Revision: p.revision, PrivateMachine: p.privateMachine}, nil
+		return &mac.Environment{Id: req.GetFlavor() + "-" + p.revision, Revision: p.revision, PrivateMachine: p.privateMachine, ActionStateScope: p.scope, RootAllowed: p.root, CaptureMachine: p.scope != ""}, nil
 	case "mutable":
 		return &mac.Environment{Id: "base-mutable"}, nil
 	default:
@@ -115,14 +119,26 @@ func (p *macCacheTestProvider) ResolveCache(_ context.Context, req *mac.Requirem
 	}
 }
 
+func (p *macCacheTestProvider) PinActionState(_ context.Context, req *mac.ActionStatePinRequest) (*mac.ActionStatePinResponse, error) {
+	p.pinCalls.Add(1)
+	if req.GetRoot() && !p.root {
+		return nil, status.Error(codes.PermissionDenied, "root disabled")
+	}
+	if req.GetState() != "" && !p.states[req.GetState()] {
+		return nil, status.Error(codes.NotFound, "checkpoint removed")
+	}
+	return &mac.ActionStatePinResponse{}, nil
+}
+
 type macCacheTestCaller struct {
+	pinProof   bool
 	conn       *grpc.ClientConn
 	cacheProof bool
 }
 
 func (c macCacheTestCaller) Conn() *grpc.ClientConn { return c.conn }
 func (c macCacheTestCaller) Supports(method string) bool {
-	return method == "/dagger.mac.Machines/Resolve" || method == "/dagger.mac.Machines/ResolveCache" && c.cacheProof
+	return method == "/dagger.mac.Machines/Resolve" || method == "/dagger.mac.Machines/ResolveCache" && c.cacheProof || method == "/dagger.mac.Machines/PinActionState" && c.pinProof
 }
 
 type macCacheTestServer struct {
@@ -154,7 +170,7 @@ func macCacheTestContext(t *testing.T, provider mac.MachinesServer) (context.Con
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	call := &FunctionCall{macObservations: &functionCallMacObservations{}}
-	_, cacheProof := provider.(*macCacheTestProvider)
+	p, cacheProof := provider.(*macCacheTestProvider)
 	root := NewRoot(&macCacheTestServer{
 		mockServer: mockServer{functionCall: call},
 		client: &engineutil.Client{Opts: &engineutil.Opts{
@@ -162,10 +178,48 @@ func macCacheTestContext(t *testing.T, provider mac.MachinesServer) (context.Con
 				if id != "mac-provider" {
 					return nil, status.Error(codes.PermissionDenied, "wrong Mac provider")
 				}
-				return macCacheTestCaller{conn: conn, cacheProof: cacheProof}, nil
+				return macCacheTestCaller{conn: conn, cacheProof: cacheProof, pinProof: cacheProof && p.scope != ""}, nil
 			},
 		}},
 	})
 	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{SessionID: "test", ClientID: "module"})
 	return ContextWithQuery(ctx, root), call
+}
+
+func TestMacCheckpointObservation(t *testing.T) {
+	req := &mac.Requirements{Flavor: "stable", PrivateMachine: true}
+	env := &mac.Environment{Id: "stable-image", Revision: "image", PrivateMachine: true, ActionStateScope: "host-one", RootAllowed: true}
+	state, err := macStateObservation(req, env, "checkout", true)
+	require.NoError(t, err)
+	require.Equal(t, "host-one", state.Identity)
+	for _, tc := range []struct {
+		name, scope, identity string
+		root, exists          bool
+		pins                  int32
+	}{
+		{"original host", "host-one", "host-one", true, true, 1},
+		{"another store", "host-two", "host-two", true, true, 1},
+		{"deleted snapshot", "host-one", "", true, false, 1},
+		{"root permission revoked", "host-one", "", false, true, 0},
+		{"older provider", "", "", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &macCacheTestProvider{revision: "image", privateMachine: true, scope: tc.scope, root: tc.root, states: map[string]bool{"checkout": tc.exists}}
+			ctx, call := macCacheTestContext(t, p)
+			identities, err := ResolveObservedMacInputs(ctx, []string{state.Selector})
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.identity}, identities)
+			require.Equal(t, tc.pins, p.pinCalls.Load())
+			require.NoError(t, ObserveMacStatePolicy(ctx, req, true))
+			recorded := call.macObservations.snapshot()
+			require.Len(t, recorded, 1)
+			if tc.scope == "" || !tc.root {
+				require.Empty(t, recorded[0].Identity)
+			} else {
+				require.Equal(t, tc.scope, recorded[0].Identity)
+				require.NotEqual(t, state.Selector, recorded[0].Selector)
+			}
+			require.Zero(t, p.resolveCalls.Load())
+		})
+	}
 }

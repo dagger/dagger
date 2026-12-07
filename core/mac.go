@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -88,11 +90,13 @@ func ResolveMacState(ctx context.Context, m *Mac) (mac.Client, *mac.LeaseRequest
 }
 
 type resolvedMacState struct {
-	client      mac.Client
-	lease       *mac.LeaseRequest
-	environment *mac.Environment
-	persistent  bool
-	copies      []packedMacSystemCopy
+	client       mac.Client
+	lease        *mac.LeaseRequest
+	environment  *mac.Environment
+	requirements mac.Requirements
+	recipe       *Mac
+	persistent   bool
+	copies       []packedMacSystemCopy
 }
 
 func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr error) {
@@ -117,9 +121,9 @@ func resolveMacState(ctx context.Context, m *Mac) (state resolvedMacState, rerr 
 	if requirements.GetPrivateMachine() && !env.GetPrivateMachine() {
 		return state, errors.New("the Mac provider does not support private machine environments")
 	}
-	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env}
+	state = resolvedMacState{client: c, lease: &mac.LeaseRequest{Environment: env.Id}, environment: env, requirements: requirements, recipe: m}
 	if m.capturedState != nil {
-		if m.capturedState.Environment != env.Id {
+		if m.capturedState.Environment != env.Id || m.capturedState.Scope != "" && m.capturedState.Scope != env.GetActionStateScope() {
 			return state, errors.New("the retained Mac machine state belongs to a different provider environment")
 		}
 		state.lease.State = m.capturedState.ID
@@ -193,6 +197,12 @@ type MacActionSpec struct {
 	Environment        string
 	State              string             `json:",omitempty"`
 	CopyReplay         []macCopyReplayKey `json:",omitempty"`
+	StateScope         string             `json:",omitempty"`
+	ReplayDigest       string             `json:",omitempty"`
+	AppliedCopies      int                `json:",omitempty"`
+	AppliedCommands    int                `json:",omitempty"`
+	CaptureMachine     bool               `json:",omitempty"`
+	Root               bool               `json:",omitempty"`
 	Workspace          string
 	Persist            bool
 	PrivateMachine     bool `json:",omitempty"`
@@ -218,14 +228,16 @@ type MacWorkspaceSpec struct {
 type MacWorkspaceLazy struct {
 	Services ServiceBindings
 	LazyState
-	Parent           dagql.ObjectResult[*Directory]
-	Machine          dagql.ObjectResult[*Mac]
-	Spec             MacWorkspaceSpec
-	Secrets          []dagql.ObjectResult[*Secret]
-	Output           dagql.ObjectResult[*Directory]
-	Paths            []string
-	SystemState      dagql.ObjectResult[*Directory]
-	ReplaceWorkspace bool
+	Parent             dagql.ObjectResult[*Directory]
+	Machine            dagql.ObjectResult[*Mac]
+	Spec               MacWorkspaceSpec
+	Secrets            []dagql.ObjectResult[*Secret]
+	Output             dagql.ObjectResult[*Directory]
+	Paths              []string
+	SystemState        dagql.ObjectResult[*Directory]
+	PreviousAction     dagql.ObjectResult[*Directory]
+	ReplaceWorkspace   bool
+	actionObservations atomic.Pointer[[]dagql.ObservedInput]
 }
 
 func (lazy *MacWorkspaceLazy) Evaluate(ctx context.Context, dir *Directory) error {
@@ -268,7 +280,17 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 		if err != nil {
 			return err
 		}
-		return lazy.runMacContainerAction(ctx, dir, machine, values)
+		if err := observeMacActionResults(ctx, lazy.PreviousAction, lazy.SystemState); err != nil {
+			return err
+		}
+		recorder := &functionCallMacObservations{}
+		runCtx := context.WithValue(ctx, macObservationRecorderKey{}, recorder)
+		err = lazy.runMacContainerAction(runCtx, dir, machine, values)
+		inputs := recorder.snapshot()
+		if err == nil {
+			lazy.actionObservations.Store(&inputs)
+		}
+		return errors.Join(err, noteMacObservations(ctx, inputs))
 	}
 	state, err := resolveMacState(ctx, lazy.Machine.Self())
 	if err != nil {
@@ -368,17 +390,24 @@ func macExecutionParentKey(ctx context.Context) string {
 // ValidateMacActionInput runs before a cache lookup. A caller cannot replay an
 // action solely from an environment ID and workspace digest.
 func ValidateMacActionInput(ctx context.Context, _ dagql.ObjectResult[*Query], a MacActionArgs, req *dagql.CallRequest) error {
-	_, spec, err := cachedMacActionInput(ctx, a)
+	request, spec, err := cachedMacActionInput(ctx, a)
 	if err != nil {
 		return err
 	}
-	if spec.NestedSession {
-		// Commands can discover parent-specific inputs by calling the nested
-		// API. The cache isolates that discovery per caller and keeps results
-		// that used the nested API private to their execution.
+	if spec.NestedSession || spec.StateScope != "" {
+		// Validate any saved checkpoint with the current caller. A miss can
+		// also discover caller-specific inputs through the nested API.
 		req.ResolveObservedInputs = ResolveObservedMacInputs
 		if parent := macExecutionParentKey(ctx); parent != "" && req.ConcurrencyKey != "" {
 			req.ConcurrencyKey += "\x00" + parent
+		}
+	}
+	if spec.StateScope != "" {
+		req.OnObservedInputs = noteMacObservations
+		if spec.Root || spec.State != "" {
+			if err := request.state.pinActionState(ctx, spec.State, spec.Root); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -393,26 +422,67 @@ func cachedMacActionInput(ctx context.Context, a MacActionArgs) (request macActi
 		return request, spec, err
 	}
 	lease := request.state.lease
-	keys, err := macCopyReplayKeys(lease.Replay)
-	if err != nil {
-		return request, spec, err
-	}
-	if spec.Environment != lease.Environment || spec.State != lease.State || !slices.Equal(spec.CopyReplay, keys) ||
+	if spec.Environment != lease.Environment || spec.State != lease.State ||
 		lease.Exclusive || lease.Affinity != "" || len(lease.Secrets) > 0 ||
-		lease.CaptureMachine || lease.Root || lease.PrivateMachine != spec.PrivateMachine || spec.NestedSession && !spec.PrivateMachine {
+		len(lease.ServiceEndpoints) > 0 || len(lease.ServiceBindings) > 0 ||
+		lease.CaptureMachine != spec.CaptureMachine || lease.Root != spec.Root ||
+		lease.PrivateMachine != spec.PrivateMachine || spec.NestedSession && !spec.PrivateMachine ||
+		spec.Action.SkipCache || len(spec.Action.ServiceEndpoints) > 0 {
 		return request, spec, errors.New("cached Mac action requires a matching shareable lease")
 	}
-	if spec.AllowSharedMachine && (!lease.PrivateMachine || lease.State != "" || len(lease.Replay) != 0 || !mac.ValidContainerRoot(spec.Action.Root)) {
+	if spec.AllowSharedMachine && (!lease.PrivateMachine || lease.State != "" || len(lease.Replay) != 0 || !mac.ValidContainerRoot(spec.Action.Root) || spec.Root || spec.CaptureMachine) {
 		return request, spec, errors.New("cached Mac action requires a base VM for shared placement")
+	}
+	if err := request.state.validateActionRecipe(spec); err != nil {
+		return request, spec, err
 	}
 	return request, spec, nil
 }
 
-func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], state *resolvedMacState, spec MacActionSpec) error {
-	replay, err := macCopyReplayKeys(state.lease.Replay)
-	if err != nil {
-		return err
+func (state *resolvedMacState) validateActionRecipe(spec MacActionSpec) error {
+	if spec.StateScope == "" {
+		if spec.Root || spec.CaptureMachine || spec.ReplayDigest != "" || spec.AppliedCopies != 0 || spec.AppliedCommands != 0 {
+			return errors.New("cached Mac action requires a provider scope for machine changes")
+		}
+		keys, err := macCopyReplayKeys(state.lease.Replay)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(spec.CopyReplay, keys) {
+			return errors.New("cached Mac action requires matching filesystem replay")
+		}
+		return nil
 	}
+	if !spec.PrivateMachine || spec.AllowSharedMachine || state.recipe == nil ||
+		spec.StateScope != state.environment.GetActionStateScope() || state.environment.GetRevision() == "" || !spec.Persist ||
+		len(spec.CopyReplay) != 0 || spec.ReplayDigest != macActionReplayDigest(state.lease.Replay) ||
+		spec.AppliedCopies != len(state.recipe.SystemCopies) || spec.AppliedCommands != len(state.recipe.System) ||
+		spec.CaptureMachine && !state.environment.GetCaptureMachine() {
+		return errors.New("cached Mac action requires a matching provider and machine recipe")
+	}
+	if spec.Root && !state.environment.GetRootAllowed() {
+		return status.Error(codes.PermissionDenied, "enable allowRoot in the trusted Mac configuration to run this action as root")
+	}
+	return nil
+}
+
+func macActionReplayDigest(replay []*mac.Command) string {
+	if len(replay) == 0 {
+		return ""
+	}
+	data, _ := json.Marshal(replay)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (state *resolvedMacState) pinActionState(ctx context.Context, id string, root bool) error {
+	_, err := state.client.PinActionState(ctx, &mac.ActionStatePinRequest{Environment: state.environment.GetId(), State: id, Root: root})
+	if err != nil {
+		return fmt.Errorf("validate retained Mac action state: %w", err)
+	}
+	return nil
+}
+
+func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], state *resolvedMacState, spec MacActionSpec) error {
 	packed, err := packMacWorkspace(ctx, input)
 	if err != nil {
 		return err
@@ -420,7 +490,16 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 	defer packed.Close()
 	spec.Environment = state.environment.Id
 	spec.State = state.lease.State
-	spec.CopyReplay = replay
+	if spec.StateScope == "" {
+		spec.CopyReplay, err = macCopyReplayKeys(state.lease.Replay)
+		if err != nil {
+			return err
+		}
+	} else {
+		spec.ReplayDigest = macActionReplayDigest(state.lease.Replay)
+		spec.AppliedCopies = len(state.recipe.SystemCopies)
+		spec.AppliedCommands = len(state.recipe.System)
+	}
 	spec.Workspace = packed.Digest
 	spec.Persist = state.environment.Revision != ""
 	spec.PrivateMachine = state.lease.PrivateMachine
@@ -460,7 +539,7 @@ func selectMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], 
 }
 
 // RunCachedMacAction executes a cache miss for a verified workspace digest.
-func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dagql.ObjectResult[*Directory], _ error) {
+func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dagql.ObjectResult[*Directory], rerr error) {
 	request, spec, err := cachedMacActionInput(ctx, a)
 	if err != nil {
 		return res, err
@@ -474,7 +553,7 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 	if err := request.state.stageCopies(ctx); err != nil {
 		return res, err
 	}
-	if len(spec.CopyReplay) > 0 {
+	if len(request.state.lease.Replay) > 0 {
 		// The Engine key covers the replay steps. The worker's key covers only
 		// the base environment and workspace, so do not use its action cache.
 		spec.Action.SkipCache = true
@@ -494,12 +573,51 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 		ctx = macexec.WithSharedContainer(ctx)
 	}
 	dir := NewMacDirectory(request.workspace, nil)
-	actionErr := dir.runPackedMacAction(ctx, request.packed, request.state.client, &lease, spec.Action)
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, dir.OnRelease(context.WithoutCancel(ctx)))
+		}
+	}()
+	captured, actionErr := dir.runPackedMacActionWithCapture(ctx, request.packed, request.state.client, &lease, spec.Action, request.state.captureMetadata())
 	if nested != nil {
 		// Stop accepting requests before deciding whether this result can be shared.
 		nested.close()
 	}
-	return cachedMacActionResult(ctx, dir, nested != nil && nested.used.Load(), actionErr)
+	usedNested := nested != nil && nested.used.Load()
+	res, err = cachedMacActionResult(ctx, dir, usedNested, actionErr)
+	if err != nil || usedNested || spec.StateScope == "" {
+		return res, err
+	}
+	if err := request.state.recordActionState(ctx, spec, captured); err != nil {
+		return dagql.ObjectResult[*Directory]{}, err
+	}
+	return res, nil
+}
+
+func (state *resolvedMacState) recordActionState(ctx context.Context, spec MacActionSpec, captured *mac.State) error {
+	id := spec.State
+	if spec.CaptureMachine {
+		if !captured.GetPersistent() || captured.GetId() == "" {
+			return errors.New("the Mac provider did not return a durable machine state")
+		}
+		id = captured.GetId()
+		if err := state.pinActionState(ctx, id, spec.Root); err != nil {
+			return err
+		}
+	}
+	observation, err := macStateObservation(&state.requirements, state.environment, id, spec.Root)
+	if err != nil {
+		return err
+	}
+	dagql.RecordObservedInputs(ctx, observation)
+	if spec.State != "" && spec.State != id {
+		parent, err := macStateObservation(&state.requirements, state.environment, spec.State, spec.Root)
+		if err != nil {
+			return err
+		}
+		dagql.RecordObservedInputs(ctx, parent)
+	}
+	return nil
 }
 
 func cachedMacActionResult(ctx context.Context, dir *Directory, usedNestedSession bool, actionErr error) (res dagql.ObjectResult[*Directory], _ error) {
@@ -548,10 +666,11 @@ func (dir *Directory) RunMacAction(ctx context.Context, src dagql.ObjectResult[*
 }
 
 func (dir *Directory) runPackedMacAction(ctx context.Context, input *macexec.WorkspaceInput, client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action) error {
-	return dir.runPackedMacActionWithRecipe(ctx, input, client, lease, action, nil)
+	_, err := dir.runPackedMacActionWithCapture(ctx, input, client, lease, action, nil)
+	return err
 }
 
-func (dir *Directory) runPackedMacActionWithRecipe(ctx context.Context, input *macexec.WorkspaceInput, client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action, recipe *Mac) error {
+func (dir *Directory) runPackedMacActionWithCapture(ctx context.Context, input *macexec.WorkspaceInput, client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action, capture *macCapturedState) (*mac.State, error) {
 	if call := dagql.CurrentCall(ctx); call != nil && !macexec.PublicCallSpan(ctx).IsValid() {
 		if digest, err := call.RecipeDigest(ctx); err == nil {
 			ctx = macexec.WithCallDigest(ctx, string(digest))
@@ -559,7 +678,7 @@ func (dir *Directory) runPackedMacActionWithRecipe(ctx context.Context, input *m
 	}
 	q, err := CurrentQuery(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if lease.GetPrivateMachine() {
 		if engineClient, err := q.Engine(ctx); err == nil && engineClient.Interactive {
@@ -571,27 +690,29 @@ func (dir *Directory) runPackedMacActionWithRecipe(ctx context.Context, input *m
 	}
 	ref, err := q.SnapshotManager().New(ctx, nil, bkcache.WithDescription("Mac workspace action"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer ref.Release(context.WithoutCancel(ctx))
+	var captured *mac.State
 	err = MountRef(ctx, ref, func(output string, _ *mount.Mount) error {
-		captured, err := macexec.RunWithState(ctx, client, lease, action, input, output)
+		var err error
+		captured, err = macexec.RunWithState(ctx, client, lease, action, input, output)
 		if err != nil {
 			return err
 		}
-		return saveMacCapturedState(output, lease.Environment, captured, recipe)
+		return saveMacCapturedState(output, captured, capture)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	commitCtx, commit := dagql.BeginStep(ctx, "commit Mac action outputs")
 	snap, err := ref.Commit(commitCtx)
 	commit.End(err)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dir.SetSnapshot(snap)
-	return nil
+	return captured, nil
 }
 
 // BindMacSession scopes the deferred result and its dependents to the session

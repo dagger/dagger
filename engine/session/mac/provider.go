@@ -27,6 +27,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/internal/userconfig"
 	dagtel "github.com/dagger/otel-go"
+	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
@@ -58,6 +59,7 @@ type machine struct {
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
 	managedDefault, privateAction, sharedContainer                    bool
+	actionStateRoot                                                   bool
 }
 
 type Provider struct {
@@ -80,7 +82,9 @@ type Provider struct {
 	closeErr           error
 	collectSnapshots   sync.Once
 	machines           map[string]machine
+	cacheMachines      map[string]machine
 	snapshots          map[string]snapshotRecord // stopped VM name to environment
+	actionStatePins    map[string]*flock.Flock
 	preparations       map[string]*preparation
 	stagedFiles        map[stagedMacFile]string
 	connections        map[string]leaseSocket
@@ -124,6 +128,7 @@ func newProvider(ctx context.Context, host, path string, explicit bool, dataHome
 		configPath: path, config: config.Machines, configErr: configErr, idleGracePeriod: config.idleGracePeriod,
 		tracer:   trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary),
 		machines: make(map[string]machine), snapshots: make(map[string]snapshotRecord),
+		cacheMachines: make(map[string]machine), actionStatePins: make(map[string]*flock.Flock),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
 		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*sharedMacPoolRef),
 	}
@@ -194,6 +199,9 @@ func (p *Provider) Close() error {
 		}
 		for _, pin := range p.sharedPins {
 			clean(func() error { return pin.release(p.root, true) })
+		}
+		for _, pin := range p.actionStatePins {
+			clean(pin.Close)
 		}
 		for id, snapshot := range p.snapshots {
 			if snapshot.Persistent {
@@ -409,15 +417,24 @@ func (p *Provider) environment(ctx context.Context, m machine, cacheOnly, privat
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(machineAttributes(m)...)
 	span.SetAttributes(attribute.Bool("dagger.mac.stable_base", rev != ""))
-	if !cacheOnly {
-		p.mu.Lock()
-		p.machines[id] = m
-		p.mu.Unlock()
+	var stateScope string
+	if private {
+		stateScope = p.actionStateScope(m)
 	}
+	p.mu.Lock()
+	if !cacheOnly {
+		p.machines[id] = m
+	}
+	if stateScope != "" {
+		p.cacheMachines[id] = m
+	}
+	p.mu.Unlock()
+	privateMachine := m.Provider == "cua" || m.Provider == "lume"
 	return &Environment{
 		Id: id, Snapshot: m.Provider == "lume", Arch: m.Arch,
 		MacosBuild: m.MacOSBuild, XcodeBuild: m.XcodeBuild, Revision: rev,
-		CaptureMachine: m.supportsActionCapture(p.host), PrivateMachine: m.Provider == "cua" || m.Provider == "lume",
+		CaptureMachine: m.supportsActionCapture(p.host), PrivateMachine: privateMachine,
+		ActionStateScope: stateScope, RootAllowed: privateMachine && m.allowsPrivateRoot(),
 	}, nil
 }
 
@@ -468,15 +485,20 @@ func (p *Provider) lookup(environment, state string) (machine, string, error) {
 		return m, m.Image, nil
 	}
 	if found && record.Environment == environment {
+		if record.RequiresRoot && !m.allowsPrivateRoot() {
+			return m, "", actionRootDenied()
+		}
+		m.actionStateRoot = record.RequiresRoot
 		return m, state, nil
 	}
 	if m.supportsActionCapture(p.host) {
-		ok, err := capturedActionState(m.Provider, environment, state)
-		if err != nil {
-			return m, "", err
-		}
-		if ok {
+		_, record, err := findCapturedActionState(m, environment, state)
+		if err == nil {
+			m.actionStateRoot = record.RequiresRoot
 			return m, state, nil
+		}
+		if status.Code(err) != codes.NotFound {
+			return m, "", err
 		}
 	}
 	return m, "", status.Error(codes.NotFound, "unknown prepared Mac state")
@@ -500,6 +522,14 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 	if err := p.checkOperation(m, r.Environment, r.Command); err != nil {
 		return nil, err
 	}
+	m.actionStateRoot = m.actionStateRoot || r.Command.Root
+	if r.Parent != "" && p.snapshotRecord(r.Parent).Environment == "" {
+		_, lock, err := lockCapturedActionState(ctx, m, r.Environment, r.Parent, false)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Close()
+	}
 	key, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
@@ -518,7 +548,7 @@ func (p *Provider) Prepare(ctx context.Context, r *Preparation) (_ *State, rerr 
 			g, saved.err = p.capture(ctx, m, parent, r, "")
 			if saved.err == nil {
 				saved.id = g.vm
-				p.recordSnapshot(saved.id, snapshotRecord{Environment: r.Environment, Allocation: g.lumeAllocation})
+				p.recordSnapshot(saved.id, snapshotRecord{Environment: r.Environment, Allocation: g.lumeAllocation, RequiresRoot: m.actionStateRoot})
 			}
 			p.mu.Lock()
 			if saved.err != nil {
@@ -599,12 +629,15 @@ func (p *Provider) allocateMachine(ctx context.Context, environment, state strin
 	if err != nil {
 		return nil, err
 	}
+	var actionStateCatalog snapshotCatalog
 	if state != "" && p.snapshotRecord(state).Environment == "" {
-		lock, err := lockCapturedActionState(ctx, m.Provider, environment, state)
+		ref, lock, err := lockCapturedActionState(ctx, m, environment, state, false)
 		if err != nil {
 			return nil, err
 		}
 		defer lock.Close()
+		actionStateCatalog = ref.catalog
+		private = true
 	}
 	m.privateAction = private
 	span.SetAttributes(machineAttributes(m)...)
@@ -613,13 +646,14 @@ func (p *Provider) allocateMachine(ctx context.Context, environment, state strin
 		if err := p.checkOperation(m, environment, cmd); err != nil {
 			return nil, err
 		}
+		m.actionStateRoot = m.actionStateRoot || cmd.Root
 	}
 	var g *guest
 	switch m.Provider {
 	case "lume":
 		g, err = p.bootDedicatedLume(ctx, m, parent, "")
 	case "cua":
-		g, err = p.cua.bootFromActionState(ctx, m, state)
+		g, err = p.cua.bootFromActionState(ctx, m, state, actionStateCatalog)
 	default:
 		g, err = m.reserve(ctx, environment, exclusive || len(replay) > 0)
 	}
@@ -886,6 +920,9 @@ func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine,
 		}
 		m.privateAction, m.sharedContainer = true, true
 		return m, true
+	}
+	if r.State != "" && p.snapshotRecord(r.State).Environment == "" {
+		return machine{}, false
 	}
 	return m, err == nil && (m.Provider == "lume" || m.Provider == "cua" && !m.AllowRoot)
 }

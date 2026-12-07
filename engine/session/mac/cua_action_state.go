@@ -3,6 +3,7 @@ package mac
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,13 +36,14 @@ func captureCuaActionState(ctx context.Context, g *guest, environment string) (_
 	if err != nil {
 		return nil, err
 	}
-	c.collectActionStates(ctx, time.Now(), a.api.deleteActionCheckpoint)
-	state := durableState{ID: durableVMNamePrefix + strings.ToLower(rand.Text()), Environment: environment}
-	lock := c.lock(state.ID)
+	collectActionStates(ctx, "cua", c, a.api.deleteActionCheckpoint)
+	state := durableState{ID: durableVMNamePrefix + strings.ToLower(rand.Text()), Environment: environment, RequiresRoot: g.config.actionStateRoot}
+	ref := actionStateRef{catalog: c}
+	lock := ref.lock(state.ID)
 	if err := lockSnapshot(ctx, lock, false); err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	defer lock.Close()
+	defer ref.closeAfterCapture(lock, state.ID)
 	keyDir := filepath.Join(string(c), state.ID)
 	if err := os.Mkdir(keyDir, 0700); err != nil {
 		return nil, err
@@ -70,12 +72,12 @@ func captureCuaActionState(ctx context.Context, g *guest, environment string) (_
 		rerr = errors.Join(rerr, err)
 	}()
 	var response CuaRPCCheckpointResponse
-	request := &CuaRPCCheckpointRequest{Name: "local:" + a.name, Checkpoint: state.ID}
+	request := &CuaRPCCheckpointRequest{Name: "local:" + a.name, Checkpoint: state.ID, Pin: true}
 	if err := a.api.conn.Invoke(ctx, cuaSandboxRPC+"CheckpointSandbox", request, &response); err != nil {
 		return nil, err
 	}
 	checkpoint := response.Checkpoint
-	if checkpoint == nil || checkpoint.Name != state.ID || checkpoint.RuntimeType != "lume" ||
+	if checkpoint == nil || checkpoint.Name != state.ID || checkpoint.RuntimeType != "lume" || !checkpoint.Pinned ||
 		(checkpoint.Source != a.name && checkpoint.Source != request.Name) {
 		return nil, errors.New("Cua did not return the requested macOS checkpoint")
 	}
@@ -86,16 +88,16 @@ func captureCuaActionState(ctx context.Context, g *guest, environment string) (_
 	return &State{Id: state.ID, Persistent: true}, nil
 }
 
-func (c *cuaMachines) bootFromActionState(ctx context.Context, m machine, state string) (*guest, error) {
+func (c *cuaMachines) bootFromActionState(ctx context.Context, m machine, state string, catalog snapshotCatalog) (*guest, error) {
 	if state == "" {
 		return c.boot(ctx, m)
 	}
 	return c.acquireWhenAvailable(ctx, func(ctx context.Context) (*guest, error) {
-		return c.forkActionState(ctx, m, state, cuaGuestPrefix+strings.ToLower(rand.Text()))
+		return c.forkActionState(ctx, m, state, cuaGuestPrefix+strings.ToLower(rand.Text()), catalog)
 	})
 }
 
-func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string) (_ *guest, rerr error) {
+func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, name string, catalog snapshotCatalog) (_ *guest, rerr error) {
 	host, dir, err := c.init()
 	if err != nil {
 		return nil, err
@@ -139,7 +141,7 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 		return nil, err
 	}
 	a.keyDir = keyDir
-	source := filepath.Join(dir, actionStateStore, state)
+	source := filepath.Join(string(catalog), state)
 	if err := copyCuaActionCredentials(source, a.keyDir, name); err != nil {
 		return nil, err
 	}
@@ -216,9 +218,62 @@ trap '/bin/rm -f "$keyfile"' EXIT
 }
 
 func (t *cuaTransport) deleteActionCheckpoint(ctx context.Context, id string) error {
-	err := t.conn.Invoke(ctx, cuaSandboxRPC+"DeleteCheckpoint", &CuaRPCSandboxRequest{Name: id}, &emptypb.Empty{})
+	// Dagger owns checkpoint retention. Keep Cua's independent prune command
+	// from removing a checkpoint before Dagger can take its catalog lock.
+	var response CuaRPCCheckpointResponse
+	err := t.conn.Invoke(ctx, cuaSandboxRPC+"PinCheckpoint", &CuaRPCPinCheckpointRequest{Name: id}, &response)
+	if status.Code(err) == codes.NotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = t.conn.Invoke(ctx, cuaSandboxRPC+"DeleteCheckpoint", &CuaRPCSandboxRequest{Name: id}, &emptypb.Empty{})
 	if status.Code(err) == codes.NotFound {
 		return nil
 	}
 	return err
+}
+
+func checkCuaActionCheckpoint(catalog snapshotCatalog, id string) error {
+	// These paths belong to the pinned managed Cua and Lume versions. Read
+	// both the fork record and its VM files so a hit needs no daemon startup.
+	stateDir := filepath.Dir(string(catalog))
+	recordDir := filepath.Join(stateDir, "home", "sandboxes", ".checkpoints")
+	raw, err := readBootstrapFile(recordDir, id+".json")
+	if err != nil {
+		return err
+	}
+	var record struct {
+		Name    string
+		Runtime string `json:"runtime_type"`
+		Pinned  bool
+	}
+	if err := json.Unmarshal([]byte(raw), &record); err != nil || record.Name != id || record.Runtime != "lume" || !record.Pinned {
+		return actionStateUnavailable()
+	}
+	vmDir := filepath.Join(stateDir, "lume", id)
+	for _, file := range []string{"config.json", "disk.img", "nvram.bin"} {
+		info, err := os.Lstat(filepath.Join(vmDir, file))
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return actionStateUnavailable()
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(vmDir, "state.vzvmsave")); !errors.Is(err, os.ErrNotExist) {
+		return actionStateUnavailable()
+	}
+	keyDir := filepath.Join(string(catalog), id)
+	for _, file := range []string{"known_hosts", "id_ed25519", "username", "password"} {
+		raw, err := readBootstrapFile(keyDir, file)
+		if err != nil {
+			return err
+		}
+		if raw == "" {
+			return actionStateUnavailable()
+		}
+	}
+	return nil
 }

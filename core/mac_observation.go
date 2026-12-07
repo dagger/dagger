@@ -14,6 +14,7 @@ import (
 type functionCallMacObservations struct {
 	mu       sync.Mutex
 	inputs   []dagql.ObservedInput
+	seen     map[dagql.ObservedInput]struct{}
 	macBases map[macBaseObservationKey]func() string
 }
 
@@ -49,7 +50,17 @@ func macObservationRecorder(ctx context.Context) (*functionCallMacObservations, 
 func (o *functionCallMacObservations) record(inputs ...dagql.ObservedInput) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.inputs = append(o.inputs, inputs...)
+	// A module can read many outputs from the same action chain. Keep
+	// each observation once, including conflicting identities for a selector.
+	if o.seen == nil {
+		o.seen = make(map[dagql.ObservedInput]struct{})
+	}
+	for _, input := range inputs {
+		if _, ok := o.seen[input]; !ok {
+			o.inputs = append(o.inputs, input)
+			o.seen[input] = struct{}{}
+		}
+	}
 }
 
 func noteMacObservations(ctx context.Context, inputs []dagql.ObservedInput) error {

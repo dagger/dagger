@@ -148,6 +148,9 @@ func (p *remoteVMHost) Resolve(ctx context.Context, req *Requirements) (*Environ
 func (p *remoteVMHost) ResolveCache(ctx context.Context, req *Requirements) (*Environment, error) {
 	return p.machines.ResolveCache(macForwardContext(ctx), req)
 }
+func (p *remoteVMHost) PinActionState(ctx context.Context, req *ActionStatePinRequest) (*ActionStatePinResponse, error) {
+	return p.machines.PinActionState(macForwardContext(ctx), req)
+}
 func (p *remoteVMHost) Prepare(ctx context.Context, req *Preparation) (*State, error) {
 	return p.machines.Prepare(macForwardContext(ctx), req)
 }

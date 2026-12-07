@@ -89,7 +89,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 				dagql.Arg("discardContainerChanges").Doc("Keep the input workspace files. Command output and the machine capture setting still apply."),
 				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
 			),
-		dagql.NodeFunc("sync", s.sync).DoNotCache(syncDoNotCacheReason).
+		dagql.NodeFuncWithDynamicInputs("sync", s.sync, observeMacOutputs).DoNotCache(syncDoNotCacheReason).
 			Doc("Evaluate pending commands and validate staged files. Return this container, or the first error."),
 		dagql.NodeFunc("terminal", s.terminal).
 			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
@@ -100,11 +100,11 @@ func (s macSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFuncWithDynamicInputs("desktop", macContainerDesktop, observePrivateMac[*core.MacContainer]).WithInput(dagql.PerClientInput).
 			Doc("Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings."),
-		dagql.Func("directory", s.directory).Doc("Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.").
+		dagql.FuncWithDynamicInputs("directory", s.directory, observeMacOutputs).Doc("Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.").
 			Args(dagql.Arg("path").Doc(macReadPathDoc)),
-		dagql.Func("file", s.file).Doc("Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.").
+		dagql.FuncWithDynamicInputs("file", s.file, observeMacOutputs).Doc("Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.").
 			Args(dagql.Arg("path").Doc(macReadPathDoc)),
-		dagql.Func("stdout", s.stdout).Doc("Read standard output from the last withExec. Fails if no command has run."),
+		dagql.FuncWithDynamicInputs("stdout", s.stdout, observeMacOutputs).Doc("Read standard output from the last withExec. Fails if no command has run."),
 	}.Install(srv)
 	dagql.Fields[*core.Directory]{
 		dagql.NodeFunc("__macContainerAction", core.MacContainerAction).WithInput(dagql.PerClientInput, core.MacExecutionParentInput).PassthroughTelemetry(),
@@ -148,6 +148,10 @@ func (macSchema) observeContainer(ctx context.Context, _ dagql.ObjectResult[*cor
 	requirements := a.requirements()
 	requirements.PrivateMachine = true
 	return core.ObserveMacBase(ctx, &requirements)
+}
+
+func observeMacOutputs[A any](ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ A, _ *dagql.CallRequest) error {
+	return core.ObserveMacContainerOutputs(ctx, c.Self())
 }
 
 func observePrivateMac[T dagql.Typed, A any](ctx context.Context, _ dagql.ObjectResult[T], _ A, _ *dagql.CallRequest) error {

@@ -92,6 +92,11 @@ message CuaRPCCheckpointResponse {
   CuaRPCCheckpoint checkpoint = 1;
 }
 
+message CuaRPCPinCheckpointRequest {
+  string name = 1;
+  bool pinned = 2;
+}
+
 message CuaRPCForkRequest {
   string source = 1;
   string name = 2;
