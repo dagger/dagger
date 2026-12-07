@@ -305,8 +305,14 @@ func writeExpandedMatrices(out io.Writer, groups []listedMatrix) error {
 }
 
 func writeMatrixRows(out io.Writer, group listedMatrix) {
+	queries := make([][]dagaddress.Pair, len(group.items))
+	uniform := true
 	var columns []string
-	for _, item := range group.items {
+	for i, item := range group.items {
+		queries[i] = item.Matrix.Query
+		uniform = uniform && slices.EqualFunc(queries[0], queries[i], func(a, b dagaddress.Pair) bool {
+			return a.Dimension == b.Dimension && a.HasKey == b.HasKey
+		})
 		for _, pair := range item.Matrix.Query {
 			if pair.HasKey && !slices.Contains(columns, pair.Dimension) {
 				columns = append(columns, pair.Dimension)
@@ -314,16 +320,24 @@ func writeMatrixRows(out io.Writer, group listedMatrix) {
 		}
 	}
 
-	rows := make([][]string, 1, len(group.items)+1)
+	if uniform {
+		slices.SortFunc(queries, func(a, b []dagaddress.Pair) int {
+			return slices.CompareFunc(a, b, func(x, y dagaddress.Pair) int {
+				return strings.Compare(x.Key, y.Key)
+			})
+		})
+	}
+
+	rows := make([][]string, 1, len(queries)+1)
 	rows[0] = make([]string, len(columns))
 	widths := make([]int, len(columns))
 	for i, column := range columns {
 		rows[0][i] = strings.ToUpper(column)
 		widths[i] = ansi.StringWidth(rows[0][i])
 	}
-	for _, item := range group.items {
+	for _, query := range queries {
 		row := make([]string, len(columns))
-		for _, pair := range item.Matrix.Query {
+		for _, pair := range query {
 			if !pair.HasKey {
 				continue
 			}
@@ -349,7 +363,12 @@ func writeMatrixRows(out io.Writer, group listedMatrix) {
 	fmt.Fprintln(out, caption)
 	for i, row := range rows {
 		var line strings.Builder
+		sameParent := uniform && i > 1
 		for j, cell := range row {
+			sameParent = sameParent && cell == rows[i-1][j]
+			if sameParent && j+1 < len(row) {
+				cell = ""
+			}
 			line.WriteString(cell)
 			if j+1 < len(row) {
 				line.WriteString(strings.Repeat(" ", widths[j]-ansi.StringWidth(cell)+2))
