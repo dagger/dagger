@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Install Go outside the container so the returned files only contain build output.
-tools=$(mktemp -d /private/tmp/dagger-cli-tools.XXXXXXXX)
+# Keep the toolchain and Go caches out of the returned workspace.
+tools=$(mktemp -d "${TMPDIR%/}/dagger-cli-tools.XXXXXXXX")
 tar -xzf go.tar.gz -C "$tools"
 export CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off
 export GOCACHE="$tools/cache" GOMODCACHE="$tools/modules"

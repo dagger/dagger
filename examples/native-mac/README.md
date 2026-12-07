@@ -13,6 +13,14 @@ dagger -m core api call mac terminal
 
 `mac()` returns a `MacContainer`. Use `withExec` to run as the VM build user and keep changes to the workspace. Use `withSystemExec` to run as root and keep changes to both the workspace and VM state. The provider must permit root. Use `withExec` for commands that use `withSecretVariable`.
 
+Create a system directory, then read its owner as the workspace user. The result is `root`.
+
+```sh
+dagger -m core api call mac \
+  with-system-exec --args=/usr/bin/install,-d,-m,0755,/Library/Caches/io.dagger.demo \
+  with-exec --args=/usr/bin/stat,-f,%Su,/Library/Caches/io.dagger.demo stdout
+```
+
 Eligible `withExec` commands can share a running VM from the same base image or saved snapshot. `withSystemExec` uses a private VM. Subsequent commands can restore the saved snapshot. The trace reports allocation, transfer and execution. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
 
 ## Use a remote VM host
@@ -48,7 +56,7 @@ Relative paths start in the container working directory. Absolute paths start in
 
 ```sh
 dagger -m core api call mac \
-  with-file --path=/Users/dagger/Desktop/hello.txt --file=./hello.txt \
+  with-file --path=/Users/dagger/Desktop/hello.txt --file=./examples/native-mac/fixtures/resources/hello.txt \
   desktop up --random
 ```
 
@@ -155,14 +163,10 @@ dagger -m ./examples/native-mac/xcode api call --xcode-version="$xcode_version" 
   read-test-run --artifacts="$result_dir/report" cases keys
 ```
 
-## Run the release SDK provisioning tests
+## Run the release client tests
 
-The module in `.dagger/modules/mac-sdk-provision` runs the release checks in a VM with Go, uv, Node, Yarn and Bun. Supply the CLI archive for that architecture and an engine endpoint reachable from inside the VM.
+The [client provisioning PR](https://github.com/dagger/dagger/pull/15341) contains the Go, Python, Node, and Bun tests. From that branch, run all four in parallel with the release environment.
 
 ```sh
-dagger -m ./.dagger/modules/mac-sdk-provision api call run \
-  --source=. --arch=arm64 --cli-url="$CLI_ARCHIVE_URL" \
-  --checksums-url="$CHECKSUMS_URL" --runner-host="$RUNNER_HOST"
+dagger --env=release check --go-package=e2e/mac
 ```
-
-The existing hosted Intel CI job runs the same test script directly on its runner. Running that job through MacContainer requires a compatible VM host and VM image.

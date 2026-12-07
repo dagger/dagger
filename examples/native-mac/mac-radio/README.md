@@ -2,7 +2,7 @@
 
 Turn a text bulletin into a radio broadcast. A Mac records it with `say`, encodes the recording with `afconvert`, and puts the offline player on a read-only disk image with `hdiutil`. The local Dang module is in [station/main.dang](station/main.dang).
 
-Use the CLI and engine from this branch. The module uses the first configured Mac VM that meets the requirements. See the [provider setup](../README.md#configure-a-provider). The VM needs only the built-in macOS tools.
+Use the CLI and engine from this branch. On an Apple silicon Mac, Dagger starts a headless VM by default. The VM needs only the built-in macOS tools.
 
 Run these commands from this workspace.
 
