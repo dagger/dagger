@@ -12,26 +12,7 @@ src_root=${6:-$workspace/src}
 scratch=$(mktemp -d "$workspace/provision.XXXXXXXX")
 engine_image=
 
-cleanup() {
-  local status=$?
-  trap - EXIT
-  if [[ -n "$engine_image" ]]; then
-    local ids id
-    ids=$(docker ps -aq --filter name=dagger-engine || true)
-    if [[ -n "$ids" ]]; then
-      docker ps -a --filter name=dagger-engine || true
-      for id in $ids; do
-        printf '\nEngine container %s\n' "$id"
-        docker logs "$id" || true
-      done
-    else
-      printf 'No dagger-engine containers found.\n'
-    fi
-  fi
-  rm -rf "$scratch" || true
-  exit "$status"
-}
-trap 'cleanup >&2' EXIT
+trap 'rm -rf "$scratch"' EXIT
 
 export PATH="${tool_path:+$tool_path:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mkdir -p "$scratch/home" "$scratch/tmp"
