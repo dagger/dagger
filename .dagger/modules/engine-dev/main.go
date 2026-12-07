@@ -292,7 +292,7 @@ func (dev *EngineDev) withEngine(ctx context.Context, ctr *dagger.Container, bui
 	if err != nil {
 		return nil, err
 	}
-	cli := clidev.New(clidev.CLIDevOpts{Version: version, Ws: dev.Ws}).Binary(clidev.CLIDevBinaryOpts{
+	cli := clidev.New(dev.Ws, clidev.CLIDevOpts{Version: version}).Binary(clidev.CLIDevBinaryOpts{
 		Platform: platform,
 	})
 	return ctr.
@@ -804,7 +804,7 @@ func (dev *EngineDev) InstallClient(
 		// key of everything run in this container.
 		WithServiceBinding("dagger-engine", service).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", "tcp://dagger-engine:1234").
-		WithMountedFile(cliPath, clidev.New(clidev.CLIDevOpts{Source: dev.cliDevSource(), Ws: dev.Ws}).Binary()).
+		WithMountedFile(cliPath, clidev.New(dev.Ws).Binary()).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", cliPath).
 		WithSymlink(cliPath, "/usr/local/bin/dagger")
 	if cfg := dev.ClientDockerConfig; cfg != nil {

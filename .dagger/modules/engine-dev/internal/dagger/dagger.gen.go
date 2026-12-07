@@ -33,7 +33,6 @@ type ContainerWithMountedSecretOpts = core.ContainerWithMountedSecretOpts
 type Directory = core.Directory
 type DirectoryDockerBuildOpts = core.DirectoryDockerBuildOpts
 type DirectoryExistsOpts = core.DirectoryExistsOpts
-type DirectoryFilterOpts = core.DirectoryFilterOpts
 type DirectoryWithDirectoryOpts = core.DirectoryWithDirectoryOpts
 type DirectoryWithFileOpts = core.DirectoryWithFileOpts
 type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts

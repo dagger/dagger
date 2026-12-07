@@ -10,7 +10,7 @@ import (
 )
 
 // Develop the Dagger CLI
-type CLIDev struct { // cli-dev (../../main.go:119:6)
+type CLIDev struct { // cli-dev (../../main.go:117:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -34,11 +34,11 @@ func (r *CLIDev) WithGraphQLQuery(q *querybuilder.Selection) *CLIDev {
 
 // CLIDevBinaryOpts contains options for CLIDev.Binary
 type CLIDevBinaryOpts struct {
-	Platform Platform // cli-dev (../../main.go:133:2)
+	Platform Platform // cli-dev (../../main.go:131:2)
 }
 
 // Build the dagger CLI binary for a single platform
-func (r *CLIDev) Binary(opts ...CLIDevBinaryOpts) *File { // cli-dev (../../main.go:131:1)
+func (r *CLIDev) Binary(opts ...CLIDevBinaryOpts) *File { // cli-dev (../../main.go:129:1)
 	q := r.query.Select("binary")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `platform` optional argument
@@ -52,12 +52,12 @@ func (r *CLIDev) Binary(opts ...CLIDevBinaryOpts) *File { // cli-dev (../../main
 
 // CLIDevDevBinariesOpts contains options for CLIDev.DevBinaries
 type CLIDevDevBinariesOpts struct {
-	Platform Platform // cli-dev (../../main.go:162:2)
+	Platform Platform // cli-dev (../../main.go:160:2)
 }
 
 // Build dev CLI binaries
 // TODO: remove this
-func (r *CLIDev) DevBinaries(opts ...CLIDevDevBinariesOpts) *Directory { // cli-dev (../../main.go:160:1)
+func (r *CLIDev) DevBinaries(opts ...CLIDevDevBinariesOpts) *Directory { // cli-dev (../../main.go:158:1)
 	q := r.query.Select("devBinaries")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `platform` optional argument
@@ -233,7 +233,7 @@ func (r *CLIDev) ReleaseDryRun() *Check { // cli-dev (../../publish.go:179:1)
 	return new(Check).WithGraphQLQuery(q)
 }
 
-func (r *CLIDev) Tag(ctx context.Context) (string, error) { // cli-dev (../../main.go:121:2)
+func (r *CLIDev) Tag(ctx context.Context) (string, error) { // cli-dev (../../main.go:119:2)
 	if r.tag != nil {
 		return *r.tag, nil
 	}
@@ -245,7 +245,7 @@ func (r *CLIDev) Tag(ctx context.Context) (string, error) { // cli-dev (../../ma
 	return response, q.Execute(ctx)
 }
 
-func (r *CLIDev) Version(ctx context.Context) (string, error) { // cli-dev (../../main.go:120:2)
+func (r *CLIDev) Version(ctx context.Context) (string, error) { // cli-dev (../../main.go:118:2)
 	if r.version != nil {
 		return *r.version, nil
 	}
@@ -265,13 +265,11 @@ func (r *CLIDev) AsNode() Node {
 
 // CLIDevOpts contains options for Query.CLIDev
 type CLIDevOpts struct {
-	RunnerHost string // cli-dev (../../main.go:20:2)
-
-	Source *Directory // cli-dev (../../main.go:42:2)
+	RunnerHost string // cli-dev (../../main.go:29:2)
 	//
 	// Base image for go build environment
 	//
-	Base *Container // cli-dev (../../main.go:46:2)
+	Base *Container // cli-dev (../../main.go:33:2)
 	//
 	// Version of the Dagger CLI being built. Surfaced as CliDev.Version and
 	// consumed by the publish flow (goreleaser ENGINE_VERSION, S3 paths,
@@ -282,38 +280,26 @@ type CLIDevOpts struct {
 	// matches, enforced by the publish workflow guard); anything else is a
 	// commit build, whose default engine tag is pinned to the commit.
 	//
-	Version string // cli-dev (../../main.go:57:2)
-	//
-	// Workspace whose git info stamps the CLI's VCS metadata and pins the
-	// default engine tag on commit builds. Auto-injected when cli-dev is
-	// called directly; a parent toolchain such as engine-dev passes its own.
-	// Only the commit and dirty state resolved from it reach the build, never
-	// the session-scoped Workspace, so the build's cache key isn't
-	// session-specific.
-	//
-	Ws *Workspace // cli-dev (../../main.go:66:2)
+	Version string // cli-dev (../../main.go:44:2)
 	//
 	// Resolved VCS commit to stamp, forwarded by a parent toolchain. Takes
 	// precedence over ws.
 	//
-	VCSCommit string // cli-dev (../../main.go:71:2)
+	VCSCommit string // cli-dev (../../main.go:49:2)
 	//
 	// Resolved VCS dirty state to stamp, paired with vcsCommit.
 	//
-	VCSDirty bool // cli-dev (../../main.go:75:2)
+	VCSDirty bool // cli-dev (../../main.go:53:2)
 }
 
 // Develop the Dagger CLI
-func (r *Query) CLIDev(opts ...CLIDevOpts) *CLIDev { // cli-dev (../../main.go:16:1)
+func (r *Query) CLIDev(ws *Workspace, opts ...CLIDevOpts) *CLIDev { // cli-dev (../../main.go:16:1)
+	assertNotNil("ws", ws)
 	q := r.query.Select("cliDev")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `runnerHost` optional argument
 		if !querybuilder.IsZeroValue(opts[i].RunnerHost) {
 			q = q.Arg("runnerHost", opts[i].RunnerHost)
-		}
-		// `source` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Source) {
-			q = q.Arg("source", opts[i].Source)
 		}
 		// `base` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Base) {
@@ -322,10 +308,6 @@ func (r *Query) CLIDev(opts ...CLIDevOpts) *CLIDev { // cli-dev (../../main.go:1
 		// `version` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Version) {
 			q = q.Arg("version", opts[i].Version)
-		}
-		// `ws` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Ws) {
-			q = q.Arg("ws", opts[i].Ws)
 		}
 		// `vcsCommit` optional argument
 		if !querybuilder.IsZeroValue(opts[i].VCSCommit) {
@@ -336,6 +318,7 @@ func (r *Query) CLIDev(opts ...CLIDevOpts) *CLIDev { // cli-dev (../../main.go:1
 			q = q.Arg("vcsDirty", opts[i].VCSDirty)
 		}
 	}
+	q = q.Arg("ws", ws)
 
 	return &CLIDev{
 		query:     q,
@@ -347,6 +330,6 @@ func (r *Query) CLIDev(opts ...CLIDevOpts) *CLIDev { // cli-dev (../../main.go:1
 // Use Connect(connection).CLIDev to call it on an explicit connection.
 //
 // Develop the Dagger CLI
-func New(opts ...CLIDevOpts) *CLIDev {
-	return Connect().CLIDev(opts...)
+func New(ws *Workspace, opts ...CLIDevOpts) *CLIDev {
+	return Connect().CLIDev(ws, opts...)
 }

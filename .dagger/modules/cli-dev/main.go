@@ -16,30 +16,17 @@ import (
 func New(
 	ctx context.Context,
 
-	// +optional
-	runnerHost string,
+	// Workspace to build the CLI from. Its git info also stamps the CLI's
+	// VCS metadata and pins the default engine tag on commit builds.
+	// Auto-injected when cli-dev is called directly; a parent toolchain such
+	// as engine-dev passes its own. Only a filtered source directory and the
+	// commit and dirty state resolved from it reach the build, never the
+	// session-scoped Workspace, so the build's cache key isn't
+	// session-specific.
+	ws *dagger.Workspace,
 
 	// +optional
-	// +defaultPath="/"
-	// +ignore=[
-	//   "*",
-	//   ".*",
-	//   "!cmd/dagger/*",
-	//   "!internal/cmd/dagger/**",
-	//   "!**/go.sum",
-	//   "!**/go.mod",
-	//   "!**/*.go",
-	//   "!**/VERSION",
-	//   "!vendor/**/*",
-	//   "!**.graphql",
-	//   "!.changes",
-	//   "!LICENSE",
-	//   "!install.sh",
-	//   "!install.ps1",
-	//   "!**/*.sql",
-	//   "!core/prompts/*.md", "!core/sdk/sdkmeta/sdks.json"
-	// ]
-	source *dagger.Directory,
+	runnerHost string,
 
 	// Base image for go build environment
 	// +optional
@@ -56,15 +43,6 @@ func New(
 	// +optional
 	version string,
 
-	// Workspace whose git info stamps the CLI's VCS metadata and pins the
-	// default engine tag on commit builds. Auto-injected when cli-dev is
-	// called directly; a parent toolchain such as engine-dev passes its own.
-	// Only the commit and dirty state resolved from it reach the build, never
-	// the session-scoped Workspace, so the build's cache key isn't
-	// session-specific.
-	// +optional
-	ws *dagger.Workspace,
-
 	// Resolved VCS commit to stamp, forwarded by a parent toolchain. Takes
 	// precedence over ws.
 	// +optional
@@ -78,7 +56,7 @@ func New(
 		return nil, err
 	}
 
-	if vcsCommit == "" && ws != nil {
+	if vcsCommit == "" {
 		git := ws.Git()
 		if commit, err := git.Head().CommitSHA(ctx); err == nil {
 			vcsCommit = commit
@@ -109,9 +87,29 @@ func New(
 	return &CliDev{
 		Version: version,
 		Tag:     version,
-		Source:  source,
-		Base:    base,
-		Values:  values,
+		Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+			Exclude: []string{
+				"*",
+				".*",
+				"!cmd/dagger/*",
+				"!internal/cmd/dagger/**",
+				"!**/go.sum",
+				"!**/go.mod",
+				"!**/*.go",
+				"!**/VERSION",
+				"!vendor/**/*",
+				"!**.graphql",
+				"!.changes",
+				"!LICENSE",
+				"!install.sh",
+				"!install.ps1",
+				"!**/*.sql",
+				"!core/prompts/*.md",
+				"!core/sdk/sdkmeta/sdks.json",
+			},
+		}),
+		Base:   base,
+		Values: values,
 	}, nil
 }
 

@@ -26,6 +26,7 @@ type Platform = core.Platform
 type Secret = core.Secret
 type WithContainerFunc = core.WithContainerFunc
 type Workspace = core.Workspace
+type WorkspaceDirectoryOpts = core.WorkspaceDirectoryOpts
 
 // Client borrows a shared connection. Its API contains only the bound module.
 type Client struct{ *Query }
