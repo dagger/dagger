@@ -1889,6 +1889,22 @@ type ServiceBinding struct {
 	Aliases  AliasSet
 }
 
+func newServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (ServiceBinding, digest.Digest, error) {
+	svcDigest, err := svc.ContentPreferredDigest(ctx)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	host, err := svc.Self().Hostname(ctx, svcDigest)
+	if err != nil {
+		return ServiceBinding{}, "", err
+	}
+	binding := ServiceBinding{Service: svc, Hostname: host}
+	if alias != "" {
+		binding.Aliases = AliasSet{alias}
+	}
+	return binding, svcDigest, nil
+}
+
 // Build aliases only after StartBindings has paired each binding with its
 // running service. Two modules can register the same short hostname in
 // different DNS domains. Only the running service knows which one it used.

@@ -7808,19 +7808,14 @@ func (container *Container) WithExposedUnixSocket(sockPath string, remove bool) 
 
 // mutates container caller must have handled cloning or creating a new child.
 func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.ObjectResult[*Service], alias string) (*Container, error) {
-	svcDig, err := svc.ContentPreferredDigest(ctx)
+	newBinding, svcDig, err := newServiceBinding(ctx, svc, alias)
 	if err != nil {
 		return nil, err
 	}
-	host, err := svc.Self().Hostname(ctx, svcDig)
-	if err != nil {
-		return nil, err
-	}
-
 	// Use the same identity as Services.StartResult. A hostname can refer
 	// to distinct services started in different modules.
 	for i, binding := range container.Services {
-		if binding.Hostname != host {
+		if binding.Hostname != newBinding.Hostname {
 			continue
 		}
 		dig, err := binding.Service.ContentPreferredDigest(ctx)
@@ -7835,12 +7830,7 @@ func (container *Container) WithServiceBinding(ctx context.Context, svc dagql.Ob
 		}
 		return container, nil
 	}
-	binding := ServiceBinding{Service: svc, Hostname: host}
-	if alias != "" {
-		binding.Aliases = AliasSet{alias}
-	}
-	container.Services = append(container.Services, binding)
-
+	container.Services = append(container.Services, newBinding)
 	return container, nil
 }
 
