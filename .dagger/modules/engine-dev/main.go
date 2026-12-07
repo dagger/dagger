@@ -617,6 +617,10 @@ func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// The qemu module checks its own emulators, apart from the group below
+	// and its context: neither stops the other, so one error names all.
+	qemuChecked := make(chan error, 1)
+	go func(ctx context.Context) { qemuChecked <- builder.qemuReproducible(ctx) }(ctx)
 	differ := make([]string, len(names))
 	eg, ctx := errgroup.WithContext(ctx)
 	for i, name := range names {
@@ -641,14 +645,12 @@ func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
 			return nil
 		})
 	}
-	if err := eg.Wait(); err != nil {
-		return err
-	}
+	err := eg.Wait()
 	differ = slices.DeleteFunc(differ, func(s string) bool { return s == "" })
-	if len(differ) > 0 {
-		return fmt.Errorf("two builds gave different bytes:\n%s", strings.Join(differ, "\n"))
+	if err == nil && len(differ) > 0 {
+		err = fmt.Errorf("two builds gave different bytes:\n%s", strings.Join(differ, "\n"))
 	}
-	return nil
+	return errors.Join(<-qemuChecked, err)
 }
 
 // differentFiles are the paths of the regular files whose content differs

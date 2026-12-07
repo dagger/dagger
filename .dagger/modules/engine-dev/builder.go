@@ -82,16 +82,15 @@ func (build *Builder) withRerun(ctr *dagger.Container) *dagger.Container {
 }
 
 // rerunOutputs are the outputs of the build steps that have built to
-// different bytes before, by what they are: QEMU's emulators, the Go client
-// payload and the Python client payload.
+// different bytes before, by what they are: the Go client payload and the
+// Python client payload. The qemu module checks QEMU's emulators itself
+// (qemuReproducible).
 func (build *Builder) rerunOutputs(ctx context.Context) (map[string]*dagger.Directory, error) {
-	qemu, _ := build.qemuBins()
 	goPayload, err := build.goClientPayload(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]*dagger.Directory{
-		"QEMU's emulators":          qemu,
 		"the Go client payload":     goPayload,
 		"the Python client payload": build.pythonClientPayload(),
 	}, nil
@@ -187,9 +186,12 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 	if entire := build.gitRemoteEntireBin(); entire != nil {
 		bins = append(bins, binAndPath{path: gitRemoteEntirePath, file: entire})
 	}
-	qemuDir, qemuNames := build.qemuBins()
-	for _, name := range qemuNames {
-		bins = append(bins, binAndPath{path: filepath.Join("/usr/local/bin", name), file: qemuDir.File(name)})
+	qemuDir, qemuArchs, err := build.qemuBins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, arch := range qemuArchs {
+		bins = append(bins, binAndPath{path: "/usr/local/bin/buildkit-qemu-" + arch, file: qemuDir.File("qemu-" + arch)})
 	}
 	for _, plugin := range build.cniPlugins() {
 		bins = append(bins, binAndPath{path: filepath.Join("/opt/cni/bin", plugin.name), file: plugin.file})

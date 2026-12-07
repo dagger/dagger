@@ -15,8 +15,7 @@ const (
 	golangVersion = distconsts.GolangVersion
 	golangImage   = distconsts.GolangImage
 
-	alpineVersion = distconsts.AlpineVersion
-	alpineImage   = distconsts.AlpineImage
+	alpineImage = distconsts.AlpineImage
 
 	cniVersion    = "v1.9.0"
 	cniChecksum   = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
@@ -24,16 +23,6 @@ const (
 	sshfsChecksum = "sha256:6a1bcb31450a077e9cb1b7ff158c71de34db697c3c0da6cb362502131e495893"
 
 	tiniVersion = "v0.19.0"
-
-	qemuVersion  = "11.0.2"
-	qemuChecksum = "sha256:3745f6ea88e2e87fe0dc838b2b1d4e0a770bf48e01a1d5a186842a1fff76ccf5"
-	// tonistiigi/binfmt commit providing QEMU patches, and the version of its
-	// buildkit-direct-execve patch series matching qemuVersion.
-	binfmtCommit    = "e41434fefad6aee7b01fbe5efc1c4b6f6c735fff"
-	binfmtChecksum  = "sha256:61a65ad197d12cf44eb5df80a5592f3b478f869b1f1e9ac3594d26c2c5d12174"
-	qemuPatchSeries = "11.0"
-
-	xxImage = "tonistiigi/xx:1.2.1"
 
 	// dagger/golangci-lint commit whose export driver the Go SDK's codegen
 	// loads a module's imports through, from dagger/go's archives.

@@ -1,98 +1,25 @@
 package main
 
 import (
-	_ "embed"
-	"strings"
-
-	"dagger.io/dagger/core"
+	"context"
 
 	"dagger/engine-dev/internal/dagger"
+	"dagger/engine-dev/internal/dagger/clients/qemu"
 )
 
-//go:embed qemu/run-host-binaries-directly.patch
-var qemuRunHostBinariesPatch string
-
-// qemuGuestArchs are the QEMU guest architectures the engine can emulate.
-// The engine's own architecture is skipped since it runs natively.
-var qemuGuestArchs = []string{"x86_64", "aarch64", "arm", "i386", "riscv64", "s390x", "ppc64le"}
-
-var platformToQemuArch = map[string]string{
-	"amd64": "x86_64",
-	"arm64": "aarch64",
+// qemuBins returns the QEMU user-mode emulators of the image, one file
+// qemu-<arch> each, and their guest architectures. The qemu module holds
+// what to build: the builder gives only its platform.
+func (build *Builder) qemuBins(ctx context.Context) (*dagger.Directory, []string, error) {
+	emulators := qemu.New()
+	archs, err := emulators.GuestArchs(ctx, qemu.QemuGuestArchsOpts{Platform: build.Platform()})
+	if err != nil {
+		return nil, nil, err
+	}
+	return emulators.Emulators(qemu.QemuEmulatorsOpts{Platform: build.Platform()}), archs, nil
 }
 
-// qemuBins returns the names of the bundled QEMU user-mode emulators and the
-// directory containing them. The names are known up front so callers don't
-// have to wait for the build to finish before wiring the files elsewhere.
-func (build *Builder) qemuBins() (*dagger.Directory, []string) {
-	var targets, names []string
-	for _, arch := range qemuGuestArchs {
-		if arch == platformToQemuArch[build.platformSpec.Architecture] {
-			continue
-		}
-		targets = append(targets, arch+"-linux-user")
-		names = append(names, "buildkit-qemu-"+arch)
-	}
-
-	src := core.HTTP(
-		"https://download.qemu.org/qemu-"+qemuVersion+".tar.xz",
-		dagger.HTTPOpts{Checksum: qemuChecksum},
-	)
-	// tonistiigi/binfmt's patches make execve in an emulated process re-run
-	// QEMU on the new program, so emulation works without binfmt_misc. Ours
-	// on top runs host binaries directly instead of emulating them.
-	binfmtPatches := releaseSource(
-		"https://github.com/tonistiigi/binfmt/archive/"+binfmtCommit+".tar.gz",
-		binfmtChecksum,
-	).Directory("patches")
-	patches := core.NewDirectory().
-		WithDirectory("0-cpu-max-arm", binfmtPatches.Directory("cpu-max-arm")).
-		WithDirectory("1-meson", binfmtPatches.Directory("meson")).
-		WithDirectory("2-direct-execve", binfmtPatches.Directory("buildkit-direct-execve-v"+qemuPatchSeries)).
-		WithNewFile("3-dagger/run-host-binaries-directly.patch", qemuRunHostBinariesPatch)
-
-	// Cross-compile on the build platform with xx rather than building under
-	// emulation for other target platforms.
-	return build.xxToolchain(
-		[]string{"clang", "lld", "llvm", "make", "ninja", "pkgconf", "python3", "perl", "bash", "patch", "xz"},
-		[]string{"musl-dev", "gcc", "glib-dev", "glib-static", "linux-headers", "pcre2-dev", "pcre2-static", "zlib-static"},
-	).
-		WithMountedFile("/qemu.tar.xz", src).
-		WithMountedDirectory("/patches", patches).
-		WithEnvVariable("QEMU_TARGETS", strings.Join(targets, " ")).
-		// QEMU's decodetree.py orders the code it generates through a Python
-		// set, so with Python's random hash seed the arm, ppc and riscv
-		// emulators would come out different on every build.
-		WithEnvVariable("PYTHONHASHSEED", "0").
-		WithExec([]string{"sh", "-euc", `
-mkdir /src /out
-tar -xJf /qemu.tar.xz -C /src --strip-components=1 --exclude='*/roms'
-cd /src
-for p in /patches/*/*.patch; do patch -s -p1 < "$p"; done
-mkdir build && cd build
-# --without-default-features also turns off attr, without which emulated
-# programs get ENOSYS from every xattr syscall, such as setting file
-# capabilities.
-../configure \
-  --prefix=/usr \
-  --without-default-features \
-  --enable-attr \
-  --enable-linux-user \
-  --disable-system \
-  --static \
-  --disable-debug-info \
-  --disable-werror \
-  --cross-prefix="$(xx-info)-" \
-  --host-cc="$(TARGETPLATFORM= xx-clang --print-target-triple)-clang" \
-  --cc="$(xx-clang --print-target-triple)-clang" \
-  --extra-ldflags=-latomic \
-  --target-list="$QEMU_TARGETS"
-make -j"$(nproc)"
-for t in $QEMU_TARGETS; do
-  arch="${t%-linux-user}"
-  llvm-strip -o "/out/buildkit-qemu-$arch" "qemu-$arch"
-  xx-verify --static "/out/buildkit-qemu-$arch"
-done
-`}).
-		Directory("/out"), names
+// qemuReproducible fails if two separate builds of those emulators differ.
+func (build *Builder) qemuReproducible(ctx context.Context) error {
+	return qemu.New().Reproducible(ctx, qemu.QemuReproducibleOpts{Platform: build.Platform()})
 }

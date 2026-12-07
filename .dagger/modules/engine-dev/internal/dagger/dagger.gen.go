@@ -41,7 +41,6 @@ type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
 const ExistsTypeRegularType = core.ExistsTypeRegularType
 
 type File = core.File
-type HTTPOpts = core.HTTPOpts
 type ID = core.ID
 
 const ImageLayerCompressionGzip = core.ImageLayerCompressionGzip

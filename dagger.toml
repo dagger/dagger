@@ -271,6 +271,10 @@ clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./modules/git-relea
 is-module = true
 clients = ["./.dagger/modules/engine-dev", "github.com/dagger/java-sdk@v1.6.2"]
 
+[sdks.dang.scopes.".dagger/modules/qemu"]
+is-module = true
+clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
+
 [sdks.dang.scopes.".dagger/modules/ruby-client-dev"]
 is-module = true
 clients = ["./.dagger/modules/engine-dev", "github.com/dagger/ruby-sdk@v1.5.1"]
@@ -329,7 +333,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
-clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900", "./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify"]
+clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu"]
 
 [sdks.go.scopes.".dagger/modules/engine-dev".settings]
 dangEntrypoint = true

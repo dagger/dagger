@@ -83,7 +83,7 @@ func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // en
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
-func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:872:1)
+func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:874:1)
 	q := r.query.Select("exportDriver")
 
 	return new(File).WithGraphQLQuery(q)
@@ -124,11 +124,11 @@ func (r *EngineDev) GoEnv(opts ...EngineDevGoEnvOpts) *Container { // engine-dev
 
 // EngineDevGraphQLSchemaOpts contains options for EngineDev.GraphQLSchema
 type EngineDevGraphQLSchemaOpts struct {
-	Version string // engine-dev (../../main.go:828:2)
+	Version string // engine-dev (../../main.go:830:2)
 }
 
 // Introspect the engine API schema, and return it as a graphql schema
-func (r *EngineDev) GraphQLSchema(opts ...EngineDevGraphQLSchemaOpts) *File { // engine-dev (../../main.go:825:1)
+func (r *EngineDev) GraphQLSchema(opts ...EngineDevGraphQLSchemaOpts) *File { // engine-dev (../../main.go:827:1)
 	q := r.query.Select("graphqlSchema")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `version` optional argument
@@ -227,15 +227,15 @@ type EngineDevInstallClientOpts struct {
 	//
 	// The client container to configure
 	//
-	Client *Container // engine-dev (../../main.go:752:2)
+	Client *Container // engine-dev (../../main.go:754:2)
 	//
 	// The engine service to bind
 	//
-	Service *Service // engine-dev (../../main.go:755:2)
+	Service *Service // engine-dev (../../main.go:757:2)
 }
 
 // Configure the given client container so that it can connect to the given engine service
-func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:748:1)
+func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:750:1)
 	q := r.query.Select("installClient")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `client` optional argument
@@ -255,7 +255,7 @@ func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container
 // This file is used to generate clients. It is the engine's answer to
 // an introspection query from a client of its own version, computed
 // in-process by the introspect tool, so no engine is built or started.
-func (r *EngineDev) IntrospectionJSON() *File { // engine-dev (../../main.go:810:1)
+func (r *EngineDev) IntrospectionJSON() *File { // engine-dev (../../main.go:812:1)
 	q := r.query.Select("introspectionJson")
 
 	return new(File).WithGraphQLQuery(q)
@@ -319,17 +319,17 @@ type EngineDevPublishOpts struct {
 	//
 	//
 	// Default: "ghcr.io/dagger/engine"
-	Image string // engine-dev (../../main.go:963:2)
+	Image string // engine-dev (../../main.go:965:2)
 
-	DryRun bool // engine-dev (../../main.go:968:2)
+	DryRun bool // engine-dev (../../main.go:970:2)
 
-	RegistryUsername string // engine-dev (../../main.go:971:2)
+	RegistryUsername string // engine-dev (../../main.go:973:2)
 
-	RegistryPassword *Secret // engine-dev (../../main.go:973:2)
+	RegistryPassword *Secret // engine-dev (../../main.go:975:2)
 }
 
 // Publish all engine images to a registry
-func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:958:1)
+func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:960:1)
 	if r.publish != nil {
 		return nil
 	}
@@ -361,7 +361,7 @@ func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDev
 // being pushed, with only the engine and the CLI carrying the commit; the
 // entries can be made again after a prune; and the build steps that have
 // built to different bytes before build to the same bytes twice.
-func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:907:1)
+func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:909:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
@@ -383,15 +383,15 @@ func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev
 
 // EngineDevServiceOpts contains options for EngineDev.Service
 type EngineDevServiceOpts struct {
-	GPUSupport bool // engine-dev (../../main.go:701:2)
+	GPUSupport bool // engine-dev (../../main.go:703:2)
 
-	SharedCache bool // engine-dev (../../main.go:703:2)
+	SharedCache bool // engine-dev (../../main.go:705:2)
 
-	Metrics bool // engine-dev (../../main.go:705:2)
+	Metrics bool // engine-dev (../../main.go:707:2)
 }
 
 // Create a test engine service
-func (r *EngineDev) Service(name string, opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:697:1)
+func (r *EngineDev) Service(name string, opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:699:1)
 	q := r.query.Select("service")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `gpuSupport` optional argument
