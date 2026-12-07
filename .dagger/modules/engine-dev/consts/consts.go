@@ -18,7 +18,6 @@ const (
 
 	AlpineVersion = distconsts.AlpineVersion
 	AlpineImage   = distconsts.AlpineImage
-	UbuntuVersion = "22.04"
 
 	CniVersion    = "v1.9.0"
 	CniChecksum   = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"

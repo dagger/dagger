@@ -104,9 +104,9 @@ func (dev *EngineDev) vcs(ctx context.Context) (commit string, dirty bool) {
 
 // builder builds the engine's source for version, stamped with the
 // workspace's git commit.
-func (dev *EngineDev) builder(ctx context.Context, version string) (*build.Builder, error) {
+func (dev *EngineDev) builder(ctx context.Context, version string) *build.Builder {
 	commit, dirty := dev.vcs(ctx)
-	return build.NewBuilder(ctx, dev.Source, version, commit, dirty)
+	return build.NewBuilder(dev.Source, version, commit, dirty)
 }
 
 // Creates a complete end-to-end build environment with CLI and engine for interactive testing
@@ -114,11 +114,9 @@ type EngineDev struct {
 	Source *dagger.Directory
 
 	EngineConfig []string // +private
-	LogLevel     string   // +private
 	SubnetNumber int      // +private
 	EBPFProgs    []string // +private
 
-	Race               bool // +private
 	ImageEntries       bool // +private
 	ClientDockerConfig *dagger.Secret
 
@@ -144,16 +142,6 @@ func (dev *EngineDev) WithEngineConfig(key, value string) *EngineDev {
 	return dev
 }
 
-func (dev *EngineDev) WithRace() *EngineDev {
-	dev.Race = true
-	return dev
-}
-
-func (dev *EngineDev) WithLogLevel(level string) *EngineDev {
-	dev.LogLevel = level
-	return dev
-}
-
 // Build the engine with the Go builds its image's entries ship, as a release
 // does. An engine of the image's own build makes them (imageEntries). An
 // engine built without ships only the built-in SDKs' files in its entries.
@@ -173,11 +161,7 @@ func (dev *EngineDev) Container(
 	// +optional
 	version string,
 ) (*dagger.Container, error) {
-	builder, err := dev.builder(ctx, version)
-	if err != nil {
-		return nil, err
-	}
-	builder = builder.WithRace(dev.Race)
+	builder := dev.builder(ctx, version)
 	if platform != "" {
 		builder = builder.WithPlatform(platform)
 	}
@@ -197,11 +181,7 @@ func (dev *EngineDev) Container(
 	// The entries are made by an engine of this build that runs here, for
 	// the image's platform: an engine runs its own platform's binaries, and
 	// every build the entries hold compiles for any platform.
-	native, err := dev.builder(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-	native = native.WithRace(dev.Race)
+	native := dev.builder(ctx, "")
 	// The image's engine and its CLI build while the entries are made, and
 	// nothing in them waits for the entries.
 	var engineBuilt errgroup.Group
@@ -255,7 +235,7 @@ func (dev *EngineDev) engine(ctx context.Context, builder *build.Builder, platfo
 // engineBase is the engine container builder builds, with its configuration,
 // without the binaries a commit of the source changes (withEngine).
 func (dev *EngineDev) engineBase(ctx context.Context, builder *build.Builder) (*dagger.Container, error) {
-	cfg, err := generateConfig(dev.LogLevel)
+	cfg, err := generateConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -582,11 +562,7 @@ func entriesExported(ctx context.Context, ran *dagger.Container, exporter []stri
 // that holds one image pulls only what the next one changed. ReleaseDryRun
 // checks it.
 func (dev *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error {
-	builder, err := dev.builder(ctx, "")
-	if err != nil {
-		return err
-	}
-	builder = builder.WithRace(dev.Race)
+	builder := dev.builder(ctx, "")
 	engine, err := dev.engine(ctx, builder, "", "")
 	if err != nil {
 		return err
@@ -621,17 +597,15 @@ echo "the two makings ship the same $(wc -l < /blobs) blobs"
 }
 
 // The build steps that have built to different bytes before build to the
-// same bytes when they run twice: QEMU's emulators, crun and the Go and
-// Python SDKs' files. Two engines that each build the image then hold the
-// same image, and the cache can serve what one built on it to the other.
+// same bytes when they run twice: QEMU's emulators and the Go and Python
+// SDKs' files. Two engines that each build the image then hold the same
+// image, and the cache can serve what one built on it to the other.
 // ReleaseDryRun checks it.
 func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
-	builder, err := dev.builder(ctx, "")
-	if err != nil {
-		return err
-	}
+	builder := dev.builder(ctx, "")
 	var runs [2]map[string]*dagger.Directory
 	for i := range runs {
+		var err error
 		runs[i], err = builder.WithRerun(strconv.Itoa(i + 1)).RerunOutputs(ctx)
 		if err != nil {
 			return err
@@ -876,12 +850,9 @@ func (dev *EngineDev) introspectContainer(ctx context.Context) (*dagger.Containe
 		// Built without the source's commit: the schema doesn't read it, and
 		// a stamp would rebuild the tool, and rerun everything generated
 		// from its schema, on every commit.
-		builder, err := build.NewBuilder(egctx, dev.Source, "", "", false)
-		if err != nil {
-			return err
-		}
+		builder := build.NewBuilder(dev.Source, "", "", false)
 		introspect = builder.IntrospectBinary()
-		_, err = introspect.Sync(egctx)
+		_, err := introspect.Sync(egctx)
 		return err
 	})
 	eg.Go(func() error {
@@ -894,25 +865,13 @@ func (dev *EngineDev) introspectContainer(ctx context.Context) (*dagger.Containe
 	return base.WithFile("/usr/local/bin/introspect", introspect), nil
 }
 
-// Build the `introspect` tool which introspects the engine API
-func (dev *EngineDev) IntrospectionTool(ctx context.Context) (*dagger.File, error) {
-	builder, err := dev.builder(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-	return builder.IntrospectBinary(), nil
-}
-
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
-func (dev *EngineDev) ExportDriver(ctx context.Context) (*dagger.File, error) {
+func (dev *EngineDev) ExportDriver() *dagger.File {
 	// Unstamped: the driver doesn't read the commit.
-	builder, err := build.NewBuilder(ctx, dev.Source, "", "", false)
-	if err != nil {
-		return nil, err
-	}
-	return builder.ExportDriver(), nil
+	builder := build.NewBuilder(dev.Source, "", "", false)
+	return builder.ExportDriver()
 }
 
 var targets = []struct {

@@ -29,10 +29,7 @@ import (
 // List all core engine tests
 func (dev *EngineDev) Tests(ctx context.Context) (string, error) {
 	// Unstamped: listing tests builds nothing.
-	builder, err := build.NewBuilder(ctx, dev.Source, "", "", false)
-	if err != nil {
-		return "", err
-	}
+	builder := build.NewBuilder(dev.Source, "", "", false)
 	tests, err := builder.Tests(ctx)
 	if err != nil {
 		return "", err
@@ -152,10 +149,7 @@ func (dev *EngineDev) TestModule(
 	testVerbose bool,
 ) error {
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder, err := build.NewBuilder(ctx, dev.Source, "", "", false)
-	if err != nil {
-		return err
-	}
+	builder := build.NewBuilder(dev.Source, "", "", false)
 	otelgotest, err := builder.Otelgotest(ctx)
 	if err != nil {
 		return err
@@ -378,7 +372,6 @@ type testOpts struct {
 	update        bool
 	envs          *dagger.Secret
 	testVerbose   bool
-	bench         bool
 	dumpAfter     []time.Duration
 	// Don't fail the exec when the tests fail, so the caller can inspect
 	// the exit code and still use the container afterwards
@@ -411,10 +404,7 @@ func (dev *EngineDev) test(
 		source, moduleDir = dev.Source, testSourcePath
 		commit, dirty = dev.vcs(ctx)
 	}
-	builder, err := build.NewBuilder(ctx, source, "", commit, dirty)
-	if err != nil {
-		return nil, err
-	}
+	builder := build.NewBuilder(source, "", commit, dirty)
 	tests, err := builder.Tests(ctx)
 	if err != nil {
 		return nil, err
@@ -452,19 +442,10 @@ func (dev *EngineDev) test(
 	}
 	flags = append(flags, fmt.Sprintf("-test.timeout=%s", opts.timeout))
 
-	// when bench is true, disable normal tests and select benchmarks based on runTestRegex instead
-	if opts.bench {
-		if opts.runTestRegex == "" {
-			opts.runTestRegex = "."
-		}
-		flags = append(flags, "-test.bench="+opts.runTestRegex, "-test.run=^$")
-		flags = append(flags, fmt.Sprintf("-test.benchtime=%dx", opts.count))
-	} else {
-		// Disable test caching, since these are integration tests
-		flags = append(flags, fmt.Sprintf("-test.count=%d", opts.count))
-		if opts.runTestRegex != "" {
-			flags = append(flags, "-test.run="+opts.runTestRegex)
-		}
+	// Disable test caching, since these are integration tests
+	flags = append(flags, fmt.Sprintf("-test.count=%d", opts.count))
+	if opts.runTestRegex != "" {
+		flags = append(flags, "-test.run="+opts.runTestRegex)
 	}
 
 	if opts.skipTestRegex != "" {
@@ -809,10 +790,7 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 	}
 
 	// Unstamped: otelgotest is built from otel-go's source.
-	builder, err := build.NewBuilder(ctx, dev.Source, "", "", false)
-	if err != nil {
-		return nil, err
-	}
+	builder := build.NewBuilder(dev.Source, "", "", false)
 	otelgotest, err := builder.Otelgotest(ctx)
 	if err != nil {
 		return nil, err

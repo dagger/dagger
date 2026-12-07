@@ -48,20 +48,16 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 	var concrete struct {
 		Source             *dagger.Directory
 		EngineConfig       []string
-		LogLevel           string
 		SubnetNumber       int
 		EBPFProgs          []string
-		Race               bool
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
 		Ws                 *dagger.Workspace
 	}
 	concrete.Source = r.Source
 	concrete.EngineConfig = r.EngineConfig
-	concrete.LogLevel = r.LogLevel
 	concrete.SubnetNumber = r.SubnetNumber
 	concrete.EBPFProgs = r.EBPFProgs
-	concrete.Race = r.Race
 	concrete.ImageEntries = r.ImageEntries
 	concrete.ClientDockerConfig = r.ClientDockerConfig
 	concrete.Ws = r.Ws
@@ -72,10 +68,8 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
 		Source             *dagger.Directory
 		EngineConfig       []string
-		LogLevel           string
 		SubnetNumber       int
 		EBPFProgs          []string
-		Race               bool
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
 		Ws                 *dagger.Workspace
@@ -86,10 +80,8 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	}
 	r.Source = concrete.Source
 	r.EngineConfig = concrete.EngineConfig
-	r.LogLevel = concrete.LogLevel
 	r.SubnetNumber = concrete.SubnetNumber
 	r.EBPFProgs = concrete.EBPFProgs
-	r.Race = concrete.Race
 	r.ImageEntries = concrete.ImageEntries
 	r.ClientDockerConfig = concrete.ClientDockerConfig
 	r.Ws = concrete.Ws
@@ -208,7 +200,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*EngineDev).ExportDriver(&parent, ctx)
+			return (*EngineDev).ExportDriver(&parent), nil
 		case "GoEnv":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -286,13 +278,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return (*EngineDev).IntrospectionJSON(&parent, ctx)
-		case "IntrospectionTool":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).IntrospectionTool(&parent, ctx)
 		case "LoadToDocker":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -804,27 +789,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return (*EngineDev).WithImageEntries(&parent), nil
-		case "WithLogLevel":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var level string
-			if inputArgs["level"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["level"]), &level)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg level", err))
-				}
-			}
-			return (*EngineDev).WithLogLevel(&parent, level), nil
-		case "WithRace":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).WithRace(&parent), nil
 		case "":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)

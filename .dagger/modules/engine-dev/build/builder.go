@@ -41,8 +41,6 @@ type Builder struct {
 
 	gpuSupport bool
 
-	race bool
-
 	// rerun, when set, is in the environment of the build steps that have
 	// built to different bytes before, so that builders with different
 	// values run those steps apart in one engine (RerunOutputs).
@@ -50,12 +48,11 @@ type Builder struct {
 }
 
 func NewBuilder(
-	ctx context.Context,
 	source *dagger.Directory,
 	version string,
 	vcsCommit string,
 	vcsDirty bool,
-) (*Builder, error) {
+) *Builder {
 	return &Builder{
 		source:       source,
 		vcsCommit:    vcsCommit,
@@ -63,13 +60,7 @@ func NewBuilder(
 		platform:     dagger.Platform(platforms.DefaultString()),
 		platformSpec: platforms.Normalize(platforms.DefaultSpec()),
 		version:      version,
-	}, nil
-}
-
-func (build *Builder) WithRace(race bool) *Builder {
-	b := *build
-	b.race = race
-	return &b
+	}
 }
 
 // WithRerun is a builder whose build steps that have built to different
@@ -250,7 +241,7 @@ func (build *Builder) WithEngineBinaries(ctx context.Context, ctr *dagger.Contai
 	initSession := build.binDir(ctx, eg, []binAndPath{
 		{path: consts.DaggerInitSessionPath, file: build.binary("./cmd/init-session")},
 	})
-	engine := build.engineBinary(build.race)
+	engine := build.engineBinary()
 	eg.Go(func() error {
 		return build.verifyPlatform(ctx, engine)
 	})
@@ -303,8 +294,8 @@ func (build *Builder) IntrospectBinary() *dagger.File {
 // engineBinary is the engine. It reports its commit (engine.FullVersion), so
 // it is stamped with it: with the CLI (cli-dev), the only binary of the image
 // that is.
-func (build *Builder) engineBinary(race bool) *dagger.File {
-	return build.buildBinary("./cmd/engine", race, build.VCSValues())
+func (build *Builder) engineBinary() *dagger.File {
+	return build.buildBinary("./cmd/engine", build.VCSValues())
 }
 
 func (build *Builder) dnsnameBinary() *dagger.File {
@@ -321,12 +312,12 @@ func (build *Builder) dialstdioBinary() *dagger.File {
 // it, though nothing else of it changed. Only the engine reports its commit
 // (engineBinary).
 func (build *Builder) binary(pkg string) *dagger.File {
-	return build.buildBinary(pkg, false, nil)
+	return build.buildBinary(pkg, nil)
 }
 
 // buildBinary is pkg, a main package of the source, built for the builder's
 // platform with vcs, the -X definitions of VCS info (VCSValues), stamped in.
-func (build *Builder) buildBinary(pkg string, race bool, vcs []string) *dagger.File {
+func (build *Builder) buildBinary(pkg string, vcs []string) *dagger.File {
 	opts := golang.GoOpts{
 		Version: consts.GolangVersion,
 		BuildFlags: []string{
@@ -339,9 +330,6 @@ func (build *Builder) buildBinary(pkg string, race bool, vcs []string) *dagger.F
 			"-tags=dfexcludepatterns,dfparents",
 			ldflags([]string{"-s", "-w"}, vcs),
 		},
-	}
-	if race {
-		opts = build.withRace(opts)
 	}
 	return goBinary(build.source, pkg, build.platformSpec, opts)
 }

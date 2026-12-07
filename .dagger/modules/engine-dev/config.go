@@ -105,11 +105,8 @@ const engineConfigTmpl = `
 
 func generateEntrypoint() (*dagger.File, error) {
 	type entrypointTmplParams struct {
-		Bridge            string
-		EngineBin         string
-		EngineConfig      string
-		EntrypointArgs    map[string]string
-		EntrypointArgKeys []string
+		EngineBin    string
+		EngineConfig string
 	}
 	tmpl := template.Must(template.New("entrypoint").Parse(engineEntrypointTmpl))
 	buf := new(bytes.Buffer)
@@ -129,14 +126,12 @@ func generateEntrypoint() (*dagger.File, error) {
 	return entrypoint, nil
 }
 
-func generateConfig(logLevel string) (*dagger.File, error) {
+func generateConfig() (*dagger.File, error) {
 	cfg := struct {
-		LogLevel   string `json:"logLevel,omitempty"`
 		Registries map[string]struct {
 			Mirrors []string `json:"mirrors"`
 		} `json:"registries"`
 	}{
-		LogLevel: logLevel,
 		Registries: map[string]struct {
 			Mirrors []string `json:"mirrors"`
 		}{
@@ -171,7 +166,6 @@ func generateEngineTOML(kvs []string) (*dagger.File, error) {
 	sort.Strings(keys)
 
 	type configTmplParams struct {
-		Trace         bool
 		ConfigEntries map[string]string
 		ConfigKeys    []string
 	}
