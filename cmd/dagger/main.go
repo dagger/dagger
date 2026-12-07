@@ -34,7 +34,9 @@ func main() {
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "internal-mac-provider" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+		// A lost SSH connection can close stdout before stdin. Release the VMs
+		// even if the next provider response hits a broken pipe.
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGPIPE)
 		defer stop()
 		if err := mac.ServeVMHost(ctx, client.GetHostStableID(slog.Default()), os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
