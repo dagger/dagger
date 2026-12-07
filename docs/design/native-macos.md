@@ -324,7 +324,7 @@ Hardware-dependent tests and commands that observe mutable external state need a
 
 Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, VM startup, worker setup, data transfer and execution separately.
 
-To group commands by VM, find the `Acquire shared Mac VM` span under each `MacContainer.withExec` call and read its `dagger.mac.vm` attribute. The managed provider records this name on shared VM allocations. A command served from the Dagger cache has no allocation span.
+To group commands by VM, read `dagger.mac.vm` on the `Start Mac worker` span. For a managed VM this is the VM name, including when another command already started it. A command served from the Dagger cache has no allocation span.
 
 Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private VM.
 

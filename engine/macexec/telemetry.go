@@ -107,7 +107,7 @@ func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md
 		telemetry.Passthrough(), trace.WithTimestamp(interval.From),
 		trace.WithAttributes(attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExec.String())),
 	)
-	_, commandSpan := startMacSpan(ctx, "Mac command execution", trace.WithTimestamp(interval.From),
+	_, commandSpan := startMacSpan(ctx, "Run Mac command", telemetry.Reveal(), trace.WithTimestamp(interval.From),
 		trace.WithAttributes(
 			attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExecPhase.String()),
 			attribute.String(telemetryattrs.WcprofWorkTypeAttr, wcprof.WorkTypeUser.String()),

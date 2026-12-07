@@ -104,7 +104,9 @@ func TestCuaDaemonTransport(t *testing.T) {
 	require.NotNil(t, client)
 	defer client.conn.Close()
 	require.Equal(t, 42, client.pid)
+	ctx, bootSpan := startSpan(ctx, "Boot Mac VM")
 	created, err := client.CreateSandbox(ctx, "test", image, nil, 4, 8192)
+	endSpan(bootSpan, &err)
 	require.NoError(t, err)
 	require.Equal(t, "local:test", created.ID)
 	require.Equal(t, image, created.Image)
@@ -112,7 +114,7 @@ func TestCuaDaemonTransport(t *testing.T) {
 	ended := spans.Ended()
 	require.Len(t, ended, 2)
 	require.Equal(t, "Check Mac VM runtime", ended[0].Name())
-	require.Equal(t, "Create Mac VM", ended[1].Name())
+	require.Equal(t, "Boot Mac VM", ended[1].Name())
 	for _, span := range ended {
 		require.NotContains(t, strings.ToLower(span.Name()), "cua")
 		require.NotContains(t, strings.ToLower(span.Status().Description), "cua")

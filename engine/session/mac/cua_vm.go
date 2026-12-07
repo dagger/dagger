@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	dagtel "github.com/dagger/otel-go"
 	"github.com/docker/go-units"
 	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/attribute"
@@ -135,10 +136,7 @@ func (c *cuaMachines) acquireWhenAvailable(ctx context.Context, acquire func(con
 }
 
 func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, dedicated bool) (_ *guest, rerr error) {
-	ctx, span := startSpan(ctx, "Boot Mac VM")
-	defer endSpan(span, &rerr)
 	defer sanitizeMacVMError(&rerr)
-	span.SetAttributes(attribute.String("dagger.mac.image", path.Base(m.Image)))
 	host, dir, err := c.init()
 	if err != nil {
 		return nil, err
@@ -170,40 +168,9 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 			rerr = errors.Join(rerr, a.dispose(ctx))
 		}
 	}()
-	// The daemon caches one pulled Lume base per digest. Serialize the first
-	// clone across CLI processes as well as within this provider.
-	digest := sha256.Sum256([]byte(m.Image))
-	base := flock.New(filepath.Join(dir, fmt.Sprintf("base-%x.lock", digest)))
-	if err := lockSnapshot(ctx, base, false); err != nil {
-		return nil, errors.Join(err, base.Close())
-	}
-	a.createInProgress = true
-	started := time.Now()
-	terminalProvisioningStage(ctx, "Starting the Mac VM. The first start can download a large macOS image.")
-	_, err = api.CreateSandbox(ctx, a.name, m.Image, nil, m.CPUs, m.MemoryMiB)
-	if err != nil {
-		return nil, errors.Join(c.bootFailure(dir, a.name, started, err), a.dispose(ctx), base.Close())
-	}
-	a.createInProgress = false
-	c.trackRunning(a.name)
-	if err := base.Close(); err != nil {
+	if err := g.bootCua(ctx, host, dir); err != nil {
 		return nil, err
 	}
-	if err := verifyCuaDigest(dir, a.name, m.Image); err != nil {
-		return nil, err
-	}
-	terminalProvisioningStage(ctx, "Connecting to the Mac VM")
-	if err := g.prepareCuaGuest(ctx, host); err != nil {
-		return nil, err
-	}
-	if err := g.connectCuaSSH(dir, name); err != nil {
-		return nil, err
-	}
-	a.proxy = g.cuaSSH
-	if err := g.verify(ctx); err != nil {
-		return nil, err
-	}
-	span.SetAttributes(attribute.String("dagger.mac.verified_os_build", m.MacOSBuild))
 	if err := g.installCuaWorker(ctx, host); err != nil {
 		return nil, err
 	}
@@ -218,6 +185,48 @@ func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, ded
 		}
 	}
 	return g, nil
+}
+
+func (g *guest) bootCua(ctx context.Context, host *cuaBootstrap, dir string) (rerr error) {
+	ctx, span := startSpan(ctx, "Boot Mac VM", dagtel.Reveal())
+	defer endSpan(span, &rerr)
+	m, a := g.config, g.cuaAllocation
+	span.SetAttributes(attribute.String("dagger.mac.image", path.Base(m.Image)))
+	// The daemon caches one pulled Lume base per digest. Serialize the first
+	// clone across CLI processes as well as within this provider.
+	digest := sha256.Sum256([]byte(m.Image))
+	base := flock.New(filepath.Join(dir, fmt.Sprintf("base-%x.lock", digest)))
+	if err := lockSnapshot(ctx, base, false); err != nil {
+		return errors.Join(err, base.Close())
+	}
+	a.createInProgress = true
+	started := time.Now()
+	terminalProvisioningStage(ctx, "Starting the Mac VM. The first start can download a large macOS image.")
+	_, err := a.api.CreateSandbox(ctx, a.name, m.Image, nil, m.CPUs, m.MemoryMiB)
+	if err != nil {
+		return errors.Join(a.fleet.bootFailure(dir, a.name, started, err), a.dispose(ctx), base.Close())
+	}
+	a.createInProgress = false
+	a.fleet.trackRunning(a.name)
+	if err := base.Close(); err != nil {
+		return err
+	}
+	if err := verifyCuaDigest(dir, a.name, m.Image); err != nil {
+		return err
+	}
+	terminalProvisioningStage(ctx, "Connecting to the Mac VM")
+	if err := g.prepareCuaGuest(ctx, host); err != nil {
+		return err
+	}
+	if err := g.connectCuaSSH(dir, a.name); err != nil {
+		return err
+	}
+	a.proxy = g.cuaSSH
+	if err := g.verify(ctx); err != nil {
+		return err
+	}
+	span.SetAttributes(attribute.String("dagger.mac.verified_os_build", m.MacOSBuild))
+	return nil
 }
 
 func (a *cuaAllocation) claim(ctx context.Context, dir string) error {

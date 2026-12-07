@@ -631,7 +631,7 @@ func (p *Provider) allocate(ctx context.Context, environment, state string, repl
 }
 
 func (p *Provider) allocateMachine(ctx context.Context, environment, state string, replay []*Command, exclusive, private bool) (_ *guest, rerr error) {
-	ctx, span := startSpan(ctx, "Acquire Mac")
+	ctx, span := startSpan(ctx, "Acquire Mac", dagtel.Passthrough())
 	defer endSpan(span, &rerr)
 	m, parent, err := p.lookup(environment, state)
 	if err != nil {
@@ -723,7 +723,7 @@ func waitForRelease[T any](ctx context.Context, recv func() (T, error)) error {
 }
 
 func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
-	ctx, span := p.startRPC(stream.Context(), "Mac worker lease")
+	ctx, span := p.startRPC(stream.Context(), "Mac worker lease", dagtel.Passthrough())
 	defer endSpan(span, &rerr)
 	ctx, done, err := p.begin(ctx)
 	if err != nil {
@@ -1207,6 +1207,13 @@ func validateSecrets(secrets map[string]string) error {
 func (g *guest) start(ctx context.Context, state string, secrets map[string]string) (rerr error) {
 	ctx, span := startSpan(ctx, "Start Mac worker")
 	defer endSpan(span, &rerr)
+	vm := g.vm
+	if g.parent != nil {
+		vm = g.parent.vm
+	}
+	if vm != "" {
+		span.SetAttributes(attribute.String("dagger.mac.vm", vm))
+	}
 	// Secrets travel over SSH stdin, outside the REAPI command and CAS.
 	var script strings.Builder
 	script.WriteString("set -eu\numask 077\n")
