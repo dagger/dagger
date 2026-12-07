@@ -78,7 +78,18 @@ Capture schema metadata with this query. Save the response as `schema.json`:
         collectionType
         itemType
       }
-      __listing(schema: true, typeAssertion: true)
+      types { name }
+      pathDefinitions(typeAssertion: true) { moduleName uri description dimensions }
+      modules {
+        name
+        objects {
+          asObject {
+            name
+            fields { name typeDef { asObject { name } } }
+            functions { name returnType { asObject { name } } }
+          }
+        }
+      }
     }
   }
 }
@@ -90,24 +101,21 @@ Capture observed items in a separate response, saved as `listing.json`:
 {
   currentWorkspace {
     artifacts {
-      __listing(typeAssertion: true)
+      items {
+        uri(typeAssertion: true)
+        moduleName
+        path
+        description
+        dimensionKeys(all: true) { dimension key }
+      }
     }
   }
 }
 ```
 
-Schema listing rows include `projection`: the engine's exact field metadata.
-The converter uses its module, type, local path, and collection boundaries.
-Collection identifiers are exact schema type names. Collection names remain
-human-readable aliases. The converter uses raw `dimensionKeys` from observed
-rows. It does not reconstruct collection routes or keys from those aliases.
-The source `path` supplies the CLI path. A path-form URI is the fallback.
-
-The converter also accepts older captures with `pathDefinitions` and `modules`
-containing each object's field names and return types. For those captures, it
-resolves `LocalPath` from exact schema field names and checks each collection
-route. Missing or ambiguous names cause an error. Modern collection type IDs
-require schema projection metadata. Missing projection metadata causes an error.
+The converter follows the module fields and collection boundaries in the schema
+capture. The item capture supplies the observed keys and descriptions. Saved
+captures from engines with the old bulk listing field are also accepted.
 
 `--types Check Generator Container GolangPackage` retains items of those types
 and keeps all schema fields, including empty collections.

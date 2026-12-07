@@ -3,9 +3,7 @@ package daggercmd
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
-	"strings"
 
 	"dagger.io/dagger/core"
 
@@ -15,48 +13,6 @@ import (
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
 )
-
-func listedArtifactKeys(items []listedArtifact) []dagaddress.Pair {
-	var keys []dagaddress.Pair
-	var seen map[dagaddress.Pair]struct{}
-	for _, item := range items {
-		for _, key := range item.DimensionKeys {
-			pair := dagaddress.Pair{Dimension: key.Dimension, Key: key.Key, HasKey: true}
-			if seen == nil {
-				if slices.Contains(keys, pair) {
-					continue
-				}
-				// Small rows scan their few keys. From 32 keys on, a map avoids
-				// comparing each new key against every key already collected.
-				if len(keys) >= 32 {
-					seen = make(map[dagaddress.Pair]struct{}, 2*len(keys))
-					for _, previous := range keys {
-						seen[previous] = struct{}{}
-					}
-				}
-			} else if _, exists := seen[pair]; exists {
-				continue
-			}
-			if seen != nil {
-				seen[pair] = struct{}{}
-			}
-			keys = append(keys, pair)
-		}
-	}
-	return keys
-}
-
-func listedArtifactCoordinates(items []listedArtifact) []struct{ Dimension, Key string } {
-	var coordinates []struct{ Dimension, Key string }
-	for _, item := range items {
-		for _, key := range item.Coordinates {
-			if !slices.Contains(coordinates, key) {
-				coordinates = append(coordinates, key)
-			}
-		}
-	}
-	return coordinates
-}
 
 func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, cmd *cobra.Command) (rerr error) {
 	// Some callers (e.g. agent listings) do not use withArtifactEngine.
@@ -81,50 +37,19 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 			if dimension.CollectionType != collectionType {
 				continue
 			}
-			projected, err := readListedDimensionItems(ctx, dag, selection, dimension, absolute)
+			projected, err := readListedArtifacts(ctx, dag, selection, absolute, dimension, false)
 			if err != nil {
 				return err
 			}
 			items = append(items, projected...)
 		}
-	} else if all || filtered {
-		items, err = readListedArtifactsMetadata(ctx, dag, selection, absolute, true)
 	} else {
-		items, err = readListedArtifactPaths(ctx, dag, selection, absolute)
+		items, err = readListedArtifacts(ctx, dag, selection, absolute, nil, !all && !filtered)
 	}
 	if err != nil {
 		return err
 	}
-	// Group by the full path. A projected type key can repeat across paths
-	// with different dimensions, so it only prints the group.
-	groups := map[string][]listedArtifact{}
-	for _, item := range items {
-		addr, err := dagaddress.Parse(item.URI)
-		if err != nil {
-			return err
-		}
-		group := strings.Join(addr.Types, "+") + "\x00" + item.fullPath()
-		groups[group] = append(groups[group], item)
-	}
-	var output []listedArtifact
-	for _, group := range slices.Sorted(maps.Keys(groups)) {
-		for _, row := range artifactListRows(groups[group], all || filtered || cmd.Annotations[artifactListCollection] != "") {
-			item := row[0]
-			item.Coordinates = listedArtifactCoordinates(row)
-			item.DimensionKeys = nil
-			for _, key := range listedArtifactKeys(row) {
-				item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{key.Dimension, key.Key})
-			}
-			if len(row) > 1 {
-				uri, err := collapsedArtifactURI(item)
-				if err != nil {
-					return err
-				}
-				item.URI = uri
-			}
-			output = append(output, item)
-		}
-	}
+	output := groupListedArtifacts(items)
 	names, err := prepareArtifactOutput(ctx, dag, cmd, output)
 	if err != nil {
 		return err
@@ -136,25 +61,41 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	return reportArtifactList(ctx, cmd, output, names, collapsed)
 }
 
-func collapsedArtifactURI(item listedArtifact) (string, error) {
-	addr, err := dagaddress.Parse(item.URI)
-	if err != nil {
-		return "", err
-	}
-	addr.Query = slices.DeleteFunc(addr.Query, func(pair dagaddress.Pair) bool { return !pair.Absent && pair.Dimension != artifact.ModuleDimension })
-	for _, key := range item.DimensionKeys {
-		if strings.HasPrefix(key.Dimension, "type:") {
-			addr.Path = ""
-			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: key.Dimension, Key: "/" + key.Key, HasKey: true})
-			break
+// Group links come from Artifact.uri(dimensionKeys: false). A singleton always
+// keeps its item URI, even when the client requests a grouped listing.
+func groupListedArtifacts(items []listedArtifact) []listedArtifact {
+	groups := map[string][]listedArtifact{}
+	var rows []listedArtifact
+	for _, item := range items {
+		if item.GroupURI == "" {
+			rows = append(rows, item)
+			continue
 		}
+		groups[item.GroupURI] = append(groups[item.GroupURI], item)
 	}
-	for _, key := range item.DimensionKeys {
-		if !artifact.IsStaticDimension(key.Dimension) {
-			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: key.Dimension, Key: key.Key, HasKey: true})
+	for uri, group := range groups {
+		row := group[0]
+		if len(group) > 1 {
+			row.URI = uri
+			row.Presence = nil
+			row.DimensionKeys = nil
+			row.Coordinates = nil
+			for _, key := range group[0].DimensionKeys {
+				if artifact.IsStaticDimension(key.Dimension) {
+					row.DimensionKeys = append(row.DimensionKeys, key)
+				} else {
+					row.Presence = append(row.Presence, key.Dimension)
+				}
+			}
+			for _, key := range group[0].Coordinates {
+				if artifact.IsStaticDimension(key.Dimension) {
+					row.Coordinates = append(row.Coordinates, key)
+				}
+			}
 		}
+		rows = append(rows, row)
 	}
-	return addr.String(), nil
+	return rows
 }
 
 // Report only prepared rows. Listing spans do not perform engine queries or
@@ -173,54 +114,6 @@ func reportArtifactList(ctx context.Context, cmd *cobra.Command, output []listed
 		return err
 	}
 	return nil
-}
-
-func readListedArtifactPaths(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, absolute bool) ([]listedArtifact, error) {
-	items, supported, err := readArtifactSchemaListing(ctx, dag, selection, absolute)
-	if err != nil {
-		return nil, err
-	}
-	if supported {
-		return items, nil
-	}
-	id, err := selection.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Node struct {
-			PathDefinitions []struct {
-				URI, Description, ModuleName string
-				Dimensions                   []string
-			}
-		}
-	}
-	variables := map[string]any{"id": id, "absolute": absolute}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $absolute: Boolean!) {
-  node(id: $id) { ... on Artifacts { pathDefinitions(absolute: $absolute, typeAssertion: true) { uri description dimensions moduleName } } }
- }`, Variables: variables}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
-	}
-	items = nil
-	for _, path := range response.Node.PathDefinitions {
-		item := listedArtifact{URI: path.URI, Description: path.Description}
-		addr, err := dagaddress.Parse(path.URI)
-		if err != nil {
-			return nil, err
-		}
-		for _, dim := range path.Dimensions {
-			if dim == artifact.ModuleDimension {
-				item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{dim, path.ModuleName})
-			} else if strings.HasPrefix(dim, "type:") {
-				item.DimensionKeys = append(item.DimensionKeys, struct{ Dimension, Key string }{dim, addr.ArtifactPath(addr.Types...)})
-			} else {
-				item.Presence = append(item.Presence, dim)
-			}
-		}
-		items = append(items, item)
-	}
-	return items, nil
 }
 
 // Keep explicit input filters even if they include every current key.
@@ -243,33 +136,4 @@ func artifactListHasKeyFilters(cmd *cobra.Command, definitions artifact.Dimensio
 		}
 	}
 	return slices.ContainsFunc(keys, func(p dagaddress.Pair) bool { return p.HasKey && !artifact.IsStaticDimension(p.Dimension) }), nil
-}
-
-// Collapse only products that can be expressed with repeated dimension flags.
-func artifactListRows(group []listedArtifact, all bool) [][]listedArtifact {
-	if !all && len(group) > 1 && sameArtifactPresence(group) && artifactRowsFormProduct(group) {
-		return [][]listedArtifact{group}
-	}
-	rows := make([][]listedArtifact, 0, len(group))
-	for _, item := range group {
-		rows = append(rows, []listedArtifact{item})
-	}
-	return rows
-}
-
-func sameArtifactPresence(items []listedArtifact) bool {
-	first, err := dagaddress.Parse(items[0].URI)
-	if err != nil {
-		return false
-	}
-	absent := func(address *dagaddress.Address) []dagaddress.Pair {
-		return slices.DeleteFunc(slices.Clone(address.Query), func(pair dagaddress.Pair) bool { return !pair.Absent })
-	}
-	for _, item := range items[1:] {
-		address, err := dagaddress.Parse(item.URI)
-		if err != nil || items[0].ModuleName != item.ModuleName || !slices.Equal(items[0].Presence, item.Presence) || !slices.Equal(absent(first), absent(address)) {
-			return false
-		}
-	}
-	return true
 }

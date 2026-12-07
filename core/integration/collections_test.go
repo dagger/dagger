@@ -764,12 +764,12 @@ func (*Part) Verify() error { return nil }
 		out, err = base.With(daggerExec("check", "-la", "--collections-item=items.a", "--check=items/verify", "--generated=false")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, []string{"LINK", "dag+check://?collections-item=items.a&name=verify&!collections-part"}, strings.Fields(out))
-		// No collection flag: every sibling, including the empty one, matches.
+		// Only siblings with items produce rows.
 		out, err = base.With(daggerExec("check", "-l", "--check=verify", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Contains(t, out, "dag+check://items/verify\n")
 		require.Contains(t, out, "dag+check://other/verify\n")
-		require.Contains(t, out, "dag+check://empty/verify\n")
+		require.NotContains(t, out, "dag+check://empty/verify\n")
 		out, err = base.With(daggerExec("check", "-l", "--check=/items/verify", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "dag+check://items/verify\n", out)
@@ -797,7 +797,7 @@ func (*Part) Verify() error { return nil }
 	})
 }
 
-func (CollectionsSuite) TestCommandListSchemaPaths(ctx context.Context, t *testctx.T) {
+func (CollectionsSuite) TestCommandListItems(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	source := collectionGoSource + `
 func (*Collections) Deferred() *Items { panic("collection keys evaluated") }
@@ -819,34 +819,20 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	} {
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			path := "deferred/" + tc.field
-			// The hint goes to stderr; read the streams apart so it cannot split a row.
-			listed := base.With(daggerExec(tc.command, "-l", "--collections", path))
-			out, err := listed.Stdout(ctx)
-			require.NoError(t, err)
-			hint, err := listed.Stderr(ctx)
-			require.NoError(t, err)
-			require.Contains(t, out, "LINK")
-			require.Contains(t, out, "dag+")
-			require.Contains(t, out, "://"+path)
-			require.Equal(t, 1, strings.Count(hint, "# Use --all to expand collections and list each item."))
-			if tc.command == "check" {
-				require.Contains(t, out, "Verify this item.")
+			for _, flags := range [][]string{nil, {"--all"}} {
+				args := append([]string{tc.command, "-l", "--collections", path}, flags...)
+				_, err := base.With(daggerExec(args...)).Stdout(ctx)
+				requireErrOut(t, err, "collection keys evaluated")
 			}
-			_, err = base.With(daggerExec(tc.command, "-l", "--all", path)).Stdout(ctx)
-			requireErrOut(t, err, "collection keys evaluated")
 		})
 	}
-	t.Run("schema listing keeps collection constructors deferred", func(ctx context.Context, t *testctx.T) {
+	t.Run("list discovers collection keys", func(ctx context.Context, t *testctx.T) {
 		for _, args := range [][]string{
 			{"list", "deferred/verify"},
 			{"list", "--type=Check", "deferred/verify"},
 			{"list", "checks", "deferred/verify"},
 		} {
-			out, err := base.With(daggerExec(append(args, "-f=cli")...)).Stdout(ctx)
-			require.NoError(t, err)
-			require.Contains(t, out, "--collections-items")
-			require.Contains(t, out, "--name=verify")
-			_, err = base.With(daggerExec(append(args, "-a")...)).Stdout(ctx)
+			_, err := base.With(daggerExec(args...)).Stdout(ctx)
 			requireErrOut(t, err, "collection keys evaluated")
 		}
 	})
@@ -858,7 +844,7 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	t.Run("empty collection", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, []string{"DESCRIPTION", "LINK", "Verify", "this", "item.", "dag+check://empty/verify"}, strings.Fields(out))
+		require.Empty(t, out)
 		out, err = base.With(daggerExec("check", "-l", "--all", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Empty(t, out)
@@ -890,14 +876,14 @@ func (*Part) Verify() error { return nil }
 		_, err := base.With(daggerExec("check", "-l", "deferred/verify", "--collections-item=deferred.a")).Stdout(ctx)
 		requireErrOut(t, err, "collection keys evaluated")
 	})
-	t.Run("settings skip schema paths without reading keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("skipped collections stay deferred", func(ctx context.Context, t *testctx.T) {
 		out, err := base.WithNewFile("dagger.toml", `[modules.collections]
 source = "./collections"
 main = true
-check.skip = ["deferred/load"]
+check.skip = ["deferred/**"]
 `).With(daggerExec("check", "-l", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag+check://deferred/verify\n")
+		require.NotContains(t, out, "deferred")
 		require.NotContains(t, out, "dag+check://deferred/load\n")
 		require.Contains(t, out, "dag+check://items/load\n")
 	})

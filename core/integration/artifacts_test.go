@@ -217,12 +217,12 @@ func (ArtifactsSuite) TestAbsoluteURI(ctx context.Context, t *testctx.T) {
 		paths [][]string
 	}{
 		{[]string{"list", "-a", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
-		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag+check://verify"}, [][]string{{"verify"}}},
-		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag+generator://generate"}, [][]string{{"generate"}}},
-		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag+service://web"}, [][]string{{"web"}}},
-		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag+expertise://assistant"}, [][]string{{"assistant"}}},
-		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag+container://base"}, [][]string{{"base"}}},
-		{[]string{"list", "containers", "-f=link"}, []string{"dag+container://base", "dag+container://broken", "dag+container://consumer/base"}, [][]string{{"base"}, {"broken"}, {"consumer", "base"}}},
+		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag+check://?name=verify"}, [][]string{{"verify"}}},
+		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag+generator://"}, [][]string{{"generate"}}},
+		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag+service://"}, [][]string{{"web"}}},
+		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag+expertise://"}, [][]string{{"assistant"}}},
+		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
+		{[]string{"list", "containers", "-f=link"}, []string{"dag+container://?module=consumer", "dag+container://?module=provider&name=base", "dag+container://?name=broken"}, [][]string{{"consumer", "base"}, {"base"}, {"broken"}}},
 	} {
 		for _, flag := range []string{"--absolute", "--abs"} {
 			t.Run(strings.Join(tc.args, " ")+" "+flag, func(ctx context.Context, t *testctx.T) {
@@ -888,6 +888,14 @@ func (ArtifactsSuite) TestCoreSelection(ctx context.Context, t *testctx.T) {
 func (ArtifactsSuite) TestArtifactsCLI(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c).WithDirectory("/work/selected", artifactSource(c))
+	t.Run("list and expanded list use the item link", func(ctx context.Context, t *testctx.T) {
+		for _, flags := range [][]string{nil, {"-a"}} {
+			args := append([]string{"-W", "/work/selected", "list", "containers", "-f=link", "dag://provider/base"}, flags...)
+			out, err := base.With(workspaceSelectionDaggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "dag+container://?module=provider&name=base\n", out)
+		}
+	})
 	t.Run("list descriptions", func(ctx context.Context, t *testctx.T) {
 		source, err := base.File("/work/selected/provider/main.dang").Contents(ctx)
 		require.NoError(t, err)

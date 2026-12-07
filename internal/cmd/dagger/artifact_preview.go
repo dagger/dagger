@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 
@@ -62,7 +61,7 @@ func PreviewArtifacts(input io.Reader, output, diagnostics io.Writer, args []str
 	if err != nil {
 		return err
 	}
-	return capture.render(selection.cmd, diagnostics, rows, selection.expanded)
+	return capture.render(selection.cmd, diagnostics, rows)
 }
 
 func readArtifactPreview(input io.Reader) (*artifactPreviewCapture, error) {
@@ -224,9 +223,6 @@ func (capture *artifactPreviewCapture) selectRows(selection *artifactPreviewSele
 			}
 		}
 	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("no captured artifacts match the selection")
-	}
 	return rows, nil
 }
 
@@ -265,66 +261,37 @@ func (selection *artifactPreviewSelection) matchesEntry(entry artifactPreviewEnt
 func (capture *artifactPreviewCapture) projectEntry(i int, selection *artifactPreviewSelection) []listedArtifact {
 	e := capture.entries[i]
 	itemRows := []listedArtifact{}
-	if selection.expanded {
-		for j, observed := range e.Items {
-			row := listedArtifact{ModuleName: e.Module, Path: e.Path, Description: e.Description, CollectionItem: selection.collection != ""}
-			if observed.Description != "" {
-				row.Description = observed.Description
-			}
-			for _, key := range flattening.Coordinates(e.Module, e.Path, e.Type, capture.coordinates[i][j]) {
-				row.DimensionKeys = append(row.DimensionKeys, struct{ Dimension, Key string }{key.Dimension, key.Key})
-			}
-			row.URI = artifactPreviewLink(e, capture.coordinates[i][j], capture.addressesIndex, capture.linkNames, capture.addressPaths)
-			setArtifactPreviewCoordinates(&row, capture.coordinates[i][j])
-			itemRows = append(itemRows, row)
+	schemaURI := dagaddress.Address{Types: []string{cliName(e.Type)}, Path: strings.Join(e.Path, "/")}
+	if artifact.PathNeedsModule(capture.addressPaths, capture.addressPaths[i], true) {
+		schemaURI.Query = append(schemaURI.Query, artifactPreviewModuleSelector(e.Module))
+	}
+	for _, dimension := range artifact.PathPresenceDimensions(capture.addressPaths, capture.addressPaths[i], true) {
+		schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension})
+	}
+	for _, dimension := range artifact.PathAbsentDimensions(capture.addressPaths, capture.addressPaths[i], true) {
+		schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension, Absent: true})
+	}
+	for j, observed := range e.Items {
+		row := listedArtifact{ModuleName: e.Module, Path: e.Path, Description: e.Description, CollectionItem: selection.collection != ""}
+		if observed.Description != "" {
+			row.Description = observed.Description
 		}
-	} else {
-		schemaURI := dagaddress.Address{Types: []string{cliName(e.Type)}, Path: strings.Join(e.Path, "/")}
-		if artifact.PathNeedsModule(capture.addressPaths, capture.addressPaths[i], true) {
-			schemaURI.Query = append(schemaURI.Query, artifactPreviewModuleSelector(e.Module))
-		}
-		for _, dimension := range artifact.PathPresenceDimensions(capture.addressPaths, capture.addressPaths[i], true) {
-			schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension})
-		}
-		for _, dimension := range artifact.PathAbsentDimensions(capture.addressPaths, capture.addressPaths[i], true) {
-			schemaURI.Query = append(schemaURI.Query, dagaddress.Pair{Dimension: dimension, Absent: true})
-		}
-		row := listedArtifact{URI: schemaURI.String(), ModuleName: e.Module, Path: e.Path, Description: e.Description, CollectionItem: selection.collection != "", Presence: capture.addressPaths[i].Dimensions}
-		for _, key := range flattening.Coordinates(e.Module, e.Path, e.Type, nil) {
+		for _, key := range flattening.Coordinates(e.Module, e.Path, e.Type, capture.coordinates[i][j]) {
 			row.DimensionKeys = append(row.DimensionKeys, struct{ Dimension, Key string }{key.Dimension, key.Key})
 		}
-		setArtifactPreviewCoordinates(&row, flattening.CanonicalCoordinates(e.Module, e.LocalPath, nil))
+		row.URI = artifactPreviewLink(e, capture.coordinates[i][j], capture.addressesIndex, capture.linkNames, capture.addressPaths)
+		setArtifactPreviewCoordinates(&row, capture.coordinates[i][j])
+		if !selection.expanded {
+			row.GroupURI = schemaURI.String()
+		}
 		itemRows = append(itemRows, row)
 	}
+
 	return itemRows
 }
 
-func (capture *artifactPreviewCapture) render(cmd *cobra.Command, diagnostics io.Writer, rows []listedArtifact, expanded bool) error {
-	groups := map[string][]listedArtifact{}
-	for _, row := range rows {
-		scheme, _, _ := strings.Cut(row.URI, "://")
-		key := row.fullPath() + "\x00" + scheme
-		groups[key] = append(groups[key], row)
-	}
-	var rendered []listedArtifact
-	var err error
-	for _, key := range slices.Sorted(maps.Keys(groups)) {
-		for _, group := range artifactListRows(groups[key], expanded) {
-			row := group[0]
-			row.Coordinates = listedArtifactCoordinates(group)
-			row.DimensionKeys = nil
-			for _, key := range listedArtifactKeys(group) {
-				row.DimensionKeys = append(row.DimensionKeys, struct{ Dimension, Key string }{key.Dimension, key.Key})
-			}
-			if len(group) > 1 {
-				row.URI, err = collapsedArtifactURI(row)
-				if err != nil {
-					return err
-				}
-			}
-			rendered = append(rendered, row)
-		}
-	}
+func (capture *artifactPreviewCapture) render(cmd *cobra.Command, diagnostics io.Writer, rows []listedArtifact) error {
+	rendered := groupListedArtifacts(rows)
 	names, err := prepareArtifactOutputWithSchema(cmd, rendered, capture.definitions, capture.paths)
 	if err != nil {
 		return err

@@ -41,20 +41,12 @@ func TestAbsentCollectionDoesNotExpandListing(t *testing.T) {
 	require.False(t, expand)
 }
 
-func TestCollapsedArtifactURIKeepsAbsence(t *testing.T) {
-	item := listedArtifact{URI: "dag+check://?row=top&!Row"}
-	item.DimensionKeys = []struct{ Dimension, Key string }{
-		{"type:Check", "grid/rows/check"}, {"Rows", "top"},
-	}
-	uri, err := collapsedArtifactURI(item)
-	require.NoError(t, err)
-	require.Equal(t, "dag+check://?!Row&type:Check=/grid/rows/check&Rows=top", uri)
-}
-
-func TestCollapsedArtifactURIKeepsModuleGuard(t *testing.T) {
-	item := listedArtifact{URI: "dag+check://foo/check/unit?module=app"}
-	item.DimensionKeys = []struct{ Dimension, Key string }{{"type:Check", "foo/check/unit"}}
-	uri, err := collapsedArtifactURI(item)
-	require.NoError(t, err)
-	require.Contains(t, uri, "module=app")
+func TestGroupListedArtifacts(t *testing.T) {
+	group := "dag+check://rows/check?module=app&!Cell"
+	first := listedArtifact{URI: "dag+check://?row=top", GroupURI: group}
+	second := listedArtifact{URI: "dag+check://?row=bottom", GroupURI: group}
+	require.Equal(t, []listedArtifact{first}, groupListedArtifacts([]listedArtifact{first}))
+	rows := groupListedArtifacts([]listedArtifact{first, second})
+	require.Len(t, rows, 1)
+	require.Equal(t, group, rows[0].URI)
 }

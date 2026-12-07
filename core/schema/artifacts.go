@@ -11,7 +11,6 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
-	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
@@ -110,13 +109,6 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			return core.ArtifactItems{Array: items}, err
 		}), artifactsFromContent),
 		dagql.Func("items", s.items).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
-		keptFromContent(dagql.Func("__listing", func(ctx context.Context, parent *core.Artifacts, args artifactListingArgs) (core.JSON, error) {
-			return keptExpansion(ctx, func(ctx context.Context) (core.JSON, error) {
-				return s.listing(ctx, parent, args)
-			})
-		}).View(core.AllVersion).
-			Doc("Internal listing metadata, serialized without per-item GraphQL object materialization.").
-			Args(dagql.Arg("absolute").Doc("Prefix each address with the workspace's Git address and commit."), dagql.Arg("typeAssertion").Doc("Include the artifact type in each address scheme.")), artifactsFromContent),
 		dagql.Func("one", s.one).View(BeforeVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact; fail if there are zero or multiple matches. Several matches are listed, one address per line."),
 		dagql.NodeFunc("one", s.selectionOne).View(AfterVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
@@ -460,121 +452,6 @@ func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ str
 		catalog.PrepareAddressPlans()
 	}
 	return items, nil
-}
-
-type artifactListingArgs struct {
-	Schema        bool `default:"false"`
-	Absolute      bool `default:"false"`
-	TypeAssertion bool `default:"false"`
-}
-
-// listing uses the same collection discovery as items. Its result contains
-// metadata only: no leaf values, client state, or executable object handles.
-func (*artifactsSchema) listing(ctx context.Context, parent *core.Artifacts, args artifactListingArgs) (core.JSON, error) {
-	var expanded *core.Artifacts
-	var err error
-	if args.Schema {
-		expanded, err = parent.SchemaSelection()
-	} else {
-		expanded, err = expandArtifacts(ctx, parent)
-	}
-	if err != nil {
-		return nil, err
-	}
-	items := expanded.Entries
-	if !args.Schema {
-		items, err = prepareArtifactAddresses(ctx, items, args.TypeAssertion)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return marshalArtifactListing(ctx, items, args)
-}
-
-func marshalArtifactListing(ctx context.Context, items []*core.Artifact, args artifactListingArgs) (core.JSON, error) {
-	type row struct {
-		URI              string                       `json:"uri"`
-		Description      string                       `json:"description"`
-		ModuleName       string                       `json:"moduleName"`
-		LoadError        string                       `json:"loadError,omitempty"`
-		Path             []string                     `json:"path"`
-		DimensionKeys    []*core.ArtifactDimensionKey `json:"dimensionKeys"`
-		Name             string                       `json:"name"`
-		Coordinates      []*core.ArtifactDimensionKey `json:"coordinates,omitempty"`
-		Presence         []string                     `json:"presence,omitempty"`
-		Projection       *flattening.Field            `json:"projection,omitempty"`
-		CollectionRoutes map[string][]string          `json:"collectionRoutes,omitempty"`
-	}
-	canonical := core.Supports(ctx, artifactDimensionViewVersion)
-	rows := make([]row, len(items))
-	for i, item := range items {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		uri, err := item.URI(core.ArtifactURIOpts{Absolute: args.Absolute, TypeAssertion: args.TypeAssertion, DimensionKeys: !args.Schema, Canonical: canonical, Full: args.Schema && !canonical})
-		if err != nil {
-			return nil, err
-		}
-		if args.Schema {
-			address, err := dagaddress.Parse(uri)
-			if err != nil {
-				return nil, err
-			}
-			address.Path = strings.Join(item.Path, "/")
-			if canonical {
-				address.Query = slices.DeleteFunc(address.Query, func(pair dagaddress.Pair) bool {
-					return pair.HasKey && pair.Dimension != artifact.ModuleDimension
-				})
-			} else {
-				address.Query = nil
-			}
-			uri = address.String()
-		}
-		keys := item.DimensionKeys
-		if args.Schema {
-			keys = []*core.ArtifactDimensionKey{}
-			if item.ModuleName != "" {
-				keys = append(keys, &core.ArtifactDimensionKey{Dimension: "module", Key: item.ModuleName})
-			}
-			if item.TypeName != "" {
-				keys = append(keys, &core.ArtifactDimensionKey{Dimension: "type:" + item.TypeName, Key: strings.Join(item.Path, "/")})
-			}
-		}
-		rows[i] = row{URI: uri, Description: item.Description(), ModuleName: item.ModuleName, Path: item.Path, DimensionKeys: keys}
-		if item.LoadFailure != nil {
-			rows[i].LoadError = item.LoadFailure.Message
-		}
-		if canonical {
-			rows[i].Coordinates = item.CanonicalDimensionKeys()
-			rows[i].Name = item.StaticDimensionKey("name")
-		}
-		if args.Schema {
-			if canonical {
-				field := item.ProjectionField()
-				rows[i].Projection = &field
-				for node := item.Node; node != nil; node = node.Parent {
-					if node.CollectionDimension == nil || len(node.CollectionRoute) == 0 {
-						continue
-					}
-					if rows[i].CollectionRoutes == nil {
-						rows[i].CollectionRoutes = map[string][]string{}
-					}
-					rows[i].CollectionRoutes[node.CollectionDimension.CollectionType] = node.CollectionRoute
-				}
-			}
-			for _, d := range item.DimensionDefinitions() {
-				if !artifact.IsStaticDimension(d.Identifier) {
-					identifier := d.Identifier
-					if canonical && d.CollectionType != "" {
-						identifier = d.CollectionType
-					}
-					rows[i].Presence = append(rows[i].Presence, identifier)
-				}
-			}
-		}
-	}
-	data, err := json.Marshal(rows)
-	return core.JSON(data), err
 }
 
 func (*artifactsSchema) one(ctx context.Context, parent *core.Artifacts, _ struct{}) (*core.Artifact, error) {

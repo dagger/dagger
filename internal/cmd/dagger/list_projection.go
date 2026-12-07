@@ -24,38 +24,37 @@ type artifactListPath struct {
 }
 
 func readArtifactListPaths(ctx context.Context, dag *dagger.Client, selection *core.Artifacts) ([]artifactListPath, error) {
-	items, supported, err := readArtifactSchemaListing(ctx, dag, selection, false)
-	if err != nil {
-		return nil, err
-	}
-	if supported {
-		paths := make([]artifactListPath, len(items))
-		for i, item := range items {
-			path := artifactListPath{URI: item.URI, ModuleName: item.ModuleName, Name: item.Name, LoadError: item.LoadError}
-			for _, key := range item.DimensionKeys {
-				path.Dimensions = append(path.Dimensions, key.Dimension)
-			}
-			for _, key := range item.Coordinates {
-				path.Dimensions = append(path.Dimensions, key.Dimension)
-			}
-			path.Dimensions = append(path.Dimensions, item.Presence...)
-			slices.Sort(path.Dimensions)
-			path.Dimensions = slices.Compact(path.Dimensions)
-			paths[i] = path
-		}
-		return paths, nil
-	}
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var response struct {
-		Node struct{ PathDefinitions []artifactListPath }
+		Node struct {
+			PathDefinitions []artifactListPath
+			Types           []struct{ Name string }
+		}
 	}
 	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) { node(id: $id) { ... on Artifacts {
+  types { name }
   pathDefinitions(typeAssertion: true) { uri dimensions loadError moduleName }
 } } }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	return response.Node.PathDefinitions, err
+	if err != nil {
+		return nil, err
+	}
+	for i := range response.Node.PathDefinitions {
+		path := &response.Node.PathDefinitions[i]
+		addr, err := dagaddress.Parse(path.URI)
+		if err != nil {
+			return nil, err
+		}
+		for _, typ := range response.Node.Types {
+			id := "type:" + typ.Name
+			if slices.Contains(addr.Types, cliName(typ.Name)) && !slices.Contains(path.Dimensions, id) {
+				path.Dimensions = append(path.Dimensions, id)
+			}
+		}
+	}
+	return response.Node.PathDefinitions, nil
 }
 
 // Collection keys can select the item and its descendants. Omit the item's
@@ -260,48 +259,19 @@ func (selector canonicalArtifactCLISelector) needsPath(paths []artifactListPath,
 			continue
 		}
 		candidate := addresses[j].ArtifactPath(addresses[j].Types...)
-		if path.Name == "" || path.ModuleName != selector.module || candidateType != selector.typ || candidate != selector.fullPath {
+		if path.Name == "" && selector.name != "." {
+			fields := strings.Split(selector.name, ".")
+			for i, field := range fields {
+				fields[i] = cliName(field)
+			}
+			if !strings.HasSuffix("/"+candidate, "/"+strings.Join(fields, "/")) {
+				continue
+			}
+		}
+		if path.ModuleName != selector.module || candidateType != selector.typ || candidate != selector.fullPath {
 			return true
 		}
 		matched = true
 	}
 	return !matched
-}
-
-func artifactRowsFormProduct(items []listedArtifact) bool {
-	if len(items) == 0 {
-		return false
-	}
-	dimensions := map[string]map[string]bool{}
-	for _, key := range items[0].DimensionKeys {
-		dimensions[key.Dimension] = map[string]bool{}
-	}
-	rows := map[string]bool{}
-	for _, item := range items {
-		keys := map[string]string{}
-		for _, key := range item.DimensionKeys {
-			values, ok := dimensions[key.Dimension]
-			if !ok {
-				return false
-			}
-			if _, repeated := keys[key.Dimension]; repeated {
-				return false
-			}
-			values[key.Key] = true
-			keys[key.Dimension] = key.Key
-		}
-		if len(keys) != len(dimensions) {
-			return false
-		}
-		encoded, _ := json.Marshal(keys)
-		rows[string(encoded)] = true
-	}
-	product := 1
-	for _, values := range dimensions {
-		if len(values) == 0 || product > len(rows)/len(values) {
-			return false
-		}
-		product *= len(values)
-	}
-	return product == len(rows)
 }
