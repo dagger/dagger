@@ -1348,7 +1348,7 @@ func (*artifactsSchema) asExpertise(ctx context.Context, parent dagql.ObjectResu
 		return nil, err
 	}
 	var items dagql.ObjectResultArray[*core.Artifact]
-	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: "items", View: srv.View}); err != nil {
+	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: "items", View: currentCallView(ctx)}); err != nil {
 		return nil, err
 	}
 	// Validate every signature before creating any entry. Artifact types still
@@ -1390,13 +1390,14 @@ func (*artifactsSchema) asChecks(ctx context.Context, parent dagql.ObjectResult[
 	if err != nil {
 		return dagql.ScheduledObjectResultArray[*core.Check]{}, err
 	}
+	view := currentCallView(ctx)
 	values := make(dagql.ObjectResultArray[*core.Check], len(items))
 	errs := make([]error, len(items))
 	var group errgroup.Group
 	group.SetLimit(checkValueConcurrency)
 	for i, item := range items {
 		group.Go(func() error {
-			errs[i] = srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: srv.View})
+			errs[i] = srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: view})
 			return nil
 		})
 	}
@@ -1429,9 +1430,10 @@ func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectRes
 	if err != nil {
 		return nil, err
 	}
+	view := currentCallView(ctx)
 	values := make(dagql.ObjectResultArray[T], len(items))
 	for i, item := range items {
-		if err := srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: srv.View}); err != nil {
+		if err := srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: view}); err != nil {
 			return nil, err
 		}
 	}
@@ -1448,7 +1450,7 @@ func artifactItemsAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectResu
 	var value T
 	typeName := value.Type().NamedType
 	var items dagql.ObjectResultArray[*core.Artifact]
-	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: "items", View: srv.View}); err != nil {
+	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: "items", View: currentCallView(ctx)}); err != nil {
 		return nil, nil, err
 	}
 	if skipsLoadFailures(typeName) {
