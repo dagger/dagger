@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -89,6 +91,8 @@ func TestRecordMacWorkerPhasesUsesEngineTime(t *testing.T) {
 				return
 			}
 			require.Len(t, spans, 4)
+			require.Equal(t, "Run Mac command", spans[0].Name())
+			require.Contains(t, spans[0].Attributes(), attribute.Bool(telemetry.UIRevealAttr, true))
 			for _, span := range spans[:3] {
 				require.Equal(t, base.Add(3*time.Second), span.StartTime(), span.Name())
 				require.Equal(t, base.Add(10*time.Second), span.EndTime(), span.Name())

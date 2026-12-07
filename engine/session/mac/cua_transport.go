@@ -91,8 +91,8 @@ func (t *cuaTransport) checkRuntime(ctx context.Context) (rerr error) {
 }
 
 func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, ports []uint32, cpus uint32, memoryMiB uint64) (_ cuaSandbox, rerr error) {
-	ctx, span := startSpan(ctx, "Create Mac VM")
-	defer endSpan(span, &rerr)
+	// Report runtime progress on the caller's VM boot span.
+	span := trace.SpanFromContext(ctx)
 	defer sanitizeMacVMError(&rerr)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

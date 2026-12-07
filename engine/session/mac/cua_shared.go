@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	dagtel "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -80,7 +81,7 @@ func (p *Provider) tryLockWorkspace(vm, root string) (unlock func(), wait <-chan
 }
 
 func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment, state string) (_ *guest, _ *sharedMacPoolRef, rerr error) {
-	ctx, span := startSpan(ctx, "Acquire shared Mac VM")
+	ctx, span := startSpan(ctx, "Acquire shared Mac VM", dagtel.Passthrough())
 	defer endSpan(span, &rerr)
 	defer sanitizeMacVMError(&rerr)
 	c := &p.cua

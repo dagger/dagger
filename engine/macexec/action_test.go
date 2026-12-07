@@ -1,13 +1,16 @@
 package macexec
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/engine/session/mac"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
@@ -16,9 +19,37 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+type leaseTraceClient struct {
+	mac.MachinesClient
+	parent trace.SpanContext
+}
+
+func (c *leaseTraceClient) Lease(ctx context.Context, _ ...grpc.CallOption) (mac.Machines_LeaseClient, error) {
+	c.parent = trace.SpanContextFromContext(ctx)
+	return nil, errors.New("stop after opening lease")
+}
+
+func TestAcquireLeasePropagatesCallerSpan(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { require.NoError(t, traces.Shutdown(t.Context())) }()
+	ctx, caller := traces.Tracer("test").Start(t.Context(), "caller")
+	defer caller.End()
+	client := &leaseTraceClient{}
+
+	_, _, err := acquireLease(ctx, client, &mac.LeaseRequest{})
+	require.ErrorContains(t, err, "stop after opening lease")
+	require.Equal(t, caller.SpanContext(), client.parent)
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, "Acquire Mac worker", spans[0].Name())
+	require.Equal(t, caller.SpanContext(), spans[0].Parent())
+}
 
 func TestDeclaredOutputs(t *testing.T) {
 	for _, out := range [][]string{{"../escape"}, {"a", "a/b"}, {"x", "x"}, {"."}, {"/tmp/file"}} {
@@ -151,8 +182,8 @@ func TestBuildbarn(t *testing.T) {
 		require.Contains(t, spans, "Hash Mac inputs")
 		require.Contains(t, spans, "Check Mac action cache")
 		require.Contains(t, spans, "Download Mac outputs")
-		require.Contains(t, spans, "Mac action")
-		actionAttrs := attribute.NewSet(spans["Mac action"].Attributes()...)
+		require.Contains(t, spans, "Run on Mac worker")
+		actionAttrs := attribute.NewSet(spans["Run on Mac worker"].Attributes()...)
 		cached, ok := actionAttrs.Value("dagger.io/mac.reapi.cache_hit")
 		require.True(t, ok)
 		require.Equal(t, attempt == 1, cached.AsBool())
@@ -161,13 +192,13 @@ func TestBuildbarn(t *testing.T) {
 		require.NoError(t, meters.Shutdown(ctx))
 		if attempt == 1 {
 			require.NotContains(t, spans, "exec.run")
-			require.NotContains(t, spans, "Mac command execution")
+			require.NotContains(t, spans, "Run Mac command")
 			require.Empty(t, metrics.ScopeMetrics)
 			continue
 		}
 		require.Contains(t, spans, "Upload Mac inputs")
 		require.Contains(t, spans, "exec.run")
-		require.Contains(t, spans, "Mac command execution")
+		require.Contains(t, spans, "Run Mac command")
 		values := map[string]int64{}
 		for _, scope := range metrics.ScopeMetrics {
 			for _, m := range scope.Metrics {

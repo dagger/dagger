@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	dagtel "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -44,12 +45,14 @@ func TestManagedMacTraceAttributes(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	parent.End()
 	ended := spans.Ended()
-	require.Len(t, ended, 4)
-	require.Equal(t, "Delete Mac VM", ended[1].Name())
-	require.Equal(t, "Boot Mac VM", ended[2].Name())
-	require.Contains(t, ended[2].Attributes(), attribute.String("dagger.mac.image", "macos:"+image.tag+"@"+image.Digest))
-	require.Contains(t, ended[3].Attributes(), attribute.String("dagger.mac.provider", "managed"))
-	require.Contains(t, ended[3].Attributes(), attribute.String("dagger.mac.arch", image.Architecture))
+	require.Len(t, ended, 3)
+	require.Equal(t, "Delete Mac VM", ended[0].Name())
+	require.Equal(t, "Boot Mac VM", ended[1].Name())
+	require.Equal(t, parent.SpanContext().SpanID(), ended[1].Parent().SpanID())
+	require.Contains(t, ended[1].Attributes(), attribute.Bool(dagtel.UIRevealAttr, true))
+	require.Contains(t, ended[1].Attributes(), attribute.String("dagger.mac.image", "macos:"+image.tag+"@"+image.Digest))
+	require.Contains(t, ended[2].Attributes(), attribute.String("dagger.mac.provider", "managed"))
+	require.Contains(t, ended[2].Attributes(), attribute.String("dagger.mac.arch", image.Architecture))
 }
 
 func TestCuaBootCancelsWhileWaitingForCapacity(t *testing.T) {

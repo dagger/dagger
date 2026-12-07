@@ -97,8 +97,8 @@ func (p *Provider) startRPC(ctx context.Context, name string, opts ...trace.Span
 	return p.tracer.Start(propagator.Extract(ctx, carrier), name, opts...)
 }
 
-func startSpan(ctx context.Context, name string) (context.Context, trace.Span) {
-	return trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary).Start(ctx, name)
+func startSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	return trace.SpanFromContext(ctx).TracerProvider().Tracer(instrumentationLibrary).Start(ctx, name, opts...)
 }
 
 // Report the status without including errors that can contain VM output.

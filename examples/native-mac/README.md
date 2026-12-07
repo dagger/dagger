@@ -21,7 +21,7 @@ dagger -m core api call mac \
   with-exec --args=/usr/bin/stat,-f,%Su,/Library/Caches/io.dagger.demo stdout
 ```
 
-Eligible `withExec` commands can share a running VM from the same base image or saved snapshot. `withSystemExec` uses a private VM. Subsequent commands can restore the saved snapshot. The trace reports allocation, transfer and execution. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
+Eligible `withExec` commands can share a running VM from the same base image or saved snapshot. `withSystemExec` uses a private VM. Subsequent commands can restore the saved snapshot. `sync` forces evaluation. A `terminal` opens in the configured container working directory and discards interactive edits on exit.
 
 ## Use a remote VM host
 
@@ -56,6 +56,8 @@ dagger machine stop NAME
 Use the name in the VM column of `dagger machine ps` in place of `NAME`. Add `--watch` to `ps` to refresh the table. The `dagger mac status` and `dagger mac ps` aliases still work. Add `--json` to `ps`, `inspect`, or `capacity` to get JSON. When a reservation shows an owner trace ID, run `dagger trace ID` to see the owning call.
 
 Capacity reports the VM limit, observed running VMs, and waiting requests when these counts are available. A dash indicates an unknown count. `dagger machine stop` stops Dagger-managed VMs. It blocks new work and waits for active work to finish. Use `--force` if it is necessary to interrupt active work.
+
+To inspect a slow command, run `dagger trace ID -vvvv`. Under `withExec`, `Acquire Mac worker` measures the wait for a ready worker. A cold start includes `Boot Mac VM`. After the worker returns its timings, `Run Mac command` shows execution time inside the VM. File transfer has separate spans.
 
 ## Copy files and open the desktop
 

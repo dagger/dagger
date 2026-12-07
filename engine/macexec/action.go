@@ -376,7 +376,9 @@ func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, s
 }
 
 func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, rerr error) {
-	ctx, span := startMacSpan(ctx, "Acquire Mac worker")
+	// The RPC lasts until release. Use the caller's context so the provider's
+	// lease span can outlive this span, which measures the wait for a worker.
+	_, span := startMacSpan(ctx, "Acquire Mac worker")
 	defer endMacSpan(span, &rerr)
 	stream, err := client.Lease(metadata.AppendToOutgoingContext(ctx, mac.SafeReuseHeader, "1"))
 	if err != nil {
@@ -406,7 +408,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 }
 
 func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID string) (rerr error) {
-	ctx, span := startMacSpan(ctx, "Mac action")
+	ctx, span := startMacSpan(ctx, "Run on Mac worker")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
 	if err != nil {
