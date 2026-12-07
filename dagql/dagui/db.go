@@ -97,6 +97,9 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 		m.gaugeValues = make(map[string]int64)
 	}
 
+	// The series is the metric and all the point's attributes, the request ID
+	// included: one request's cumulative values, however many exports carry
+	// them.
 	seriesKey := metricName + "|" + point.Attributes.Encoded(attribute.DefaultEncoder())
 	prev, seen := m.gaugeValues[seriesKey]
 	m.gaugeValues[seriesKey] = point.Value
@@ -107,8 +110,10 @@ func (m *LLMTokenMetrics) Aggregate(metricName string, point metricdata.DataPoin
 			delta = point.Value - prev
 		} else {
 			// Treat a lower value for the same series as a fresh baseline rather
-			// than subtracting from already-reported spend. This can happen if a
-			// provider retries within the same span or a gauge series is reset.
+			// than subtracting from already-reported spend. Before points carried
+			// a request ID, every request of a span shared one series, and a
+			// lower value meant a new request; an engine that old still sends
+			// them.
 			delta = point.Value
 		}
 	}
@@ -1118,11 +1123,30 @@ func (db DBMetricExporter) exportDataPoints(metric metricdata.Metrics, dataPoint
 		// copy of the data, so they keep them.)
 		point.Exemplars = nil
 		if points := metricsByName[metric.Name]; len(points) > 0 {
+			if earlierLLMRequest(point, points[len(points)-1]) {
+				continue
+			}
 			points[len(points)-1] = point
 		} else {
 			metricsByName[metric.Name] = []metricdata.DataPoint[int64]{point}
 		}
 	}
+}
+
+// earlierLLMRequest reports whether point belongs to an LLM request started
+// before last's. Requests sharing a span are series of their own, exported
+// together in no particular order, and a span shows its latest request's
+// value; request IDs sort by start (telemetryattrs.LLMRequestIDAttr).
+func earlierLLMRequest(point, last metricdata.DataPoint[int64]) bool {
+	id, ok := point.Attributes.Value(telemetryattrs.LLMRequestIDAttr)
+	if !ok {
+		return false
+	}
+	lastID, ok := last.Attributes.Value(telemetryattrs.LLMRequestIDAttr)
+	if !ok {
+		return false
+	}
+	return id.AsString() < lastID.AsString()
 }
 
 // hasMetricsTarget reports whether a point is recorded on a call or a valid
