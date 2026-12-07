@@ -2,7 +2,7 @@
 
 The `release` workspace environment exposes four Dagger checks, `go`, `python`, `node`, and `bun`. Each check runs one SDK suite in a fresh macOS 15 Apple silicon guest. The SDK downloads the published macOS CLI, checks its checksum, and opens a Dagger engine session. Node and Bun run the same TypeScript tests with different runtimes.
 
-Use a CLI and engine that support `MacContainer.withServiceBinding`. From the repository root, list the checks and run one check.
+Use a CLI and engine that support `MacContainer.withServiceBinding` and `MacContainer.withServiceEndpointVariable`. From the repository root, list the checks and run one check.
 
 ```sh
 dagger --env release check --module mac-sdk-provision --list
@@ -11,7 +11,7 @@ dagger --env release check --module mac-sdk-provision --name node
 
 Run all four checks in parallel with `dagger --env release check mac-sdk-provision`. The private Docker-in-Docker service from `dagger.io/docker` starts the published Dagger engine image. By default, the module uses the CLI and engine image from main. Set `version` to test a specific release tag or commit SHA. Set `engine-image` to select a different Dagger engine image.
 
-To use a different Docker daemon, supply the optional `engine` argument as a `Service`. The service must expose the Docker API on TCP port 2375. Use a dedicated daemon because the published CLI manages Dagger engine containers on it.
+To use a different Docker daemon, supply the optional `engine` argument as a `Service`. The service must expose the Docker API on TCP port 2375. Each Mac command gets its `DOCKER_HOST` value from the guest endpoint for this binding. Use a dedicated daemon because the published CLI manages Dagger engine containers on it.
 
 ## Release job
 
