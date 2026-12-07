@@ -17,7 +17,12 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-const dagqlResultLeasePrefix = "dagql/result/"
+const (
+	dagqlResultLeasePrefix = "dagql/result/"
+	// ExecSeedLeasePrefix marks owner leases held by volatile exec seed mounts.
+	// Cleaned up automatically on engine startup so seeds never leak across restarts.
+	ExecSeedLeasePrefix = "dagql/exec-seed/"
+)
 
 // ContentHashMetadataKey stores the serialized per-path hash tree. Imported
 // hashes must survive a restart: rescanning uses a different file hash format.
@@ -581,7 +586,7 @@ func (cm *snapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, kee
 
 	var rerr error
 	for _, lease := range leasesList {
-		if !strings.HasPrefix(lease.ID, dagqlResultLeasePrefix) {
+		if !strings.HasPrefix(lease.ID, dagqlResultLeasePrefix) && !strings.HasPrefix(lease.ID, ExecSeedLeasePrefix) {
 			continue
 		}
 		if _, ok := keep[lease.ID]; ok {

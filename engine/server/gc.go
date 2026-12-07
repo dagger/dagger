@@ -145,6 +145,9 @@ func (srv *Server) PruneEngineLocalCacheEntries(ctx context.Context, opts core.E
 		// alone. With no options, a prune empties it of every volume not in
 		// use; with the default policy, it applies the directory's own.
 		if maxUsed, reserved, minFree, target := trimmedPruneOpts(opts); maxUsed == "" && reserved == "" && minFree == "" && target == "" {
+			if !opts.UseDefaultPolicy {
+				core.PruneExecSeeds(ctx, srv.workerCache, -1)
+			}
 			dirReport, err := srv.collectCacheVolumeDir(ctx, !opts.UseDefaultPolicy)
 			rerr = errors.Join(rerr, err)
 			for _, e := range dirReport.Removed {
@@ -469,6 +472,9 @@ func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheG
 				bklog.G(ctx).Errorf("disk gc error: %+v", err)
 				rerr = errors.Join(rerr, fmt.Errorf("prune disk cache metadata: %w", err))
 			} else if report.ReclaimedBytes > 0 {
+				// Also evict volatile exec seeds under disk pressure so they
+				// yield space alongside regular GC reclamation.
+				core.PruneExecSeeds(ctx, srv.workerCache, report.ReclaimedBytes)
 				bklog.G(ctx).Debugf("gc cleaned up %d bytes", report.ReclaimedBytes)
 			}
 		}
