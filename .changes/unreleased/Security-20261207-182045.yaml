@@ -1,0 +1,6 @@
+kind: Security
+body: Update Go JOSE to v4.1.6 to address CVE-2026-116587.
+time: 2026-12-07T18:20:45.470Z
+custom:
+    Author: matipan
+    PR: "15388"
