@@ -86,13 +86,14 @@ func reportListedArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Wor
 	format, _ := cmd.Flags().GetString("format")
 	output := groupListedArtifacts(items)
 	var names map[string]string
-	if format == "table" {
+	switch format {
+	case "table":
 		definitions, err := artifactDimensions(ctx, dag, ws.Artifacts())
 		if err != nil {
 			return err
 		}
 		names = artifactTableNames(cmd, definitions)
-	} else if format == "cli" {
+	case "cli":
 		for i := range output {
 			output[i].CLIPath = output[i].URI
 		}

@@ -741,36 +741,48 @@ func registerArtifactFilters(ctx context.Context, dag *dagger.Client, cmd *cobra
 	if err != nil {
 		return err
 	}
-	type module struct{ Name string }
+	collections := []string{}
+	for _, d := range dimensions {
+		if d.Kind == "COLLECTION" {
+			collections = append(collections, d.Identifier)
+		}
+	}
+	type scope struct {
+		Modules []struct{ Name string }
+		Static  struct {
+			Items []struct{ ModuleName, LoadError string }
+		}
+	}
 	var response struct {
 		Node struct {
-			Modules     []module
-			FilterTypes struct{ Modules []module }
+			scope
+			FilterTypes scope
 		}
 	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $types: [String!]!) {
-  node(id: $id) { ... on Artifacts { modules { name } filterTypes(types: $types) { modules { name } } } }
-}`, Variables: map[string]any{"id": id, "types": targetTypes}}, &dagger.Response{Data: &response})
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!, $types: [String!]!, $collections: [String!]!) {
+  node(id: $id) { ... on Artifacts { ...moduleFlags filterTypes(types: $types) { ...moduleFlags } } }
+}
+fragment moduleFlags on Artifacts {
+  modules { name }
+  static: filterDimensions(dimensions: $collections, exclude: true) { items { moduleName loadError } }
+}`, Variables: map[string]any{"id": id, "types": targetTypes, "collections": collections}}, &dagger.Response{Data: &response})
 	if err != nil {
 		return err
 	}
-	var modules, matching []string
-	for _, mod := range response.Node.Modules {
-		modules = append(modules, mod.Name)
-	}
-	for _, mod := range response.Node.FilterTypes.Modules {
-		matching = append(matching, mod.Name)
-	}
-	failures, err := artifactLoadFailures(ctx, dag, all)
-	if err != nil {
-		return err
-	}
-	for _, failure := range failures {
-		modules = append(modules, failure.ModuleName)
-		if slices.Contains(targetTypes, "Check") {
-			matching = append(matching, failure.ModuleName)
+	names := func(s scope, failures bool) []string {
+		var names []string
+		for _, module := range s.Modules {
+			names = append(names, module.Name)
 		}
+		// Static artifacts can name a provider without a loaded Module.
+		for _, item := range s.Static.Items {
+			if item.ModuleName != "" && (item.LoadError == "" || failures) {
+				names = append(names, item.ModuleName)
+			}
+		}
+		slices.Sort(names)
+		return slices.Compact(names)
 	}
-	registerArtifactModuleFlags(cmd, dimensions, modules, matching)
+	registerArtifactModuleFlags(cmd, dimensions, names(response.Node.scope, true), names(response.Node.FilterTypes, slices.Contains(targetTypes, "Check")))
 	return nil
 }

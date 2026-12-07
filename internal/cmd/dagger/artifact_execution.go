@@ -572,7 +572,7 @@ func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *co
 		selected = selected.Select("withoutUri").Arg("uri", module.Name+"/**")
 	}
 	var items []artifactLoadFailure
-	err = selected.Select("items").SelectFields("uri(typeAssertion: true)", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
+	err = selected.Select("items").SelectFields("uri(typeAssertion: true, dimensionKeys: false)", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -1263,6 +1263,13 @@ module = "bad"
 		Stdout(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, strings.Fields(out), "dag://#WorkspaceSDK.generate")
+
+	out, err = workspace.
+		WithNewFile(".dagger/modules/bad/main.dang", `type Bad { pub info: String! { "healthy provider" } }`).
+		With(daggerNonNestedExec("generate", "-l", "-f=link", "--by-bad")).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#WorkspaceSDK.generate\n", out)
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {
