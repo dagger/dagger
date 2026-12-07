@@ -39,9 +39,16 @@ func sshVMHostCommand(ctx context.Context, host string, args ...string) (*exec.C
 	return exec.CommandContext(ctx, "ssh", append(options, args...)...), nil
 }
 
+// VMHostAttachable serves one client's Mac requests until the session ends.
+type VMHostAttachable interface {
+	MachinesServer
+	Register(*grpc.Server)
+	io.Closer
+}
+
 // NewVMHostAttachable selects the allocator on the CLI host or on a remote
 // SSH host. The remote connection starts only when a Mac RPC needs it.
-func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler) (interface{ Register(*grpc.Server) }, error) {
+func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler) (VMHostAttachable, error) {
 	host := os.Getenv("DAGGER_MAC_HOST")
 	if host == "" {
 		return NewProvider(ctx, clientID).WithDesktopCredentials(desktop), nil
@@ -127,7 +134,13 @@ func (p *remoteVMHost) Register(server *grpc.Server) {
 	RegisterInteractiveServer(server, p)
 	RegisterManagementServer(server, p)
 }
-func (p *remoteVMHost) Close() error { return p.conn.Close() }
+func (p *remoteVMHost) Close() error {
+	err := p.conn.Close()
+	if errors.Is(err, grpc.ErrClientConnClosing) {
+		return nil
+	}
+	return err
+}
 
 func macForwardHeaders(md metadata.MD) metadata.MD {
 	out := metadata.MD{}

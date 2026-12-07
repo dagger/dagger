@@ -894,7 +894,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 func (c *Client) runSessionAttachables() {
 	c.eg.Go(func() (rerr error) {
 		for _, attachable := range c.sessionSrv.Attachables {
-			if provider, ok := attachable.(*mac.Provider); ok {
+			if provider, ok := attachable.(mac.VMHostAttachable); ok {
 				defer func() { rerr = errors.Join(rerr, provider.Close()) }()
 			}
 		}
@@ -1203,7 +1203,7 @@ func (c *Client) CloseWithContext(ctx context.Context) (rerr error) {
 			return nil
 		})
 		for _, attachable := range c.sessionSrv.Attachables {
-			if _, ok := attachable.(*mac.Provider); ok {
+			if _, ok := attachable.(mac.VMHostAttachable); ok {
 				continue // Closed by runSessionAttachables on shutdown or session loss.
 			}
 			closeable, ok := attachable.(io.Closer)
