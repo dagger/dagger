@@ -269,7 +269,7 @@ clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./modules/git-relea
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "github.com/dagger/java-sdk@v1.6.1"]
+clients = ["./.dagger/modules/engine-dev", "github.com/dagger/java-sdk@v1.6.2"]
 
 [sdks.dang.scopes.".dagger/modules/ruby-client-dev"]
 is-module = true
