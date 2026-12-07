@@ -32,6 +32,52 @@ func TestMacContainerSelectionsStayLazy(t *testing.T) {
 	require.NotEmpty(t, result)
 }
 
+func TestMacProvisioningResourceProtectsExecOutputs(t *testing.T) {
+	env := &persistedSchemaTestEnv{
+		dbPath:   filepath.Join(t.TempDir(), "cache.db"),
+		platform: core.Platform{OS: "linux", Architecture: "arm64"},
+	}
+	ctx, cache, dag := env.open(t)
+	var newLease func(engine.ClientLeaseKind, string) *engine.ClientLifecycleLease
+	newLease = func(kind engine.ClientLeaseKind, owner string) *engine.ClientLifecycleLease {
+		return engine.NewClientLifecycleLease(kind, owner, nil, func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+			return newLease(kind, owner), nil
+		})
+	}
+	caller := func(client, authority string) context.Context {
+		t.Helper()
+		lease := newLease(engine.ClientLeaseRequest, client)
+		t.Cleanup(lease.Release)
+		metadata := &engine.ClientMetadata{SessionID: persistedSchemaTestSession, ClientID: client}
+		scope, err := engine.NewClientScope(metadata, lease)
+		require.NoError(t, err)
+		callerCtx, err := engine.ContextWithClientScope(ctx, scope.WithMacProvisioningAuthority(authority))
+		require.NoError(t, err)
+		return callerCtx
+	}
+	owner := caller("owner", "provider-a")
+	other := caller("other", "provider-b")
+	var exec dagql.ObjectResult[*core.Container]
+	require.NoError(t, dag.Select(owner, dag.Root(), &exec,
+		dagql.Selector{Field: "container"},
+		dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}}}},
+	))
+	var output dagql.ObjectResult[*core.File]
+	require.NoError(t, dag.Select(owner, exec, &output,
+		dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("/test-result")}},
+	))
+	outputID, err := output.ID()
+	require.NoError(t, err)
+	_, err = cache.LoadResultByResultID(other, persistedSchemaTestSession, dag, outputID.EngineResultID())
+	require.NoError(t, err)
+
+	require.NoError(t, exec.Self().RequireMacProvisioningAuthority(owner))
+	_, err = cache.LoadResultByResultID(owner, persistedSchemaTestSession, dag, outputID.EngineResultID())
+	require.NoError(t, err)
+	_, err = cache.LoadResultByResultID(other, persistedSchemaTestSession, dag, outputID.EngineResultID())
+	require.Error(t, err)
+}
+
 func TestMacContainerGuestCopies(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, dag := env.open(t)
