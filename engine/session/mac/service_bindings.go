@@ -143,6 +143,7 @@ type serviceRelay struct {
 	pending  map[string]pendingServiceConnection
 	stopOnce sync.Once
 	stopErr  error
+	stopDNS  func() error
 }
 
 func (g *guest) serviceRelayCommand(operation string, bindings []*ServiceBinding, rootAuthorized, nested bool) (string, string, error) {
@@ -245,6 +246,12 @@ func (g *guest) startServiceRelay(ctx context.Context, bindings []*ServiceBindin
 	defer timer.Stop()
 	select {
 	case <-ready:
+		if len(bindings) > 0 {
+			relay.stopDNS, err = g.startServiceDNS(ctx, bindings, rootAuthorized)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return relay, nil
 	case <-relay.done:
 		if relay.err == nil {
@@ -308,17 +315,20 @@ func (r *serviceRelay) readReady(line string, nested bool) bool {
 func (r *serviceRelay) stop() error {
 	r.stopOnce.Do(func() {
 		r.cancel(errServiceRelayStopped)
+		if r.stopDNS != nil {
+			r.stopErr = r.stopDNS()
+		}
 		_ = r.input.Close()
 		timer := time.NewTimer(5 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-r.done:
-			r.stopErr = r.err
+			r.stopErr = errors.Join(r.stopErr, r.err)
 		case <-timer.C:
 			_ = r.cmd.Process.Kill()
 			_ = r.output.Close()
 			<-r.done
-			r.stopErr = errors.New("timed out stopping the Mac service relay")
+			r.stopErr = errors.Join(r.stopErr, errors.New("timed out stopping the Mac service relay"))
 		}
 	})
 	return r.stopErr
