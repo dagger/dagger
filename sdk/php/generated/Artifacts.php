@@ -59,7 +59,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+     * Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
      */
     public function asMacContainers(): array
     {

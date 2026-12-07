@@ -108,7 +108,7 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  Evaluate the selected artifacts as Mac containers. Fail if any artifact has a different type or its module failed to load.
+  Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
   """
   @spec as_mac_containers(t()) :: {:ok, [Dagger.MacContainer.t()]} | {:error, term()}
   def as_mac_containers(%__MODULE__{} = artifacts) do

@@ -9,11 +9,11 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * An immutable native macOS container with machine state and a working directory.
+ * An immutable workspace for native macOS commands. Changes return a new MacContainer.
  *
- * Operations that change the container return a new value. A MacContainer provides
- * no security boundary or OCI image system. Inside the guest, it provides less
- * isolation and fewer namespace controls than a Linux container.
+ * The workspace tracks files for input, output, and caching. Commands can also access guest files permitted to their macOS user. Use this API for trusted builds. It does not isolate untrusted code.
+ *
+ * Service endpoints are reachable inside the guest. A binding selects which endpoint a command receives. The listener port is not an access control.
  */
 class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
 {
@@ -27,7 +27,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Copy a directory to a path on the Mac.
+     * Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
      */
     public function withDirectory(string $path, Directory $directory): MacContainer
     {
@@ -38,7 +38,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Copy a file to a path on the Mac.
+     * Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
      */
     public function withFile(string $path, File $file): MacContainer
     {
@@ -49,7 +49,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Set the working directory for later operations. The initial working directory is the container root.
+     * Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
      */
     public function withWorkdir(string $path): MacContainer
     {
@@ -59,7 +59,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Set an environment variable for later commands.
+     * Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
      */
     public function withEnvVariable(string $name, string $value): MacContainer
     {
@@ -70,7 +70,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Make a service's exposed TCP ports and hostname available to Mac commands. An alias adds another name for the same service.
+     * Bind a service for later withExec calls. Use withServiceEndpointVariable to give a command its guest address and allocated TCP port. Service bindings bypass command result caching.
      */
     public function withServiceBinding(string $alias, Service $service): MacContainer
     {
@@ -81,7 +81,26 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Supply a secret variable to later commands.
+     * Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+     */
+    public function withServiceEndpointVariable(
+        string $name,
+        string $alias,
+        int $port,
+        ?string $scheme = '',
+    ): MacContainer {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withServiceEndpointVariable');
+        $innerQueryBuilder->setArgument('name', $name);
+        $innerQueryBuilder->setArgument('alias', $alias);
+        $innerQueryBuilder->setArgument('port', $port);
+        if (null !== $scheme) {
+        $innerQueryBuilder->setArgument('scheme', $scheme);
+        }
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Pass a secret to later commands as an environment variable. Set discardMachineChanges on those commands. A terminal omits secret variables.
      */
     public function withSecretVariable(string $name, Secret $secret): MacContainer
     {
@@ -92,7 +111,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Run a command on a Mac. Keep container and machine changes unless requested otherwise.
+     * Run a command in the working directory. By default the result keeps both workspace files and guest filesystem changes. Use stdout, file, directory, or sync to evaluate it.
      */
     public function withExec(
         array $args,
@@ -127,7 +146,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Evaluate pending commands and return this Mac container.
+     * Evaluate pending commands and validate staged files. Return this container, or the first error.
      */
     public function sync(): MacContainer
     {
@@ -136,7 +155,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Open a native terminal in this Mac container. Discard terminal changes on exit. Secret variables are excluded.
+     * Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
      */
     public function terminal(?array $cmd = [], ?bool $disableDaggerInDagger = false): MacContainer
     {
@@ -151,7 +170,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Expose the Mac desktop as a VNC service on TCP port 5900.
+     * Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
      */
     public function desktop(): Service
     {
@@ -160,7 +179,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return a directory from a path on the Mac.
+     * Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
      */
     public function directory(string $path): Directory
     {
@@ -170,7 +189,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return a file from a path on the Mac.
+     * Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
      */
     public function file(string $path): File
     {
@@ -180,7 +199,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Return standard output from the last command.
+     * Read standard output from the last withExec. Fails if no command has run.
      */
     public function stdout(): string
     {

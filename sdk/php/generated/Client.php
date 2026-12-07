@@ -86,20 +86,13 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
-     * Describe a Mac. Acquire capacity when a tenant action is evaluated.
+     * Create an empty native macOS workspace. Dagger acquires a matching guest when an operation needs it.
      */
-    public function mac(
-        ?string $arch = '',
-        ?string $flavor = '',
-        ?string $macOSVersion = '',
-        ?string $xcodeVersion = '',
-    ): Mac {
+    public function mac(?string $arch = '', ?string $macOSVersion = '', ?string $xcodeVersion = ''): MacContainer
+    {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('mac');
         if (null !== $arch) {
         $innerQueryBuilder->setArgument('arch', $arch);
-        }
-        if (null !== $flavor) {
-        $innerQueryBuilder->setArgument('flavor', $flavor);
         }
         if (null !== $macOSVersion) {
         $innerQueryBuilder->setArgument('macOSVersion', $macOSVersion);
@@ -107,7 +100,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         if (null !== $xcodeVersion) {
         $innerQueryBuilder->setArgument('xcodeVersion', $xcodeVersion);
         }
-        return new \Dagger\Mac($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
