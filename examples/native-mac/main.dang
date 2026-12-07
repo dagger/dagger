@@ -44,7 +44,7 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
   """
   Check service access from a Mac command.
   Bind two HTTP services that both listen on TCP port 4242.
-  Get each guest URL from an endpoint variable and check both responses.
+  Return each allocated guest URL and verify which service answers.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
   pub serviceBindings: String! {
@@ -55,11 +55,15 @@ Print the OS, architecture, OS version, and a new UUID from the leased Mac.
       .withServiceEndpointVariable("SECOND_URL", "second", 4242, scheme: "http")
       .withExec([
         "/bin/sh", "-ec",
-        "first=$(/usr/bin/curl -fsS --max-time 15 \"$FIRST_URL/\")\n" +
+        "first_port=${FIRST_URL##*:}; second_port=${SECOND_URL##*:}\n" +
+          "test \"$first_port\" != 4242\n" +
+          "test \"$second_port\" != 4242\n" +
+          "test \"$first_port\" != \"$second_port\"\n" +
+          "first=$(/usr/bin/curl -fsS --max-time 15 \"$FIRST_URL/\")\n" +
           "second=$(/usr/bin/curl -fsS --max-time 15 \"$SECOND_URL/\")\n" +
           "test \"$first\" = first\n" +
           "test \"$second\" = second\n" +
-          "printf '%s\\n' \"$first\" \"$second\"",
+          "printf '%s -> %s\\n' \"$FIRST_URL\" \"$first\" \"$SECOND_URL\" \"$second\"",
       ], discardMachineChanges: true, discardContainerChanges: true, noCache: true)
       .stdout
   }
