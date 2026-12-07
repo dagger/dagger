@@ -322,7 +322,7 @@ Hardware-dependent tests and commands that observe mutable external state need a
 
 Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, machine startup, worker setup, data transfer and execution separately.
 
-Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead.
+Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private guest.
 
 Associate command logs and resource measurements with the public `MacContainer.withExec` call. For a private command, stream stdout and stderr as the command writes them. A command with secret variables buffers both streams until Dagger can redact the complete output. Retain the final stdout for `stdout()`. Use the Engine trace clock for display and the worker clock for elapsed time.
 
