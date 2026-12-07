@@ -2,7 +2,7 @@
 Test client downloads of the published Dagger CLI on macOS 15 for Apple silicon.
 Each check opens an engine session through a bound Docker API service.
 """
-type MacClientProvision {
+type E2eMac {
   """Docker API service on TCP port 2375. Defaults to a private Docker-in-Docker service."""
   pub engine: Service
 

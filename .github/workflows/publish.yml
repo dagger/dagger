@@ -200,10 +200,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dagger --env release module settings mac-client-provision version "$VERSION"
-          dagger --env release module settings mac-client-provision release-base "https://$RELEASE_FQDN/dagger"
-          dagger --env release module settings mac-client-provision engine-image "$ENGINE_IMAGE:$VERSION"
-          dagger --env release check mac-client-provision
+          dagger --env release module settings e2e-mac version "$VERSION"
+          dagger --env release module settings e2e-mac release-base "https://$RELEASE_FQDN/dagger"
+          dagger --env release module settings e2e-mac engine-image "$ENGINE_IMAGE:$VERSION"
+          dagger --env release check e2e-mac
 
   # TODO: daggerize provisioning tests
   test-provision-macos:

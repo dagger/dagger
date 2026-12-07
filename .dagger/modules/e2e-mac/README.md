@@ -5,16 +5,16 @@ The `release` workspace environment exposes four Dagger checks, `go`, `python`, 
 Use a CLI and engine that support `MacContainer.withServiceBinding` and `MacContainer.withServiceEndpointVariable`. From the repository root, list the checks and run one check.
 
 ```sh
-dagger --env release check --module mac-client-provision --list
-dagger --env release check --module mac-client-provision --name node
+dagger --env release check --module e2e-mac --list
+dagger --env release check --module e2e-mac --name node
 ```
 
-Run all four checks in parallel with `dagger --env release check mac-client-provision`. The private Docker-in-Docker service from `dagger.io/docker` starts the published Dagger engine image. By default, the module uses the CLI and engine image from main. Set `version` to test a specific release tag or commit SHA. Set `engine-image` to select a different Dagger engine image.
+Run all four checks in parallel with `dagger --env release check e2e-mac`. The private Docker-in-Docker service from `dagger.io/docker` starts the published Dagger engine image. By default, the module uses the CLI and engine image from main. Set `version` to test a specific release tag or commit SHA. Set `engine-image` to select a different Dagger engine image.
 
 For local tests with the native macOS prototype checkout at `../dagger` and its engine listening on port 1234, run this command from the repository root.
 
 ```sh
-../dagger/bin/dagger --engine=tcp://localhost:1234 check --env release mac-client-provision
+../dagger/bin/dagger --engine=tcp://localhost:1234 check --env release e2e-mac
 ```
 
 Use the matching prototype CLI because it connects the engine to the Mac provider on the host. The clients in the guest provision the published CLI.
