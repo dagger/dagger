@@ -41,4 +41,6 @@ const (
 	NestedSessionLeaseHeader = "dagger-mac-nested-lease"
 	// NestedSessionPortHeader contains that lease's VM loopback port.
 	NestedSessionPortHeader = "dagger-mac-nested-port"
+	// TerminalProgressHeader acknowledges progress support requested in TerminalStart.
+	TerminalProgressHeader = "dagger-mac-terminal-progress"
 )

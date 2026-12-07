@@ -131,6 +131,7 @@ func (c *cuaMachines) forkActionState(ctx context.Context, m machine, state, nam
 	var response CuaRPCSandboxResponse
 	request := &CuaRPCForkRequest{Source: state, Name: name}
 	started := time.Now()
+	terminalProvisioningStage(ctx, "Restoring the Mac VM from its saved state")
 	if err := api.conn.Invoke(ctx, cuaSandboxRPC+"ForkSandbox", request, &response); err != nil {
 		return nil, c.bootFailure(dir, name, started, err)
 	}

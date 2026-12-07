@@ -83,6 +83,13 @@ func StartNestedTerminalRelay(ctx context.Context, cancelTerminal context.Cancel
 		return nil, fmt.Errorf("read Mac terminal session headers: %w", err)
 	}
 	leases, ports := headers.Get(mac.NestedSessionLeaseHeader), headers.Get(mac.NestedSessionPortHeader)
+	if len(leases) == 0 && len(ports) == 0 {
+		// Header can return only transport metadata when startup fails. The
+		// provider's status is available through Recv.
+		if _, err := terminal.Recv(); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("start Mac terminal: %w", err)
+		}
+	}
 	if len(leases) != 1 || leases[0] == "" || len(ports) != 1 {
 		return nil, errors.New("the Mac provider did not offer a nested terminal session")
 	}
@@ -91,6 +98,14 @@ func StartNestedTerminalRelay(ctx context.Context, cancelTerminal context.Cancel
 		return nil, errors.New("the Mac provider reported an invalid nested terminal port")
 	}
 	return startServiceBindingRelay(ctx, cancelTerminal, client, leases[0], nil, uint32(port), true)
+}
+
+// StartReadyNestedTerminalRelay attaches a terminal that negotiated progress records.
+func StartReadyNestedTerminalRelay(ctx context.Context, cancelTerminal context.CancelCauseFunc, client mac.MachinesClient, ready *mac.TerminalReady) (func(), error) {
+	if ready.GetNestedLease() == "" || ready.GetNestedPort() == 0 || ready.GetNestedPort() > 65535 {
+		return nil, errors.New("the Mac provider did not offer a nested terminal session")
+	}
+	return startServiceBindingRelay(ctx, cancelTerminal, client, ready.NestedLease, nil, ready.NestedPort, true)
 }
 
 func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCauseFunc, client mac.MachinesClient, leaseID string, bindings []*mac.ServiceBinding, nestedPort uint32, terminal bool) (func(), error) {

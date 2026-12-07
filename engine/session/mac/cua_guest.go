@@ -300,19 +300,9 @@ else
 fi
 /bin/chmod 0440 /private/etc/sudoers.d/dagger-mac
 /usr/sbin/visudo -c >/dev/null
-step 'enable Screen Sharing'
-/usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool false
-/usr/bin/defaults write /Library/Preferences/com.apple.RemoteManagement ScreenSharingReqPermEnabled -bool false
-/bin/rm -f /Library/Preferences/com.apple.VNCSettings.txt
-sharing_group=com.apple.access_screensharing
-if /usr/sbin/dseditgroup -o read "$sharing_group" >/dev/null 2>&1; then
-  /usr/sbin/dseditgroup -o delete -q "$sharing_group"
-fi
-/usr/sbin/dseditgroup -o create "$sharing_group"
-/usr/sbin/dseditgroup -o edit -a "$guest_user" -t user "$sharing_group"
-/bin/launchctl enable system/com.apple.screensharing
-if ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
-  /bin/launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist
+if [ "$scoped_root" = false ]; then
+  step 'enable Screen Sharing'
+  ` + configureScreenSharing + `
 fi
 /bin/cat "$share/nonce" >&3
 `

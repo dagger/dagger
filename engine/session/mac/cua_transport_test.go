@@ -94,6 +94,10 @@ func TestCuaDaemonTransport(t *testing.T) {
 	logs := sdklog.NewLoggerProvider(sdklog.WithProcessor(progress))
 	t.Cleanup(func() { require.NoError(t, logs.Shutdown(context.Background())) })
 	ctx = dagtel.WithLoggerProvider(ctx, logs)
+	var terminalProgress []*TerminalProgress
+	ctx = withTerminalProgress(ctx, func(progress *TerminalProgress) {
+		terminalProgress = append(terminalProgress, progress)
+	})
 
 	client, err := existingCuaDaemon(ctx, socket, dir, executable)
 	require.NoError(t, err)
@@ -104,6 +108,7 @@ func TestCuaDaemonTransport(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "local:test", created.ID)
 	require.Equal(t, image, created.Image)
+	require.Equal(t, []*TerminalProgress{{Stage: "Downloading the macOS image", BytesDone: 20, BytesTotal: 20}}, terminalProgress)
 	ended := spans.Ended()
 	require.Len(t, ended, 2)
 	require.Equal(t, "Check Mac VM runtime", ended[0].Name())

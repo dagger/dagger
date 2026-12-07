@@ -131,6 +131,7 @@ func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, po
 	var download *snapshots.ProgressTracker
 	var downloadPhase string
 	var downloadTotal uint64
+	var terminalDownload terminalImageDownload
 	defer func() {
 		if download != nil {
 			download.Finish()
@@ -156,6 +157,7 @@ func (t *cuaTransport) CreateSandbox(ctx context.Context, name, image string, po
 		if progress == nil {
 			continue
 		}
+		terminalDownload.update(ctx, progress)
 		if download != nil && (progress.Phase != downloadPhase || (progress.BytesTotal != 0 && progress.BytesTotal != downloadTotal)) {
 			download.Finish()
 			download = nil

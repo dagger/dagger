@@ -28,6 +28,8 @@ message TerminalStart {
   string workspace_root = 9;
   string nested_session_token = 10;
   string nested_session_client_id = 11;
+  // Older SSH proxies discard this field and keep the legacy response format.
+  bool report_progress = 12;
 }
 
 message TerminalRequest {
@@ -44,5 +46,18 @@ message TerminalResponse {
   oneof message {
     bytes output = 1;
     int32 exit = 2;
+    TerminalProgress progress = 3;
+    TerminalReady ready = 4;
   }
+}
+
+message TerminalProgress {
+  string stage = 1;
+  uint64 bytes_done = 2;
+  uint64 bytes_total = 3;
+}
+
+message TerminalReady {
+  string nested_lease = 1;
+  uint32 nested_port = 2;
 }
