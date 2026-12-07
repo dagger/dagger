@@ -89,8 +89,8 @@ revision="test"
 }
 
 func TestRemoteVMHostHeadersAndTarget(t *testing.T) {
-	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", "authorization", "secret", desktopSSHUser, "username", desktopSSHPass, "private", "traceparent", "trace"))
-	require.Equal(t, metadata.Pairs("dagger-mac-lease", "id", "traceparent", "trace"), md)
+	md := macForwardHeaders(metadata.Pairs("dagger-mac-lease", "id", NestedMacAncestorHeader, "1", "authorization", "secret", desktopSSHUser, "username", desktopSSHPass, "private", "traceparent", "trace"))
+	require.Equal(t, metadata.Pairs("dagger-mac-lease", "id", NestedMacAncestorHeader, "1", "traceparent", "trace"), md)
 	for _, invalid := range []string{"-Fconfig", "user@host command", "host\nother", "ssh://user@host"} {
 		_, err := sshVMHostCommand(t.Context(), invalid, "dagger", "internal-mac-provider")
 		require.Error(t, err)

@@ -766,6 +766,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	}
 	switch {
 	case useShared && workspaceBusy:
+		if err := nestedWorkspaceConflict(ctx); err != nil {
+			return err
+		}
 		// Identical roots cannot coexist in one VM. Keep the same isolated
 		// execution policy for this command on a disposable VM.
 		g, err = p.cua.boot(ctx, m)

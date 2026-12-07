@@ -170,7 +170,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	wantsShell := shell != nil && shellUnavailable == nil
 	optIn, _ := ctx.Value(sharedContainerKey{}).(bool)
 	canShare := optIn && shell == nil && lease.GetPrivateMachine() && !lease.GetRoot() &&
-		!lease.GetCaptureMachine() && !lease.GetExclusive() && lease.GetState() == "" && lease.GetAffinity() == "" &&
+		!lease.GetCaptureMachine() && !lease.GetExclusive() && lease.GetAffinity() == "" &&
 		len(lease.GetReplay()) == 0 && len(lease.GetSecrets()) == 0 && mac.ValidContainerRoot(action.Root)
 	if wantsShell {
 		ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugWorkspaceHeader, action.Root)

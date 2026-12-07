@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -25,21 +26,23 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 
 	main := connectMacProvisioningTestClient(t, srv, srv, "outer", "mac-host")
 	assertMacProvisioningHost(t, srv, main.ctx, "mac-host")
+	assertNestedMacAncestor(t, srv, main.ctx, false)
 	mainScope, _ := engine.ClientScopeFromContext(main.ctx)
 	rootAuthority := mainScope.MacProvisioningAuthority()
 	require.NotEmpty(t, rootAuthority)
 
-	// A same-session exec has its own attachables identity and inherits the Mac route.
+	// A native Mac exec has its own attachables identity and inherits the Mac route.
 	nestedMetadata := engine.ClientMetadata{
 		SessionID: main.record.daggerSession.sessionID, ClientID: "exec", ClientSecretToken: "exec-token",
 	}
 	nestedCtx, nestedUse := engine.WithNestedMacUse(main.ctx)
-	transport, err := srv.RegisterNestedClientTransportForExec(nestedCtx, &nestedMetadata, main.record.clientID, nestedMetadata.ClientID, false)
+	transport, err := srv.RegisterNestedClientTransportForExec(engine.WithNativeMacAncestor(nestedCtx), &nestedMetadata, main.record.clientID, nestedMetadata.ClientID, false)
 	require.NoError(t, err)
 	t.Cleanup(transport.Close)
 	nestedScope := macProvisioningTestScope(t, main.record.daggerSession, nestedMetadata.ClientID)
 	require.False(t, nestedUse.Load())
 	assertMacProvisioningHost(t, srv, nestedScope, "mac-host")
+	assertNestedMacAncestor(t, srv, nestedScope, true)
 	require.True(t, nestedUse.Load())
 
 	// A Go module function runs with inert host attachables. Its exec must
@@ -101,6 +104,7 @@ func TestMacProvisioningInheritsOnlyTheParentProvider(t *testing.T) {
 	require.True(t, moduleUse.Load())
 	require.True(t, nestedUse.Load())
 	assertMacProvisioningHost(t, srv, grandchild.ctx, "mac-host")
+	assertNestedMacAncestor(t, srv, grandchild.ctx, true)
 
 	serviceCtx := engine.WithoutInheritedMacProvisioning(main.ctx)
 	serviceEndpoint, err := srv.NewExecSessionHandler(serviceCtx)
@@ -241,6 +245,26 @@ func assertMacProvisioningHost(t *testing.T, srv *Server, ctx context.Context, h
 	require.Equal(t, host, env.Id)
 }
 
+func assertNestedMacAncestor(t *testing.T, srv *Server, ctx context.Context, nested bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	client, err := srv.macProvisioningClient(ctx, "/dagger.mac.Machines/Lease")
+	require.NoError(t, err)
+	stream, err := client.Lease(ctx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&mac.LeaseRequest{}))
+	_, err = stream.Recv()
+	require.NoError(t, err)
+	header, err := stream.Header()
+	require.NoError(t, err)
+	if nested {
+		require.Equal(t, []string{"1"}, header.Get(mac.NestedMacAncestorHeader))
+	} else {
+		require.Empty(t, header.Get(mac.NestedMacAncestorHeader))
+	}
+}
+
 type macProvisioningTestProvider struct {
 	mac.UnimplementedMachinesServer
 	mac.UnimplementedManagementServer
@@ -254,6 +278,18 @@ func (p *macProvisioningTestProvider) Register(srv *grpc.Server) {
 
 func (p *macProvisioningTestProvider) Resolve(context.Context, *mac.Requirements) (*mac.Environment, error) {
 	return &mac.Environment{Id: p.host}, nil
+}
+
+func (p *macProvisioningTestProvider) Lease(stream mac.Machines_LeaseServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if ancestor := metadata.ValueFromIncomingContext(stream.Context(), mac.NestedMacAncestorHeader); len(ancestor) != 0 {
+		if err := stream.SetHeader(metadata.Pairs(mac.NestedMacAncestorHeader, ancestor[0])); err != nil {
+			return err
+		}
+	}
+	return stream.Send(&mac.LeaseResponse{})
 }
 
 func (p *macProvisioningTestProvider) Capacity(context.Context, *mac.MachineCapacityRequest) (*mac.MachineCapacity, error) {

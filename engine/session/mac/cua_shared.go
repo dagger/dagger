@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Hold a VM lease while waiting for an inherited workspace path. This keeps
@@ -44,12 +47,24 @@ func (p *Provider) lockSnapshotWorkspace(ctx context.Context, vm, root string) (
 		if unlock != nil {
 			return unlock, nil
 		}
+		if err := nestedWorkspaceConflict(ctx); err != nil {
+			return nil, err
+		}
 		select {
 		case <-ctx.Done():
 		case <-wait:
 		}
 	}
 	return nil, ctx.Err()
+}
+
+// A nested caller may already hold another workspace on the VM. Waiting
+// for a busy path here can deadlock both commands.
+func nestedWorkspaceConflict(ctx context.Context) error {
+	if len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0 {
+		return status.Error(codes.FailedPrecondition, "nested Mac command requested an active workspace; use an independent workspace")
+	}
+	return nil
 }
 
 func (p *Provider) tryLockWorkspace(vm, root string) (unlock func(), wait <-chan struct{}) {

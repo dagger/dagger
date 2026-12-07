@@ -77,16 +77,18 @@ func TestMacRunNegotiatesSharedContainer(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		headers metadata.MD
+		state   string
 		optIn   bool
 		debug   bool
 		wantOpt bool
 		wantErr string
 	}{
-		{"isolated provider", sharedHeaders, true, false, true, "did not approve the nested Dagger session"},
-		{"old provider", privateHeaders, true, false, true, "did not approve the nested Dagger session"},
-		{"unrequested sharing", sharedHeaders, false, false, false, "does not support private machine leases"},
-		{"debug session", privateHeaders, true, true, false, "did not approve the nested Dagger session"},
-		{"legacy sharing", metadata.Pairs(mac.SharedLeaseHeader, "1"), true, false, true, "does not support private machine leases"},
+		{"isolated provider", sharedHeaders, "", true, false, true, "did not approve the nested Dagger session"},
+		{"shared checkpoint", sharedHeaders, "checkpoint", true, false, true, "did not approve the nested Dagger session"},
+		{"old provider", privateHeaders, "checkpoint", true, false, true, "did not approve the nested Dagger session"},
+		{"unrequested sharing", sharedHeaders, "", false, false, false, "does not support private VM leases"},
+		{"debug session", privateHeaders, "", true, true, false, "did not approve the nested Dagger session"},
+		{"legacy sharing", metadata.Pairs(mac.SharedLeaseHeader, "1"), "", true, false, true, "does not support private VM leases"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -101,7 +103,7 @@ func TestMacRunNegotiatesSharedContainer(t *testing.T) {
 			}
 			stream := &testMacLeaseStream{header: tc.headers, ready: &mac.LeaseResponse{Id: "test", NestedSessionPort: 12345}}
 			client := &testMacClient{stream: stream}
-			err := Run(ctx, client, &mac.LeaseRequest{PrivateMachine: true},
+			err := Run(ctx, client, &mac.LeaseRequest{PrivateMachine: true, State: tc.state},
 				Action{Args: []string{"/usr/bin/true"}, Workdir: ".", Root: root}, nil, t.TempDir())
 			require.ErrorContains(t, err, tc.wantErr)
 			md, _ := metadata.FromOutgoingContext(client.ctx)

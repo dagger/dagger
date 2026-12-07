@@ -621,6 +621,9 @@ func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.Obje
 	if err != nil {
 		return err
 	}
+	if _, err := action.Self().Snapshot.GetOrEval(ctx, action.Result); err != nil {
+		return err
+	}
 	ref, err := q.SnapshotManager().New(ctx, nil)
 	if err != nil {
 		return err

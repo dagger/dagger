@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 func TestSharedContainerRequiresAnUnprivilegedVMBase(t *testing.T) {
@@ -85,6 +87,13 @@ func TestSharedSnapshotWorkspaceWait(t *testing.T) {
 	unlock, err := p.lockSnapshotWorkspace(t.Context(), "vm", "/one")
 	require.NoError(t, err)
 	other, err := p.lockSnapshotWorkspace(t.Context(), "vm", "/two")
+	require.NoError(t, err)
+	other()
+
+	nested := metadata.NewIncomingContext(t.Context(), metadata.Pairs(NestedMacAncestorHeader, "1"))
+	_, err = p.lockSnapshotWorkspace(nested, "vm", "/one")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	other, err = p.lockSnapshotWorkspace(nested, "vm", "/two")
 	require.NoError(t, err)
 	other()
 
