@@ -320,7 +320,7 @@ func writeMatrixRows(out io.Writer, group listedMatrix) {
 		}
 	}
 
-	if uniform {
+	if uniform && len(columns) > 1 {
 		slices.SortFunc(queries, func(a, b []dagaddress.Pair) int {
 			return slices.CompareFunc(a, b, func(x, y dagaddress.Pair) int {
 				return strings.Compare(x.Key, y.Key)
