@@ -19,15 +19,12 @@ docker = "unix:///var/run/docker.sock"
 
 [modules.docs]
 source = ".dagger/modules/docs-dev"
-legacy-default-path = true
 
 [modules.dotnet-client]
 source = ".dagger/modules/dotnet-client-dev"
-legacy-default-path = true
 
 [modules.elixir-client]
 source = ".dagger/modules/elixir-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
@@ -38,7 +35,6 @@ legacy-default-path = true
 
 [modules.go-client]
 source = ".dagger/modules/go-client-dev"
-legacy-default-path = true
 
 [modules.golang]
 source = "github.com/dagger/go@v0.5.0"
@@ -95,7 +91,6 @@ version = "4.0.1"
 
 [modules.java-client]
 source = ".dagger/modules/java-client-dev"
-legacy-default-path = true
 
 [modules.markdown-lint]
 source = "modules/markdownlint"
@@ -105,7 +100,6 @@ check.skip = ["fix/stale"]
 
 [modules.php-client]
 source = ".dagger/modules/php-client-dev"
-legacy-default-path = true
 
 [modules.ps-analyzer]
 source = "dagger.io/dotnet/PsScriptAnalyzer"
@@ -113,7 +107,6 @@ legacy-default-path = true
 
 [modules.python-client]
 source = ".dagger/modules/python-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
@@ -158,7 +151,6 @@ legacy-default-path = true
 
 [modules.typescript-client]
 source = ".dagger/modules/typescript-client-dev"
-legacy-default-path = true
 # lint-typescript fails on whatever format would change.
 check.skip = ["format/stale"]
 
