@@ -6,9 +6,9 @@ import (
 	"sync"
 
 	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/dagger/dagger/internal/buildkit/identity"
-	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/slog"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/internal/buildkit/identity"
 	"github.com/dagger/dagger/util/layercopy"
 )
 
