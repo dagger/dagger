@@ -907,6 +907,11 @@ func TestWorkspaceCommitIdentityDocsViews(t *testing.T) {
 			require.NotNil(t, field)
 			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(field.Description, "owner's approval"), "%s %s", view, name)
 		}
+		for _, name := range []string{"authorName", "authorEmail"} {
+			arg := fields.ForName("withCommit").Arguments.ForName(name)
+			require.NotNil(t, arg)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(arg.Description, "owner's approval"), "%s %s", view, name)
+		}
 	}
 }
 
