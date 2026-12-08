@@ -563,10 +563,18 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 			return errors.New("worker did not return the Mac output archive")
 		}
 		p := filepath.Join(dest, outputArchive)
-		if _, err := c.ReadBlobToFile(ctx, digest, p); err != nil {
+		transferCtx, transfer := startMacSpan(ctx, "Transfer Mac output archive")
+		moved, err := c.ReadBlobToFile(transferCtx, digest, p)
+		if moved != nil {
+			transfer.SetAttributes(attribute.Int64("dagger.io/mac.output.downloaded_bytes", moved.RealMoved))
+		}
+		endMacSpan(transfer, &err)
+		if err != nil {
 			return err
 		}
-		entries, bytes, err := validateWorkspaceOutputs(ctx, p, actionOutputPaths(a))
+		validationCtx, validation := startMacSpan(ctx, "Validate Mac output archive")
+		entries, bytes, err := validateWorkspaceOutputs(validationCtx, p, actionOutputPaths(a))
+		endMacSpan(validation, &err)
 		if err != nil {
 			return err
 		}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/pkg/xattr"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 //go:embed workspace.pl
@@ -84,22 +85,36 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	hash.Write(scriptHash[:])
 	simulatorHash := sha256.Sum256(simulatorScript)
 	hash.Write(simulatorHash[:])
-	err = writeWorkspace(ctx, src, io.MultiWriter(f, hash), paths)
-	if err := errors.Join(err, paths.Flush(), manifest.Close(), f.Close()); err != nil {
+	archive := bufio.NewWriterSize(io.MultiWriter(f, hash), 128*1024)
+	entries, payloadBytes, err := writeWorkspace(ctx, src, archive, paths)
+	if err := errors.Join(err, archive.Flush(), paths.Flush(), manifest.Close(), f.Close()); err != nil {
 		return nil, err
 	}
+	info, err := os.Stat(f.Name())
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(
+		attribute.Int("dagger.io/mac.input.entries", entries),
+		attribute.Int64("dagger.io/mac.input.payload.bytes", payloadBytes),
+		attribute.Int64("dagger.io/mac.input.archive.bytes", info.Size()),
+	)
 	w.Digest = fmt.Sprintf("sha256:%x", hash.Sum(nil))
 	return w, nil
 }
 
 // WriteInputArchive writes a canonical tar archive of the files under root.
 func WriteInputArchive(ctx context.Context, root string, dst io.Writer) error {
-	return writeWorkspace(ctx, root, dst, io.Discard)
+	_, _, err := writeWorkspace(ctx, root, dst, io.Discard)
+	return err
 }
 
-func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) error {
+func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) (int, int64, error) {
 	tw := tar.NewWriter(dst)
 	links := make(map[fileIdentity]string)
+	copyBuffer := make([]byte, 32*1024)
+	var entries int
+	var bytes int64
 	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -169,6 +184,7 @@ func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) erro
 		if err := tw.WriteHeader(h); err != nil {
 			return err
 		}
+		entries++
 		if h.Typeflag != tar.TypeReg {
 			return nil
 		}
@@ -176,10 +192,11 @@ func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) erro
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(tw, workspaceReader{ctx, f})
+		n, err := io.CopyBuffer(tw, workspaceReader{ctx, f}, copyBuffer)
+		bytes += n
 		return errors.Join(err, f.Close())
 	})
-	return errors.Join(err, tw.Close())
+	return entries, bytes, errors.Join(err, tw.Close())
 }
 
 type workspaceReader struct {
@@ -286,7 +303,7 @@ func WithWorkspaceOutputs(ctx context.Context, root string, outputs []string, ap
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, os.RemoveAll(dest)) }()
-	if _, _, err := readWorkspaceOutputs(ctx, archive, size, dest, outputs); err != nil {
+	if err := unpackWorkspaceOutputs(ctx, archive, size, dest, outputs); err != nil {
 		return err
 	}
 	return apply(dest)
@@ -309,7 +326,18 @@ func ExtractFullWorkspace(ctx context.Context, root, dest string) (rerr error) {
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
-	_, _, err = readWorkspaceOutputs(ctx, archive, size, dest, []string{"."})
+	return unpackWorkspaceOutputs(ctx, archive, size, dest, []string{"."})
+}
+
+func unpackWorkspaceOutputs(ctx context.Context, archive io.Reader, size int64, dest string, outputs []string) (rerr error) {
+	ctx, span := startMacSpan(ctx, "Unpack Mac outputs")
+	defer endMacSpan(span, &rerr)
+	entries, bytes, err := readWorkspaceOutputs(ctx, archive, size, dest, outputs)
+	span.SetAttributes(
+		attribute.Int("dagger.io/mac.output.entries", entries),
+		attribute.Int64("dagger.io/mac.output.bytes", bytes),
+		attribute.Int64("dagger.io/mac.output.archive.bytes", size),
+	)
 	return err
 }
 
