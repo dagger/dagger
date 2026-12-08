@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -41,7 +42,7 @@ func TestHandleBuiltOnce(t *testing.T) {
 			objects: map[receivedObjectKey]dang.Value{},
 			local:   collectDangLocalTypes(env),
 			built:   built,
-			handles: map[string]dang.Value{},
+			handles: &sync.Map{},
 			readObject: func(_ context.Context, typeName, id string) (map[string]any, error) {
 				reads++
 				return map[string]any{"name": typeName + " " + id}, nil
@@ -85,7 +86,7 @@ func TestHandleKeptByType(t *testing.T) {
 				objects: map[receivedObjectKey]dang.Value{},
 				local:   collectDangLocalTypes(env),
 				built:   built,
-				handles: map[string]dang.Value{},
+				handles: &sync.Map{},
 				readObject: func(_ context.Context, typeName, id string) (map[string]any, error) {
 					if typeName != "Box" {
 						return nil, errors.New("not a " + typeName)

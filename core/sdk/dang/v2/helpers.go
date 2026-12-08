@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Khan/genqlient/graphql"
 	"github.com/charmbracelet/x/ansi"
@@ -746,7 +747,14 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 			return core.ModuleObjectSDKFields(ctx, module.result, typeName, id)
 		}
 		conv.built = built
-		conv.handles = map[string]dang.Value{}
+		conv.handles = &sync.Map{}
+		conv.defs = dangObjectDefs(module.result.Self())
+	}
+	// calling is the context the module's own code runs with, whose calls of
+	// engine objects go through the engine.
+	calling := ctx
+	if module.result.Self() != nil {
+		calling = dang.ContextWithMethodDispatch(ctx, newDangDispatch(conv))
 	}
 
 	var fnType *hm.FunctionType
@@ -795,7 +803,7 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	}
 
 	if fnCall.Name == "" {
-		return parentConstructor.Call(ctx, env, argMap)
+		return parentConstructor.Call(calling, env, argMap)
 	}
 
 	parentModEnv, selfEnv, err := conv.receiver(ctx, parentConstructor, parentID, parentState)
@@ -812,14 +820,17 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 		}
 	}
 
-	call := &dang.FunCall{
-		Fun: &dang.Select{
-			Receiver: &dang.ValueNode{Val: parentModEnv},
-			Field:    &dang.Symbol{Name: fnCall.Name},
-		},
-		Args: args,
+	// The function the engine asked for is entered here: selecting it is not a
+	// call the module makes, which would go back to the engine.
+	entry, err := (&dang.Select{
+		Receiver: &dang.ValueNode{Val: parentModEnv},
+		Field:    &dang.Symbol{Name: fnCall.Name},
+	}).Eval(ctx, bodyEnv)
+	if err != nil {
+		return nil, err
 	}
-	return call.Eval(ctx, bodyEnv)
+	call := &dang.FunCall{Fun: &dang.ValueNode{Val: entry}, Args: args}
+	return call.Eval(calling, bodyEnv)
 }
 
 // receiver is the object a function is called on, and the scope for the call to
@@ -865,6 +876,18 @@ func (c dangConverter) receiver(ctx context.Context, constructor *dang.Construct
 		parentModEnv.Bind(name, dangVal, dang.PrivateVisibility)
 	}
 	return parentModEnv, parentModEnv, nil
+}
+
+// dangObjectDefs are mod's object types, by their names in its source.
+func dangObjectDefs(mod *core.Module) map[string]*core.ObjectTypeDef {
+	defs := map[string]*core.ObjectTypeDef{}
+	for _, res := range mod.ObjectDefs {
+		if def := res.Self(); def != nil && def.AsObject.Valid {
+			obj := def.AsObject.Value.Self()
+			defs[obj.OriginalName] = obj
+		}
+	}
+	return defs
 }
 
 type dangLocalTypes struct {
@@ -1682,7 +1705,9 @@ type dangConverter struct {
 	local      dangLocalTypes
 	readObject func(ctx context.Context, typeName, id string) (map[string]any, error)
 	built      *builtObjects
-	handles    map[string]dang.Value // by type name and ID
+	handles    *sync.Map // by type name and ID
+	// defs are the module's object types, by their names in its source.
+	defs map[string]*core.ObjectTypeDef
 }
 
 type receivedObjectKey struct {
@@ -1779,7 +1804,7 @@ func (c dangConverter) convertObjectID(ctx context.Context, id string, modType *
 	// module-namespaced in the schema it queries against ("ModuleAOverlay").
 	// Resolve the local name to its namespaced schema name so the node query and
 	// inline fragment reference a type that actually exists in the schema.
-	schemaName := c.schemaTypeName(nodeFn.Schema, modType.Named)
+	schemaName := c.schemaTypeName(nodeFn.Schema, modType)
 
 	field := *nodeFn.Field
 	field.TypeRef = &introspection.TypeRef{
@@ -1818,14 +1843,15 @@ func knownObjectID(id string) string {
 	return id
 }
 
-// schemaTypeName maps a (possibly module-local) type name to the name it has in
-// the given schema. A name already present is returned as-is (e.g. a dependency
-// type, already namespaced). Otherwise it's one of the executing module's own
-// local types and is namespaced to match what the engine installed (requires
+// schemaTypeName is the name typ has in the given schema. One of the executing
+// module's own types is namespaced to match what the engine installed (requires
 // the SELF_CALLS feature so the module's own types are present in its runtime
-// schema).
-func (c dangConverter) schemaTypeName(schema *introspection.Schema, name string) string {
-	if schema != nil && schema.Types.Get(name) != nil {
+// schema), even when its name also is a core type's, which it shadows. Any
+// other name already present is returned as-is (e.g. a dependency type, already
+// namespaced).
+func (c dangConverter) schemaTypeName(schema *introspection.Schema, typ *dang.Type) string {
+	name := typ.Named
+	if !c.local.contains(typ) && schema != nil && schema.Types.Get(name) != nil {
 		return name
 	}
 	namespaced := c.module.namer.NamespaceObject(name, c.module.name, c.module.originalName)

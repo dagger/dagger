@@ -43,6 +43,22 @@ func (c *Check) runFunction(ctx context.Context) error {
 	})
 }
 
+// FunctionBodyFields are the fields of mod's API that run fn's body as it is
+// written, the first on fn's object and each other on the one before it: fn's
+// own field, except from the view where that field only plans a Check or a
+// Generator. A check's body then has a hidden field of its own, and a
+// generator's is the Generator's changeset.
+func (mod *Module) FunctionBodyFields(fn *Function) []string {
+	switch {
+	case fn.AuthoredReturnType.Self() == nil || BeforeVersion(fn.ProjectionVersion()).Contains(mod.coreView()):
+		return []string{fn.Name}
+	case fn.IsGenerator:
+		return []string{fn.Name, "changeset"}
+	default:
+		return []string{checkRunFieldName(fn.Name)}
+	}
+}
+
 // checkRunFieldName is the hidden field that runs a check function's body.
 func checkRunFieldName(function string) string {
 	return "__check_" + function

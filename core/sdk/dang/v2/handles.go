@@ -110,8 +110,12 @@ func (b *builtObjects) forget(key string, ptr weak.Pointer[dang.Object]) {
 	}
 }
 
-// dangHandles maps each Dang object built from an engine object to that
-// object's ID, for as long as the Dang object is in use.
+// A handle is an object the engine can name: one built from an ID, whether the
+// engine handed it to the function as its receiver or an argument, returned it
+// from a call, or had it stored in a field of another object. An object built
+// inline, in a handle's fields or by the module, is a plain value.
+//
+// dangHandles maps each handle to its ID, for as long as it is in use.
 var dangHandles sync.Map // weak.Pointer[dang.Object] -> string
 
 func rememberDangHandle(obj *dang.Object, id string) {
@@ -153,6 +157,8 @@ func (c dangConverter) convertHandle(ctx context.Context, id string, modType *da
 // names.
 func (c dangConverter) convertOwnHandle(ctx context.Context, id string, modType *dang.Type) (dang.Value, error) {
 	build := func() (*dang.Object, error) {
+		// Building reads the object; its class body calls in place, as ever.
+		ctx := dang.ContextWithMethodDispatch(ctx, nil)
 		fields, err := c.readObject(ctx, modType.Named, id)
 		if err != nil {
 			return nil, err
@@ -178,15 +184,15 @@ func (c dangConverter) convertOwnHandle(ctx context.Context, id string, modType 
 	// An ID is built as the type it is declared, which the build checks.
 	typed := modType.Named + "\x00" + id
 	if c.built == nil {
-		if val, ok := c.handles[typed]; ok {
-			return val, nil
+		if val, ok := c.handles.Load(typed); ok {
+			return val.(dang.Value), nil
 		}
 		obj, err := build()
 		if err != nil {
 			return nil, err
 		}
-		c.handles[typed] = obj
-		return obj, nil
+		kept, _ := c.handles.LoadOrStore(typed, obj)
+		return kept.(dang.Value), nil
 	}
 	obj, err := c.built.get(ctx, typed, build)
 	if err != nil {
