@@ -42,6 +42,10 @@ type pruneSnapshot struct {
 	results         map[sharedResultID]pruneSnapshotResult
 	usageIdentities map[string]pruneUsageIdentityState
 	usedBytes       int64
+	// incompleteChains counts results whose snapshot parent chains the
+	// latest usage pass had not resolved, so their identities may omit
+	// layers they retain.
+	incompleteChains int
 }
 
 type prunePlanEntry struct {
@@ -235,6 +239,17 @@ func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 				"usedBytes", snapshot.usedBytes)
 			continue
 		}
+		if snapshot.incompleteChains > 0 {
+			// Results that appeared after the measurement, or whose parent
+			// lookup failed, may retain layers the simulation then credits
+			// once their other holders are collected, so this policy can
+			// reclaim less than its target; the next pass measures again.
+			// Measuring again here, or deferring, costs a busy engine far
+			// more: new results appear during every measurement.
+			slog.Debug("dagql prune planning with unresolved snapshot chains",
+				"policyIndex", policyIdx,
+				"results", snapshot.incompleteChains)
+		}
 
 		activeClosure := pruneActiveClosure(snapshot, activeRoots)
 		candidates := c.collectPruneCandidates(ctx, policyIdx, snapshot, activeClosure, policy, now)
@@ -334,12 +349,20 @@ func (c *Cache) snapshotPruneState(activeRoots map[sharedResultID]struct{}, mode
 		return snapshot
 	}
 
+	var identitiesByResult map[sharedResultID][]string
 	if mode == pruneSnapshotDisk {
+		chains := c.usageChainsView()
+		identitiesByResult = make(map[sharedResultID][]string, len(c.resultsByID))
 		for resID, res := range c.resultsByID {
 			if res == nil {
 				continue
 			}
-			for _, usageIdentity := range cacheUsageIdentities(res) {
+			identities, incomplete := chains.expand(cacheUsageIdentities(res))
+			if incomplete {
+				snapshot.incompleteChains++
+			}
+			identitiesByResult[resID] = identities
+			for _, usageIdentity := range identities {
 				identityState := snapshot.usageIdentities[usageIdentity]
 				if identityState.ownerID == 0 || resID < identityState.ownerID {
 					identityState.ownerID = resID
@@ -392,7 +415,7 @@ func (c *Cache) snapshotPruneState(activeRoots map[sharedResultID]struct{}, mode
 			snapshotResult.directResultBytes = directResultBytes
 			snapshotResult.entry.SizeBytes = directResultBytes
 		} else {
-			usageIdentities := cacheUsageIdentities(res)
+			usageIdentities := identitiesByResult[resID]
 			sizeBytes := int64(0)
 			for _, measured := range res.cacheUsageSizeByIdentity {
 				if measured > 0 {
