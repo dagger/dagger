@@ -45,6 +45,9 @@ type dangModule struct {
 	name         string     // installed, namespaced module name
 	originalName string     // module name as written in source
 	namer        core.Namer // the naming rules of the module's engine version
+	// result is the module whose own objects arrive as IDs; unset when its
+	// calls are given objects as fields.
+	result dagql.ObjectResult[*core.Module]
 }
 
 func (r *runtime) eval(
@@ -60,12 +63,16 @@ func (r *runtime) eval(
 	// environment; a function call never reads object directives.
 	forTypeDefs := fnCall.ParentName == ""
 	src := r.modSource.Self()
+	// The objects built in a shared evaluation, which its calls share.
+	var built *builtObjects
 	return evalDangSource(ctx, query, r.modSource, schemaFile, nestedClientMetadata, inertAttachables, fnCall, moduleContext, forTypeDefs, func(ctx context.Context, modSrcDir string) (dang.ValueScope, error) {
 		return runStagedDangSource(ctx, src, modSrcDir, func(ctx context.Context, source stagedDangSource, staged bool) (dang.ValueScope, error) {
 			if forTypeDefs || !staged {
 				return dang.RunDir(ctx, source.dir, false)
 			}
-			return runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
+			env, shared, err := runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
+			built = shared
+			return env, err
 		})
 	}, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
 		if fnCall.ParentName == "" {
@@ -81,9 +88,9 @@ func (r *runtime) eval(
 		}
 
 		self := moduleContext.Self()
-		module := dangModule{name: self.Name(), originalName: self.OriginalName, namer: self.Namer()}
+		module := dangModule{name: self.Name(), originalName: self.OriginalName, namer: self.Namer(), result: moduleContext}
 
-		result, err := callDangFunction(ctx, env, fnCall, module)
+		result, err := callDangFunction(ctx, env, fnCall, module, built)
 		if err != nil {
 			return nil, returnRaisedError(ctx, fnCall, err)
 		}
@@ -92,7 +99,11 @@ func (r *runtime) eval(
 			slog.Debug("failed to flush telemetry after Dang eval", "error", flushErr)
 		}
 
-		return json.Marshal(result)
+		encoded, err := encodeDangResult(ctx, result)
+		if err != nil {
+			return nil, fmt.Errorf("encode result: %w", err)
+		}
+		return json.Marshal(encoded)
 	})
 }
 
@@ -198,8 +209,9 @@ func evalDangSource(
 			} else if self := moduleContext.Self(); self != nil {
 				selfSource = &core.ModuleSource{ModuleName: self.Name(), ModuleOriginalName: self.OriginalName, EngineVersion: selfSource.EngineVersion}
 			}
+			ctx = withDangCallClient(ctx, gqlClient)
 			ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
-				Name: "Dagger", Client: gqlClient, Schema: ensureModuleSelfTypes(ctx, schema, selfSource, modSrcDir), AutoImport: true,
+				Name: "Dagger", Client: dangCallClient{}, Schema: ensureModuleSelfTypes(ctx, schema, selfSource, modSrcDir), AutoImport: true,
 			})
 
 			env, err = runSource(ctx, modSrcDir)
@@ -700,7 +712,7 @@ func runDangDirForModuleTypes(ctx context.Context, dirPath string) (dang.ValueSc
 	return env, nil
 }
 
-func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.FunctionCall, module dangModule) (dang.Value, error) {
+func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.FunctionCall, module dangModule, built *builtObjects) (dang.Value, error) {
 	inputArgs := make(map[string][]byte, len(fnCall.InputArgs))
 	for _, arg := range fnCall.InputArgs {
 		inputArgs[arg.Name] = []byte(arg.Value)
@@ -714,7 +726,7 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 		return nil, fmt.Errorf("unknown parent type: %s", fnCall.ParentName)
 	}
 
-	parentState, err := decodeReceivedParent(ctx, fnCall.Parent)
+	parentID, parentState, err := decodeReceivedParent(ctx, fnCall.Parent)
 	if err != nil {
 		return nil, fmt.Errorf("unmarshal parent: %w", err)
 	}
@@ -728,6 +740,14 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	// Argument and parent-state values are converted against the captured
 	// closure and the executing module's identity (for local-type namespacing).
 	conv := dangConverter{env: parentClosure, module: module, objects: map[receivedObjectKey]dang.Value{}}
+	if module.result.Self() != nil {
+		conv.local = collectDangLocalTypes(env)
+		conv.readObject = func(ctx context.Context, typeName, id string) (map[string]any, error) {
+			return core.ModuleObjectSDKFields(ctx, module.result, typeName, id)
+		}
+		conv.built = built
+		conv.handles = map[string]dang.Value{}
+	}
 
 	var fnType *hm.FunctionType
 	if fnCall.Name == "" {
@@ -778,37 +798,18 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 		return parentConstructor.Call(ctx, env, argMap)
 	}
 
-	parentModEnv := dang.NewObject(parentModType)
-
-	for name, value := range parentState {
-		if name == "__daggerCollectionBase" {
-			base, ok := value.(string)
-			if !ok {
-				return nil, fmt.Errorf("invalid collection base %T", value)
-			}
-			parentModEnv.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
-			continue
-		}
-		scheme, found := parentModType.SchemeOf(name)
-		if !found {
-			return nil, fmt.Errorf("unknown field: %s", name)
-		}
-		fieldType, isMono := scheme.Type()
-		if !isMono {
-			return nil, fmt.Errorf("non-monotype field %s", name)
-		}
-		dangVal, err := conv.convert(ctx, value, fieldType)
-		if err != nil {
-			return nil, fmt.Errorf("convert field %s: %w", name, err)
-		}
-		parentModEnv.Bind(name, dangVal, dang.PrivateVisibility)
+	parentModEnv, selfEnv, err := conv.receiver(ctx, parentConstructor, parentID, parentState)
+	if err != nil {
+		return nil, err
 	}
 
-	bodyEnv := dang.CreateOverlayValueScope(parentModEnv, parentClosure)
-	bodyEnv.EnterSelf(parentModEnv)
-	_, err = dang.EvaluateFormsWithPhases(ctx, parentConstructor.ObjectBodyForms, bodyEnv)
-	if err != nil {
-		return nil, fmt.Errorf("evaluating class body for %s: %w", parentConstructor.ObjectName, err)
+	bodyEnv := dang.CreateOverlayValueScope(selfEnv, parentClosure)
+	bodyEnv.EnterSelf(selfEnv)
+	if parentID == "" {
+		_, err = dang.EvaluateFormsWithPhases(ctx, parentConstructor.ObjectBodyForms, bodyEnv)
+		if err != nil {
+			return nil, fmt.Errorf("evaluating class body for %s: %w", parentConstructor.ObjectName, err)
+		}
 	}
 
 	call := &dang.FunCall{
@@ -819,6 +820,51 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 		Args: args,
 	}
 	return call.Eval(ctx, bodyEnv)
+}
+
+// receiver is the object a function is called on, and the scope for the call to
+// make its own: the object itself, unless it is one built from its ID, which
+// other calls share and which this one must not write.
+func (c dangConverter) receiver(ctx context.Context, constructor *dang.ConstructorFunction, id string, state map[string]any) (receiver, self *dang.Object, _ error) {
+	if id != "" {
+		val, err := c.convertOwnHandle(ctx, id, constructor.ObjectType)
+		if err != nil {
+			return nil, nil, fmt.Errorf("receiver: %w", err)
+		}
+		obj, ok := val.(*dang.Object)
+		if !ok {
+			return nil, nil, fmt.Errorf("receiver: expected an object, got %T", val)
+		}
+		return obj, obj.Derive(true).(*dang.Object), nil
+	}
+
+	parentModType := constructor.ObjectType
+	parentModEnv := dang.NewObject(parentModType)
+
+	for name, value := range state {
+		if name == "__daggerCollectionBase" {
+			base, ok := value.(string)
+			if !ok {
+				return nil, nil, fmt.Errorf("invalid collection base %T", value)
+			}
+			parentModEnv.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
+			continue
+		}
+		scheme, found := parentModType.SchemeOf(name)
+		if !found {
+			return nil, nil, fmt.Errorf("unknown field: %s", name)
+		}
+		fieldType, isMono := scheme.Type()
+		if !isMono {
+			return nil, nil, fmt.Errorf("non-monotype field %s", name)
+		}
+		dangVal, err := c.convert(ctx, value, fieldType)
+		if err != nil {
+			return nil, nil, fmt.Errorf("convert field %s: %w", name, err)
+		}
+		parentModEnv.Bind(name, dangVal, dang.PrivateVisibility)
+	}
+	return parentModEnv, parentModEnv, nil
 }
 
 type dangLocalTypes struct {
@@ -1628,6 +1674,15 @@ type dangConverter struct {
 	// objects holds the objects this call has rebuilt, so an object received
 	// in many places is rebuilt once.
 	objects map[receivedObjectKey]dang.Value
+
+	// local are the module's own types, whose objects arrive as IDs, and
+	// readObject reads one's fields from the engine. built keeps the objects
+	// built from them for the calls sharing the evaluation; handles keeps this
+	// call's, when it has an evaluation of its own.
+	local      dangLocalTypes
+	readObject func(ctx context.Context, typeName, id string) (map[string]any, error)
+	built      *builtObjects
+	handles    map[string]dang.Value // by type name and ID
 }
 
 type receivedObjectKey struct {
@@ -1676,6 +1731,9 @@ func (c dangConverter) convertString(ctx context.Context, val string, fieldType 
 	case dang.ScalarKind:
 		return dang.ScalarValue{Val: val, ScalarType: modType}, nil
 	default:
+		if modType.Kind == dang.ObjectKind && c.local.contains(modType) {
+			return c.convertHandle(ctx, val, modType)
+		}
 		return c.convertObjectID(ctx, val, modType)
 	}
 }
@@ -1879,7 +1937,9 @@ func evaluateDangClassBody(ctx context.Context, env dang.ValueScope, mod dang.Ty
 		return nil
 	}
 
-	bodyEnv := dang.CreateOverlayValueScope(modVal, env)
+	// The class is built in the scope of the file declaring it, whichever call
+	// builds the object: its methods keep that scope.
+	bodyEnv := dang.CreateOverlayValueScope(modVal, constructorFn.Closure)
 	bodyEnv.EnterSelf(modVal)
 	_, err = dang.EvaluateFormsWithPhases(ctx, constructorFn.ObjectBodyForms, bodyEnv)
 	if err != nil {

@@ -191,7 +191,7 @@ func EntrypointSources(
 				ParentName: entrypointName,
 				Parent:     core.JSON("{}"),
 				InputArgs:  []*core.FunctionCallArgValue{workspaceArg},
-			}, module)
+			}, module, nil)
 			if err != nil {
 				return err
 			}

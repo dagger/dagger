@@ -343,6 +343,11 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 }
 
 func (t *ListType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
+	return t.convertToSDKInput(ctx, value, t.Underlying.ConvertToSDKInput)
+}
+
+// convertToSDKInput converts a list value, each item by convert.
+func (t *ListType) convertToSDKInput(ctx context.Context, value dagql.Typed, convert func(context.Context, dagql.Typed) (any, error)) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -356,7 +361,7 @@ func (t *ListType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (an
 		if err != nil {
 			return nil, err
 		}
-		resultList[i-1], err = t.Underlying.ConvertToSDKInput(ctx, item)
+		resultList[i-1], err = convert(ctx, item)
 		if err != nil {
 			return nil, err
 		}
@@ -454,6 +459,11 @@ func (t *NullableType) ConvertFromSDKResult(ctx context.Context, value any) (dag
 }
 
 func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
+	return t.convertToSDKInput(ctx, value, t.Inner.ConvertToSDKInput)
+}
+
+// convertToSDKInput converts an optional value, a present one by convert.
+func (t *NullableType) convertToSDKInput(ctx context.Context, value dagql.Typed, convert func(context.Context, dagql.Typed) (any, error)) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -462,7 +472,7 @@ func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed)
 		if !present || val == nil {
 			return nil, nil
 		}
-		return t.Inner.ConvertToSDKInput(ctx, val)
+		return convert(ctx, val)
 	}
 	opt, ok := value.(dagql.Derefable)
 	if !ok {
@@ -472,7 +482,7 @@ func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed)
 	if !present {
 		return nil, nil
 	}
-	result, err := t.Inner.ConvertToSDKInput(ctx, val)
+	result, err := convert(ctx, val)
 	if err != nil {
 		return nil, err
 	}

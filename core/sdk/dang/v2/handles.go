@@ -1,0 +1,399 @@
+package dangv2
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	goruntime "runtime"
+	"sync"
+	"weak"
+
+	"github.com/Khan/genqlient/graphql"
+	"github.com/vito/dang/v2/pkg/dang"
+	"github.com/zeebo/xxh3"
+
+	"github.com/dagger/dagger/core"
+)
+
+// A Dang module's own objects arrive in a function call as their engine IDs
+// rather than as their fields. The SDK builds an object in Dang from the
+// engine's fields, shares it among the calls using it that share a module
+// evaluation, and sends it back as its ID while nothing has changed it.
+
+// builtObjects shares the objects built in one evaluation among the calls using
+// them. An object is found again for as long as anything references it, a
+// running call or an object that holds it, and is freed with the last of those:
+// nothing is kept that isn't in use. Calls that want an object not yet built
+// share one build.
+type builtObjects struct {
+	mu      sync.Mutex
+	objects map[string]weak.Pointer[dang.Object]
+	builds  map[string]*objectBuild
+}
+
+type objectBuild struct {
+	// done is closed once obj, err and ownerCanceled are set.
+	done chan struct{}
+	obj  *dang.Object
+	err  error
+	// ownerCanceled says the build failed once the call running it was
+	// canceled.
+	ownerCanceled bool
+}
+
+func newBuiltObjects() *builtObjects {
+	return &builtObjects{objects: map[string]weak.Pointer[dang.Object]{}, builds: map[string]*objectBuild{}}
+}
+
+// get returns the object for key, building it if none is in use.
+func (b *builtObjects) get(ctx context.Context, key string, build func() (*dang.Object, error)) (*dang.Object, error) {
+	for {
+		b.mu.Lock()
+		if obj := b.objects[key].Value(); obj != nil {
+			b.mu.Unlock()
+			return obj, nil
+		}
+		running, joined := b.builds[key]
+		if !joined {
+			running = &objectBuild{done: make(chan struct{})}
+			b.builds[key] = running
+			b.mu.Unlock()
+			return b.run(ctx, key, running, build)
+		}
+		b.mu.Unlock()
+		select {
+		case <-running.done:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+		// A build that failed once its own call was canceled says nothing about
+		// this one, which builds again.
+		if running.ownerCanceled && ctx.Err() == nil {
+			continue
+		}
+		return running.obj, running.err
+	}
+}
+
+func (b *builtObjects) run(ctx context.Context, key string, running *objectBuild, build func() (*dang.Object, error)) (*dang.Object, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			// The panic goes on to its caller; those waiting get an error.
+			running.obj, running.err = nil, errors.New("building the object panicked")
+		}
+		b.mu.Lock()
+		delete(b.builds, key)
+		if running.err == nil {
+			ptr := weak.Make(running.obj)
+			b.objects[key] = ptr
+			goruntime.AddCleanup(running.obj, func(ptr weak.Pointer[dang.Object]) { b.forget(key, ptr) }, ptr)
+		}
+		b.mu.Unlock()
+		close(running.done)
+	}()
+	running.obj, running.err = build()
+	running.ownerCanceled = running.err != nil && ctx.Err() != nil
+	returned = true
+	return running.obj, running.err
+}
+
+// forget drops the entry for a freed object, unless another has taken its place.
+func (b *builtObjects) forget(key string, ptr weak.Pointer[dang.Object]) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.objects[key] == ptr {
+		delete(b.objects, key)
+	}
+}
+
+// dangHandles maps each Dang object built from an engine object to that
+// object's ID, for as long as the Dang object is in use.
+var dangHandles sync.Map // weak.Pointer[dang.Object] -> string
+
+func rememberDangHandle(obj *dang.Object, id string) {
+	key := weak.Make(obj)
+	if _, known := dangHandles.LoadOrStore(key, id); !known {
+		goruntime.AddCleanup(obj, func(key weak.Pointer[dang.Object]) { dangHandles.Delete(key) }, key)
+	}
+}
+
+// dangHandleID returns the ID of the engine object obj still is: obj, or the
+// object obj is an unchanged copy of, was built from it.
+func dangHandleID(obj *dang.Object) (string, bool) {
+	for o := obj; o != nil && o.Mod == obj.Mod; o = o.Parent {
+		if id, ok := dangHandles.Load(weak.Make(o)); ok {
+			return id.(string), true
+		}
+		// A copy holds only what was written to it: a method's receiver is an
+		// empty one, a changed object is not.
+		if len(o.Values) > 0 {
+			break
+		}
+	}
+	return "", false
+}
+
+// convertHandle returns the value of the module's type modType that id names:
+// the object itself, or, for an object that is not the module's own, which a
+// field of another module's object can hold, the engine object, with none of
+// its private fields read.
+func (c dangConverter) convertHandle(ctx context.Context, id string, modType *dang.Type) (dang.Value, error) {
+	val, err := c.convertOwnHandle(ctx, id, modType)
+	if errors.Is(err, core.ErrNotOwnObject) {
+		return c.convertObjectID(ctx, id, modType)
+	}
+	return val, err
+}
+
+// convertOwnHandle returns the module's own object of type modType that id
+// names.
+func (c dangConverter) convertOwnHandle(ctx context.Context, id string, modType *dang.Type) (dang.Value, error) {
+	build := func() (*dang.Object, error) {
+		fields, err := c.readObject(ctx, modType.Named, id)
+		if err != nil {
+			return nil, err
+		}
+		received, err := receivedEngineFields(fields)
+		if err != nil {
+			return nil, err
+		}
+		conv := c
+		conv.objects = map[receivedObjectKey]dang.Value{}
+		val, err := conv.convertObject(ctx, received, modType)
+		if err != nil {
+			return nil, err
+		}
+		obj, ok := val.(*dang.Object)
+		if !ok {
+			return nil, fmt.Errorf("expected an object for %s, got %T", modType.Named, val)
+		}
+		rememberDangHandle(obj, id)
+		return obj, nil
+	}
+
+	// An ID is built as the type it is declared, which the build checks.
+	typed := modType.Named + "\x00" + id
+	if c.built == nil {
+		if val, ok := c.handles[typed]; ok {
+			return val, nil
+		}
+		obj, err := build()
+		if err != nil {
+			return nil, err
+		}
+		c.handles[typed] = obj
+		return obj, nil
+	}
+	obj, err := c.built.get(ctx, typed, build)
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// receivedEngineFields gives the engine's field values the form a call's JSON
+// decodes to, with equal objects as one. It copies them: the engine keeps its
+// own.
+func receivedEngineFields(fields map[string]any) (*receivedObject, error) {
+	val, err := jsonForm(fields)
+	if err != nil {
+		return nil, err
+	}
+	in := receivedInterner{objects: map[xxh3.Uint128][]*receivedObject{}}
+	interned, _ := in.intern(val)
+	obj, ok := interned.(*receivedObject)
+	if !ok {
+		return nil, fmt.Errorf("expected an object, got %T", interned)
+	}
+	return obj, nil
+}
+
+func jsonForm(val any) (any, error) {
+	switch v := val.(type) {
+	case nil, bool, string, json.Number:
+		return v, nil
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for name, field := range v {
+			converted, err := jsonForm(field)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", name, err)
+			}
+			out[name] = converted
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			converted, err := jsonForm(item)
+			if err != nil {
+				return nil, fmt.Errorf("item %d: %w", i, err)
+			}
+			out[i] = converted
+		}
+		return out, nil
+	default:
+		data, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err != nil {
+			return nil, err
+		}
+		return jsonForm(decoded)
+	}
+}
+
+// encodeDangResult is what a function's result val marshals to as JSON: as val
+// marshals itself, except that an object still equal to an engine object is
+// that object's ID, and that an engine value's ID is asked for with the call's
+// context.
+func encodeDangResult(ctx context.Context, val dang.Value) (any, error) {
+	switch v := val.(type) {
+	case *dang.Object:
+		if id, ok := dangHandleID(v); ok {
+			return id, nil
+		}
+		fields := map[string]any{}
+		for _, kv := range v.Bindings(dang.PrivateVisibility) {
+			if _, isFn := kv.Value.(dang.FunctionValue); isFn {
+				continue
+			}
+			encoded, err := encodeDangResult(ctx, kv.Value)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", kv.Key, err)
+			}
+			fields[kv.Key] = encoded
+		}
+		return fields, nil
+	case dang.ListValue:
+		items := make([]any, len(v.Elements))
+		for i, item := range v.Elements {
+			encoded, err := encodeDangResult(ctx, item)
+			if err != nil {
+				return nil, fmt.Errorf("item %d: %w", i, err)
+			}
+			items[i] = encoded
+		}
+		return items, nil
+	case dang.MapValue:
+		entries := orderedResult{keys: v.Keys, values: make(map[string]any, len(v.Keys))}
+		for _, key := range v.Keys {
+			encoded, err := encodeDangResult(ctx, v.Entries[key])
+			if err != nil {
+				return nil, fmt.Errorf("entry %q: %w", key, err)
+			}
+			entries.values[key] = encoded
+		}
+		return entries, nil
+	case dang.GraphQLValue:
+		return v.ID(ctx)
+	default:
+		return v, nil
+	}
+}
+
+// orderedResult is a JSON object whose keys keep their order, as a Dang map's
+// do.
+type orderedResult struct {
+	keys   []string
+	values map[string]any
+}
+
+func (o orderedResult) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, k := range o.keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		key, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		val, err := json.Marshal(o.values[k])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(key)
+		buf.WriteByte(':')
+		buf.Write(val)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+type dangCallClientKey struct{}
+
+// dangCallClient is the engine connection of the call running, taken from its
+// context. A module's evaluation queries with it, so that the calls sharing the
+// evaluation each query on their own connection.
+type dangCallClient struct{}
+
+func withDangCallClient(ctx context.Context, client graphql.Client) context.Context {
+	return context.WithValue(ctx, dangCallClientKey{}, client)
+}
+
+func (dangCallClient) MakeRequest(ctx context.Context, req *graphql.Request, resp *graphql.Response) error {
+	client, ok := ctx.Value(dangCallClientKey{}).(graphql.Client)
+	if !ok {
+		return errors.New("no engine connection in the context of this Dang query")
+	}
+	return client.MakeRequest(ctx, req, resp)
+}
+
+// dangDeclarationsOnly reports whether the module source in dir only declares,
+// so that evaluating it once or again for each call comes to the same: no
+// top-level value or statement, and no statement in a type body, which runs
+// each time an object is built. A type body's field values are computed once for
+// an object and kept with it. (Dang does not prepare a source with scalars or
+// self blocks, which is evaluated for each call.)
+func dangDeclarationsOnly(ctx context.Context, dir string) bool {
+	files, complete := readDangSourceFiles(dir)
+	if !complete || len(files) == 0 {
+		return false
+	}
+	for _, file := range files {
+		block, err := parseDangSource(ctx, filepath.Join(dir, file.name))
+		if err != nil {
+			return false
+		}
+		for _, form := range block.Forms {
+			switch decl := form.(type) {
+			case *dang.ObjectDecl:
+				if !dangTypeBodyDeclaresOnly(decl.Value) {
+					return false
+				}
+			case *dang.InterfaceDecl, *dang.EnumDecl, *dang.UnionDecl, *dang.DirectiveDecl, *dang.ImportDecl:
+			case *dang.FieldDecl:
+				if _, isFunction := decl.Value.(*dang.FunDecl); !isFunction {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func dangTypeBodyDeclaresOnly(body *dang.Block) bool {
+	if body == nil {
+		return true
+	}
+	for _, form := range body.Forms {
+		switch form.(type) {
+		case *dang.FieldDecl, *dang.NewConstructorDecl:
+		default:
+			return false
+		}
+	}
+	return true
+}
