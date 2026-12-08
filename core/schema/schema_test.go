@@ -898,6 +898,18 @@ func TestCurrentTypeDefsAccessorsNotCached(t *testing.T) {
 	}
 }
 
+func TestPromptSchemaViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		schema := srv.SchemaForView(view)
+		visible := view == "v1.0.0-beta.33"
+		require.Equal(t, visible, schema.Query.Fields.ForName("prompt") != nil, "%s Query.prompt", view)
+		for _, name := range []string{"Prompt", "PromptAnswer"} {
+			require.Equal(t, visible, schema.Types[name] != nil, "%s %s", view, name)
+		}
+	}
+}
+
 func TestWorkspaceCommitIdentityDocsViews(t *testing.T) {
 	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
 		_, srv := newNestingTestServer(t, view)
