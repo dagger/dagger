@@ -5065,6 +5065,14 @@ type ContainerWithExecOpts struct {
 	//
 	// It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
 	TransparentHugePages bool
+	// Mount an isolated copy-on-write scratch directory at this path for the exec.
+	//
+	// The directory is discarded from the exec's output container so temporary build state (such as a compiler's incremental cache) never bloats cached snapshots or distributed caches. Its path enters the exec's cache key; its initial contents (from seedKey) never do.
+	SeedPath string
+	// Volatile affinity key selecting a best-effort prior snapshot to initialize seedPath.
+	//
+	// Never enters the exec's cache key, ID, or telemetry. If a prior successful exec with the same seedKey left state in this engine, seedPath starts as an isolated copy-on-write clone of it; otherwise it starts empty. On success, the resulting seedPath snapshot replaces the stored seed for seedKey. Use only for state that speeds up execution without changing observable outputs.
+	SeedKey string
 }
 
 // Execute a command in the container, and return a new snapshot of the container state after execution.
@@ -5122,6 +5130,14 @@ func (r *Container) WithExec(args []string, opts ...ContainerWithExecOpts) *Cont
 		// `transparentHugePages` optional argument
 		if !querybuilder.IsZeroValue(opts[i].TransparentHugePages) {
 			q = q.Arg("transparentHugePages", opts[i].TransparentHugePages)
+		}
+		// `seedPath` optional argument
+		if !querybuilder.IsZeroValue(opts[i].SeedPath) {
+			q = q.Arg("seedPath", opts[i].SeedPath)
+		}
+		// `seedKey` optional argument
+		if !querybuilder.IsZeroValue(opts[i].SeedKey) {
+			q = q.Arg("seedKey", opts[i].SeedKey)
 		}
 	}
 	q = q.Arg("args", args)

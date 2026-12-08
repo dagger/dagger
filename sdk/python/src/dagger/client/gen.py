@@ -4852,6 +4852,8 @@ class Container(Type):
         expand: bool | None = False,
         no_init: bool | None = False,
         transparent_huge_pages: bool | None = False,
+        seed_path: str | None = "",
+        seed_key: str | None = "",
     ) -> Self:
         """Execute a command in the container, and return a new snapshot of the
         container state after execution.
@@ -4928,6 +4930,23 @@ class Container(Type):
             It isn't part of the exec's cache key: an exec that differs from a
             cached one only in this setting reuses the cached result,
             whichever setting produced it.
+        seed_path:
+            Mount an isolated copy-on-write scratch directory at this path for
+            the exec.
+            The directory is discarded from the exec's output container so
+            temporary build state (such as a compiler's incremental cache)
+            never bloats cached snapshots or distributed caches. Its path
+            enters the exec's cache key; its initial contents (from seedKey)
+            never do.
+        seed_key:
+            Volatile affinity key selecting a best-effort prior snapshot to
+            initialize seedPath.
+            Never enters the exec's cache key, ID, or telemetry. If a prior
+            successful exec with the same seedKey left state in this engine,
+            seedPath starts as an isolated copy-on-write clone of it;
+            otherwise it starts empty. On success, the resulting seedPath
+            snapshot replaces the stored seed for seedKey. Use only for state
+            that speeds up execution without changing observable outputs.
         """
         _args = [
             Arg("args", args),
@@ -4946,6 +4965,8 @@ class Container(Type):
             Arg("expand", expand, False),
             Arg("noInit", no_init, False),
             Arg("transparentHugePages", transparent_huge_pages, False),
+            Arg("seedPath", seed_path, ""),
+            Arg("seedKey", seed_key, ""),
         ]
         _ctx = self._select("withExec", _args)
         return Container(_ctx)

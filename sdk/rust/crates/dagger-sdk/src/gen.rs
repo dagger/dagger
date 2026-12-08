@@ -3284,6 +3284,14 @@ pub struct ContainerWithExecOpts<'a> {
     /// Redirect the command's standard output to a file in the container. The redirected output is not logged. Example: "./stdout.txt"
     #[builder(setter(into, strip_option), default)]
     pub redirect_stdout: Option<&'a str>,
+    /// Volatile affinity key selecting a best-effort prior snapshot to initialize seedPath.
+    /// Never enters the exec's cache key, ID, or telemetry. If a prior successful exec with the same seedKey left state in this engine, seedPath starts as an isolated copy-on-write clone of it; otherwise it starts empty. On success, the resulting seedPath snapshot replaces the stored seed for seedKey. Use only for state that speeds up execution without changing observable outputs.
+    #[builder(setter(into, strip_option), default)]
+    pub seed_key: Option<&'a str>,
+    /// Mount an isolated copy-on-write scratch directory at this path for the exec.
+    /// The directory is discarded from the exec's output container so temporary build state (such as a compiler's incremental cache) never bloats cached snapshots or distributed caches. Its path enters the exec's cache key; its initial contents (from seedKey) never do.
+    #[builder(setter(into, strip_option), default)]
+    pub seed_path: Option<&'a str>,
     /// Content to write to the command's standard input. Example: "Hello world")
     #[builder(setter(into, strip_option), default)]
     pub stdin: Option<&'a str>,
@@ -5360,6 +5368,12 @@ impl Container {
         }
         if let Some(transparent_huge_pages) = opts.transparent_huge_pages {
             query = query.arg("transparentHugePages", transparent_huge_pages);
+        }
+        if let Some(seed_path) = opts.seed_path {
+            query = query.arg("seedPath", seed_path);
+        }
+        if let Some(seed_key) = opts.seed_key {
+            query = query.arg("seedKey", seed_key);
         }
         Container {
             proc: self.proc.clone(),

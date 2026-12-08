@@ -1288,6 +1288,20 @@ export type ContainerWithExecOpts = {
    * It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
    */
   transparentHugePages?: boolean
+
+  /**
+   * Mount an isolated copy-on-write scratch directory at this path for the exec.
+   *
+   * The directory is discarded from the exec's output container so temporary build state (such as a compiler's incremental cache) never bloats cached snapshots or distributed caches. Its path enters the exec's cache key; its initial contents (from seedKey) never do.
+   */
+  seedPath?: string
+
+  /**
+   * Volatile affinity key selecting a best-effort prior snapshot to initialize seedPath.
+   *
+   * Never enters the exec's cache key, ID, or telemetry. If a prior successful exec with the same seedKey left state in this engine, seedPath starts as an isolated copy-on-write clone of it; otherwise it starts empty. On success, the resulting seedPath snapshot replaces the stored seed for seedKey. Use only for state that speeds up execution without changing observable outputs.
+   */
+  seedKey?: string
 }
 
 export type ContainerWithExposedPortOpts = {
@@ -7899,6 +7913,12 @@ export class Container extends BaseClient {
    * Without this, a command gets huge pages only for memory its own program asks huge pages for, as on a host set to "madvise". That only matters on hosts with Linux 6.18 or later whose transparent huge pages are set to "always" (/sys/kernel/mm/transparent_hugepage/enabled, or a size under /sys/kernel/mm/transparent_hugepage/hugepages-*). With the usual default settings, this changes nothing. On older kernels, commands get what the host's settings give them, whether they set this or not.
    *
    * It isn't part of the exec's cache key: an exec that differs from a cached one only in this setting reuses the cached result, whichever setting produced it.
+   * @param opts.seedPath Mount an isolated copy-on-write scratch directory at this path for the exec.
+   *
+   * The directory is discarded from the exec's output container so temporary build state (such as a compiler's incremental cache) never bloats cached snapshots or distributed caches. Its path enters the exec's cache key; its initial contents (from seedKey) never do.
+   * @param opts.seedKey Volatile affinity key selecting a best-effort prior snapshot to initialize seedPath.
+   *
+   * Never enters the exec's cache key, ID, or telemetry. If a prior successful exec with the same seedKey left state in this engine, seedPath starts as an isolated copy-on-write clone of it; otherwise it starts empty. On success, the resulting seedPath snapshot replaces the stored seed for seedKey. Use only for state that speeds up execution without changing observable outputs.
    */
   withExec = (args: string[], opts?: ContainerWithExecOpts): Container => {
     const metadata = {

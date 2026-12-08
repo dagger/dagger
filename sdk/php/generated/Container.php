@@ -913,6 +913,8 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?bool $expand = false,
         ?bool $noInit = false,
         ?bool $transparentHugePages = false,
+        ?string $seedPath = '',
+        ?string $seedKey = '',
     ): Container {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
@@ -954,6 +956,12 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         }
         if (null !== $transparentHugePages) {
         $innerQueryBuilder->setArgument('transparentHugePages', $transparentHugePages);
+        }
+        if (null !== $seedPath) {
+        $innerQueryBuilder->setArgument('seedPath', $seedPath);
+        }
+        if (null !== $seedKey) {
+        $innerQueryBuilder->setArgument('seedKey', $seedKey);
         }
         return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

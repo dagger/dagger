@@ -998,7 +998,9 @@ defmodule Dagger.Container do
           {:insecure_root_capabilities, boolean() | nil},
           {:expand, boolean() | nil},
           {:no_init, boolean() | nil},
-          {:transparent_huge_pages, boolean() | nil}
+          {:transparent_huge_pages, boolean() | nil},
+          {:seed_path, String.t() | nil},
+          {:seed_key, String.t() | nil}
         ]) :: Dagger.Container.t()
   def with_exec(%__MODULE__{} = container, args, optional_args \\ []) do
     query_builder =
@@ -1024,6 +1026,8 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("expand", optional_args[:expand])
       |> QB.maybe_put_arg("noInit", optional_args[:no_init])
       |> QB.maybe_put_arg("transparentHugePages", optional_args[:transparent_huge_pages])
+      |> QB.maybe_put_arg("seedPath", optional_args[:seed_path])
+      |> QB.maybe_put_arg("seedKey", optional_args[:seed_key])
 
     %Dagger.Container{
       query_builder: query_builder,
