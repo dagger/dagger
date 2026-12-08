@@ -18,6 +18,7 @@ import (
 	cniplugins "dagger/engine-dev/internal/dagger/clients/cni-plugins"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
 	"dagger/engine-dev/internal/dagger/clients/sshfs"
+	"dagger/engine-dev/internal/dagger/clients/tini"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
 
@@ -184,7 +185,7 @@ func (build *Builder) engineBase(ctx context.Context) (*dagger.Container, error)
 
 	bins := []binAndPath{
 		{path: "/usr/bin/sshfs", file: build.sshfsBin()},
-		{path: settings.TiniPath, file: build.tini(), permissions: 0o755},
+		{path: settings.TiniPath, file: build.tini()},
 	}
 	if entire := build.gitRemoteEntireBin(); entire != nil {
 		bins = append(bins, binAndPath{path: settings.GitRemoteEntirePath, file: entire})
@@ -251,9 +252,8 @@ func (build *Builder) withEngineBinaries(ctx context.Context, ctr *dagger.Contai
 
 // binAndPath is a binary and where the engine's image installs it.
 type binAndPath struct {
-	path        string
-	file        *dagger.File
-	permissions int
+	path string
+	file *dagger.File
 }
 
 // binDir is a directory of bins, each at its path, for an image to add in one
@@ -261,7 +261,7 @@ type binAndPath struct {
 func (build *Builder) binDir(ctx context.Context, eg *errgroup.Group, bins []binAndPath) *dagger.Directory {
 	dir := core.NewDirectory()
 	for _, bin := range bins {
-		dir = dir.WithFile(bin.path, bin.file, dagger.DirectoryWithFileOpts{Permissions: bin.permissions})
+		dir = dir.WithFile(bin.path, bin.file)
 		eg.Go(func() error {
 			return build.verifyPlatform(ctx, bin.file)
 		})
@@ -510,12 +510,11 @@ func (build *Builder) daggerInit() *dagger.File {
 	return build.binary("./cmd/init")
 }
 
+// tini is the tini binary, executable, from the tini module.
 func (build *Builder) tini() *dagger.File {
-	arch := build.platformSpec.Architecture
-	return releaseFile(
-		"https://github.com/krallin/tini/releases/download/"+tiniVersion+"/tini-"+arch,
-		tiniChecksums[arch],
-	)
+	return tini.New().Binary(tini.TiniBinaryOpts{
+		Platform: build.Platform(),
+	})
 }
 
 // releaseFile downloads a file a build needs from an upstream release, and checks
