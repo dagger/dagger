@@ -27,8 +27,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 
-	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/slog"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
 const (
@@ -430,32 +430,9 @@ func (c *execSeedRemoteClient) hydrateDir(ctx context.Context, key string, destR
 		return false, nil
 	}
 
-	// Create all declared directories and parent dirs upfront.
-	for _, d := range manifest.Dirs {
-		clean, err := safeRelPath(d)
-		if err != nil {
-			return false, err
-		}
-		if err := os.MkdirAll(filepath.Join(destRoot, clean), 0o755); err != nil {
-			return false, err
-		}
-	}
-	uniqueDigests := make([]string, 0, len(manifest.Files))
-	seenDigests := make(map[string]struct{}, len(manifest.Files))
-	for _, f := range manifest.Files {
-		clean, err := safeRelPath(f.Path)
-		if err != nil {
-			return false, err
-		}
-		if dir := filepath.Dir(clean); dir != "." {
-			if err := os.MkdirAll(filepath.Join(destRoot, dir), 0o755); err != nil {
-				return false, err
-			}
-		}
-		if _, ok := seenDigests[f.SHA256]; !ok {
-			seenDigests[f.SHA256] = struct{}{}
-			uniqueDigests = append(uniqueDigests, f.SHA256)
-		}
+	uniqueDigests, err := prepareHydrateDirs(destRoot, manifest)
+	if err != nil {
+		return false, err
 	}
 
 	var mu sync.Mutex
@@ -470,7 +447,73 @@ func (c *execSeedRemoteClient) hydrateDir(ctx context.Context, key string, destR
 	var remoteFetches atomic.Int64
 	var remoteBytes atomic.Int64
 
-	// First check local blob cache; only missing digests hit the network.
+	missingDigests := c.resolveCachedBlobs(uniqueDigests, localPaths, &localHits)
+	if len(missingDigests) > 0 {
+		err := c.fetchMissingBlobs(hctx, missingDigests, func(digestHex, p string, hit bool, nBytes int64) {
+			if hit {
+				localHits.Add(1)
+			} else {
+				remoteFetches.Add(1)
+				remoteBytes.Add(nBytes)
+			}
+			mu.Lock()
+			localPaths[digestHex] = p
+			if c.blobCacheDir == "" {
+				tempCleanups = append(tempCleanups, p)
+			}
+			mu.Unlock()
+		})
+		if err != nil {
+			return false, err
+		}
+	}
+
+	if err := materializeHydrateTree(hctx, destRoot, manifest, localPaths); err != nil {
+		return false, err
+	}
+
+	slog.Info("exec seed hydrated from remote Merkle CAS",
+		"seedKey", key,
+		"files", len(manifest.Files),
+		"localBlobHits", localHits.Load(),
+		"remoteBlobsFetched", remoteFetches.Load(),
+		"remoteBytesZstd", remoteBytes.Load(),
+		"elapsedMs", time.Since(start).Milliseconds(),
+	)
+	return true, nil
+}
+
+func prepareHydrateDirs(destRoot string, manifest *ExecSeedManifest) ([]string, error) {
+	for _, d := range manifest.Dirs {
+		clean, err := safeRelPath(d)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Join(destRoot, clean), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	uniqueDigests := make([]string, 0, len(manifest.Files))
+	seenDigests := make(map[string]struct{}, len(manifest.Files))
+	for _, f := range manifest.Files {
+		clean, err := safeRelPath(f.Path)
+		if err != nil {
+			return nil, err
+		}
+		if dir := filepath.Dir(clean); dir != "." {
+			if err := os.MkdirAll(filepath.Join(destRoot, dir), 0o755); err != nil {
+				return nil, err
+			}
+		}
+		if _, ok := seenDigests[f.SHA256]; !ok {
+			seenDigests[f.SHA256] = struct{}{}
+			uniqueDigests = append(uniqueDigests, f.SHA256)
+		}
+	}
+	return uniqueDigests, nil
+}
+
+func (c *execSeedRemoteClient) resolveCachedBlobs(uniqueDigests []string, localPaths map[string]string, localHits *atomic.Int64) []string {
 	missingDigests := make([]string, 0, len(uniqueDigests))
 	for _, digestHex := range uniqueDigests {
 		if cachePath := c.blobCachePath(digestHex); cachePath != "" {
@@ -482,54 +525,35 @@ func (c *execSeedRemoteClient) hydrateDir(ctx context.Context, key string, destR
 		}
 		missingDigests = append(missingDigests, digestHex)
 	}
+	return missingDigests
+}
 
-	if len(missingDigests) > 0 {
-		usedPack, err := c.fetchBlobPack(hctx, missingDigests, func(digestHex, p string, nBytes int64) {
-			remoteFetches.Add(1)
-			remoteBytes.Add(nBytes)
-			mu.Lock()
-			localPaths[digestHex] = p
-			if c.blobCacheDir == "" {
-				tempCleanups = append(tempCleanups, p)
-			}
-			mu.Unlock()
-		})
-		if err != nil {
-			return false, err
-		}
-		if !usedPack {
-			eg, egCtx := errgroup.WithContext(hctx)
-			eg.SetLimit(execSeedTransferConcurrency)
-			for _, digestHex := range missingDigests {
-				eg.Go(func() error {
-					p, hit, nBytes, err := c.ensureLocalBlob(egCtx, digestHex)
-					if err != nil {
-						return err
-					}
-					if hit {
-						localHits.Add(1)
-					} else {
-						remoteFetches.Add(1)
-						remoteBytes.Add(nBytes)
-					}
-					mu.Lock()
-					localPaths[digestHex] = p
-					if c.blobCacheDir == "" {
-						tempCleanups = append(tempCleanups, p)
-					}
-					mu.Unlock()
-					return nil
-				})
-			}
-			if err := eg.Wait(); err != nil {
-				return false, err
-			}
-		}
+func (c *execSeedRemoteClient) fetchMissingBlobs(ctx context.Context, missingDigests []string, onBlob func(digestHex, p string, hit bool, nBytes int64)) error {
+	usedPack, err := c.fetchBlobPack(ctx, missingDigests, func(digestHex, p string, nBytes int64) {
+		onBlob(digestHex, p, false, nBytes)
+	})
+	if err != nil || usedPack {
+		return err
 	}
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(execSeedTransferConcurrency)
+	for _, digestHex := range missingDigests {
+		eg.Go(func() error {
+			p, hit, nBytes, err := c.ensureLocalBlob(egCtx, digestHex)
+			if err != nil {
+				return err
+			}
+			onBlob(digestHex, p, hit, nBytes)
+			return nil
+		})
+	}
+	return eg.Wait()
+}
 
+func materializeHydrateTree(ctx context.Context, destRoot string, manifest *ExecSeedManifest, localPaths map[string]string) error {
 	// Materialize files into destRoot in parallel (zero-copy hardlink for
 	// immutable >=4KB blobs on the same filesystem; copy for .lock/tiny files).
-	matGroup, matCtx := errgroup.WithContext(hctx)
+	matGroup, matCtx := errgroup.WithContext(ctx)
 	matGroup.SetLimit(8)
 	for _, f := range manifest.Files {
 		matGroup.Go(func() error {
@@ -543,31 +567,22 @@ func (c *execSeedRemoteClient) hydrateDir(ctx context.Context, key string, destR
 		})
 	}
 	if err := matGroup.Wait(); err != nil {
-		return false, err
+		return err
 	}
 	for _, l := range manifest.Symlinks {
 		clean, err := safeRelPath(l.Path)
 		if err != nil {
-			return false, err
+			return err
 		}
 		dst := filepath.Join(destRoot, clean)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return false, err
+			return err
 		}
 		if err := os.Symlink(l.Target, dst); err != nil {
-			return false, err
+			return err
 		}
 	}
-
-	slog.Info("exec seed hydrated from remote Merkle CAS",
-		"seedKey", key,
-		"files", len(manifest.Files),
-		"localBlobHits", localHits.Load(),
-		"remoteBlobsFetched", remoteFetches.Load(),
-		"remoteBytesZstd", remoteBytes.Load(),
-		"elapsedMs", time.Since(start).Milliseconds(),
-	)
-	return true, nil
+	return nil
 }
 
 // publishDir walks srcRoot, deduplicates file blobs against the remote CAS via
