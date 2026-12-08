@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,7 +61,11 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 	}
 	var ready *TerminalReady
 	if req.ReportProgress {
-		if err := send(ctx, func() error { return stream.SendHeader(metadata.Pairs(TerminalProgressHeader, "1")) }); err != nil {
+		header := metadata.Pairs(TerminalProgressHeader, "1")
+		if len(req.ServiceEndpoints) > 0 {
+			header.Set(ServiceBindingHeader, "1")
+		}
+		if err := send(ctx, func() error { return stream.SendHeader(header) }); err != nil {
 			return err
 		}
 		ready = &TerminalReady{}
@@ -89,17 +94,29 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 		}
 	}
 	nested := req.NestedSessionToken != ""
-	if nested {
+	switch {
+	case len(req.ServiceEndpoints) > 0:
+		terminalProvisioningStage(ctx, "Preparing Mac service bindings")
+	case nested:
 		terminalProvisioningStage(ctx, "Preparing the nested Dagger session")
-		relay, err := g.startServiceRelay(ctx, nil, false, true)
+	}
+	relay, err := g.startServiceRelay(ctx, req.ServiceEndpoints, false, nested)
+	if err != nil {
+		return err
+	}
+	if relay != nil {
+		defer func() { rerr = errors.Join(rerr, relay.stop()) }()
+		env, err := ServiceEndpointEnv(req.Env, req.EndpointVariables, relay.endpoints)
 		if err != nil {
 			return err
 		}
-		defer func() { rerr = errors.Join(rerr, relay.stop()) }()
-		if err := g.stageNestedSession(ctx, req.NestedSessionToken, req.NestedSessionClientId, relay.nestedPort, false); err != nil {
-			return err
+		req.Env = env
+		if nested {
+			if err := g.stageNestedSession(ctx, req.NestedSessionToken, req.NestedSessionClientId, relay.nestedPort, false); err != nil {
+				return err
+			}
+			defer func() { rerr = errors.Join(rerr, g.stopNestedSession(ctx, false)) }()
 		}
-		defer func() { rerr = errors.Join(rerr, g.stopNestedSession(ctx, false)) }()
 		p.mu.Lock()
 		p.connections[g.id] = leaseSocket{ctx: ctx, services: relay}
 		p.mu.Unlock()
@@ -110,6 +127,7 @@ func (p *Provider) Terminal(stream Interactive_TerminalServer) (rerr error) {
 		}()
 		if ready != nil {
 			ready.NestedLease, ready.NestedPort = g.id, relay.nestedPort
+			ready.ServiceEndpoints = relay.endpoints
 		} else if err := stream.SendHeader(metadata.Pairs(
 			NestedSessionLeaseHeader, g.id,
 			NestedSessionPortHeader, strconv.FormatUint(uint64(relay.nestedPort), 10),
@@ -140,7 +158,11 @@ func validateTerminalStart(req *TerminalStart) error {
 	if req.WorkspaceRoot != "" && !ValidContainerRoot(req.WorkspaceRoot) {
 		return status.Error(codes.InvalidArgument, "invalid Mac container workspace root")
 	}
-	if err := validateNestedSession(req.NestedSessionToken, req.NestedSessionClientId, req.WorkspaceRoot != "" && req.Affinity == ""); err != nil {
+	private := req.WorkspaceRoot != "" && req.Affinity == ""
+	if err := validateNestedSession(req.NestedSessionToken, req.NestedSessionClientId, private); err != nil {
+		return err
+	}
+	if err := validateTerminalServiceEndpoints(req, private); err != nil {
 		return err
 	}
 	if req.Workdir == "" {
@@ -157,6 +179,47 @@ func validateTerminalStart(req *TerminalStart) error {
 		if !envName.MatchString(name) || strings.ContainsRune(value, 0) {
 			return status.Error(codes.InvalidArgument, "invalid Mac terminal environment variable")
 		}
+	}
+	return nil
+}
+
+var terminalEndpointScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+
+func validateTerminalServiceEndpoints(req *TerminalStart, private bool) error {
+	if len(req.ServiceEndpoints) == 0 && len(req.EndpointVariables) == 0 {
+		return nil
+	}
+	if !req.ReportProgress {
+		return status.Error(codes.FailedPrecondition, "Mac terminal service bindings require a client that supports terminal readiness")
+	}
+	if req.Workdir == "" {
+		return status.Error(codes.InvalidArgument, "Mac terminal service bindings require a workspace")
+	}
+	if err := validateRequestedServiceEndpoints(req.ServiceEndpoints, private); err != nil {
+		return err
+	}
+	ports := make(map[string][]uint32)
+	for _, binding := range req.ServiceEndpoints {
+		for _, name := range serviceBindingNames(binding) {
+			ports[name] = binding.Ports
+		}
+	}
+	names := make(map[string]bool)
+	for _, variable := range req.EndpointVariables {
+		name := variable.GetName()
+		if !envName.MatchString(name) || names[name] {
+			return status.Errorf(codes.InvalidArgument, "invalid or duplicate Mac terminal endpoint variable %q", name)
+		}
+		if _, exists := req.Env[name]; exists {
+			return status.Errorf(codes.InvalidArgument, "Mac terminal endpoint variable %q is already set", name)
+		}
+		if scheme := variable.GetScheme(); scheme != "" && !terminalEndpointScheme.MatchString(scheme) {
+			return status.Errorf(codes.InvalidArgument, "invalid Mac terminal endpoint scheme %q", scheme)
+		}
+		if !slices.Contains(ports[strings.ToLower(variable.GetAlias())], variable.GetPort()) {
+			return status.Errorf(codes.InvalidArgument, "unknown Mac terminal service endpoint %q port %d for environment variable %q", variable.GetAlias(), variable.GetPort(), name)
+		}
+		names[name] = true
 	}
 	return nil
 }

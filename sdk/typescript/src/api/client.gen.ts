@@ -15848,7 +15848,7 @@ export class MacContainer extends BaseClient {
   }
 
   /**
-   * Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
+   * Open an interactive shell in the working directory. Edits are discarded on exit. Bound services and their endpoint variables are available. Secret variables are omitted.
    * @param opts.cmd Executable and arguments for the interactive session. An empty list opens /bin/zsh.
    * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,18 +58,22 @@ func validateServiceBindings(lease *LeaseRequest) error {
 	if len(lease.ServiceBindings) != 0 {
 		return status.Error(codes.FailedPrecondition, "Mac service bindings require a client that supports allocated frontend ports")
 	}
-	if len(lease.ServiceEndpoints) == 0 {
+	return validateRequestedServiceEndpoints(lease.ServiceEndpoints, lease.PrivateMachine && lease.Affinity == "")
+}
+
+func validateRequestedServiceEndpoints(bindings []*ServiceBinding, private bool) error {
+	if len(bindings) == 0 {
 		return nil
 	}
-	if !lease.PrivateMachine || lease.Affinity != "" {
+	if !private {
 		return status.Error(codes.InvalidArgument, "Mac service bindings require a private VM lease")
 	}
-	if len(lease.ServiceEndpoints) > maxServiceBindings {
+	if len(bindings) > maxServiceBindings {
 		return status.Errorf(codes.InvalidArgument, "Mac service bindings allow at most %d endpoints", maxServiceBindings)
 	}
 	seenNames := map[string]bool{}
 	portCount := 0
-	for _, binding := range lease.ServiceEndpoints {
+	for _, binding := range bindings {
 		alias := strings.ToLower(binding.GetAlias())
 		if len(binding.GetFrontendPorts()) != 0 {
 			return status.Errorf(codes.InvalidArgument, "the Mac provider allocates frontend ports for service %q", alias)
@@ -135,6 +141,38 @@ func ValidateServiceEndpoints(requested, allocated []*ServiceBinding, nestedPort
 		}
 	}
 	return nil
+}
+
+// ServiceEndpointEnv sets each endpoint variable to the address allocated in this VM.
+func ServiceEndpointEnv(env map[string]string, variables []*TerminalEndpointVariable, bindings []*ServiceBinding) (map[string]string, error) {
+	if len(variables) == 0 {
+		return env, nil
+	}
+	byName := make(map[string]*ServiceBinding)
+	for _, binding := range bindings {
+		for _, name := range serviceBindingNames(binding) {
+			byName[strings.ToLower(name)] = binding
+		}
+	}
+	result := make(map[string]string, len(env)+len(variables))
+	maps.Copy(result, env)
+	for _, v := range variables {
+		name := v.GetName()
+		if _, exists := result[name]; exists {
+			return nil, fmt.Errorf("Mac service endpoint environment variable %q is already set", name)
+		}
+		b := byName[strings.ToLower(v.GetAlias())]
+		i := slices.Index(b.GetPorts(), v.GetPort())
+		if i < 0 || i >= len(b.GetFrontendPorts()) {
+			return nil, fmt.Errorf("unknown Mac service endpoint %q port %d for environment variable %q", v.GetAlias(), v.GetPort(), name)
+		}
+		addr := net.JoinHostPort(v.GetAlias(), strconv.FormatUint(uint64(b.FrontendPorts[i]), 10))
+		if v.GetScheme() != "" {
+			addr = (&url.URL{Scheme: v.Scheme, Host: addr}).String()
+		}
+		result[name] = addr
+	}
+	return result, nil
 }
 
 func serviceBindingNames(binding *ServiceBinding) []string {

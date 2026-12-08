@@ -142,11 +142,13 @@ func (s *serviceRelayTestServer) ServiceConnect(stream mac.Machines_ServiceConne
 
 func TestMacServiceBindingRelay(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		port uint32
+		name     string
+		port     uint32
+		terminal bool
 	}{
 		{name: "authorized", port: 2375},
 		{name: "unauthorized", port: 2376},
+		{name: "terminal without nesting", port: 2375, terminal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, timeout := context.WithTimeout(t.Context(), 3*time.Second)
@@ -178,7 +180,17 @@ func TestMacServiceBindingRelay(t *testing.T) {
 				}()
 				return upstream, nil
 			})
-			stop, err := startServiceBindingRelay(ctx, cancel, mac.NewMachinesClient(conn), "lease", []*mac.ServiceBinding{{Alias: "dockerd", Ports: []uint32{2375}}}, 0, false)
+			client := mac.NewMachinesClient(conn)
+			bindings := []*mac.ServiceBinding{{Alias: "dockerd", Ports: []uint32{2375}}}
+			var stop func()
+			if tc.terminal {
+				ready := &mac.TerminalReady{NestedLease: "lease", ServiceEndpoints: []*mac.ServiceBinding{{
+					Alias: "dockerd", Ports: []uint32{2375}, FrontendPorts: []uint32{45123},
+				}}}
+				stop, err = StartReadyTerminalRelay(ctx, cancel, client, ready, bindings, false)
+			} else {
+				stop, err = startServiceBindingRelay(ctx, cancel, client, "lease", bindings, 0, false)
+			}
 			require.NoError(t, err)
 			defer stop()
 			if tc.port != 2375 {

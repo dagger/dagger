@@ -168,7 +168,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
+     * Open an interactive shell in the working directory. Edits are discarded on exit. Bound services and their endpoint variables are available. Secret variables are omitted.
      */
     public function terminal(?array $cmd = [], ?bool $disableDaggerInDagger = false): MacContainer
     {

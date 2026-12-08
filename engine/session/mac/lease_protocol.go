@@ -31,7 +31,8 @@ const (
 	LiveOutputHeader = "dagger-mac-live-output"
 	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
 	OutputChannelHeader = "dagger-mac-output-channel"
-	// ServiceBindingHeader confirms that the VM has configured its service listeners.
+	// ServiceBindingHeader confirms service binding support. For a terminal, the
+	// subsequent ready message reports when its listeners are ready.
 	ServiceBindingHeader = "dagger-mac-service-bindings"
 	// ServiceBindingNamesHeader confirms support for several names per endpoint.
 	ServiceBindingNamesHeader = "dagger-mac-service-binding-names"

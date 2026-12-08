@@ -8,10 +8,8 @@ import (
 	"log/slog"
 	"maps"
 	"net"
-	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -32,36 +30,22 @@ type ServiceEndpoint struct {
 	Scheme string
 }
 
+// EndpointVariables converts recipe configuration to the provider's endpoint requests.
+func EndpointVariables(endpoints map[string]ServiceEndpoint) []*mac.TerminalEndpointVariable {
+	var variables []*mac.TerminalEndpointVariable
+	for _, name := range slices.Sorted(maps.Keys(endpoints)) {
+		e := endpoints[name]
+		variables = append(variables, &mac.TerminalEndpointVariable{Name: name, Alias: e.Alias, Port: e.Port, Scheme: e.Scheme})
+	}
+	return variables
+}
+
 func (a *Action) applyServiceEndpoints(bindings []*mac.ServiceBinding) error {
-	if len(a.ServiceEndpoints) == 0 {
-		return nil
+	env, err := mac.ServiceEndpointEnv(a.Env, EndpointVariables(a.ServiceEndpoints), bindings)
+	if err == nil {
+		a.Env = env
 	}
-	byName := make(map[string]*mac.ServiceBinding)
-	for _, binding := range bindings {
-		byName[strings.ToLower(binding.GetAlias())] = binding
-		for _, name := range binding.GetNames() {
-			byName[strings.ToLower(name)] = binding
-		}
-	}
-	env := make(map[string]string, len(a.Env)+len(a.ServiceEndpoints))
-	maps.Copy(env, a.Env)
-	for name, endpoint := range a.ServiceEndpoints {
-		if _, exists := env[name]; exists {
-			return fmt.Errorf("Mac service endpoint environment variable %q is already set", name)
-		}
-		binding := byName[strings.ToLower(endpoint.Alias)]
-		i := slices.Index(binding.GetPorts(), endpoint.Port)
-		if i < 0 {
-			return fmt.Errorf("unknown Mac service endpoint %q port %d for environment variable %q", endpoint.Alias, endpoint.Port, name)
-		}
-		addr := net.JoinHostPort(endpoint.Alias, strconv.FormatUint(uint64(binding.GetFrontendPorts()[i]), 10))
-		if endpoint.Scheme != "" {
-			addr = (&url.URL{Scheme: endpoint.Scheme, Host: addr}).String()
-		}
-		env[name] = addr
-	}
-	a.Env = env
-	return nil
+	return err
 }
 
 // WithServiceBindingDialer supplies the engine-side dialer for a Mac action's
@@ -100,12 +84,16 @@ func StartNestedTerminalRelay(ctx context.Context, cancelTerminal context.Cancel
 	return startServiceBindingRelay(ctx, cancelTerminal, client, leases[0], nil, uint32(port), true)
 }
 
-// StartReadyNestedTerminalRelay attaches a terminal that negotiated progress records.
-func StartReadyNestedTerminalRelay(ctx context.Context, cancelTerminal context.CancelCauseFunc, client mac.MachinesClient, ready *mac.TerminalReady) (func(), error) {
-	if ready.GetNestedLease() == "" || ready.GetNestedPort() == 0 || ready.GetNestedPort() > 65535 {
-		return nil, errors.New("the Mac provider did not offer a nested terminal session")
+// StartReadyTerminalRelay connects the services and nested session requested by the terminal.
+func StartReadyTerminalRelay(ctx context.Context, cancel context.CancelCauseFunc, client mac.MachinesClient, ready *mac.TerminalReady, bindings []*mac.ServiceBinding, nested bool) (func(), error) {
+	port := ready.GetNestedPort()
+	if ready.GetNestedLease() == "" || (port != 0) != nested || port > 65535 {
+		return nil, errors.New("the Mac provider did not confirm the requested terminal relay")
 	}
-	return startServiceBindingRelay(ctx, cancelTerminal, client, ready.NestedLease, nil, ready.NestedPort, true)
+	if err := mac.ValidateServiceEndpoints(bindings, ready.GetServiceEndpoints(), port); err != nil {
+		return nil, err
+	}
+	return startServiceBindingRelay(ctx, cancel, client, ready.NestedLease, bindings, port, true)
 }
 
 func startServiceBindingRelay(ctx context.Context, cancelAction context.CancelCauseFunc, client mac.MachinesClient, leaseID string, bindings []*mac.ServiceBinding, nestedPort uint32, terminal bool) (func(), error) {

@@ -100,7 +100,7 @@ defmodule Dagger.MacContainer do
   end
 
   @doc """
-  Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
+  Open an interactive shell in the working directory. Edits are discarded on exit. Bound services and their endpoint variables are available. Secret variables are omitted.
   """
   @spec terminal(t(), [{:cmd, [String.t()]}, {:disable_dagger_in_dagger, boolean() | nil}]) ::
           Dagger.MacContainer.t()

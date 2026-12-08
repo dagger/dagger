@@ -360,7 +360,7 @@ Use `withServiceBinding("docker", service)` to select a Dagger service. Give its
 
 The provider publishes the alias, the service hostname, and its full Dagger DNS name in the VM. The port selects the backend. Two clients can use the same name with different ports. The engine checks the selected service and its exposed port before forwarding traffic through SSH and the Dagger session. The VM listener accepts connections from processes that can reach its address. Giving a command an endpoint does not authenticate the connecting process. The provider releases the listener when the command ends.
 
-A bound command can observe mutable service data, so its action bypasses the shared result cache. The binding in this prototype applies to `withExec`. Interactive terminal and desktop leases reject bound containers. UDP and general VM port exposure are future work. The existing `desktop` service exposes VNC.
+A bound command can observe mutable service data, so its action bypasses the shared result cache. Commands and interactive terminals use the same service aliases and endpoint variables. Each terminal keeps its service connections open until the shell exits. Desktop leases reject bound containers. UDP and general VM port exposure are future work. The existing `desktop` service exposes VNC.
 
 ## 10. Dagger Cloud and client contexts
 
