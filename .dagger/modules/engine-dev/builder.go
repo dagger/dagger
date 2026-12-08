@@ -16,6 +16,7 @@ import (
 
 	"dagger/engine-dev/internal/dagger"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
+	"dagger/engine-dev/internal/dagger/clients/sshfs"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
 
@@ -474,31 +475,12 @@ func (build *Builder) gitRemoteEntireBin() *dagger.File {
 }
 
 func (build *Builder) sshfsBin() *dagger.File {
-	// Wolfi's sshfs package currently lags upstream at 3.7.4, so build the
-	// known-good release from source. Prefer the Wolfi package again once it
-	// catches up.
-	src := releaseSource(
-		"https://github.com/libfuse/sshfs/releases/download/sshfs-"+sshfsVersion+"/sshfs-"+sshfsVersion+".tar.xz",
-		sshfsChecksum,
-	)
-
-	return wolfi.New().
-		Container(wolfi.WolfiContainerOpts{
-			Packages: []string{
-				"build-base",
-				"ca-certificates-bundle",
-				"coreutils",
-				"fuse3-dev",
-				"glib-dev",
-				"meson",
-			},
-			Arch: build.platformSpec.Architecture,
-		}).
-		WithMountedDirectory("/src", src).
-		WithWorkdir("/src").
-		WithExec([]string{"meson", "setup", "build", "--buildtype=release"}).
-		WithExec([]string{"meson", "compile", "-C", "build"}).
-		File("/src/build/sshfs")
+	// Wolfi's sshfs package currently lags upstream at 3.7.4, so the sshfs
+	// module builds a known-good release from source. Prefer the Wolfi package
+	// again once it catches up.
+	return sshfs.New().Binary(sshfs.SSHFSBinaryOpts{
+		Platform: build.Platform(),
+	})
 }
 
 // cniPlugin is a CNI plugin binary and the name the engine image installs it

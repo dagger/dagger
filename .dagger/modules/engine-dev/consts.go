@@ -3,10 +3,8 @@ package main
 // The versions and checksums of what the build downloads. The build's
 // settings, which hold no digest, are in build-settings.toml (settings).
 const (
-	cniVersion    = "v1.9.0"
-	cniChecksum   = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
-	sshfsVersion  = "3.7.6"
-	sshfsChecksum = "sha256:6a1bcb31450a077e9cb1b7ff158c71de34db697c3c0da6cb362502131e495893"
+	cniVersion  = "v1.9.0"
+	cniChecksum = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
 
 	tiniVersion = "v0.19.0"
 
