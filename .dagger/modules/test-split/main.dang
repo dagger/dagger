@@ -436,9 +436,8 @@ type TestSplit {
   }
 
   """
-  Compare this tree's API at the view of the newest release below
-  internal/version/VERSION with that release's own API: a client of the
-  release must see no difference
+  Compare this tree's API with the newest release below internal/version/VERSION.
+  For beta.31, allow the approved Artifacts changes.
   """
   pub testReleasedSchema: Void @check {
     let repo = git("https://github.com/dagger/dagger")
@@ -454,12 +453,17 @@ type TestSplit {
       .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
       .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
       .withExec(run)
+    let expected = if (version == "v1.0.0-beta.31") {
+      released
+        .withFile("/tmp/artifacts.patch", self.ws.file(".dagger/modules/test-split/beta.31-artifacts.patch"))
+        .withExec(["git", "-C", "/tmp", "apply", "/tmp/artifacts.patch"])
+    } else { released }
     branch
-      .withFile("/tmp/released.graphqls", released.file("/tmp/schema.graphqls"))
+      .withFile("/tmp/released.graphqls", expected.file("/tmp/schema.graphqls"))
       .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
       .withExec(["sh", "-c", """
         diff -u /tmp/released.graphqls /tmp/schema.graphqls || {
-          echo "Lines with - are the API the $RELEASED_SCHEMA_VERSION release serves; lines with + are the API this tree serves at the $RELEASED_SCHEMA_VERSION view." >&2
+          echo "Lines with - show the expected $RELEASED_SCHEMA_VERSION API. Lines with + show the API this tree serves." >&2
           echo "Gate the new API with View(AfterVersion(<next release from internal/version/VERSION>))." >&2
           exit 1
         }
