@@ -1,7 +1,7 @@
 # The built-in Go SDK, as the engine image carries it at /sdk/runtime. It
 # builds every Go module runtime with dagger/go, pinned as go-sdk pins it for
 # the modules it generates, so both build with the same dagger/go and share
-# its builds. The pin names dagger/go's release v0.5.0 by its commit.
+# its builds. The pin names dagger/go's release v0.6.1 by its commit.
 name = "go-sdk"
 engineVersion = "v1.0.0-beta.24"
 
@@ -10,4 +10,4 @@ engineVersion = "v1.0.0-beta.24"
 
 [[dependencies]]
   name = "go"
-  source = "github.com/dagger/go@262b66dc9683ed6c2bcd55a8f5b85eff62b1c152"
+  source = "github.com/dagger/go@f69d10fa111c67caf715581f36918ccf72bb0dc0"
