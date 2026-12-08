@@ -178,6 +178,9 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	if canShare {
 		ctx = metadata.AppendToOutgoingContext(ctx, mac.SharedContainerHeader, action.Root)
+		if hostBlobInputsVerified(ctx) {
+			ctx = metadata.AppendToOutgoingContext(ctx, mac.HostBlobsHeader, "1")
+		}
 	}
 	stream, ready, err := acquireLease(ctx, client, lease)
 	if err != nil {
@@ -291,7 +294,11 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 			return nil, errors.New("the Mac provider returned no shared lease ID")
 		}
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID); err != nil {
+	var hostBlobs *macHostBlobs
+	if isolated && hostBlobInputsVerified(ctx) && slices.Equal(header.Get(mac.HostBlobsHeader), []string{"1"}) {
+		hostBlobs = &macHostBlobs{client: client, lease: ready.GetId(), retainOutputs: !nested && len(bindings) == 0}
+	}
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID, hostBlobs); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -405,10 +412,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "")
+	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "", nil)
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID string) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID string, hostBlobs *macHostBlobs) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Run on Mac worker")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -420,7 +427,16 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	}
 	// Keep the archive and its CAS digest unchanged. Legacy providers that do
 	// not advertise Zstd continue to use the uncompressed ByteStream.
-	compressed := enableMacArchiveCompression(ctx, c)
+	capabilities, _ := c.GetCapabilities(ctx)
+	cacheCapabilities := capabilities.GetCacheCapabilities()
+	compressed := slices.Contains(cacheCapabilities.GetSupportedCompressors(), repb.Compressor_ZSTD)
+	if compressed {
+		c.CompressedBytestreamThreshold = 1024 * 1024
+	}
+	params := cacheCapabilities.GetRepMaxCdcParams()
+	if !cacheCapabilities.GetSpliceBlobSupport() || params == nil {
+		hostBlobs = nil
+	}
 	span.SetAttributes(attribute.Bool("dagger.io/mac.reapi.compressed_bytestream", compressed))
 	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
 	timeout := a.TimeoutSeconds
@@ -495,8 +511,21 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	}
 	stdout := macOutputStream{name: "stdout", dst: outWriter}
 	stderr := macOutputStream{name: "stderr", dst: errWriter}
+	var inputMisses []hostBlobChunk
 	ec.GetCachedResult()
 	if ec.Result == nil {
+		if hostBlobs != nil {
+			archive := filepath.Join(src.dir, "input.tar")
+			// Share the SDK's digest so seeding does not require another hash pass.
+			info := remote.FileMetadataCache.Get(archive)
+			if info.Err != nil {
+				return info.Err
+			}
+			inputMisses, _ = hostBlobs.seed(ctx, c, archive, info.Digest, params)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
 		ec.ExecuteRemotely()
 		stopOutput()
@@ -544,20 +573,13 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 		return failure
 	}
-	return downloadOutputs(ctx, c, a, ec, dest, out)
-}
-
-// The SDK verifies capabilities at startup but does not expose the cached
-// response. Query it for optional compression, retaining the working client
-// if this request fails.
-func enableMacArchiveCompression(ctx context.Context, client *rc.Client) bool {
-	caps, err := client.GetCapabilities(ctx)
-	if err != nil || !slices.Contains(caps.GetCacheCapabilities().GetSupportedCompressors(), repb.Compressor_ZSTD) {
-		return false
+	if hostBlobs != nil {
+		_ = hostBlobs.retain(ctx, "input", inputMisses)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	// Small control blobs do not benefit from stream compression.
-	client.CompressedBytestreamThreshold = 1024 * 1024
-	return true
+	return downloadOutputs(ctx, c, a, ec, dest, out, hostBlobs, params)
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
@@ -572,7 +594,7 @@ func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.M
 	return err == nil && string(data) == want
 }
 
-func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string) (rerr error) {
+func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs")
 	defer endMacSpan(span, &rerr)
 	if a.FullWorkspace || len(a.Outputs) > 0 {
@@ -601,6 +623,12 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 			attribute.Int64("dagger.io/mac.output.bytes", bytes),
 			attribute.Int64("dagger.io/mac.output.archive.bytes", digest.Size),
 		)
+		if hostBlobs != nil && hostBlobs.retainOutputs {
+			_ = hostBlobs.retainArchive(ctx, p, digest, params)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
 }
