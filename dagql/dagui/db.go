@@ -1895,7 +1895,9 @@ func (db *DB) resolvePendingLogs(output string, traceID TraceID) {
 	}
 	delete(db.pendingLogsByOutput, key)
 	for _, record := range pending {
-		db.initSpan(creator.ID).HasLogs = true
+		// not initSpan: the creator may be the span being integrated, not
+		// installed yet, and a placeholder installed for it would take its place
+		creator.HasLogs = true
 		if IsLogPresence(record) {
 			continue
 		}
