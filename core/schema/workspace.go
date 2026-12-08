@@ -77,12 +77,12 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			dagql.Arg("here").Doc("Write to the workspace config directory at the workspace cwd."),
 		)
 
-	// From v1.0.0-beta.31 on, withCommitsFrom and withCommit document how a
+	// From v1.0.0-beta.33 on, withCommitsFrom and withCommit document how a
 	// module's or agent's commit identity is approved; earlier views keep the
 	// docs they were released with. Each field is installed once per view,
 	// with the same implementation.
-	beforeAgentIdentityDocsView := core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion("v1.0.0-beta.31"))
-	agentIdentityDocsView := AfterVersion("v1.0.0-beta.31")
+	beforeAgentIdentityDocsView := core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion("v1.0.0-beta.33"))
+	agentIdentityDocsView := AfterVersion("v1.0.0-beta.33")
 	withCommitsFromField := func(view dagql.ViewFilter, identityDoc string) dagql.Field[*core.Workspace] {
 		return dagql.NodeFunc("withCommitsFrom", s.withCommitsFrom).
 			View(view).

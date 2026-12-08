@@ -898,6 +898,18 @@ func TestCurrentTypeDefsAccessorsNotCached(t *testing.T) {
 	}
 }
 
+func TestWorkspaceCommitIdentityDocsViews(t *testing.T) {
+	for _, view := range []call.View{"v1.0.0-beta.32", "v1.0.0-beta.33"} {
+		_, srv := newNestingTestServer(t, view)
+		fields := srv.SchemaForView(view).Types["Workspace"].Fields
+		for _, name := range []string{"withCommit", "withCommitsFrom"} {
+			field := fields.ForName(name)
+			require.NotNil(t, field)
+			require.Equal(t, view == "v1.0.0-beta.33", strings.Contains(field.Description, "owner's approval"), "%s %s", view, name)
+		}
+	}
+}
+
 func TestWorkspaceAddressViews(t *testing.T) {
 	ctx := context.Background()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
