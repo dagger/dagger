@@ -48,11 +48,6 @@ type pruneSnapshot struct {
 	incompleteChains int
 }
 
-// prunePolicyMeasureRounds bounds how often a policy measures again while a
-// result's snapshot chain is unresolved, because it appeared after the
-// measurement or its parent lookup failed.
-const prunePolicyMeasureRounds = 3
-
 type prunePlanEntry struct {
 	candidate    pruneCandidate
 	reclaimBytes int64
@@ -234,24 +229,8 @@ func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 	compactedNeeded := false
 	for policyIdx, policy := range policies {
 		activeRoots := c.snapshotSessionResultIDs()
-		var snapshot pruneSnapshot
-		for range prunePolicyMeasureRounds {
-			c.measureAllResultSizes(ctx)
-			snapshot = c.snapshotPruneState(activeRoots, pruneSnapshotDisk, 0)
-			if snapshot.incompleteChains == 0 {
-				break
-			}
-		}
-		if snapshot.incompleteChains > 0 {
-			// The simulation may credit layers these results still retain
-			// once their other holders are collected, so this policy can
-			// reclaim less than its target; the next pass measures again.
-			// Deferring instead would let a steady stream of new results,
-			// or one parent lookup that keeps failing, stop disk pruning.
-			slog.Info("dagql prune planning with unresolved snapshot chains",
-				"policyIndex", policyIdx,
-				"results", snapshot.incompleteChains)
-		}
+		c.measureAllResultSizes(ctx)
+		snapshot := c.snapshotPruneState(activeRoots, pruneSnapshotDisk, 0)
 
 		targetBytes, _ := pruneTargetBytes(policy, snapshot.usedBytes)
 		if targetBytes <= 0 {
@@ -259,6 +238,17 @@ func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 				"policyIndex", policyIdx,
 				"usedBytes", snapshot.usedBytes)
 			continue
+		}
+		if snapshot.incompleteChains > 0 {
+			// Results that appeared after the measurement, or whose parent
+			// lookup failed, may retain layers the simulation then credits
+			// once their other holders are collected, so this policy can
+			// reclaim less than its target; the next pass measures again.
+			// Measuring again here, or deferring, costs a busy engine far
+			// more: new results appear during every measurement.
+			slog.Debug("dagql prune planning with unresolved snapshot chains",
+				"policyIndex", policyIdx,
+				"results", snapshot.incompleteChains)
 		}
 
 		activeClosure := pruneActiveClosure(snapshot, activeRoots)

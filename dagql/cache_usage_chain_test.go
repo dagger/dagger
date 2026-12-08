@@ -166,9 +166,8 @@ func TestCacheUsageReusesParentLinksAcrossPasses(t *testing.T) {
 	}
 }
 
-// A row that appears after a usage pass has no resolved parents yet. Treating
-// its chain as ending early would let the simulation credit layers it
-// retains, so the prune state reports it and the policy measures again.
+// A row that appears after a usage pass has no resolved parents yet, and the
+// prune state reports it. The next measurement resolves its chain.
 func TestCachePruneStateReportsLateRowWithUnresolvedChain(t *testing.T) {
 	ctx, c := chainTestCache(t)
 	publishProgressValue(t, ctx, c, "test-session", "from", chainTestValue("image-top", 50), true)
@@ -180,7 +179,7 @@ func TestCachePruneStateReportsLateRowWithUnresolvedChain(t *testing.T) {
 		t.Fatalf("incompleteChains=%d, want the late row reported", snapshot.incompleteChains)
 	}
 
-	// Prune measures again, resolving the late row's chain: the image is
+	// Prune's own measurement resolves the late row's chain: the image is
 	// pruned with no credit, since the live exec still retains its layers.
 	report, err := c.Prune(ctx, []CachePrunePolicy{{All: true, MaxUsedSpace: 1}})
 	if err != nil {

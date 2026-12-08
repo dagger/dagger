@@ -584,11 +584,11 @@ Parent links never change, so each pass reuses the links the previous pass
 resolved and keeps only the ones it visited. Prune state reads the latest
 pass's chains under the lock without resolving anything. If a result's chain
 has an unresolved link (a lookup failed, or the result appeared after the
-pass), the policy measures again, up to `prunePolicyMeasureRounds` times: a
-result missing ancestors would let the simulation credit layers it still
-retains. If one is still unresolved, the policy plans anyway and may reclaim
-less than its target. Deferring instead would let a steady stream of new
-results, or one lookup that keeps failing, stop disk pruning.
+pass), the policy plans anyway: the simulation may credit layers that result
+still retains, so the policy can reclaim less than its target until a later
+pass. Measuring again or deferring costs a busy engine far more, since new
+results appear during every measurement, and deferring would let one lookup
+that keeps failing stop disk pruning.
 
 One case stays uncounted. A merge snapshot's recorded usage leaves out files
 hardlinked from other merge inputs, and those inputs are not in its parent
