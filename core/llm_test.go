@@ -100,6 +100,14 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	legacy := llm.WithResponse(blocks, LLMTokenUsage{})
 	require.Empty(t, legacy.Messages[0].ReplayKey)
 	require.Len(t, ep.replayHistory(legacy.Messages)[0].Content, 3)
+	// Importing a mixed transcript on its final model doesn't establish
+	// that this receiver produced any of those replies.
+	imported := llm.WithModel(google.Model, string(google.Provider)).WithResponse(blocks, LLMTokenUsage{})
+	viaImport := google.replayHistory(imported.Messages)[0]
+	require.Len(t, viaImport.Content, 3)
+	require.Empty(t, viaImport.Content[0].Signature)
+	require.Equal(t, geminiImportedCall, string(decodeThoughtSignature(viaImport.Content[1].Signature)))
+	require.Equal(t, blocks, imported.Messages[0].Content)
 	haiku := &AnthropicClient{endpoint: &LLMEndpoint{Provider: Anthropic, Model: "claude-haiku-4-5", ReasoningMode: LLMReasoningBudget, ReasoningEffort: "high"}}
 	pending := haiku.endpoint.replayHistory(base.Messages)
 	thinking := func(history []*LLMMessage) bool {
