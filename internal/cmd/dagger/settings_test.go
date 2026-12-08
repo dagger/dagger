@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 
@@ -132,12 +133,12 @@ func TestWriteWorkspaceSettingsTableFitsViewWidth(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 60, false))
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 110, false, false))
 
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 	require.Len(t, lines, len(settings)+1)
 	for _, line := range lines {
-		require.LessOrEqual(t, ansi.StringWidth(line), 60, line)
+		require.LessOrEqual(t, ansi.StringWidth(line), 110, line)
 	}
 	require.Contains(t, out.String(), "…")
 	require.NotContains(t, out.String(), settings[0].Value)
@@ -153,10 +154,10 @@ func TestWriteWorkspaceSettingsTableWide(t *testing.T) {
 		Value:       strings.Repeat("value", 20),
 		Description: strings.Repeat("A long description. ", 10),
 	}
-	for _, width := range []int{100, 60} {
+	for _, width := range []int{140, 100} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			var out bytes.Buffer
-			require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, []workspaceSetting{long}, width, true))
+			require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, []workspaceSetting{long}, width, true, false))
 
 			lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 			// Rows wrap within the view instead of overflowing it, so a
@@ -188,9 +189,11 @@ func TestWriteWorkspaceSettingsTableWide(t *testing.T) {
 				}
 			}
 			require.Equal(t, long.Module, columns[0].String())
-			require.Equal(t, long.Key, columns[1].String())
-			require.Equal(t, long.Value, columns[2].String())
-			require.Equal(t, strings.TrimSpace(long.Description), strings.TrimSpace(columns[3].String()))
+			require.Empty(t, columns[1].String())
+			require.Empty(t, columns[2].String())
+			require.Equal(t, long.Key, columns[3].String())
+			require.Equal(t, long.Value, columns[4].String())
+			require.Equal(t, strings.TrimSpace(long.Description), strings.TrimSpace(columns[5].String()))
 		})
 	}
 }
@@ -203,7 +206,7 @@ func TestWriteWorkspaceSettingsTableWideMultiline(t *testing.T) {
 		Description: "First description line.\n\nSecond description line.",
 	}}
 	var out bytes.Buffer
-	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 100, true))
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 116, true, false))
 	require.Contains(t, out.String(), "first second third")
 	require.Contains(t, out.String(), "First description line. Second description line.")
 }
@@ -228,10 +231,10 @@ func TestWriteWorkspaceSettingsTableMeasuresUnicodeWidth(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 48, false))
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 64, false, false))
 
 	for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
-		require.LessOrEqual(t, ansi.StringWidth(line), 48, line)
+		require.LessOrEqual(t, ansi.StringWidth(line), 64, line)
 		require.True(t, utf8.ValidString(line))
 	}
 	require.Contains(t, out.String(), "…")
@@ -258,4 +261,53 @@ func TestWorkspaceFunctionSettingKeys(t *testing.T) {
 	require.Equal(t, "env.ci.modules.prefs.functions.build.settings.platform", workspaceEnvSettingConfigKey("ci", "prefs", "build.platform"))
 	_, err := state.lookupSetting("build.missing")
 	require.Error(t, err)
+}
+
+func TestWriteWorkspaceSettingsTableNamesBeforeDescriptions(t *testing.T) {
+	settings := []workspaceSetting{
+		{Module: "engine-dev", Key: "installClient.client", Description: "The client container to install the engine in."},
+		{Module: "engine-dev", Key: "LoadedEngine.start.cloudToken", DefaultValue: "x"},
+	}
+	var out bytes.Buffer
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 80, false, false))
+	require.Equal(t, `MODULE      OBJECT        FUNCTION       KEY         VALUE        DESCRIPTION
+engine-dev                installClient  client                   The client co…
+engine-dev  LoadedEngine  start          cloudToken  (default) x
+`, out.String())
+}
+
+func TestWriteWorkspaceSettingsTableHints(t *testing.T) {
+	const hint = "Run `dagger module settings ci` to see all the settings for the module"
+	settings := []workspaceSetting{
+		{Module: "ci", Key: "jobs", Value: "8"},
+		{Module: "ci", Key: "registry", DefaultValue: "ghcr.io"},
+		{Module: "ci", Key: "build.platform", Value: "linux/arm64"},
+		{Module: "ci", Key: "GoTest.run.race", Value: "true"},
+		{Module: "ci", hint: hint},
+		{Module: "go-dev", hint: "Run `dagger module settings go-dev` to see all the settings for the module"},
+	}
+	var out bytes.Buffer
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 140, false, false))
+	require.Equal(t, `MODULE  OBJECT  FUNCTION  KEY       VALUE              DESCRIPTION
+ci                        jobs      8
+ci                        registry  (default) ghcr.io
+ci              build     platform  linux/arm64
+ci      GoTest  run       race      true
+                                                       Run `+"`dagger module settings ci`"+` to see all the settings for the module
+go-dev                                                 Run `+"`dagger module settings go-dev`"+` to see all the settings for the module
+`, out.String())
+
+	// Where it would not fit, the hint starts at OBJECT, whole.
+	for _, wide := range []bool{false, true} {
+		out.Reset()
+		require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 50, wide, false))
+		require.Contains(t, out.String(), "\n        "+hint+"\n")
+	}
+
+	out.Reset()
+	require.NoError(t, writeWorkspaceSettingsTableAtWidth(&out, settings, 140, false, true))
+	lines := strings.Split(out.String(), "\n")
+	require.NotContains(t, lines[1], "\x1b[", "a set row stays plain")
+	require.Contains(t, lines[2], termenv.String("registry").Faint().String(), "a row without a setting is faint")
+	require.NotContains(t, lines[5], "\x1b[", "a hint stays plain")
 }

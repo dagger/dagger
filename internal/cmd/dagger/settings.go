@@ -1,6 +1,7 @@
 package daggercmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	workspacepkg "github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/engine/client"
+	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
 	"github.com/vektah/gqlparser/v2/gqlerror"
 )
@@ -177,10 +179,26 @@ func runWorkspaceSettingsSession(cmd *cobra.Command, args []string, envWrite, su
 		case 0, 1:
 			listed := slices.Clone(state.Settings)
 			for _, setting := range state.FunctionSettings {
-				if setting.Value != "" {
+				if moduleName != "" || setting.Value != "" {
 					listed = append(listed, setting)
 				}
+				// All modules' function arguments are too many to list: a line
+				// points at each module's.
+				if moduleName == "" && !slices.ContainsFunc(listed, func(s workspaceSetting) bool { return s.hint != "" && s.Module == setting.Module }) {
+					listed = append(listed, workspaceSetting{Module: setting.Module, hint: "Run `dagger module settings " + setting.Module + "` to see all the settings for the module"})
+				}
 			}
+			// Each module's constructor, then its main object's functions, then
+			// other objects', then its hint.
+			rank := func(s workspaceSetting) int {
+				if s.hint != "" {
+					return 3
+				}
+				return strings.Count(s.Key, ".")
+			}
+			slices.SortStableFunc(listed, func(a, b workspaceSetting) int {
+				return cmp.Or(cmp.Compare(a.Module, b.Module), cmp.Compare(rank(a), rank(b)))
+			})
 			return writeWorkspaceSettingsTable(cmd.OutOrStdout(), listed, workspaceSettingsWide)
 		case 2:
 			setting, err := state.lookupSetting(args[1])
@@ -247,6 +265,8 @@ type workspaceSetting struct {
 	IsString     bool
 	IsList       bool
 	IsObject     bool
+
+	hint string
 }
 
 // storesString reports whether the setting's value is stored as a config
@@ -458,7 +478,7 @@ func workspaceEnvSettingConfigKey(envName, moduleName, settingName string) strin
 // width. Cells that don't fit are truncated, or, when wide, wrapped within
 // their column so values and descriptions are shown whole.
 func writeWorkspaceSettingsTable(out io.Writer, settings []workspaceSetting, wide bool) error {
-	return writeWorkspaceSettingsTableAtWidth(out, settings, getViewWidth(), wide)
+	return writeWorkspaceSettingsTableAtWidth(out, settings, getViewWidth(), wide, stdoutIsTTY && !termenv.EnvNoColor())
 }
 
 const (
@@ -470,9 +490,17 @@ const (
 	workspaceSettingsDescReserve   = 24
 )
 
-var workspaceSettingsHeaders = []string{"MODULE", "KEY", "VALUE", "DESCRIPTION"}
+var workspaceSettingsHeaders = []string{"MODULE", "OBJECT", "FUNCTION", "KEY", "VALUE", "DESCRIPTION"}
 
-func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetting, viewWidth int, wrap bool) error {
+// workspaceSettingsIdentityColumns counts the columns that name a setting,
+// before VALUE and DESCRIPTION.
+const workspaceSettingsIdentityColumns = 4
+
+// writeWorkspaceSettingsTableAtWidth fits the table to viewWidth. With faint,
+// the rows of settings that are not set are faint, so set ones stand out. A
+// setting with a hint is a line that is never cut: it starts at DESCRIPTION,
+// or at OBJECT when it would not fit there.
+func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetting, viewWidth int, wrap, faint bool) error {
 	if len(settings) == 0 {
 		_, err := fmt.Fprintln(out, "(no settings)")
 		return err
@@ -480,15 +508,39 @@ func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetti
 
 	rows := make([][]string, 0, len(settings)+1)
 	rows = append(rows, workspaceSettingsHeaders)
-	for _, setting := range settings {
+	quiet := []bool{false}
+	hints := []string{""}
+	for i, setting := range settings {
+		module := setting.Module
+		if setting.hint != "" && i > 0 && settings[i-1].Module == module {
+			module = ""
+		}
+		quiet = append(quiet, faint && setting.hint == "" && setting.Value == "")
+		hints = append(hints, setting.hint)
+		// The marker leads, so that a cut cell still tells a default from a value.
+		value := setting.Value
+		if value == "" && setting.DefaultValue != "" {
+			value = "(default) " + setting.DefaultValue
+		}
 		description := workspaceSettingShortDescription(setting.Description)
 		if wrap {
 			description = strings.Join(strings.Fields(setting.Description), " ")
 		}
+		// A key names its object, function and argument (see workspacepkg.SettingConfigPath).
+		parts := strings.Split(setting.Key, ".")
+		var object, function string
+		if len(parts) == 3 {
+			object = parts[0]
+		}
+		if len(parts) > 1 {
+			function = parts[len(parts)-2]
+		}
 		rows = append(rows, []string{
-			workspaceSettingSingleLine(setting.Module),
-			workspaceSettingSingleLine(setting.Key),
-			workspaceSettingSingleLine(workspaceSettingDisplayValue(setting)),
+			workspaceSettingSingleLine(module),
+			object,
+			function,
+			parts[len(parts)-1],
+			workspaceSettingSingleLine(value),
 			workspaceSettingSingleLine(description),
 		})
 	}
@@ -499,7 +551,21 @@ func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetti
 	} else {
 		widths = workspaceSettingsColumnWidths(rows, viewWidth)
 	}
-	for _, row := range rows {
+	for r, row := range rows {
+		if hints[r] != "" {
+			start := (len(widths) - 1) * workspaceSettingsColumnPadding
+			for _, width := range widths[:len(widths)-1] {
+				start += width
+			}
+			if start+ansi.StringWidth(hints[r]) > viewWidth {
+				start = widths[0] + workspaceSettingsColumnPadding
+			}
+			module := ansi.Truncate(row[0], widths[0], "…")
+			if _, err := fmt.Fprintln(out, module+strings.Repeat(" ", start-ansi.StringWidth(module))+hints[r]); err != nil {
+				return err
+			}
+			continue
+		}
 		cells := make([][]string, len(row))
 		height := 1
 		for column, cell := range row {
@@ -517,6 +583,9 @@ func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetti
 				if i < len(cells[column]) {
 					cell = strings.TrimRight(cells[column][i], " ")
 				}
+				if quiet[r] && column > 0 && cell != "" {
+					cell = termenv.String(cell).Faint().String()
+				}
 				line.WriteString(cell)
 				if column < len(row)-1 {
 					padding := widths[column] - ansi.StringWidth(cell) + workspaceSettingsColumnPadding
@@ -532,29 +601,16 @@ func writeWorkspaceSettingsTableAtWidth(out io.Writer, settings []workspaceSetti
 }
 
 // workspaceSettingsWrappedColumnWidths fits every column to the view, for
-// cells that wrap within their column. The module and key columns keep their
-// full width when the value and description columns still get a readable
-// share of the view; otherwise they narrow too. Only a view narrower than the
-// headers themselves overflows.
+// cells that wrap within their column. Only a view narrower than the headers
+// themselves overflows.
 func workspaceSettingsWrappedColumnWidths(rows [][]string, viewWidth int) []int {
 	full := workspaceSettingsFullColumnWidths(rows)
 	minimums := make([]int, len(workspaceSettingsHeaders))
 	for column, header := range workspaceSettingsHeaders {
 		minimums[column] = ansi.StringWidth(header)
 	}
-	valueMinimum := min(full[2], max(minimums[2], workspaceSettingsValueReserve))
-	descriptionMinimum := min(full[3], max(minimums[3], workspaceSettingsDescReserve))
 	contentWidth := viewWidth - workspaceSettingsColumnPadding*(len(workspaceSettingsHeaders)-1)
-
-	moduleWidth, keyWidth := workspaceSettingsFitColumns(
-		full[0], full[1], minimums[0], minimums[1],
-		max(contentWidth-valueMinimum-descriptionMinimum, minimums[0]+minimums[1]),
-	)
-	valueWidth, descriptionWidth := workspaceSettingsFitColumns(
-		full[2], full[3], minimums[2], minimums[3],
-		max(contentWidth-moduleWidth-keyWidth, minimums[2]+minimums[3]),
-	)
-	return []int{moduleWidth, keyWidth, valueWidth, descriptionWidth}
+	return workspaceSettingsFitWidths(full, minimums, contentWidth)
 }
 
 // workspaceSettingsFullColumnWidths sizes every column to its widest cell.
@@ -580,50 +636,56 @@ func workspaceSettingsColumnWidths(rows [][]string, viewWidth int) []int {
 			desired[column] = max(desired[column], ansi.StringWidth(cell))
 		}
 	}
-	desired[0] = min(desired[0], workspaceSettingsModuleMax)
-	desired[1] = min(desired[1], workspaceSettingsKeyMax)
-	desired[2] = min(desired[2], workspaceSettingsValueMax)
-
-	paddingWidth := workspaceSettingsColumnPadding * (len(workspaceSettingsHeaders) - 1)
-	minimumContentWidth := 0
-	for _, width := range minimums {
-		minimumContentWidth += width
-	}
-	contentWidth := max(viewWidth-paddingWidth, minimumContentWidth)
-
-	valueAndDescriptionReserve := min(desired[2], workspaceSettingsValueReserve) +
-		min(desired[3], workspaceSettingsDescReserve)
-	moduleAndKeyMinimum := minimums[0] + minimums[1]
-	moduleAndKeyWidth := max(contentWidth-valueAndDescriptionReserve, moduleAndKeyMinimum)
-	moduleWidth, keyWidth := workspaceSettingsFitColumns(
-		desired[0], desired[1], minimums[0], minimums[1], moduleAndKeyWidth,
-	)
-	valueAndDescriptionWidth := contentWidth - moduleWidth - keyWidth
-	valueWidth, descriptionWidth := workspaceSettingsFitColumns(
-		desired[2], desired[3], minimums[2], minimums[3], valueAndDescriptionWidth,
-	)
-
-	return []int{moduleWidth, keyWidth, valueWidth, descriptionWidth}
+	desired = workspaceSettingsCapIdentityWidths(desired)
+	desired[workspaceSettingsIdentityColumns] = min(desired[workspaceSettingsIdentityColumns], workspaceSettingsValueMax)
+	contentWidth := viewWidth - workspaceSettingsColumnPadding*(len(workspaceSettingsHeaders)-1)
+	return workspaceSettingsFitWidths(desired, minimums, contentWidth)
 }
 
-// workspaceSettingsFitColumns reduces two columns fairly until they fit the
-// available width. Each column always remains wide enough for its header.
-func workspaceSettingsFitColumns(first, second, firstMinimum, secondMinimum, available int) (int, int) {
-	if first+second <= available {
-		return first, second
+// workspaceSettingsFitWidths grows the columns from their minimums toward
+// their desired widths until they fill contentWidth, in turn: the columns that
+// name a setting together with VALUE up to its reserve, then DESCRIPTION up to
+// its reserve, then every column whole. A reader needs a setting's name and
+// value; its description only explains them.
+func workspaceSettingsFitWidths(desired, minimums []int, contentWidth int) []int {
+	value, description := workspaceSettingsIdentityColumns, workspaceSettingsIdentityColumns+1
+	goal := workspaceSettingsCapIdentityWidths(desired)
+	goal[value] = min(desired[value], max(minimums[value], workspaceSettingsValueReserve))
+	goal[description] = minimums[description]
+	widths := workspaceSettingsFitColumns(goal, minimums, contentWidth)
+	goal[description] = min(desired[description], max(minimums[description], workspaceSettingsDescReserve))
+	widths = workspaceSettingsFitColumns(goal, widths, contentWidth)
+	return workspaceSettingsFitColumns(desired, widths, contentWidth)
+}
+
+func workspaceSettingsCapIdentityWidths(widths []int) []int {
+	capped := slices.Clone(widths)
+	for column := range workspaceSettingsIdentityColumns - 1 {
+		capped[column] = min(capped[column], workspaceSettingsModuleMax)
 	}
+	capped[workspaceSettingsIdentityColumns-1] = min(capped[workspaceSettingsIdentityColumns-1], workspaceSettingsKeyMax)
+	return capped
+}
 
-	extra := available - firstMinimum - secondMinimum
-	firstExtra := min(first-firstMinimum, (extra+1)/2)
-	secondExtra := min(second-secondMinimum, extra-firstExtra)
-	extra -= firstExtra + secondExtra
-
-	secondExtraMore := min(second-secondMinimum-secondExtra, extra)
-	secondExtra += secondExtraMore
-	extra -= secondExtraMore
-	firstExtra += min(first-firstMinimum-firstExtra, extra)
-
-	return firstMinimum + firstExtra, secondMinimum + secondExtra
+// workspaceSettingsFitColumns grows columns from their minimums toward their
+// desired widths, one unit each in turn, until they fill available.
+func workspaceSettingsFitColumns(desired, minimums []int, available int) []int {
+	widths := slices.Clone(minimums)
+	extra := available
+	for _, width := range minimums {
+		extra -= width
+	}
+	for grew := true; grew && extra > 0; {
+		grew = false
+		for column := range widths {
+			if extra > 0 && widths[column] < desired[column] {
+				widths[column]++
+				extra--
+				grew = true
+			}
+		}
+	}
+	return widths
 }
 
 func workspaceSettingSingleLine(value string) string {
