@@ -13,6 +13,7 @@
 ["","git-latest",["github.com/dagger/go",["version","v0.4.0"]],"refs/tags/v0.4.0"]
 ["","git-latest",["github.com/dagger/go",["version","v0.5.0"]],"refs/tags/v0.5.0"]
 ["","git-latest",["github.com/dagger/go"],"refs/tags/v0.4.0"]
+["","git-latest",["github.com/dagger/go-sdk",["tagPrefix","helpers/core-codegen"],["version","v1.11.0"]],"refs/tags/v1.11.0"]
 ["","git-latest",["github.com/dagger/go-sdk",["tagPrefix","helpers/core-codegen"],["version","v1.9.3"]],"refs/tags/v1.9.3"]
 ["","git-latest",["github.com/dagger/go-sdk",["version","v0.1"]],"refs/tags/v0.1"]
 ["","git-latest",["github.com/dagger/go-sdk",["version","v1.10.0"]],"refs/tags/v1.10.0"]
