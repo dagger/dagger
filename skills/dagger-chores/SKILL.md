@@ -53,4 +53,4 @@ Use this checklist when asked to regenerate generated files.
 
 Use this checklist when asked to regenerate telemetry golden tests.
 
-1. From the Dagger repo root, run `dagger call engine-dev test-telemetry --update -y`
+1. From the Dagger repo root, run `dagger call engine-tests test-telemetry --update -y`

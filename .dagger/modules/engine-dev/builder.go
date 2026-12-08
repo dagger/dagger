@@ -11,7 +11,6 @@ import (
 	"dagger.io/dagger/core"
 	"github.com/containerd/platforms"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/mod/modfile"
 	"golang.org/x/sync/errgroup"
 
 	"dagger/engine-dev/internal/dagger"
@@ -308,87 +307,6 @@ func (build *Builder) buildBinary(pkg string, vcs []string) *dagger.File {
 	return goBinary(build.source, pkg, build.platformSpec, opts)
 }
 
-// testBinary is the test binary of the package in dir, a directory of the
-// source's root Go module, built as go test -c builds it, with the source's
-// VCS info stamped in, by dagger/go's per-package build. It is planned with
-// the other packages of run, the package directories whose test binaries one
-// test run builds, which include dir: they share one plan of what they
-// compile, and no package outside run is compiled for it.
-func (build *Builder) testBinary(dir string, run []string, race bool) *dagger.File {
-	opts := golang.GoOpts{Version: settings.GolangVersion}
-	if values := build.vcsValues(); len(values) > 0 {
-		opts.BuildFlags = []string{ldflags(nil, values)}
-	}
-	if race {
-		opts = build.withRace(opts)
-	}
-	ws := build.source.AsWorkspace()
-	return golang.New(opts).Module(ws, dir).Packages(ws).Subset(run).Get(dir).TestBinary(ws)
-}
-
-// tests are the test function names of each package of the source's root Go
-// module that has any, by package directory. They are read from the source,
-// without a build.
-func (build *Builder) tests(ctx context.Context) (map[string][]string, error) {
-	ws := build.source.AsWorkspace()
-	pkgs, err := golang.New(golang.GoOpts{Version: settings.GolangVersion}).
-		Module(ws, ".").
-		Packages(ws).
-		List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	tests := map[string][]string{}
-	for _, pkg := range pkgs {
-		dir, err := pkg.Path(ctx)
-		if err != nil {
-			return nil, err
-		}
-		names, err := pkg.Tests().Keys(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if len(names) > 0 {
-			tests[dir] = names
-		}
-	}
-	return tests, nil
-}
-
-// otelgotest is the runner the test binaries run under, built from otel-go's
-// source at the version the source's go.mod requires.
-func (build *Builder) otelgotest(ctx context.Context) (*dagger.File, error) {
-	const otelGo = "github.com/dagger/otel-go"
-	contents, err := build.source.File("go.mod").Contents(ctx)
-	if err != nil {
-		return nil, err
-	}
-	mod, err := modfile.ParseLax("go.mod", []byte(contents), nil)
-	if err != nil {
-		return nil, err
-	}
-	var version string
-	for _, req := range mod.Require {
-		if req.Mod.Path == otelGo {
-			version = req.Mod.Version
-		}
-	}
-	if version == "" {
-		return nil, fmt.Errorf("go.mod does not require %s", otelGo)
-	}
-	// The module's source as the Go module proxy serves it for that version,
-	// the same files go install would build.
-	src := core.NewContainer().
-		From(settings.alpineImage()).
-		WithMountedFile("/src.zip", core.HTTP("https://proxy.golang.org/"+otelGo+"/@v/"+version+".zip")).
-		WithExec([]string{"unzip", "-q", "/src.zip", "-d", "/out"}).
-		Directory("/out/" + otelGo + "@" + version)
-	return goBinary(src, "cmd/otelgotest", build.platformSpec, golang.GoOpts{
-		Version:    settings.GolangVersion,
-		BuildFlags: []string{"-ldflags=-s -w"},
-	}), nil
-}
-
 // vcsValues are the -X definitions that stamp the source's VCS info into a
 // binary, or none without a commit.
 func (build *Builder) vcsValues() []string {
@@ -400,20 +318,6 @@ func (build *Builder) vcsValues() []string {
 		"github.com/dagger/dagger/internal/version/buildinfo.InjectedVCSRevision=" + build.vcsCommit,
 		"github.com/dagger/dagger/internal/version/buildinfo.InjectedVCSModified=" + strconv.FormatBool(build.vcsDirty),
 	}
-}
-
-// withRace builds with the race detector. It needs cgo, and a cgo binary
-// links the C library of the image it is built in, so it is built where it
-// runs: wolfi.
-func (build *Builder) withRace(opts golang.GoOpts) golang.GoOpts {
-	opts.Base = wolfi.New().
-		Container(wolfi.WolfiContainerOpts{
-			Packages: []string{"go-" + settings.GolangVersion, "build-base"},
-			Arch:     build.platformSpec.Architecture,
-		}).
-		WithEnvVariable("CGO_ENABLED", "1")
-	opts.BuildFlags = append(opts.BuildFlags, "-race")
-	return opts
 }
 
 // ldflags is one -ldflags build flag: the linker flags, then a -X for each

@@ -21,6 +21,10 @@ engineVersion = "v1.0.0-0"
   source = "../engine-schema"
 
 [[dependencies]]
+  name = "engine-tests"
+  source = "../engine-tests"
+
+[[dependencies]]
   name = "git-releaser"
   source = "../../../modules/git-releaser"
 

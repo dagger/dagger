@@ -68,9 +68,9 @@ var repoGoModules = sync.OnceValues(func() (repoGoModuleFiles, error) {
 })
 
 // repoGoModuleDownloadDir is the directory of the repo's module downloads:
-// the one engine-dev's test container mounts and names in
+// the one engine-tests' test container mounts and names in
 // _DAGGER_TESTS_GO_MODULE_DOWNLOADS, else the test runner's own module cache
-// download directory, as when the tests run outside engine-dev.
+// download directory, as when the tests run outside engine-tests.
 func repoGoModuleDownloadDir() (string, error) {
 	if dir := os.Getenv("_DAGGER_TESTS_GO_MODULE_DOWNLOADS"); dir != "" {
 		return dir, nil

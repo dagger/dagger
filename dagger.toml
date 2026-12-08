@@ -39,6 +39,9 @@ legacy-default-path = true
 [modules.engine-schema]
 source = ".dagger/modules/engine-schema"
 
+[modules.engine-tests]
+source = ".dagger/modules/engine-tests"
+
 [modules.go-client]
 source = ".dagger/modules/go-client-dev"
 legacy-default-path = true
@@ -71,6 +74,7 @@ lint = [
   ".dagger/modules/cli-dev",
   ".dagger/modules/docs-dev",
   ".dagger/modules/engine-dev",
+  ".dagger/modules/engine-tests",
   ".dagger/modules/release",
   "!.dagger/modules/docs-dev/docusaurus",
   "!.dagger/modules/engine-dev/notify",
@@ -248,7 +252,7 @@ is-module = true
 clients = ["github.com/dagger/go@v0.5.0"]
 
 [sdks.dang.scopes.".dagger/modules/engine-lab"]
-clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-tests", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/memory-cake"]
@@ -272,7 +276,7 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/go-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./modules/git-releaser", "github.com/dagger/go@v0.5.0", "github.com/dagger/go-sdk/helpers/core-codegen@v1.9.3"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.5.0", "github.com/dagger/go-sdk/helpers/core-codegen@v1.9.3"]
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
@@ -295,7 +299,7 @@ clients = ["./.dagger/modules/engine-dev"]
 
 [sdks.dang.scopes.".dagger/modules/test-split"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-tests"]
 
 [sdks.dang.scopes.".dagger/modules/typescript-client-dev"]
 is-module = true
@@ -366,6 +370,16 @@ targetVersion = "v1.0.0-beta.27"
 is-module = true
 
 [sdks.go.scopes.".dagger/modules/engine-dev/notify".settings]
+dangEntrypoint = true
+unifiedClients = true
+daggerGo = true
+targetVersion = "v1.0.0-beta.27"
+
+[sdks.go.scopes.".dagger/modules/engine-tests"]
+is-module = true
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+
+[sdks.go.scopes.".dagger/modules/engine-tests".settings]
 dangEntrypoint = true
 unifiedClients = true
 daggerGo = true
