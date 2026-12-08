@@ -236,28 +236,35 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		}
 		spec.ServiceAliases = append(spec.ServiceAliases, alias)
 	}
+	if spec.AllowSharedMachine && c.LastAction.Self() == nil {
+		// Keep the first action's path in descendants. Files may contain
+		// absolute paths. The execution nonce must not affect this path.
+		workspace, err := c.Workspace.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		recipe, err := json.Marshal(spec)
+		if err != nil {
+			return nil, err
+		}
+		rootKey := sha256.New()
+		_, _ = io.WriteString(rootKey, string(workspace))
+		_, _ = rootKey.Write(recipe)
+		for _, binding := range c.Services {
+			serviceDigest, err := binding.Service.ContentPreferredDigest(ctx)
+			if err != nil {
+				return nil, err
+			}
+			_, _ = io.WriteString(rootKey, "\x00"+string(serviceDigest))
+		}
+		spec.Action.Root = fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", rootKey.Sum(nil)[:16])
+	}
 	if action.SkipCache || len(spec.SecretNames) > 0 {
 		spec.Nonce = rand.Text()
 	}
 	payload, err := json.Marshal(spec)
 	if err != nil {
 		return nil, err
-	}
-	if spec.AllowSharedMachine && c.LastAction.Self() == nil {
-		// Give independent first actions distinct roots. Keep the same root
-		// in descendants because workspace files can record absolute paths.
-		workspace, err := c.Workspace.ContentPreferredDigest(ctx)
-		if err != nil {
-			return nil, err
-		}
-		rootKey := sha256.New()
-		_, _ = io.WriteString(rootKey, string(workspace))
-		_, _ = rootKey.Write(payload)
-		spec.Action.Root = fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", rootKey.Sum(nil)[:16])
-		payload, err = json.Marshal(spec)
-		if err != nil {
-			return nil, err
-		}
 	}
 	machineID, err := c.Machine.ID()
 	if err != nil {

@@ -182,6 +182,20 @@ func TestMacContainerExecKeepsWorkspaceRootAcrossActions(t *testing.T) {
 	withFiles := run(ctx, withInput(ctx, "same input"), "withExec", "true")
 	require.Equal(t, withFiles.Self().Root, run(other, withInput(other, "same input"), "withExec", "true").Self().Root)
 	require.NotEqual(t, withFiles.Self().Root, run(other, withInput(other, "other input"), "withExec", "true").Self().Root)
+
+	uncachedExec := dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
+		{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+		{Name: "noCache", Value: dagql.Boolean(true)},
+	}}
+	var uncached, uncachedRepeat dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, base, &uncached, uncachedExec))
+	require.NoError(t, srv.Select(ctx, base, &uncachedRepeat, uncachedExec))
+	firstSpec := uncached.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec
+	repeatSpec := uncachedRepeat.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec
+	require.Equal(t, firstSpec.Action.Root, repeatSpec.Action.Root)
+	require.NotEmpty(t, firstSpec.Nonce)
+	require.NotEmpty(t, repeatSpec.Nonce)
+	require.NotEqual(t, firstSpec.Nonce, repeatSpec.Nonce)
 }
 
 func TestMacContainerAbsoluteCopiesFollowWorkspaceBoundary(t *testing.T) {
@@ -342,6 +356,23 @@ func TestMacContainerServiceBinding(t *testing.T) {
 	exec := dagql.Selector{Field: "withExec", Args: []dagql.NamedInput{
 		{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
 	}}
+	firstBoundExec := func(ctx context.Context, serviceName string) core.MacWorkspaceSpec {
+		t.Helper()
+		var target dagql.ObjectResult[*core.Service]
+		var result dagql.ObjectResult[*core.MacContainer]
+		require.NoError(t, srv.Select(ctx, srv.Root(), &target, selectService(serviceName)))
+		require.NoError(t, srv.Select(ctx, srv.Root(), &result, dagql.Selector{Field: "mac"}, bind("docker", target), exec))
+		return result.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec
+	}
+	other := engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "other-mac-service", SessionID: "other-mac-service"})
+	firstSpec := firstBoundExec(ctx, "dockerd")
+	repeatSpec := firstBoundExec(other, "dockerd")
+	require.Equal(t, firstSpec.Action.Root, repeatSpec.Action.Root)
+	require.NotEmpty(t, firstSpec.Nonce)
+	require.NotEmpty(t, repeatSpec.Nonce)
+	require.NotEqual(t, firstSpec.Nonce, repeatSpec.Nonce)
+	require.NotEqual(t, firstSpec.Action.Root, firstBoundExec(ctx, "registry").Action.Root)
+
 	require.NoError(t, srv.Select(ctx, grouped, &next, exec))
 	action := next.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
 	require.Len(t, action.Services, 1)
