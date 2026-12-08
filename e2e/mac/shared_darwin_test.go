@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func openLiveSharedMac(t *testing.T) (context.Context, *dagger.Client) {
+func openLiveSharedMac(t *testing.T) (context.Context, *core.Query) {
 	t.Helper()
 	if os.Getenv("DAGGER_TEST_LIVE_SHARED_MAC") != "1" {
 		t.Skip("requires a cached managed Sequoia image and one free VM slot")
@@ -36,68 +36,52 @@ func openLiveSharedMac(t *testing.T) (context.Context, *dagger.Client) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
-	return ctx, client
+	return ctx, core.NewQuery(client)
 }
 
 // The commands meet over VM loopback. This proves they were active on the
 // same VM and needs only one free VM slot and no auxiliary service.
 func TestLiveSharedMacContainer(t *testing.T) {
-	ctx, client := openLiveSharedMac(t)
-	root := core.NewQuery(client).Mac(core.MacOpts{MacOSVersion: "15.3.1"})
+	ctx, dag := openLiveSharedMac(t)
+	root := dag.Mac(core.MacOpts{MacOSVersion: "15.3.1"})
 	port, token := strconv.Itoa(30000+rand.IntN(10000)), cryptorand.Text()
 	opts := core.MacContainerWithExecOpts{NoCache: true, TimeoutSeconds: 90}
-	roles := []string{"listen", "connect"}
-	ids := make([]core.ID, len(roles))
-	for i, role := range roles {
-		action := root.WithExec([]string{"/usr/bin/perl", "-e", sharedMacRendezvous, "--", role, port, token}, opts)
-		id, err := action.ID(ctx)
-		require.NoError(t, err)
-		ids[i] = id
-	}
-
-	type result struct {
-		Node struct {
-			Stdout   string
-			WithExec struct{ Stdout string }
-		}
-	}
-	calls := make([]result, len(roles))
+	roles := [...]string{"listen", "connect"}
+	var ids [len(roles)]core.ID
 	group, groupCtx := errgroup.WithContext(ctx)
-	for i, id := range ids {
+	for i, role := range roles {
 		group.Go(func() error {
-			return client.Do(groupCtx, &dagger.Request{
-				Query: `query($id: ID!) {
-					node(id: $id) { ... on MacContainer {
-						stdout
-						withExec(
-							args: ["/bin/sh", "-c", "cat \"$(cat artifact-path)\""]
-							noCache: true
-							timeoutSeconds: 90
-						) { stdout }
-					} }
-				}`,
-				Variables: map[string]any{"id": id},
-			}, &dagger.Response{Data: &calls[i]})
+			action := root.WithExec([]string{"/usr/bin/perl", "-e", sharedMacRendezvous, "--", role, port, token}, opts)
+			id, err := action.Sync().ID(groupCtx)
+			ids[i] = id
+			return err
 		})
 	}
 	require.NoError(t, group.Wait())
 
-	listener := strings.Fields(calls[0].Node.Stdout)
-	connector := strings.Fields(calls[1].Node.Stdout)
-	require.Len(t, listener, 3)
-	require.Len(t, connector, 3)
+	var identities [len(roles)][]string
+	for i, role := range roles {
+		// Use the result ID so the two reads reuse the same uncached run.
+		result := core.Loaded[*core.MacContainer](dag, ids[i])
+		stdout, err := result.Stdout(ctx)
+		require.NoError(t, err)
+		identities[i] = strings.Fields(stdout)
+		require.Len(t, identities[i], 3)
+
+		artifact, err := result.WithExec([]string{"/bin/sh", "-c", `cat "$(cat artifact-path)"`}, opts).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, role, artifact)
+	}
+	listener, connector := identities[0], identities[1]
 	require.Equal(t, listener[0], connector[0], "VM hostname")
 	require.NotEqual(t, listener[1], connector[1], "VM user IDs")
 	require.NotEqual(t, listener[2], connector[2], "VM workspace paths")
-	for i, role := range roles {
-		require.Equal(t, role, calls[i].Node.WithExec.Stdout)
-	}
 }
 
 // The boot session UUID identifies one running VM even if two VMs share a hostname.
 func TestLiveSharedMacContainerAfterIdle(t *testing.T) {
-	ctx, client := openLiveSharedMac(t)
-	root := core.NewQuery(client).Mac(core.MacOpts{MacOSVersion: "15.3.1"})
+	ctx, dag := openLiveSharedMac(t)
+	root := dag.Mac(core.MacOpts{MacOSVersion: "15.3.1"})
 	opts := core.MacContainerWithExecOpts{NoCache: true, TimeoutSeconds: 90, DisableDaggerInDagger: true}
 	const command = `set -e
 printf '%s\n' "$1"
