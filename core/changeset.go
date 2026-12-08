@@ -988,14 +988,14 @@ func (ch *Changeset) AsPatch(ctx context.Context) (*File, error) {
 					return err
 				}
 				defer os.RemoveAll(afterMount)
-				if err := syscall.Mount(beforeDir, beforeMount, "", syscall.MS_BIND, ""); err != nil {
+				if err := bindMount(beforeDir, beforeMount); err != nil {
 					return fmt.Errorf("mount before to ./a/: %w", err)
 				}
-				defer syscall.Unmount(beforeMount, syscall.MNT_DETACH)
-				if err := syscall.Mount(afterDir, afterMount, "", syscall.MS_BIND, ""); err != nil {
+				defer detachMount(beforeMount)
+				if err := bindMount(afterDir, afterMount); err != nil {
 					return fmt.Errorf("mount after to ./b/: %w", err)
 				}
-				defer syscall.Unmount(afterMount, syscall.MNT_DETACH)
+				defer detachMount(afterMount)
 
 				patchFile, err := os.Create(filepath.Join(root, ChangesetPatchFilename))
 				if err != nil {
