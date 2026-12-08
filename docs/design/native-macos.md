@@ -302,7 +302,7 @@ Buildbarn implements native workspace execution in Core. It has the same archite
 The Engine must perform these functions:
 
 - Configure or connect to compatible schedulers, workers and content-addressable storage (CAS).
-- Assign each worker the selected VM state and a lease for one command.
+- Select a worker with the requested VM state and reserve a runner slot for each command.
 - Translate container commands into REAPI actions with a verified input and the selected capture policy.
 - Transfer outputs with the file metadata that native tools require.
 - Handle cancellation, timeouts, failure and retries.
@@ -312,9 +312,9 @@ A managed shared VM starts one Buildbarn storage service, scheduler and worker. 
 
 Buildbarn receives commands and file inputs. Dagger tracks the MacContainer and its dependencies. The engine copies and validates the full workspace output before releasing the command lease. Later file reads use the saved output. A future API for selected outputs could release the lease after those outputs have been copied.
 
-A separate test kept storage, scheduler, and worker running on a headless macOS 15.2 VM. Each action used a fresh runner, user, and group. The test canceled one of two concurrent actions through the scheduler. The other action finished with its expected output. The replacement runner rejected the old lease, and the test confirmed removal of the canceled action's process, home, and build files. For 10 uncached actions per setup, the median time from lease request to first instruction was 153 ms with shared services and 286 ms with a fresh stack. The median time to the result was 165 ms and 299 ms, respectively. The test used direct REAPI calls inside the VM.
+In a managed VM, the median of six warm commands was 1.90 s with the shared worker and 2.36 s with a fresh stack. The first command took 42.5 s and 32.3 s respectively, with one cold run per configuration. With the host cache off, two different commands used the same 4 MiB input. The engine uploaded 4,197,428 bytes for the first command and 1,623 bytes for the second. Both exported files matched the input digest. [Shared worker trace](https://dagger.cloud/dagger/traces/224b1b68830f7cf10401fa6285dedfee) · [Fresh stack trace](https://dagger.cloud/dagger/traces/2c880503205deb88289342d522de5f57)
 
-Buildbarn sets runner endpoints when the worker starts. Its runner request carries paths and arguments. A provider must supply its own check that a delayed request belongs to the current lease. The native worker also hardlinks cached inputs, so the provider must set permissions on action directories separately from cached files. A useful upstream change would add the REAPI action digest and instance name to the runner request. This would let the provider authorize the exact action at dispatch. Shared CAS access and native directory ownership would still require separate controls. [Pinned runner protocol](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/pkg/proto/runner/runner.proto) · [Native directory setup](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/cmd/bb_worker/main.go)
+Buildbarn sets runner endpoints at worker startup. Each slot has a provider endpoint that checks the lease ID before forwarding a command to its runner. The engine connects to Buildbarn through the provider's SSH account. Command users can access their own build directories. The native worker owns its cached input files, including the read-only hardlinks in each build directory. [Pinned runner protocol](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/pkg/proto/runner/runner.proto) · [Native directory setup](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/cmd/bb_worker/main.go)
 
 Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it with preinstalled workers. Correctness must not depend on a provider-specific bootstrap mechanism.
 
