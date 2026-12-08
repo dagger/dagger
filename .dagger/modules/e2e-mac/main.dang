@@ -15,15 +15,19 @@ type E2eMac {
   """Dagger engine image to provision. Defaults to the image for the selected version."""
   pub engineImage: String! = ""
 
-  """Pass release settings and the optional Docker service to the Go tests."""
+  """Create a disposable Docker Engine for the Mac provisioning tests."""
+  @up
+  pub disposableDocker: Service! {
+    docker.engine(version: "28.5.1", persist: false)
+  }
+
+  """Pass release settings and a Docker service to the Go tests."""
   pub goBase: Container! {
     let runner = base
       .withEnvVariable("DAGGER_TEST_MAC_VERSION", version)
       .withEnvVariable("DAGGER_TEST_MAC_RELEASE_BASE", releaseBase)
       .withEnvVariable("DAGGER_TEST_MAC_ENGINE_IMAGE", engineImage)
-    if (engine == null) { runner } else {
-      runner.withServiceBinding("mac-test-docker", engine!)
-        .withEnvVariable("DAGGER_TEST_MAC_DOCKER_HOST", "mac-test-docker")
-    }
+    runner.withServiceBinding("mac-test-docker", engine ?? disposableDocker)
+      .withEnvVariable("DAGGER_TEST_MAC_DOCKER_HOST", "mac-test-docker")
   }
 }
