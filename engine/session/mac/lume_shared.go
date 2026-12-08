@@ -23,10 +23,11 @@ const lumeSharedStore = "mac-shared-v1"
 var sharedKeyPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
 type sharedMacPool struct {
-	dir     string
-	key     string
-	cua     *cuaMachines
-	catalog snapshotCatalog
+	dir         string
+	key         string
+	cua         *cuaMachines
+	catalog     snapshotCatalog
+	workerState string
 }
 
 type sharedMacVM struct {

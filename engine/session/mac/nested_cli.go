@@ -48,6 +48,11 @@ func (g *guest) stageNestedCLI(ctx context.Context) (rerr error) {
 		return fmt.Errorf("open VM host CLI: %w", err)
 	}
 	dir := quote(g.dir + "/nested-bin")
+	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
+		// This VM already has the same verified CLI that runs its worker.
+		_, err := g.runOnLease(ctx, "umask 077; mkdir "+dir+" && ln -s "+quote(sharedContainerWorkerDir+"/dagger")+" "+dir+"/dagger", nil)
+		return err
+	}
 	// Do not put the CLI in either the workspace or the machine snapshot.
 	// The provider deletes the private lease directory before capture.
 	script := "set -eu\numask 077\nmkdir " + dir + "\ncd " + dir + "\ncat > dagger\nchmod 0500 dagger"

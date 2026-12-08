@@ -33,6 +33,21 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 4 && (os.Args[1] == "internal-mac-worker-gate" || os.Args[1] == "internal-mac-worker-control") {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		var err error
+		if os.Args[1] == "internal-mac-worker-gate" {
+			err = mac.RunSharedMacWorkerGate(ctx, os.Args[2], os.Args[3])
+		} else {
+			err = mac.InvokeSharedMacWorkerGate(ctx, os.Args[2], os.Args[3], os.Stdout)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "internal-mac-provider" {
 		// A lost SSH connection can close stdout before stdin. Release the VMs
 		// even if the next provider response hits a broken pipe.

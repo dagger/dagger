@@ -18,6 +18,7 @@ import (
 
 	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
@@ -177,7 +178,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 		ctx = metadata.AppendToOutgoingContext(ctx, mac.DebugWorkspaceHeader, action.Root)
 	}
 	if canShare {
-		ctx = metadata.AppendToOutgoingContext(ctx, mac.SharedContainerHeader, action.Root)
+		ctx = metadata.AppendToOutgoingContext(ctx, mac.SharedContainerHeader, action.Root, mac.SharedWorkerSlotHeader, "1")
 		if hostBlobInputsVerified(ctx) {
 			ctx = metadata.AppendToOutgoingContext(ctx, mac.HostBlobsHeader, "1")
 		}
@@ -287,18 +288,28 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
 		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
 	}
-	sharedLeaseID := ""
+	sharedLeaseID, workerSlot := "", ""
 	if isolated {
 		sharedLeaseID = ready.GetId()
 		if sharedLeaseID == "" {
 			return nil, errors.New("the Mac provider returned no shared lease ID")
 		}
 	}
+	if slots := header.Get(mac.SharedWorkerSlotHeader); len(slots) > 0 {
+		if len(slots) != 1 || !isolated {
+			return nil, errors.New("invalid shared Mac worker response")
+		}
+		slot, err := strconv.ParseUint(slots[0], 10, 16)
+		if err != nil || strconv.FormatUint(slot, 10) != slots[0] {
+			return nil, errors.New("invalid shared Mac worker slot")
+		}
+		workerSlot = slots[0]
+	}
 	var hostBlobs *macHostBlobs
 	if isolated && hostBlobInputsVerified(ctx) && slices.Equal(header.Get(mac.HostBlobsHeader), []string{"1"}) {
 		hostBlobs = &macHostBlobs{client: client, lease: ready.GetId(), retainOutputs: !nested && len(bindings) == 0}
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID, hostBlobs); err != nil {
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID, workerSlot, hostBlobs); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -412,10 +423,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "", nil)
+	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "", "", nil)
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID string, hostBlobs *macHostBlobs) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID, workerSlot string, hostBlobs *macHostBlobs) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Run on Mac worker")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -464,17 +475,23 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
 	}
 	args = append(args, a.Args...)
+	platform := map[string]string{"dagger.mac.state": state}
 	if sharedLeaseID != "" {
-		args, err = sharedWorkspaceCommand(a.Root, sharedLeaseID, args)
+		args, err = sharedWorkspaceCommand(a.Root, sharedLeaseID, args, workerSlot != "")
 		if err != nil {
 			return err
 		}
-		if _, set := a.Env["HOME"]; !set {
-			env := make(map[string]string, len(a.Env)+1)
-			maps.Copy(env, a.Env)
-			env["HOME"] = "/private/tmp/dagger-mac-" + sharedLeaseID + "/home"
-			a.Env = env
+		env := make(map[string]string, len(a.Env)+2)
+		maps.Copy(env, a.Env)
+		if workerSlot != "" {
+			platform[mac.SharedWorkerSlotProperty] = workerSlot
+			env[mac.SharedWorkerLeaseEnv] = sharedLeaseID
+			span.SetAttributes(attribute.String("dagger.mac.worker.slot", workerSlot))
 		}
+		if _, set := env["HOME"]; !set {
+			env["HOME"] = "/private/tmp/dagger-mac-" + sharedLeaseID + "/home"
+		}
+		a.Env = env
 	}
 	var outputs []string
 	if a.FullWorkspace || len(a.Outputs) > 0 {
@@ -487,7 +504,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		outputs = append(outputs, failureMarker)
 	}
 	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
-		Platform:  map[string]string{"dagger.mac.state": state},
+		Platform:  platform,
 		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "input.paths", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
@@ -521,7 +538,15 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			if info.Err != nil {
 				return info.Err
 			}
-			inputMisses, _ = hostBlobs.seed(ctx, c, archive, info.Digest, params)
+			// A warm worker may still have the complete archive from a prior command.
+			needsSeed := true
+			if workerSlot != "" {
+				missing, err := c.MissingBlobs(ctx, []digest.Digest{info.Digest})
+				needsSeed = err != nil || len(missing) != 0
+			}
+			if needsSeed {
+				inputMisses, _ = hostBlobs.seed(ctx, c, archive, info.Digest, params)
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}

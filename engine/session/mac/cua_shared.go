@@ -110,9 +110,17 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment,
 	if m.sharedContainer {
 		// These VMs run scoped provider setup and may hold nested credentials.
 		// Keep them apart from legacy workers and other provider sessions.
-		key = fmt.Sprintf("%x", sha256.Sum256([]byte("public-container-v2\x00"+p.session+"\x00"+environment+"\x00"+state)))
+		version := "public-container-v2"
+		if m.sharedWorker {
+			version = "public-container-shared-worker-v1"
+		}
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(version+"\x00"+p.session+"\x00"+environment+"\x00"+state)))
 	}
-	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: c, catalog: catalog}
+	workerState := state
+	if workerState == "" {
+		workerState = environment
+	}
+	pool := sharedMacPool{dir: filepath.Join(dir, "shared"), key: key, cua: c, catalog: catalog, workerState: workerState}
 	g, ref, err := pool.acquireWhenAvailable(ctx, p, m, state, c.capacityOccupied)
 	if err == nil {
 		span.SetAttributes(attribute.String("dagger.mac.vm", g.parent.vm))
@@ -132,7 +140,18 @@ func (pool sharedMacPool) bootCua(ctx context.Context, m machine, state string) 
 	} else {
 		g, err = pool.cua.forkActionState(ctx, m, state, vm.Name, pool.catalog, false)
 	}
+	if err == nil && m.sharedWorker {
+		err = g.installSharedWorkerGate(ctx)
+		if err != nil {
+			err = fmt.Errorf("install shared Mac worker gate: %w", err)
+		} else {
+			err = g.startSharedWorkerServices(ctx, pool.workerState)
+		}
+	}
 	if err != nil {
+		if g != nil {
+			g.cuaSSH.close()
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cuaCleanupTimeout)
 		defer cancel()
 		_, cleanupErr := pool.collect(cleanup, false, nil)
