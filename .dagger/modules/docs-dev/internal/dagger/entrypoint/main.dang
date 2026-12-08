@@ -64,7 +64,7 @@ type Entrypoint implements ModuleEntrypoint {
             .withSourceMap(sourceMap("main.go", 235, 1))
             .withGenerator
             .withArg("version", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), description: "Dagger version to generate API docs for", sourceMap: sourceMap("main.go", 238, 2))
-            .withArg("ws", typeDef.withObject("Workspace").withOptional(true), description: "Workspace forwarded to engine-dev for VCS stamping (References is the\nonly docs-dev method that builds). Auto-injected on a direct call;\ndependencies don't inherit it.", sourceMap: sourceMap("main.go", 244, 2))
+            .withArg("ws", typeDef.withObject("Workspace").withOptional(true), description: "Workspace that engine-schema reads the engine source from (References\nis the only docs-dev method that reads it). Auto-injected on a direct\ncall; dependencies don't inherit it.", sourceMap: sourceMap("main.go", 244, 2))
         )
         .withFunction(
           function("RenameVersion", typeDef.withObject("Changeset"))

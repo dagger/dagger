@@ -91,7 +91,7 @@ func (r *EngineDev) EngineConstants() *Changeset { // engine-dev (../../settings
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
-func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:877:1)
+func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:814:1)
 	q := r.query.Select("exportDriver")
 
 	return new(File).WithGraphQLQuery(q)
@@ -128,24 +128,6 @@ func (r *EngineDev) GoEnv(opts ...EngineDevGoEnvOpts) *Container { // engine-dev
 	}
 
 	return new(Container).WithGraphQLQuery(q)
-}
-
-// EngineDevGraphQLSchemaOpts contains options for EngineDev.GraphQLSchema
-type EngineDevGraphQLSchemaOpts struct {
-	Version string // engine-dev (../../main.go:833:2)
-}
-
-// Introspect the engine API schema, and return it as a graphql schema
-func (r *EngineDev) GraphQLSchema(opts ...EngineDevGraphQLSchemaOpts) *File { // engine-dev (../../main.go:830:1)
-	q := r.query.Select("graphqlSchema")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `version` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Version) {
-			q = q.Arg("version", opts[i].Version)
-		}
-	}
-
-	return new(File).WithGraphQLQuery(q)
 }
 
 // A unique identifier for this EngineDev.
@@ -259,16 +241,6 @@ func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container
 	return new(Container).WithGraphQLQuery(q)
 }
 
-// Introspect the engine API schema, and return it as a json-encoded file.
-// This file is used to generate clients. It is the engine's answer to
-// an introspection query from a client of its own version, computed
-// in-process by the introspect tool, so no engine is built or started.
-func (r *EngineDev) IntrospectionJSON() *File { // engine-dev (../../main.go:815:1)
-	q := r.query.Select("introspectionJson")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
 // EngineDevLoadToDockerOpts contains options for EngineDev.LoadToDocker
 type EngineDevLoadToDockerOpts struct {
 
@@ -327,17 +299,17 @@ type EngineDevPublishOpts struct {
 	//
 	//
 	// Default: "ghcr.io/dagger/engine"
-	Image string // engine-dev (../../main.go:968:2)
+	Image string // engine-dev (../../main.go:905:2)
 
-	DryRun bool // engine-dev (../../main.go:973:2)
+	DryRun bool // engine-dev (../../main.go:910:2)
 
-	RegistryUsername string // engine-dev (../../main.go:976:2)
+	RegistryUsername string // engine-dev (../../main.go:913:2)
 
-	RegistryPassword *Secret // engine-dev (../../main.go:978:2)
+	RegistryPassword *Secret // engine-dev (../../main.go:915:2)
 }
 
 // Publish all engine images to a registry
-func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:963:1)
+func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:900:1)
 	if r.publish != nil {
 		return nil
 	}
@@ -369,7 +341,7 @@ func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDev
 // being pushed, with only the engine and the CLI carrying the commit; the
 // entries can be made again after a prune; and the build steps that have
 // built to different bytes before build to the same bytes twice.
-func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:912:1)
+func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:849:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)

@@ -48,7 +48,7 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("ExportDriver", typeDef.withObject("File"))
             .withDescription("Build the export driver the Go SDK's code generation loads packages\nthrough: a GOPACKAGESDRIVER that serves the export data of what they import\nfrom dagger/go's archives, so the go command compiles none of it.")
-            .withSourceMap(sourceMap("main.go", 877, 1))
+            .withSourceMap(sourceMap("main.go", 814, 1))
         )
         .withFunction(
           function("GoEnv", typeDef.withObject("Container"))
@@ -56,12 +56,6 @@ type Entrypoint implements ModuleEntrypoint {
             .withSourceMap(sourceMap("test.go", 854, 1))
             .withArg("source", typeDef.withObject("Directory").withOptional(true), description: "The source to work in; the engine's source by default", sourceMap: sourceMap("test.go", 857, 2))
             .withArg("cgo", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Enable cgo", sourceMap: sourceMap("test.go", 860, 2))
-        )
-        .withFunction(
-          function("GraphqlSchema", typeDef.withObject("File"))
-            .withDescription("Introspect the engine API schema, and return it as a graphql schema")
-            .withSourceMap(sourceMap("main.go", 830, 1))
-            .withArg("version", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true), sourceMap: sourceMap("main.go", 833, 2))
         )
         .withFunction(
           function("ImageEntriesAfterPrune", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
@@ -78,11 +72,6 @@ type Entrypoint implements ModuleEntrypoint {
             .withSourceMap(sourceMap("main.go", 753, 1))
             .withArg("client", typeDef.withObject("Container").withOptional(true), description: "The client container to configure", sourceMap: sourceMap("main.go", 757, 2))
             .withArg("service", typeDef.withObject("Service").withOptional(true), description: "The engine service to bind", sourceMap: sourceMap("main.go", 760, 2))
-        )
-        .withFunction(
-          function("IntrospectionJSON", typeDef.withObject("File"))
-            .withDescription("Introspect the engine API schema, and return it as a json-encoded file.\nThis file is used to generate clients. It is the engine's answer to\nan introspection query from a client of its own version, computed\nin-process by the introspect tool, so no engine is built or started.")
-            .withSourceMap(sourceMap("main.go", 815, 1))
         )
         .withFunction(
           function("LoadToDocker", typeDef.withObject("LoadedEngine"))
@@ -102,17 +91,17 @@ type Entrypoint implements ModuleEntrypoint {
           function("Publish", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Publish all engine images to a registry")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 963, 1))
-            .withArg("image", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Image target to push to", defaultValue: ("\"ghcr.io/dagger/engine\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 968, 2))
-            .withArg("tag", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "List of tags to use", sourceMap: sourceMap("main.go", 970, 2))
-            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 973, 2))
-            .withArg("registryUsername", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true).withOptional(true), sourceMap: sourceMap("main.go", 976, 2))
-            .withArg("registryPassword", typeDef.withObject("Secret").withOptional(true), sourceMap: sourceMap("main.go", 978, 2))
+            .withSourceMap(sourceMap("main.go", 900, 1))
+            .withArg("image", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Image target to push to", defaultValue: ("\"ghcr.io/dagger/engine\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 905, 2))
+            .withArg("tag", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "List of tags to use", sourceMap: sourceMap("main.go", 907, 2))
+            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 910, 2))
+            .withArg("registryUsername", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true).withOptional(true), sourceMap: sourceMap("main.go", 913, 2))
+            .withArg("registryPassword", typeDef.withObject("Secret").withOptional(true), sourceMap: sourceMap("main.go", 915, 2))
         )
         .withFunction(
           function("ReleaseDryRun", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Every engine image target of a release builds, with its entries, without\nbeing pushed, with only the engine and the CLI carrying the commit; the\nentries can be made again after a prune; and the build steps that have\nbuilt to different bytes before build to the same bytes twice.")
-            .withSourceMap(sourceMap("main.go", 912, 1))
+            .withSourceMap(sourceMap("main.go", 849, 1))
             .withCheck
         )
         .withFunction(
