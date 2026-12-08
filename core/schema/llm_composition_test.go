@@ -911,6 +911,15 @@ func TestLLMCommittedLeafRestore(t *testing.T) {
 	require.Equal(t, "recorded-route", restored.Self().Messages[1].ReplayKey)
 	require.Equal(t, "recorded answer", restored.Self().Messages[1].TextContent())
 	require.Equal(t, "recorded result", restored.Self().Messages[2].ToolResultContent())
+
+	// A pre-key recipe selected a model without a provider. Cold-loading
+	// its response must not attribute the reply to today's inferred route.
+	legacy := recipe.Append((&core.LLM{}).Type(), "withResponse", call.WithArgs(
+		call.NewArgument("content", content.ToLiteral(), false),
+	))
+	loaded, err = dst.Load(dstCtx, legacy)
+	require.NoError(t, err)
+	require.Empty(t, loaded.(dagql.ObjectResult[*core.LLM]).Self().Messages[3].ReplayKey)
 }
 
 func compositionRecipeOwners(t *testing.T, recipe *call.ID, field string) []string {

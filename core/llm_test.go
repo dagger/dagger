@@ -92,6 +92,17 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	manual := llm.WithResponse(blocks, LLMTokenUsage{}).WithModel(ep.Model, "")
 	require.Equal(t, blocks, ep.replayHistory(manual.Messages)[0].Content)
 	require.Len(t, google.replayHistory(manual.Messages)[0].Content, 3)
+	for _, unknown := range []*LLM{llm.WithModel(ep.Model, ""), llm.WithModel("claude", "anthropic")} {
+		msg := unknown.WithResponse(blocks, LLMTokenUsage{}).Messages[0]
+		require.Empty(t, msg.ReplayKey) // don't guess a historical alias or default
+	}
+	haiku := &AnthropicClient{endpoint: &LLMEndpoint{Provider: Anthropic, Model: "claude-haiku-4-5", ReasoningMode: LLMReasoningBudget, ReasoningEffort: "high"}}
+	pending := haiku.endpoint.replayHistory(base.Messages)
+	thinking := func(history []*LLMMessage) bool {
+		return haiku.reasoningParams(history, nil, &LLMCallOpts{foreignToolTurn: haiku.endpoint.hasForeignToolTurn(history)}).enabled
+	}
+	require.False(t, thinking(pending))
+	require.True(t, thinking(append(pending, textMsg(LLMMessageRoleUser, "next"))))
 	recording := &LLMEndpoint{Client: newRecordedResponseProvider(nil)}
 	require.Equal(t, base.Messages, recording.replayHistory(base.Messages))
 }

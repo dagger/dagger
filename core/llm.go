@@ -242,6 +242,10 @@ type LLMCallOpts struct {
 	// CallDigest is this turn's LLM state digest, set on the live display spans
 	// the provider creates so the TUI can branch the conversation from them.
 	CallDigest string
+
+	// A budget-thinking Anthropic model can't start thinking in the middle of
+	// a tool turn begun without its signed thinking.
+	foreignToolTurn bool
 }
 
 // LLMResponse is the internal result returned by a provider's SendQuery.
@@ -1648,8 +1652,8 @@ func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMT
 	// Legacy recipes didn't record the route. Recover it only if the
 	// receiver pins both model and provider; never guess an old default or
 	// local protocol from today's configuration.
-	if key == "" && llm.model != "" && llm.provider != "" && LLMProvider(llm.provider) != Local {
-		ep := &LLMEndpoint{Provider: LLMProvider(llm.provider), Model: strings.TrimPrefix(resolveModelAlias(llm.model), codexModelPrefix)}
+	if key == "" && llm.model != "" && resolveModelAlias(llm.model) == llm.model && llm.provider != "" && LLMProvider(llm.provider) != Local {
+		ep := &LLMEndpoint{Provider: LLMProvider(llm.provider), Model: strings.TrimPrefix(llm.model, codexModelPrefix)}
 		key = ep.ReplayKey()
 	}
 	llm = llm.Clone()
@@ -2414,6 +2418,19 @@ func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
 	return projected
 }
 
+func (ep *LLMEndpoint) hasForeignToolTurn(history []*LLMMessage) bool {
+	if ep.ReasoningMode != LLMReasoningBudget {
+		return false
+	}
+	key := ep.ReplayKey()
+	for _, msg := range history[codexTurnIndex(history)+1:] {
+		if msg.Role == LLMMessageRoleAssistant && msg.ReplayKey != key && len(msg.ToolCalls()) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
@@ -2452,8 +2469,9 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
 		res, sendErr = client.SendQuery(ctx, ep.replayHistory(messages), tools, &LLMCallOpts{
-			MaxTokens:  maxTokens,
-			CallDigest: llmCallDigest,
+			MaxTokens:       maxTokens,
+			CallDigest:      llmCallDigest,
+			foreignToolTurn: ep.hasForeignToolTurn(messages),
 		})
 		if sendErr != nil {
 			var finished *ModelFinishedError

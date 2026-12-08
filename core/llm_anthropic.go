@@ -572,6 +572,11 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 	maxTokens = clampMaxTokensToContext(maxTokens, c.endpoint.ContextWindow, history, tools)
 
 	if c.endpoint.ReasoningMode == LLMReasoningBudget {
+		// Budget thinking cannot be enabled mid-tool-loop without the
+		// original signed thinking. Resume it on the next ordinary prompt.
+		if opts != nil && opts.foreignToolTurn {
+			return anthropicReasoning{maxTokens: maxTokens}
+		}
 		budget, ok := anthropicThinkingBudgets[effort]
 		if !ok {
 			budget = anthropicDefaultThinkingBudget
