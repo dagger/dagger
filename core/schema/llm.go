@@ -800,6 +800,7 @@ func (s *llmSchema) withResponse(ctx context.Context, llm *core.LLM, args struct
 	CachedTokenWrites int64                        `default:"0"`
 	TotalTokens       int64                        `default:"0"`
 	ReplayKey         dagql.Optional[dagql.String] `internal:"true"`
+	SourceModel       dagql.Optional[dagql.String] `internal:"true"`
 }) (*core.LLM, error) {
 	blocks, err := resolveLLMContent(ctx, args.Content)
 	if err != nil {
@@ -811,7 +812,7 @@ func (s *llmSchema) withResponse(ctx context.Context, llm *core.LLM, args struct
 		CachedTokenReads:  args.CachedTokenReads,
 		CachedTokenWrites: args.CachedTokenWrites,
 		TotalTokens:       args.TotalTokens,
-	}, args.ReplayKey.Value.String()), nil
+	}, args.ReplayKey.Value.String(), args.SourceModel.Value.String()), nil
 }
 
 func (s *llmSchema) withToolResult(ctx context.Context, llm *core.LLM, args struct {
