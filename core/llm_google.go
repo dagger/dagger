@@ -447,6 +447,22 @@ func genaiFinishedCleanly(reason genai.FinishReason) bool {
 	}
 }
 
+// Gemini validates the first function call in each step of an ongoing tool
+// loop. For imported history there is no genuine signature to send; use its
+// documented placeholder (https://ai.google.dev/gemini-api/docs/thought-signatures).
+func (ep *LLMEndpoint) importedCallSignature() string {
+	const placeholder = "skip_thought_signature_validator"
+	if ep.Provider == Google {
+		// The native adapter decodes stored signatures into genai.Part bytes.
+		return base64.StdEncoding.EncodeToString([]byte(placeholder))
+	}
+	if strings.HasPrefix(strings.TrimPrefix(ep.Model, "google/"), "gemini-") {
+		// Gemini through OpenAI-compatible chat uses a string field instead.
+		return placeholder
+	}
+	return ""
+}
+
 // decodeThoughtSignature turns a base64-encoded thought signature (as stored on
 // an LLMContentBlock) back into the raw bytes Gemini expects. It returns nil for
 // an empty or malformed signature, so the part is sent without one.

@@ -20,6 +20,71 @@ import (
 	"github.com/dagger/dagger/engine"
 )
 
+func TestLLMModelSwapReplay(t *testing.T) {
+	ctx, _ := newLLMEndpointTestCtx(t)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "anthropic")
+	require.NoError(t, err)
+	ep, err := llm.Endpoint(ctx)
+	require.NoError(t, err)
+	blocks := []*LLMContentBlock{
+		{Kind: LLMContentThinking, Text: "reasoning", Signature: "thinking signature"},
+		{Kind: LLMContentText, Text: "checking", Signature: "text signature"},
+		{Kind: LLMContentToolCall, CallID: "id1", ToolName: "check", Arguments: JSON(`{"n":1}`), Signature: "call signature"},
+		{Kind: LLMContentToolCall, CallID: "id2", ToolName: "check", Arguments: JSON(`{"n":2}`)},
+	}
+	ep.Client = &liveConfigRetryClient{send: func() (*LLMResponse, error) { return &LLMResponse{Content: blocks}, nil }}
+	res, err := llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	require.NoError(t, err)
+	sel, err := responseSelector(res)
+	require.NoError(t, err)
+	require.Contains(t, sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(ep.replayKey()))})
+	base := llm.WithResponseReplayKey(blocks[:1], LLMTokenUsage{}, res.replayKey).
+		WithResponseReplayKey(blocks, LLMTokenUsage{}, res.replayKey).
+		WithToolResult("id1", "one", false).WithToolResult("id2", "two", false)
+	for _, other := range []*LLMEndpoint{
+		{Provider: ep.Provider, Model: "another-model"},
+		{Provider: Other, Model: ep.Model},
+		{Provider: ep.Provider, Model: ep.Model, BaseURL: "https://another.example"},
+	} {
+		branch := base.WithModel(other.Model, string(other.Provider))
+		got := branch.replayHistory(branch.Messages, other)
+		require.Len(t, got, 3) // thinking-only message omitted, not empty on the wire
+		require.Equal(t, "checking", got[0].TextContent())
+		require.Len(t, got[0].Content, 3)
+		for _, b := range got[0].Content {
+			require.Empty(t, b.Signature)
+		}
+		require.Equal(t, blocks[2].Arguments, got[0].Content[1].Arguments)
+		require.Equal(t, "check", got[0].Content[1].ToolName)
+		require.Equal(t, got[0].Content[1].CallID, got[1].ToolResultCallID())
+		require.Equal(t, got[0].Content[2].CallID, got[2].ToolResultCallID())
+		require.Same(t, base.Messages[2], got[1])
+
+		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.replayKey()).WithModel(ep.Model, string(ep.Provider))
+		back := branch.replayHistory(branch.Messages, ep)
+		require.Equal(t, blocks, back[1].Content)
+		require.Len(t, back[4].Content, 3)
+		require.Empty(t, back[4].Content[1].Signature)
+		require.Equal(t, blocks, base.Messages[1].Content)
+	}
+
+	google := &LLMEndpoint{Provider: Google, Model: "gemini-3-pro"}
+	wire, _, err := (&GenaiClient{}).prepareGenaiHistory(base.replayHistory(base.Messages, google))
+	require.NoError(t, err)
+	require.Equal(t, []byte("skip_thought_signature_validator"), wire[0].Parts[1].ThoughtSignature)
+	require.Empty(t, wire[0].Parts[2].ThoughtSignature)
+	require.Equal(t, wire[0].Parts[1].FunctionCall.ID, wire[1].Parts[0].FunctionResponse.ID)
+	require.Equal(t, wire[0].Parts[2].FunctionCall.ID, wire[1].Parts[1].FunctionResponse.ID)
+
+	// Old and manually constructed withResponse recipes lack a concrete key.
+	manual := llm.WithResponse(blocks, LLMTokenUsage{})
+	require.Equal(t, blocks, manual.replayHistory(manual.Messages, ep)[0].Content)
+	switched := manual.WithModel(google.Model, string(google.Provider))
+	require.Len(t, switched.replayHistory(switched.Messages, google)[0].Content, 3)
+}
+
 type LLMTestQuery struct{}
 
 func (LLMTestQuery) Type() *ast.Type {
