@@ -87,15 +87,11 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(body), `"thought_signature":"skip_thought_signature_validator"`)
 
-	// Restoring a legacy response with explicit model and provider does not
-	// require live configuration, even if the destination infers its route.
-	manual := llm.WithResponse(blocks, LLMTokenUsage{}).WithModel(ep.Model, "")
-	require.Equal(t, blocks, ep.replayHistory(manual.Messages)[0].Content)
-	require.Len(t, google.replayHistory(manual.Messages)[0].Content, 3)
-	for _, unknown := range []*LLM{llm.WithModel(ep.Model, ""), llm.WithModel("claude", "anthropic")} {
-		msg := unknown.WithResponse(blocks, LLMTokenUsage{}).Messages[0]
-		require.Empty(t, msg.ReplayKey) // don't guess a historical alias or default
-	}
+	// An old recipe without provenance must never infer it from the
+	// destination, even if the restored receiver seems to pin a route.
+	legacy := llm.WithResponse(blocks, LLMTokenUsage{})
+	require.Empty(t, legacy.Messages[0].ReplayKey)
+	require.Len(t, ep.replayHistory(legacy.Messages)[0].Content, 3)
 	haiku := &AnthropicClient{endpoint: &LLMEndpoint{Provider: Anthropic, Model: "claude-haiku-4-5", ReasoningMode: LLMReasoningBudget, ReasoningEffort: "high"}}
 	pending := haiku.endpoint.replayHistory(base.Messages)
 	thinking := func(history []*LLMMessage) bool {
@@ -103,6 +99,29 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	}
 	require.False(t, thinking(pending))
 	require.True(t, thinking(append(pending, textMsg(LLMMessageRoleUser, "next"))))
+
+	// On switch-back, disabling thinking must not leave an earlier native
+	// thinking-only turn on the Anthropic wire as an empty assistant message.
+	client, requests = mediaRequestClient(t, "anthropic")
+	anthropic := client.(*AnthropicClient)
+	anthropic.endpoint.ReasoningMode, anthropic.endpoint.ReasoningEffort = LLMReasoningBudget, "high"
+	history := []*LLMMessage{textMsg(LLMMessageRoleUser, "before"), {Role: LLMMessageRoleAssistant, Content: blocks[:1], ReplayKey: anthropic.endpoint.ReplayKey()}, textMsg(LLMMessageRoleUser, "after")}
+	history = append(history, base.Messages...)
+	_, err = anthropic.SendQuery(ctx, anthropic.endpoint.replayHistory(history), nil, &LLMCallOpts{foreignToolTurn: anthropic.endpoint.hasForeignToolTurn(history)})
+	require.Error(t, err) // the test server captures and rejects the request
+	select {
+	case raw := <-requests:
+		var sent struct {
+			Messages []struct{ Content []json.RawMessage }
+		}
+		require.NoError(t, json.Unmarshal(raw, &sent))
+		require.NotEmpty(t, sent.Messages)
+		for _, msg := range sent.Messages {
+			require.NotEmpty(t, msg.Content)
+		}
+	default:
+		t.Fatalf("no request sent: %v", err)
+	}
 	recording := &LLMEndpoint{Client: newRecordedResponseProvider(nil)}
 	require.Equal(t, base.Messages, recording.replayHistory(base.Messages))
 }

@@ -256,7 +256,9 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 		case LLMMessageRoleUser:
 			messages = appendOrMerge(messages, anthropic.MessageParamRoleUser, blocks)
 		case LLMMessageRoleAssistant:
-			messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			if len(blocks) != 0 { // dropping thinking may have removed the whole turn
+				messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			}
 		default:
 			return nil, fmt.Errorf("anthropic: unexpected role %s", msg.Role)
 		}
