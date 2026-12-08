@@ -4,7 +4,8 @@
 //
 // Every image ships the built-in SDKs' files, each -sdk name=path a
 // directory the engine finds by its content digest, and the Go toolchain
-// image the Go SDK's container starts from (core/sdk's goSDKContainer).
+// image the Go SDK's container starts from and dagger/go compiles in
+// (core/sdk's goSDKContainer), as its tag resolves when the image is made.
 // The digests go to -sdk-digests, by name, for the image to give the engine.
 //
 // With -seed, it also exports what Go module runtimes build with: the
@@ -12,14 +13,13 @@
 // code imports, as dagger/go builds them, with the module downloads and the
 // tools those builds read, dagger/go's gobuild binary, and what a fresh
 // engine would otherwise fetch to build with them: dagger/go's checkout, the
-// golang image the builds compile in, as its tag resolves when the image is
-// made, and the image gobuild runs in.
+// image its tools run in (Go.toolImage) and the image gobuild runs in.
 //
 // For those it loads the built-in Go SDK module from -builtin-go-sdk, and
 // dagger/go as that module's dependency go, and fails unless
 // -entrypoint-dagger-go, the dagger/go go-sdk's generated modules depend on,
 // names the same, so that every result is the one their builds look up; and
-// unless dagger/go's tools run in the Go SDK's image
+// unless dagger/go compiles in the Go SDK's image
 // (distconsts.GoSDKGolangImage).
 // It takes what codegen's archives of each Go module in -seed read from the
 // cache (archiveBuilds of its root package, its dependencies alone, without
@@ -160,7 +160,7 @@ func run(ctx context.Context, sdks []string, sdkDigests string, seeds, entrypoin
 		if err != nil {
 			return err
 		}
-		// The Go builds' golang image is the SDK's while its tag resolves to that digest: each result once.
+		// The SDK's image is the Go builds' tool image while its tag resolves to that digest: each result once.
 		for _, id := range builds {
 			if !slices.Contains(results, id) {
 				results = append(results, id)
@@ -228,7 +228,8 @@ func sdkResults(do func(string, map[string]any, any) error, sdks []string, platf
 
 // goBuildResults are what Go module runtimes build with, as this session's
 // IDs of them: what codegen's archives of each seed read, dagger/go's
-// checkout, gobuild's binary and image, and the golang image.
+// checkout, gobuild's binary and image, and the image dagger/go's tools run
+// in.
 func goBuildResults(do func(string, map[string]any, any) error, seeds, entrypointSeeds []string, builtinGoSDK, entrypointDaggerGo, goVersion, platform string) ([]string, error) {
 	// dagger/go is the Go SDK module's dependency go, as the engine loads it
 	// for the SDK, served with it.
@@ -301,19 +302,19 @@ func goBuildResults(do func(string, map[string]any, any) error, seeds, entrypoin
 	if err := do(`query($version: String!) { go(version: $version) { image(version: $version) toolImage } }`, map[string]any{"version": goVersion}, &goImage); err != nil {
 		return nil, fmt.Errorf("the golang image: %w", err)
 	}
-	// The Go SDK's container starts from the image dagger/go's tools run in,
-	// so the two share it. The builds compile in Go.image, a tag, which
-	// resolves here to the patch the image ships.
-	if goImage.Go.ToolImage != distconsts.GoSDKGolangImage {
-		return nil, fmt.Errorf("dagger/go's tools run in %s, and the Go SDK's container starts from %s (distconsts.GoSDKGolangImage): move them together", goImage.Go.ToolImage, distconsts.GoSDKGolangImage)
+	// Codegen in the Go SDK's container reads dagger/go's builds through the
+	// export driver, which serves them only to the Go version that made
+	// them, so the two start from one image.
+	if goImage.Go.Image != distconsts.GoSDKGolangImage {
+		return nil, fmt.Errorf("dagger/go builds Go %s in %s, and the Go SDK's container starts from %s (distconsts.GoSDKGolangImage): move them together", goVersion, goImage.Go.Image, distconsts.GoSDKGolangImage)
 	}
-	var golang struct {
+	var tools struct {
 		Container struct {
 			From withID `json:"from"`
 		} `json:"container"`
 	}
-	if err := do(`query($ref: String!, $platform: Platform) { container(platform: $platform) { from(address: $ref) { id } } }`, map[string]any{"ref": goImage.Go.Image, "platform": optional(platform)}, &golang); err != nil {
-		return nil, fmt.Errorf("image %s: %w", goImage.Go.Image, err)
+	if err := do(`query($ref: String!, $platform: Platform) { container(platform: $platform) { from(address: $ref) { id } } }`, map[string]any{"ref": goImage.Go.ToolImage, "platform": optional(platform)}, &tools); err != nil {
+		return nil, fmt.Errorf("image %s: %w", goImage.Go.ToolImage, err)
 	}
 	// The seeds share what they import alike, such as the standard library,
 	// and the tools: each result once.
@@ -341,7 +342,7 @@ func goBuildResults(do func(string, map[string]any, any) error, seeds, entrypoin
 	if err := exportSeeds(entrypointSeeds, nil); err != nil {
 		return nil, err
 	}
-	return append(append(append(ids, daggerGo...), gobuild...), golang.Container.From.ID), nil
+	return append(append(append(ids, daggerGo...), gobuild...), tools.Container.From.ID), nil
 }
 
 // samePin fails unless go-sdk's entrypoints build with the dagger/go the

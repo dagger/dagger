@@ -72,8 +72,8 @@ func (l *Loader) loadBuiltinGoSDK(
 	})
 }
 
-// goSDKContainer is the Go SDK's container: the Go toolchain image dagger/go's
-// tools run in (distconsts.GoSDKGolangImage), so the two share it, with git and
+// goSDKContainer is the Go SDK's container: the Go toolchain image dagger/go
+// compiles in (distconsts.GoSDKGolangImage), so the two share it, with git and
 // SSH added and the Go SDK's files mounted. The image's entries hold the
 // image and the files; what the engine makes of them here is cheap, so the
 // container's own calls need no entry: a call's API view is part of its key,
