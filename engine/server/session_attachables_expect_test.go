@@ -123,7 +123,7 @@ func TestClientCallerCancelStopsExpectedWait(t *testing.T) {
 	sess := &daggerSession{sessionID: "sess", attachables: newSessionAttachableManager()}
 	sess.state.Store(sessionStateInitialized)
 	sess.clientRecords = map[string]*clientRecord{"nested": {daggerSession: sess, clientID: "nested", attachablesFromExecHelper: true}}
-	srv := &Server{daggerSessions: map[string]*daggerSession{"sess": sess}, engineUtilOpts: &engineutil.Opts{}}
+	srv := &Server{daggerSessions: map[string]*daggerSession{"sess": sess}, backend: backend{engineUtilOpts: &engineutil.Opts{}}}
 	require.NoError(t, srv.initializeSessionEngineClient(t.Context(), sess))
 	_, done := sess.attachables.Expect("nested")
 	defer done()

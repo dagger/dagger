@@ -204,7 +204,7 @@ func newGracefulStopServer(t *testing.T, cachePath string) *Server {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	t.Cleanup(func() { cancel(nil) })
 	addGCTestPersistable(t, cache, "graceful", "gracefulRoot", dagql.NewInt(1))
-	return &Server{rootDir: dir, workerRootDir: dir, engineCache: cache, snapshotterMDStore: meta, containerdMetaBoltDB: db, shutdownCtx: ctx, shutdownCancel: cancel}
+	return &Server{backend: backend{rootDir: dir, workerRootDir: dir, snapshotterMDStore: meta, containerdMetaBoltDB: db}, engineCache: cache, shutdownCtx: ctx, shutdownCancel: cancel}
 }
 
 func TestRemoteCacheGracefulStop(t *testing.T) {

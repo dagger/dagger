@@ -378,7 +378,9 @@ func TestManualMetadataPruneOnlySkipsDiskAndProtectsRoots(t *testing.T) {
 	maximum := before.EstimatedBytes - 1
 	target := int64(1)
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cache,
 		localCacheGCEnabled:            false,
 		dagqlCacheMaxEstimatedBytes:    1000,
@@ -410,7 +412,7 @@ func TestManualMetadataPruneBelowMaximumIsNoOp(t *testing.T) {
 	before := cache.MetadataEstimate()
 	maximum := before.EstimatedBytes + 1
 	target := int64(1)
-	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+	srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 	set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
 		MaxEstimatedBytes:    &maximum,
 		TargetEstimatedBytes: &target,
@@ -437,7 +439,7 @@ func TestManualCombinedDiskAndMetadataPrune(t *testing.T) {
 
 	maximum := int64(2)
 	target := int64(1)
-	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+	srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 	set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
 		MaxUsedSpace:         "1",
 		TargetSpace:          "1",
@@ -459,9 +461,11 @@ func TestManualUseDefaultPolicyIncludesMetadata(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(ctx, "manual-default-metadata"))
 
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir:          t.TempDir(),
+			workerGCPolicies: []dagqlCachePrunePolicy{{All: true, MaxUsedSpace: 1 << 40}},
+		},
 		engineCache:                    cache,
-		workerGCPolicies:               []dagqlCachePrunePolicy{{All: true, MaxUsedSpace: 1 << 40}},
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    2,
 		dagqlCacheTargetEstimatedBytes: 1,
@@ -482,7 +486,7 @@ func TestManualNoOptionPrunePreservesDiskPruneAll(t *testing.T) {
 	})
 	require.NoError(t, cache.ReleaseSession(ctx, "manual-no-options"))
 
-	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+	srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 	set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 1, set.EntryCount)
@@ -500,7 +504,7 @@ func TestManualMetadataPruneCancellationAndReleaseError(t *testing.T) {
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+		srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 		_, err := srv.PruneEngineLocalCacheEntries(canceled, core.EngineCachePruneOptions{
 			MaxEstimatedBytes:    &maximum,
 			TargetEstimatedBytes: &target,
@@ -521,7 +525,7 @@ func TestManualMetadataPruneCancellationAndReleaseError(t *testing.T) {
 		maximum := cache.MetadataEstimate().EstimatedBytes - 1
 		target := int64(1)
 
-		srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+		srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 		_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
 			MaxEstimatedBytes:    &maximum,
 			TargetEstimatedBytes: &target,
@@ -539,7 +543,7 @@ func TestManualCombinedPruneValidatesBeforeMutation(t *testing.T) {
 		maximum := cache.MetadataEstimate().EstimatedBytes - 1
 		target := int64(1)
 
-		srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+		srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 		_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
 			MaxUsedSpace:         "not-a-size",
 			MaxEstimatedBytes:    &maximum,
@@ -562,7 +566,7 @@ func TestManualCombinedPruneValidatesBeforeMutation(t *testing.T) {
 		maximum := int64(0)
 		target := int64(1)
 
-		srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+		srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: cache}
 		_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
 			MaxUsedSpace:         "1",
 			TargetSpace:          "1",
@@ -656,7 +660,9 @@ func TestGCLockedPrunesMetadataWithoutWorkerDiskPolicies(t *testing.T) {
 	estimate := cache.MetadataEstimate()
 
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cache,
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
@@ -699,7 +705,9 @@ func TestScheduledGCTrimsImportedMetadataWithoutPersistenceReset(t *testing.T) {
 	// it directly keeps this composition test deterministic while covering the
 	// imported current-schema graph and scheduled structural pass together.
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cacheAfterRestart,
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    beforeRestart.EstimatedBytes - 1,
@@ -719,9 +727,11 @@ func TestGCLockedDiskStatFailureDoesNotSuppressMetadataPrune(t *testing.T) {
 	estimate := cache.MetadataEstimate()
 
 	srv := &Server{
-		rootDir:                        "/path/that/does/not/exist/dagger-metadata-prune-test",
+		backend: backend{
+			rootDir:          "/path/that/does/not/exist/dagger-metadata-prune-test",
+			workerGCPolicies: []dagqlCachePrunePolicy{{All: true}},
+		},
 		engineCache:                    cache,
-		workerGCPolicies:               []dagqlCachePrunePolicy{{All: true}},
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
 		dagqlCacheTargetEstimatedBytes: 1,
@@ -739,9 +749,11 @@ func TestLocalCachePressureCheckUsesMetadataWhenDiskStatFails(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, cache.ReleaseSession(ctx, "metadata-pressure-check")) })
 	estimate := cache.MetadataEstimate()
 	srv := &Server{
-		rootDir:                        "/path/that/does/not/exist/dagger-metadata-pressure-test",
+		backend: backend{
+			rootDir:          "/path/that/does/not/exist/dagger-metadata-pressure-test",
+			workerGCPolicies: []dagqlCachePrunePolicy{{MinFreeSpace: 1}},
+		},
 		engineCache:                    cache,
-		workerGCPolicies:               []dagqlCachePrunePolicy{{MinFreeSpace: 1}},
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
 		dagqlCacheTargetEstimatedBytes: 1,
@@ -793,7 +805,9 @@ func TestMonitorMetadataPruneBlocksAfterProtectedNoProgress(t *testing.T) {
 	activeCtx := addGCTestPersistable(t, cache, "metadata-protected", "metadataProtected", dagql.NewInt(1))
 	estimate := cache.MetadataEstimate()
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cache,
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
@@ -827,9 +841,11 @@ func TestMetadataPruneMonitorBlockSuppressesOnlyStructuralStage(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(coldCtx, "metadata-disk-prunable"))
 
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir:          t.TempDir(),
+			workerGCPolicies: []dagqlCachePrunePolicy{{All: true, MaxUsedSpace: 1}},
+		},
 		engineCache:                    cache,
-		workerGCPolicies:               []dagqlCachePrunePolicy{{All: true, MaxUsedSpace: 1}},
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    2,
 		dagqlCacheTargetEstimatedBytes: 1,
@@ -852,7 +868,9 @@ func TestLifecycleGCIgnoresMetadataPruneBlock(t *testing.T) {
 			require.NoError(t, cache.ReleaseSession(ctx, "metadata-lifecycle"))
 			estimate := cache.MetadataEstimate()
 			srv := &Server{
-				rootDir:                        t.TempDir(),
+				backend: backend{
+					rootDir: t.TempDir(),
+				},
 				engineCache:                    cache,
 				localCacheGCEnabled:            true,
 				dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
@@ -874,7 +892,9 @@ func TestGCSessionCompletionClearsMetadataPruneBlock(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(ctx, "metadata-session-complete"))
 	estimate := cache.MetadataEstimate()
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cache,
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
@@ -897,7 +917,9 @@ func newGCSessionTestServer(t *testing.T, remote bool) (*Server, *dagql.Cache) {
 	require.NoError(t, cache.ReleaseSession(ctx, "gc-session-complete"))
 	estimate := cache.MetadataEstimate()
 	srv := &Server{
-		rootDir:                        t.TempDir(),
+		backend: backend{
+			rootDir: t.TempDir(),
+		},
 		engineCache:                    cache,
 		localCacheGCEnabled:            true,
 		dagqlCacheMaxEstimatedBytes:    estimate.EstimatedBytes - 1,
@@ -981,7 +1003,7 @@ func TestGCSessionCompletionRunsAtOnceWithoutASettle(t *testing.T) {
 func TestExplicitPruneClearsMetadataPruneBlock(t *testing.T) {
 	t.Parallel()
 
-	srv := &Server{rootDir: t.TempDir(), engineCache: newGCTestCache(t)}
+	srv := &Server{backend: backend{rootDir: t.TempDir()}, engineCache: newGCTestCache(t)}
 	srv.metadataPruneMonitorBlocked.Store(true)
 	_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{})
 	require.NoError(t, err)

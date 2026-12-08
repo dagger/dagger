@@ -71,7 +71,7 @@ func resolveDagqlCacheGCConfig(gcCfg config.GCConfig, bkCfg bkconfig.GCConfig) (
 }
 
 func (srv *Server) EngineLocalCachePolicy() *dagqlCachePrunePolicy {
-	return srv.workerDefaultGCPolicy
+	return srv.backend.workerDefaultGCPolicy
 }
 
 // Return all the cache entries in the local cache. No support for filtering yet.
@@ -125,9 +125,9 @@ func (srv *Server) PruneEngineLocalCacheEntries(ctx context.Context, opts core.E
 		rerr       error
 	)
 	if pruneDisk {
-		dstat, _ := disk.GetDiskStat(srv.rootDir)
+		dstat, _ := disk.GetDiskStat(srv.backend.rootDir)
 		prunePolicies, err := resolveEngineLocalCachePrunePolicies(
-			srv.workerGCPolicies,
+			srv.backend.workerGCPolicies,
 			opts,
 			dstat,
 		)
@@ -162,7 +162,7 @@ func (srv *Server) PruneEngineLocalCacheEntries(ctx context.Context, opts core.E
 	}
 	// Like a GC pass, an explicit prune also reclaims data released outside
 	// any prune, even when it removes no entries itself.
-	if err := srv.snapshotGarbage.CollectIfPending(ctx); err != nil {
+	if err := srv.backend.snapshotGarbage.CollectIfPending(ctx); err != nil {
 		rerr = errors.Join(rerr, fmt.Errorf("collect snapshot garbage: %w", err))
 	}
 	if rerr != nil {
@@ -428,7 +428,7 @@ func (srv *Server) gcLocked(ctx context.Context, reason localCacheGCReason) erro
 	// stay on disk until some later prune happened to remove an entry.
 	// This runs with GC disabled too: disabling GC stops the engine from
 	// choosing entries to drop, but nothing references this data anymore.
-	if err := srv.snapshotGarbage.CollectIfPending(ctx); err != nil {
+	if err := srv.backend.snapshotGarbage.CollectIfPending(ctx); err != nil {
 		bklog.G(ctx).Errorf("snapshot garbage collection error: %+v", err)
 		rerr = errors.Join(rerr, fmt.Errorf("collect snapshot garbage: %w", err))
 	}
@@ -439,7 +439,7 @@ func (srv *Server) gcLocked(ctx context.Context, reason localCacheGCReason) erro
 // using before a collection: their views hold their snapshots, which the
 // collection could otherwise not reclaim until the mounts' linger ran out.
 func (srv *Server) releaseIdleSharedMounts(ctx context.Context) {
-	releaser, ok := srv.workerCache.(bkcache.ReadOnlyMountReleaser)
+	releaser, ok := srv.backend.workerCache.(bkcache.ReadOnlyMountReleaser)
 	if !ok {
 		return
 	}
@@ -450,15 +450,15 @@ func (srv *Server) releaseIdleSharedMounts(ctx context.Context) {
 
 func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheGCReason) error {
 	var rerr error
-	if len(srv.workerGCPolicies) > 0 {
-		dstat, err := disk.GetDiskStat(srv.rootDir)
+	if len(srv.backend.workerGCPolicies) > 0 {
+		dstat, err := disk.GetDiskStat(srv.backend.rootDir)
 		if err != nil {
 			bklog.G(ctx).Warnf("disk gc skipped: failed to get disk stats: %+v", err)
 			rerr = errors.Join(rerr, fmt.Errorf("get disk stats for gc: %w", err))
 		} else {
 			// Refresh policy free-space inputs per GC pass. The default policy
 			// values are static and must not be mutated in place.
-			prunePolicies := cloneDagqlCachePrunePolicies(srv.workerGCPolicies)
+			prunePolicies := cloneDagqlCachePrunePolicies(srv.backend.workerGCPolicies)
 			for i := range prunePolicies {
 				prunePolicies[i].CurrentFreeSpace = dstat.Available
 			}
@@ -539,12 +539,12 @@ func (srv *Server) localCachePressureGCNeeded(ctx context.Context) bool {
 	}
 
 	diskPressure := false
-	if len(srv.workerGCPolicies) > 0 {
-		dstat, err := disk.GetDiskStat(srv.rootDir)
+	if len(srv.backend.workerGCPolicies) > 0 {
+		dstat, err := disk.GetDiskStat(srv.backend.rootDir)
 		if err != nil {
 			bklog.G(ctx).Warnf("disk pressure check skipped: failed to get disk stats: %+v", err)
 		} else {
-			diskPressure = localCacheDiskPressureGCNeeded(srv.workerGCPolicies, dstat)
+			diskPressure = localCacheDiskPressureGCNeeded(srv.backend.workerGCPolicies, dstat)
 		}
 	}
 

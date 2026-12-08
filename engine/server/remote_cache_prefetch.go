@@ -13,12 +13,12 @@ const partPrefetchMargin = 1 << 30
 // Prefetched blobs are held outside the cache's prune accounting, so this
 // check, with the prefetch budget, is what bounds their disk use.
 func (srv *Server) partPrefetchRoom(need int64) bool {
-	dstat, err := disk.GetDiskStat(srv.rootDir)
+	dstat, err := disk.GetDiskStat(srv.backend.rootDir)
 	if err != nil {
 		return false
 	}
 	var floor int64
-	for _, policy := range srv.workerGCPolicies {
+	for _, policy := range srv.backend.workerGCPolicies {
 		floor = max(floor, policy.MinFreeSpace)
 	}
 	return dstat.Available-need > floor+partPrefetchMargin

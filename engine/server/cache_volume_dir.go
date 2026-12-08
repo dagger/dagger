@@ -23,8 +23,8 @@ import (
 // snapshots. If another engine owns the directory, this engine keeps cache
 // volumes as snapshots for this run.
 func (srv *Server) initCacheVolumeDir(cfg config.CacheVolumesConfig) error {
-	srv.cacheVolumesCfg = cfg
-	srv.cacheVolumeDir = nil
+	srv.backend.cacheVolumesCfg = cfg
+	srv.backend.cacheVolumeDir = nil
 	core.SetCacheVolumeDir(nil)
 	if cfg.Dir == "" {
 		return nil
@@ -53,7 +53,7 @@ func (srv *Server) initCacheVolumeDir(cfg config.CacheVolumesConfig) error {
 	if err != nil {
 		return fmt.Errorf("open cache volume directory: %w", err)
 	}
-	srv.cacheVolumeDir = store
+	srv.backend.cacheVolumeDir = store
 	core.SetCacheVolumeDir(store)
 	slog.Info("cache volumes are directories", "dir", dir)
 	logStateFilesystem(dir)
@@ -71,7 +71,7 @@ func (srv *Server) validateCacheVolumeDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve cacheVolumes.dir: %w", err)
 	}
-	worker, err := resolveExistingPrefix(srv.workerRootDir)
+	worker, err := resolveExistingPrefix(srv.backend.workerRootDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve engine worker state: %w", err)
 	}
@@ -110,14 +110,14 @@ const cacheVolumeDirMaxUsedPercentage = 80
 // filesystem's current state. all removes every volume that isn't in use.
 func (srv *Server) cacheVolumeDirPolicy(all bool) (cachevolumedir.Policy, error) {
 	getDiskStat := disk.GetDiskStat
-	if srv.cacheVolumeDirDiskStat != nil {
-		getDiskStat = srv.cacheVolumeDirDiskStat
+	if srv.backend.cacheVolumeDirDiskStat != nil {
+		getDiskStat = srv.backend.cacheVolumeDirDiskStat
 	}
-	dstat, err := getDiskStat(srv.cacheVolumeDir.Dir())
+	dstat, err := getDiskStat(srv.backend.cacheVolumeDir.Dir())
 	if err != nil {
 		return cachevolumedir.Policy{}, fmt.Errorf("get cache volume directory disk stats: %w", err)
 	}
-	return newCacheVolumeDirPolicy(srv.cacheVolumesCfg.CapacityBytes, dstat, all), nil
+	return newCacheVolumeDirPolicy(srv.backend.cacheVolumesCfg.CapacityBytes, dstat, all), nil
 }
 
 // newCacheVolumeDirPolicy keeps the directory's volumes within 80% of
@@ -141,14 +141,14 @@ func newCacheVolumeDirPolicy(capacityBytes int64, dstat disk.DiskStat, all bool)
 
 // collectCacheVolumeDir runs the directory's stage of a collection.
 func (srv *Server) collectCacheVolumeDir(ctx context.Context, all bool) (cachevolumedir.Report, error) {
-	if srv.cacheVolumeDir == nil || srv.cacheVolumeDir.Closed() {
+	if srv.backend.cacheVolumeDir == nil || srv.backend.cacheVolumeDir.Closed() {
 		return cachevolumedir.Report{}, nil
 	}
 	policy, err := srv.cacheVolumeDirPolicy(all)
 	if err != nil {
 		return cachevolumedir.Report{}, err
 	}
-	report, err := srv.cacheVolumeDir.Collect(ctx, policy)
+	report, err := srv.backend.cacheVolumeDir.Collect(ctx, policy)
 	if report.Measured > 0 {
 		slog.Info("measured cache volumes written since their last measurement", "count", report.Measured,
 			"bytes", report.MeasuredBytes, "files", report.MeasuredFiles, "duration", report.MeasureTime,
@@ -173,7 +173,7 @@ func (srv *Server) collectCacheVolumeDir(ctx context.Context, all bool) (cachevo
 // waiting for it: what's left when the engine exits, the directory's next
 // owner deletes in the background, counted as space being freed until then.
 func (srv *Server) collectCacheVolumeDirAtShutdown(ctx context.Context) error {
-	if srv.cacheVolumeDir == nil {
+	if srv.backend.cacheVolumeDir == nil {
 		return nil
 	}
 	_, err := srv.collectCacheVolumeDir(ctx, false)
@@ -182,14 +182,14 @@ func (srv *Server) collectCacheVolumeDirAtShutdown(ctx context.Context) error {
 
 // closeCacheVolumeDir gives up the directory. Removals still running finish
 // in the background; the next owner removes whatever they leave. The store
-// stays in srv.cacheVolumeDir, closed: the field is only written at startup,
-// so the GC monitor, which reads it outside gcmu, never races a write.
+// stays in srv.backend.cacheVolumeDir, closed: the field is only written at
+// startup, so the GC monitor, which reads it outside gcmu, never races a write.
 func (srv *Server) closeCacheVolumeDir() error {
-	if srv.cacheVolumeDir == nil {
+	if srv.backend.cacheVolumeDir == nil {
 		return nil
 	}
 	core.SetCacheVolumeDir(nil)
-	err := srv.cacheVolumeDir.Close()
+	err := srv.backend.cacheVolumeDir.Close()
 	if errors.Is(err, cachevolumedir.ErrPinned) {
 		// Operations that outlived session teardown still mount volumes:
 		// keep the directory until the process exits, so no other engine
@@ -204,7 +204,7 @@ func (srv *Server) closeCacheVolumeDir() error {
 // the directory's minimum free space, as the monitor checks the engine's
 // state disk.
 func (srv *Server) cacheVolumeDirPressure(ctx context.Context) bool {
-	if srv.cacheVolumeDir == nil || !srv.localCacheGCEnabled || srv.cacheVolumeDir.Closed() {
+	if srv.backend.cacheVolumeDir == nil || !srv.localCacheGCEnabled || srv.backend.cacheVolumeDir.Closed() {
 		return false
 	}
 	policy, err := srv.cacheVolumeDirPolicy(false)
@@ -217,10 +217,10 @@ func (srv *Server) cacheVolumeDirPressure(ctx context.Context) bool {
 
 // cacheVolumeDirEntries lists the directory's volumes as local cache entries.
 func (srv *Server) cacheVolumeDirEntries(ctx context.Context) ([]*core.EngineCacheEntry, error) {
-	if srv.cacheVolumeDir == nil {
+	if srv.backend.cacheVolumeDir == nil {
 		return nil, nil
 	}
-	entries, _, err := srv.cacheVolumeDir.Usage(ctx)
+	entries, _, err := srv.backend.cacheVolumeDir.Usage(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list cache volume directory: %w", err)
 	}

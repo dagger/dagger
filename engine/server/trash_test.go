@@ -114,7 +114,7 @@ func TestRemoveAllPacedCanceled(t *testing.T) {
 func TestSweepLocalCacheTrash(t *testing.T) {
 	t.Parallel()
 	rootDir := t.TempDir()
-	srv := &Server{rootDir: rootDir}
+	srv := &Server{backend: backend{rootDir: rootDir}}
 
 	trashA := filepath.Join(rootDir, workerTrashPrefix+"a")
 	trashB := filepath.Join(rootDir, workerTrashPrefix+"b")
@@ -141,13 +141,15 @@ func TestStartLocalCacheTrashSweeperBlocksUnderDiskPressure(t *testing.T) {
 	dstat, err := disk.GetDiskStat(rootDir)
 	require.NoError(t, err)
 	srv := &Server{
-		rootDir:     rootDir,
-		shutdownCtx: context.Background(),
-		workerGCPolicies: []dagqlCachePrunePolicy{
-			// More than the filesystem can provide, so concurrent disk activity
-			// cannot make the pressure condition false between disk stat calls.
-			{MinFreeSpace: dstat.Total + 1},
+		backend: backend{
+			rootDir: rootDir,
+			workerGCPolicies: []dagqlCachePrunePolicy{
+				// More than the filesystem can provide, so concurrent disk activity
+				// cannot make the pressure condition false between disk stat calls.
+				{MinFreeSpace: dstat.Total + 1},
+			},
 		},
+		shutdownCtx: context.Background(),
 	}
 
 	srv.startLocalCacheTrashSweeper()
@@ -172,7 +174,7 @@ func TestMoveDiskTempMountsToTrash(t *testing.T) {
 	require.Len(t, trashDirs, 1)
 	require.FileExists(t, filepath.Join(trashDirs[0], "123", "metadata.db"))
 
-	srv := &Server{rootDir: rootDir}
+	srv := &Server{backend: backend{rootDir: rootDir}}
 	srv.sweepLocalCacheTrash(context.Background(), trashDirs)
 	require.NoDirExists(t, trashDirs[0])
 
@@ -199,7 +201,7 @@ func TestMoveContentHashTreesToTrash(t *testing.T) {
 	require.Len(t, trashDirs, 1)
 	require.FileExists(t, filepath.Join(trashDirs[0], "trees-1", "SNAPSHOT"))
 
-	srv := &Server{rootDir: rootDir}
+	srv := &Server{backend: backend{rootDir: rootDir}}
 	srv.sweepLocalCacheTrash(context.Background(), trashDirs)
 	require.NoDirExists(t, trashDirs[0])
 

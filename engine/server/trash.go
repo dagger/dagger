@@ -146,7 +146,7 @@ func findLocalCacheTrashDirs(rootDir string) ([]string, error) {
 // operate; otherwise it sweeps in the background. Called once at startup,
 // after the local cache state (and any reset of it) is settled.
 func (srv *Server) startLocalCacheTrashSweeper() {
-	trashDirs, err := findLocalCacheTrashDirs(srv.rootDir)
+	trashDirs, err := findLocalCacheTrashDirs(srv.backend.rootDir)
 	if err != nil {
 		slog.Warn("failed to scan for discarded local cache state", "err", err)
 		return
@@ -197,14 +197,14 @@ func (srv *Server) sweepLocalCacheTrash(ctx context.Context, trashDirs []string)
 // once the disk is under the same free-space pressure that triggers cache GC,
 // reclaiming the trashed bytes promptly matters more than smoothing I/O.
 func (srv *Server) trashSweepFullSpeed() bool {
-	if len(srv.workerGCPolicies) == 0 {
+	if len(srv.backend.workerGCPolicies) == 0 {
 		return false
 	}
-	dstat, err := disk.GetDiskStat(srv.rootDir)
+	dstat, err := disk.GetDiskStat(srv.backend.rootDir)
 	if err != nil {
 		return false
 	}
-	return localCacheDiskPressureGCNeeded(srv.workerGCPolicies, dstat)
+	return localCacheDiskPressureGCNeeded(srv.backend.workerGCPolicies, dstat)
 }
 
 // trashPacer bounds the sweeper's duty cycle: removals proceed for up to

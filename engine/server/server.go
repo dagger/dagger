@@ -109,70 +109,8 @@ type Server struct {
 	// hand it, so each session need not probe.
 	cloudReach cloudReachability
 
-	//
-	// state directory/db paths
-	//
-
-	rootDir string
-
-	workerRootDir         string
-	snapshotterRootDir    string
-	snapshotterDBPath     string
-	contentStoreRootDir   string
-	containerdMetaDBPath  string
-	workerCacheMetaDBPath string
-	buildkitMountPoolDir  string
-	executorRootDir       string
-	clientDBDir           string
-
-	//
-	// buildkit+containerd entities/DBs
-	//
-
-	engineUtilOpts        *engineutil.Opts
-	workerCache           bkcache.SnapshotManager
-	workerGCPolicies      []dagql.CachePrunePolicy
-	workerDefaultGCPolicy *dagql.CachePrunePolicy
-
-	containerdMetaBoltDB *bolt.DB
-	containerdMetaDB     *ctdmetadata.DB
-	snapshotGarbage      *snapshotGarbage
-	localContentStore    content.Store
-	contentStore         *containerdsnapshot.Store
-
-	// cacheVolumeDir is the cache volume directory this engine owns, when
-	// cache volumes are directories (cacheVolumes.dir); nil otherwise.
-	cacheVolumeDir  *cachevolumedir.Store
-	cacheVolumesCfg config.CacheVolumesConfig
-	// cacheVolumeDirDiskStat overrides disk.GetDiskStat for the cache volume
-	// directory when set, for tests.
-	cacheVolumeDirDiskStat func(string) (disk.DiskStat, error)
-
-	snapshotter        ctdsnapshot.Snapshotter
-	snapshotterMDStore *storage.MetaStore // only set for overlay snapshotter right now
-	snapshotterName    string
-	leaseManager       *bkcache.LeaseManager
-
-	corruptDBReset bool
-
-	//
-	// worker/executor-specific config+state
-	//
-
-	runc                    *runc.Runc
-	cgroupParent            string
-	networkProviders        map[pb.NetMode]network.Provider
-	processMode             oci.ProcessMode
-	dns                     *oci.DNSConfig
-	apparmorProfile         string
-	selinux                 bool
-	entitlements            entitlements.Set
-	enabledPlatforms        []ocispecs.Platform
-	defaultPlatform         ocispecs.Platform
-	registryHosts           docker.RegistryHosts
-	cleanMntNS              *os.File
-	recursiveReadOnlyMounts bool
-	execOOMScoreAdj         int
+	// backend is the state that stores data and runs containers.
+	backend backend
 
 	//
 	// telemetry config+state
@@ -259,6 +197,77 @@ type Server struct {
 	secretSalt []byte
 }
 
+// backend is the state that a Server uses to store data and to run
+// containers: the state directories, the snapshot and content stores, and the
+// container runtime with its network and registry configuration. The sessions,
+// the telemetry and the dagql cache stay in Server.
+type backend struct {
+	//
+	// state directory/db paths
+	//
+
+	rootDir string
+
+	workerRootDir         string
+	snapshotterRootDir    string
+	snapshotterDBPath     string
+	contentStoreRootDir   string
+	containerdMetaDBPath  string
+	workerCacheMetaDBPath string
+	buildkitMountPoolDir  string
+	executorRootDir       string
+	clientDBDir           string
+
+	//
+	// buildkit+containerd entities/DBs
+	//
+
+	engineUtilOpts        *engineutil.Opts
+	workerCache           bkcache.SnapshotManager
+	workerGCPolicies      []dagql.CachePrunePolicy
+	workerDefaultGCPolicy *dagql.CachePrunePolicy
+
+	containerdMetaBoltDB *bolt.DB
+	containerdMetaDB     *ctdmetadata.DB
+	snapshotGarbage      *snapshotGarbage
+	localContentStore    content.Store
+	contentStore         *containerdsnapshot.Store
+
+	// cacheVolumeDir is the cache volume directory this engine owns, when
+	// cache volumes are directories (cacheVolumes.dir); nil otherwise.
+	cacheVolumeDir  *cachevolumedir.Store
+	cacheVolumesCfg config.CacheVolumesConfig
+	// cacheVolumeDirDiskStat overrides disk.GetDiskStat for the cache volume
+	// directory when set, for tests.
+	cacheVolumeDirDiskStat func(string) (disk.DiskStat, error)
+
+	snapshotter        ctdsnapshot.Snapshotter
+	snapshotterMDStore *storage.MetaStore // only set for overlay snapshotter right now
+	snapshotterName    string
+	leaseManager       *bkcache.LeaseManager
+
+	corruptDBReset bool
+
+	//
+	// worker/executor-specific config+state
+	//
+
+	runc                    *runc.Runc
+	cgroupParent            string
+	networkProviders        map[pb.NetMode]network.Provider
+	processMode             oci.ProcessMode
+	dns                     *oci.DNSConfig
+	apparmorProfile         string
+	selinux                 bool
+	entitlements            entitlements.Set
+	enabledPlatforms        []ocispecs.Platform
+	defaultPlatform         ocispecs.Platform
+	registryHosts           docker.RegistryHosts
+	cleanMntNS              *os.File
+	recursiveReadOnlyMounts bool
+	execOOMScoreAdj         int
+}
+
 type localCacheStateResetReason string
 
 const (
@@ -306,17 +315,18 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		engineInstanceID: cmp.Or(opts.EngineInstanceID, uuid.NewString()),
 		workloadExport:   opts.WorkloadExport,
 
-		rootDir: bkcfg.Root,
-
-		cgroupParent:    ociCfg.DefaultCgroupParent,
-		processMode:     oci.ProcessSandbox,
-		apparmorProfile: ociCfg.ApparmorProfile,
-		selinux:         ociCfg.SELinux,
-		entitlements:    entitlements.Set{},
-		dns: &oci.DNSConfig{
-			Nameservers:   bkcfg.DNS.Nameservers,
-			Options:       bkcfg.DNS.Options,
-			SearchDomains: bkcfg.DNS.SearchDomains,
+		backend: backend{
+			rootDir:         bkcfg.Root,
+			cgroupParent:    ociCfg.DefaultCgroupParent,
+			processMode:     oci.ProcessSandbox,
+			apparmorProfile: ociCfg.ApparmorProfile,
+			selinux:         ociCfg.SELinux,
+			entitlements:    entitlements.Set{},
+			dns: &oci.DNSConfig{
+				Nameservers:   bkcfg.DNS.Nameservers,
+				Options:       bkcfg.DNS.Options,
+				SearchDomains: bkcfg.DNS.SearchDomains,
+			},
 		},
 
 		daggerSessions:     make(map[string]*daggerSession),
@@ -365,7 +375,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	}
 	srv.startEngineEvents()
 
-	moveDiskTempMountsToTrash(srv.rootDir)
+	moveDiskTempMountsToTrash(srv.backend.rootDir)
 	// Sweep any worker state moved aside by a cache reset — this startup's or
 	// an interrupted sweep from a previous one — in the background.
 	srv.startLocalCacheTrashSweeper()
@@ -373,12 +383,12 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	//
 	// clean up old hosts/resolv.conf file. ignore errors
 	//
-	os.RemoveAll(filepath.Join(srv.executorRootDir, "hosts"))
-	os.RemoveAll(filepath.Join(srv.executorRootDir, "resolv.conf"))
+	os.RemoveAll(filepath.Join(srv.backend.executorRootDir, "hosts"))
+	os.RemoveAll(filepath.Join(srv.backend.executorRootDir, "resolv.conf"))
 	// and the files mounts of execs a previous run didn't finish
-	os.RemoveAll(filepath.Join(srv.rootDir, core.FilesMountDir))
+	os.RemoveAll(filepath.Join(srv.backend.rootDir, core.FilesMountDir))
 	// and git-remote-entire's discovery cache, which only grows while it lives
-	os.RemoveAll(filepath.Join(srv.rootDir, core.GitRemoteEntireDir))
+	os.RemoveAll(filepath.Join(srv.backend.rootDir, core.GitRemoteEntireDir))
 
 	//
 	// set up client DBs, and the telemetry pub/sub which writes to it
@@ -397,8 +407,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	if cfg.Security != nil {
 		// prioritize out config first if it's set
 		if cfg.Security.InsecureRootCapabilities == nil || *cfg.Security.InsecureRootCapabilities {
-			srv.entitlements[entitlements.EntitlementSecurityInsecure] = struct{}{}
-			srv.entitlements[entitlements.EntitlementNetworkHost] = struct{}{}
+			srv.backend.entitlements[entitlements.EntitlementSecurityInsecure] = struct{}{}
+			srv.backend.entitlements[entitlements.EntitlementNetworkHost] = struct{}{}
 		}
 	} else if bkcfg.Entitlements != nil {
 		// fallback to the dagger config
@@ -407,24 +417,24 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse entitlement %s: %w", entStr, err)
 			}
-			srv.entitlements[ent] = struct{}{}
+			srv.backend.entitlements[ent] = struct{}{}
 		}
 	} else {
 		// no config? apply dagger-specific defaults
-		srv.entitlements[entitlements.EntitlementSecurityInsecure] = struct{}{}
-		srv.entitlements[entitlements.EntitlementNetworkHost] = struct{}{}
+		srv.backend.entitlements[entitlements.EntitlementSecurityInsecure] = struct{}{}
+		srv.backend.entitlements[entitlements.EntitlementNetworkHost] = struct{}{}
 	}
 
-	srv.defaultPlatform = platforms.Normalize(platforms.DefaultSpec())
+	srv.backend.defaultPlatform = platforms.Normalize(platforms.DefaultSpec())
 	if platformsStr := ociCfg.Platforms; len(platformsStr) != 0 {
 		var err error
-		srv.enabledPlatforms, err = parsePlatforms(platformsStr)
+		srv.backend.enabledPlatforms, err = parsePlatforms(platformsStr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid platforms: %w", err)
 		}
 	}
-	if len(srv.enabledPlatforms) == 0 {
-		srv.enabledPlatforms = []ocispecs.Platform{srv.defaultPlatform}
+	if len(srv.backend.enabledPlatforms) == 0 {
+		srv.backend.enabledPlatforms = []ocispecs.Platform{srv.backend.defaultPlatform}
 	}
 
 	registries := bkcfg.Registries
@@ -439,16 +449,16 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 			RootCAs:   v.RootCAs,
 		}
 	}
-	srv.registryHosts = newRegistryHosts(registries)
+	srv.backend.registryHosts = newRegistryHosts(registries)
 
 	//
 	// setup worker+executor
 	//
 
-	srv.runc = &runc.Runc{
+	srv.backend.runc = &runc.Runc{
 		Command:   distconsts.RuntimePath,
 		Root:      distconsts.RuntimeStateRoot,
-		Log:       filepath.Join(srv.executorRootDir, "runc-log.json"),
+		Log:       filepath.Join(srv.backend.executorRootDir, "runc-log.json"),
 		LogFormat: runc.JSON,
 		Setpgid:   true,
 		// TODO: this isn't technically needed (and breaks obscure things around goroutines+namespaces) right now,
@@ -457,10 +467,10 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	}
 
 	var npResolvedMode string
-	srv.networkProviders, npResolvedMode, err = netproviders.Providers(netproviders.Opt{
+	srv.backend.networkProviders, npResolvedMode, err = netproviders.Providers(netproviders.Opt{
 		Mode: bkcfg.Workers.OCI.NetworkConfig.Mode,
 		CNI: cniprovider.Opt{
-			Root:       srv.rootDir,
+			Root:       srv.backend.rootDir,
 			ConfigPath: bkcfg.Workers.OCI.CNIConfigPath,
 			BinaryDir:  bkcfg.Workers.OCI.CNIBinaryPath,
 			PoolSize:   bkcfg.Workers.OCI.CNIPoolSize,
@@ -469,7 +479,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create network providers: %w", err)
 	}
-	attachWorkloadNetworkAccounting(srv.cgroupParent)
+	attachWorkloadNetworkAccounting(srv.backend.cgroupParent)
 
 	// When memory runs out, the kernel must kill an exec before the engine,
 	// whose death ends every session on it. The engine lowers its own score,
@@ -478,7 +488,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read engine OOM score: %w", err)
 	}
-	srv.execOOMScoreAdj = max(startOOMScoreAdj, 0)
+	srv.backend.execOOMScoreAdj = max(startOOMScoreAdj, 0)
 	if startOOMScoreAdj > engineOOMScoreAdj {
 		if err := sys.SetOOMScore(os.Getpid(), engineOOMScoreAdj); err != nil {
 			slog.Warn("failed to lower engine OOM score", "error", err)
@@ -487,9 +497,9 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 
 	baseLabels := map[string]string{
 		wlabel.Executor:       "oci",
-		wlabel.Snapshotter:    srv.snapshotterName,
+		wlabel.Snapshotter:    srv.backend.snapshotterName,
 		wlabel.Network:        npResolvedMode,
-		wlabel.OCIProcessMode: srv.processMode.String(),
+		wlabel.OCIProcessMode: srv.backend.processMode.String(),
 		wlabel.SELinuxEnabled: strconv.FormatBool(ociCfg.SELinux),
 	}
 	if ociCfg.ApparmorProfile != "" {
@@ -503,12 +513,12 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	maps.Copy(baseLabels, ociCfg.Labels)
 
 	workerSnapshotter := containerdsnapshot.NewSnapshotter(
-		srv.snapshotterName,
-		srv.containerdMetaDB.Snapshotter(srv.snapshotterName),
+		srv.backend.snapshotterName,
+		srv.backend.containerdMetaDB.Snapshotter(srv.backend.snapshotterName),
 		"dagger",
 	)
 
-	archutil.WarnIfUnsupported(srv.enabledPlatforms)
+	archutil.WarnIfUnsupported(srv.backend.enabledPlatforms)
 
 	srv.initRecursiveReadOnlyMounts(ctx)
 
@@ -524,7 +534,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 			return fmt.Errorf("failed to create clean mount namespace: %w", err)
 		}
 		var err error
-		srv.cleanMntNS, err = os.OpenFile("/proc/thread-self/ns/mnt", os.O_RDONLY, 0)
+		srv.backend.cleanMntNS, err = os.OpenFile("/proc/thread-self/ns/mnt", os.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
@@ -539,33 +549,33 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		parallelismSem = semaphore.NewWeighted(int64(ociCfg.MaxParallelism))
 	}
 
-	srv.engineUtilOpts, err = engineutil.NewOpts(engineutil.Opts{
+	srv.backend.engineUtilOpts, err = engineutil.NewOpts(engineutil.Opts{
 		ID:               rand.Text(),
 		Labels:           baseLabels,
-		Platforms:        srv.enabledPlatforms,
-		NetworkProviders: srv.networkProviders,
+		Platforms:        srv.backend.enabledPlatforms,
+		NetworkProviders: srv.backend.networkProviders,
 		Snapshotter:      workerSnapshotter,
-		LeaseManager:     srv.leaseManager,
-		ContentStore:     srv.contentStore,
-		Applier:          winlayers.NewFileSystemApplierWithWindows(srv.contentStore, apply.NewFileSystemApplier(srv.contentStore)),
-		Differ:           winlayers.NewWalkingDiffWithWindows(srv.contentStore, walking.NewWalkingDiff(srv.contentStore)),
+		LeaseManager:     srv.backend.leaseManager,
+		ContentStore:     srv.backend.contentStore,
+		Applier:          winlayers.NewFileSystemApplierWithWindows(srv.backend.contentStore, apply.NewFileSystemApplier(srv.backend.contentStore)),
+		Differ:           winlayers.NewWalkingDiffWithWindows(srv.backend.contentStore, walking.NewWalkingDiff(srv.backend.contentStore)),
 		IdentityMapping:  nil, // no idmapping
-		ExecutorRoot:     srv.executorRootDir,
+		ExecutorRoot:     srv.backend.executorRootDir,
 		TelemetryPubSub:  srv.telemetryPubSub,
 		SessionHandler:   srv,
 
-		Runc:                srv.runc,
-		DefaultCgroupParent: srv.cgroupParent,
-		ProcessMode:         srv.processMode,
-		DNSConfig:           srv.dns,
-		ApparmorProfile:     srv.apparmorProfile,
-		SELinux:             srv.selinux,
-		Entitlements:        srv.entitlements,
-		OOMScoreAdj:         srv.execOOMScoreAdj,
+		Runc:                srv.backend.runc,
+		DefaultCgroupParent: srv.backend.cgroupParent,
+		ProcessMode:         srv.backend.processMode,
+		DNSConfig:           srv.backend.dns,
+		ApparmorProfile:     srv.backend.apparmorProfile,
+		SELinux:             srv.backend.selinux,
+		Entitlements:        srv.backend.entitlements,
+		OOMScoreAdj:         srv.backend.execOOMScoreAdj,
 		ParallelismSem:      parallelismSem,
 
 		HostMntNS:  hostMntNS,
-		CleanMntNS: srv.cleanMntNS,
+		CleanMntNS: srv.backend.cleanMntNS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize engine util opts: %w", err)
@@ -586,7 +596,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	srv.startEngineCPU(srv.shutdownCtx)
 
 	// initialize the secret salt
-	srv.secretSalt, err = loadSecretSalt(srv.rootDir)
+	srv.secretSalt, err = loadSecretSalt(srv.backend.rootDir)
 	if err != nil {
 		return nil, err
 	}
@@ -620,29 +630,29 @@ func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig) er
 	if err := srv.initRootPaths(); err != nil {
 		return err
 	}
-	logStateFilesystem(srv.rootDir)
+	logStateFilesystem(srv.backend.rootDir)
 	return srv.initCacheVolumeDir(cacheVolumes)
 }
 
 func (srv *Server) initRootPaths() error {
 	var err error
-	srv.rootDir, err = filepath.Abs(srv.rootDir)
+	srv.backend.rootDir, err = filepath.Abs(srv.backend.rootDir)
 	if err != nil {
 		return err
 	}
-	srv.rootDir, err = filepath.EvalSymlinks(srv.rootDir)
+	srv.backend.rootDir, err = filepath.EvalSymlinks(srv.backend.rootDir)
 	if err != nil {
 		return err
 	}
 
-	srv.workerRootDir = filepath.Join(srv.rootDir, "worker")
-	srv.snapshotterRootDir = filepath.Join(srv.workerRootDir, "snapshots")
-	srv.snapshotterDBPath = filepath.Join(srv.snapshotterRootDir, "metadata.db")
-	srv.contentStoreRootDir = filepath.Join(srv.workerRootDir, "content")
-	srv.containerdMetaDBPath = filepath.Join(srv.workerRootDir, "containerdmeta.db")
-	srv.workerCacheMetaDBPath = filepath.Join(srv.workerRootDir, "metadata_v2.db")
-	srv.buildkitMountPoolDir = filepath.Join(srv.workerRootDir, "cachemounts")
-	srv.executorRootDir = filepath.Join(srv.workerRootDir, "executor")
+	srv.backend.workerRootDir = filepath.Join(srv.backend.rootDir, "worker")
+	srv.backend.snapshotterRootDir = filepath.Join(srv.backend.workerRootDir, "snapshots")
+	srv.backend.snapshotterDBPath = filepath.Join(srv.backend.snapshotterRootDir, "metadata.db")
+	srv.backend.contentStoreRootDir = filepath.Join(srv.backend.workerRootDir, "content")
+	srv.backend.containerdMetaDBPath = filepath.Join(srv.backend.workerRootDir, "containerdmeta.db")
+	srv.backend.workerCacheMetaDBPath = filepath.Join(srv.backend.workerRootDir, "metadata_v2.db")
+	srv.backend.buildkitMountPoolDir = filepath.Join(srv.backend.workerRootDir, "cachemounts")
+	srv.backend.executorRootDir = filepath.Join(srv.backend.workerRootDir, "executor")
 	return nil
 }
 
@@ -694,7 +704,7 @@ func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfi
 
 func (srv *Server) initRecursiveReadOnlyMounts(ctx context.Context) {
 	var err error
-	srv.recursiveReadOnlyMounts, err = probeRecursiveReadOnlyMounts()
+	srv.backend.recursiveReadOnlyMounts, err = probeRecursiveReadOnlyMounts()
 	if err != nil {
 		// ENOSYS on old kernels and EPERM under namespace/seccomp restrictions
 		// are expected compatibility cases. Retain false and use rbind,ro.
@@ -728,7 +738,7 @@ func (srv *Server) initLocalCacheState(ctx context.Context, cfg config.Config, o
 		}
 
 		if resetReason == localCacheStateResetBoltDBInitFailed {
-			srv.corruptDBReset = true
+			srv.backend.corruptDBReset = true
 		}
 		slog.Warn("local cache state invalid; resetting worker and dagql persistence state", "reason", resetReason, "error", err)
 		if closeErr := srv.closeLocalCacheStateForReset(); closeErr != nil {
@@ -754,15 +764,15 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	if err := srv.mkdirBaseDirs(); err != nil {
 		return localCacheStateResetNone, err
 	}
-	dagqlCacheDBPath := filepath.Join(srv.rootDir, "dagql-cache.db")
-	readFilesAhead(srv.snapshotterDBPath, srv.containerdMetaDBPath, dagqlCacheDBPath)
+	dagqlCacheDBPath := filepath.Join(srv.backend.rootDir, "dagql-cache.db")
+	readFilesAhead(srv.backend.snapshotterDBPath, srv.backend.containerdMetaDBPath, dagqlCacheDBPath)
 
 	if err := srv.initBoltDBs(); err != nil {
 		return localCacheStateResetBoltDBInitFailed, fmt.Errorf("failed to initialize boltdbs: %w", err)
 	}
 
 	var err error
-	srv.snapshotter, srv.snapshotterName, err = newSnapshotter(srv.snapshotterRootDir, ociCfg, srv.snapshotterMDStore)
+	srv.backend.snapshotter, srv.backend.snapshotterName, err = newSnapshotter(srv.backend.snapshotterRootDir, ociCfg, srv.backend.snapshotterMDStore)
 	if err != nil {
 		return localCacheStateResetNone, fmt.Errorf("failed to create snapshotter: %w", err)
 	}
@@ -770,9 +780,9 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	// built-in overlayfs snapshotter uses that handle: native opens its own
 	// store on the same file, which this one would leave marked in use, and a
 	// proxied snapshotter, whatever its name, keeps its metadata elsewhere.
-	if srv.snapshotterName != "overlayfs" || ociCfg.ProxySnapshotterPath != "" {
-		closeErr := srv.snapshotterMDStore.Close()
-		srv.snapshotterMDStore = nil
+	if srv.backend.snapshotterName != "overlayfs" || ociCfg.ProxySnapshotterPath != "" {
+		closeErr := srv.backend.snapshotterMDStore.Close()
+		srv.backend.snapshotterMDStore = nil
 		if closeErr != nil {
 			return localCacheStateResetNone, fmt.Errorf("failed to close metadata store for snapshotter: %w", closeErr)
 		}
@@ -780,53 +790,53 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 
 	// The image's entries name their parts' blobs, which the image holds:
 	// the store reads them in place rather than copying each one in.
-	blobs, err := blobstore.New(srv.contentStoreRootDir, blobstore.WithImageBlobs(distconsts.EngineContainerImageEntriesDir))
+	blobs, err := blobstore.New(srv.backend.contentStoreRootDir, blobstore.WithImageBlobs(distconsts.EngineContainerImageEntriesDir))
 	if err != nil {
 		return localCacheStateResetNone, fmt.Errorf("failed to create content store: %w", err)
 	}
-	srv.localContentStore = blobs
+	srv.backend.localContentStore = blobs
 
-	srv.containerdMetaDB = ctdmetadata.NewDB(srv.containerdMetaBoltDB, srv.localContentStore, map[string]ctdsnapshot.Snapshotter{
-		srv.snapshotterName: srv.snapshotter,
+	srv.backend.containerdMetaDB = ctdmetadata.NewDB(srv.backend.containerdMetaBoltDB, srv.backend.localContentStore, map[string]ctdsnapshot.Snapshotter{
+		srv.backend.snapshotterName: srv.backend.snapshotter,
 	})
-	if err := srv.containerdMetaDB.Init(context.TODO()); err != nil {
+	if err := srv.backend.containerdMetaDB.Init(context.TODO()); err != nil {
 		return localCacheStateResetNone, fmt.Errorf("failed to init metadata db: %w", err)
 	}
 
 	// Records of image blobs a previous image held in place, and this one
 	// doesn't, name bytes that are gone: drop them before anything reads them.
-	if err := blobs.ForgetLostImageBlobs(namespaces.WithNamespace(ctx, "dagger"), srv.containerdMetaDB.ContentStore()); err != nil {
+	if err := blobs.ForgetLostImageBlobs(namespaces.WithNamespace(ctx, "dagger"), srv.backend.containerdMetaDB.ContentStore()); err != nil {
 		return localCacheStateResetNone, fmt.Errorf("failed to reconcile the image's blobs: %w", err)
 	}
 
-	srv.leaseManager = bkcache.NewLeaseManager(ctdmetadata.NewLeaseManager(srv.containerdMetaDB), "dagger")
-	srv.contentStore = containerdsnapshot.NewContentStore(srv.containerdMetaDB.ContentStore(), "dagger")
+	srv.backend.leaseManager = bkcache.NewLeaseManager(ctdmetadata.NewLeaseManager(srv.backend.containerdMetaDB), "dagger")
+	srv.backend.contentStore = containerdsnapshot.NewContentStore(srv.backend.containerdMetaDB.ContentStore(), "dagger")
 
 	workerSnapshotter := containerdsnapshot.NewSnapshotter(
-		srv.snapshotterName,
-		srv.containerdMetaDB.Snapshotter(srv.snapshotterName),
+		srv.backend.snapshotterName,
+		srv.backend.containerdMetaDB.Snapshotter(srv.backend.snapshotterName),
 		"dagger",
 	)
 
-	workerGCPolicies := getDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.rootDir)
+	workerGCPolicies := getDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.backend.rootDir)
 	// Content-hash trees, about a hundred bytes per file of every hashed
 	// snapshot, are kept on disk rather than in memory. The manager keeps
 	// this process's in a fresh directory under contentHashDir; the ones the
 	// previous process left go to the trash.
-	contentHashDir := filepath.Join(srv.workerRootDir, "contenthash")
-	moveContentHashTreesToTrash(ctx, srv.rootDir, contentHashDir, workerGCPolicies)
-	srv.workerCache, err = bkcache.NewSnapshotManager(bkcache.SnapshotManagerOpt{
+	contentHashDir := filepath.Join(srv.backend.workerRootDir, "contenthash")
+	moveContentHashTreesToTrash(ctx, srv.backend.rootDir, contentHashDir, workerGCPolicies)
+	srv.backend.workerCache, err = bkcache.NewSnapshotManager(bkcache.SnapshotManagerOpt{
 		Snapshotter:  workerSnapshotter,
-		ContentStore: srv.contentStore,
-		LeaseManager: srv.leaseManager,
-		Applier:      winlayers.NewFileSystemApplierWithWindows(srv.contentStore, bkcache.NewLayerApplier(srv.contentStore)),
+		ContentStore: srv.backend.contentStore,
+		LeaseManager: srv.backend.leaseManager,
+		Applier:      winlayers.NewFileSystemApplierWithWindows(srv.backend.contentStore, bkcache.NewLayerApplier(srv.backend.contentStore)),
 		ApplyFrom: func(provider content.Provider) diff.Applier {
 			return winlayers.NewFileSystemApplierWithWindows(provider, bkcache.NewLayerApplier(provider))
 		},
-		Differ:         winlayers.NewWalkingDiffWithWindows(srv.contentStore, walking.NewWalkingDiff(srv.contentStore)),
-		MountPoolRoot:  srv.buildkitMountPoolDir,
+		Differ:         winlayers.NewWalkingDiffWithWindows(srv.backend.contentStore, walking.NewWalkingDiff(srv.backend.contentStore)),
+		MountPoolRoot:  srv.backend.buildkitMountPoolDir,
 		ContentHashDir: contentHashDir,
-		MetadataDB:     srv.containerdMetaDB,
+		MetadataDB:     srv.backend.containerdMetaDB,
 		// The image's blobs, which the store holds in place, take no disk
 		// a snapshot's release would free.
 		InPlaceContent: blobs.InPlace,
@@ -834,17 +844,17 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	if err != nil {
 		return localCacheStateResetNone, fmt.Errorf("failed to create snapshot manager: %w", err)
 	}
-	srv.workerGCPolicies = cloneDagqlCachePrunePolicies(workerGCPolicies)
-	srv.workerDefaultGCPolicy = getDefaultDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.rootDir)
+	srv.backend.workerGCPolicies = cloneDagqlCachePrunePolicies(workerGCPolicies)
+	srv.backend.workerDefaultGCPolicy = getDefaultDagqlGCPolicy(cfg, ociCfg.GCConfig, srv.backend.rootDir)
 
-	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB, srv.workerCache)
-	snapshotGC := srv.snapshotGarbage.Collect
+	srv.backend.snapshotGarbage = newSnapshotGarbage(srv.backend.containerdMetaDB, srv.backend.workerCache)
+	snapshotGC := srv.backend.snapshotGarbage.Collect
 	cacheOpts := []dagql.CacheOption{dagql.WithEngineInstanceID(srv.engineInstanceID), dagql.WithPartPrefetchRoom(srv.partPrefetchRoom)}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
 		cacheOpts = append(cacheOpts, dagql.WithPartReadReport(srv.emitReadEvent))
 	}
-	srv.engineCache, err = dagql.NewCache(ctx, dagqlCacheDBPath, srv.workerCache, snapshotGC, cacheOpts...)
+	srv.engineCache, err = dagql.NewCache(ctx, dagqlCacheDBPath, srv.backend.workerCache, snapshotGC, cacheOpts...)
 	if err != nil {
 		return localCacheStateResetDagqlOpenFailed, fmt.Errorf("failed to create dagql cache: %w", err)
 	}
@@ -853,13 +863,13 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	}
 	// NewCache has restored durable snapshot owners. Previous process transfer
 	// refs no longer exist, and this server has not admitted any new work yet.
-	if err := bkcache.ReleaseTransferLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
+	if err := bkcache.ReleaseTransferLeasesAfterRestart(ctx, srv.backend.leaseManager); err != nil {
 		return localCacheStateResetNone, fmt.Errorf("release previous snapshot transfers: %w", err)
 	}
-	if err := bkcache.ReleaseOperationLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
+	if err := bkcache.ReleaseOperationLeasesAfterRestart(ctx, srv.backend.leaseManager); err != nil {
 		return localCacheStateResetNone, fmt.Errorf("release previous operation leases: %w", err)
 	}
-	if err := resolver.ReleasePullLeasesAfterRestart(ctx, srv.leaseManager); err != nil {
+	if err := resolver.ReleasePullLeasesAfterRestart(ctx, srv.backend.leaseManager); err != nil {
 		return localCacheStateResetNone, fmt.Errorf("release previous image pull leases: %w", err)
 	}
 
@@ -872,44 +882,44 @@ func (srv *Server) closeLocalCacheStateForReset() error {
 		err = errors.Join(err, srv.engineCache.CloseDiscardingPersistence())
 		srv.engineCache = nil
 	}
-	if srv.workerCache != nil {
-		err = errors.Join(err, srv.workerCache.Close())
-		srv.workerCache = nil
+	if srv.backend.workerCache != nil {
+		err = errors.Join(err, srv.backend.workerCache.Close())
+		srv.backend.workerCache = nil
 	}
 
 	snapshotterClosedMDStore := false
-	if srv.snapshotter != nil {
-		if closeErr := srv.snapshotter.Close(); closeErr != nil {
+	if srv.backend.snapshotter != nil {
+		if closeErr := srv.backend.snapshotter.Close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
-		} else if srv.snapshotterName == "overlayfs" {
+		} else if srv.backend.snapshotterName == "overlayfs" {
 			snapshotterClosedMDStore = true
 		}
-		srv.snapshotter = nil
+		srv.backend.snapshotter = nil
 	}
-	if srv.snapshotterMDStore != nil {
+	if srv.backend.snapshotterMDStore != nil {
 		if !snapshotterClosedMDStore {
-			err = errors.Join(err, srv.snapshotterMDStore.Close())
+			err = errors.Join(err, srv.backend.snapshotterMDStore.Close())
 		}
-		srv.snapshotterMDStore = nil
+		srv.backend.snapshotterMDStore = nil
 	}
-	if srv.containerdMetaBoltDB != nil {
-		err = errors.Join(err, srv.containerdMetaBoltDB.Close())
-		srv.containerdMetaBoltDB = nil
+	if srv.backend.containerdMetaBoltDB != nil {
+		err = errors.Join(err, srv.backend.containerdMetaBoltDB.Close())
+		srv.backend.containerdMetaBoltDB = nil
 	}
 
-	srv.snapshotterName = ""
-	srv.localContentStore = nil
-	srv.containerdMetaDB = nil
-	srv.snapshotGarbage = nil
-	srv.leaseManager = nil
-	srv.contentStore = nil
-	srv.workerGCPolicies = nil
-	srv.workerDefaultGCPolicy = nil
+	srv.backend.snapshotterName = ""
+	srv.backend.localContentStore = nil
+	srv.backend.containerdMetaDB = nil
+	srv.backend.snapshotGarbage = nil
+	srv.backend.leaseManager = nil
+	srv.backend.contentStore = nil
+	srv.backend.workerGCPolicies = nil
+	srv.backend.workerDefaultGCPolicy = nil
 	return err
 }
 
 func (srv *Server) removeLocalCacheStateOnDisk(ctx context.Context) error {
-	trashDir, err := moveLocalCacheStateToTrash(srv.workerRootDir)
+	trashDir, err := moveLocalCacheStateToTrash(srv.backend.workerRootDir)
 	if err != nil {
 		return fmt.Errorf("move worker state to trash: %w", err)
 	}
@@ -919,7 +929,7 @@ func (srv *Server) removeLocalCacheStateOnDisk(ctx context.Context) error {
 		// startLocalCacheTrashSweeper).
 		slog.Info("moved invalid worker state aside for background removal", "dir", trashDir)
 	}
-	wipedCacheID, err := dagql.RemoveCachePersistenceStore(ctx, filepath.Join(srv.rootDir, "dagql-cache.db"))
+	wipedCacheID, err := dagql.RemoveCachePersistenceStore(ctx, filepath.Join(srv.backend.rootDir, "dagql-cache.db"))
 	if err != nil {
 		return fmt.Errorf("remove dagql persistence state: %w", err)
 	}
@@ -928,10 +938,10 @@ func (srv *Server) removeLocalCacheStateOnDisk(ctx context.Context) error {
 }
 
 func (srv *Server) mkdirBaseDirs() (err error) {
-	if err := os.MkdirAll(srv.workerRootDir, 0700); err != nil {
+	if err := os.MkdirAll(srv.backend.workerRootDir, 0700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(srv.executorRootDir, 0o711); err != nil {
+	if err := os.MkdirAll(srv.backend.executorRootDir, 0o711); err != nil {
 		return err
 	}
 	return nil
@@ -952,7 +962,7 @@ func (srv *Server) initBoltDBs() (err error) {
 		}
 	}()
 
-	srv.snapshotterMDStore, err = storage.NewMetaStore(srv.snapshotterDBPath,
+	srv.backend.snapshotterMDStore, err = storage.NewMetaStore(srv.backend.snapshotterDBPath,
 		func(opts *bolt.Options) error {
 			opts.NoSync = true
 			opts.NoFreelistSync = true
@@ -967,18 +977,18 @@ func (srv *Server) initBoltDBs() (err error) {
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, srv.snapshotterMDStore.Close())
-			srv.snapshotterMDStore = nil
+			err = errors.Join(err, srv.backend.snapshotterMDStore.Close())
+			srv.backend.snapshotterMDStore = nil
 		}
 	}()
 	// The snapshotter's store opens its database on first use. Open it here,
 	// so a database that can't be opened (one its last engine never closed)
 	// resets local cache state, as the containerd one does. Its directory is
 	// otherwise made by the snapshotter, later.
-	if err := os.MkdirAll(filepath.Dir(srv.snapshotterDBPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(srv.backend.snapshotterDBPath), 0o700); err != nil {
 		return fmt.Errorf("failed to create metadata store directory for snapshotter: %w", err)
 	}
-	_, snapshotterTx, err := srv.snapshotterMDStore.TransactionContext(context.Background(), false)
+	_, snapshotterTx, err := srv.backend.snapshotterMDStore.TransactionContext(context.Background(), false)
 	if err != nil {
 		return fmt.Errorf("failed to open metadata store for snapshotter: %w", err)
 	}
@@ -986,7 +996,7 @@ func (srv *Server) initBoltDBs() (err error) {
 		return fmt.Errorf("failed to open metadata store for snapshotter: %w", err)
 	}
 
-	srv.containerdMetaBoltDB, err = bolt.Open(srv.containerdMetaDBPath, 0644, &bolt.Options{
+	srv.backend.containerdMetaBoltDB, err = bolt.Open(srv.backend.containerdMetaDBPath, 0644, &bolt.Options{
 		NoSync:         true,
 		NoFreelistSync: true,
 		FreelistType:   bolt.FreelistMapType,
@@ -998,8 +1008,8 @@ func (srv *Server) initBoltDBs() (err error) {
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, srv.containerdMetaBoltDB.Close())
-			srv.containerdMetaBoltDB = nil
+			err = errors.Join(err, srv.backend.containerdMetaBoltDB.Close())
+			srv.backend.containerdMetaBoltDB = nil
 		}
 	}()
 
@@ -1201,7 +1211,7 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 	// Shared read-only mounts nobody is using, and the releases running in
 	// the background, are released before the final collection and before
 	// the metadata DBs close.
-	if releaser, ok := srv.workerCache.(bkcache.ReadOnlyMountReleaser); ok && !discard {
+	if releaser, ok := srv.backend.workerCache.(bkcache.ReadOnlyMountReleaser); ok && !discard {
 		stopPhase("wait for read-only mount releases", releaser.WaitForBackgroundReleases)
 	}
 
@@ -1228,7 +1238,7 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 
 	if !discard {
 		stopPhase("close network providers", func() {
-			err = errors.Join(err, srv.engineUtilOpts.Close())
+			err = errors.Join(err, srv.backend.engineUtilOpts.Close())
 		})
 	}
 
@@ -1242,23 +1252,23 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 	var eg errgroup.Group
 	eg.Go(func() error {
 		// The snapshotter closes the metadata store it uses: overlayfs the
-		// engine's (srv.snapshotterMDStore), native its own. Without a
-		// snapshotter, the engine's store is closed directly.
-		if srv.snapshotter != nil {
-			if err := srv.snapshotter.Close(); err != nil {
+		// engine's (srv.backend.snapshotterMDStore), native its own. Without
+		// a snapshotter, the engine's store is closed directly.
+		if srv.backend.snapshotter != nil {
+			if err := srv.backend.snapshotter.Close(); err != nil {
 				return fmt.Errorf("failed to close snapshotter: %w", err)
 			}
 			return nil
 		}
-		if srv.snapshotterMDStore != nil {
-			if err := srv.snapshotterMDStore.Close(); err != nil {
+		if srv.backend.snapshotterMDStore != nil {
+			if err := srv.backend.snapshotterMDStore.Close(); err != nil {
 				return fmt.Errorf("failed to close snapshotter metadata store: %w", err)
 			}
 		}
 		return nil
 	})
 	eg.Go(func() error {
-		err := srv.containerdMetaBoltDB.Close()
+		err := srv.backend.containerdMetaBoltDB.Close()
 		if err != nil {
 			return fmt.Errorf("failed to close containerd metadata db: %w", err)
 		}
@@ -1317,7 +1327,7 @@ func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, fun
 				err = fmt.Errorf("failed to prune local cache during graceful shutdown: %w", gcErr)
 			}
 		})
-	case srv.stateDiscarded && srv.cacheVolumeDir != nil:
+	case srv.stateDiscarded && srv.backend.cacheVolumeDir != nil:
 		stopPhase("collect cache volume directory", func() {
 			if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
 				err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
@@ -1330,15 +1340,15 @@ func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, fun
 // requestStopDump asks for the engine's stop dump to be rewritten
 // (wcprof.RequestStopDump) while it records, without waiting for the write.
 func (srv *Server) requestStopDump() {
-	wcprof.RequestStopDump(wcprof.StopDumpPath(srv.rootDir))
+	wcprof.RequestStopDump(wcprof.StopDumpPath(srv.backend.rootDir))
 }
 
 func (srv *Server) SnapshotManager() bkcache.SnapshotManager {
-	return srv.workerCache
+	return srv.backend.workerCache
 }
 
 func (srv *Server) CacheAccessor() bkcache.Accessor {
-	return srv.workerCache
+	return srv.backend.workerCache
 }
 
 func (srv *Server) Info(context.Context, *controlapi.InfoRequest) (*controlapi.InfoResponse, error) {
@@ -1357,9 +1367,9 @@ func (srv *Server) Info(context.Context, *controlapi.InfoRequest) (*controlapi.I
 func (srv *Server) ListWorkers(context.Context, *controlapi.ListWorkersRequest) (*controlapi.ListWorkersResponse, error) {
 	resp := &controlapi.ListWorkersResponse{
 		Record: []*apitypes.WorkerRecord{{
-			ID:        srv.engineUtilOpts.ID,
-			Labels:    srv.engineUtilOpts.Labels,
-			Platforms: pb.PlatformsFromSpec(srv.enabledPlatforms),
+			ID:        srv.backend.engineUtilOpts.ID,
+			Labels:    srv.backend.engineUtilOpts.Labels,
+			Platforms: pb.PlatformsFromSpec(srv.backend.enabledPlatforms),
 		}},
 	}
 	return resp, nil
@@ -1437,7 +1447,7 @@ func (srv *Server) ConnectedClients() int {
 }
 
 func (srv *Server) CorruptDBReset() bool {
-	return srv.corruptDBReset
+	return srv.backend.corruptDBReset
 }
 
 func (srv *Server) Locker() *locker.Locker {
