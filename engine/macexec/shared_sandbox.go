@@ -20,15 +20,19 @@ const sharedWorkspaceProfile = `(version 1)
 (allow file-write-data (literal "/dev/null"))
 `
 
-func sharedWorkspaceCommand(root, leaseID string, args []string) ([]string, error) {
+func sharedWorkspaceCommand(root, leaseID string, args []string, persistent bool) ([]string, error) {
 	if !mac.ValidContainerRoot(root) || !sharedLeaseID.MatchString(leaseID) {
 		return nil, errors.New("invalid paths for shared Mac command")
+	}
+	profile := sharedWorkspaceProfile
+	if persistent {
+		profile += `(allow file-write* (subpath (param "ACTION_BUILD")))`
 	}
 	return append([]string{
 		"/usr/bin/sandbox-exec",
 		"-D", "WORKSPACE=" + root,
 		"-D", "PARENT=" + path.Dir(root),
 		"-D", "LEASE=/private/tmp/dagger-mac-" + leaseID,
-		"-p", sharedWorkspaceProfile,
+		"-p", profile,
 	}, args...), nil
 }

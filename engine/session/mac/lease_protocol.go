@@ -14,6 +14,11 @@ const (
 	// and workspace for each public container command. The engine sends the
 	// workspace root and the provider acknowledges it with "1".
 	SharedContainerHeader = "dagger-mac-shared-container"
+	// SharedWorkerSlotHeader requests VM-local worker reuse. The provider
+	// replies with the decimal runner slot reserved for this command.
+	SharedWorkerSlotHeader   = "dagger-mac-worker-slot"
+	SharedWorkerSlotProperty = "dagger.mac.slot"
+	SharedWorkerLeaseEnv     = "_DAGGER_MAC_RUNNER_LEASE"
 	// HostBlobsHeader negotiates copies of Engine-verified inputs between a
 	// private Mac host cache and this lease's VM cache.
 	HostBlobsHeader = "dagger-mac-host-blobs"

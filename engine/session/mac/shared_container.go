@@ -20,6 +20,10 @@ type sharedContainerUser struct {
 	name             string
 	providerEndpoint string
 	root             string
+	workerOpened     bool
+	workerReady      bool
+	workerBusy       bool
+	workerSlot       string
 }
 
 func (g *guest) providerEndpoint() string {
@@ -224,12 +228,26 @@ if /usr/bin/dscl . -read "$record" >/dev/null 2>&1; then exit 1; fi
 func (g *guest) cleanupSharedContainer(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
 	defer cancel()
+	var drainErr error
+	if g.sharedContainer.workerOpened {
+		drain, stop := context.WithTimeout(ctx, 10*time.Second)
+		_, drainErr = g.sharedWorkerControl(drain, "drain")
+		stop()
+	}
 	_, err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock,
 		"/bin/sh", "-c", removeSharedContainerUser, "mac-lease", g.sharedContainer.name, g.dir, path.Dir(g.sharedContainer.root)})
 	if err != nil {
-		return fmt.Errorf("remove the shared Mac user: %w", err)
+		err = fmt.Errorf("remove the shared Mac user: %w", err)
 	}
-	return nil
+	if drainErr != nil {
+		drainErr = fmt.Errorf("drain the shared Mac runner: %w", drainErr)
+	}
+	if g.sharedContainer.workerOpened && drainErr == nil && err == nil {
+		if _, releaseErr := g.sharedWorkerControl(ctx, "release"); releaseErr != nil {
+			err = fmt.Errorf("release the shared Mac runner slot: %w", releaseErr)
+		}
+	}
+	return errors.Join(err, drainErr)
 }
 
 func (g *guest) runOnProviderLease(ctx context.Context, script string, input io.Reader) (string, error) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"path"
 )
 
 func allowsLiveOutput(r *LeaseRequest) bool {
@@ -12,20 +13,21 @@ func allowsLiveOutput(r *LeaseRequest) bool {
 }
 
 // The pinned Buildbarn worker writes stdout and stderr to regular files in
-// its build directory. A private lease has one worker and one execution, so
-// each channel has at most one file. Follow the open file even if Buildbarn
+// its build directory. A shared worker publishes the active action directory
+// under the lease. A private worker handles only one command. Follow the open file even if Buildbarn
 // removes its directory while uploading the final action results.
 const watchOutputScript = `
 use strict;
 use warnings;
 use IO::Select;
 
-my ($dir, $channel) = @ARGV;
+my ($dir, $channel, $shared) = @ARGV;
 my $control = IO::Select->new(\*STDIN);
 my $output;
 while (1) {
     if (!$output) {
-        for my $file (glob "$dir/build/*/$channel") {
+        my @files = $shared ? ("$dir/live/$channel") : glob "$dir/build/*/$channel";
+        for my $file (@files) {
             next unless -f $file && !-l $file;
             last if open $output, '<', $file;
             undef $output;
@@ -54,7 +56,12 @@ func (g *guest) watchOutput(parent context.Context, channel string, stream Machi
 	if err != nil {
 		return err
 	}
-	command := argv([]string{"/usr/bin/perl", "-e", watchOutputScript, "--", g.dir, channel})
+	dir, shared := g.dir, ""
+	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
+		dir = path.Join(sharedGuestWorkerRoot, "clients", g.id)
+		shared = "1"
+	}
+	command := argv([]string{"/usr/bin/perl", "-e", watchOutputScript, "--", dir, channel, shared})
 	cmd := exec.CommandContext(ctx, g.sshProgram(), append(opts, "--", g.endpoint, command)...)
 	control, err := cmd.StdinPipe()
 	if err != nil {

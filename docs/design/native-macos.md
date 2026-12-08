@@ -308,7 +308,9 @@ The Engine must perform these functions:
 - Handle cancellation, timeouts, failure and retries.
 - Associate remote execution results and resource measurements with the original DagQL trace.
 
-The prototype starts a private Buildbarn stack for each command, including commands on a shared VM.
+A managed shared VM starts one Buildbarn storage service, scheduler and worker. They run until the VM stops. The worker can run up to four independent commands at once. Each command gets a fresh runner process, macOS user and build directory. Dagger assigns the command to a free runner slot. Before dispatch, the provider checks that the command still holds that slot. Dedicated VMs and providers without shared-worker support use a private Buildbarn stack for each command.
+
+Buildbarn receives commands and file inputs. Dagger tracks the MacContainer and its dependencies. The engine copies and validates the full workspace output before releasing the command lease. Later file reads use the saved output. A future API for selected outputs could release the lease after those outputs have been copied.
 
 A separate test kept storage, scheduler, and worker running on a headless macOS 15.2 VM. Each action used a fresh runner, user, and group. The test canceled one of two concurrent actions through the scheduler. The other action finished with its expected output. The replacement runner rejected the old lease, and the test confirmed removal of the canceled action's process, home, and build files. For 10 uncached actions per setup, the median time from lease request to first instruction was 153 ms with shared services and 286 ms with a fresh stack. The median time to the result was 165 ms and 299 ms, respectively. The test used direct REAPI calls inside the VM.
 

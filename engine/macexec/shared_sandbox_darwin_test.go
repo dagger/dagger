@@ -44,7 +44,7 @@ func TestSharedMacWorkspaceWriteScope(t *testing.T) {
 			if touch ../sibling; then exit 22; fi
 			echo done > /dev/null
 		`,
-	})
+	}, false)
 	require.NoError(t, err)
 	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...)
 	cmd.Dir = lease

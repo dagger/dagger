@@ -59,6 +59,7 @@ type machine struct {
 	CASSizeMiB                                                        uint32
 	DesktopPort                                                       uint16
 	managedDefault, privateAction, sharedContainer                    bool
+	sharedWorker                                                      bool
 	actionStateRoot                                                   bool
 }
 
@@ -799,11 +800,13 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			return err
 		}
 		defer func() {
-			if rerr != nil || ctx.Err() != nil {
+			workerCleanup := g.sharedContainer != nil && (g.sharedContainer.workerReady || g.sharedContainer.workerBusy)
+			clean := rerr == nil && ctx.Err() == nil
+			if !clean && !workerCleanup {
 				rerr = errors.Join(rerr, ref.fence(ctx))
 			}
 			cleanup := g.release(ctx)
-			rerr = errors.Join(rerr, cleanup, ref.release(ctx, rerr == nil && cleanup == nil && ctx.Err() == nil))
+			rerr = errors.Join(rerr, cleanup, ref.release(ctx, cleanup == nil && (clean || workerCleanup)))
 		}()
 	default:
 		if r.PrivateMachine || r.CaptureMachine || r.Root {
@@ -844,6 +847,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	}
 	if err := g.start(ctx, state, r.Secrets); err != nil {
 		return err
+	}
+	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
+		if err := stream.SetHeader(metadata.Pairs(SharedWorkerSlotHeader, g.sharedContainer.workerSlot)); err != nil {
+			return err
+		}
 	}
 	nested := r.NestedSessionToken != ""
 	services, err := g.startServiceRelay(ctx, r.ServiceEndpoints, r.Root, nested)
@@ -923,6 +931,9 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := send(ctx, func() error { return stream.Send(ready) }); err != nil {
 		return err
 	}
+	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
+		g.sharedContainer.workerReady = true
+	}
 	if r.CaptureMachine {
 		return p.commitMachineState(ctx, stream, g, r, func() error {
 			released = true
@@ -947,6 +958,7 @@ func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine,
 			return machine{}, false
 		}
 		m.privateAction, m.sharedContainer = true, true
+		m.sharedWorker = slices.Equal(metadata.ValueFromIncomingContext(ctx, SharedWorkerSlotHeader), []string{"1"})
 		return m, true
 	}
 	if r.State != "" && p.snapshotRecord(r.State).Environment == "" {
@@ -1243,6 +1255,9 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 	if vm != "" {
 		span.SetAttributes(attribute.String("dagger.mac.vm", vm))
 	}
+	if g.config.sharedWorker && g.sharedContainer != nil && g.parent != nil {
+		return g.startPersistentWorker(ctx)
+	}
 	// Secrets travel over SSH stdin, outside the REAPI command and CAS.
 	var script strings.Builder
 	script.WriteString("set -eu\numask 077\n")
@@ -1268,6 +1283,10 @@ func (g *guest) start(ctx context.Context, state string, secrets map[string]stri
 }
 
 func (g *guest) openTunnel(ctx context.Context, target string) error {
+	return g.openTunnelAt(ctx, g.endpoint, target)
+}
+
+func (g *guest) openTunnelAt(ctx context.Context, endpoint, target string) error {
 	temp := ""
 	if g.config.Provider == "cua" {
 		temp = "/private/tmp"
@@ -1282,7 +1301,7 @@ func (g *guest) openTunnel(ctx context.Context, target string) error {
 	if len(g.socket) > 95 {
 		return errors.New("temporary socket path too long; set TMPDIR to a shorter directory")
 	}
-	if err := g.startTunnel(g.socket + ":" + target); err != nil {
+	if err := g.startTunnel(endpoint, g.socket+":"+target); err != nil {
 		return err
 	}
 	deadline := time.NewTimer(10 * time.Second)
@@ -1305,13 +1324,13 @@ func (g *guest) openTunnel(ctx context.Context, target string) error {
 		}
 	}
 }
-func (g *guest) startTunnel(forward string) error {
+func (g *guest) startTunnel(endpoint, forward string) error {
 	opts, err := g.sshOptions()
 	if err != nil {
 		return err
 	}
 	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
-	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", g.endpoint)
+	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", endpoint)
 	cmd := exec.Command(g.sshProgram(), opts...)
 	if err := cmd.Start(); err != nil {
 		return err

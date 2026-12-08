@@ -16,8 +16,17 @@ func TestWatchBuildbarnOutputBeforeCompletion(t *testing.T) {
 	if err != nil {
 		t.Skip("requires Perl")
 	}
+	t.Run("private", func(t *testing.T) { testWatchBuildbarnOutput(t, perl, false) })
+	t.Run("shared", func(t *testing.T) { testWatchBuildbarnOutput(t, perl, true) })
+}
+
+func testWatchBuildbarnOutput(t *testing.T, perl string, shared bool) {
 	dir := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), perl, "-e", watchOutputScript, "--", dir, "stdout")
+	mode := ""
+	if shared {
+		mode = "1"
+	}
+	cmd := exec.CommandContext(t.Context(), perl, "-e", watchOutputScript, "--", dir, "stdout", mode)
 	control, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = control.Close() })
@@ -38,6 +47,13 @@ func TestWatchBuildbarnOutputBeforeCompletion(t *testing.T) {
 		close(lines)
 	}()
 	job := filepath.Join(dir, "build", "1")
+	if shared {
+		neighbor := filepath.Join(dir, "build", "other")
+		require.NoError(t, os.MkdirAll(neighbor, 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(neighbor, "stdout"), []byte("other action\n"), 0600))
+		job = t.TempDir()
+		require.NoError(t, os.Symlink(job, filepath.Join(dir, "live")))
+	}
 	require.NoError(t, os.MkdirAll(job, 0700))
 	f, err := os.Create(filepath.Join(job, "stdout"))
 	require.NoError(t, err)
