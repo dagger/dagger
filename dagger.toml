@@ -397,7 +397,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/python-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@7040a3850f3c65894c7307ff28982d720dbc4cf7"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@v1.11.0"]
 
 [sdks.go.scopes.".dagger/modules/python-client-dev".settings]
 dangEntrypoint = true
