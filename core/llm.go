@@ -1645,11 +1645,12 @@ func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage
 }
 
 func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key string) *LLM {
-	if key == "" {
-		// Older recipes and caller-authored withResponse calls have no resolved
-		// endpoint. Scope these to their receiver's model/provider selection,
-		// without consulting live configuration when rebuilding history.
-		key = llm.selectedReplayKey()
+	// Legacy recipes didn't record the route. Recover it only if the
+	// receiver pins both model and provider; never guess an old default or
+	// local protocol from today's configuration.
+	if key == "" && llm.model != "" && llm.provider != "" && LLMProvider(llm.provider) != Local {
+		ep := &LLMEndpoint{Provider: LLMProvider(llm.provider), Model: strings.TrimPrefix(resolveModelAlias(llm.model), codexModelPrefix)}
+		key = ep.ReplayKey()
 	}
 	llm = llm.Clone()
 	llm.Messages = append(llm.Messages, &LLMMessage{
@@ -2370,23 +2371,24 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 	}
 }
 
-func (llm *LLM) selectedReplayKey() string {
-	return hashutil.HashStrings("selection", llm.provider, llm.model).String()
-}
-
-// Hash rather than record raw routing configuration (a custom base URL may
-// be private; a recording's model name contains the entire recording).
-func (ep *LLMEndpoint) replayKey() string {
-	return hashutil.HashStrings("endpoint", string(ep.Provider), ep.Model, ep.BaseURL, ep.apiCompat, ep.azureVersion).String()
+// ReplayKey identifies the logical provider/model, not a particular server,
+// account or credential. Hash because a recording model embeds a transcript.
+func (ep *LLMEndpoint) ReplayKey() string {
+	return hashutil.HashStrings(string(ep.Provider), ep.Model, ep.apiCompat).String()
 }
 
 // replayHistory is a request-only view. Never sanitize in place: a branch
 // switching back to the original endpoint still needs its exact signatures.
-func (llm *LLM) replayHistory(history []*LLMMessage, ep *LLMEndpoint) []*LLMMessage {
-	key, selected := ep.replayKey(), llm.selectedReplayKey()
+func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
+	if _, recording := ep.Client.(*RecordedResponseProvider); recording {
+		// No outbound request: a recording matches the canonical messages by
+		// position, including turns consisting entirely of thinking.
+		return history
+	}
+	key := ep.ReplayKey()
 	projected := make([]*LLMMessage, 0, len(history))
 	for _, msg := range history {
-		if msg.Role != LLMMessageRoleAssistant || msg.ReplayKey == key || msg.ReplayKey == selected {
+		if msg.Role != LLMMessageRoleAssistant || msg.ReplayKey == key {
 			projected = append(projected, msg)
 			continue
 		}
@@ -2449,7 +2451,7 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		res, sendErr = client.SendQuery(ctx, llm.replayHistory(messages, ep), tools, &LLMCallOpts{
+		res, sendErr = client.SendQuery(ctx, ep.replayHistory(messages), tools, &LLMCallOpts{
 			MaxTokens:  maxTokens,
 			CallDigest: llmCallDigest,
 		})
@@ -2479,7 +2481,7 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 			// For now, just return the error to signal backoff to retry.
 			return sendErr
 		}
-		res.replayKey = ep.replayKey()
+		res.replayKey = ep.ReplayKey()
 		// Success, stop retrying
 		return nil
 	}, backoff.WithContext(b, ctx))

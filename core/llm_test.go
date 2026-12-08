@@ -39,17 +39,16 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	require.NoError(t, err)
 	sel, err := responseSelector(res)
 	require.NoError(t, err)
-	require.Contains(t, sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(ep.replayKey()))})
+	require.Contains(t, sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(ep.ReplayKey()))})
 	base := llm.WithResponseReplayKey(blocks[:1], LLMTokenUsage{}, res.replayKey).
 		WithResponseReplayKey(blocks, LLMTokenUsage{}, res.replayKey).
 		WithToolResult("id1", "one", false).WithToolResult("id2", "two", false)
 	for _, other := range []*LLMEndpoint{
 		{Provider: ep.Provider, Model: "another-model"},
 		{Provider: Other, Model: ep.Model},
-		{Provider: ep.Provider, Model: ep.Model, BaseURL: "https://another.example"},
 	} {
 		branch := base.WithModel(other.Model, string(other.Provider))
-		got := branch.replayHistory(branch.Messages, other)
+		got := other.replayHistory(branch.Messages)
 		require.Len(t, got, 3) // thinking-only message omitted, not empty on the wire
 		require.Equal(t, "checking", got[0].TextContent())
 		require.Len(t, got[0].Content, 3)
@@ -62,8 +61,8 @@ func TestLLMModelSwapReplay(t *testing.T) {
 		require.Equal(t, got[0].Content[2].CallID, got[2].ToolResultCallID())
 		require.Same(t, base.Messages[2], got[1])
 
-		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.replayKey()).WithModel(ep.Model, string(ep.Provider))
-		back := branch.replayHistory(branch.Messages, ep)
+		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.ReplayKey()).WithModel(ep.Model, string(ep.Provider))
+		back := ep.replayHistory(branch.Messages)
 		require.Equal(t, blocks, back[1].Content)
 		require.Len(t, back[4].Content, 3)
 		require.Empty(t, back[4].Content[1].Signature)
@@ -71,18 +70,30 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	}
 
 	google := &LLMEndpoint{Provider: Google, Model: "gemini-3-pro"}
-	wire, _, err := (&GenaiClient{}).prepareGenaiHistory(base.replayHistory(base.Messages, google))
+	wire, _, err := (&GenaiClient{}).prepareGenaiHistory(google.replayHistory(base.Messages))
 	require.NoError(t, err)
 	require.Equal(t, []byte("skip_thought_signature_validator"), wire[0].Parts[1].ThoughtSignature)
 	require.Empty(t, wire[0].Parts[2].ThoughtSignature)
 	require.Equal(t, wire[0].Parts[1].FunctionCall.ID, wire[1].Parts[0].FunctionResponse.ID)
 	require.Equal(t, wire[0].Parts[2].FunctionCall.ID, wire[1].Parts[1].FunctionResponse.ID)
 
-	// Old and manually constructed withResponse recipes lack a concrete key.
-	manual := llm.WithResponse(blocks, LLMTokenUsage{})
-	require.Equal(t, blocks, manual.replayHistory(manual.Messages, ep)[0].Content)
-	switched := manual.WithModel(google.Model, string(google.Provider))
-	require.Len(t, switched.replayHistory(switched.Messages, google)[0].Content, 3)
+	client, requests := mediaRequestClient(t, "google")
+	request := sentMediaRequest(t, client, requests, append(llmTestHistory(), google.replayHistory(base.Messages)...))
+	require.Contains(t, string(request["contents"]), `"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="`)
+	chat := &LLMEndpoint{Provider: OpenRouter, Model: "google/gemini-3-pro"}
+	messages, err := convertHistoryToOpenAI(chat.replayHistory(base.Messages))
+	require.NoError(t, err)
+	body, err := json.Marshal(messages)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"thought_signature":"skip_thought_signature_validator"`)
+
+	// Restoring a legacy response with explicit model and provider does not
+	// require live configuration, even if the destination infers its route.
+	manual := llm.WithResponse(blocks, LLMTokenUsage{}).WithModel(ep.Model, "")
+	require.Equal(t, blocks, ep.replayHistory(manual.Messages)[0].Content)
+	require.Len(t, google.replayHistory(manual.Messages)[0].Content, 3)
+	recording := &LLMEndpoint{Client: newRecordedResponseProvider(nil)}
+	require.Equal(t, base.Messages, recording.replayHistory(base.Messages))
 }
 
 type LLMTestQuery struct{}
