@@ -1009,6 +1009,7 @@ type guest struct {
 	lumeAllocation           *lumeAllocation
 	cuaAllocation            *cuaAllocation
 	cuaSSH                   *cuaSSHProxy
+	controlDir               string // private to one shared VM and provider
 	sharedContainer          *sharedContainerUser
 	id, endpoint, vm, socket string
 	dir, localDir            string
@@ -1081,6 +1082,11 @@ func (g *guest) runAt(ctx context.Context, endpoint, cmd string, stdin io.Reader
 	opts, err := g.sshOptions()
 	if err != nil {
 		return "", err
+	}
+	if g.controlDir != "" && endpoint == g.providerEndpoint() {
+		// Only command channels may reuse this login. Forwarding processes
+		// own their listeners and must close them when their leases end.
+		opts = append([]string{"-o", "ControlMaster=auto", "-o", "ControlPersist=30s", "-o", "ControlPath=" + filepath.Join(g.controlDir, "%C")}, opts...)
 	}
 	return run(ctx, stdin, g.sshProgram(), append(opts, "--", endpoint, "export LC_ALL=C LANG=C; "+cmd)...)
 }
