@@ -318,6 +318,12 @@ Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it 
 
 ### 8.1 Cache and telemetry
 
+A host cache can serve multiple VMs over the Buildbarn storage API. The provider needs to persist both chunks and the mappings that reconstruct files from them. DagQL continues to own result reuse and VM state validation. A missing host blob is a cache miss.
+
+In a headless macOS 15.2 VM, eight alternating warm executions per configuration took a median of 35 ms with VM-local storage and 40 ms with synchronous mirroring to the physical Mac over SSH. A command producing a fresh 24 MiB artifact took 624 ms locally and 1,103 ms with the mirror (one run per configuration). These times cover input upload through result download on a running VM. After the writer VM was deleted, a fresh VM fetched the archive by digest and verified the output without executing the command. A host outage during output upload returned an error and exposed no partial result.
+
+The current worker and workload share a macOS user. An unrestricted host-cache connection inside the VM would let the workload query the cache directly. A provider can instead seed only inputs authorized by the Engine and pull verified outputs over the existing lease connection. If replication runs in the background, publish a reusable host result only after all referenced blobs are present. Keep its source alive until the last read, or copy from a verified archive already retained by the Engine.
+
 The action identity must include the VM state identity, container input identity, command, environment, execution method and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
 
 A module function can select one or more Mac VMs in its body. The engine records each selector and the identity of the pinned environment that satisfied it. An enclosing module function inherits these observations, including when a child call hits the cache. Before reusing the module result, the engine asks the current client to resolve each selector from provider metadata. This check must not start a VM or contact an SSH VM. A different identity requires a new result. A change to an unselected VM does not affect the key.
