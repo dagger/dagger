@@ -180,10 +180,9 @@ type EngineLab {
     let dev = engineDev(ws: source)
 
     # The from-source engine service. This replicates engine-dev's Service()
-    # (fresh state volume, engine entrypoint, incremented subnet for nesting)
-    # and adds --debugaddr, which the stock Playground service doesn't enable.
-    let svcDev = dev.incrementSubnet
-    let engineCtr = svcDev
+    # (fresh state volume, engine entrypoint, engine-dev's network range)
+    # with its own network name and debug port.
+    let engineCtr = dev
       .container
       .withExposedPort(1234)
       .withMountedCache(
@@ -193,7 +192,7 @@ type EngineLab {
     let engineArgs = [
       "--addr", "tcp://0.0.0.0:1234",
       "--network-name", "dagger-lab",
-      "--network-cidr", svcDev.networkCidr,
+      "--network-cidr", dev.networkCidr,
       "--debugaddr", "0.0.0.0:" + toString(debugPort),
     ]
 
@@ -623,8 +622,7 @@ type EngineLab {
       stateVolume
     }
     let dev = engineDev(ws: source)
-    let svcDev = dev.incrementSubnet
-    let svc = svcDev
+    let svc = dev
       .container
       .withExposedPort(1234)
       .withMountedCache(
@@ -635,7 +633,7 @@ type EngineLab {
         args: [
           "--addr", "tcp://0.0.0.0:1234",
           "--network-name", "dagger-lab",
-          "--network-cidr", svcDev.networkCidr,
+          "--network-cidr", dev.networkCidr,
           "--debugaddr", "0.0.0.0:" + toString(debugPort),
           "--wcprof",
         ],

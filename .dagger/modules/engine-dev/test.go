@@ -710,29 +710,38 @@ runner=
 exit "$result"
 `
 
+// testEngineNetworkCIDR is the address range the test engine gives its
+// containers. It is apart from three ranges: 10.87.0.0/16, the default of the
+// engine that runs this module; 10.89.0.0/16, which the engines that the
+// tests start each take a part of (GetUniqueNestedEngineNetwork in
+// internal/testutil); and 10.90.0.0/16, the default of the engines this
+// module starts, so that the tests also run on a dev engine.
+const testEngineNetworkCIDR = "10.88.0.0/16"
+
 // Build an ephemeral test environment ready to run core engine tests.
 // With wcprof, the test engine records a wcprof wall-clock profile of all its
 // work from startup, readable at http://daggerengine:6060/debug/wcprof/dump.
 func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcprof bool) (*dagger.Container, error) {
-	devEngine, err := dev.
+	registrySvc := registry()
+	engine := dev.
 		WithEBPFProgs(ebpfProgs).
 		WithEngineConfig(`registry."registry:5000"`, `http = true`).
 		WithEngineConfig(`registry."privateregistry:5000"`, `http = true`).
 		WithEngineConfig(`registry."docker.io"`, `mirrors = ["mirror.gcr.io"]`).
-		Container(
-			ctx,
-			"",    // platform
-			false, // gpuSupport
-			"",    // version
-		)
+		// TODO: mitigation for https://github.com/dagger/dagger/issues/8031
+		// during our test suite
+		WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_GODEBUG", "goindex=0").
+		WithServiceBinding("registry", registrySvc).
+		WithServiceBinding("privateregistry", privateRegistry())
+	devEngine, err := engine.Container(
+		ctx,
+		"",    // platform
+		false, // gpuSupport
+		"",    // version
+	)
 	if err != nil {
 		return nil, err
 	}
-
-	// TODO: mitigation for https://github.com/dagger/dagger/issues/8031
-	// during our test suite
-	devEngine = devEngine.
-		WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_GODEBUG", "goindex=0")
 	devEnginePlatform, err := devEngine.Platform(ctx)
 	if err != nil {
 		return nil, err
@@ -752,32 +761,24 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 			Permissions: 0o755,
 		})
 
-	engineArgs := []string{
-		"--addr", "unix:///run/dagger-engine.sock",
-		"--addr", "tcp://0.0.0.0:1234",
-		"--network-name", "dagger-dev",
-		"--network-cidr", "10.88.0.0/16",
-		"--debugaddr", "0.0.0.0:6060",
-	}
-	if wcprof {
-		// Record all of the engine's work from startup.
-		engineArgs = append(engineArgs, "--wcprof")
-	}
-
+	// The tests also reach the engine by its unix socket, in a volume that
+	// the engine and the test container both mount at /run
+	// (nonNestedDevEngine in core/integration).
 	engineRunVol := core.NewCacheVolume("dagger-dev-engine-test-varrun" + rand.Text())
-	registrySvc := registry()
-	devEngineSvc := devEngine.
-		WithServiceBinding("registry", registrySvc).
-		WithServiceBinding("privateregistry", privateRegistry()).
-		WithExposedPort(1234, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithExposedPort(6060, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		WithMountedCache(settings.EngineDefaultStateDir, core.NewCacheVolume("dagger-dev-engine-test-state"+rand.Text())).
-		WithMountedCache("/run", engineRunVol).
-		AsService(dagger.ContainerAsServiceOpts{
-			Args:                     engineArgs,
-			UseEntrypoint:            true,
-			InsecureRootCapabilities: true,
-		})
+	devEngineSvc, err := engine.Service(
+		ctx,
+		"test",                // name
+		false,                 // gpuSupport
+		false,                 // sharedCache
+		false,                 // metrics
+		testEngineNetworkCIDR, // networkCidr
+		true,                  // debugEndpoint
+		wcprof,                // wcprof
+		engineRunVol,          // socketVolume
+	)
+	if err != nil {
+		return nil, err
+	}
 
 	// manually starting service to ensure it's not reaped between benchmark prewarm & run
 	// FIXME: just persist the dev engine into a field of the object... cleaner
@@ -807,7 +808,7 @@ func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcp
 		// DAGGER_SESSION_PORT, which withoutOuterSession unsets; tell them.
 		WithEnvVariable("_DAGGER_TESTS_IN_DAGGER", "1").
 		WithServiceBinding("daggerengine", devEngineSvc).
-		WithMountedCache("/run", engineRunVol).
+		WithMountedCache(engineSocketDir, engineRunVol).
 		WithServiceBinding("registry", registrySvc)
 
 	return dev.InstallClient(ctx, tests, devEngineSvc)

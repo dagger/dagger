@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
+type CacheVolume = core.CacheVolume
 type Changeset = core.Changeset
 type Check = core.Check
 type Container = core.Container

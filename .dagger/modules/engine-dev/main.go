@@ -24,10 +24,12 @@ import (
 )
 
 func New(
+	// The workspace that holds the engine's source
 	ws *dagger.Workspace,
-	// A configurable part of the IP subnet managed by the engine
-	// Change this to allow nested dagger engines
-	// +default=89
+	// The default address range of Service, and the range of the engine that
+	// makes the image entries: 10.<subnetNumber>.0.0/16. Change it when the
+	// engine that runs this module uses that range, as a dev engine does.
+	// +default=90
 	subnetNumber int,
 	// A docker config file with credentials to install on clients,
 	// to ensure they can access private registries
@@ -106,36 +108,78 @@ func (dev *EngineDev) builder(ctx context.Context, version string) *Builder {
 	return newBuilder(dev.Source, version, commit, dirty)
 }
 
-// Creates a complete end-to-end build environment with CLI and engine for interactive testing
+// Builds the engine and the CLI from the workspace's source, and runs them:
+// the engine container, an engine service, and client containers of it
 type EngineDev struct {
+	// The source the engine is built from
 	Source *dagger.Directory
 
 	EngineConfig []string // +private
 	SubnetNumber int      // +private
 	EBPFProgs    []string // +private
+	// The variables of WithEnvVariable, each as name=value.
+	EnvVariables []string // +private
+	// The services of WithServiceBinding.
+	ServiceBindings []serviceBinding // +private
 
-	ImageEntries       bool // +private
-	ClientDockerConfig *dagger.Secret
+	ImageEntries       bool           // +private
+	ClientDockerConfig *dagger.Secret // +private
 
 	Ws *dagger.Workspace // +private
 }
 
+// serviceBinding is a service that the engine service reaches by an alias.
+type serviceBinding struct {
+	Alias   string
+	Service *dagger.Service
+}
+
+// The default address range of Service, such as 10.90.0.0/16
 func (dev *EngineDev) NetworkCidr() string {
 	return fmt.Sprintf("10.%d.0.0/16", dev.SubnetNumber)
 }
 
-func (dev *EngineDev) IncrementSubnet() *EngineDev {
-	dev.SubnetNumber++
-	return dev
-}
-
-func (dev *EngineDev) WithEBPFProgs(names []string) *EngineDev {
+// Enable eBPF programs in the engine
+func (dev *EngineDev) WithEBPFProgs(
+	// The programs' names, such as ovl_inuse
+	names []string,
+) *EngineDev {
 	dev.EBPFProgs = append(dev.EBPFProgs, names...)
 	return dev
 }
 
-func (dev *EngineDev) WithEngineConfig(key, value string) *EngineDev {
+// Add a table to the engine's configuration file, engine.toml. A table added
+// again replaces the first.
+func (dev *EngineDev) WithEngineConfig(
+	// The table's name, such as registry."docker.io"
+	key string,
+	// The table's lines, such as mirrors = ["mirror.gcr.io"]
+	value string,
+) *EngineDev {
 	dev.EngineConfig = append(dev.EngineConfig, key+"="+value)
+	return dev
+}
+
+// Set an environment variable in the engine container
+func (dev *EngineDev) WithEnvVariable(
+	// The variable's name
+	name string,
+	// The variable's value
+	value string,
+) *EngineDev {
+	dev.EnvVariables = append(dev.EnvVariables, name+"="+value)
+	return dev
+}
+
+// Bind a service to the engine service that Service creates. The engine
+// reaches it by its alias, as it reaches a registry it pulls from.
+func (dev *EngineDev) WithServiceBinding(
+	// The hostname the engine reaches the service by
+	alias string,
+	// The service to bind
+	service *dagger.Service,
+) *EngineDev {
+	dev.ServiceBindings = append(dev.ServiceBindings, serviceBinding{Alias: alias, Service: service})
 	return dev
 }
 
@@ -151,10 +195,16 @@ func (dev *EngineDev) WithImageEntries() *EngineDev {
 func (dev *EngineDev) Container(
 	ctx context.Context,
 
+	// The platform to build for. Default: the platform of the engine that
+	// runs this build
 	// +optional
 	platform dagger.Platform,
+	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
+	// only)
 	// +optional
 	gpuSupport bool,
+	// The release version to build as, such as v1.0.0. Default: a
+	// development build of the commit
 	// +optional
 	version string,
 ) (*dagger.Container, error) {
@@ -213,6 +263,12 @@ func (dev *EngineDev) Container(
 		for _, name := range payload.EnvNames {
 			ctr = ctr.WithEnvVariable(name, digests[payload.Name])
 		}
+	}
+	// The variables of WithEnvVariable are set last: they change no layer
+	// below them, and the engine that makes the entries runs without them.
+	for _, variable := range dev.EnvVariables {
+		name, value, _ := strings.Cut(variable, "=")
+		ctr = ctr.WithEnvVariable(name, value)
 	}
 	return ctr, nil
 }
@@ -474,11 +530,6 @@ func firstLine(s string) string {
 // finds their bundle of the version it merges, and otherwise, or with none,
 // starts without any and says why.
 func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cmd []string) *dagger.Container {
-	// Its network is the one after this engine-dev's, without changing
-	// dev's: an engine that took another increment could land on a network
-	// an engine above it uses.
-	nested := *dev
-	nested.IncrementSubnet()
 	if seed.entries != nil {
 		ctr = ctr.WithMountedDirectory(releaseEntriesPath, seed.entries, core.ContainerWithMountedDirectoryOpts{ReadOnly: true})
 	} else if seed.none != "" {
@@ -490,7 +541,10 @@ func (dev *EngineDev) withSeedEngine(ctr *dagger.Container, seed seedEntries, cm
 		WithExec(
 			withoutOuterSession(append([]string{
 				"sh", "-c", seedEngineScript, "seed-engine",
-				nested.NetworkCidr(),
+				// Its network is the default one of Service: it runs
+				// beside an engine service, in a container of the engine
+				// that runs this build, never inside one.
+				dev.NetworkCidr(),
 				settings.EngineContainerImageEntriesDir,
 				strings.TrimPrefix(settings.DefaultEngineSockAddr, "unix://"),
 			}, cmd...)...),
@@ -692,19 +746,51 @@ func differentFiles(ctx context.Context, a, b *dagger.Directory) ([]string, erro
 	return differ, nil
 }
 
-// Create a test engine service
+// Where an engine service listens, and where it mounts the volume of its
+// unix socket.
+const (
+	engineServicePort      = 1234
+	engineServiceDebugPort = 6060
+	engineSocketDir        = "/run"
+	engineSocketAddr       = "unix://" + engineSocketDir + "/dagger-engine.sock"
+)
+
+// Create an engine service: the engine container, with the services of
+// WithServiceBinding bound to it, that listens on TCP port 1234.
+// InstallClient connects a client container to it.
 func (dev *EngineDev) Service(
 	ctx context.Context,
+	// A name for this engine, added to the name of its state volume
+	// +optional
 	name string,
+	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
+	// only)
 	// +optional
 	gpuSupport bool,
+	// Keep the engine's state between runs, in one volume for every engine
+	// started with this option. Default: a new, empty volume
 	// +optional
 	sharedCache bool,
+	// Serve the engine's metrics on port 9090
 	// +optional
 	metrics bool,
+	// The address range the engine gives its containers, such as
+	// 10.88.0.0/16. Default: NetworkCidr
+	// +optional
+	networkCidr string,
+	// Serve the engine's debug endpoints, such as pprof, on port 6060
+	// +optional
+	debugEndpoint bool,
+	// Record a wall-clock profile (wcprof) of all the engine's work, from its
+	// start, and serve it at /debug/wcprof/dump on port 6060
+	// +optional
+	wcprof bool,
+	// A volume to mount at /run in the engine, which then also listens on
+	// the unix socket /run/dagger-engine.sock. A container that mounts the
+	// same volume at /run reaches the engine by that socket.
+	// +optional
+	socketVolume *dagger.CacheVolume,
 ) (*dagger.Service, error) {
-	// Support 256 layers of nested dagger engines :-P
-	dev = dev.IncrementSubnet()
 	cacheVolumeName := "dagger-dev-engine-state"
 	if !sharedCache {
 		cacheVolumeName = "dagger-dev-engine-state-" + rand.Text()
@@ -712,19 +798,51 @@ func (dev *EngineDev) Service(
 			cacheVolumeName += "-" + name
 		}
 	}
+	if networkCidr == "" {
+		networkCidr = dev.NetworkCidr()
+	}
+	// The profile is read from the debug endpoints.
+	debugEndpoint = debugEndpoint || wcprof
 
 	devEngine, err := dev.Container(ctx, "", gpuSupport, "")
 	if err != nil {
 		return nil, err
 	}
 
+	for _, binding := range dev.ServiceBindings {
+		devEngine = devEngine.WithServiceBinding(binding.Alias, binding.Service)
+	}
+
+	var args []string
+	if socketVolume != nil {
+		args = append(args, "--addr", engineSocketAddr)
+	}
+	args = append(args,
+		"--addr", fmt.Sprintf("tcp://0.0.0.0:%d", engineServicePort),
+		"--network-name", "dagger-dev",
+		"--network-cidr", networkCidr,
+	)
 	devEngine = devEngine.
-		WithExposedPort(1234, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
+		WithExposedPort(engineServicePort, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp})
+	if debugEndpoint {
+		args = append(args, "--debugaddr", fmt.Sprintf("0.0.0.0:%d", engineServiceDebugPort))
+		devEngine = devEngine.
+			WithExposedPort(engineServiceDebugPort, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp})
+	}
+	if wcprof {
+		// Record all of the engine's work from startup.
+		args = append(args, "--wcprof")
+	}
+
+	devEngine = devEngine.
 		WithMountedCache(settings.EngineDefaultStateDir, core.NewCacheVolume(cacheVolumeName), dagger.ContainerWithMountedCacheOpts{
 			// Only one engine can safely use a state dir at a time. LOCKED keeps the
 			// cache identity stable while serializing concurrent users.
 			Sharing: dagger.CacheSharingModeLocked,
 		})
+	if socketVolume != nil {
+		devEngine = devEngine.WithMountedCache(engineSocketDir, socketVolume)
+	}
 
 	if metrics {
 		devEngine = devEngine.
@@ -733,23 +851,22 @@ func (dev *EngineDev) Service(
 	}
 
 	return devEngine.AsService(dagger.ContainerAsServiceOpts{
-		Args: []string{
-			"--addr", "tcp://0.0.0.0:1234",
-			"--network-name", "dagger-dev",
-			"--network-cidr", dev.NetworkCidr(),
-		},
+		Args:                     args,
 		UseEntrypoint:            true,
 		InsecureRootCapabilities: true,
 	}), nil
 }
 
-// Configure the given client container so that it can connect to the given engine service
+// Configure a client container to use an engine service: bind the service,
+// install the CLI built from the same source, and set the variables by which
+// the CLI finds the engine and the client libraries find the CLI
 func (dev *EngineDev) InstallClient(
 	ctx context.Context,
-	// The client container to configure
+	// The client container to configure. Default: a new Wolfi container
 	// +optional
 	client *dagger.Container,
-	// The engine service to bind
+	// The engine service to bind. Default: a new one, as Service creates it
+	// with no argument
 	// +optional
 	service *dagger.Service,
 ) (*dagger.Container, error) {
@@ -765,6 +882,10 @@ func (dev *EngineDev) InstallClient(
 			false, // gpuSupport
 			false, // sharedCache
 			false, // metrics
+			"",    // networkCidr
+			false, // debugEndpoint
+			false, // wcprof
+			nil,   // socketVolume
 		)
 		if err != nil {
 			return nil, err
@@ -777,7 +898,7 @@ func (dev *EngineDev) InstallClient(
 		// differently; as an environment variable it would be in the cache
 		// key of everything run in this container.
 		WithServiceBinding("dagger-engine", service).
-		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", "tcp://dagger-engine:1234").
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_RUNNER_HOST", fmt.Sprintf("tcp://dagger-engine:%d", engineServicePort)).
 		WithMountedFile(cliPath, clidev.New(clidev.CLIDevOpts{Source: dev.cliDevSource(), Ws: dev.Ws}).Binary()).
 		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", cliPath).
 		WithSymlink(cliPath, "/usr/local/bin/dagger")
@@ -900,11 +1021,14 @@ func (dev *EngineDev) Publish(
 	// List of tags to use
 	tag []string,
 
+	// Build the images without pushing them
 	// +optional
 	dryRun bool,
 
+	// The username to log in to the registry with
 	// +optional
 	registryUsername *string,
+	// The password to log in to the registry with
 	// +optional
 	registryPassword *dagger.Secret,
 ) error {

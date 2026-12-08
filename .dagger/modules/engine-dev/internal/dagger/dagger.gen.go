@@ -17,6 +17,7 @@ import (
 
 const CacheSharingModeLocked = core.CacheSharingModeLocked
 
+type CacheVolume = core.CacheVolume
 type Changeset = core.Changeset
 type Container = core.Container
 type ContainerAsServiceOpts = core.ContainerAsServiceOpts
