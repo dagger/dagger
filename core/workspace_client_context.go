@@ -65,6 +65,17 @@ func workspaceClientMetadata(ctx context.Context, query *Query, ws *Workspace) (
 	return clientMetadata, nil
 }
 
+// localSourceLoadClientMetadata returns the metadata of the client whose host
+// a local source's files are read from while it loads: the one that supplied
+// the live workspace it is loaded through, or else the nearest non-module
+// client, which is the one loading it.
+func localSourceLoadClientMetadata(ctx context.Context, query *Query, src *ModuleSource) (*engine.ClientMetadata, error) {
+	if ws := src.Workspace.Self(); ws != nil && !ws.IsValueWorkspace() && ws.ClientID != "" {
+		return workspaceClientMetadata(ctx, query, ws)
+	}
+	return query.NonModuleParentClientMetadata(ctx)
+}
+
 // LocalSourceHostClientMetadata returns the metadata of the client whose host
 // holds src's local files, for a call made by the module src belongs to or
 // by a process under it.

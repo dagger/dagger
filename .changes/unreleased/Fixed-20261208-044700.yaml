@@ -1,0 +1,10 @@
+kind: Fixed
+body: |
+  Calling a function of a module loaded from a local path no longer reads its
+  `dagger.toml` from your machine on every call, which could make such a module
+  several times slower than the same module loaded from git. The git clients it
+  declares are now read when the module is loaded, so an edit to them is picked
+  up by the next session.
+time: 2026-12-08T04:47:00Z
+custom:
+  Author: sipsma

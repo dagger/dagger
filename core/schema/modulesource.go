@@ -787,6 +787,7 @@ func (s *moduleSourceSchema) localModuleSource(
 			return inst, fmt.Errorf("load user defaults: %w", err)
 		}
 	}
+	localSrc.LoadDeclaredGitClients(ctx)
 
 	return dagql.NewResultForCurrentCall(ctx, localSrc)
 }
@@ -1212,12 +1213,14 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		if err != nil {
 			return inst, err
 		}
-		return dagql.NewObjectResultForCurrentCall(ctx, dag, src)
+	} else {
+		src.ConfigFilename = configFilename
+		if err := s.loadConfiguredModuleSource(ctx, src); err != nil {
+			return inst, fmt.Errorf("load workspace module source: %w", err)
+		}
 	}
-	src.ConfigFilename = configFilename
-	if err := s.loadConfiguredModuleSource(ctx, src); err != nil {
-		return inst, fmt.Errorf("load workspace module source: %w", err)
-	}
+	// A source in a Git workspace is a git source, which keeps none.
+	src.LoadDeclaredGitClients(ctx)
 	return dagql.NewObjectResultForCurrentCall(ctx, dag, src)
 }
 

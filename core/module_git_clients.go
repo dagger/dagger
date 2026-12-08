@@ -2,27 +2,34 @@ package core
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	telemetry "github.com/dagger/otel-go"
+
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/slog"
 )
 
-// ModuleDeclaredGitClients reads the git clients that the config governing a
-// module declares for it, from the tree the module was loaded from, the same
+// ModuleDeclaredGitClients returns the git clients that the config governing a
+// module declares for it, in the tree the module was loaded from, the same
 // tree its local clients resolve in. It is empty for a module without one.
 //
-// Every call of the module's functions asks, to key the call. A git or
-// directory module's tree is an immutable result, so the session reads its
-// declarations once per tree; a local module's are read from its host every
-// time, since the file there can change.
+// Every call of the module's functions asks, to key the call, and so does the
+// decision to lend git credentials to one of those clients. A local module's
+// are read from its host once, as its source is loaded, and kept on the source
+// (LoadDeclaredGitClients). A git or directory module's tree is an immutable
+// result, so the session reads its declarations once per tree.
 func ModuleDeclaredGitClients(ctx context.Context, dag *dagql.Server, src *ModuleSource) ([]string, error) {
+	if src.Kind == ModuleSourceKindLocal {
+		return loadedGitClients(src)
+	}
 	read := func() ([]string, error) {
 		reader, err := moduleTreeReader(ctx, dag, src)
 		if err != nil || reader == nil {
@@ -44,6 +51,51 @@ func ModuleDeclaredGitClients(ctx context.Context, dag *dagql.Server, src *Modul
 	return memo.declaredGitClients(declaredGitClientsKey{treeID: id.EngineResultID(), moduleDir: src.SourceRootSubpath}, read)
 }
 
+// LoadDeclaredGitClients reads, from a local source's host, the git clients
+// that the config governing it declares, and keeps the outcome on the source,
+// for ModuleDeclaredGitClients to answer from. Whatever builds a local source
+// calls it. A failed read is kept too, and doesn't fail the load. Other
+// sources, and a local one whose host belongs to another engine, keep nothing.
+func (src *ModuleSource) LoadDeclaredGitClients(ctx context.Context) {
+	if src.Kind != ModuleSourceKindLocal || src.Local == nil || src.Local.Foreign {
+		return
+	}
+	ctx, span := Tracer(ctx).Start(ctx, "loading declared git clients", telemetry.Internal())
+	declared, err := readHostDeclaredGitClients(ctx, src)
+	telemetry.EndWithCause(span, &err)
+	if err != nil {
+		slog.Warn("reading a module's declared git clients failed; its calls will not be cached",
+			"module", src.AsString(), "error", err)
+		src.Local.GitClients = &LocalGitClients{ReadError: err.Error()}
+		return
+	}
+	src.Local.GitClients = &LocalGitClients{Declared: declared}
+}
+
+func readHostDeclaredGitClients(ctx context.Context, src *ModuleSource) ([]string, error) {
+	reader, err := hostFileReader(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.DeclaredGitClients(ctx, src.SourceRootSubpath, reader)
+}
+
+// loadedGitClients answers for a local source from what its load kept. It
+// never reads the host: the key of a call and the lending of credentials to it
+// must see the same list. One from another engine declares none.
+func loadedGitClients(src *ModuleSource) ([]string, error) {
+	switch {
+	case src.Local != nil && src.Local.Foreign:
+		return nil, nil
+	case src.Local == nil || src.Local.GitClients == nil:
+		return nil, fmt.Errorf("declared git clients of module %q were not read when it was loaded", src.ModuleName)
+	case src.Local.GitClients.ReadError != "":
+		return nil, fmt.Errorf("read declared git clients when module %q was loaded: %s", src.ModuleName, src.Local.GitClients.ReadError)
+	default:
+		return src.Local.GitClients.Declared, nil
+	}
+}
+
 // moduleTree is the immutable tree a git or directory module was loaded
 // from.
 func moduleTree(src *ModuleSource) (dagql.ObjectResult[*Directory], bool) {
@@ -57,8 +109,8 @@ func moduleTree(src *ModuleSource) (dagql.ObjectResult[*Directory], bool) {
 	}
 }
 
-// moduleTreeReader is nil for a module whose tree this engine cannot reach,
-// such as a local module whose host belongs to another engine.
+// moduleTreeReader is nil for a module without a tree, such as a local one,
+// or whose tree this engine cannot reach.
 func moduleTreeReader(ctx context.Context, dag *dagql.Server, src *ModuleSource) (workspace.TreeFileReader, error) {
 	if tree, ok := moduleTree(src); ok {
 		// A module loaded through a Git workspace has that workspace's tree.
@@ -78,9 +130,6 @@ func moduleTreeReader(ctx context.Context, dag *dagql.Server, src *ModuleSource)
 			}
 		}
 		return directoryFileReader(ctx, dag, tree), nil
-	}
-	if src.Kind == ModuleSourceKindLocal && src.Local != nil && !src.Local.Foreign {
-		return hostFileReader(ctx, src)
 	}
 	return nil, nil
 }
@@ -147,12 +196,7 @@ func hostFileReader(ctx context.Context, src *ModuleSource) (workspace.TreeFileR
 	if err != nil {
 		return nil, err
 	}
-	hostMetadata, err := LocalSourceHostClientMetadata(ctx, query, src)
-	if errors.Is(err, ErrNoCurrentModule) {
-		// A call's cache key is computed in its caller's client, which, with
-		// no module above it, is itself the host the module was loaded from.
-		hostMetadata, err = query.NonModuleParentClientMetadata(ctx)
-	}
+	hostMetadata, err := localSourceLoadClientMetadata(ctx, query, src)
 	if err != nil {
 		return nil, err
 	}
