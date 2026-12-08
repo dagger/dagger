@@ -252,9 +252,10 @@ type LLMCallOpts struct {
 // It carries content blocks and token usage but is not exposed in the API;
 // the evaluation loop converts it into LLMMessage history entries.
 type LLMResponse struct {
-	Content    []*LLMContentBlock
-	TokenUsage LLMTokenUsage
-	replayKey  string // endpoint that actually answered, including after retries
+	Content     []*LLMContentBlock
+	TokenUsage  LLMTokenUsage
+	replayKey   string // endpoint that actually answered, including after retries
+	sourceModel string // readable name for cross-model attribution
 
 	// DisplaySpans are the OTel spans a provider created to stream this turn's
 	// content live (thinking, text, tool-call arguments), in close order. The
@@ -400,6 +401,9 @@ func (t LLMContentBlockKind) ToLiteral() call.Literal {
 // LLMContentBlock is a single piece of content within an LLMMessage.
 // The Kind field determines which other fields are populated.
 type LLMContentBlock struct {
+	// ReasoningNote marks converted thinking in the outbound view only.
+	ReasoningNote bool `json:"-"`
+
 	Kind LLMContentBlockKind `field:"true" json:"kind" doc:"The kind of content block, which determines the other populated fields."`
 
 	// Text content (Kind=TEXT, THINKING, or TOOL_RESULT)
@@ -916,6 +920,8 @@ type LLMMessage struct {
 	// ReplayKey scopes provider-private assistant content; not part of the
 	// public transcript. The withResponse recipe preserves it across restores.
 	ReplayKey string `json:"replay_key,omitempty"`
+	// SourceModel labels readable reasoning when ReplayKey belongs to another route.
+	SourceModel string `json:"source_model,omitempty"`
 }
 
 func (*LLMMessage) TypeDescription() string {
@@ -1645,19 +1651,20 @@ func (llm *LLM) WithSystemPromptOwner(prompt, owner string) *LLM {
 // WithResponse appends an assistant response to the message history.
 // The content blocks come directly from the LLMResponse.
 func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage) *LLM {
-	return llm.WithResponseReplayKey(blocks, tokenUsage, "")
+	return llm.WithResponseReplayKey(blocks, tokenUsage, "", "")
 }
 
 // WithResponseReplayKey records a resolved route only for real inference.
 // Public withResponse imports and older recipes keep an empty key: the
 // receiver identifies the destination, not necessarily the source of a reply.
-func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key string) *LLM {
+func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key, sourceModel string) *LLM {
 	llm = llm.Clone()
 	llm.Messages = append(llm.Messages, &LLMMessage{
-		Role:       LLMMessageRoleAssistant,
-		ReplayKey:  key,
-		Content:    cloneLLMContent(blocks),
-		TokenUsage: &tokenUsage,
+		Role:        LLMMessageRoleAssistant,
+		ReplayKey:   key,
+		SourceModel: sourceModel,
+		Content:     cloneLLMContent(blocks),
+		TokenUsage:  &tokenUsage,
 	})
 	return llm
 }
@@ -2401,6 +2408,15 @@ func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
 		firstCall := true
 		for _, block := range msg.Content {
 			if block.Kind == LLMContentThinking {
+				if msg.ReplayKey != "" && msg.SourceModel != "" && strings.TrimSpace(block.Text) != "" {
+					// Keep only the provider-exposed text. Surround the note with
+					// paragraph breaks for adapters that concatenate text parts.
+					copy.Content = append(copy.Content, &LLMContentBlock{
+						ReasoningNote: true,
+						Kind:          LLMContentText,
+						Text:          fmt.Sprintf("\n\nEarlier reasoning from %s:\n%s\n[End of earlier reasoning]\n\n", msg.SourceModel, block.Text),
+					})
+				}
 				continue
 			}
 			b := *block
@@ -2416,6 +2432,23 @@ func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
 		}
 	}
 	return projected
+}
+
+// checkReasoningNoteTail guards adapters that cannot continue from a foreign
+// assistant note: neither promote the note to user input nor use it as prefill.
+func checkReasoningNoteTail(history []*LLMMessage, mergesAssistantTurns bool) error {
+	for _, msg := range slices.Backward(history) {
+		if msg == nil || msg.Role == LLMMessageRoleSystem {
+			continue
+		}
+		if slices.ContainsFunc(msg.Content, func(b *LLMContentBlock) bool { return b != nil && b.ReasoningNote }) {
+			return errors.New("queue a user prompt to continue after another model's reasoning")
+		}
+		if !mergesAssistantTurns || msg.Role != LLMMessageRoleAssistant {
+			break
+		}
+	}
+	return nil
 }
 
 func (ep *LLMEndpoint) hasForeignToolTurn(history []*LLMMessage) bool {
@@ -2500,6 +2533,11 @@ func (llm *LLM) sendQueryWithRetry(ctx context.Context, messages []*LLMMessage, 
 			return sendErr
 		}
 		res.replayKey = ep.ReplayKey()
+		if _, recording := client.(*RecordedResponseProvider); !recording {
+			// A recording's model name encodes its transcript, not the model
+			// that originally produced a particular response.
+			res.sourceModel = ep.Model
+		}
 		// Success, stop retrying
 		return nil
 	}, backoff.WithContext(b, ctx))
@@ -2515,6 +2553,9 @@ func responseSelector(res *LLMResponse) (dagql.Selector, error) {
 	sel, err := responseSelectorFromBlocks(res.Content, res.TokenUsage)
 	if err == nil && res.replayKey != "" {
 		sel.Args = append(sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(res.replayKey))})
+		if res.sourceModel != "" {
+			sel.Args = append(sel.Args, dagql.NamedInput{Name: "sourceModel", Value: dagql.Opt(dagql.String(res.sourceModel))})
+		}
 	}
 	return sel, err
 }

@@ -40,8 +40,11 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	sel, err := responseSelector(res)
 	require.NoError(t, err)
 	require.Contains(t, sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(ep.ReplayKey()))})
-	base := llm.WithResponseReplayKey(blocks[:1], LLMTokenUsage{}, res.replayKey).
-		WithResponseReplayKey(blocks, LLMTokenUsage{}, res.replayKey).
+	require.Contains(t, sel.Args, dagql.NamedInput{Name: "sourceModel", Value: dagql.Opt(dagql.String(ep.Model))})
+	// Key-only responses from older recipes can still resume natively, but
+	// can't attribute a readable note on a foreign route.
+	base := llm.WithResponseReplayKey(blocks[:1], LLMTokenUsage{}, res.replayKey, "").
+		WithResponseReplayKey(blocks, LLMTokenUsage{}, res.replayKey, "").
 		WithToolResult("id1", "one", false).WithToolResult("id2", "two", false)
 	for _, other := range []*LLMEndpoint{
 		{Provider: ep.Provider, Model: "another-model"},
@@ -61,7 +64,7 @@ func TestLLMModelSwapReplay(t *testing.T) {
 		require.Equal(t, got[0].Content[2].CallID, got[2].ToolResultCallID())
 		require.Same(t, base.Messages[2], got[1])
 
-		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.ReplayKey()).WithModel(ep.Model, string(ep.Provider))
+		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.ReplayKey(), "").WithModel(ep.Model, string(ep.Provider))
 		back := ep.replayHistory(branch.Messages)
 		require.Equal(t, blocks, back[1].Content)
 		require.Len(t, back[4].Content, 3)
@@ -140,6 +143,92 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	}
 	recording := &LLMEndpoint{Client: newRecordedResponseProvider(nil)}
 	require.Equal(t, base.Messages, recording.replayHistory(base.Messages))
+}
+
+func TestLLMForeignThinkingText(t *testing.T) {
+	a := &LLMEndpoint{Provider: Anthropic, Model: "claude-sonnet"}
+	b := &LLMEndpoint{Provider: Google, Model: "gemini-pro"}
+	llm, err := (&Query{}).NewLLM(t.Context(), a.Model, string(a.Provider))
+	require.NoError(t, err)
+	blocks := []*LLMContentBlock{
+		{Kind: LLMContentText, Text: "before"},
+		{Kind: LLMContentThinking, Text: "line one\nline two", Signature: "private-thought-signature"},
+		{Kind: LLMContentThinking, Signature: "private-redacted-data"},
+		{Kind: LLMContentThinking, Text: "  ", Signature: "private-blank-thought"},
+		{Kind: LLMContentText, Text: "after", Signature: "private-text-signature"},
+		{Kind: LLMContentToolCall, CallID: "id", ToolName: "check", Arguments: JSON(`{}`), Signature: "private-call-signature"},
+	}
+	base := llm.WithResponseReplayKey(blocks, LLMTokenUsage{}, a.ReplayKey(), a.Model).WithToolResult("id", "ok", false)
+	branch := base.WithModel(b.Model, string(b.Provider))
+	history := b.replayHistory(branch.Messages)
+	require.Len(t, history, 2)
+	const note = "\n\nEarlier reasoning from claude-sonnet:\nline one\nline two\n[End of earlier reasoning]\n\n"
+	require.Equal(t, &LLMContentBlock{Kind: LLMContentText, Text: note, ReasoningNote: true}, history[0].Content[1])
+
+	client, requests := mediaRequestClient(t, "google")
+	request := sentMediaRequest(t, client, requests, append(llmTestHistory(), history...))
+	wire := string(request["contents"])
+	require.NotContains(t, wire, "private-")
+	var turns []struct {
+		Role  string
+		Parts []map[string]any
+	}
+	require.NoError(t, json.Unmarshal(request["contents"], &turns))
+	require.Len(t, turns, 3)
+	require.Equal(t, "model", turns[1].Role)
+	require.Len(t, turns[1].Parts, 4)
+	require.Equal(t, []map[string]any{{"text": "before"}, {"text": note}, {"text": "after"}}, turns[1].Parts[:3])
+	require.Contains(t, turns[1].Parts[3], "functionCall")
+	require.Contains(t, turns[2].Parts[0], "functionResponse")
+
+	// Chat concatenates text blocks into one assistant content string.
+	chat, err := convertHistoryToOpenAI(history)
+	require.NoError(t, err)
+	raw, err := json.Marshal(chat[0])
+	require.NoError(t, err)
+	var msg struct{ Role, Content string }
+	require.NoError(t, json.Unmarshal(raw, &msg))
+	require.Equal(t, "assistant", msg.Role)
+	require.Equal(t, "before"+note+"after", msg.Content)
+
+	// Adjacent plain text after the call is unrelated to the note. Keep
+	// both existing items instead of accidentally joining their numbers.
+	respTurn := history[0].Clone()
+	respTurn.Content = append(respTurn.Content, &LLMContentBlock{Kind: LLMContentText, Text: "Result: 1"}, &LLMContentBlock{Kind: LLMContentText, Text: "2 remaining"})
+	_, items, err := convertToCodexResponsesFormat([]*LLMMessage{respTurn, history[1]})
+	require.NoError(t, err)
+	require.Len(t, items, 5)
+	raw, err = json.Marshal(items)
+	require.NoError(t, err)
+	var sentItems []struct{ Role, Content string }
+	require.NoError(t, json.Unmarshal(raw, &sentItems))
+	require.Equal(t, "assistant", sentItems[0].Role)
+	require.Equal(t, "before"+note+"after", sentItems[0].Content)
+	require.Equal(t, "Result: 1", sentItems[2].Content)
+	require.Equal(t, "2 remaining", sentItems[3].Content)
+
+	bThought := []*LLMContentBlock{{Kind: LLMContentThinking, Text: "another observation", Signature: "private-B"}}
+	back := branch.WithResponseReplayKey(bThought, LLMTokenUsage{}, b.ReplayKey(), b.Model).WithModel(a.Model, string(a.Provider))
+	returned := a.replayHistory(back.Messages)
+	require.Equal(t, blocks, returned[0].Content) // native signed replay restored
+	require.Equal(t, []*LLMContentBlock{{Kind: LLMContentText, Text: "\n\nEarlier reasoning from gemini-pro:\nanother observation\n[End of earlier reasoning]\n\n", ReasoningNote: true}}, returned[2].Content)
+	require.Equal(t, blocks, base.Messages[0].Content)
+	require.Equal(t, bThought, back.Messages[2].Content)
+
+	// An explicit step with no queued user input must not promote a terminal
+	// assistant note to user input (or use it as an Anthropic prefill).
+	for _, provider := range []string{"google", "anthropic"} {
+		client, requests := mediaRequestClient(t, provider)
+		_, err := client.SendQuery(t.Context(), returned, nil, &LLMCallOpts{})
+		require.ErrorContains(t, err, "queue a user prompt")
+		require.Empty(t, requests)
+		if provider == "anthropic" {
+			// Anthropic merges the trailing assistant turns into one prefill.
+			_, err := client.SendQuery(t.Context(), append(returned, textMsg(LLMMessageRoleAssistant, "after")), nil, &LLMCallOpts{})
+			require.ErrorContains(t, err, "queue a user prompt")
+			require.Empty(t, requests)
+		}
+	}
 }
 
 type LLMTestQuery struct{}

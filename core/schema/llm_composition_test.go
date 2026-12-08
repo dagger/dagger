@@ -875,6 +875,7 @@ func TestLLMCommittedLeafRestore(t *testing.T) {
 		{Field: "withResponse", Args: []dagql.NamedInput{
 			{Name: "content", Value: content},
 			{Name: "replayKey", Value: dagql.Opt(dagql.String("recorded-route"))},
+			{Name: "sourceModel", Value: dagql.Opt(dagql.String("source-model"))},
 		}},
 		{Field: "withToolResult", Args: []dagql.NamedInput{
 			{Name: "callId", Value: dagql.String("call-1")},
@@ -909,6 +910,7 @@ func TestLLMCommittedLeafRestore(t *testing.T) {
 	restored := loaded.(dagql.ObjectResult[*core.LLM])
 	require.Equal(t, committed.Self().Messages, restored.Self().Messages)
 	require.Equal(t, "recorded-route", restored.Self().Messages[1].ReplayKey)
+	require.Equal(t, "source-model", restored.Self().Messages[1].SourceModel)
 	require.Equal(t, "recorded answer", restored.Self().Messages[1].TextContent())
 	require.Equal(t, "recorded result", restored.Self().Messages[2].ToolResultContent())
 

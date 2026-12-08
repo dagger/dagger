@@ -103,6 +103,9 @@ func (c *AnthropicClient) IsRetryable(err error) bool {
 
 //nolint:gocyclo
 func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (res *LLMResponse, rerr error) {
+	if err := checkReasoningNoteTail(history, true); err != nil {
+		return nil, err
+	}
 	// Stream this turn's content into per-block display spans (thinking, text
 	// response, tool-call arguments) as it arrives.
 	dp := newDisplayPhases(ctx, opts.CallDigest, tools)
