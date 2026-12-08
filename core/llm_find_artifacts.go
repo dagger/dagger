@@ -7,12 +7,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
-	"golang.org/x/sync/errgroup"
 )
 
 // findArtifactsToolName is the builtin that lists the conversation's scope
@@ -33,10 +31,6 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 	if !m.mayHaveArtifacts(srv) {
 		return
 	}
-	addressHelp := "A DAG address or path pattern. For example, dag+git-ref://staff/members/head?member=chief selects a GitRef. A path can be a glob such as go/**."
-	if AfterVersion(ArtifactMatrixVersion).Contains(srv.View) {
-		addressHelp = "A matrix address such as dag://#RosterMember.head. Add row keys to select an item, for example dag://#RosterMember.head&roster-member=chief. You can also use a path pattern such as go/**."
-	}
 	allTools.Add(LLMTool{
 		Name: findArtifactsToolName,
 		Description: "List the artifacts you can name by DAG address -- the values tool arguments accept as addresses (e.g. a GitRef or Directory argument) -- like `dagger list`. " +
@@ -49,7 +43,7 @@ func (m *MCP) loadArtifactTools(srv *dagql.Server, allTools *LLMToolSet) {
 			"properties": map[string]any{
 				"address": map[string]any{
 					"type":        "string",
-					"description": addressHelp,
+					"description": "A matrix address such as dag://#RosterMember.head. Add row keys to select an item, for example dag://#RosterMember.head&roster-member=chief. You can also use a path pattern such as go/**.",
 				},
 				"type": map[string]any{
 					"type":        "string",
@@ -209,12 +203,10 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 	if err != nil {
 		return "", err
 	}
-	matrix := Supports(ctx, ArtifactMatrixVersion)
-	uris := ArtifactURIOpts{Canonical: Supports(ctx, ArtifactTypeColumnsVersion), Matrix: matrix, TypeAssertion: !matrix}
 	if !args.filtered() && args.View == "" {
 		// The overview is the cheap first call: it reads no runtime state,
 		// not even collection keys. Narrowed listings show those.
-		return renderArtifactOverview(artifactOverviewOf(scope, boundArtifactTag, uris)), nil
+		return renderArtifactOverview(artifactOverviewOf(scope, boundArtifactTag)), nil
 	}
 
 	selection := scope
@@ -225,46 +217,24 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 		}
 	}
 	if args.Type != "" {
-		selection = selection.FilterTypeNames([]string{ArtifactTypeName(args.Type)})
+		if args.Type == ArtifactTypeName(args.Type) {
+			selection = selection.FilterTypeNames([]string{args.Type})
+		} else {
+			selection = selection.FilterTypes([]string{args.Type}, false)
+		}
 	}
 	for _, dim := range slices.Sorted(maps.Keys(args.Keys)) {
-		if matrix {
-			selection = selection.FilterMatrixKeys(dim, args.Keys[dim])
-		} else {
-			selection = selection.FilterDimensionKeys(dim, args.Keys[dim])
-		}
+		selection = selection.FilterMatrixKeys(dim, args.Keys[dim])
 	}
 
 	if args.View == findArtifactsViewKeys {
 		return findArtifactKeys(ctx, selection, args.Dimension)
 	}
-	if args.View == findArtifactsViewPaths && !matrix {
-		schemaSelection, err := selection.SchemaSelection()
-		if err != nil {
-			return "", err
-		}
-		rows, err := artifactPathRows(scope, schemaSelection, boundArtifactTag, uris)
-		if err != nil {
-			return "", err
-		}
-		keys, err := enumerateDimensionKeys(ctx, schemaSelection, rowDimensionIDs(rows), artifactCollectionKeys)
-		if err != nil {
-			return "", err
-		}
-		return renderArtifactRows(rows, keys), nil
-	}
-
 	items, err := selection.Items(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !matrix {
-		items, err = PrepareArtifactAddresses(ctx, items, true)
-		if err != nil {
-			return "", err
-		}
-	}
-	rows, err := artifactItemRows(items, boundArtifactTag, uris)
+	rows, err := artifactItemRows(items, boundArtifactTag)
 	if err != nil {
 		return "", err
 	}
@@ -278,151 +248,10 @@ func (m *MCP) findArtifacts(ctx context.Context, srv *dagql.Server, args findArt
 // inline. The keys view lists them all.
 const findArtifactsInlineKeys = 10
 
-// dimensionKeys are a collection's keys as a listing enumerates them, best
-// effort: Err is why they could not be listed.
-type dimensionKeys struct {
-	Keys []string
-	Err  error
-}
-
-// enumerateDimensionKeys lists the keys of each collection dimension in ids
-// across the selection, concurrently, evaluating only collection receivers
-// (never items or leaf values), as the keys view does. A dimension whose
-// receivers depend on a parent collection's key is left out, unless the
-// selection pins that key: its keys differ per parent. Enumeration failures
-// are recorded per dimension rather than returned; only ctx's error is.
-func enumerateDimensionKeys(ctx context.Context, selection *Artifacts, ids []string, collectionKeys artifactCollectionKeyFunc) (map[string]*dimensionKeys, error) {
-	results := make([]*dimensionKeys, len(ids))
-	var wg sync.WaitGroup
-	for i, id := range ids {
-		targets := dimensionKeyTargets(selection, id)
-		if len(targets) == 0 {
-			continue
-		}
-		wg.Go(func() {
-			keys, err := expandDimensionKeyTargets(ctx, targets, selection.Selector.Dimensions, collectionKeys)
-			results[i] = &dimensionKeys{Keys: keys, Err: err}
-		})
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	keys := map[string]*dimensionKeys{}
-	for i, result := range results {
-		if result != nil {
-			keys[ids[i]] = result
-		}
-	}
-	return keys, nil
-}
-
-// dimensionKeyTarget is a node carrying a collection dimension, with the
-// artifact whose workspace its receivers evaluate in.
-type dimensionKeyTarget struct {
-	node     *ModTreeNode
-	template *Artifact
-}
-
-// dimensionKeyTargets finds the distinct nodes of dimension id in the
-// selection. It returns none when any of them sits below a collection whose
-// key is neither fixed nor pinned to one key by the selection.
-func dimensionKeyTargets(selection *Artifacts, id string) []dimensionKeyTarget {
-	pinned := func(dim string) bool {
-		return slices.ContainsFunc(selection.Selector.Dimensions, func(f ArtifactDimensionFilter) bool {
-			return f.Dimension == dim && len(f.Keys) == 1
-		})
-	}
-	var targets []dimensionKeyTarget
-	seen := map[string]bool{}
-	for _, entry := range selection.Entries {
-		node := entry.Node
-		for node != nil && (node.CollectionDimension == nil || node.CollectionDimension.Identifier != id) {
-			node = node.Parent
-		}
-		if node == nil {
-			continue
-		}
-		var chain []string
-		for parent := node; parent != nil; parent = parent.Parent {
-			if dim := parent.CollectionDimension; parent != node && dim != nil && dim.Identifier != id && parent.CollectionKey == nil && !pinned(dim.Identifier) {
-				return nil
-			}
-			link := parent.Name
-			if parent.CollectionKey != nil {
-				link += "?" + *parent.CollectionKey
-			}
-			chain = append(chain, link)
-		}
-		// Entries share receivers: clones of the same tree, in the same
-		// workspace or bound value.
-		scope, err := entry.scope()
-		if err == nil {
-			key := scope + ":" + strings.Join(chain, "\x00")
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-		}
-		targets = append(targets, dimensionKeyTarget{node: node, template: entry})
-	}
-	return targets
-}
-
-// expandDimensionKeyTargets enumerates the keys of the targets' collections,
-// sorted and without duplicates. Their pinned parents are expanded with the
-// filters; nothing below the targets is.
-func expandDimensionKeyTargets(ctx context.Context, targets []dimensionKeyTarget, filters []ArtifactDimensionFilter, collectionKeys artifactCollectionKeyFunc) ([]string, error) {
-	found := make([][]*ModTreeNode, len(targets))
-	group, ctx := errgroup.WithContext(ctx)
-	for i, target := range targets {
-		group.Go(func() error {
-			nodes, err := expandArtifactNode(ctx, target.node, target.template, filters, collectionKeys)
-			found[i] = nodes
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	keys := []string{}
-	for _, nodes := range found {
-		for _, node := range nodes {
-			if node != nil && node.CollectionKey != nil {
-				keys = append(keys, node.coordinateKey(*node.CollectionKey))
-			}
-		}
-	}
-	slices.Sort(keys)
-	return slices.Compact(keys), nil
-}
-
-// rowDimensionIDs lists the dimensions the rows' placeholders stand for.
-func rowDimensionIDs(rows []artifactRow) []string {
-	var ids []string
-	for _, row := range rows {
-		for _, need := range row.Needs {
-			if !slices.Contains(ids, need.Identifier) {
-				ids = append(ids, need.Identifier)
-			}
-		}
-	}
-	return ids
-}
-
 // renderInlineKeys prints a collection's keys for a listing: all of them up
 // to findArtifactsInlineKeys, else the first ones and where to find the rest.
-// It is empty when the keys were not enumerated.
-func renderInlineKeys(keys *dimensionKeys, lookup string) string {
-	switch {
-	case keys == nil:
-		return ""
-	case keys.Err != nil:
-		return fmt.Sprintf("keys unavailable (%s); retry with %s(dimension: %q)", shortError(keys.Err), findArtifactsToolName, lookup)
-	case len(keys.Keys) == 0:
-		return "keys: none"
-	}
-	shown := keys.Keys[:min(len(keys.Keys), findArtifactsInlineKeys)]
+func renderInlineKeys(keys []string, lookup string) string {
+	shown := keys[:min(len(keys), findArtifactsInlineKeys)]
 	quoted := make([]string, 0, len(shown))
 	for _, key := range shown {
 		if key == "" || key != strings.TrimSpace(key) || strings.ContainsAny(key, ",\"\n") {
@@ -431,19 +260,10 @@ func renderInlineKeys(keys *dimensionKeys, lookup string) string {
 		quoted = append(quoted, key)
 	}
 	out := "keys: " + strings.Join(quoted, ", ")
-	if more := len(keys.Keys) - len(shown); more > 0 {
+	if more := len(keys) - len(shown); more > 0 {
 		out += fmt.Sprintf(" … %d more: %s(dimension: %q)", more, findArtifactsToolName, lookup)
 	}
 	return out
-}
-
-// shortError is an error's first line, cut to a length a listing can carry.
-func shortError(err error) string {
-	msg, _, _ := strings.Cut(strings.TrimSpace(err.Error()), "\n")
-	if len(msg) > 160 {
-		msg = strings.ToValidUTF8(msg[:160], "") + "…"
-	}
-	return msg
 }
 
 // findArtifactKeys lists the keys of one dimension in the selection. Only
@@ -510,7 +330,6 @@ type artifactRow struct {
 
 // artifactRowDimension is a dimension a schema path needs a key for.
 type artifactRowDimension struct {
-	Identifier string
 	// Name selects the dimension in the row's address and in the keys view.
 	Name           string
 	KeyName        string
@@ -533,7 +352,7 @@ func renderMatrixTemplates(rows []artifactRow, dimensions artifact.Dimensions) (
 	for _, dim := range dimensions {
 		byName[dimensions.DisplayName(dim)] = dim
 	}
-	keys := map[string]*dimensionKeys{}
+	keys := map[string][]string{}
 	for i := range rows {
 		row := &rows[i]
 		addr, err := dagaddress.Parse(row.Address)
@@ -547,94 +366,29 @@ func renderMatrixTemplates(rows []artifactRow, dimensions artifact.Dimensions) (
 			if !pair.HasKey {
 				continue
 			}
-			need := artifactRowDimension{Identifier: pair.Dimension, Name: pair.Dimension}
+			need := artifactRowDimension{Name: pair.Dimension}
 			if dim := byName[pair.Dimension]; dim != nil {
 				need.KeyName, need.KeyDescription = dim.KeyName, dim.KeyDescription
 			}
 			row.Needs = append(row.Needs, need)
 			addr.Query[j].Key = need.placeholderKey()
-			if keys[pair.Dimension] == nil {
-				keys[pair.Dimension] = &dimensionKeys{}
-			}
-			keys[pair.Dimension].Keys = append(keys[pair.Dimension].Keys, pair.Key)
+			keys[pair.Dimension] = append(keys[pair.Dimension], pair.Key)
 		}
 		row.Address = addr.String()
 	}
-	for _, dim := range keys {
-		slices.Sort(dim.Keys)
-		dim.Keys = slices.Compact(dim.Keys)
+	for dim, values := range keys {
+		slices.Sort(values)
+		keys[dim] = slices.Compact(values)
 	}
 	slices.SortStableFunc(rows, func(a, b artifactRow) int { return strings.Compare(a.Address, b.Address) })
 	rows = slices.CompactFunc(rows, func(a, b artifactRow) bool { return a.Address == b.Address })
 	return renderArtifactRows(rows, keys), nil
 }
 
-// artifactPathRows formats one address per distinct set of required keys.
-func artifactPathRows(scope, selection *Artifacts, tag func(*Artifact) string, opts ArtifactURIOpts) ([]artifactRow, error) {
-	names := scope.AllDimensions
-	var rows []artifactRow
-	seen := map[string]bool{}
-	for _, entry := range selection.Entries {
-		uri, err := entry.URI(opts)
-		if err != nil {
-			return nil, err
-		}
-		row := artifactRow{Address: uri, Description: entry.Description(), Tag: tag(entry)}
-		if entry.LoadFailure != nil {
-			row.LoadError = entry.LoadFailure.Message
-		}
-		var query []string
-		for _, def := range entry.DimensionDefinitions() {
-			if def.Kind != "COLLECTION" {
-				continue
-			}
-			need := artifactRowDimension{
-				Identifier:     def.Identifier,
-				Name:           names.DisplayName(def),
-				KeyName:        def.KeyName,
-				KeyDescription: def.KeyDescription,
-			}
-			row.Needs = append(row.Needs, need)
-			query = append(query, need.placeholder())
-		}
-		if len(query) > 0 {
-			// The placeholders stand for the keys the entry's short type key
-			// was chosen with, so the row prints it, as items rows do.
-			var needs []string
-			for _, need := range row.Needs {
-				needs = append(needs, need.Identifier)
-			}
-			if addr, err := dagaddress.Parse(row.Address); err == nil && addr.Matrix == "" && entry.TypeKeyName != "" && slices.Equal(needs, entry.projectedDimensions()) {
-				full := strings.Join(entry.Path, "/")
-				for i, pair := range addr.Query {
-					if pair.HasKey && pair.Key == full {
-						addr.Query[i].Key = entry.TypeKeyName
-					}
-				}
-				row.Address = addr.String()
-			}
-			sep := "?"
-			if strings.ContainsAny(row.Address, "?#") {
-				sep = "&"
-			}
-			row.Address += sep + strings.Join(query, "&")
-		}
-		if !seen[row.Address] {
-			seen[row.Address] = true
-			rows = append(rows, row)
-		}
-	}
-	slices.SortFunc(rows, func(a, b artifactRow) int { return strings.Compare(a.Address, b.Address) })
-	return rows, nil
-}
-
-// artifactItemRows renders expanded artifacts by their complete addresses,
-// as Artifact.uri(typeAssertion: true) prints them.
-func artifactItemRows(items []*Artifact, tag func(*Artifact) string, opts ArtifactURIOpts) ([]artifactRow, error) {
-	opts.DimensionKeys = true
+func artifactItemRows(items []*Artifact, tag func(*Artifact) string) ([]artifactRow, error) {
 	rows := make([]artifactRow, 0, len(items))
 	for _, entry := range items {
-		uri, err := entry.URI(opts)
+		uri, err := entry.URI(false)
 		if err != nil {
 			return nil, err
 		}
@@ -649,7 +403,7 @@ func artifactItemRows(items []*Artifact, tag func(*Artifact) string, opts Artifa
 
 // renderArtifactRows prints one row per artifact, then the dimensions the
 // rows' placeholders stand for, with their keys when enumerated.
-func renderArtifactRows(rows []artifactRow, keys map[string]*dimensionKeys) string {
+func renderArtifactRows(rows []artifactRow, keys map[string][]string) string {
 	if len(rows) == 0 {
 		return "No artifacts match. Call " + findArtifactsToolName + " with no arguments for an overview of the scope."
 	}
@@ -673,11 +427,7 @@ func renderArtifactRows(rows []artifactRow, keys map[string]*dimensionKeys) stri
 			if description := firstParagraph(need.KeyDescription); description != "" {
 				about = append(about, strings.TrimRight(description, "."))
 			}
-			if inline := renderInlineKeys(keys[need.Identifier], need.Name); inline != "" {
-				about = append(about, inline)
-			} else {
-				about = append(about, fmt.Sprintf("list its keys with %s(dimension: %q)", findArtifactsToolName, need.Name))
-			}
+			about = append(about, renderInlineKeys(keys[need.Name], need.Name))
 			out.WriteString(" — ")
 			out.WriteString(strings.Join(about, "; "))
 			out.WriteString("\n")
@@ -754,7 +504,7 @@ type artifactOverviewCollection struct {
 // artifactOverviewOf counts the scope's schema paths per type, with the
 // modules (in CLI case, as addresses spell them) that have them. It reads no
 // runtime values.
-func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string, opts ArtifactURIOpts) artifactOverview {
+func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string) artifactOverview {
 	var overview artifactOverview
 	counts := map[string]int{}
 	modules := map[string][]string{}
@@ -762,7 +512,7 @@ func artifactOverviewOf(scope *Artifacts, tag func(*Artifact) string, opts Artif
 		module := ArtifactTypeName(entry.ModuleName)
 		if entry.LoadFailure != nil {
 			row := artifactRow{Description: entry.Description(), LoadError: entry.LoadFailure.Message, Tag: tag(entry)}
-			row.Address, _ = entry.URI(opts)
+			row.Address, _ = entry.URI(false)
 			overview.LoadErrors = append(overview.LoadErrors, row)
 			continue
 		}

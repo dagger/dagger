@@ -54,7 +54,7 @@ func TestArtifactAbsentDimension(t *testing.T) {
 func TestArtifactAbsentDimensionDoesNotEnumerate(t *testing.T) {
 	for _, nested := range []bool{false, true} {
 		all, _ := parallelCollectionFixture(nested)
-		selected, err := all.WithoutDimensions([]string{"app/modules/tests"}).expand(t.Context(), func(context.Context, *Artifact) ([]collectionKey, error) {
+		selected, err := all.WithoutDimensions([]string{"Tests"}).expand(t.Context(), func(context.Context, *Artifact) ([]collectionKey, error) {
 			t.Fatal("excluded collection receiver was evaluated")
 			return nil, nil
 		})

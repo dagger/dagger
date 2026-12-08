@@ -23,7 +23,7 @@ func collectionArtifactFixture(t *testing.T) *Artifacts {
 	require.NoError(t, err)
 	artifacts := &Artifacts{}
 	for _, field := range []string{"items", "other"} {
-		dim := &ArtifactDimension{Identifier: "app/" + field, Name: "item", QualifiedName: "app-" + field}
+		dim := &ArtifactDimension{Identifier: "app/" + field, CollectionType: "app/" + field, ItemType: "Item", Name: "item", QualifiedName: "app-" + field}
 		collection := &ModTreeNode{Name: field, Module: dagql.ObjectResult[*Module]{Result: module}, Type: dagql.ObjectResult[*TypeDef]{Result: typ}}
 		artifacts.Entries = append(artifacts.Entries, &Artifact{Path: []string{field}, Node: collection, TypeName: "Items"})
 		for _, key := range []string{"b", "a"} {
@@ -41,8 +41,8 @@ func collectionArtifactFixture(t *testing.T) *Artifacts {
 // receivers produced by a single template's outer collection.
 func parallelCollectionFixture(nested bool) (*Artifacts, artifactCollectionKeyFunc) {
 	all := &Artifacts{}
-	outer := &ArtifactDimension{Identifier: "app/modules", Name: "module"}
-	inner := &ArtifactDimension{Identifier: "app/modules/tests", Name: "test"}
+	outer := &ArtifactDimension{Identifier: "Modules", CollectionType: "Modules", ItemType: "Module", Name: "module"}
+	inner := &ArtifactDimension{Identifier: "Tests", CollectionType: "Tests", ItemType: "Test", Name: "test"}
 	if nested {
 		root := &ModTreeNode{Name: "modules"}
 		module := &ModTreeNode{Name: "get", Parent: root, CollectionDimension: outer}
@@ -52,7 +52,7 @@ func parallelCollectionFixture(nested bool) (*Artifacts, artifactCollectionKeyFu
 	} else {
 		for _, name := range []string{"b", "a"} {
 			root := &ModTreeNode{Name: name}
-			item := &ModTreeNode{Name: "get", Parent: root, CollectionDimension: inner}
+			item := &ModTreeNode{Name: "get", Parent: root, CollectionDimension: inner, CollectionRoute: []string{name}}
 			all.Entries = append(all.Entries, &Artifact{Path: []string{name, "check"}, Node: &ModTreeNode{Name: "check", Parent: item}})
 		}
 	}
@@ -112,18 +112,18 @@ func TestArtifactCollectionParallelExpansion(t *testing.T) {
 			require.EqualValues(t, 2, arrived.Load())
 			var uris []string
 			for _, item := range expanded.Entries {
-				uri, err := item.URI(ArtifactURIOpts{DimensionKeys: true})
+				uri, err := item.URI(false)
 				require.NoError(t, err)
 				uris = append(uris, uri)
 			}
 			if nested {
 				require.Equal(t, []string{
-					"dag://modules/tests/check?module=b&test=z", "dag://modules/tests/check?module=b&test=x",
-					"dag://modules/tests/check?module=a&test=z", "dag://modules/tests/check?module=a&test=x",
+					"dag://#Test.check&module=b&test=z", "dag://#Test.check&module=b&test=x",
+					"dag://#Test.check&module=a&test=z", "dag://#Test.check&module=a&test=x",
 				}, uris)
 			} else {
 				require.Equal(t, []string{
-					"dag://b/check?test=z", "dag://b/check?test=x", "dag://a/check?test=z", "dag://a/check?test=x",
+					"dag://#Test.check&test=b.z", "dag://#Test.check&test=b.x", "dag://#Test.check&test=a.z", "dag://#Test.check&test=a.x",
 				}, uris)
 			}
 			for _, template := range all.Entries {
@@ -203,7 +203,7 @@ func TestArtifactCollectionExpansionPrunesParents(t *testing.T) {
 		require.EqualValues(t, 1-i, calls.Load())
 		require.Len(t, expanded.Entries, int(calls.Load()))
 		if calls.Load() != 0 {
-			require.Equal(t, []*ArtifactDimensionKey{{Dimension: "app/modules", Key: "a"}, {Dimension: "app/modules/tests", Key: "x"}}, expanded.Entries[0].DimensionKeys)
+			require.Equal(t, []*ArtifactDimensionKey{{Dimension: "Modules", Key: "a"}, {Dimension: "Tests", Key: "x"}}, expanded.Entries[0].DimensionKeys)
 		}
 	}
 }
@@ -224,9 +224,9 @@ func TestArtifactCollectionDimensionBinding(t *testing.T) {
 		require.Len(t, expanded.Entries, 1)
 		require.NotNil(t, expanded.Entries[0].View, "a key filter gives its entries the view that keeps those keys")
 		require.Equal(t, []*ArtifactDimensionKey{{Dimension: "app/items", Key: "a"}, {Dimension: "type:Item", Key: "items"}}, expanded.Entries[0].DimensionKeys)
-		uri, err := expanded.Entries[0].URI(ArtifactURIOpts{DimensionKeys: true})
+		uri, err := expanded.Entries[0].URI(false)
 		require.NoError(t, err)
-		require.Equal(t, "dag://?artifact-item=items&app-items-item=a", uri)
+		require.Equal(t, "dag://#Item&app-items=a", uri)
 		for _, printed := range []string{uri, mustSelectionURI(t, expanded)} {
 			addr, err := dagaddress.Parse(printed)
 			require.NoError(t, err)

@@ -480,3 +480,45 @@ func artifactPreviewLink(entry artifactPreviewEntry, coordinates []flattening.Co
 func artifactPreviewModuleSelector(module string) dagaddress.Pair {
 	return dagaddress.Pair{Dimension: artifact.ModuleDimension, Key: module, HasKey: module != "", Absent: module == ""}
 }
+
+func groupListedArtifacts(items []listedArtifact) []listedArtifact {
+	groups := map[string][]listedArtifact{}
+	var rows []listedArtifact
+	for _, item := range items {
+		if item.GroupURI == "" {
+			rows = append(rows, item)
+			continue
+		}
+		groups[item.GroupURI] = append(groups[item.GroupURI], item)
+	}
+	for uri, group := range groups {
+		// Legacy group links encode only the type path. It can name both
+		// a collection field and a field on its items.
+		address, err := dagaddress.Parse(uri)
+		if err != nil || address.Path == "" {
+			rows = append(rows, group...)
+			continue
+		}
+		row := group[0]
+		if len(group) > 1 {
+			row.URI = uri
+			row.Presence = nil
+			row.DimensionKeys = nil
+			row.Coordinates = nil
+			for _, key := range group[0].DimensionKeys {
+				if artifact.IsStaticDimension(key.Dimension) {
+					row.DimensionKeys = append(row.DimensionKeys, key)
+				} else {
+					row.Presence = append(row.Presence, key.Dimension)
+				}
+			}
+			for _, key := range group[0].Coordinates {
+				if artifact.IsStaticDimension(key.Dimension) {
+					row.Coordinates = append(row.Coordinates, key)
+				}
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}

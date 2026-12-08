@@ -712,9 +712,7 @@ var persistedArtifactsVisitor = persistedStructVisitor("", func(p *persistedArti
 			if err := w.at(group.field).index(i).child("ContextWorkspace", &group.artifacts[i].ContextWorkspace); err != nil {
 				return err
 			}
-			if err := w.at(group.field).index(i).child("DimensionDisplaySource", &group.artifacts[i].DimensionDisplaySource); err != nil {
-				return err
-			}
+
 			if err := visitPersistedArtifactViewRefs(w.at(group.field).index(i).at("View"), group.artifacts[i].View); err != nil {
 				return err
 			}

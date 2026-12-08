@@ -1248,12 +1248,6 @@ func (r *Artifact) TypeName(ctx context.Context) (string, error) {
 type ArtifactURIOpts struct {
 	// Include the workspace Git address and commit.
 	Absolute bool
-	// Include the row keys. Set false to select the whole matrix.
-	//
-	// Default: true
-	DimensionKeys bool
-	// Include the artifact type in the scheme.
-	TypeAssertion bool
 }
 
 // The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
@@ -1266,14 +1260,6 @@ func (r *Artifact) URI(ctx context.Context, opts ...ArtifactURIOpts) (string, er
 		// `absolute` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Absolute) {
 			q = q.Arg("absolute", opts[i].Absolute)
-		}
-		// `dimensionKeys` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DimensionKeys) {
-			q = q.Arg("dimensionKeys", opts[i].DimensionKeys)
-		}
-		// `typeAssertion` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TypeAssertion) {
-			q = q.Arg("typeAssertion", opts[i].TypeAssertion)
 		}
 	}
 
@@ -1424,7 +1410,7 @@ func (r *ArtifactDimension) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
-// Collection schema type name, module, name, or a legacy selector identifier.
+// The identifier of this matrix dimension.
 func (r *ArtifactDimension) Identifier(ctx context.Context) (string, error) {
 	if r.identifier != nil {
 		return *r.identifier, nil
@@ -1977,40 +1963,6 @@ func (r *Artifacts) DimensionDefinitions(ctx context.Context) ([]ArtifactDimensi
 		return out
 	}
 	var response []dimensionDefinitions
-
-	q = q.Bind(&response)
-
-	err := q.Execute(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return convert(response), nil
-}
-
-// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-func (r *Artifacts) DimensionItems(ctx context.Context, dimension string) ([]Artifact, error) {
-	q := r.query.Select("dimensionItems")
-	q = q.Arg("dimension", dimension)
-
-	q = q.Select("id")
-
-	type dimensionItems struct {
-		Id ID
-	}
-
-	convert := func(fields []dimensionItems) []Artifact {
-		out := []Artifact{}
-
-		for i := range fields {
-			val := Artifact{id: &fields[i].Id}
-			val.query = selectNode(q.Root(), fields[i].Id, "Artifact")
-			out = append(out, val)
-		}
-
-		return out
-	}
-	var response []dimensionItems
 
 	q = q.Bind(&response)
 

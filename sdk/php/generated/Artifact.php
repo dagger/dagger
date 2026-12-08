@@ -75,17 +75,11 @@ class Artifact extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
      */
-    public function uri(?bool $absolute = false, ?bool $dimensionKeys = true, ?bool $typeAssertion = false): string
+    public function uri(?bool $absolute = false): string
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('uri');
         if (null !== $absolute) {
         $leafQueryBuilder->setArgument('absolute', $absolute);
-        }
-        if (null !== $dimensionKeys) {
-        $leafQueryBuilder->setArgument('dimensionKeys', $dimensionKeys);
-        }
-        if (null !== $typeAssertion) {
-        $leafQueryBuilder->setArgument('typeAssertion', $typeAssertion);
         }
         return (string)$this->queryLeaf($leafQueryBuilder, 'uri');
     }

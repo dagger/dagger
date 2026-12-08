@@ -348,9 +348,9 @@ func (CollectionsSuite) TestCLI(ctx context.Context, t *testctx.T) {
 	requireErrOut(t, err, "unknown flag: --item")
 }
 
-// prunedLinksModule has static artifacts, a collection's items as
+// matrixLinksModule has static artifacts, a collection's items as
 // artifacts, and nested collections whose keys repeat across parents.
-const prunedLinksModule = `type Selectors {
+const matrixLinksModule = `type Selectors {
   pub projects: Projects! { Projects(paths: ["./api", "./web"]) }
   pub qualityTools: QualityTools! { QualityTools() }
   pub otherContainer: Container! { raise "metadata evaluated a leaf" }
@@ -380,10 +380,6 @@ type Suite {
 }
 `
 
-func prunedLinksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
-	return selectorsWorkspace(t, c, prunedLinksModule)
-}
-
 func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Container {
 	return workspaceBase(t, c).
 		WithNewFile("dagger.toml", "[modules.selectors]\nsource = \"./selectors\"\nmain = true\n").
@@ -391,19 +387,19 @@ func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Con
 		WithNewFile("selectors/main.dang", source)
 }
 
-func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
+func (CollectionsSuite) TestMatrixRowLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := prunedLinksWorkspace(t, c)
+	base := selectorsWorkspace(t, c, matrixLinksModule)
 	const link = "dag://#SelectorsSuite.run&selectors-project=./api&selectors-suite=unit.test.ts"
 	out, err := base.With(daggerExec("check", "--list", "--all", "--format=link", "--selectors-project=./api", "--selectors-suite=unit.test.ts")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, link+"\n", out)
 
 	out, err = base.With(daggerQueryAt("core", `{
-  currentWorkspace { artifacts { filterUri(uri: %q) { one { path uri(typeAssertion: true) } } } }
+  currentWorkspace { artifacts { filterUri(uri: %q) { one { path uri } } } }
 }`, link)).Stdout(ctx)
 	require.NoError(t, err)
-	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["projects","suites","run"],"uri":%q}}}}}`, strings.Replace(link, "dag://", "dag+check://", 1)), out)
+	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["projects","suites","run"],"uri":%q}}}}}`, link), out)
 
 	out, err = base.With(daggerExec("check", "--list", "--all", "--format=link", "dag+check://?selectors-suite=unit.test.ts")).Stdout(ctx)
 	require.NoError(t, err)
@@ -414,18 +410,9 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	require.Equal(t, unique+"\n", out)
 
-	t.Run("v2 retains pruned links", func(ctx context.Context, t *testctx.T) {
-		legacy := connect(ctx, t, dagger.WithVersionOverride("v1.0.0-beta.31"))
-		const link = "dag+check://?selectors-suite=api.test.ts"
-		uri, err := prunedLinksWorkspace(t, legacy).Directory("/work").AsWorkspace().
-			Artifacts().FilterURI(link).One().URI(ctx, core.ArtifactURIOpts{TypeAssertion: true})
-		require.NoError(t, err)
-		require.Equal(t, link, uri)
-	})
-
 	out, err = base.With(daggerQueryAt("core", `{
   currentWorkspace { artifacts { filterUri(uri: %q) { one {
-    path dimensionKeys { dimension key } uri(typeAssertion: true)
+    path dimensionKeys { dimension key } uri
   } } } }
 }`, unique)).Stdout(ctx)
 	require.NoError(t, err)
@@ -433,7 +420,7 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
   "path":["projects","suites","run"],
   "dimensionKeys":[{"dimension":"SelectorsProjects","key":"./api"},{"dimension":"SelectorsSuites","key":"api.test.ts"}],
   "uri":%q
-}}}}}`, strings.Replace(unique, "dag://", "dag+check://", 1)), out)
+}}}}}`, unique), out)
 
 	out, err = base.With(daggerQueryAt("core", `{
   currentWorkspace {
@@ -468,14 +455,11 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
 }}`, out)
 }
 
-// An artifact addressed on its own gets the link a listing of the whole
-// workspace gives it, untyped and typed: addressing it expands only the
-// collections its link depends on.
 func (CollectionsSuite) TestLinksMatchWorkspaceListing(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	// The Projects collection also has suites of its own, so projects/suites/run
 	// is two artifacts that differ only in their collections.
-	source := strings.Replace(prunedLinksModule, `  get(path: String!): Project! @get { Project(path: path) }
+	source := strings.Replace(matrixLinksModule, `  get(path: String!): Project! @get { Project(path: path) }
 }`, `  get(path: String!): Project! @get { Project(path: path) }
   pub suites: SharedSuites! { SharedSuites(names: ["unit.test.ts", "lint"]) }
 }
@@ -487,18 +471,18 @@ type SharedSuite {
   pub name: String!
   pub run: Void @check { null }
 }`, 1)
-	require.NotEqual(t, prunedLinksModule, source)
+	require.NotEqual(t, matrixLinksModule, source)
 	base := selectorsWorkspace(t, c, source)
 	out, err := base.With(daggerQueryAt("core", `{
-  currentWorkspace { artifacts { items { path untyped: uri typed: uri(typeAssertion: true) } } }
+  currentWorkspace { artifacts { items { path uri } } }
 }`)).Stdout(ctx)
 	require.NoError(t, err)
 	var listing struct {
 		CurrentWorkspace struct {
 			Artifacts struct {
 				Items []struct {
-					Path           []string
-					Untyped, Typed string
+					Path []string
+					URI  string
 				}
 			}
 		}
@@ -509,8 +493,7 @@ type SharedSuite {
 	var query strings.Builder
 	query.WriteString("{ currentWorkspace { artifacts {\n")
 	for i, item := range items {
-		fmt.Fprintf(&query, "  untyped%d: filterUri(uri: %q) { one { uri } }\n", i, item.Untyped)
-		fmt.Fprintf(&query, "  typed%d: filterUri(uri: %q) { one { uri(typeAssertion: true) } }\n", i, item.Typed)
+		fmt.Fprintf(&query, "  row%d: filterUri(uri: %q) { one { uri } }\n", i, item.URI)
 	}
 	query.WriteString("} } }")
 	out, err = base.With(daggerQueryAt("core", "%s", query.String())).Stdout(ctx)
@@ -522,8 +505,7 @@ type SharedSuite {
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &addressed))
 	for i, item := range items {
-		require.Equal(t, item.Untyped, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("untyped%d", i)].One.URI, "untyped link of %v", item.Path)
-		require.Equal(t, item.Typed, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("typed%d", i)].One.URI, "typed link of %v", item.Path)
+		require.Equal(t, item.URI, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("row%d", i)].One.URI, "link of %v", item.Path)
 	}
 }
 
@@ -544,10 +526,10 @@ func (CollectionsSuite) TestListFormats(ctx context.Context, t *testctx.T) {
 		require.Equal(t, []string{"items.a", "x"}, strings.Fields(lines[3]))
 		require.Equal(t, []string{"items.b", "x"}, strings.Fields(lines[4]))
 	})
-	t.Run("parent listing honors child filters", func(ctx context.Context, t *testctx.T) {
-		out, err := base.With(daggerExec("list", "collections-items", "-a", "items?collections-item=items.a&collections-item=items.b&collections-part=x", "-f=link")).Stdout(ctx)
+	t.Run("child rows do not select their parents", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("list", "collections-items", "-a", "dag://#CollectionsPart&collections-item=items.a&collections-part=x", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag://#CollectionsItem&collections-item=items.a\ndag://#CollectionsItem&collections-item=items.b\n", out)
+		require.Empty(t, out)
 	})
 	t.Run("type table does not evaluate leaf values", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "containers", "-a", "items/broken?collections-item=items.a&collections-item=items.b")).Stdout(ctx)
@@ -895,65 +877,6 @@ check.skip = ["deferred/**"]
 	})
 }
 
-func (CollectionsSuite) TestArtifactsLegacyView(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t, dagger.WithVersionOverride("v1.0.0-beta.28"))
-	ws, err := goGitBase(t, c).
-		WithDirectory("/work", collectionSource(c)).
-		WithWorkdir("/work").
-		Directory("/work").AsWorkspace().ID(ctx)
-	require.NoError(t, err)
-	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts {
-    dimensionDefinitions { identifier name }
-    collection: filterUri(uri: "items") { items { uri dimensionKeys { dimension key } } }
-    selected: filterUri(uri: "items?collections-items-item=a") { items { uri dimensionKeys { dimension key } } }
-    files: filterUri(uri: "items/file?collections-items-item=a") { items { uri value { ... on File { contents } } } }
-    evaluated: filterUri(uri: "items/file?collections-items-item=a") { items { uri value { ... on File { contents } } } }
-    excluded: filterUri(uri: "items/file?collections-items-item=a&collections-items-item=b") { withoutUri(uri: "items/file?collections-items-item=a") { items { uri } } }
-    lazy: filterUri(uri: "items/broken?collections-items-item=b") { items { uri } }
-    nested: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part=x") { items { uri dimensionKeys { dimension key } } }
-    emptyKey: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part=") { items { uri } }
-    childKeys: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part") { dimensionKeys(dimension: "collections-items-part") }
-    first: filterDimensionKeys(dimension: "collections-items-item", keys: ["c"]) {
-      filterPath(path: ["items", "file"]) { uri items { uri } }
-    }
-    second: filterPath(path: ["items", "file"]) {
-      filterDimensionKeys(dimension: "collections-items-item", keys: ["c"]) { uri items { uri } }
-    }
-  } } }
-}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"node":{"artifacts":{
-  "dimensionDefinitions":[
-    {"identifier":"/collections/empty","name":"collections-item"},
-    {"identifier":"/collections/empty/parts","name":"collections-part"},
-    {"identifier":"/collections/items","name":"collections-item"},
-    {"identifier":"/collections/items/parts","name":"collections-part"},
-    {"identifier":"/collections/other","name":"collections-item"},
-    {"identifier":"/collections/other/parts","name":"collections-part"},
-    {"identifier":"module","name":"module"},
-    {"identifier":"type:Check","name":"check"},
-    {"identifier":"type:CollectionsItem","name":"collections-item"},
-    {"identifier":"type:CollectionsItems","name":"collections-items"},
-    {"identifier":"type:CollectionsPart","name":"collections-part"},
-    {"identifier":"type:CollectionsParts","name":"collections-parts"},
-    {"identifier":"type:Container","name":"container"},
-    {"identifier":"type:File","name":"file"}
-  ],
-  "collection":{"items":[{"uri":"dag://?artifact-collections-items=items","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"type:CollectionsItems","key":"items"}]}]},
-  "selected":{"items":[{"uri":"dag://?artifact-collections-item=items&collections-items-item=a","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"/collections/items","key":"a"},{"dimension":"type:CollectionsItem","key":"items"}]}]},
-  "files":{"items":[{"uri":"dag://?file=file&collections-items-item=a","value":{"contents":"item:a"}}]},
-  "evaluated":{"items":[{"uri":"dag://?file=file&collections-items-item=a","value":{"contents":"item:a"}}]},
-  "excluded":{"withoutUri":{"items":[{"uri":"dag://?file=file&collections-items-item=b"}]}},
-  "lazy":{"items":[{"uri":"dag://?container=broken&collections-items-item=b"}]},
-  "nested":{"items":[{"uri":"dag://?artifact-collections-part=parts&collections-items-item=a&collections-items-part=x","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"/collections/items","key":"a"},{"dimension":"/collections/items/parts","key":"x"},{"dimension":"type:CollectionsPart","key":"items/parts"}]}]},
-  "emptyKey":{"items":[{"uri":"dag://?artifact-collections-part=parts&collections-items-item=a&collections-items-part="}]},
-  "childKeys":{"dimensionKeys":["","x"]},
-  "first":{"filterPath":{"uri":"dag://items/file?/collections/items=c","items":[{"uri":"dag://?file=file&collections-items-item=c"}]}},
-  "second":{"filterDimensionKeys":{"uri":"dag://items/file?/collections/items=c","items":[{"uri":"dag://?file=file&collections-items-item=c"}]}}
-}}}`, string(*got))
-}
-
 func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	ws, err := goGitBase(t, c).WithDirectory("/work", collectionSource(c)).
@@ -1020,105 +943,6 @@ func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
 	require.JSONEq(t, `{"node":{"artifacts":{"filterUri":{"one":{"value":{"contents":"item:a"}}}}}}`, string(*replay))
 }
 
-func (CollectionsSuite) TestDimensionItems(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
-
-	// evaluates its value, and unrelated parent c must remain deferred.
-
-	source := strings.Replace(collectionGoSource,
-		`if item.Name != "item:a" { panic("excluded parent must stay deferred") }`,
-		`if item.Name == "item:c" { panic("excluded parent must stay deferred") }`, 1)
-	source = strings.Replace(source, "// +get", "// Look up one item.\n// +get", 1)
-	ws, err := goGitBase(t, c).
-		WithDirectory("/work", collectionSource(c).WithNewFile("collections/main.go", source)).
-		WithWorkdir("/work").Directory("/work").AsWorkspace().ID(ctx)
-	require.NoError(t, err)
-	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts {
-    selected: filterUri(uri: "items/parts?collections-item=items.a&collections-item=items.b&collections-part=x") {
-      parents: dimensionItems(dimension: "collections-item") { uri(typeAssertion: true) description path dimensionKeys { dimension key } }
-      children: dimensionItems(dimension: "collections-part") { uri dimensionKeys { dimension key } }
-      keys: dimensionKeys(dimension: "collections-part")
-    }
-    lazy: filterUri(uri: "items/broken?collections-item=items.b") { dimensionItems(dimension: "collections-item") { uri value { __typename } } }
-    collectionMethod: filterUri(uri: "items/delta-check?collections-item=items.b") { dimensionItems(dimension: "collections-item") { uri value { __typename } } }
-    fields: filterUri(uri: "other") {
-      dimensionItems(dimension: "CollectionsItems") { uri }
-    }
-    direct: filterUri(uri: "items?collections-item=items.a") { filterTypes(types: ["CollectionsItem"]) { items { description } } }
-    unknown: dimensionItems(dimension: "missing") { uri }
-  } } }
-}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-	require.NoError(t, err)
-	type listedItem struct {
-		URI, Description string
-		Path             []string
-		DimensionKeys    []struct{ Dimension, Key string }
-		Value            struct {
-			Typename string `json:"__typename"`
-		}
-	}
-	var result struct {
-		Node struct {
-			Artifacts struct {
-				Selected struct {
-					Parents, Children []listedItem
-					Keys              []string
-				}
-				Lazy, CollectionMethod, Fields struct{ DimensionItems []listedItem }
-				Direct                         struct{ FilterTypes struct{ Items []listedItem } }
-				Unknown                        []listedItem
-			}
-		}
-	}
-	require.NoError(t, json.Unmarshal(*got, &result))
-	artifacts := result.Node.Artifacts
-	require.Equal(t, []string{"x"}, artifacts.Selected.Keys)
-	require.Len(t, artifacts.Selected.Parents, 2)
-	require.Len(t, artifacts.Selected.Children, 2)
-	for index, key := range []string{"b", "a"} {
-		parent := artifacts.Selected.Parents[index]
-		child := artifacts.Selected.Children[index]
-		require.Equal(t, "Look up one item.", parent.Description)
-		require.Equal(t, []string{"items"}, parent.Path)
-		for _, tc := range []struct {
-			row    listedItem
-			nested bool
-		}{
-			{parent, false}, {child, true},
-		} {
-			coordinates := map[string]string{}
-			for _, coordinate := range tc.row.DimensionKeys {
-				coordinates[coordinate.Dimension] = coordinate.Key
-			}
-			expected := map[string]string{"CollectionsItems": "items." + key}
-			if tc.nested {
-				expected["CollectionsParts"] = "x"
-			}
-			require.Equal(t, expected, coordinates)
-
-			replay, err := testutil.QueryWithClient[json.RawMessage](c, t, fmt.Sprintf(`query($ws: ID!) {
-    node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: %q) { one { dimensionKeys { dimension key } } } } } }
-   }`, tc.row.URI), &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-			require.NoError(t, err)
-			var decoded struct {
-				Node struct {
-					Artifacts struct{ FilterURI struct{ One listedItem } }
-				}
-			}
-			require.NoError(t, json.Unmarshal(*replay, &decoded))
-			require.Equal(t, tc.row.DimensionKeys, decoded.Node.Artifacts.FilterURI.One.DimensionKeys)
-		}
-	}
-	require.Len(t, artifacts.Lazy.DimensionItems, 1)
-	require.Equal(t, "CollectionsItem", artifacts.Lazy.DimensionItems[0].Value.Typename)
-	require.Empty(t, artifacts.CollectionMethod.DimensionItems)
-	require.Len(t, artifacts.Fields.DimensionItems, 3)
-	require.Len(t, artifacts.Direct.FilterTypes.Items, 1)
-	require.Equal(t, "Look up one item.", artifacts.Direct.FilterTypes.Items[0].Description)
-	require.Empty(t, artifacts.Unknown)
-}
-
 func (CollectionsSuite) TestNestedItemsFromListedReceiver(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	// Each call of groups returns a new nonce as its only key. A part's key is
@@ -1152,18 +976,19 @@ type Part struct { Name string }
 	got, err := testutil.QueryWithClient[struct {
 		Node struct {
 			Artifacts struct {
-				DimensionItems []struct {
-					DimensionKeys []struct{ Dimension, Key string }
+				FilterURI struct {
+					One struct {
+						DimensionKeys []struct{ Dimension, Key string }
+					}
 				}
 			}
 		}
 	}](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts { dimensionItems(dimension: "ProbeParts") { dimensionKeys { dimension key } } } } }
+  node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: "dag://#ProbePart") { one { dimensionKeys { dimension key } } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 	require.NoError(t, err)
-	require.Len(t, got.Node.Artifacts.DimensionItems, 1)
 	keys := map[string]string{}
-	for _, key := range got.Node.Artifacts.DimensionItems[0].DimensionKeys {
+	for _, key := range got.Node.Artifacts.FilterURI.One.DimensionKeys {
 		keys[key.Dimension] = key.Key
 	}
 	require.NotEmpty(t, keys["ProbeGroups"])

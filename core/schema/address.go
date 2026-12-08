@@ -17,7 +17,6 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 )
@@ -62,7 +61,7 @@ func resolveModuleRef(ctx context.Context, address *core.Address, typeName strin
 
 	// Detect cycles on the canonical address, so spellings of one artifact
 	// cannot evade the guard during nested module construction.
-	normalized, err := artifact.URI(core.ArtifactURIOpts{DimensionKeys: true, Full: true})
+	normalized, err := artifact.URI(false)
 	if err != nil {
 		return true, err
 	}
@@ -113,28 +112,15 @@ func resolveWorkspaceArtifact(ctx context.Context, ws dagql.ObjectResult[*core.W
 }
 
 func resolveWorkspaceArtifactIn(ctx context.Context, ws dagql.ObjectResult[*core.Workspace], parsed *dagaddress.Address, uri string, include []string) (*core.Artifact, error) {
-	var artifacts *core.Artifacts
-	var err error
-	if parsed.Matrix != "" && !core.Supports(ctx, core.ArtifactTypeColumnsVersion) {
-		srv, err := core.CurrentDagqlServer(ctx)
-		if err != nil {
-			return nil, err
-		}
-		var selected dagql.ObjectResult[*core.Artifacts]
-		if err := srv.Select(ctx, ws, &selected, dagql.Selector{Field: "artifacts", View: call.View(core.ArtifactMatrixVersion)}); err != nil {
-			return nil, fmt.Errorf("resolve %q: %w", uri, err)
-		}
-		artifacts = selected.Self()
-	} else {
-		artifacts, err = (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
-	}
+	// Share discovery across calls that resolve an address in this session.
+	artifacts, err := (&workspaceSchema{}).sessionArtifacts(ctx, ws, include)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}
 	if err := checkArtifactAddressWorkspace(artifacts.Entries, parsed, uri); err != nil {
 		return nil, err
 	}
-	artifact, err := artifacts.ResolveURI(ctx, parsed, expandArtifacts)
+	artifact, err := artifacts.ResolveURI(ctx, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", uri, err)
 	}

@@ -38,7 +38,7 @@ class ArtifactDimension extends Client\AbstractObject implements Client\IdAble, 
     }
 
     /**
-     * Collection schema type name, module, name, or a legacy selector identifier.
+     * The identifier of this matrix dimension.
      */
     public function identifier(): string
     {

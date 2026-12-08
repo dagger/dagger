@@ -1765,13 +1765,7 @@ class Artifact(Type):
         _ctx = self._select("typeName", _args)
         return await _ctx.execute(str)
 
-    async def uri(
-        self,
-        *,
-        absolute: bool | None = False,
-        dimension_keys: bool | None = True,
-        type_assertion: bool | None = False,
-    ) -> str:
+    async def uri(self, *, absolute: bool | None = False) -> str:
         """The DAG address of this matrix row, such as
         dag://#GolangTest.test&golang-test=TestFoo.
 
@@ -1779,10 +1773,6 @@ class Artifact(Type):
         ----------
         absolute:
             Include the workspace Git address and commit.
-        dimension_keys:
-            Include the row keys. Set false to select the whole matrix.
-        type_assertion:
-            Include the artifact type in the scheme.
 
         Returns
         -------
@@ -1800,8 +1790,6 @@ class Artifact(Type):
         """
         _args = [
             Arg("absolute", absolute, False),
-            Arg("dimensionKeys", dimension_keys, True),
-            Arg("typeAssertion", type_assertion, False),
         ]
         _ctx = self._select("uri", _args)
         return await _ctx.execute(str)
@@ -1882,8 +1870,7 @@ class ArtifactDimension(Type):
         return await _ctx.execute(str)
 
     async def identifier(self) -> str:
-        """Collection schema type name, module, name, or a legacy selector
-        identifier.
+        """The identifier of this matrix dimension.
 
         Returns
         -------
@@ -2264,16 +2251,6 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("dimensionDefinitions", _args)
         return await _ctx.execute_object_list(ArtifactDimension)
-
-    async def dimension_items(self, dimension: str) -> list[Artifact]:
-        """List collection items represented in this selection. Retain the source
-        selection's visible dimensions without evaluating item values.
-        """
-        _args = [
-            Arg("dimension", dimension),
-        ]
-        _ctx = self._select("dimensionItems", _args)
-        return await _ctx.execute_object_list(Artifact)
 
     async def dimension_keys(self, dimension: str) -> list[str]:
         """List keys represented in this selection for the given dimension,

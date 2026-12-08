@@ -233,16 +233,6 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-     */
-    public function dimensionItems(string $dimension): array
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('dimensionItems');
-        $leafQueryBuilder->setArgument('dimension', $dimension);
-        return (array)$this->queryLeaf($leafQueryBuilder, 'dimensionItems');
-    }
-
-    /**
      * Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
      */
     public function matrices(): array

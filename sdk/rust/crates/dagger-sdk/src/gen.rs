@@ -1122,12 +1122,6 @@ pub struct ArtifactUriOpts {
     /// Include the workspace Git address and commit.
     #[builder(setter(into, strip_option), default)]
     pub absolute: Option<bool>,
-    /// Include the row keys. Set false to select the whole matrix.
-    #[builder(setter(into, strip_option), default)]
-    pub dimension_keys: Option<bool>,
-    /// Include the artifact type in the scheme.
-    #[builder(setter(into, strip_option), default)]
-    pub type_assertion: Option<bool>,
 }
 impl IntoID<Id> for Artifact {
     fn into_id(
@@ -1223,12 +1217,6 @@ impl Artifact {
         let mut query = self.selection.select("uri");
         if let Some(absolute) = opts.absolute {
             query = query.arg("absolute", absolute);
-        }
-        if let Some(dimension_keys) = opts.dimension_keys {
-            query = query.arg("dimensionKeys", dimension_keys);
-        }
-        if let Some(type_assertion) = opts.type_assertion {
-            query = query.arg("typeAssertion", type_assertion);
         }
         query.execute(self.graphql_client.clone()).await
     }
@@ -1331,7 +1319,7 @@ impl ArtifactDimension {
         let query = self.selection.select("collectionType");
         query.execute(self.graphql_client.clone()).await
     }
-    /// Collection schema type name, module, name, or a legacy selector identifier.
+    /// The identifier of this matrix dimension.
     pub async fn identifier(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("identifier");
         query.execute(self.graphql_client.clone()).await
@@ -2007,27 +1995,6 @@ impl Artifacts {
         let mut query = self.selection.select("dimensionKeys");
         query = query.arg("dimension", dimension.into());
         query.execute(self.graphql_client.clone()).await
-    }
-    /// List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-    pub async fn dimension_items(
-        &self,
-        dimension: impl Into<String>,
-    ) -> Result<Vec<Artifact>, DaggerError> {
-        let mut query = self.selection.select("dimensionItems");
-        query = query.arg("dimension", dimension.into());
-        let query = query.select("id");
-        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
-        Ok(ids
-            .into_iter()
-            .map(|id| Artifact {
-                proc: self.proc.clone(),
-                selection: crate::querybuilder::query()
-                    .select("node")
-                    .arg("id", &id.0)
-                    .inline_fragment("Artifact"),
-                graphql_client: self.graphql_client.clone(),
-            })
-            .collect())
     }
     /// Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
     pub async fn matrices(&self) -> Result<Vec<ArtifactMatrix>, DaggerError> {

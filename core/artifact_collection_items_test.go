@@ -12,8 +12,8 @@ import (
 // Every selected key produces an item check. Collection-level functions no
 // longer replace item checks with native batches.
 func artifactItemNameFixture() (*Artifacts, artifactCollectionKeyFunc) {
-	module := &ArtifactDimension{Identifier: "app/modules", Name: "module"}
-	test := &ArtifactDimension{Identifier: "app/modules/tests", Name: "test"}
+	module := &ArtifactDimension{Identifier: "Modules", CollectionType: "Modules", ItemType: "Module", Name: "module"}
+	test := &ArtifactDimension{Identifier: "Tests", CollectionType: "Tests", ItemType: "Test", Name: "test"}
 	root := &ModTreeNode{Name: "modules"}
 	item := &ModTreeNode{Name: "get", Parent: root, CollectionDimension: module}
 	tests := &ModTreeNode{Name: "tests", Parent: item}
@@ -46,21 +46,21 @@ func TestArtifactCollectionItemNames(t *testing.T) {
 		want      []string
 	}{
 		{"whole collection", all, []string{
-			"dag://modules/tests/check?module=b&test=z", "dag://modules/tests/check?module=b&test=x",
-			"dag://modules/tests/check?module=a&test=z", "dag://modules/tests/check?module=a&test=x",
+			"dag://#Test.check&module=b&test=z", "dag://#Test.check&module=b&test=x",
+			"dag://#Test.check&module=a&test=z", "dag://#Test.check&module=a&test=x",
 		}},
 		{"parent filter", all.FilterDimensionKeys("module", []string{"a"}), []string{
-			"dag://modules/tests/check?module=a&test=z", "dag://modules/tests/check?module=a&test=x",
+			"dag://#Test.check&module=a&test=z", "dag://#Test.check&module=a&test=x",
 		}},
 		{"every key named", all.FilterDimensionKeys("test", []string{"x", "z"}), []string{
-			"dag://modules/tests/check?module=b&test=z", "dag://modules/tests/check?module=b&test=x",
-			"dag://modules/tests/check?module=a&test=z", "dag://modules/tests/check?module=a&test=x",
+			"dag://#Test.check&module=b&test=z", "dag://#Test.check&module=b&test=x",
+			"dag://#Test.check&module=a&test=z", "dag://#Test.check&module=a&test=x",
 		}},
 		{"key filter", all.FilterDimensionKeys("test", []string{"z"}), []string{
-			"dag://modules/tests/check?module=b&test=z", "dag://modules/tests/check?module=a&test=z",
+			"dag://#Test.check&module=b&test=z", "dag://#Test.check&module=a&test=z",
 		}},
 		{"exclusion", excluded, []string{
-			"dag://modules/tests/check?module=b&test=z", "dag://modules/tests/check?module=a&test=z",
+			"dag://#Test.check&module=b&test=z", "dag://#Test.check&module=a&test=z",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,7 +69,7 @@ func TestArtifactCollectionItemNames(t *testing.T) {
 				require.NoError(t, err)
 				var names []string
 				for _, item := range expanded.Entries {
-					name, err := item.URI(ArtifactURIOpts{DimensionKeys: true})
+					name, err := item.URI(false)
 					require.NoError(t, err)
 					names = append(names, name)
 					require.NotNil(t, item.Node.Parent.CollectionKey)

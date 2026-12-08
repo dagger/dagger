@@ -284,16 +284,6 @@ export type ArtifactURIOpts = {
    * Include the workspace Git address and commit.
    */
   absolute?: boolean
-
-  /**
-   * Include the row keys. Set false to select the whole matrix.
-   */
-  dimensionKeys?: boolean
-
-  /**
-   * Include the artifact type in the scheme.
-   */
-  typeAssertion?: boolean
 }
 
 export type ArtifactValueOpts = {
@@ -5614,8 +5604,6 @@ export class Artifact extends BaseClient {
   /**
    * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
    * @param opts.absolute Include the workspace Git address and commit.
-   * @param opts.dimensionKeys Include the row keys. Set false to select the whole matrix.
-   * @param opts.typeAssertion Include the artifact type in the scheme.
    */
   uri = async (
     opts?: ArtifactURIOpts): Promise<string> => {
@@ -5741,7 +5729,7 @@ export class ArtifactDimension extends BaseClient {
   }
 
   /**
-   * Collection schema type name, module, name, or a legacy selector identifier.
+   * The identifier of this matrix dimension.
    */
   identifier = async (): Promise<string> => {
     if (this._identifier) {
@@ -6190,25 +6178,6 @@ export class Artifacts extends BaseClient {
 
     
     return response.map((r) => new ArtifactDimension(ctx.copy().selectNode(r.id, "ArtifactDimension")))
-  }
-
-  /**
-   * List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-   */
-  dimensionItems = async (dimension: string): Promise<Artifact[]> => {
-    type dimensionItems = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select(
-      "dimensionItems",
-      { dimension},
-    ).select("id")
-
-    const response: Awaited<dimensionItems[]> = await ctx.execute()
-
-    
-    return response.map((r) => new Artifact(ctx.copy().selectNode(r.id, "Artifact")))
   }
 
   /**

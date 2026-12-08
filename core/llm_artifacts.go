@@ -122,7 +122,7 @@ func mergeScopeArtifacts(ctx context.Context, bound []*Artifact, shadowed, fresh
 			result.CollectionRoots = append(result.CollectionRoots, root.Clone())
 		}
 	}
-	if len(bound) > 0 && len(workspace.AllPaths) > 0 && Supports(ctx, ArtifactTypeColumnsVersion) {
+	if len(bound) > 0 && len(workspace.AllPaths) > 0 {
 		kept := func(p artifact.Path) bool { name := ArtifactTypeName(p.Module); return !shadowed[name] || yields[name] }
 		wsPaths := slices.DeleteFunc(slices.Clone(workspace.AllPaths), func(p artifact.Path) bool { return !kept(p) })
 		boundPaths := slices.DeleteFunc(slices.Clone(boundSchema.AllPaths), func(p artifact.Path) bool { return yields[ArtifactTypeName(p.Module)] })
@@ -510,7 +510,7 @@ func requireScopeMatch(ctx context.Context, selection *Artifacts, addr *dagaddre
 	}
 	lines := make([]string, 0, len(selection.Entries))
 	for _, artifact := range selection.Entries {
-		uri, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true})
+		uri, err := artifact.URI(false)
 		if err != nil {
 			return err
 		}
@@ -555,7 +555,7 @@ func (m *MCP) resolveScopeObject(ctx context.Context, srv *dagql.Server, parsed 
 		return nil, fmt.Errorf("resolve %q: artifact is a %s, not a %s", addr, artifact.TypeName, typeName)
 	}
 	// Guard against reference cycles, as Workspace.resolve does.
-	normalized, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true, Full: true})
+	normalized, err := artifact.URI(false)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", addr, err)
 	}

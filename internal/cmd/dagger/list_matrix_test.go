@@ -2,12 +2,12 @@ package daggercmd
 
 import (
 	"bytes"
-	"strings"
+	"errors"
 	"testing"
 
 	"github.com/dagger/dagger/core/dagaddress"
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/gqlerror"
 )
 
 func matrixItem(t *testing.T, typ, uri string) listedArtifact {
@@ -72,27 +72,18 @@ func TestMatrixLinks(t *testing.T) {
 		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=a"),
 		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=b"),
 	}
-	for _, test := range []struct {
-		args []string
-		all  bool
-		want string
-	}{
-		{nil, false, "dag://#Cases.test"},
-		{[]string{"dag://#Cases.test&suite=go"}, false, "dag://#Cases.test&suite=go"},
-		{nil, true, "dag://#Cases.test&suite=go&case=a dag://#Cases.test&suite=go&case=b"},
-		{[]string{"dag://#Cases.test&name=test"}, false, "dag://#Cases.test"},
-		{[]string{"dag://#Cases.test&module=project"}, false, "dag://#Cases.test&suite=go&case=a dag://#Cases.test&suite=go&case=b"},
-		{[]string{"go/tests"}, false, "dag://#Cases.test&suite=go&case=a dag://#Cases.test&suite=go&case=b"},
-	} {
-		cmd := &cobra.Command{Use: "check"}
-		require.NoError(t, cmd.ParseFlags(test.args))
-		group := listMatrices(rows, false)
-		require.NoError(t, selectMatrixLinks(cmd, group, nil))
-		items := matrixLinks(group, test.all)
-		var links []string
-		for _, item := range items {
-			links = append(links, item.URI)
-		}
-		require.Equal(t, test.want, strings.Join(links, " "))
-	}
+	groups := listMatrices(rows, false)
+	require.Equal(t, rows, matrixLinks(groups, false))
+	groups[0].selection = "dag://#Cases.test&suite=go"
+	grouped := matrixLinks(groups, false)
+	require.Len(t, grouped, 1)
+	require.Equal(t, groups[0].selection, grouped[0].URI)
+	require.Equal(t, rows, matrixLinks(groups, true))
+}
+
+func TestMatrixLinksNeedRows(t *testing.T) {
+	refusal := &gqlerror.Error{Message: "one DAG address cannot express both a matrix and a path filter"}
+	require.True(t, matrixLinksNeedRows(gqlerror.List{refusal}))
+	require.False(t, matrixLinksNeedRows(gqlerror.List{refusal, {Message: "engine unavailable"}}))
+	require.False(t, matrixLinksNeedRows(errors.New("connection closed")))
 }

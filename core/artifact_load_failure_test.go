@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -122,10 +121,10 @@ func TestArtifactLoadFailureFilters(t *testing.T) {
 	})
 
 	t.Run("dimension keys", func(t *testing.T) {
-		// A failure kept by a type filter has no key in that type.
+		// A legacy type filter supplies no matrix dimension.
 		keys, err := all.ExpandDimensionKeys(t.Context(), "expertise")
 		require.NoError(t, err)
-		require.Equal(t, []string{"coll/helper", "my-mod3/helper"}, keys)
+		require.Empty(t, keys)
 	})
 
 	// Exclusion matches a failure only by its own path and keys: excluding
@@ -152,7 +151,7 @@ func TestArtifactLoadFailureFilters(t *testing.T) {
 	t.Run("resolve names the failure", func(t *testing.T) {
 		addr, err := dagaddress.Parse("dag://staff/worker")
 		require.NoError(t, err)
-		_, err = all.ResolveURI(t.Context(), addr, func(_ context.Context, a *Artifacts) (*Artifacts, error) { return a.SchemaSelection() })
+		_, err = all.ResolveURI(t.Context(), addr)
 		require.ErrorContains(t, err, `no artifact matches; module "staff" failed to load: staff failed`)
 	})
 }

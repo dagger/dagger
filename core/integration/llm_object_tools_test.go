@@ -2272,12 +2272,12 @@ func (LLMSuite) TestBoundToolAddresses(ctx context.Context, t *testctx.T) {
 		// The bare glob selects the bound roster's notes, member a included:
 		// the rebinding earlier in the turn is in scope. Evaluated inside the
 		// module function, the notes still get the conversation's workspace.
-		require.Contains(t, out, "dag://?file=notes&roster-member=a: "+notes, out)
+		require.Contains(t, out, "dag://#RosterMember.notes&roster-member=a: "+notes, out)
 		// A keyed address, with or without a type assertion, picks one.
 		require.Equal(t, 2, strings.Count(out, "read: "+notes), out)
 		// An Artifact must be exactly one: several matches are listed.
 		require.Contains(t, out, `"roster/members/*" is not a resolvable Artifact address: dag://roster/members/* matches 2 artifacts`)
-		require.Contains(t, out, "dag://?directory=dir&roster-member=a")
+		require.Contains(t, out, "dag://#RosterMember.dir&roster-member=a")
 		require.Contains(t, out, "FindArtifacts lists what exists")
 		// A collection path with an unknown key has no items: refused, not
 		// handed to the function as an empty selection.
@@ -2323,17 +2323,16 @@ $scope | filter-uri "$addr" | one | value | file f | contents`))
 		// Without a bound workspace, the scope has no workspace part: the
 		// calling client's current workspace is not the conversation's.
 		out, err = base.With(daggerShell(
-			`llm | artifacts | filter-uri "dag://{notes,roster}/**" | path-definitions | uri`,
+			`llm | artifacts | filter-uri "dag://{notes,roster}/**" | items | uri`,
 		)).Stdout(ctx)
 		require.NoError(t, err)
 		require.Empty(t, out)
 		// Bound tools are in scope all the same.
 		out, err = base.With(daggerShell(
-			`llm | with-tools $(roster) | artifacts | filter-uri "dag://{notes,roster}/**" | path-definitions | uri`,
+			`llm | with-tools $(roster) | artifacts | filter-uri "dag://{notes,roster}/**" | items | uri`,
 		)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag://roster/members?type:RosterMembers=/roster/members&!RosterMembers\n")
-		require.NotContains(t, out, "notes/")
+		require.Equal(t, "dag://#Roster.members", strings.TrimSpace(out))
 	})
 
 	t.Run("a freshly constructed binding yields to the workspace", func(ctx context.Context, t *testctx.T) {

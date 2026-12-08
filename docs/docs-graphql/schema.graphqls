@@ -535,12 +535,6 @@ type Artifact implements Node {
   uri(
     """Include the workspace Git address and commit."""
     absolute: Boolean = false
-
-    """Include the row keys. Set false to select the whole matrix."""
-    dimensionKeys: Boolean = true
-
-    """Include the artifact type in the scheme."""
-    typeAssertion: Boolean = false
   ): String!
 
   """The installed module name."""
@@ -574,9 +568,7 @@ type ArtifactDimension implements Node {
   """The collection type, or null for a static dimension."""
   collectionType: String
 
-  """
-  Collection schema type name, module, name, or a legacy selector identifier.
-  """
+  """The identifier of this matrix dimension."""
   identifier: String!
 
   """Short name used to select this dimension."""
@@ -784,12 +776,6 @@ type Artifacts implements Node {
   List keys represented in this selection for the given dimension, sorted with no duplicates.
   """
   dimensionKeys(dimension: String!): [String!]!
-
-  """
-  List collection items represented in this selection. Retain the source
-  selection's visible dimensions without evaluating item values.
-  """
-  dimensionItems(dimension: String!): [Artifact!]!
 
   """
   Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.

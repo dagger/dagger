@@ -141,18 +141,12 @@ func (ArtifactsSuite) TestURI(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts {
-    container: filterPath(path: ["base"]) { one {
-      uri
-      typed: uri(typeAssertion: true)
-      pathOnly: uri(dimensionKeys: false)
-    } }
-    docs: filterPath(path: ["docs", "again"]) { one { typed: uri(typeAssertion: true) } }
+    docs: filterUri(uri: "dag+provider-docs://#Provider.docs.again") { one { uri } }
   } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": wsID}})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"node":{"artifacts":{
-  "container":{"one":{"uri":"dag://#Provider.base","typed":"dag+container://#Provider.base","pathOnly":"dag://#Provider.base"}},
-  "docs":{"one":{"typed":"dag+provider-docs://#Provider.docs.again"}}
+  "docs":{"one":{"uri":"dag://#Provider.docs.again"}}
 }}}`, string(*got))
 
 	replayed, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {

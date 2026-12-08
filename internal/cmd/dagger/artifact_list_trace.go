@@ -9,13 +9,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func traceArtifactList(ctx context.Context, items []listedArtifact) {
-	for _, item := range items {
-		_, span := startArtifactListSpan(ctx, item.URI, item.URI)
-		span.End()
-	}
-}
-
 func traceArtifactMatrices(ctx context.Context, groups []listedMatrix, expanded bool) {
 	for _, group := range groups {
 		ctx, matrix := startArtifactListSpan(ctx, group.Name, group.selection)

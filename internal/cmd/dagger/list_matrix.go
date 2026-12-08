@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -14,11 +15,13 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/Khan/genqlient/graphql"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
+	"github.com/vektah/gqlparser/v2/gqlerror"
 )
 
 type listedMatrix struct {
@@ -60,13 +63,18 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 		groups[i].items = append(groups[i].items, item)
 		groups[i].AddItem(item.Description)
 	}
+	for i := range groups {
+		if len(groups[i].items) == 1 {
+			groups[i].selection = groups[i].items[0].URI
+		}
+	}
 	slices.SortFunc(groups, func(a, b listedMatrix) int {
 		return cmp.Or(strings.Compare(a.resultType, b.resultType), strings.Compare(a.link, b.link))
 	})
 	return groups
 }
 
-func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, cmd *cobra.Command) ([]listedMatrix, error) {
+func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts) ([]listedMatrix, error) {
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
@@ -79,12 +87,6 @@ func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *cor
  }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
 	if err != nil {
 		return nil, err
-	}
-	if len(cmd.Flags().Args()) == 0 && len(artifactKeyFlags(cmd)) == 0 && !cmd.Flags().Changed("skip") && !cmd.Flags().Changed("absolute") {
-		for i := range response.Node.Matrices {
-			group := &response.Node.Matrices[i]
-			group.selection = (&dagaddress.Address{HasScheme: true, Matrix: group.Name}).String()
-		}
 	}
 	groups := response.Node.Matrices
 	failures, err := artifactLoadFailures(ctx, dag, selection)
@@ -135,76 +137,70 @@ func reportArtifactMatrices(ctx context.Context, cmd *cobra.Command, groups []li
 	return nil
 }
 
-// A field path or an exclusion can select part of a matrix without a single
-// matrix selector for that subset. Keep those rows individually replayable.
-func selectMatrixLinks(cmd *cobra.Command, groups []listedMatrix, defs artifact.Dimensions) error {
-	collection := cmd.Annotations[artifactListCollection] != ""
-	exactRows := cmd.Flags().Changed("skip") || collection && cmd.Flags().Changed("type")
-	addresses, err := parseArtifactAddresses(cmd.Flags().Args())
+// Ask the engine to encode each selected matrix. A policy or path selection
+// can require several row links, in which case matrixLinks keeps those rows.
+func readMatrixLinks(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, groups []listedMatrix, absolute bool) error {
+	var fields strings.Builder
+	for i := range groups {
+		group := &groups[i]
+		if group.selection == group.link {
+			continue
+		}
+		matrix := (&dagaddress.Address{Matrix: group.Name}).String()
+		fmt.Fprintf(&fields, "m%d: filterUri(uri: %q) { uri }\n", i, matrix)
+	}
+	if fields.Len() == 0 {
+		return nil
+	}
+	id, err := selection.ID(ctx)
 	if err != nil {
 		return err
 	}
-	selected := artifactKeyFlags(cmd)
-	for _, addr := range addresses {
-		exactRows = exactRows || addr.Path != ""
-		selected = append(selected, addr.Query...)
+	var response struct {
+		Node map[string]struct{ URI string }
 	}
-	var filters []dagaddress.Pair
-	for _, pair := range selected {
-		id, err := defs.Resolve(pair.Dimension)
-		if err != nil {
-			return err
+	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) {
+		node(id: $id) { ... on Artifacts { ` + fields.String() + ` } }
+	}`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	if err != nil {
+		if matrixLinksNeedRows(err) {
+			return nil
 		}
-		if id == artifact.NameDimension {
-			exactRows = exactRows || collection
-			continue
-		}
-		if strings.HasPrefix(id, "type:") {
-			exactRows = true
-			continue
-		}
-		for _, dim := range defs {
-			if dim.Identifier == id {
-				pair.Dimension = defs.DisplayName(dim)
-				break
-			}
-		}
-		if !slices.Contains(filters, pair) {
-			filters = append(filters, pair)
-		}
+		return err
 	}
 	for i := range groups {
-		group := &groups[i]
-		row := group.items[0]
-		if len(group.items) == 1 {
-			group.selection = row.URI
-		}
-		if exactRows || row.Matrix == nil {
+		uri := response.Node[fmt.Sprintf("m%d", i)].URI
+		if uri == "" {
 			continue
 		}
-		if collection && slices.ContainsFunc(addresses, func(a *dagaddress.Address) bool {
-			return len(a.Types) > 0 || a.Matrix != "" && a.Matrix != row.Matrix.Matrix
-		}) {
-			continue
-		}
-		addr := *row.Matrix
-		addr.Query = nil
-		for _, p := range filters {
-			onRow := slices.ContainsFunc(group.items, func(item listedArtifact) bool {
-				return slices.ContainsFunc(item.Matrix.Query, func(key dagaddress.Pair) bool {
-					return key.Dimension == p.Dimension && (!p.HasKey || key.Key == p.Key)
-				})
-			})
-			if !onRow {
-				break // A projected row can use different axes from its selection.
+		if absolute {
+			addr, err := dagaddress.Parse(uri)
+			if err != nil {
+				return err
 			}
-			addr.Query = append(addr.Query, p)
+			origin := groups[i].items[0].Matrix
+			addr.Absolute, addr.Workspace, addr.Version = origin.Absolute, origin.Workspace, origin.Version
+			uri = addr.String()
 		}
-		if len(addr.Query) == len(filters) {
-			group.selection = addr.String()
-		}
+		groups[i].selection = uri
 	}
 	return nil
+}
+
+func matrixLinksNeedRows(err error) bool {
+	var failures gqlerror.List
+	var httpErr *graphql.HTTPError
+	if errors.As(err, &httpErr) {
+		failures = httpErr.Response.Errors
+	} else if !errors.As(err, &failures) {
+		return false
+	}
+	for _, failure := range failures {
+		if failure == nil || !strings.HasPrefix(failure.Message, "one DAG address cannot ") {
+			return false
+		}
+	}
+	return len(failures) > 0
 }
 
 func matrixLinks(groups []listedMatrix, expanded bool) []listedArtifact {

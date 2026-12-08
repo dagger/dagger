@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
@@ -46,7 +45,7 @@ func TestArtifactDirectNestedCollectionTypeColumns(t *testing.T) {
 	other := *entry
 	other.Path = []string{"grid", "otherRows"}
 	require.Equal(t, entry.CanonicalCoordinates(), other.CanonicalCoordinates())
-	require.NotEqual(t, entry.AddressIdentity(), other.AddressIdentity())
+	require.NotEqual(t, entry.Path, other.Path)
 }
 
 func TestArtifactCollectionTypeFilterKeepsModuleLoadFailure(t *testing.T) {
@@ -60,39 +59,12 @@ func TestArtifactCollectionTypeFilterKeepsModuleLoadFailure(t *testing.T) {
 	require.Equal(t, []*Artifact{failed}, selected.Entries)
 }
 
-func TestArtifactURIUsesAbsentDimensionProof(t *testing.T) {
-	entry := &Artifact{
-		ModuleName: "grid", TypeName: "Check", Path: []string{"grid", "rows", "check"},
-		DimensionKeys: []*ArtifactDimensionKey{{Dimension: "Rows", Key: "top"}},
-		links:         &artifact.Links{CompleteSchema: true, TypedAbsent: []string{"Cell"}},
-	}
-	key := "top"
-	module := &ModTreeNode{Name: "grid", Parent: &ModTreeNode{}}
-	rows := &ModTreeNode{Name: "rows", Parent: module}
-	item := &ModTreeNode{Name: "get", Parent: rows, CollectionKey: &key,
-		CollectionDimension: &ArtifactDimension{Identifier: "Rows", CollectionType: "Rows", ItemType: "Row"}}
-	entry.Node = &ModTreeNode{Name: "check", Parent: item}
-	opts := ArtifactURIOpts{Canonical: true, DimensionKeys: true, TypeAssertion: true}
-	uri, err := entry.URI(opts)
-	require.NoError(t, err)
-	require.Equal(t, "dag+check://grid/rows/check?!Cell&Rows=top", uri)
-
-	target := entry.addressRow(true)
-	index := artifact.NewAddressIndex([]artifact.AddressRow{target}, true)
-	selectors, proven := index.Selectors(target)
-	require.True(t, proven)
-	require.Empty(t, selectors)
-	entry.addressPlans = &artifactAddressPlans{Typed: &artifactAddressPlan{Selectors: selectors}}
-	uri, err = entry.URI(opts)
-	require.NoError(t, err)
-	require.Equal(t, "dag+check://", uri)
-}
-
 func TestArtifactSnapshotRejectsStaleProjectionMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name, version string
 	}{
 		{"old snapshot without version", ""},
+		{"old snapshot without matrix shape", `"Version":5,`},
 		{"old dimension metadata", `"Version":2,`},
 		{"unsupported future snapshot", fmt.Sprintf(`"Version":%d,`, artifactSnapshotVersion+1)},
 	} {
@@ -114,9 +86,9 @@ func TestArtifactRecursiveCollectionRoute(t *testing.T) {
 		name, view         string
 		collection, reject bool
 	}{
-		{"collection", ArtifactTypeColumnsVersion, true, true},
-		{"legacy collection", "v1.0.0-beta.28", true, false},
-		{"ordinary object", ArtifactTypeColumnsVersion, false, false},
+		{"collection", "v1.0.0-beta.29", true, true},
+		{"legacy collection", "v1.0.0-beta.28", true, true},
+		{"ordinary object", "v1.0.0-beta.29", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collection, srv := collectionTestObject(t, TypeDefKindString, []any{"one"})
@@ -160,7 +132,7 @@ func TestArtifactCollectionParentReference(t *testing.T) {
 	item.Fields = dagql.ObjectResultArray[*FieldTypeDef]{
 		newTypeDefDetachedResult(t, srv, "parent-field", &FieldTypeDef{Name: "parent", OriginalName: "Parent", TypeDef: typ}),
 	}
-	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View(ArtifactTypeColumnsVersion)})
+	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View("v1.0.0-beta.29")})
 	var visited []string
 	err = walkArtifactNodes(ctx, &ModTreeNode{Name: "app", Type: typ, DagqlServer: srv}, func(node *ModTreeNode) {
 		visited = append(visited, node.ObjectType().Name)
@@ -170,7 +142,7 @@ func TestArtifactCollectionParentReference(t *testing.T) {
 }
 
 func TestArtifactScopeKeepsCompiledDimensions(t *testing.T) {
-	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View(ArtifactTypeColumnsVersion)})
+	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View("v1.0.0-beta.29")})
 	item := func(module, field, collection string) *Artifact {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},
@@ -240,7 +212,7 @@ func TestArtifactSchemaKeepsOnlySelectedModulesCollections(t *testing.T) {
 }
 
 func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
-	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View(ArtifactMatrixVersion)})
+	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View("v1.0.0-beta.32")})
 	var entries []*Artifact
 	for _, install := range []string{"first", "second"} {
 		for _, field := range []string{"before", "after"} {
@@ -256,7 +228,7 @@ func TestArtifactMatrixSelectsInstallAndRoute(t *testing.T) {
 	all := &Artifacts{Entries: entries, CompleteSchema: true}
 	require.NoError(t, all.SetSchema(ctx, entries))
 	for _, entry := range entries {
-		uri, err := entry.URI(ArtifactURIOpts{Matrix: true, DimensionKeys: true})
+		uri, err := entry.URI(false)
 		require.NoError(t, err)
 		require.Equal(t, "dag://#Sample.testFile&sample="+entry.ModuleName+"."+entry.Node.Parent.Parent.Name+".same", uri)
 		addr, err := dagaddress.Parse(uri)

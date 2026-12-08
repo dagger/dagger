@@ -135,7 +135,7 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 	jobs.Jobs = make([]parallel.Job, 0, len(items))
 	isRemote := func(item artifactExecutionItem) bool {
 		isCheck := item.TypeName == "Check"
-		return checksScaleOut && (isCheck || item.TypeName == "") && item.LoadError == "" && item.Workspace != nil
+		return checksScaleOut && isCheck && item.LoadError == "" && item.Workspace != nil
 	}
 	// Local items take the limit's slots in the engine's start order, lowest
 	// StartRank first, whether they are all of a list's items or some of
@@ -549,7 +549,7 @@ func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *co
 		selected = selected.Select("withoutUri").Arg("uri", module.Name+"/**")
 	}
 	var items []artifactLoadFailure
-	err = selected.Select("items").SelectFields("uri(typeAssertion: true, dimensionKeys: false)", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
+	err = selected.Select("items").SelectFields("uri", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
 	if err != nil {
 		return nil, err
 	}

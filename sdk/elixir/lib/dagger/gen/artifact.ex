@@ -141,18 +141,12 @@ defmodule Dagger.Artifact do
   @doc """
   The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
   """
-  @spec uri(t(), [
-          {:absolute, boolean() | nil},
-          {:dimension_keys, boolean() | nil},
-          {:type_assertion, boolean() | nil}
-        ]) :: {:ok, String.t()} | {:error, term()}
+  @spec uri(t(), [{:absolute, boolean() | nil}]) :: {:ok, String.t()} | {:error, term()}
   def uri(%__MODULE__{} = artifact, optional_args \\ []) do
     query_builder =
       artifact.query_builder
       |> QB.select("uri")
       |> QB.maybe_put_arg("absolute", optional_args[:absolute])
-      |> QB.maybe_put_arg("dimensionKeys", optional_args[:dimension_keys])
-      |> QB.maybe_put_arg("typeAssertion", optional_args[:type_assertion])
 
     Client.execute(artifact.client, query_builder)
   end

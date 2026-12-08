@@ -218,21 +218,21 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
   all: artifacts { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   } }
   module: artifacts { filterUri(uri: "dag://?module=alpha") { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   } } }
   source: artifacts(include: ["alpha"]) { filterTypes(types: ["File"]) {
     dimensions(all: true)
     dimensionDefinitions { identifier name kind }
-    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   } }
   empty: artifacts { filterDimensionKeys(dimension: "module", keys: []) {
     dimensions(all: true)
-    items { uri(typeAssertion: true) dimensionKeys { dimension key } }
+    items { uri dimensionKeys { dimension key } }
   } }
 } }`, "-m", "core")).Stdout(ctx)
 	require.NoError(t, err)
@@ -283,6 +283,14 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 			require.True(t, found, "filtered coordinates are absent from full selection: %v", item.DimensionKeys)
 		}
 	}
+	out, err = base.With(daggerExec("list", "alpha-packages", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	group := strings.Fields(out)
+	require.Len(t, group, 1)
+	out, err = base.With(daggerExec("list", "-a", "-f=link", group[0])).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{module.Items[0].URI, module.Items[1].URI}, strings.Fields(out))
+
 	for _, tc := range []struct {
 		args, columns []string
 	}{
@@ -408,7 +416,7 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 				require.Equal(t, link+"\n", out)
 				if expanded {
 					out, err := base.With(workspaceSelectionDaggerQuery(fmt.Sprintf(`{ currentWorkspace { artifacts {
-  filterUri(uri: %q) { items { uri(typeAssertion: true) } }
+  filterUri(uri: %q) { items { uri } }
 } } }`, link), "-m", "core")).Stdout(ctx)
 					require.NoError(t, err)
 					var response struct {
@@ -420,6 +428,7 @@ func (*Cell) Check() { panic("cell check must stay deferred") }
 					}
 					require.NoError(t, json.Unmarshal([]byte(out), &response))
 					require.Len(t, response.CurrentWorkspace.Artifacts.FilterURI.Items, 1)
+					require.Equal(t, link, response.CurrentWorkspace.Artifacts.FilterURI.Items[0].URI)
 				}
 			}
 			out, err = base.With(daggerExec(append(slices.Clone(args), "-f=cli")...)).Stdout(ctx)

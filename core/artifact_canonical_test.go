@@ -46,9 +46,9 @@ func TestArtifactCanonicalLocalPath(t *testing.T) {
 func TestArtifactCanonicalLoadFailure(t *testing.T) {
 	entry := &Artifact{ModuleName: "app", TypeName: "Check", Path: []string{"app", "load"},
 		LoadFailure: &ModuleLoadFailure{Name: "app", Message: "module unavailable"}}
-	require.Equal(t, []*ArtifactDimensionKey{
+	require.Equal(t, []flattening.Coordinate{
 		{Dimension: "module", Key: "app"}, {Dimension: "name", Key: "load"},
-	}, entry.CanonicalDimensionKeys())
+	}, entry.CanonicalCoordinates())
 }
 
 func TestArtifactCanonicalNameFilters(t *testing.T) {
@@ -60,10 +60,7 @@ func TestArtifactCanonicalNameFilters(t *testing.T) {
 	selected, err := all.FilterDimensionKeys("name", []string{"unit.check"}).SchemaSelection()
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 1)
-	require.Equal(t, []string{"unit.check"}, selected.DimensionKeys("name"))
-	require.Equal(t, []string{"name"}, all.Dimensions())
-	require.Empty(t, selected.Dimensions())
-	require.Equal(t, []string{"module", "name"}, selected.SchemaDimensions())
+	require.Equal(t, []string{"app", "unit", "check"}, selected.Entries[0].Path)
 	require.Empty(t, collectionDimensions(selected.Entries[0]))
 	require.True(t, artifact.IsStaticDimension("name"))
 	union, err := all.FilterDimensions([]string{"name", "unknown"}).SchemaSelection()
@@ -71,7 +68,7 @@ func TestArtifactCanonicalNameFilters(t *testing.T) {
 	require.Len(t, union.Entries, 2)
 	keys, err := all.ExpandDimensionKeys(t.Context(), "name")
 	require.NoError(t, err)
-	require.Equal(t, []string{"slow.check", "unit.check"}, keys)
+	require.Empty(t, keys)
 }
 
 func TestArtifactCanonicalNameFiltersKeepLoadFailures(t *testing.T) {

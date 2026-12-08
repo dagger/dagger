@@ -11,8 +11,6 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
-const ArtifactMatrixVersion = "v1.0.0-beta.32"
-
 type ArtifactMatrix struct{ artifact.Matrix }
 
 func (*ArtifactMatrix) Type() *ast.Type {

@@ -154,32 +154,6 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-  """
-  @spec dimension_items(t(), String.t()) :: {:ok, [Dagger.Artifact.t()]} | {:error, term()}
-  def dimension_items(%__MODULE__{} = artifacts, dimension) do
-    query_builder =
-      artifacts.query_builder
-      |> QB.select("dimensionItems")
-      |> QB.put_arg("dimension", dimension)
-      |> QB.select("id")
-
-    with {:ok, items} <- Client.execute(artifacts.client, query_builder) do
-      {:ok,
-       for %{"id" => id} <- items do
-         %Dagger.Artifact{
-           query_builder:
-             QB.query()
-             |> QB.select("node")
-             |> QB.put_arg("id", id)
-             |> QB.inline_fragment("Artifact"),
-           client: artifacts.client
-         }
-       end}
-    end
-  end
-
-  @doc """
   List keys represented in this selection for the given dimension, sorted with no duplicates.
   """
   @spec dimension_keys(t(), String.t()) :: {:ok, [String.t()]} | {:error, term()}
