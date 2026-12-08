@@ -1023,6 +1023,15 @@ func canOpenShellOnError(progress string, stdinIsTTY bool) bool {
 	return progress == "tty" && stdinIsTTY
 }
 
+// newSilentFrontend builds the frontend of a silent run: one that folds the
+// spans it receives, unless a dot file draws them all (--dot-output).
+func newSilentFrontend(w io.Writer) idtui.Frontend {
+	if opts.DotOutputFilePath != "" {
+		return idtui.NewPlain(w)
+	}
+	return idtui.NewSilent(w)
+}
+
 // resolveProgressFrontend settles the progress mode and builds the matching
 // frontend. It reads and writes the progress and hasTTY globals, which the rest
 // of the CLI also consults.
@@ -1058,7 +1067,11 @@ func resolveProgressFrontend() error {
 	}
 	switch progress {
 	case "plain":
-		Frontend = idtui.NewPlain(stderr)
+		if silent {
+			Frontend = newSilentFrontend(stderr)
+		} else {
+			Frontend = idtui.NewPlain(stderr)
+		}
 	case "tty":
 		if !hasTTY {
 			return fmt.Errorf("no tty available for progress %q", progress)
