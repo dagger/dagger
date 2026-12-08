@@ -2096,11 +2096,10 @@ func selectorFromLoadedCall(ctx context.Context, frame *ResultCall, baseObj AnyO
 		args = append(args, NamedInput{Name: argSpec.Name, Value: input})
 	}
 	return Selector{
-		fromRecipe: true,
-		Field:      frame.Field,
-		Args:       args,
-		Nth:        int(frame.Nth),
-		View:       view,
+		Field: frame.Field,
+		Args:  args,
+		Nth:   int(frame.Nth),
+		View:  view,
 	}, nil
 }
 
@@ -2879,11 +2878,10 @@ func (sel Selection) Name() string {
 
 // Selector specifies how to retrieve a value from an Result.
 type Selector struct {
-	fromRecipe bool
-	Field      string
-	Args       []NamedInput
-	Nth        int
-	View       call.View
+	Field string
+	Args  []NamedInput
+	Nth   int
+	View  call.View
 }
 
 func (sel Selector) String() string {

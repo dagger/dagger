@@ -741,7 +741,6 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		// core.AroundFunc reads it to make the static profile-skip decision without
 		// an egraphMu receiver-resolution lookup per call.
 		ReceiverTypeName: r.class.inner.Type().Name(),
-		FromRecipe:       sel.fromRecipe,
 	}
 	if clientMD, err := engine.ClientMetadataFromContext(ctx); err != nil {
 		slog.Warn("failed to get client metadata from context for call", "err", err)

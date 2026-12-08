@@ -1648,6 +1648,9 @@ func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage
 	return llm.WithResponseReplayKey(blocks, tokenUsage, "")
 }
 
+// WithResponseReplayKey records a resolved route only for real inference.
+// Public withResponse imports and older recipes keep an empty key: the
+// receiver identifies the destination, not necessarily the source of a reply.
 func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key string) *LLM {
 	llm = llm.Clone()
 	llm.Messages = append(llm.Messages, &LLMMessage{

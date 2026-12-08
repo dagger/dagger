@@ -230,7 +230,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("prompt").Doc("The system prompt to send"),
 			),
-		dagql.FuncWithDynamicInputs("withResponse", s.withResponse, s.responseReplayKey).
+		dagql.Func("withResponse", s.withResponse).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Append an assistant response to the message history without calling the model, e.g. to reconstruct a conversation from another source.").
 			Args(
@@ -634,7 +634,7 @@ func (s *llmSchema) withSystemPrompt(ctx context.Context, llm *core.LLM, args st
 	return llm.WithSystemPromptOwner(args.Prompt, string(args.Owner.Value)), nil
 }
 
-type llmResponseArgs struct {
+func (s *llmSchema) withResponse(ctx context.Context, llm *core.LLM, args struct {
 	Content           []dagql.InputObject[core.LLMContentBlockInput]
 	InputTokens       int64                        `default:"0"`
 	OutputTokens      int64                        `default:"0"`
@@ -642,24 +642,7 @@ type llmResponseArgs struct {
 	CachedTokenWrites int64                        `default:"0"`
 	TotalTokens       int64                        `default:"0"`
 	ReplayKey         dagql.Optional[dagql.String] `internal:"true"`
-}
-
-// A live response already carries the successful attempt's route. For a
-// caller reconstructing an assistant message, pin the receiver's route now,
-// without requiring credentials (or any route at all for offline assembly).
-func (s *llmSchema) responseReplayKey(ctx context.Context, llm dagql.ObjectResult[*core.LLM], args llmResponseArgs, req *dagql.CallRequest) error {
-	if args.ReplayKey.Valid || req.FromRecipe {
-		return nil
-	}
-	ep, err := llm.Self().Route(ctx)
-	key := ""
-	if err == nil {
-		key = ep.ReplayKey()
-	}
-	return req.SetArgInput(ctx, "replayKey", dagql.Opt(dagql.String(key)), false)
-}
-
-func (s *llmSchema) withResponse(ctx context.Context, llm *core.LLM, args llmResponseArgs) (*core.LLM, error) {
+}) (*core.LLM, error) {
 	blocks, err := resolveLLMContent(ctx, args.Content)
 	if err != nil {
 		return nil, err
