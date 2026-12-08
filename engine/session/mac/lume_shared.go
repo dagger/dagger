@@ -39,12 +39,15 @@ type sharedMacVM struct {
 }
 
 type sharedMacPoolRef struct {
-	pool      sharedMacPool
-	name      string
-	path      string
-	lock      *flock.Flock
-	operation bool
-	grace     time.Duration
+	pool            sharedMacPool
+	name            string
+	path            string
+	lock            *flock.Flock
+	operation       bool
+	proxy           *cuaSSHProxy
+	controlDir      string
+	registrationPin string
+	grace           time.Duration
 }
 
 func (p *Provider) acquireSharedLume(ctx context.Context, environment, state string) (*guest, *sharedMacPoolRef, error) {
@@ -198,7 +201,8 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 	if vm.Draining || (!vm.Ready && vm.Endpoint == "") {
 		return nil, nil, errSharedMacDraining
 	}
-	if err := pool.pin(p, vm.Name); err != nil {
+	pin, err := pool.pin(p, vm.Name)
+	if err != nil {
 		return nil, nil, err
 	}
 	if !vm.IdleUntil.IsZero() {
@@ -211,10 +215,17 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 	g.parent = &guest{config: m, vm: vm.Name}
 	g.endpoint = vm.Endpoint
 	g.shared = true
-	if pool.cua != nil {
-		if err := g.connectCuaSSH(pool.cua.dir, vm.Name); err != nil {
+	if pin.proxy != nil {
+		if err := g.configureCuaSSH(pool.cua.dir, vm.Name, pin.proxy); err != nil {
 			return nil, nil, errors.Join(err, pool.drain(vm))
 		}
+		if pin.registrationPin == "" {
+			pin.registrationPin = g.config.RegistrationPin
+		}
+		if g.config.RegistrationPin != pin.registrationPin {
+			return nil, nil, errors.Join(errors.New("shared Mac VM SSH keys changed"), pool.drain(vm))
+		}
+		g.controlDir = pin.controlDir
 	}
 	ref, err := pool.ref(vm.Name, "op-"+g.id)
 	if err != nil {
@@ -278,29 +289,38 @@ func (pool sharedMacPool) ref(name, id string) (*sharedMacPoolRef, error) {
 	return &sharedMacPoolRef{pool: pool, name: name, path: path, lock: lock}, nil
 }
 
-func (pool sharedMacPool) pin(p *Provider, name string) error {
+func (pool sharedMacPool) pin(p *Provider, name string) (*sharedMacPoolRef, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	prev := p.sharedPins[pool.key]
 	if prev != nil {
 		if prev.name == name {
-			return nil
+			return prev, nil
 		}
-		if err := prev.lock.Close(); err != nil {
-			return err
+		if err := prev.close(); err != nil {
+			return nil, err
 		}
 		delete(p.sharedPins, pool.key)
 	}
 	pin, err := pool.ref(name, "pin-"+p.session)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if pool.cua != nil {
+		pin.controlDir, err = os.MkdirTemp("/tmp", "dagger-mux-")
+		if err == nil {
+			pin.proxy, err = startCuaSSHProxy(cuaSSHDialer(pool.cua.dir, name))
+		}
+		if err != nil {
+			return nil, errors.Join(err, pin.close())
+		}
 	}
 	p.sharedPins[pool.key] = pin
 	if !p.closed && !p.sharedReaper {
 		p.sharedReaper = true
 		p.active.Go(p.reapSharedIdle)
 	}
-	return nil
+	return pin, nil
 }
 
 func (p *Provider) reapSharedIdle() {
@@ -339,7 +359,7 @@ func (p *Provider) reapSharedIdle() {
 			}
 			p.mu.Lock()
 			if p.sharedPins[pin.pool.key] == pin {
-				_ = pin.lock.Close()
+				_ = pin.close()
 				delete(p.sharedPins, pin.pool.key)
 			}
 			p.mu.Unlock()
@@ -496,8 +516,17 @@ func (pool sharedMacPool) drain(vm sharedMacVM) error {
 	return pool.write(vm)
 }
 
+func (r *sharedMacPoolRef) close() error {
+	r.proxy.close()
+	var err error
+	if r.controlDir != "" {
+		err = os.RemoveAll(r.controlDir)
+	}
+	return errors.Join(err, r.lock.Close())
+}
+
 func (r *sharedMacPoolRef) release(ctx context.Context, clean bool) (rerr error) {
-	defer func() { rerr = errors.Join(rerr, r.lock.Close()) }()
+	defer func() { rerr = errors.Join(rerr, r.close()) }()
 	return r.update(ctx, func(ctx context.Context, vm sharedMacVM) error {
 		if !clean {
 			if err := r.pool.drain(vm); err != nil {

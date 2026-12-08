@@ -76,7 +76,8 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	hostKey := append([]byte(name+" "), ssh.MarshalAuthorizedKey(keySigner.PublicKey())...)
 	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "known_hosts"), hostKey, 0600))
 	require.NoError(t, pool.write(sharedMacVM{Name: name, Ready: true, IdleUntil: time.Now().Add(time.Minute)}))
-	require.NoError(t, pool.pin(first, name))
+	_, err = pool.pin(first, name)
+	require.NoError(t, err)
 	m := machine{OS: "macos", Provider: "cua", Arch: "arm64"}
 	spans := tracetest.NewSpanRecorder()
 	traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
@@ -85,15 +86,21 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	defer parent.End()
 	g1, ref1, err := first.acquireSharedCua(ctx, m, key, "")
 	require.NoError(t, err)
-	defer g1.cuaSSH.close()
+
 	g2, ref2, err := second.acquireSharedCua(ctx, m, key, "")
 	require.NoError(t, err)
-	defer g2.cuaSSH.close()
+
 	require.Equal(t, name, g1.parent.vm)
 	require.Equal(t, name, g2.parent.vm)
 	require.NotEqual(t, g1.endpoint, g2.endpoint)
 	require.NoError(t, g2.config.verifyRegistrationPin())
-	require.Len(t, spans.Ended(), 2)
+	g3, ref3, err := first.acquireSharedCua(ctx, m, key, "")
+	require.NoError(t, err)
+	require.Equal(t, g1.endpoint, g3.endpoint)
+	require.Equal(t, g1.controlDir, g3.controlDir)
+	require.NotEqual(t, g1.controlDir, g2.controlDir)
+	require.NoError(t, ref3.release(t.Context(), true))
+	require.Len(t, spans.Ended(), 3)
 	for _, span := range spans.Ended() {
 		require.Equal(t, "Acquire shared Mac VM", span.Name())
 		require.Contains(t, span.Attributes(), attribute.String("dagger.mac.vm", name))
@@ -101,6 +108,7 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 
 	require.NoError(t, ref1.release(t.Context(), true))
 	require.NoError(t, first.Close())
+	require.NoDirExists(t, g1.controlDir)
 	require.Zero(t, deleted.Load())
 	require.FileExists(t, g2.config.KnownHostsFile)
 

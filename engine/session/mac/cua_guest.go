@@ -137,6 +137,19 @@ func cuaSSHDialer(dir, name string) func(context.Context) (net.Conn, error) {
 }
 
 func (g *guest) connectCuaSSH(dir, name string) error {
+	proxy, err := startCuaSSHProxy(cuaSSHDialer(dir, name))
+	if err != nil {
+		return err
+	}
+	if err := g.configureCuaSSH(dir, name, proxy); err != nil {
+		proxy.close()
+		return err
+	}
+	g.cuaSSH = proxy
+	return nil
+}
+
+func (g *guest) configureCuaSSH(dir, name string, proxy *cuaSSHProxy) error {
 	keyDir := filepath.Join(dir, name)
 	user := cuaImageSSHUser
 	if data, err := readBootstrapFile(keyDir, "username"); err == nil {
@@ -156,11 +169,7 @@ func (g *guest) connectCuaSSH(dir, name string) error {
 	if err != nil {
 		return err
 	}
-	g.cuaSSH, err = startCuaSSHProxy(cuaSSHDialer(dir, name))
-	if err != nil {
-		return err
-	}
-	g.endpoint = "ssh://" + user + "@" + g.cuaSSH.listener.Addr().String()
+	g.endpoint = "ssh://" + user + "@" + proxy.listener.Addr().String()
 	m.Endpoints = []string{g.endpoint}
 	return nil
 }
