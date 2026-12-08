@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
+	"github.com/dagger/dagger/util/hashutil"
 )
 
 func init() {
@@ -315,6 +316,7 @@ func (opts *LLMCallOpts) reportPartialUsage(ctx context.Context, usage LLMTokenU
 type LLMResponse struct {
 	Content    []*LLMContentBlock
 	TokenUsage LLMTokenUsage
+	replayKey  string // endpoint that actually answered, including after retries
 
 	// DisplaySpans are the OTel spans a provider created to stream this turn's
 	// content live (thinking, text, tool-call arguments), in close order. The
@@ -981,6 +983,10 @@ type LLMMessage struct {
 	// prompt. Empty means caller-owned/unowned. This is independent of mailbox
 	// Origin and is never sent to a model as prompt text or attribution.
 	CompositionOwner string `json:"composition_owner,omitempty"`
+
+	// ReplayKey scopes provider-private assistant content; not part of the
+	// public transcript. The withResponse recipe preserves it across restores.
+	ReplayKey string `json:"replay_key,omitempty"`
 }
 
 func (*LLMMessage) TypeDescription() string {
@@ -1796,10 +1802,21 @@ func (llm *LLM) WithSystemPromptOwner(prompt, owner string) *LLM {
 // WithResponse appends an assistant response to the message history.
 // The content blocks come directly from the LLMResponse.
 func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage) *LLM {
+	return llm.WithResponseReplayKey(blocks, tokenUsage, "")
+}
+
+func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key string) *LLM {
+	if key == "" {
+		// Older recipes and caller-authored withResponse calls have no resolved
+		// endpoint. Scope these to their receiver's model/provider selection,
+		// without consulting live configuration when rebuilding history.
+		key = llm.selectedReplayKey()
+	}
 	llm = llm.Clone()
 	llm.measureSettled(tokenUsage)
 	llm.Messages = append(llm.Messages, &LLMMessage{
 		Role:       LLMMessageRoleAssistant,
+		ReplayKey:  key,
 		Content:    cloneLLMContent(blocks),
 		TokenUsage: &tokenUsage,
 	})
@@ -2621,6 +2638,48 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 	}
 }
 
+func (llm *LLM) selectedReplayKey() string {
+	return hashutil.HashStrings("selection", llm.provider, llm.model).String()
+}
+
+// Hash rather than record raw routing configuration (a custom base URL may
+// be private; a recording's model name contains the entire recording).
+func (ep *LLMEndpoint) replayKey() string {
+	return hashutil.HashStrings("endpoint", string(ep.Provider), ep.Model, ep.BaseURL, ep.apiCompat, ep.azureVersion).String()
+}
+
+// replayHistory is a request-only view. Never sanitize in place: a branch
+// switching back to the original endpoint still needs its exact signatures.
+func (llm *LLM) replayHistory(history []*LLMMessage, ep *LLMEndpoint) []*LLMMessage {
+	key, selected := ep.replayKey(), llm.selectedReplayKey()
+	projected := make([]*LLMMessage, 0, len(history))
+	for _, msg := range history {
+		if msg.Role != LLMMessageRoleAssistant || msg.ReplayKey == key || msg.ReplayKey == selected {
+			projected = append(projected, msg)
+			continue
+		}
+		copy := *msg
+		copy.Content = make([]*LLMContentBlock, 0, len(msg.Content))
+		firstCall := true
+		for _, block := range msg.Content {
+			if block.Kind == LLMContentThinking {
+				continue
+			}
+			b := *block
+			b.Signature = ""
+			if firstCall && b.Kind == LLMContentToolCall {
+				b.Signature = ep.importedCallSignature()
+				firstCall = false
+			}
+			copy.Content = append(copy.Content, &b)
+		}
+		if len(copy.Content) > 0 {
+			projected = append(projected, &copy)
+		}
+	}
+	return projected
+}
+
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
@@ -2663,7 +2722,7 @@ func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, me
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		res, sendErr = client.SendQuery(ctx, messages, tools, &opts)
+		res, sendErr = client.SendQuery(ctx, llm.replayHistory(messages, ep), tools, &opts)
 		if sendErr != nil {
 			var finished *ModelFinishedError
 			if errors.As(sendErr, &finished) {
@@ -2690,6 +2749,7 @@ func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, me
 			// For now, just return the error to signal backoff to retry.
 			return sendErr
 		}
+		res.replayKey = ep.replayKey()
 		// Success, stop retrying
 		return nil
 	}, backoff.WithContext(b, ctx))
@@ -2702,7 +2762,11 @@ func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, me
 // responseSelector builds the withResponse selector that records the model's
 // reply - its content blocks and token usage - as a new node in the LLM DAG.
 func responseSelector(res *LLMResponse) (dagql.Selector, error) {
-	return responseSelectorFromBlocks(res.Content, res.TokenUsage)
+	sel, err := responseSelectorFromBlocks(res.Content, res.TokenUsage)
+	if err == nil && res.replayKey != "" {
+		sel.Args = append(sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(res.replayKey))})
+	}
+	return sel, err
 }
 
 // contentBlockInputMap uses GraphQL's lowerCamel field names recursively.
