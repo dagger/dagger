@@ -136,7 +136,28 @@ class MyModule:
 
 Functions may be synchronous or `async`. Use `async def` whenever you `await` a Dagger API call that returns a leaf value (`stdout()`, `entries()`, `sync()`, `publish()`, …). Lazy chains that return Dagger objects (`Container`, `Directory`, …) do not need to be awaited and can be returned directly.
 
-You can run multiple Dagger calls concurrently with `anyio` task groups or `asyncio.gather`, since each call is an independent coroutine.
+### Read two results concurrently
+
+`dagger check` runs independent checks in parallel. When one function needs two independent results, use an `asyncio.TaskGroup` (Python 3.11 or later) to start both reads before awaiting either one:
+
+```python
+import asyncio
+
+import dagger
+from dagger import function, object_type
+
+
+@object_type
+class MyModule:
+    @function
+    async def reports(self, lint: dagger.File, test: dagger.File) -> list[str]:
+        async with asyncio.TaskGroup() as group:
+            lint_text = group.create_task(lint.contents())
+            test_text = group.create_task(test.contents())
+        return [lint_text.result(), test_text.result()]
+```
+
+The group waits for both tasks. If one read raises an exception, the group cancels the other and propagates the failure instead of returning a partial report.
 
 ### Fields, state, and constructors
 
@@ -644,22 +665,35 @@ class MyModule:
             .sync()
         )
 
-    @function
-    @check
-    async def test(self) -> None:
-        """Run unit tests"""
-        await (
+    def _pytest(self, expect: dagger.ReturnType) -> dagger.Container:
+        return (
             dag.container()
             .from_("python:3.12")
             .with_directory("/app", self.source)
             .with_workdir("/app")
             .with_exec(["pip", "install", "pytest", "-e", "."])
-            .with_exec(["pytest"])
-            .sync()
+            .with_exec(["pytest", "--junitxml=/tmp/junit.xml"], expect=expect)
         )
+
+    @function
+    @check
+    async def test(self) -> None:
+        await self._pytest(dagger.ReturnType.SUCCESS).sync()
+
+    @function
+    def test_report(self) -> dagger.File:
+        return self._pytest(dagger.ReturnType.ANY).file("/tmp/junit.xml")
 ```
 
-Apply both decorators with `@function` on top, then `@check` directly above the method. `dagger check` discovers and runs every check.
+Apply both decorators with `@function` on top, then `@check` directly above the method. The `test` check requires pytest to exit successfully. The separate `test_report` function accepts a nonzero exit from pytest so it can return the JUnit file even when a test fails. It still fails if dependency installation fails or pytest never writes the file.
+
+For a module installed as `my-module`, save the report with:
+
+```shell
+dagger api call my-module test-report --output=./junit.xml
+```
+
+Use `dagger check` for the pass/fail decision, not the exit status of the report export.
 
 A **generator** returns a `dagger.Changeset` describing changes to apply to the source. Combine `@function` with `@generate`:
 
