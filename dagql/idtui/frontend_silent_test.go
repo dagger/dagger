@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/util/cleanups"
 	telemetry "github.com/dagger/otel-go"
 )
@@ -32,6 +34,9 @@ type silentSpan struct {
 	causes, bare []int
 	// output is the digest of what the span produced, as a call's is.
 	output string
+	// resume is the output of another span it resumes, which the DB links
+	// it to as to a cause.
+	resume string
 }
 
 var silentTraceID = trace.TraceID{1}
@@ -67,9 +72,15 @@ func (s silentSpan) snapshot(ended bool) sdktrace.ReadOnlySpan {
 		stub.Links = append(stub.Links, sdktrace.Link{SpanContext: silentSpanContext(to)})
 	}
 	if s.output != "" {
-		stub.Attributes = append(stub.Attributes,
-			attribute.String(telemetry.DagDigestAttr, "xxh3:call-"+s.output),
-			attribute.String(telemetry.DagOutputAttr, s.output))
+		// a call carries its digest from the start, and names its output
+		// once it ended
+		stub.Attributes = append(stub.Attributes, attribute.String(telemetry.DagDigestAttr, "xxh3:call-"+s.output))
+		if ended {
+			stub.Attributes = append(stub.Attributes, attribute.String(telemetry.DagOutputAttr, s.output))
+		}
+	}
+	if s.resume != "" {
+		stub.Attributes = append(stub.Attributes, attribute.String(telemetryattrs.UIResumeOutputAttr, s.resume))
 	}
 	if ended {
 		stub.EndTime = start.Add(time.Second)
@@ -105,10 +116,10 @@ func silentSnapshots(spans []silentSpan, primary int, order string) []sdktrace.R
 			reversed[len(spans)-1-i] = s
 		}
 		both(reversed)
-	case "primary last":
+	case "primary last", "creators last":
 		var rest, last []silentSpan
 		for _, s := range spans {
-			if s.id == primary {
+			if (order == "primary last" && s.id == primary) || (order == "creators last" && s.output != "") {
 				last = append(last, s)
 			} else {
 				rest = append(rest, s)
@@ -141,6 +152,36 @@ func silentSnapshots(spans []silentSpan, primary int, order string) []sdktrace.R
 	return snaps
 }
 
+// silentBatches lists what the exporter is called with, in an order of
+// arrival. "one batch" sends the spans of batch last, running and then
+// ended, the ended ones in a single call in the order given.
+func silentBatches(spans []silentSpan, primary int, batch []int, order string) [][]sdktrace.ReadOnlySpan {
+	chunk := func(snaps []sdktrace.ReadOnlySpan) (batches [][]sdktrace.ReadOnlySpan) {
+		for i := 0; i < len(snaps); i += 7 {
+			batches = append(batches, snaps[i:min(i+7, len(snaps))])
+		}
+		return batches
+	}
+	if order != "one batch" {
+		return chunk(silentSnapshots(spans, primary, order))
+	}
+	var rest []silentSpan
+	byID := map[int]silentSpan{}
+	for _, s := range spans {
+		byID[s.id] = s
+		if !slices.Contains(batch, s.id) {
+			rest = append(rest, s)
+		}
+	}
+	batches := chunk(silentSnapshots(rest, primary, "forward"))
+	var running, ended []sdktrace.ReadOnlySpan
+	for _, id := range batch {
+		running = append(running, byID[id].snapshot(false))
+		ended = append(ended, byID[id].snapshot(true))
+	}
+	return append(batches, running, ended)
+}
+
 func silentLog(span int, body string, attrs ...attribute.KeyValue) sdklog.Record {
 	record := frontendTestLogRecord(silentSpanContext(span).SpanID(), attribute.StringValue(body), attrs...)
 	record.SetTraceID(silentTraceID)
@@ -157,6 +198,18 @@ type silentScenario struct {
 	wantExit string
 	// wantOut is what it prints, if it isn't the primary span's output.
 	wantOut string
+	// replay is a trace replayed from its store (`dagger trace`), not a live
+	// session: the primary span is the creator of a digest that text arrives
+	// for before the span does, wantContains is what it prints too, and
+	// everything is retained.
+	replay       bool
+	wantContains string
+	// orderDependent says the exit depends on the order of arrival, as when
+	// a span that resumes an output links to the creator of it that
+	// arrived last by then: only the two frontends are compared. batch is
+	// the spans whose ended snapshots are sent in a single call, last.
+	orderDependent bool
+	batch          []int
 }
 
 // silentSessionSpans is a session's spans: a root, the primary span under
@@ -242,6 +295,70 @@ func silentScenarios() []silentScenario {
 			wantExit: "nil",
 		},
 		{
+			name: "failure through a resumed output",
+			spans: silentSessionSpans(
+				silentSpan{id: 30, parent: 5, output: "xxh3:resumed", causes: []int{2}},
+				silentSpan{id: 31, parent: 5, failed: true, resume: "xxh3:resumed"},
+			),
+			primary:  2,
+			wantExit: "exit 1",
+		},
+		{
+			name: "a resumed output whose creator doesn't reach the primary",
+			spans: silentSessionSpans(
+				silentSpan{id: 30, parent: 5, output: "xxh3:resumed"},
+				silentSpan{id: 31, parent: 5, failed: true, resume: "xxh3:resumed"},
+			),
+			primary:  2,
+			wantExit: "nil",
+		},
+		{
+			name:         "the primary span is the creator of a digest",
+			spans:        silentSessionSpans(silentSpan{id: 2, parent: 1, output: "xxh3:primary"}),
+			primary:      2,
+			wantExit:     "nil",
+			replay:       true,
+			wantContains: "replayed\n",
+		},
+		{
+			// the earlier creator leads to the primary, the later one, deep
+			// and with no links, would fold: the failure stops at it if the
+			// resumer comes after both
+			name: "two creators of a resumed output, the later one with no links",
+			spans: silentSessionSpans(
+				silentSpan{id: 30, parent: 5, output: "xxh3:resumed", causes: []int{2}},
+				silentSpan{id: 31, parent: 101, output: "xxh3:resumed"},
+				silentSpan{id: 32, parent: 5, failed: true, resume: "xxh3:resumed"},
+			),
+			primary:        2,
+			orderDependent: true,
+			batch:          []int{30, 32, 31},
+		},
+		{
+			name: "two creators of a resumed output, the earlier one with no links",
+			spans: silentSessionSpans(
+				silentSpan{id: 30, parent: 101, output: "xxh3:resumed"},
+				silentSpan{id: 31, parent: 5, output: "xxh3:resumed", causes: []int{2}},
+				silentSpan{id: 32, parent: 5, failed: true, resume: "xxh3:resumed"},
+			),
+			primary:        2,
+			orderDependent: true,
+			batch:          []int{30, 32, 31},
+		},
+		{
+			name: "three creators of a resumed output",
+			spans: silentSessionSpans(
+				silentSpan{id: 30, parent: 5, output: "xxh3:resumed", causes: []int{2}},
+				silentSpan{id: 31, parent: 101, output: "xxh3:resumed"},
+				silentSpan{id: 32, parent: 5, output: "xxh3:resumed", bare: []int{2}},
+				silentSpan{id: 33, parent: 5, failed: true, resume: "xxh3:resumed"},
+				silentSpan{id: 34, parent: 102, failed: true, resume: "xxh3:resumed"},
+			),
+			primary:        2,
+			orderDependent: true,
+			batch:          []int{30, 33, 31, 34, 32},
+		},
+		{
 			name:     "the command's error",
 			spans:    silentSessionSpans(),
 			primary:  2,
@@ -272,10 +389,15 @@ func (sc silentScenario) run(t *testing.T, fe *frontendPlain, out *strings.Build
 		}
 		stderr := attribute.Int(telemetry.StdioStreamAttr, 2)
 		export(silentLog(sc.primary, "starting\n", stderr))
-		snaps := silentSnapshots(sc.spans, sc.primary, order)
-		for i := 0; i < len(snaps); i += 7 {
-			require.NoError(t, fe.SpanExporter().ExportSpans(ctx, snaps[i:min(i+7, len(snaps))]))
-			if i == 14 {
+		if sc.replay {
+			export(
+				silentLog(3, "replayed\n", stderr, attribute.String(telemetry.DagDigestAttr, "xxh3:primary")),
+				silentLog(3, "stranger\n", stderr, attribute.String(telemetry.DagDigestAttr, "xxh3:stranger")),
+			)
+		}
+		for i, batch := range silentBatches(sc.spans, sc.primary, sc.batch, order) {
+			require.NoError(t, fe.SpanExporter().ExportSpans(ctx, batch))
+			if i == 2 {
 				export(
 					// another span's output, and the creator's, routed by digest
 					silentLog(3, "elsewhere\n", stderr),
@@ -299,32 +421,65 @@ func (sc silentScenario) run(t *testing.T, fe *frontendPlain, out *strings.Build
 }
 
 // A silent frontend prints what a plain one does, and ends the command the
-// same way, whatever order the spans arrive in: its DB keeps the spans a
-// failure travels through to the primary, and nothing else.
+// same way, whatever order the spans arrive in: once it is told the session
+// is a live one, its DB keeps the spans a failure travels through to the
+// primary, and nothing else; for a trace replayed from its store, which it is
+// not told of, it keeps everything.
 func TestSilentMatchesFullPlain(t *testing.T) {
-	for _, sc := range silentScenarios() {
-		for _, order := range []string{"forward", "reverse", "shuffled", "primary last"} {
-			t.Run(sc.name+"/"+order, func(t *testing.T) {
-				var fullOut, silentOut strings.Builder
-				full := NewPlain(&fullOut).(*frontendPlain)
-				silent := NewSilent(&silentOut).(*frontendPlain)
-				require.NotNil(t, silent.db.Fold(), "the silent frontend's DB folds")
-				require.Nil(t, full.db.Fold())
-
-				fullPrinted, fullExit := sc.run(t, full, &fullOut, order)
-				silentPrinted, silentExit := sc.run(t, silent, &silentOut, order)
-
-				// what the scenario says happens, of a plain frontend first
-				wantPrinted := sc.wantOut
-				if wantPrinted == "" {
-					wantPrinted = "starting\nworking\ndone\n"
+	for _, live := range []bool{true, false} {
+		for _, sc := range silentScenarios() {
+			if live && sc.replay {
+				// the primary span of a live session is no creator of a digest
+				continue
+			}
+			orders := []string{"forward", "reverse", "shuffled", "primary last", "creators last"}
+			if sc.batch != nil {
+				orders = append(orders, "one batch")
+			}
+			for _, order := range orders {
+				mode := "replayed"
+				if live {
+					mode = "live"
 				}
-				require.Equal(t, sc.wantExit, fullExit)
-				require.Equal(t, wantPrinted, fullPrinted)
-				// and the silent frontend does the same
-				require.Equal(t, fullExit, silentExit)
-				require.Equal(t, fullPrinted, silentPrinted)
-			})
+				t.Run(mode+"/"+sc.name+"/"+order, func(t *testing.T) {
+					var fullOut, silentOut strings.Builder
+					full := NewPlain(&fullOut).(*frontendPlain)
+					silent := NewSilent(&silentOut, true).(*frontendSilent)
+					require.NotNil(t, silent.db.Fold(), "the silent frontend's DB folds")
+					require.Nil(t, full.db.Fold())
+					if live {
+						silent.SetSpanQuery(dagui.TraceID{TraceID: silentTraceID}, nil)
+					}
+
+					fullPrinted, fullExit := sc.run(t, full, &fullOut, order)
+					silentPrinted, silentExit := sc.run(t, silent.frontendPlain, &silentOut, order)
+
+					// what the scenario says happens, of a plain frontend first
+					if !sc.orderDependent {
+						require.Equal(t, sc.wantExit, fullExit)
+					}
+					if sc.wantContains != "" {
+						require.Contains(t, fullPrinted, sc.wantContains)
+						require.NotContains(t, fullPrinted, "stranger")
+					} else {
+						wantPrinted := sc.wantOut
+						if wantPrinted == "" {
+							wantPrinted = "starting\nworking\ndone\n"
+						}
+						require.Equal(t, wantPrinted, fullPrinted)
+					}
+					// and the silent frontend does the same
+					require.Equal(t, fullExit, silentExit)
+					require.Equal(t, fullPrinted, silentPrinted)
+					// having folded, or not
+					stats := silent.db.Fold().Stats()
+					if live {
+						require.Less(t, stats.Retained, stats.Spans)
+					} else {
+						require.Equal(t, stats.Spans, stats.Retained)
+					}
+				})
+			}
 		}
 	}
 }
@@ -373,7 +528,9 @@ func TestSilentFolds(t *testing.T) {
 	})
 
 	t.Run("silent frontend", func(t *testing.T) {
-		fe := NewSilent(&strings.Builder{}).(*frontendPlain)
+		silent := NewSilent(&strings.Builder{}, true).(*frontendSilent)
+		silent.SetSpanQuery(dagui.TraceID{TraceID: silentTraceID}, nil)
+		fe := silent.frontendPlain
 		feed(t, fe)
 		stats := fe.db.Fold().Stats()
 		require.Equal(t, len(spans), stats.Spans, "every span is received")
@@ -385,9 +542,41 @@ func TestSilentFolds(t *testing.T) {
 		require.Empty(t, fe.testLogs)
 	})
 
+	t.Run("a silent frontend keeps every span until it's told the live trace", func(t *testing.T) {
+		silent := NewSilent(&strings.Builder{}, true).(*frontendSilent)
+		fe := silent.frontendPlain
+		feed(t, fe)
+		stats := fe.db.Fold().Stats()
+		require.Equal(t, len(spans), stats.Retained)
+		require.Len(t, fe.db.Spans.Order, len(spans))
+		require.False(t, fe.db.PrimaryLogsOnly)
+		require.Empty(t, fe.data, "and still nothing to print per span")
+	})
+
+	t.Run("and of no other trace", func(t *testing.T) {
+		silent := NewSilent(&strings.Builder{}, true).(*frontendSilent)
+		silent.SetSpanQuery(dagui.TraceID{TraceID: trace.TraceID{2}}, nil)
+		feed(t, silent.frontendPlain)
+		require.Len(t, silent.db.Spans.Order, len(spans))
+	})
+
+	t.Run("a silent frontend that draws the spans keeps every one, and no printing data", func(t *testing.T) {
+		silent := NewSilent(&strings.Builder{}, false).(*frontendSilent)
+		silent.SetSpanQuery(dagui.TraceID{TraceID: silentTraceID}, nil)
+		fe := silent.frontendPlain
+		require.Nil(t, fe.db.Fold())
+		feed(t, fe)
+		require.Len(t, fe.db.Spans.Order, len(spans))
+		require.True(t, fe.db.PrimaryLogsOnly)
+		require.Empty(t, fe.data)
+		require.Empty(t, fe.testLogs)
+	})
+
 	t.Run("NoFoldEnv keeps every span, and still no printing data", func(t *testing.T) {
 		t.Setenv(NoFoldEnv, "1")
-		fe := NewSilent(&strings.Builder{}).(*frontendPlain)
+		silent := NewSilent(&strings.Builder{}, true).(*frontendSilent)
+		silent.SetSpanQuery(dagui.TraceID{TraceID: silentTraceID}, nil)
+		fe := silent.frontendPlain
 		require.Nil(t, fe.db.Fold())
 		feed(t, fe)
 		require.Len(t, fe.db.Spans.Order, len(spans))

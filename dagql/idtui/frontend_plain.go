@@ -322,6 +322,12 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 		return err
 	}
 	if fe.silent {
+		// nothing is printed per span: the text parked for a digest that
+		// reached its creator is in the primary span's output already
+		// (DB.PrimaryLogs)
+		for _, span := range spans {
+			fe.db.DrainResolvedLogs(dagui.SpanID{SpanID: span.SpanContext().SpanID()})
+		}
 		return nil
 	}
 

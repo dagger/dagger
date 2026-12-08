@@ -1026,10 +1026,7 @@ func canOpenShellOnError(progress string, stdinIsTTY bool) bool {
 // newSilentFrontend builds the frontend of a silent run: one that folds the
 // spans it receives, unless a dot file draws them all (--dot-output).
 func newSilentFrontend(w io.Writer) idtui.Frontend {
-	if opts.DotOutputFilePath != "" {
-		return idtui.NewPlain(w)
-	}
-	return idtui.NewSilent(w)
+	return idtui.NewSilent(w, opts.DotOutputFilePath == "")
 }
 
 // resolveProgressFrontend settles the progress mode and builds the matching

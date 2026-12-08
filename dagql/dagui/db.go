@@ -184,10 +184,11 @@ type DB struct {
 	// PrimaryLogsOnly makes the DB keep the text of the primary span's logs
 	// alone, for a frontend that prints nothing else (--silent): text routed
 	// to any other span is dropped as it arrives, and text naming a digest
-	// whose creator has not arrived is not parked for it. The primary span
-	// is started by the CLI itself, so it is never the creator of a digest
-	// (see routeLog); dropping the parked text loses nothing it could route
-	// to the primary. Semantic records are still ingested.
+	// whose creator has not arrived is not parked for it. That is exact when
+	// the primary span is one the CLI started itself, which is never the
+	// creator of a digest (see routeLog), as in a live session; not in a
+	// trace replayed from its store, whose primary span may be one. Semantic
+	// records are still ingested.
 	PrimaryLogsOnly bool
 
 	// PartialTrace marks a DB holding only part of a trace, loaded in parts

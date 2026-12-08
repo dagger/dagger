@@ -62,7 +62,9 @@ func silentFootprint(b testing.TB, shape, mode string, n int) (bytesPerSpan, ret
 	runtime.ReadMemStats(&before)
 	var fe *frontendPlain
 	if mode == "silent" {
-		fe = NewSilent(io.Discard).(*frontendPlain)
+		silent := NewSilent(io.Discard, true).(*frontendSilent)
+		silent.SetSpanQuery(dagui.TraceID{TraceID: tr.Stub(0, false).SpanContext().TraceID()}, nil)
+		fe = silent.frontendPlain
 	} else {
 		fe = NewPlain(io.Discard).(*frontendPlain)
 	}

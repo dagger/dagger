@@ -126,8 +126,15 @@ type FoldOptions struct {
 	// Foldable reports whether the spans of a trace may fold: those Load
 	// can read back. Nil folds every trace's.
 	Foldable func(trace TraceID) bool
+	// RetainOutputLinks retains the spans the DB links by output: the
+	// creators of an output (the calls that produced one) and the spans that
+	// resume one. A span that resumes an output is linked to the creator of
+	// it that started last of those that arrived (DB.maybeResumeOutput), and
+	// failure travels through that link, so a frontend that reads no span
+	// back keeps them all, to choose as a DB that folds nothing does.
+	RetainOutputLinks bool
 	// NoFoldedCalls keeps no call for folded spans: for a frontend that
-	// renders no row (--silent), whose rows would read them, and for
+	// renders no row (--silent), where nothing would read them, and for
 	// measurement.
 	NoFoldedCalls bool
 	// Asked is called when rendering first asks about folded spans by digest
@@ -439,6 +446,8 @@ type foldInfo struct {
 	// callDigest and callPayload are the call the span carries, if any,
 	// and output the digest of what it produced.
 	callDigest, callPayload, output string
+	// resume is the output of another span it resumes.
+	resume string
 	// linked holds the targets of its cause and error-origin links, which
 	// are retained with it; causes those of its cause links, and waits
 	// those of its wait links.
@@ -499,6 +508,8 @@ func otelFoldInfo(s sdktrace.ReadOnlySpan) foldInfo {
 			info.callPayload = attr.Value.AsString()
 		case telemetry.DagOutputAttr:
 			info.output = attr.Value.AsString()
+		case telemetryattrs.UIResumeOutputAttr:
+			info.resume = attr.Value.AsString()
 		default:
 			info.flags |= foldAttrFlag(key, attr.Value.AsBool(), attr.Value.AsString())
 		}
@@ -525,7 +536,7 @@ func otelFoldInfo(s sdktrace.ReadOnlySpan) foldInfo {
 
 func snapshotFoldInfo(s *SpanSnapshot) foldInfo {
 	info := foldInfo{id: s.ID, parent: s.ParentID, trace: s.TraceID, start: s.StartTime, end: s.EndTime, name: s.Name,
-		callDigest: s.CallDigest, callPayload: s.CallPayload, output: s.Output}
+		callDigest: s.CallDigest, callPayload: s.CallPayload, output: s.Output, resume: s.ResumeOutput}
 	set := func(on bool, flag foldState) {
 		if on {
 			info.flags |= flag
@@ -790,7 +801,7 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 	if !retained {
 		f.setCategory(i, info.cat)
 		// a root is the primary row, until another is set
-		if !info.parent.IsValid() || f.shouldRetain(i) || f.isWanted(info) || (f.opts.Foldable != nil && !f.opts.Foldable(info.trace)) {
+		if !info.parent.IsValid() || f.shouldRetain(i) || f.isWanted(info) || f.linkedByOutput(info) || (f.opts.Foldable != nil && !f.opts.Foldable(info.trace)) {
 			f.promote(i, i)
 			retained = true
 		}
@@ -823,6 +834,14 @@ func (f *Fold) ingest(info foldInfo, fill bool) bool { //nolint:gocyclo // one p
 }
 
 const noSpan = ^uint32(0)
+
+// linkedByOutput reports whether an arriving span is one that
+// FoldOptions.RetainOutputLinks retains: a call that produced an output, as
+// the DB registers its creators (DB.integrateSpan), or a span that resumes
+// one.
+func (f *Fold) linkedByOutput(info foldInfo) bool {
+	return f.opts.RetainOutputLinks && ((info.callDigest != "" && info.output != "") || info.resume != "")
+}
 
 func (f *Fold) shouldRetain(i uint32) bool {
 	if p := f.parent[i]; p != 0 && f.state[p-1]&(foldExpanded|foldOpenAll) != 0 {
