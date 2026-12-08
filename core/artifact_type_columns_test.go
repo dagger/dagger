@@ -176,7 +176,7 @@ func TestArtifactScopeKeepsCompiledDimensions(t *testing.T) {
 // artifacts for the names, and a stored selection that kept the others' roots
 // would hold modules nothing in it can reach.
 func TestArtifactSchemaKeepsOnlySelectedModulesCollections(t *testing.T) {
-	ctx := dagql.ContextWithCall(t.Context(), &dagql.ResultCall{View: call.View(ArtifactTypeColumnsVersion)})
+	ctx := t.Context()
 	item := func(module, field, collection string) *Artifact {
 		root := &ModTreeNode{Name: module, Parent: &ModTreeNode{}}
 		return &Artifact{ModuleName: module, TypeName: "File", Path: []string{module, field},

@@ -779,7 +779,22 @@ func (a *Artifacts) selectorForURI() (ArtifactSelector, error) {
 	if sel.Matrix == "" && !slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys }) {
 		return sel, nil
 	}
-	installs := a.collectionInstalls()
+	return a.qualifyMatrixSelector(sel)
+}
+
+func (a *Artifacts) qualifyMatrixSelector(sel ArtifactSelector) (ArtifactSelector, error) {
+	installs := map[string]map[string]bool{}
+	for _, root := range a.CollectionRoots {
+		node := root.Node
+		if node == nil || node.CollectionDimension == nil {
+			continue
+		}
+		id := node.CollectionDimension.CollectionType
+		if installs[id] == nil {
+			installs[id] = map[string]bool{}
+		}
+		installs[id][node.CollectionInstall] = true
+	}
 	qualified := func(f ArtifactDimensionFilter) bool {
 		prefixes := installs[f.Dimension]
 		return f.Keys != nil && (len(prefixes) > 1 || len(prefixes) == 1 && !prefixes[""])
@@ -823,22 +838,6 @@ func (a *Artifacts) selectorForURI() (ArtifactSelector, error) {
 		sel.addDimension(f)
 	}
 	return sel, nil
-}
-
-func (a *Artifacts) collectionInstalls() map[string]map[string]bool {
-	installs := map[string]map[string]bool{}
-	for _, root := range a.CollectionRoots {
-		node := root.Node
-		if node == nil || node.CollectionDimension == nil {
-			continue
-		}
-		id := node.CollectionDimension.CollectionType
-		if installs[id] == nil {
-			installs[id] = map[string]bool{}
-		}
-		installs[id][node.CollectionInstall] = true
-	}
-	return installs
 }
 
 // A complete matrix can make a type filter redundant, including on empty collections.
