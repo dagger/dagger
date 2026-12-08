@@ -9,9 +9,13 @@ description: Handle quick, repeatable Dagger repository maintenance chores. Use 
 
 Use this checklist when asked to bump Go.
 
-1. Update the Go version string in `engine/distconsts/consts.go`:
+1. Update the Go version string in `.dagger/modules/engine-dev/build-settings.toml`, then regenerate the engine's constants with `dagger generate -y engine-dev/engine-constants`:
 
-- `GolangVersion = "X.Y.Z"`
+- `golangVersion = "X.Y"`
+
+1. Update the Go toolchain image in `engine/distconsts/consts.go` to the one that dagger/go builds in at that version:
+
+- `const GoSDKGolangImage = "golang:X.Y-alpine@sha256:..."`
 
 1. Update the Go version that dagger/go builds dagger/dagger's own CLI and codegen with:
 

@@ -268,7 +268,7 @@ type GoClientDev {
       .withDirectory("/src", src)
       .withWorkdir("/src/" + sourcePath)
     src
-      .withDirectory(sourcePath, coreCodegen.core(ctr, engine.introspectionJson))
+      .withDirectory(sourcePath, coreCodegen.core(ctr, engineSchema(ws: self.ws).introspectionJson))
       .changes(src)
   }
 

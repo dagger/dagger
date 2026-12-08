@@ -1,0 +1,104 @@
+"""
+Print the engine API schema from the engine source.
+
+The functions build cmd/introspect and run it. They build no engine image
+and start no engine.
+"""
+type EngineSchema {
+  """
+  The repository that holds the engine source.
+  """
+  let ws: Workspace!
+
+  """
+  The engine API schema as introspection JSON. Client libraries are
+  generated from this file. It is the answer of the engine to an
+  introspection query from a client of its own version.
+  """
+  introspectionJson: File! {
+    schema(["introspect"], "schema.json")
+  }
+
+  """
+  The engine API schema in the GraphQL schema language.
+  """
+  graphqlSchema(
+    """
+    API version of the schema, for example "v1.0.0". Default: the latest
+    API.
+    """
+    version: String = null,
+  ): File! {
+    schema(["--version=" + (version ?? ""), "schema"], "schema.graphqls")
+  }
+
+  """
+  The output of the introspect tool with args, in a file named name. The
+  tool is a static binary and reads no file, so it runs in an empty
+  container.
+  """
+  let schema(args: [String!]!, name: String!): File! {
+    container
+      .withFile("/usr/local/bin/introspect", introspect)
+      .withExec(["/usr/local/bin/introspect"] + args, redirectStdout: name)
+      .file(name)
+  }
+
+  """
+  The introspect tool for the engine's platform. It is built as engine-dev
+  builds the engine's binaries: same dagger/go module, same Go version, same
+  build flags, and no VCS stamp. The builds of this repository then share
+  each compiled package. The build flags are a copy of the flags of
+  buildBinary in engine-dev: change the two together. The schema does not
+  read the commit, and a stamp would build the tool again on each commit.
+  """
+  let introspect: File! {
+    # The source is the workspace of the build, so the content of the source
+    # is the key of the build, and the caller's session is not.
+    let src = source.asWorkspace
+    go(
+      version: goVersion,
+      # The engine uses the dockerfile2llb code of BuildKit, which needs
+      # these tags for COPY --exclude and COPY --parents.
+      buildFlags: ["-tags=dfexcludepatterns,dfparents", "-ldflags=-s -w"],
+    )
+      .module(ws: src, path: "cmd/introspect")
+      .packages(ws: src)
+      .get(key: "cmd/introspect")
+      .binary(ws: src)
+  }
+
+  """
+  The files that the build of cmd/introspect reads: the Go module files of
+  the repository root, and each directory that holds a package that
+  cmd/introspect imports. A directory is selected whole, so each file that
+  a package embeds is there. If cmd/introspect imports a package from a
+  directory that is not in this list, the build stops, and the directory
+  must be added.
+  """
+  let source: Directory! {
+    ws.directory("/", include: [
+      "go.mod",
+      "go.sum",
+      "analytics",
+      "auth",
+      "cmd/codegen/introspection",
+      "cmd/introspect",
+      "core",
+      "dagql",
+      "engine",
+      "internal",
+      "network",
+      "sdk/go",
+      "util",
+    ])
+  }
+
+  """
+  The Go version of the engine's build, from engine-dev's build settings.
+  """
+  let goVersion: String! {
+    let settings = TOML.decode(ws.file("/.dagger/modules/engine-dev/build-settings.toml").contents) :: {{golangVersion: String!}}!
+    settings.golangVersion
+  }
+}

@@ -545,8 +545,8 @@ func publishCheckRelease(ctx context.Context, source *dagger.Directory) (tag, ve
 
 func (env *publishCheckEnv) releaseEngine(ctx context.Context) (*dagger.Service, error) {
 	dev := enginedev.New(env.workspace, enginedev.EngineDevOpts{
-		SubnetNumber: 90,
-	}).IncrementSubnet()
+		SubnetNumber: 91,
+	})
 	networkCIDR, err := dev.NetworkCidr(ctx)
 	if err != nil {
 		return nil, err
