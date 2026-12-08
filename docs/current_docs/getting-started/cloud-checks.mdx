@@ -58,11 +58,13 @@ Find the row for `Set up Dagger`. It can take a moment to appear. Run the comman
 
 Green means that every Check passed. Future pushes and review updates that match the enabled sources will run the same checks on Cloud Engines.
 
-## No run for a commit
+## Troubleshooting
+
+### No run for a commit
 
 From the checkout, run `git remote get-url origin` and `dagger cloud checks status`. Confirm that the repository matches the one enabled in Cloud. Under **Sources**, check that the branch or review event is enabled. A push to a feature branch without an open review does not trigger the default configuration.
 
-## A run failed
+### A run failed
 
 Find the trace for the commit Cloud checked. For a pull request, use `dagger cloud traces list --pr NUMBER` if the tested SHA differs from the local HEAD.
 
