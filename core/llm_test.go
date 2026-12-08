@@ -79,7 +79,15 @@ func TestLLMModelSwapReplay(t *testing.T) {
 
 	client, requests := mediaRequestClient(t, "google")
 	request := sentMediaRequest(t, client, requests, append(llmTestHistory(), google.replayHistory(base.Messages)...))
-	require.Contains(t, string(request["contents"]), `"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="`)
+	var contents []struct {
+		Parts []struct {
+			ThoughtSignature string `json:"thoughtSignature"`
+		}
+	}
+	require.NoError(t, json.Unmarshal(request["contents"], &contents))
+	require.Equal(t, "skip_thought_signature_validator", contents[len(contents)-2].Parts[1].ThoughtSignature)
+	require.Empty(t, contents[len(contents)-2].Parts[2].ThoughtSignature)
+	require.Equal(t, google.ReplayKey(), (&LLMEndpoint{Provider: Google, Model: "models/gemini-3-pro"}).ReplayKey())
 	chat := &LLMEndpoint{Provider: OpenRouter, Model: "google/gemini-3-pro"}
 	messages, err := convertHistoryToOpenAI(chat.replayHistory(base.Messages))
 	require.NoError(t, err)

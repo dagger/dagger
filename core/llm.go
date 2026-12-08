@@ -2371,7 +2371,11 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 // ReplayKey identifies the logical provider/model, not a particular server,
 // account or credential. Hash because a recording model embeds a transcript.
 func (ep *LLMEndpoint) ReplayKey() string {
-	return hashutil.HashStrings(string(ep.Provider), ep.Model, ep.apiCompat).String()
+	model := ep.Model
+	if ep.Provider == Google && !strings.HasPrefix(model, "models/") && !strings.HasPrefix(model, "tunedModels/") {
+		model = "models/" + model // the native Gemini API's default collection
+	}
+	return hashutil.HashStrings(string(ep.Provider), model, ep.apiCompat).String()
 }
 
 // replayHistory is a request-only view. Never sanitize in place: a branch
