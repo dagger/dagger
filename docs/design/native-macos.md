@@ -322,7 +322,19 @@ Set `DAGGER_EXPERIMENTAL_MAC_HOST_BLOBS=1` on the provider host to test workspac
 
 The engine enables this path for `withExec` when its inputs qualify for persistent reuse and the command gets a shared VM. With `disableDaggerInDagger: true`, the provider can also copy output chunks to the host before releasing the worker. Each chunk is verified before it becomes available to another VM. An interrupted copy can leave complete chunks for the next run. The cache is private to the provider's OS user and holds up to 1 GiB or 4,096 chunks. Each provider process copies up to eight chunks at a time. DagQL still owns action results and VM snapshots.
 
-In a headless macOS 15.2 VM, eight alternating warm executions per configuration took a median of 35 ms with VM-local storage and 40 ms with synchronous mirroring to the physical Mac over SSH. A command producing a fresh 24 MiB artifact took 624 ms locally and 1,103 ms with the mirror (one run per configuration). These times cover input upload through result download on a running VM. After the writer VM was deleted, a fresh VM fetched the archive by digest and verified the output without executing the command. A host outage during output upload returned an error and exposed no partial result.
+A benchmark on macOS 15.3.1 ran the same CLI and engine with the host cache off and on. Each command read 24 MiB, wrote a transformed copy and returned the full workspace. A unique argument forced each command to execute. Both warm runs with the cache enabled reused all 68 archive chunks. The engine still downloaded about 50 MB of output per run.
+
+| Measurement | Cache off | Cache on |
+| --- | ---: | ---: |
+| First command, including VM boot (one run) | 35.29 s | 38.47 s |
+| Next two commands on the running VM | 4.58 s, 4.48 s | 3.90 s, 4.24 s |
+| Engine upload per warm command | 25,184,529 B | 17,072 B |
+
+Output transfer time also varied between runs. The byte counts show the effect of input reuse. More samples are needed to estimate the change in total run time. [Cache off trace](https://dagger.cloud/dagger/traces/52416e35f160e3ac49f26bbca759d8cd) · [Cache on trace](https://dagger.cloud/dagger/traces/cb83b9c4431c9ae4556d1bbe95da9f66)
+
+After the writer VM was deleted, a new VM reused all 68 input chunks. Using the writer's transformed output as a new input reused 24,302,148 of 25,167,872 archive bytes (96.6%). Changing 11 bytes of the original input required one new 458,172-byte chunk. Each command executed, and each exported file matched its expected SHA-256 digest. [Fresh VM trace](https://dagger.cloud/dagger/traces/4bd0887c44bda979cc342148f2c88674)
+
+An earlier experiment mirrored Buildbarn storage directly over SSH. In a headless macOS 15.2 VM, eight alternating warm executions per configuration took a median of 35 ms with VM-local storage and 40 ms with the mirror. A command producing a fresh 24 MiB artifact took 624 ms locally and 1,103 ms with the mirror (one run per configuration). These times cover input upload through result download on a running VM. After the writer VM was deleted, a fresh VM fetched the archive by digest and verified the output without executing the command. A host outage during output upload returned an error and exposed no partial result.
 
 The action identity must include the VM state identity, container input identity, command, environment, execution method and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
 
