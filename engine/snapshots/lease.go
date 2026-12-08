@@ -295,4 +295,3 @@ func (cm *snapshotManager) LeaseExistingSnapshot(ctx context.Context, snapshotID
 	// still exists, now that the lease holds it.
 	return cm.GetBySnapshotID(ctx, snapshotID)
 }
-
