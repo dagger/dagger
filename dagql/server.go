@@ -2149,10 +2149,11 @@ func selectorFromLoadedCall(ctx context.Context, frame *ResultCall, baseObj AnyO
 		args = append(args, NamedInput{Name: argSpec.Name, Value: input})
 	}
 	return Selector{
-		Field: frame.Field,
-		Args:  args,
-		Nth:   int(frame.Nth),
-		View:  view,
+		fromRecipe: true,
+		Field:      frame.Field,
+		Args:       args,
+		Nth:        int(frame.Nth),
+		View:       view,
 	}, nil
 }
 
@@ -3088,10 +3089,11 @@ func (sel Selection) Name() string {
 
 // Selector specifies how to retrieve a value from an Result.
 type Selector struct {
-	Field string
-	Args  []NamedInput
-	Nth   int
-	View  call.View
+	fromRecipe bool
+	Field      string
+	Args       []NamedInput
+	Nth        int
+	View       call.View
 
 	// ReadVerifyNoExec asks that the call be answered from the cache alone:
 	// if it would have to run anything, it fails with a miss instead. It is

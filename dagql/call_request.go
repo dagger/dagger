@@ -11,6 +11,10 @@ import (
 type CallRequest struct {
 	*ResultCall
 
+	// FromRecipe means this selector came from a recorded call, not a fresh
+	// invocation. Hooks must not infer missing provenance from today's session.
+	FromRecipe bool
+
 	ConcurrencyKey string
 
 	// CrossSessionJoin lets the call join a run of another session, and other

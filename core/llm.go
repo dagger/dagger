@@ -1810,13 +1810,6 @@ func (llm *LLM) WithResponse(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage
 }
 
 func (llm *LLM) WithResponseReplayKey(blocks []*LLMContentBlock, tokenUsage LLMTokenUsage, key string) *LLM {
-	// Legacy recipes didn't record the route. Recover it only if the
-	// receiver pins both model and provider; never guess an old default or
-	// local protocol from today's configuration.
-	if key == "" && llm.model != "" && resolveModelAlias(llm.model) == llm.model && llm.provider != "" && LLMProvider(llm.provider) != Local {
-		ep := &LLMEndpoint{Provider: LLMProvider(llm.provider), Model: strings.TrimPrefix(llm.model, codexModelPrefix)}
-		key = ep.ReplayKey()
-	}
 	llm = llm.Clone()
 	llm.measureSettled(tokenUsage)
 	llm.Messages = append(llm.Messages, &LLMMessage{
