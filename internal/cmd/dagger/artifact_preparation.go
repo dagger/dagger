@@ -30,7 +30,7 @@ func withArtifactEngine(ctx context.Context, params client.Params, fn runClientC
 
 func startArtifactPreparation(ctx context.Context) (context.Context, *artifactPreparation) {
 	preparation := &artifactPreparation{parent: trace.SpanFromContext(ctx)}
-	ctx, preparation.span = Tracer().Start(ctx, "prepare artifacts", telemetry.Encapsulate())
+	ctx, preparation.span = Tracer().Start(ctx, "loading artifacts", telemetry.Encapsulate())
 	return context.WithValue(ctx, artifactPreparationKey{}, preparation), preparation
 }
 
