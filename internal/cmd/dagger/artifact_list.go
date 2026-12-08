@@ -20,9 +20,9 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	all, _ := cmd.Flags().GetBool("all")
 	format, _ := cmd.Flags().GetString("format")
 	var groups []listedMatrix
-	if !all && format == "table" && !artifactTypeHeadings(cmd) {
+	if !all && format == "table" {
 		var err error
-		groups, err = readMatrixSummaries(ctx, dag, selection)
+		groups, err = readMatrixSummaries(ctx, dag, selection, artifactTypeHeadings(cmd))
 		if err != nil {
 			return err
 		}

@@ -18,12 +18,12 @@ Runs all checks in your workspace in parallel. Exits non-zero if any check fails
 dagger check -l
 ```
 
-The summary shows one row per matrix. The count is the number of checks in that matrix. For example, the Dagger repository lists these two matrices among its checks.
+The summary shows one row per matrix. The `ITEMS` column shows `1` for a singleton and `*` for a matrix with dimensions. The summary includes empty collections. For example, the Dagger repository lists these two matrices among its checks.
 
 ```text
-MATRIX                              COUNT  DESCRIPTION
-GolangPackage.generate.stale        905    staleness check: run go generate in this package
-GolangTest.test                     31     Run go tests
+MATRIX                        ITEMS  DESCRIPTION
+GolangPackage.generate.stale  *      staleness check: run go generate in this package
+GolangTest.test               *      Run go tests
 ```
 
 With `--all`, matrices with one selected check appear first by name. Each larger matrix has a table of collection keys, with one row per check.

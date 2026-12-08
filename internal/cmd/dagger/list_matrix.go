@@ -54,14 +54,16 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 			if byType {
 				section = item.TypeName
 			}
-			group := listedMatrix{Matrix: artifact.Matrix{Name: name}, resultType: section, link: link}
+			group := listedMatrix{Matrix: artifact.Matrix{Name: name, Description: item.Description}, resultType: section, link: link}
 			if item.LoadError != "" {
 				group.failedModule = item.ModuleName
 			}
 			groups = append(groups, group)
 		}
 		groups[i].items = append(groups[i].items, item)
-		groups[i].AddItem(item.Description)
+		if groups[i].Description != item.Description {
+			groups[i].Description = ""
+		}
 	}
 	for i := range groups {
 		if len(groups[i].items) == 1 {
@@ -74,27 +76,54 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 	return groups
 }
 
-func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts) ([]listedMatrix, error) {
+func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, byType bool) ([]listedMatrix, error) {
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Node struct{ Matrices []listedMatrix }
+	const fields = "matrices { name dimensions description }"
+	type section struct{ Matrices []listedMatrix }
+	read := func(fields string, response any) error {
+		return dag.Do(ctx, &dagger.Request{Query: "query($id: ID!) { node(id:$id) { ... on Artifacts { " + fields + " } } }", Variables: map[string]any{"id": id}}, &dagger.Response{Data: response})
 	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) {
-  node(id:$id) { ... on Artifacts { matrices { name count description } } }
- }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
+	var groups []listedMatrix
+	if byType {
+		types, err := readArtifactTypes(ctx, dag, selection)
+		if err != nil {
+			return nil, err
+		}
+		var query strings.Builder
+		for i, typ := range types {
+			fmt.Fprintf(&query, "t%d: filterTypes(types:[%q]) { %s }\n", i, typ.Name, fields)
+		}
+		if len(types) > 0 {
+			var response struct{ Node map[string]section }
+			if err := read(query.String(), &response); err != nil {
+				return nil, err
+			}
+			for i, typ := range types {
+				for _, group := range response.Node[fmt.Sprintf("t%d", i)].Matrices {
+					group.resultType = typ.Name
+					groups = append(groups, group)
+				}
+			}
+		}
+	} else {
+		var response struct{ Node section }
+		if err := read(fields, &response); err != nil {
+			return nil, err
+		}
+		groups = response.Node.Matrices
 	}
-	groups := response.Node.Matrices
 	failures, err := artifactLoadFailures(ctx, dag, selection)
 	if err != nil {
 		return nil, err
 	}
 	for _, failure := range failures {
-		groups = append(groups, listedMatrix{Matrix: artifact.Matrix{Name: failure.ModuleName, Description: failure.Description}, failedModule: failure.ModuleName, selection: failure.URI})
+		groups = append(groups, listedMatrix{Matrix: artifact.Matrix{Name: failure.ModuleName, Description: failure.Description}, failedModule: failure.ModuleName, selection: failure.URI, resultType: "Check"})
+	}
+	if byType {
+		slices.SortStableFunc(groups, func(a, b listedMatrix) int { return strings.Compare(a.resultType, b.resultType) })
 	}
 	return groups, nil
 }
@@ -263,10 +292,14 @@ func writeMatrixTables(out io.Writer, groups []listedMatrix, byType, expanded bo
 }
 
 func writeMatrixSummary(out io.Writer, groups []listedMatrix, indent string) error {
-	rows := [][3]string{{"MATRIX", "COUNT", "DESCRIPTION"}}
-	nameWidth, countWidth := len("MATRIX"), len("COUNT")
+	rows := [][3]string{{"MATRIX", "ITEMS", "DESCRIPTION"}}
+	nameWidth, countWidth := len("MATRIX"), len("ITEMS")
 	for _, group := range groups {
-		row := [3]string{group.Name, strconv.Itoa(group.Count), firstDescriptionLine(group.Description)}
+		items := "1"
+		if len(group.Dimensions) > 0 {
+			items = "*"
+		}
+		row := [3]string{group.Name, items, firstDescriptionLine(group.Description)}
 		if group.failedModule != "" {
 			row = [3]string{group.failedModule, "", "load: " + row[2]}
 		}

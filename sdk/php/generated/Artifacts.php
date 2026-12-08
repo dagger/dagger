@@ -233,7 +233,7 @@ class Artifacts extends Client\AbstractObject implements Client\IdAble, Node
     }
 
     /**
-     * Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+     * List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
      */
     public function matrices(): array
     {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -24,7 +25,9 @@ type artifactsSchema struct{}
 
 func (s *artifactsSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ArtifactMatrix](srv).View(AfterVersion("v1.0.0-0")))
-	dagql.Fields[*core.ArtifactMatrix]{}.Install(srv)
+	dagql.Fields[*core.ArtifactMatrix]{
+		dagql.Func("count", s.matrixCount).Doc("The exact number of selected artifacts in this matrix. Resolves collection keys."),
+	}.Install(srv)
 	dimensionClass := srv.InstallObject(dagql.NewClass[*core.ArtifactDimension](srv).View(AfterVersion("v1.0.0-0"))).(dagql.Class[*core.ArtifactDimension])
 	artifactDimensionKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dimensionFields := dagql.Fields[*core.ArtifactDimension]{
@@ -96,7 +99,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			Doc("List the dimensions of the selected matrix rows.").
 			Args(dagql.Arg("all").Doc("Include dimensions of selected matrices with no rows.")),
 		dagql.Func("dimensionKeys", s.dimensionKeys).View(AllVersion).Doc("List keys represented in this selection for the given dimension, sorted with no duplicates."),
-		dagql.NodeFunc("matrices", s.matrices).View(AllVersion).Doc("Group selected items by full matrix name without evaluating their values. Module load failures have no matrix."),
+		dagql.NodeFunc("matrices", s.matrices).View(AllVersion).Doc("List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix."),
 		keptFromContent(dagql.Func("items", s.items).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.NodeFunc("one", s.selectionOne).View(AllVersion).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
@@ -316,7 +319,7 @@ func selectedItems(ctx context.Context, parent dagql.ObjectResult[*core.Artifact
 
 func (*artifactsSchema) matrixDimensions(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], args artifactDimensionViewArgs) ([]string, error) {
 	if args.All {
-		schema, err := parent.Self().SchemaSelection()
+		schema, err := parent.Self().ItemSchema()
 		if err != nil {
 			return nil, err
 		}
@@ -343,28 +346,56 @@ func (*artifactsSchema) dimensionKeys(ctx context.Context, parent *core.Artifact
 	return parent.ExpandDimensionKeys(ctx, args.Dimension)
 }
 
-func (*artifactsSchema) matrices(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) ([]*core.ArtifactMatrix, error) {
-	items, err := selectedItems(ctx, parent)
+func (*artifactsSchema) matrices(_ context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) ([]*core.ArtifactMatrix, error) {
+	schema, err := parent.Self().ItemSchema()
 	if err != nil {
 		return nil, err
 	}
-	byName := map[string]*core.ArtifactMatrix{}
-	var matrices []*core.ArtifactMatrix
-	for _, item := range items {
-		if item.LoadFailure != nil {
-			continue
+	byName := map[string][]*core.Artifact{}
+	for _, item := range schema.Entries {
+		if item.LoadFailure == nil {
+			name := item.MatrixName()
+			byName[name] = append(byName[name], item)
 		}
-		name := item.MatrixName()
-		matrix := byName[name]
-		if matrix == nil {
-			matrix = &core.ArtifactMatrix{Matrix: artifact.Matrix{Name: name}}
-			byName[name] = matrix
-			matrices = append(matrices, matrix)
-		}
-		matrix.AddItem(item.Description())
 	}
-	slices.SortFunc(matrices, func(a, b *core.ArtifactMatrix) int { return strings.Compare(a.Name, b.Name) })
+	matrices := make([]*core.ArtifactMatrix, 0, len(byName))
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		fields := byName[name]
+		description := fields[0].Description()
+		for _, field := range fields[1:] {
+			if field.Description() != description {
+				description = ""
+				break
+			}
+		}
+		matrices = append(matrices, &core.ArtifactMatrix{
+			Matrix:    artifact.Matrix{Name: name, Description: description, Dimensions: (&core.Artifacts{Entries: fields}).MatrixDimensions()},
+			Selection: parent,
+		})
+	}
 	return matrices, nil
+}
+
+func (*artifactsSchema) matrixCount(ctx context.Context, matrix *core.ArtifactMatrix, _ struct{}) (int, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var items dagql.ObjectResultArray[*core.Artifact]
+	err = srv.Select(ctx, matrix.Selection, &items,
+		dagql.Selector{Field: "filterUri", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String((&dagaddress.Address{Matrix: matrix.Name}).String())}}, View: srv.View},
+		dagql.Selector{Field: "items", View: srv.View},
+	)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, item := range items {
+		if item.Self().LoadFailure == nil {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {

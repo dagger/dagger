@@ -656,7 +656,7 @@ func (item *Item) Verify() error {
 		require.Len(t, strings.Split(strings.TrimSpace(out), "\n"), 3)
 		table, err := base.With(daggerExec("check", "-l", "items/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem\.verify +3(?: +[^\n]+)?\n$`, table)
+		require.Regexp(t, `^MATRIX +ITEMS +DESCRIPTION\nCollectionsItem\.verify +\*(?: +[^\n]+)?\n$`, table)
 		out, err = base.With(daggerExec("check", "-l", "-f=cli", "items/verify?collections-item=items.a&collections-item=items.b&collections-item=items.c")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.c'\n", out)
@@ -705,7 +705,7 @@ func (*Part) Verify() error { return nil }
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			out, err := base.With(daggerExec(tc.command, "-l", "items/"+tc.field)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Regexp(t, `^MATRIX +COUNT +DESCRIPTION\nCollectionsItem\.`+tc.field+` +3(?: +[^\n]+)?\n$`, out)
+			require.Regexp(t, `^MATRIX +ITEMS +DESCRIPTION\nCollectionsItem\.`+tc.field+` +\*(?: +[^\n]+)?\n$`, out)
 			out, err = base.With(daggerExec(tc.command, "-l", "-a", "-f=cli", "items/"+tc.field, "--collections-item=items.a")).Stdout(ctx)
 			require.NoError(t, err)
 			require.Equal(t, []string{"dag://#CollectionsItem." + tc.field + "&collections-item=items.a"}, collectionCLIFields(t, out, "dagger "+tc.command))
@@ -827,21 +827,24 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	} {
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			path := "deferred/" + tc.field
-			for _, flags := range [][]string{nil, {"--all"}} {
-				args := append([]string{tc.command, "-l", "--collections", path}, flags...)
-				_, err := base.With(daggerExec(args...)).Stdout(ctx)
-				requireErrOut(t, err, "collection keys evaluated")
-			}
+			args := []string{tc.command, "-l", "--collections", path}
+			out, err := base.With(daggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "CollectionsItem."+tc.field)
+			_, err = base.With(daggerExec(append(args, "--all")...)).Stdout(ctx)
+			requireErrOut(t, err, "collection keys evaluated")
 		})
 	}
-	t.Run("list discovers collection keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("list reads matrix dimensions", func(ctx context.Context, t *testctx.T) {
 		for _, args := range [][]string{
+			{"list"},
 			{"list", "deferred/verify"},
 			{"list", "--type=Check", "deferred/verify"},
 			{"list", "checks", "deferred/verify"},
 		} {
-			_, err := base.With(daggerExec(args...)).Stdout(ctx)
-			requireErrOut(t, err, "collection keys evaluated")
+			out, err := base.With(daggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "CollectionsItem.verify")
 		}
 	})
 	t.Run("collection listing enumerates its items", func(ctx context.Context, t *testctx.T) {
@@ -852,7 +855,10 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	t.Run("empty collection", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Empty(t, out)
+		require.Regexp(t, `CollectionsItem\.verify +\*`, out)
+		out, err = base.With(workspaceSelectionDaggerQuery(`{currentWorkspace {artifacts {filterPathPattern(pattern:"empty/verify") {matrices {name dimensions count}}}}}`, "-m", "core")).Stdout(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterPathPattern":{"matrices":[{"name":"CollectionsItem.verify","dimensions":["CollectionsItems"],"count":0}]}}}}`, out)
 		out, err = base.With(daggerExec("check", "-l", "--all", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Empty(t, out)
@@ -866,7 +872,9 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 		// Keys that match none of a check's items still match nothing.
 		_, err = base.With(daggerExec("check", "items/verify", "--collections-item=missing")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/verify"`)
-		// A module-keyed skip removes items, not the check's path.
+		out, err = base.With(daggerExec("check", "-l", "items/verify", "--skip=dag://?module=collections")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Empty(t, out)
 		_, err = base.With(daggerExec("check", "items/verify", "--skip=dag://?module=collections")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/verify"`)
 	})
@@ -880,9 +888,10 @@ func (*Part) Verify() error { return nil }
 		_, err := nested.With(daggerExec("check", "items/parts/verify?collections-item=items.a&collections-part=missing")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/parts/verify?`)
 	})
-	t.Run("key filters still resolve keys", func(ctx context.Context, t *testctx.T) {
-		_, err := base.With(daggerExec("check", "-l", "deferred/verify", "--collections-item=deferred.a")).Stdout(ctx)
-		requireErrOut(t, err, "collection keys evaluated")
+	t.Run("key filters keep the matrix in the summary", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("check", "-l", "deferred/verify", "--collections-item=deferred.a")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `CollectionsItem\.verify +\*`, out)
 	})
 	t.Run("skipped collections stay deferred", func(ctx context.Context, t *testctx.T) {
 		out, err := base.WithNewFile("dagger.toml", `[modules.collections]

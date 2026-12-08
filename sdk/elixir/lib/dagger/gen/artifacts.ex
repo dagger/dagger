@@ -360,7 +360,7 @@ defmodule Dagger.Artifacts do
   end
 
   @doc """
-  Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+  List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
   """
   @spec matrices(t()) :: {:ok, [Dagger.ArtifactMatrix.t()]} | {:error, term()}
   def matrices(%__MODULE__{} = artifacts) do

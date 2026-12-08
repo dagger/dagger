@@ -587,7 +587,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 		result.Selector.ExcludedURIs = slices.Clone(a.Selector.ExcludedURIs)
 		return result, nil
 	}
-	bound, err := a.SchemaSelection()
+	bound, err := a.ItemSchema()
 	if err != nil {
 		return nil, err
 	}
@@ -605,10 +605,6 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 	entries := make([][]*Artifact, len(bound.Entries))
 	group, ctx := errgroup.WithContext(ctx)
 	for i, template := range bound.Entries {
-		// An exact collection path without its dimension selects the collection.
-		if template.Node != nil && template.Node.CollectionDimension != nil && bound.hasExactPath(template.Path) && !bound.selectsDimension(template.Node.CollectionDimension.Identifier) && !bound.selectsDimension(template.Node.CollectionDimension.CollectionType) {
-			continue
-		}
 		group.Go(func() error {
 			nodes, err := expandArtifactNode(ctx, template.Node, template, bound.Selector.Dimensions, collectionKeys)
 			if err != nil {
@@ -867,6 +863,25 @@ func projectArtifactNode(node *ModTreeNode) *ModTreeNode {
 		node.Type = typ
 	}
 	return node
+}
+
+// ItemSchema selects the routes that items can expand without reading collection keys.
+func (a *Artifacts) ItemSchema() (*Artifacts, error) {
+	bound, err := a.SchemaSelection()
+	if err != nil {
+		return nil, err
+	}
+	if len(bound.Selector.CollectionPaths) > 0 {
+		// An exact path selects the collection itself unless its item dimension was requested.
+		bound.Entries = slices.DeleteFunc(bound.Entries, func(item *Artifact) bool {
+			if item.Node == nil || item.Node.CollectionDimension == nil || !bound.hasExactPath(item.Path) {
+				return false
+			}
+			d := item.Node.CollectionDimension
+			return !bound.selectsDimension(d.Identifier) && !bound.selectsDimension(d.CollectionType)
+		})
+	}
+	return bound, nil
 }
 
 // SchemaSelection applies module, type, and presence filters without loading collection keys.

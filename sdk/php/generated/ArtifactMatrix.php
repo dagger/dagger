@@ -23,6 +23,15 @@ class ArtifactMatrix extends Client\AbstractObject implements Client\IdAble, Nod
     }
 
     /**
+     * The exact number of selected artifacts in this matrix. Resolves collection keys.
+     */
+    public function count(): int
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('count');
+        return (int)$this->queryLeaf($leafQueryBuilder, 'count');
+    }
+
+    /**
      * The full matrix name.
      */
     public function name(): string
@@ -32,20 +41,20 @@ class ArtifactMatrix extends Client\AbstractObject implements Client\IdAble, Nod
     }
 
     /**
-     * The number of selected artifacts in this matrix.
-     */
-    public function count(): int
-    {
-        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('count');
-        return (int)$this->queryLeaf($leafQueryBuilder, 'count');
-    }
-
-    /**
-     * The shared description of the selected items, or an empty string if their descriptions differ.
+     * The shared description of the selected schema fields, or an empty string if their descriptions differ.
      */
     public function description(): string
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('description');
         return (string)$this->queryLeaf($leafQueryBuilder, 'description');
+    }
+
+    /**
+     * The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+     */
+    public function dimensions(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('dimensions');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'dimensions');
     }
 }

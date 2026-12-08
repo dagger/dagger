@@ -240,7 +240,7 @@ type Case {
 `)
 	out, err := base.With(daggerExec("check", "-l")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "MATRIX           COUNT  DESCRIPTION\nViewCase.verify  2\n", out)
+	require.Equal(t, "MATRIX           ITEMS  DESCRIPTION\nViewCase.verify  *\n", out)
 	out, err = base.With(daggerExec("check", "-la")).Stdout(ctx)
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(out), "\n")

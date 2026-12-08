@@ -614,16 +614,23 @@ type ArtifactMatrix implements Node {
   """A unique identifier for this ArtifactMatrix."""
   id: ID!
 
+  """
+  The exact number of selected artifacts in this matrix. Resolves collection keys.
+  """
+  count: Int!
+
   """The full matrix name."""
   name: String!
 
-  """The number of selected artifacts in this matrix."""
-  count: Int!
-
   """
-  The shared description of the selected items, or an empty string if their descriptions differ.
+  The shared description of the selected schema fields, or an empty string if their descriptions differ.
   """
   description: String!
+
+  """
+  The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+  """
+  dimensions: [String!]!
 }
 
 """
@@ -778,7 +785,8 @@ type Artifacts implements Node {
   dimensionKeys(dimension: String!): [String!]!
 
   """
-  Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+  List matrices from the selected schema, including empty collections, without
+  resolving collection keys. Module load failures have no matrix.
   """
   matrices: [ArtifactMatrix!]!
 

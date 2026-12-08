@@ -58,8 +58,9 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 				Checks struct {
 					Items    []item
 					Matrices []struct {
-						Name  string
-						Count int
+						Name       string
+						Dimensions []string
+						Count      int
 					}
 					FilterURI struct {
 						Items    []item
@@ -75,7 +76,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
     items { uri dimensionKeys { dimension key } }
   }
   checks: filterTypes(types: ["Check"]) {
-    matrices { name count }
+    matrices { name dimensions count }
     filterUri(uri: "dag://#CollectionsCell.check&collections-row=top") {
       items { uri }
       matrices { count }
@@ -91,6 +92,7 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	checks := response.CurrentWorkspace.Artifacts.Checks
 	require.Len(t, checks.Matrices, 1)
 	require.Equal(t, "CollectionsCell.check", checks.Matrices[0].Name)
+	require.Equal(t, cells.Dimensions, checks.Matrices[0].Dimensions)
 	require.Len(t, checks.Items, 4)
 	require.Equal(t, len(checks.Items), checks.Matrices[0].Count)
 	require.Len(t, checks.FilterURI.Items, 2)

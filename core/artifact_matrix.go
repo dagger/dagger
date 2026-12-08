@@ -8,10 +8,14 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/dagql"
 	"github.com/vektah/gqlparser/v2/ast"
 )
 
-type ArtifactMatrix struct{ artifact.Matrix }
+type ArtifactMatrix struct {
+	artifact.Matrix
+	Selection dagql.ObjectResult[*Artifacts]
+}
 
 func (*ArtifactMatrix) Type() *ast.Type {
 	return &ast.Type{NamedType: "ArtifactMatrix", NonNull: true}

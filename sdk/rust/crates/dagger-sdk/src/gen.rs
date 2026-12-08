@@ -1445,19 +1445,24 @@ impl ArtifactMatrix {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
     }
+    /// The exact number of selected artifacts in this matrix. Resolves collection keys.
+    pub async fn count(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("count");
+        query.execute(self.graphql_client.clone()).await
+    }
     /// The full matrix name.
     pub async fn name(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("name");
         query.execute(self.graphql_client.clone()).await
     }
-    /// The number of selected artifacts in this matrix.
-    pub async fn count(&self) -> Result<isize, DaggerError> {
-        let query = self.selection.select("count");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// The shared description of the selected items, or an empty string if their descriptions differ.
+    /// The shared description of the selected schema fields, or an empty string if their descriptions differ.
     pub async fn description(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("description");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+    pub async fn dimensions(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("dimensions");
         query.execute(self.graphql_client.clone()).await
     }
 }
@@ -1996,7 +2001,7 @@ impl Artifacts {
         query = query.arg("dimension", dimension.into());
         query.execute(self.graphql_client.clone()).await
     }
-    /// Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+    /// List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
     pub async fn matrices(&self) -> Result<Vec<ArtifactMatrix>, DaggerError> {
         let query = self.selection.select("matrices");
         let query = query.select("id");

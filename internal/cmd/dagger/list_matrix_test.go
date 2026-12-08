@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/stretchr/testify/require"
 	"github.com/vektah/gqlparser/v2/gqlerror"
@@ -25,12 +26,14 @@ func TestMatrixTables(t *testing.T) {
 		matrixItem(t, "Check", "dag://#Docs.lint&module=internal-docs"),
 		matrixItem(t, "Container", "dag://#Dev.goBase"),
 	}
-	items[0].Description = "Run the case.\nMore detail."
-	items[1].Description = items[0].Description
 	var out bytes.Buffer
-	groups := listMatrices(items, true)
+	groups := []listedMatrix{
+		{Matrix: artifact.Matrix{Name: "Cases.test", Description: "Run the case.\nMore detail.", Dimensions: []string{"Case", "Suite"}}, resultType: "Check"},
+		{Matrix: artifact.Matrix{Name: "Docs.lint", Dimensions: []string{"module"}}, resultType: "Check"},
+		{Matrix: artifact.Matrix{Name: "Dev.goBase"}, resultType: "Container"},
+	}
 	require.NoError(t, writeMatrixTables(&out, groups, true, false))
-	require.Equal(t, "Check\n  MATRIX      COUNT  DESCRIPTION\n  Cases.test  2      Run the case.\n  Docs.lint   2\n\nContainer\n  MATRIX      COUNT  DESCRIPTION\n  Dev.goBase  1\n", out.String())
+	require.Equal(t, "Check\n  MATRIX      ITEMS  DESCRIPTION\n  Cases.test  *      Run the case.\n  Docs.lint   *\n\nContainer\n  MATRIX      ITEMS  DESCRIPTION\n  Dev.goBase  1\n", out.String())
 	out.Reset()
 	items = append(items,
 		matrixItem(t, "Check", "dag://#Cases.lint&case=b"),
@@ -59,9 +62,6 @@ Docs.lint   2
 `, out.String())
 
 	items = append(items, matrixItem(t, "Check", "dag://#Cases.test&suite=x4"))
-	out.Reset()
-	require.NoError(t, writeMatrixTables(&out, listMatrices(items, true), true, false))
-	require.Contains(t, out.String(), "  Cases.lint  1\n  Cases.test  4")
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, false), false, true))
 	require.Contains(t, out.String(), "\nx4     é\nx4     a\n")

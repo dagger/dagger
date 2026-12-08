@@ -16,7 +16,7 @@ defmodule Dagger.ArtifactMatrix do
   @type t() :: %__MODULE__{}
 
   @doc """
-  The number of selected artifacts in this matrix.
+  The exact number of selected artifacts in this matrix. Resolves collection keys.
   """
   @spec count(t()) :: {:ok, integer()} | {:error, term()}
   def count(%__MODULE__{} = artifact_matrix) do
@@ -27,12 +27,23 @@ defmodule Dagger.ArtifactMatrix do
   end
 
   @doc """
-  The shared description of the selected items, or an empty string if their descriptions differ.
+  The shared description of the selected schema fields, or an empty string if their descriptions differ.
   """
   @spec description(t()) :: {:ok, String.t()} | {:error, term()}
   def description(%__MODULE__{} = artifact_matrix) do
     query_builder =
       artifact_matrix.query_builder |> QB.select("description")
+
+    Client.execute(artifact_matrix.client, query_builder)
+  end
+
+  @doc """
+  The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+  """
+  @spec dimensions(t()) :: {:ok, [String.t()]} | {:error, term()}
+  def dimensions(%__MODULE__{} = artifact_matrix) do
+    query_builder =
+      artifact_matrix.query_builder |> QB.select("dimensions")
 
     Client.execute(artifact_matrix.client, query_builder)
   end

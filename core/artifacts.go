@@ -1332,7 +1332,7 @@ func (a *Artifacts) WithoutURI(address *dagaddress.Address) (*Artifacts, error) 
 			if err != nil {
 				return nil, err
 			}
-			if !strings.HasPrefix(dimension, "type:") {
+			if !artifact.IsStaticDimension(dimension) {
 				selected := a.filter(func(*Artifact) bool { return true })
 				selected.Selector.ExcludedURIs = append(selected.Selector.ExcludedURIs, address.String())
 				return selected, nil

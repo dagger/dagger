@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/dagql"
 )
 
@@ -14,17 +15,46 @@ import (
 // can return and that previously had no persisted representation. Plain data
 // members are inline; separately attached results are references.
 
-func (m *ArtifactMatrix) EncodePersistedObject(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
-	return encodePersistedObjectPayload(m)
+type persistedArtifactMatrix struct {
+	artifact.Matrix
+	Selection uint64 `json:"selection"`
 }
 
-func (*ArtifactMatrix) DecodePersistedObject(_ context.Context, _ *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
-	var m ArtifactMatrix
-	if err := unmarshalPersistedPayload(payload, &m); err != nil {
+func (m *ArtifactMatrix) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	id, err := encodePersistedObjectRef(enc, m.Selection, "matrix selection")
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(persistedArtifactMatrix{Matrix: m.Matrix, Selection: id})
+}
+
+func (*ArtifactMatrix) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
+	var p persistedArtifactMatrix
+	if err := unmarshalPersistedPayload(payload, &p); err != nil {
 		return nil, err
 	}
-	return &m, nil
+	if p.Selection == 0 {
+		return nil, fmt.Errorf("persisted artifact matrix has no selection")
+	}
+	selection, err := loadPersistedObjectResultByResultID[*Artifacts](ctx, dec, p.Selection, "matrix selection")
+	if err != nil {
+		return nil, err
+	}
+	return &ArtifactMatrix{Matrix: p.Matrix, Selection: selection}, nil
 }
+
+func (m *ArtifactMatrix) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	selection, err := attachLazyInput(attach, m.Selection, "matrix selection")
+	if err != nil {
+		return nil, err
+	}
+	m.Selection = selection
+	return []dagql.AnyResult{selection}, nil
+}
+
+var persistedArtifactMatrixVisitor = persistedStructVisitor("", func(p *persistedArtifactMatrix, w *persistedRefWalker) error {
+	return w.child("selection", &p.Selection)
+})
 
 type persistedEnvVariablePayload struct {
 	Name  string `json:"name"`
@@ -363,7 +393,7 @@ func (*TerminalLegacy) DecodePersistedObject(context.Context, *dagql.PersistDeco
 // persistedMetadataFamilies registers the ordinary metadata and report
 // families alongside the existing inventory.
 var persistedMetadataFamilies = []dagql.PersistedObjectFamily{
-	{Name: "core.ArtifactMatrix", Typed: (*ArtifactMatrix)(nil), Visitor: dagql.PersistedNoReferences{}},
+	{Name: "core.ArtifactMatrix", Typed: (*ArtifactMatrix)(nil), Visitor: persistedArtifactMatrixVisitor},
 	{Name: "core.EnvVariable", Typed: EnvVariable{}, Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.Port", Typed: Port{}, Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.SDKConfig", Typed: (*SDKConfig)(nil), Visitor: dagql.PersistedNoReferences{}},

@@ -1647,7 +1647,7 @@ func (r *ArtifactMatrix) withLoadedID(q *querybuilder.Selection, id ID) *Artifac
 	return &ArtifactMatrix{query: q, id: &id}
 }
 
-// The number of selected artifacts in this matrix.
+// The exact number of selected artifacts in this matrix. Resolves collection keys.
 func (r *ArtifactMatrix) Count(ctx context.Context) (int, error) {
 	if r.count != nil {
 		return *r.count, nil
@@ -1660,7 +1660,7 @@ func (r *ArtifactMatrix) Count(ctx context.Context) (int, error) {
 	return response, q.Execute(ctx)
 }
 
-// The shared description of the selected items, or an empty string if their descriptions differ.
+// The shared description of the selected schema fields, or an empty string if their descriptions differ.
 func (r *ArtifactMatrix) Description(ctx context.Context) (string, error) {
 	if r.description != nil {
 		return *r.description, nil
@@ -1668,6 +1668,16 @@ func (r *ArtifactMatrix) Description(ctx context.Context) (string, error) {
 	q := r.query.Select("description")
 
 	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+func (r *ArtifactMatrix) Dimensions(ctx context.Context) ([]string, error) {
+	q := r.query.Select("dimensions")
+
+	var response []string
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -2246,7 +2256,7 @@ func (r *Artifacts) Items(ctx context.Context) ([]Artifact, error) {
 	return convert(response), nil
 }
 
-// Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+// List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
 func (r *Artifacts) Matrices(ctx context.Context) ([]ArtifactMatrix, error) {
 	q := r.query.Select("matrices")
 

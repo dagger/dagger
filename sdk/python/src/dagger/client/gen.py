@@ -2090,7 +2090,8 @@ class ArtifactMatrix(Type):
     """Artifacts from the same field of a collection item or module."""
 
     async def count(self) -> int:
-        """The number of selected artifacts in this matrix.
+        """The exact number of selected artifacts in this matrix. Resolves
+        collection keys.
 
         Returns
         -------
@@ -2111,8 +2112,8 @@ class ArtifactMatrix(Type):
         return await _ctx.execute(int)
 
     async def description(self) -> str:
-        """The shared description of the selected items, or an empty string if
-        their descriptions differ.
+        """The shared description of the selected schema fields, or an empty
+        string if their descriptions differ.
 
         Returns
         -------
@@ -2131,6 +2132,28 @@ class ArtifactMatrix(Type):
         _args: list[Arg] = []
         _ctx = self._select("description", _args)
         return await _ctx.execute(str)
+
+    async def dimensions(self) -> list[str]:
+        """The sorted dimension identifiers for this matrix, including dimensions
+        of empty collections.
+
+        Returns
+        -------
+        list[str]
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("dimensions", _args)
+        return await _ctx.execute(list[str])
 
     async def id(self) -> str:
         """A unique identifier for this ArtifactMatrix.
@@ -2493,8 +2516,9 @@ class Artifacts(Type):
         return await _ctx.execute_object_list(Artifact)
 
     async def matrices(self) -> list[ArtifactMatrix]:
-        """Group selected items by full matrix name without evaluating their
-        values. Module load failures have no matrix.
+        """List matrices from the selected schema, including empty collections,
+        without resolving collection keys. Module load failures have no
+        matrix.
         """
         _args: list[Arg] = []
         _ctx = self._select("matrices", _args)

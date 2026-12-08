@@ -5816,7 +5816,7 @@ export class ArtifactMatrix extends BaseClient {
   }
 
   /**
-   * The number of selected artifacts in this matrix.
+   * The exact number of selected artifacts in this matrix. Resolves collection keys.
    */
   count = async (): Promise<number> => {
     if (this._count) {
@@ -5831,7 +5831,7 @@ export class ArtifactMatrix extends BaseClient {
   }
 
   /**
-   * The shared description of the selected items, or an empty string if their descriptions differ.
+   * The shared description of the selected schema fields, or an empty string if their descriptions differ.
    */
   description = async (): Promise<string> => {
     if (this._description) {
@@ -5841,6 +5841,17 @@ export class ArtifactMatrix extends BaseClient {
     const ctx = this._ctx.select("description")
 
     const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The sorted dimension identifiers for this matrix, including dimensions of empty collections.
+   */
+  dimensions = async (): Promise<string[]> => {
+    const ctx = this._ctx.select("dimensions")
+
+    const response: Awaited<string[]> = await ctx.execute()
 
     return response
   }
@@ -6131,7 +6142,7 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Group selected items by full matrix name without evaluating their values. Module load failures have no matrix.
+   * List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
    */
   matrices = async (): Promise<ArtifactMatrix[]> => {
     type matrices = {
