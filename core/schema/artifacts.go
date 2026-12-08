@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	telemetry "github.com/dagger/otel-go"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/artifact"
@@ -1183,8 +1184,41 @@ func skipsLoadFailures(typeName string) bool {
 	return typeName == "Generator"
 }
 
-func (*artifactsSchema) asChecks(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.Check], error) {
-	return artifactValuesAs[*core.Check](ctx, parent)
+// checkValueConcurrency is how many checks asChecks evaluates at once.
+// Evaluating a check's value doesn't run it.
+const checkValueConcurrency = 100
+
+func (*artifactsSchema) asChecks(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ScheduledObjectResultArray[*core.Check], error) {
+	srv, items, err := artifactItemsAs[*core.Check](ctx, parent)
+	if err != nil {
+		return dagql.ScheduledObjectResultArray[*core.Check]{}, err
+	}
+	values := make(dagql.ObjectResultArray[*core.Check], len(items))
+	errs := make([]error, len(items))
+	var group errgroup.Group
+	group.SetLimit(checkValueConcurrency)
+	for i, item := range items {
+		group.Go(func() error {
+			errs[i] = srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value"})
+			return nil
+		})
+	}
+	_ = group.Wait()
+	// Report the first error in list order, as evaluating one after another
+	// would.
+	for _, err := range errs {
+		if err != nil {
+			return dagql.ScheduledObjectResultArray[*core.Check]{}, err
+		}
+	}
+	artifacts := make([]*core.Artifact, len(items))
+	for i, item := range items {
+		artifacts[i] = item.Self()
+	}
+	return dagql.ScheduledObjectResultArray[*core.Check]{
+		ObjectResultArray: values,
+		StartOrder:        core.ArtifactTreeOrder(artifacts),
+	}, nil
 }
 func (*artifactsSchema) asChangesets(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.Changeset], error) {
 	return artifactValuesAs[*core.Changeset](ctx, parent)
@@ -1194,9 +1228,25 @@ func (*artifactsSchema) asServices(ctx context.Context, parent dagql.ObjectResul
 }
 
 func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectResult[*core.Artifacts]) (dagql.ObjectResultArray[T], error) {
-	srv, err := core.CurrentDagqlServer(ctx)
+	srv, items, err := artifactItemsAs[T](ctx, parent)
 	if err != nil {
 		return nil, err
+	}
+	values := make(dagql.ObjectResultArray[T], len(items))
+	for i, item := range items {
+		if err := srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value"}); err != nil {
+			return nil, err
+		}
+	}
+	return values, nil
+}
+
+// artifactItemsAs returns the selection's artifacts to convert to T, each
+// validated to be one.
+func artifactItemsAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectResult[*core.Artifacts]) (*dagql.Server, dagql.ObjectResultArray[*core.Artifact], error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	var value T
 	typeName := value.Type().NamedType
@@ -1206,7 +1256,7 @@ func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectRes
 	}
 	var items dagql.ObjectResultArray[*core.Artifact]
 	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: field}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if skipsLoadFailures(typeName) {
 		items = slices.DeleteFunc(slices.Clone(items), func(item dagql.ObjectResult[*core.Artifact]) bool {
@@ -1216,14 +1266,8 @@ func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectRes
 	// Validate the whole selection before evaluating any artifact.
 	for _, item := range items {
 		if err := item.Self().AssertType([]string{core.ArtifactTypeName(typeName)}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	values := make(dagql.ObjectResultArray[T], len(items))
-	for i, item := range items {
-		if err := srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value"}); err != nil {
-			return nil, err
-		}
-	}
-	return values, nil
+	return srv, items, nil
 }
