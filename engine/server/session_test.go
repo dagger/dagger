@@ -5986,6 +5986,42 @@ func TestReadWorkspaceLockStateDoesNotWriteInvalidLock(t *testing.T) {
 	require.Equal(t, lockContents, reader.files[lockPath])
 }
 
+func TestReadWorkspaceLockRejectsInvalidEntry(t *testing.T) {
+	t.Parallel()
+
+	lockContents := []byte(strings.Join([]string{
+		`[["version","2"]]`,
+		`["","oci-sha",["alpine:latest"],"sha256:deadbeef"]`,
+		`["","oci-sha"]`,
+	}, "\n"))
+	const wantErr = "workspace lockfile contains an invalid entry; fix or remove the line before running Dagger: lockfile line 3:"
+
+	t.Run("local", func(t *testing.T) {
+		ws := &core.Workspace{
+			ConfigFile: "dagger.toml",
+			LockFile:   "dagger.lock",
+		}
+		ws.SetHostPath("/repo")
+		reader := &fakeWorkspaceLockStateReader{
+			files: map[string][]byte{
+				filepath.Join("/repo", "dagger.lock"): lockContents,
+			},
+		}
+
+		_, err := readWorkspaceLockState(t.Context(), reader, ws)
+		require.ErrorContains(t, err, wantErr)
+	})
+
+	t.Run("remote", func(t *testing.T) {
+		_, err := readWorkspaceLockFromTree(t.Context(),
+			fakeLockTreeFS{},
+			func(context.Context, string) ([]byte, error) { return lockContents, nil },
+			"dagger.lock",
+		)
+		require.ErrorContains(t, err, wantErr)
+	})
+}
+
 type fakeWorkspaceLockStateReader struct {
 	files map[string][]byte
 }
@@ -6099,4 +6135,10 @@ func TestHTTPHandlerFuncLabelsGraphQLErrorsJSON(t *testing.T) {
 			require.Equal(t, "loading modules: boom", body.Errors[0].Message)
 		})
 	}
+}
+
+type fakeLockTreeFS struct{}
+
+func (fakeLockTreeFS) Stat(context.Context, string) (string, *core.Stat, error) {
+	return ".", &core.Stat{}, nil
 }
