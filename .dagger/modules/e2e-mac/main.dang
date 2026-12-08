@@ -1,7 +1,7 @@
 """Configure the Go test runner for the Mac release checks."""
 type E2eMac {
-  """Go build environment supplied by the workspace."""
-  pub base: Container!
+  """Optional Go build environment for the tests."""
+  pub base: Container
 
   """Optional Docker API service for the tests. It must expose TCP port 2375."""
   pub engine: Service
@@ -22,8 +22,9 @@ type E2eMac {
   }
 
   """Pass release settings and a Docker service to the Go tests."""
-  pub goBase: Container! {
-    let runner = base
+  pub goBase(ws: Workspace!): Container! {
+    let buildBase = base ?? ws.resolve("dag://dagger-dev/go-base").container
+    let runner = buildBase
       .withEnvVariable("DAGGER_TEST_MAC_VERSION", version)
       .withEnvVariable("DAGGER_TEST_MAC_RELEASE_BASE", releaseBase)
       .withEnvVariable("DAGGER_TEST_MAC_ENGINE_IMAGE", engineImage)

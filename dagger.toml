@@ -184,7 +184,7 @@ source = ".dagger/modules/tla-check"
 [modules.e2e-mac]
 source = ".dagger/modules/e2e-mac"
 
-[modules.e2e-mac.settings]
+[env.release.modules.e2e-mac.settings]
 base = "dag://dagger-dev/go-base"
 
 # Install the release test runner as "go" so its package selector is --go-package.
