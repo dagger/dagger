@@ -31,9 +31,7 @@ func TestModuleTreeReaderWithoutTree(t *testing.T) {
 		{Kind: ModuleSourceKindLocal, Local: &LocalModuleSource{Foreign: true, ContextDirectoryPath: "/src"}},
 		{Kind: ModuleSourceKind("")},
 	} {
-		read, err := moduleTreeReader(ctx, nil, src)
-		require.NoError(t, err)
-		require.Nil(t, read, src.Kind)
+		require.Nil(t, moduleTreeReader(ctx, nil, src), src.Kind)
 	}
 }
 

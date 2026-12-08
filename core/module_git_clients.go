@@ -31,9 +31,9 @@ func ModuleDeclaredGitClients(ctx context.Context, dag *dagql.Server, src *Modul
 		return loadedGitClients(src)
 	}
 	read := func() ([]string, error) {
-		reader, err := moduleTreeReader(ctx, dag, src)
-		if err != nil || reader == nil {
-			return nil, err
+		reader := moduleTreeReader(ctx, dag, src)
+		if reader == nil {
+			return nil, nil
 		}
 		return workspace.DeclaredGitClients(ctx, src.SourceRootSubpath, reader)
 	}
@@ -111,7 +111,7 @@ func moduleTree(src *ModuleSource) (dagql.ObjectResult[*Directory], bool) {
 
 // moduleTreeReader is nil for a module without a tree, such as a local one,
 // or whose tree this engine cannot reach.
-func moduleTreeReader(ctx context.Context, dag *dagql.Server, src *ModuleSource) (workspace.TreeFileReader, error) {
+func moduleTreeReader(ctx context.Context, dag *dagql.Server, src *ModuleSource) workspace.TreeFileReader {
 	if tree, ok := moduleTree(src); ok {
 		// A module loaded through a Git workspace has that workspace's tree.
 		if ws := src.Workspace.Self(); ws != nil {
@@ -126,12 +126,12 @@ func moduleTreeReader(ctx context.Context, dag *dagql.Server, src *ModuleSource)
 						return file{data, ok}, err
 					})
 					return got.data, got.ok, err
-				}, nil
+				}
 			}
 		}
-		return directoryFileReader(ctx, dag, tree), nil
+		return directoryFileReader(ctx, dag, tree)
 	}
-	return nil, nil
+	return nil
 }
 
 type declaredGitClientsKey struct {
