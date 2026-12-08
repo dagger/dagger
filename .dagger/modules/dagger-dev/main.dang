@@ -56,9 +56,10 @@ type DaggerDev {
     let source = ws.directory("/", exclude: [".git"], gitignore: true)
     let cli = cliDev(ws: ws).binary(platform: "darwin/arm64")
     let systemPath = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-    # Set the CLI path after the VM sets the working directory.
+    # Resolve workspace paths after the VM sets the working directory.
     let shellConfig = directory.withNewFile(".zshenv", """
       unset DAGGER_SESSION_PORT DAGGER_SESSION_TOKEN
+      export ZDOTDIR="$PWD/../shell"
       export _EXPERIMENTAL_DAGGER_CLI_BIN="$PWD/../bin/dagger"
       export PATH="$PWD/../bin:${systemPath}"
       """)
