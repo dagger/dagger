@@ -30,6 +30,15 @@ message TerminalStart {
   string nested_session_client_id = 11;
   // Older SSH proxies discard this field and keep the legacy response format.
   bool report_progress = 12;
+  repeated ServiceBinding service_endpoints = 13;
+  repeated TerminalEndpointVariable endpoint_variables = 14;
+}
+
+message TerminalEndpointVariable {
+  string name = 1;
+  string alias = 2;
+  uint32 port = 3;
+  string scheme = 4;
 }
 
 message TerminalRequest {
@@ -58,6 +67,9 @@ message TerminalProgress {
 }
 
 message TerminalReady {
+  // Identifies the relay for service bindings and the nested session.
   string nested_lease = 1;
+  // Zero when the terminal does not have a nested session.
   uint32 nested_port = 2;
+  repeated ServiceBinding service_endpoints = 3;
 }

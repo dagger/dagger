@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -21,9 +23,6 @@ import (
 )
 
 func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args []string, disableDaggerInDagger bool) (rerr error) {
-	if len(container.Services) != 0 {
-		return errors.New("Mac terminal does not yet support service bindings")
-	}
 	if len(args) == 0 {
 		args = []string{"/bin/zsh"}
 	}
@@ -52,6 +51,11 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 	if err != nil {
 		return err
 	}
+	ctx, bindings, detach, err := startMacServiceBindings(ctx, container.Services)
+	if err != nil {
+		return err
+	}
+	defer detach()
 	var nested *macNestedSession
 	if !disableDaggerInDagger {
 		ctx, nested, err = startMacNestedSession(ctx)
@@ -65,7 +69,9 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 			Environment: lease.Environment, State: lease.State, Replay: lease.Replay,
 			Args: args, InitialSize: size,
 			WorkspaceRoot: container.Root, Workdir: container.Workdir, Env: container.Env,
-			ReportProgress: true,
+			ReportProgress:    true,
+			ServiceEndpoints:  bindings,
+			EndpointVariables: macexec.EndpointVariables(container.ServiceEndpoints),
 		}
 		if nested != nil {
 			start.NestedSessionToken = nested.token
@@ -75,10 +81,10 @@ func MacTerminal(ctx context.Context, id *call.ID, container *MacContainer, args
 		if err != nil {
 			return macTerminalConnection{}, err
 		}
-		conn := macTerminalConnection{stream: stream, workspace: workspace}
+		conn := macTerminalConnection{stream: stream, workspace: workspace, bindings: bindings, nested: nested != nil}
 		workspace = nil
-		if nested != nil {
-			conn.nestedClient = client
+		if nested != nil || len(bindings) != 0 {
+			conn.relayClient = client
 		}
 		return conn, nil
 	})
@@ -141,9 +147,11 @@ func openMacTerminalStream(ctx context.Context, client mac.InteractiveClient, st
 }
 
 type macTerminalConnection struct {
-	stream       mac.Interactive_TerminalClient
-	workspace    *macexec.WorkspaceInput
-	nestedClient mac.MachinesClient
+	stream      mac.Interactive_TerminalClient
+	workspace   *macexec.WorkspaceInput
+	relayClient mac.MachinesClient
+	bindings    []*mac.ServiceBinding
+	nested      bool
 }
 
 func relayMacTerminal(
@@ -186,6 +194,11 @@ func relayMacTerminal(
 		return err
 	}
 	stream := conn.stream
+	if len(conn.bindings) != 0 {
+		if err := confirmTerminalServiceBindings(stream, cancel); err != nil {
+			return errors.Join(err, conn.workspace.Close())
+		}
+	}
 	// Read boot progress during the upload. A cold provider does not
 	// read the archive until the VM boots, so Send can block on flow control.
 	staged := stageMacTerminalWorkspace(conn, cancel, &forwarders)
@@ -221,20 +234,20 @@ func relayMacTerminal(
 		}
 	}()
 	var onReady func(*mac.TerminalReady) error
-	if conn.nestedClient != nil {
+	if conn.relayClient != nil {
 		headers, err := stream.Header()
 		if err != nil {
 			return err
 		}
 		if len(headers.Get(mac.TerminalProgressHeader)) == 0 {
-			stopRelay, err = macexec.StartNestedTerminalRelay(ctx, cancel, conn.nestedClient, stream)
+			stopRelay, err = macexec.StartNestedTerminalRelay(ctx, cancel, conn.relayClient, stream)
 			if err != nil {
 				return err
 			}
 		} else {
 			onReady = func(ready *mac.TerminalReady) error {
 				var err error
-				stopRelay, err = macexec.StartReadyNestedTerminalRelay(ctx, cancel, conn.nestedClient, ready)
+				stopRelay, err = macexec.StartReadyTerminalRelay(ctx, cancel, conn.relayClient, ready, conn.bindings, conn.nested)
 				return err
 			}
 		}
@@ -247,6 +260,29 @@ func relayMacTerminal(
 		exitCode = code
 	}
 	return err
+}
+
+// Withhold the archive until the provider confirms it can run a bound command.
+// Legacy providers can wait for the archive before sending any headers.
+func confirmTerminalServiceBindings(stream mac.Interactive_TerminalClient, cancel context.CancelCauseFunc) error {
+	timer := time.AfterFunc(time.Minute, func() {
+		cancel(errors.New("timed out waiting for the Mac provider to confirm terminal service bindings"))
+	})
+	defer timer.Stop()
+	headers, err := stream.Header()
+	if err != nil {
+		return err
+	}
+	if slices.Contains(headers.Get(mac.ServiceBindingHeader), "1") && slices.Contains(headers.Get(mac.TerminalProgressHeader), "1") {
+		return nil
+	}
+	if len(headers.Get(mac.TerminalProgressHeader)) == 0 {
+		// A startup failure can send only transport headers. Read the provider's status.
+		if _, err := stream.Recv(); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+	return errors.New("update the Mac provider to use terminal service bindings")
 }
 
 func stageMacTerminalWorkspace(conn macTerminalConnection, cancel context.CancelCauseFunc, forwarders *sync.WaitGroup) <-chan struct{} {
@@ -382,14 +418,14 @@ func receiveMacTerminalOutput(stream mac.Interactive_TerminalClient, stdout, std
 			}
 		case *mac.TerminalResponse_Output:
 			if onReady != nil {
-				return code, errors.New("the Mac provider did not offer a nested terminal session")
+				return code, errors.New("the Mac provider did not confirm the terminal relay")
 			}
 			if _, err := stdout.Write(msg.Output); err != nil {
 				return code, err
 			}
 		case *mac.TerminalResponse_Exit:
 			if onReady != nil {
-				return code, errors.New("the Mac provider did not offer a nested terminal session")
+				return code, errors.New("the Mac provider did not confirm the terminal relay")
 			}
 			code = int(msg.Exit)
 		}

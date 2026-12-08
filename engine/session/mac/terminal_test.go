@@ -12,7 +12,60 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
+
+func TestTerminalServiceBindingValidation(t *testing.T) {
+	require.NoError(t, validateTerminalStart(serviceTerminalStart()))
+	for _, tc := range []struct {
+		name   string
+		change func(*TerminalStart)
+		code   codes.Code
+	}{
+		{"legacy client", func(r *TerminalStart) { r.ReportProgress = false }, codes.FailedPrecondition},
+		{"no workspace", func(r *TerminalStart) { r.Workdir = "" }, codes.InvalidArgument},
+		{"retained VM", func(r *TerminalStart) { r.Affinity = "retained" }, codes.InvalidArgument},
+		{"no binding", func(r *TerminalStart) { r.ServiceEndpoints = nil }, codes.InvalidArgument},
+		{"unknown alias", func(r *TerminalStart) { r.EndpointVariables[0].Alias = "other" }, codes.InvalidArgument},
+		{"unknown port", func(r *TerminalStart) { r.EndpointVariables[0].Port = 81 }, codes.InvalidArgument},
+		{"invalid name", func(r *TerminalStart) { r.EndpointVariables[0].Name = "NAME=VALUE" }, codes.InvalidArgument},
+		{"invalid scheme", func(r *TerminalStart) { r.EndpointVariables[0].Scheme = "http://" }, codes.InvalidArgument},
+		{"name collision", func(r *TerminalStart) { r.Env = map[string]string{"ENDPOINT": "set"} }, codes.InvalidArgument},
+		{"duplicate name", func(r *TerminalStart) { r.EndpointVariables = append(r.EndpointVariables, r.EndpointVariables[0]) }, codes.InvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := serviceTerminalStart()
+			tc.change(req)
+			require.Equal(t, tc.code, status.Code(validateTerminalStart(req)))
+		})
+	}
+}
+
+func TestTerminalNegotiatesServiceBindingsBeforeVMAllocation(t *testing.T) {
+	dir := t.TempDir()
+	p := newProvider(t.Context(), "test-host", filepath.Join(dir, "config.toml"), true, dir)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	p.machines["test"] = machine{Provider: "lume", AllowTerminal: true}
+	stream := newTerminalTestStream(t.Context())
+	// Reject the header so the test cannot start a VM.
+	stream.headerErr = io.ErrClosedPipe
+	stream.input <- &TerminalRequest{Message: &TerminalRequest_Start{Start: serviceTerminalStart()}}
+	require.ErrorIs(t, p.Terminal(stream), io.ErrClosedPipe)
+	require.Equal(t, []string{"1"}, stream.header.Get(TerminalProgressHeader))
+	require.Equal(t, []string{"1"}, stream.header.Get(ServiceBindingHeader))
+}
+
+func serviceTerminalStart() *TerminalStart {
+	return &TerminalStart{
+		Environment: "test", Args: []string{"/bin/sh"}, InitialSize: &TerminalSize{Rows: 24, Cols: 80},
+		WorkspaceRoot: "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container",
+		Workdir:       ".", ReportProgress: true,
+		ServiceEndpoints:  []*ServiceBinding{{Alias: "api", Names: []string{"api", "api.example"}, Ports: []uint32{80}}},
+		EndpointVariables: []*TerminalEndpointVariable{{Name: "ENDPOINT", Alias: "api.example", Port: 80, Scheme: "http"}},
+	}
+}
 
 func TestTerminalRelaysInputSizeAndExit(t *testing.T) {
 	fakeTerminalSSH(t)
@@ -112,15 +165,24 @@ exec /bin/sh -c "$1"
 
 type terminalTestStream struct {
 	Interactive_TerminalServer
-	ctx    context.Context
-	input  chan *TerminalRequest
-	output chan *TerminalResponse
+	ctx       context.Context
+	input     chan *TerminalRequest
+	output    chan *TerminalResponse
+	header    metadata.MD
+	headerErr error
 }
 
 func newTerminalTestStream(ctx context.Context) *terminalTestStream {
 	return &terminalTestStream{
 		ctx: ctx, input: make(chan *TerminalRequest, 8), output: make(chan *TerminalResponse, 8),
 	}
+}
+
+func (s *terminalTestStream) Context() context.Context { return s.ctx }
+
+func (s *terminalTestStream) SendHeader(header metadata.MD) error {
+	s.header = header
+	return s.headerErr
 }
 
 func (s *terminalTestStream) Recv() (*TerminalRequest, error) {

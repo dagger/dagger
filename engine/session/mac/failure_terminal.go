@@ -47,7 +47,8 @@ func (p *Provider) claimFailureTerminal(id, root string) (leaseSocket, chan stru
 
 func (p *Provider) serveFailureTerminal(ctx context.Context, ids []string, req *TerminalStart, stream Interactive_TerminalServer) error {
 	if len(ids) != 1 || req.WorkspaceRoot == "" || req.Workdir == "" ||
-		req.Environment != "" || req.State != "" || req.Affinity != "" || len(req.Replay) != 0 || req.NestedSessionToken != "" {
+		req.Environment != "" || req.State != "" || req.Affinity != "" || len(req.Replay) != 0 || req.NestedSessionToken != "" ||
+		len(req.ServiceEndpoints) != 0 || len(req.EndpointVariables) != 0 {
 		return status.Error(codes.InvalidArgument, "invalid Mac failure terminal request")
 	}
 	socket, done, err := p.claimFailureTerminal(ids[0], req.WorkspaceRoot)

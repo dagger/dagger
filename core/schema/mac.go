@@ -96,7 +96,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Doc("Evaluate pending commands and validate staged files. Return this container, or the first error."),
 		dagql.NodeFunc("terminal", s.terminal).
 			DoNotCache("Opens an interactive terminal.").Reevaluate().NotReplayable("Requires an interactive client.").
-			Doc("Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.").
+			Doc("Open an interactive shell in the working directory. Edits are discarded on exit. Bound services and their endpoint variables are available. Secret variables are omitted.").
 			Args(
 				dagql.Arg("cmd").Doc("Executable and arguments for the interactive session. An empty list opens /bin/zsh."),
 				dagql.Arg("disableDaggerInDagger").Doc(macNestedSessionDoc),
