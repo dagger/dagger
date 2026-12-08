@@ -92,6 +92,10 @@ type Provider struct {
 	sharedPins         map[string]*sharedMacPoolRef
 	sharedRoots        sync.Map
 	sharedReaper       bool
+	hostBlobsEnabled   bool
+	hostBlobsOnce      sync.Once
+	hostBlobs          *hostBlobStore
+	hostBlobsErr       error
 	cua                cuaMachines
 }
 
@@ -108,6 +112,7 @@ type leaseSocket struct {
 	debug       *failureTerminalLease
 	output      *guest
 	services    *serviceRelay
+	hostBlobs   *hostBlobLease
 }
 
 func NewProvider(ctx context.Context, host string) *Provider {
@@ -132,6 +137,7 @@ func newProvider(ctx context.Context, host, path string, explicit bool, dataHome
 		cacheMachines: make(map[string]machine), actionStatePins: make(map[string]*flock.Flock),
 		preparations: make(map[string]*preparation), connections: make(map[string]leaseSocket),
 		affinities: make(map[string]*guestAffinity), sharedPins: make(map[string]*sharedMacPoolRef),
+		hostBlobsEnabled: os.Getenv(hostBlobOptIn) == "1",
 	}
 	if (!explicit || config.Mac.IdleGracePeriod != nil && len(config.Machines) == 0) && configErr == nil {
 		p.useDefault = true
@@ -872,9 +878,16 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err != nil {
 		return err
 	}
+	hostBlobs := p.openHostBlobLease(ctx, r, g)
+	if hostBlobs != nil {
+		defer hostBlobs.close()
+		if err := stream.SetHeader(metadata.Pairs(HostBlobsHeader, "1")); err != nil {
+			return err
+		}
+	}
 	connCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
-	socket := leaseSocket{ctx: connCtx, path: g.socket, debug: debug, services: services}
+	socket := leaseSocket{ctx: connCtx, path: g.socket, debug: debug, services: services, hostBlobs: hostBlobs}
 	if allowsLiveOutput(r) {
 		socket.output = g
 	}
@@ -958,6 +971,10 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 	}
 	desktop := md.Get(DesktopStreamHeader)
 	channels := md.Get(OutputChannelHeader)
+	hostBlob := len(md.Get(HostBlobHeader)) != 0 || len(md.Get(HostBlobDigestHeader)) != 0 || len(md.Get(HostBlobSizeHeader)) != 0
+	if hostBlob && (len(desktop) != 0 || len(channels) != 0) {
+		return status.Error(codes.InvalidArgument, "Mac host blob transfer requires its own connection")
+	}
 	if len(desktop) != 0 && (!slices.Equal(desktop, []string{"1"}) || len(channels) != 0) {
 		return status.Error(codes.InvalidArgument, "invalid Mac desktop stream mode")
 	}
@@ -971,6 +988,12 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 	defer cancel()
 	stop := context.AfterFunc(socket.ctx, cancel)
 	defer stop()
+	if hostBlob {
+		if socket.hostBlobs == nil {
+			return status.Error(codes.FailedPrecondition, "this Mac lease does not support host blob transfers")
+		}
+		return socket.hostBlobs.transfer(ctx, md, stream)
+	}
 	if len(channels) != 0 {
 		if len(channels) != 1 || channels[0] != "stdout" && channels[0] != "stderr" {
 			return status.Error(codes.InvalidArgument, "invalid Mac command output channel")

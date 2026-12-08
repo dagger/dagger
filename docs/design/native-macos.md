@@ -318,11 +318,11 @@ Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it 
 
 ### 8.1 Cache and telemetry
 
-A host cache can serve multiple VMs over the Buildbarn storage API. The provider needs to persist both chunks and the mappings that reconstruct files from them. DagQL continues to own result reuse and VM state validation. A missing host blob is a cache miss.
+Set `DAGGER_EXPERIMENTAL_MAC_HOST_BLOBS=1` on the provider host to test workspace data reuse between managed VMs. The engine packs the input workspace into an archive and splits it into chunks. Each chunk has a SHA-256 digest. On a fresh VM, the provider copies the chunks it already has through the active worker connection. The engine supplies any missing data. Buildbarn checks the digest of the assembled archive before use. The command receives no host cache address or credentials.
+
+The engine enables this path for `withExec` when its inputs qualify for persistent reuse and the command gets a shared VM. With `disableDaggerInDagger: true`, the provider can also copy output chunks to the host before releasing the worker. Each chunk is verified before it becomes available to another VM. An interrupted copy can leave complete chunks for the next run. The cache is private to the provider's OS user and holds up to 1 GiB or 4,096 chunks. Each provider process copies up to eight chunks at a time. DagQL still owns action results and VM snapshots.
 
 In a headless macOS 15.2 VM, eight alternating warm executions per configuration took a median of 35 ms with VM-local storage and 40 ms with synchronous mirroring to the physical Mac over SSH. A command producing a fresh 24 MiB artifact took 624 ms locally and 1,103 ms with the mirror (one run per configuration). These times cover input upload through result download on a running VM. After the writer VM was deleted, a fresh VM fetched the archive by digest and verified the output without executing the command. A host outage during output upload returned an error and exposed no partial result.
-
-The current worker and workload share a macOS user. An unrestricted host-cache connection inside the VM would let the workload query the cache directly. A provider can instead seed only inputs authorized by the Engine and pull verified outputs over the existing lease connection. If replication runs in the background, publish a reusable host result only after all referenced blobs are present. Keep its source alive until the last read, or copy from a verified archive already retained by the Engine.
 
 The action identity must include the VM state identity, container input identity, command, environment, execution method and relevant execution constraints. Do not reuse cache results across environments until the Engine establishes equivalent semantics.
 

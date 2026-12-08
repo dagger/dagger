@@ -32,6 +32,7 @@ require (
 	github.com/aws/smithy-go v1.27.8
 	github.com/bazelbuild/remote-apis-sdks v0.0.0-20261110140140-7804cbc610af
 	github.com/bmatcuk/doublestar/v4 v4.10.0
+	github.com/buildbarn/go-cdc v0.0.10
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/bubbletea v1.3.10

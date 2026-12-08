@@ -561,6 +561,9 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 	}
 	if spec.AllowSharedMachine {
 		ctx = macexec.WithSharedContainer(ctx)
+		if spec.Persist {
+			ctx = macexec.WithVerifiedHostBlobInputs(ctx)
+		}
 	}
 	dir := NewMacDirectory(request.workspace, nil)
 	defer func() {

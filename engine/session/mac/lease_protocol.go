@@ -14,6 +14,15 @@ const (
 	// and workspace for each public container command. The engine sends the
 	// workspace root and the provider acknowledges it with "1".
 	SharedContainerHeader = "dagger-mac-shared-container"
+	// HostBlobsHeader negotiates copies of Engine-verified inputs between a
+	// private Mac host cache and this lease's VM cache.
+	HostBlobsHeader = "dagger-mac-host-blobs"
+	// HostBlobHeader selects a seed or retain operation on Connect.
+	HostBlobHeader = "dagger-mac-host-blob"
+	// HostBlobDigestHeader is the lowercase SHA-256 digest of the blob.
+	HostBlobDigestHeader = "dagger-mac-host-blob-digest"
+	// HostBlobSizeHeader is the exact decimal byte count of the blob.
+	HostBlobSizeHeader = "dagger-mac-host-blob-size"
 	// NestedMacAncestorHeader marks an action started through a running Mac action's nested client.
 	NestedMacAncestorHeader = "dagger-mac-nested-ancestor"
 	// CaptureMachineHeader confirms the provider requires an explicit capture commit.
