@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"dagger/engine-dev/internal/dagger"
+	cniplugins "dagger/engine-dev/internal/dagger/clients/cni-plugins"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
 	"dagger/engine-dev/internal/dagger/clients/sshfs"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
@@ -490,32 +491,17 @@ type cniPlugin struct {
 	file *dagger.File
 }
 
-// cniPlugins are the CNI plugin binaries, always in the same order: the engine
-// image adds them in this order, so its recipe, and every cached result built on
-// it, depends on the order.
+// cniPlugins are the CNI plugin binaries, built by the cni-plugins module,
+// always in the same order: the engine image adds them in this order, so its
+// recipe, and every cached result built on it, depends on the order.
 func (build *Builder) cniPlugins() []cniPlugin {
-	src := releaseSource(
-		"https://github.com/containernetworking/plugins/archive/refs/tags/"+cniVersion+".tar.gz",
-		cniChecksum,
-	)
+	dir := cniplugins.New().Binaries(settings.GolangVersion, cniplugins.CniPluginsBinariesOpts{
+		Platform: build.Platform(),
+	})
 
 	var bins []cniPlugin
-	for _, pluginPath := range []string{
-		"plugins/main/bridge",
-		"plugins/main/loopback",
-		"plugins/meta/firewall",
-		"plugins/ipam/host-local",
-	} {
-		// CNI plugins are third-party; VCS stamping is irrelevant here, so we
-		// don't thread any VCS info into their build. Go names a binary after
-		// its package's last path element.
-		bins = append(bins, cniPlugin{
-			name: path.Base(pluginPath),
-			file: goBinary(src, pluginPath, build.platformSpec, golang.GoOpts{
-				Version:    settings.GolangVersion,
-				BuildFlags: []string{"-ldflags=-s -w"},
-			}),
-		})
+	for _, name := range []string{"bridge", "loopback", "firewall", "host-local"} {
+		bins = append(bins, cniPlugin{name: name, file: dir.File(name)})
 	}
 	return bins
 }

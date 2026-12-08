@@ -298,6 +298,10 @@ clients = ["./.dagger/modules/engine-dev"]
 is-module = true
 clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
 
+[sdks.dang.scopes.".dagger/modules/cni-plugins"]
+is-module = true
+clients = ["github.com/dagger/go@v0.5.0"]
+
 [sdks.dang.scopes.".dagger/modules/sshfs"]
 is-module = true
 clients = ["github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
@@ -344,7 +348,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
-clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs"]
+clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins"]
 
 [sdks.go.scopes.".dagger/modules/engine-dev".settings]
 dangEntrypoint = true

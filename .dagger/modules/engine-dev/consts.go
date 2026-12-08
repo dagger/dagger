@@ -3,9 +3,6 @@ package main
 // The versions and checksums of what the build downloads. The build's
 // settings, which hold no digest, are in build-settings.toml (settings).
 const (
-	cniVersion  = "v1.9.0"
-	cniChecksum = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
-
 	tiniVersion = "v0.19.0"
 
 	// dagger/golangci-lint commit whose export driver the Go SDK's codegen
