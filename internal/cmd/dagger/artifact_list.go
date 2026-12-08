@@ -27,12 +27,12 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 			return err
 		}
 	} else {
-		opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli" || format == "table" && !all}
+		opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli"}
 		items, err := readListedArtifacts(ctx, dag, selection, opts)
 		if err != nil {
 			return err
 		}
-		groups = listMatrices(items, artifactTypeHeadings(cmd) && !(all && format == "table"))
+		groups = listMatrices(items, artifactTypeHeadings(cmd) && (!all || format != "table"))
 	}
 	if !all && (format == "link" || format == "cli") {
 		if err := readMatrixLinks(ctx, dag, selection, groups, absolute); err != nil {

@@ -84,11 +84,13 @@ func (UpSuite) TestUpEnvServices(ctx context.Context, t *testctx.T) {
 	// services are visible from within the module execution context.
 	out, err := modGen.
 		With(daggerExec("call", "workspace-services")).
-		CombinedOutput(ctx)
+		Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "web")
-	require.Contains(t, out, "redis")
-	require.Contains(t, out, "infra/database")
+	require.ElementsMatch(t, []string{
+		"dag://#HelloWithServices.web",
+		"dag://#HelloWithServices.redis",
+		"dag://#HelloWithServices.infra.database",
+	}, strings.Fields(out))
 }
 
 func (UpSuite) TestUpNoServices(ctx context.Context, t *testctx.T) {

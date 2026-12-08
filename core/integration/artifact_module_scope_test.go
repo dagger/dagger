@@ -38,7 +38,7 @@ source = "dang"
 			if command[0] == "check" {
 				out, err := listing.With(daggerExec("check", "-l", "--generated=false")).Stdout(ctx)
 				require.NoError(t, err)
-				require.Regexp(t, `(?m)^Good +1\b`, out)
+				require.Regexp(t, `(?m)^Good\.verify +1\b`, out)
 				require.Regexp(t, `(?m)^bad +load:`, out)
 			} else {
 				args := append(slices.Clone(command), "-l", "--module=bad")

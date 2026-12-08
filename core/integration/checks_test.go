@@ -81,7 +81,7 @@ type TestCase {
 				case span.CheckCollectionGroup:
 					groups++
 					require.Equal(t, "dag://#ViewTestCase.check", span.CheckName)
-					require.Equal(t, "ViewTestCase", span.Name)
+					require.Equal(t, "ViewTestCase.check", span.Name)
 				case string(item) == "true":
 					items++
 					parent := span.ParentSpan
@@ -338,8 +338,8 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			Stdout(ctx)
 		require.NoError(t, err)
 		require.Regexp(t, `HelloWithGenerateChecks\.passingCheck +1\b`, out)
-		require.Regexp(t, `HelloWithGenerateChecks\.emptyGenerate +1\b`, out)
-		require.Regexp(t, `HelloWithGenerateChecks\.nonEmptyGenerate +1\b`, out)
+		require.Regexp(t, `HelloWithGenerateChecks\.emptyGenerate\.stale +1\b`, out)
+		require.Regexp(t, `HelloWithGenerateChecks\.nonEmptyGenerate\.stale +1\b`, out)
 		require.NotContains(t, out, "Generators")
 	})
 
@@ -349,7 +349,7 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		// Should only list regular checks, no Generators section
-		require.Regexp(t, `HelloWithGenerateChecks +1\b`, out)
+		require.Regexp(t, `HelloWithGenerateChecks\.passingCheck +1\b`, out)
 		require.NotContains(t, out, "Generators")
 		require.NotContains(t, out, "emptyGenerate")
 		require.NotContains(t, out, "nonEmptyGenerate")
@@ -361,8 +361,8 @@ func (ChecksSuite) TestChecksGenerateAsCheck(ctx context.Context, t *testctx.T) 
 			Stdout(ctx)
 		require.NoError(t, err)
 		// Generated and regular checks are both included.
-		require.Regexp(t, `HelloWithGenerateChecks\.emptyGenerate +1\b`, out)
-		require.Regexp(t, `HelloWithGenerateChecks\.nonEmptyGenerate +1\b`, out)
+		require.Regexp(t, `HelloWithGenerateChecks\.emptyGenerate\.stale +1\b`, out)
+		require.Regexp(t, `HelloWithGenerateChecks\.nonEmptyGenerate\.stale +1\b`, out)
 		require.Contains(t, out, "passingCheck")
 	})
 
