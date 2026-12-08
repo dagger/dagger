@@ -24,7 +24,6 @@ type ContainerAsServiceOpts = core.ContainerAsServiceOpts
 type ContainerAsTarballOpts = core.ContainerAsTarballOpts
 type ContainerOpts = core.ContainerOpts
 type ContainerPublishOpts = core.ContainerPublishOpts
-type ContainerWithEnvVariableOpts = core.ContainerWithEnvVariableOpts
 type ContainerWithExecOpts = core.ContainerWithExecOpts
 type ContainerWithExposedPortOpts = core.ContainerWithExposedPortOpts
 type ContainerWithMountedCacheOpts = core.ContainerWithMountedCacheOpts
@@ -34,7 +33,6 @@ type Directory = core.Directory
 type DirectoryExistsOpts = core.DirectoryExistsOpts
 type DirectoryFilterOpts = core.DirectoryFilterOpts
 type DirectoryWithDirectoryOpts = core.DirectoryWithDirectoryOpts
-type DirectoryWithFileOpts = core.DirectoryWithFileOpts
 type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
 
 const ExistsTypeRegularType = core.ExistsTypeRegularType
@@ -47,9 +45,6 @@ const NetworkProtocolTcp = core.NetworkProtocolTcp
 
 type Node = core.Node
 type Platform = core.Platform
-
-const ReturnTypeAny = core.ReturnTypeAny
-
 type Secret = core.Secret
 type Service = core.Service
 type Socket = core.Socket

@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -15,19 +13,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"dagger/engine-dev/internal/dagger"
-	clidev "dagger/engine-dev/internal/dagger/clients/cli-dev"
-	golang "dagger/engine-dev/internal/dagger/clients/go"
-	"dagger/engine-dev/internal/dagger/clients/wolfi"
-
-	"dagger.io/dagger/core"
+	"dagger/engine-tests/internal/dagger"
 )
 
-// List all core engine tests
-func (dev *EngineDev) Tests(ctx context.Context) (string, error) {
+// List the tests of the engine's source: the name of each top-level test
+// function, one per line
+func (t *EngineTests) Tests(ctx context.Context) (string, error) {
+	settings, err := t.readBuildSettings(ctx)
+	if err != nil {
+		return "", err
+	}
 	// Unstamped: listing tests builds nothing.
-	builder := newBuilder(dev.Source, "", "", false)
-	tests, err := builder.tests(ctx)
+	build := testBuild{source: t.source(), goVersion: settings.GolangVersion}
+	tests, err := build.tests(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -43,48 +41,62 @@ func (dev *EngineDev) Tests(ctx context.Context) (string, error) {
 	return strings.Join(names, "\n") + "\n", nil
 }
 
-// Run core engine tests
+// Run the tests of the engine's source in the test container, against the
+// test engine
 // +cache="session"
-func (dev *EngineDev) Test(
+func (t *EngineTests) Test(
 	ctx context.Context,
-	// Only run these tests
+	// Only run the tests that match this regular expression, as go test -run
+	// does
 	// +optional
 	run string,
-	// Skip these tests
+	// Skip the tests that match this regular expression, as go test -skip
+	// does
 	// +optional
 	skip string,
+	// The packages to test: package patterns as go test takes them,
+	// separated by spaces. A pattern that starts with "!" removes the
+	// packages it selects
 	// +optional
 	// +default="./..."
 	pkg string,
-	// Abort test run on first failure
+	// Stop a package's tests at its first failure, and start no other
+	// package's tests after it
 	// +optional
 	failFast bool,
-	// How many tests to run in parallel - defaults to the number of CPUs
+	// How many tests of a package to run in parallel. Default: the number of
+	// CPUs
 	// +optional
 	parallel int,
-	// How long before timing out the test run
+	// How long a package's tests can run, as a Go duration. Default: 20m
 	// +optional
 	timeout string,
+	// Build the tests with the race detector
 	// +optional
 	race bool,
+	// How many times to run each test
 	// +default=1
 	// +optional
 	count int,
+	// A .env file for the tests that use one, such as the tests of the LLM
+	// integration. The test container has it at /dagger.env
 	// +optional
 	envFile *dagger.Secret,
 	// Enable verbose output
 	// +optional
 	testVerbose bool,
-	// Update golden files
+	// Update golden files: run the tests with -update. Every package tested
+	// must have that flag
 	// +optional
 	update bool,
-	// Enable the given ebpf progs in the engine during tests
+	// Enable the given eBPF programs in the test engine
 	// +optional
 	ebpfProgs []string,
 	// Enable privileged eBPF tests (Linux 6.15 or newer)
 	// +optional
 	ebpf bool,
-	// Elapsed times after the test runner starts at which to dump engine goroutines
+	// Elapsed times after the test runner starts at which to dump the test
+	// engine's goroutines, as Go durations
 	// +optional
 	dumpAfter []string,
 ) error {
@@ -96,11 +108,11 @@ func (dev *EngineDev) Test(
 		}
 		dumpTimes[i] = duration
 	}
-	ctr, err := dev.testContainer(ctx, ebpfProgs, false)
+	env, err := t.newTestEnv(ctx, t.engine(), ebpfProgs, false)
 	if err != nil {
 		return err
 	}
-	_, err = dev.test(ctx, ctr, &testOpts{
+	_, err = env.test(ctx, env.container, &testOpts{
 		runTestRegex:  run,
 		skipTestRegex: skip,
 		pkg:           pkg,
@@ -123,7 +135,7 @@ func (dev *EngineDev) Test(
 // is built by dagger/go's per-package build and run with otelgotest from its
 // package's directory, several packages at once.
 // +cache="session"
-func (dev *EngineDev) TestModule(
+func (t *EngineTests) TestModule(
 	ctx context.Context,
 	// The container to run the tests in, with source at /app
 	container *dagger.Container,
@@ -131,13 +143,17 @@ func (dev *EngineDev) TestModule(
 	source *dagger.Directory,
 	// The module's directory in source, such as sdk/go
 	module string,
-	// Only run these tests
+	// Only run the tests that match this regular expression, as go test -run
+	// does
 	// +optional
 	run string,
-	// Skip these tests
+	// Skip the tests that match this regular expression, as go test -skip
+	// does
 	// +optional
 	skip string,
-	// Package patterns, relative to the module
+	// The packages to test: package patterns relative to the module,
+	// separated by spaces. A pattern that starts with "!" removes the
+	// packages it selects
 	// +optional
 	// +default="./..."
 	pkg string,
@@ -145,16 +161,23 @@ func (dev *EngineDev) TestModule(
 	// +optional
 	testVerbose bool,
 ) error {
-	// Unstamped: otelgotest is built from otel-go's source.
-	builder := newBuilder(dev.Source, "", "", false)
-	otelgotest, err := builder.otelgotest(ctx)
+	settings, err := t.readBuildSettings(ctx)
+	if err != nil {
+		return err
+	}
+	runner, err := otelgotest(ctx, t.source(), settings)
 	if err != nil {
 		return err
 	}
 	module = path.Clean(module)
-	_, err = dev.test(ctx, container.WithFile("/usr/local/bin/otelgotest", otelgotest), &testOpts{
-		module:        module,
-		moduleSource:  source.Directory(module),
+	// Another module is built from its own directory, so its builds are keyed
+	// by its content alone, and unstamped: the stamped package is not in its
+	// binaries.
+	env := &testEnv{
+		build:     testBuild{source: source.Directory(module), goVersion: settings.GolangVersion},
+		moduleDir: path.Join(testSourcePath, module),
+	}
+	_, err = env.test(ctx, container.WithFile(otelgotestPath, runner), &testOpts{
 		runTestRegex:  run,
 		skipTestRegex: skip,
 		pkg:           pkg,
@@ -170,7 +193,8 @@ type TestProfileResult struct {
 	// The test engine's wcprof dump (engine/wcprof), covering every
 	// session the tests opened
 	Dump *dagger.File
-	// The exit status of `go test`
+	// The exit status of the tests: 0, or that of the first package whose
+	// tests failed
 	ExitCode int
 	// The tail of the test output (stdout and stderr)
 	Output string
@@ -183,54 +207,65 @@ const testProfileOutputLines = 200
 // They are skipped unless it is set, which keeps them out of CI.
 const benchTestsEnv = "_DAGGER_BENCH"
 
-// Run core engine tests against an engine recording a wcprof wall-clock
-// profile, and return the recording.
+// Run the tests of the engine's source against a test engine that records a
+// wcprof wall-clock profile, and return the recording.
 //
 // The test engine records every session from startup (its --wcprof flag). The
-// dump is fetched from its debug endpoint after `go test` exits, whether or
-// not the tests passed, so a failing run still yields a profile. Benchmark
+// dump is fetched from its debug endpoint after the tests exit, whether or
+// not they passed, so a failing run still yields a profile. Benchmark
 // tests gated on _DAGGER_BENCH are opted in, since profiling is what they are
 // for: select them with `run` like any other test.
 // +cache="session"
-func (dev *EngineDev) TestProfile(
+func (t *EngineTests) TestProfile(
 	ctx context.Context,
-	// Only run these tests
+	// Only run the tests that match this regular expression, as go test -run
+	// does
 	// +optional
 	run string,
-	// Skip these tests
+	// Skip the tests that match this regular expression, as go test -skip
+	// does
 	// +optional
 	skip string,
+	// The packages to test: package patterns as go test takes them,
+	// separated by spaces. A pattern that starts with "!" removes the
+	// packages it selects
 	// +optional
 	// +default="./..."
 	pkg string,
-	// Abort test run on first failure
+	// Stop a package's tests at its first failure, and start no other
+	// package's tests after it
 	// +optional
 	failFast bool,
-	// How many tests to run in parallel - defaults to the number of CPUs
+	// How many tests of a package to run in parallel. Default: the number of
+	// CPUs
 	// +optional
 	parallel int,
-	// How long before timing out the test run
+	// How long a package's tests can run, as a Go duration. Default: 20m
 	// +optional
 	timeout string,
+	// Build the tests with the race detector
 	// +optional
 	race bool,
+	// How many times to run each test
 	// +default=1
 	// +optional
 	count int,
+	// A .env file for the tests that use one, such as the tests of the LLM
+	// integration. The test container has it at /dagger.env
 	// +optional
 	envFile *dagger.Secret,
 	// Enable verbose output
 	// +optional
 	testVerbose bool,
-	// Enable the given ebpf progs in the engine during tests
+	// Enable the given eBPF programs in the test engine
 	// +optional
 	ebpfProgs []string,
 ) (*TestProfileResult, error) {
-	ctr, err := dev.testContainer(ctx, ebpfProgs, true)
+	env, err := t.newTestEnv(ctx, t.engine(), ebpfProgs, true)
 	if err != nil {
 		return nil, err
 	}
-	ran, err := dev.test(ctx, ctr.WithEnvVariable(benchTestsEnv, "1"), &testOpts{
+	ran, err := env.test(ctx, env.container.WithEnvVariable(benchTestsEnv, "1"), &testOpts{
 		runTestRegex:  run,
 		skipTestRegex: skip,
 		pkg:           pkg,
@@ -284,8 +319,6 @@ func (dev *EngineDev) TestProfile(
 	}, nil
 }
 
-const wcprofDumpURL = "http://daggerengine:6060/debug/wcprof/dump"
-
 // tailLines keeps the last n lines of s.
 func tailLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
@@ -295,44 +328,56 @@ func tailLines(s string, n int) string {
 	return fmt.Sprintf("… (%d earlier lines omitted) …\n", len(lines)-n) + strings.Join(lines[len(lines)-n:], "\n")
 }
 
-// Run telemetry tests
+// Run the telemetry tests, the tests of ./dagql/idtui, and return the changes
+// they make to the source: with update, the golden files
 // +cache="session"
-func (dev *EngineDev) TestTelemetry(
+func (t *EngineTests) TestTelemetry(
 	ctx context.Context,
-	// Only run these tests
+	// Only run the tests that match this regular expression, as go test -run
+	// does
 	// +optional
 	run string,
-	// Skip these tests
+	// Skip the tests that match this regular expression, as go test -skip
+	// does
 	// +optional
 	skip string,
+	// Update golden files
 	// +optional
 	update bool,
+	// Stop the tests at the first failure
 	// +optional
 	failFast bool,
+	// How many tests to run in parallel. Default: the number of CPUs
 	// +optional
 	parallel int,
+	// How long the tests can run, as a Go duration. Default: 20m
 	// +optional
 	timeout string,
+	// Build the tests with the race detector
 	// +optional
 	race bool,
+	// How many times to run each test
 	// +default=1
 	count int,
+	// A .env file for the tests that use one. The test container has it at
+	// /dagger.env
 	// +optional
 	envFile *dagger.Secret,
+	// Enable verbose output
 	// +optional
 	testVerbose bool,
-	// Enable the given ebpf progs in the engine during tests
+	// Enable the given eBPF programs in the test engine
 	// +optional
 	ebpfProgs []string,
 ) (*dagger.Changeset, error) {
 	// Goldens compare a warmed cache with the following CLI invocation.
 	// Keep warmup results available after its session closes.
-	dev = dev.WithEngineConfig("worker.oci", "gc = false")
-	ctr, err := dev.testContainer(ctx, ebpfProgs, false)
+	engine := t.engine().WithEngineConfig("worker.oci", "gc = false")
+	env, err := t.newTestEnv(ctx, engine, ebpfProgs, false)
 	if err != nil {
 		return nil, err
 	}
-	ran, err := dev.test(ctx, ctr, &testOpts{
+	ran, err := env.test(ctx, env.container, &testOpts{
 		runTestRegex:  run,
 		skipTestRegex: skip,
 		pkg:           "./dagql/idtui/",
@@ -348,15 +393,11 @@ func (dev *EngineDev) TestTelemetry(
 	if err != nil {
 		return nil, err
 	}
-	return ran[0].Directory(testSourcePath).Changes(ctr.Directory(testSourcePath)), nil
+	return ran[0].Directory(testSourcePath).Changes(env.container.Directory(testSourcePath)), nil
 }
 
+// testOpts are the options of a test run (testEnv.test).
 type testOpts struct {
-	// The directory of the Go module whose tests run, in the test
-	// container's source, and that module's own source; the engine's
-	// source's root module when empty
-	module        string
-	moduleSource  *dagger.Directory
 	ebpf          bool
 	runTestRegex  string
 	skipTestRegex string
@@ -375,9 +416,11 @@ type testOpts struct {
 	expectAny bool
 }
 
-func (dev *EngineDev) test(
+// test runs the module's tests in container, and returns the containers that
+// ran, one for each package, in order.
+func (env *testEnv) test(
 	ctx context.Context,
-	// The test container to run the tests in
+	// The container to run the tests in
 	container *dagger.Container,
 	// Various test options
 	// FIXME merge this into chainable functions instead
@@ -392,17 +435,8 @@ func (dev *EngineDev) test(
 
 	// The test binaries are built by dagger/go's per-package build, as go
 	// test -c builds them, and run as go test runs them: each from its
-	// package's directory, several packages at once. Another module is built
-	// from its own directory, so its builds are keyed by its content alone,
-	// and unstamped: the stamped package is not in its binaries.
-	source, commit, dirty := opts.moduleSource, "", false
-	moduleDir := path.Join(testSourcePath, opts.module)
-	if opts.module == "" {
-		source, moduleDir = dev.Source, testSourcePath
-		commit, dirty = dev.vcs(ctx)
-	}
-	builder := newBuilder(source, "", commit, dirty)
-	tests, err := builder.tests(ctx)
+	// package's directory, several packages at once.
+	tests, err := env.build.tests(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +489,7 @@ func (dev *EngineDev) test(
 
 	execOpts := dagger.ContainerWithExecOpts{
 		// The test itself loads BPF and creates cgroups. Privileging only
-		// the separate dev-engine service does not grant it those rights.
+		// the separate test engine service does not grant it those rights.
 		InsecureRootCapabilities: opts.ebpf,
 	}
 	if opts.expectAny {
@@ -473,14 +507,26 @@ func (dev *EngineDev) test(
 			watchArgs = append(watchArgs, "--")
 			args = append(watchArgs, args...)
 		}
-		binaries[i] = builder.testBinary(dir, dirs, opts.race)
+		binaries[i] = env.build.binary(dir, dirs, opts.race)
 		runs[i] = container.
 			WithMountedFile(testBinaryPath, binaries[i]).
-			WithWorkdir(path.Join(moduleDir, dir)).
+			WithWorkdir(path.Join(env.moduleDir, dir)).
 			WithEnvVariable("CGO_ENABLED", cgoEnabledEnv).
 			WithExec(withoutOuterSession(args...), execOpts)
 	}
 	return runTestPackages(ctx, binaries, runs, opts.failFast, opts.expectAny)
+}
+
+// withoutOuterSession wraps a command whose Dagger client must reach the
+// test engine, as engine-dev's InstallClient configures it. On the v1.0 API,
+// execs get a session to the engine running them (DAGGER_SESSION_PORT/TOKEN),
+// and Dagger clients prefer that session over
+// _EXPERIMENTAL_DAGGER_RUNNER_HOST. The engine sets those variables when the
+// process starts, so WithoutEnvVariable cannot remove them; unset them at the
+// process boundary instead. This works whether or not the outer engine nests
+// by default.
+func withoutOuterSession(args ...string) []string {
+	return append([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN"}, args...)
 }
 
 // runTestPackages runs each package's tests, runs, as soon as its test binary
@@ -530,13 +576,6 @@ func runTestPackages(ctx context.Context, binaries []*dagger.File, runs []*dagge
 	}
 	return slices.DeleteFunc(ran, func(ctr *dagger.Container) bool { return ctr == nil }), nil
 }
-
-// Where the test container has the source, and where a package's test binary
-// is mounted in it.
-const (
-	testSourcePath = "/app"
-	testBinaryPath = "/dagger-tests/pkg.test"
-)
 
 // testPackages are the directories of the source's root Go module whose tests
 // patterns select, in order. tests are the test names of every package that
@@ -624,275 +663,4 @@ func goPatternMatcher(pattern string) func(string) bool {
 		re = prefix + `(/.*)?`
 	}
 	return regexp.MustCompile(`^` + re + `$`).MatchString
-}
-
-// Use direct HTTP from the runner: asking the engine to execute a dump command
-// would itself need the cache locks we may be trying to diagnose. Each timer is
-// relative to runner startup, independent of earlier requests, and both the
-// timer and an in-flight request are reaped when the tests finish.
-//
-//nolint:gosec // G101: this constant is a shell script, not a credential.
-const engineDumpWatchdog = `
-engine_url='http://daggerengine:6060/debug/pprof/goroutine?debug=2'
-runner=
-watchers=
-spawning=false
-exit_status=
-request_exit() {
-  if "$spawning"; then
-    exit_status=$1
-  else
-    exit "$1"
-  fi
-}
-finish_spawn() {
-  spawning=false
-  if [ -n "$exit_status" ]; then exit "$exit_status"; fi
-}
-cleanup() {
-  trap - EXIT
-  if [ -n "$runner" ]; then
-    kill -TERM "$runner" 2>/dev/null || :
-  fi
-  for pid in $watchers; do
-    kill -TERM "$pid" 2>/dev/null || :
-  done
-  wait
-}
-trap cleanup EXIT
-trap 'request_exit 129' HUP
-trap 'request_exit 130' INT
-trap 'request_exit 143' TERM
-
-watch_dump() {
-  child=
-  spawning=false
-  exit_status=
-  trap 'if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi' EXIT
-  trap 'request_exit 0' HUP INT TERM
-  start_child() {
-    # A signal may arrive between spawning the child and recording its PID.
-    # Defer exit until the EXIT trap can kill and reap that child.
-    spawning=true
-    "$@" &
-    child=$!
-    finish_spawn
-  }
-  start_child sleep "$1"
-  wait "$child" || return
-  child=
-  printf '\n=== BEGIN engine goroutine dump after %s: %s ===\n' "$2" "$engine_url" >&2
-  start_child curl --fail --silent --show-error --connect-timeout 5 --max-time 30 "$engine_url" >&2
-  if wait "$child"; then
-    result=0
-  else
-    result=$?
-  fi
-  child=
-  printf '\n=== END engine goroutine dump after %s: %s (curl exit %s) ===\n' "$2" "$engine_url" "$result" >&2
-}
-
-while [ "$1" != "--" ]; do
-  spawning=true
-  watch_dump "$1" "$2" &
-  watchers="$watchers $!"
-  finish_spawn
-  shift 2
-done
-shift
-spawning=true
-"$@" &
-runner=$!
-finish_spawn
-wait "$runner"
-result=$?
-runner=
-exit "$result"
-`
-
-// testEngineNetworkCIDR is the address range the test engine gives its
-// containers. It is apart from three ranges: 10.87.0.0/16, the default of the
-// engine that runs this module; 10.89.0.0/16, which the engines that the
-// tests start each take a part of (GetUniqueNestedEngineNetwork in
-// internal/testutil); and 10.90.0.0/16, the default of the engines this
-// module starts, so that the tests also run on a dev engine.
-const testEngineNetworkCIDR = "10.88.0.0/16"
-
-// Build an ephemeral test environment ready to run core engine tests.
-// With wcprof, the test engine records a wcprof wall-clock profile of all its
-// work from startup, readable at http://daggerengine:6060/debug/wcprof/dump.
-func (dev *EngineDev) testContainer(ctx context.Context, ebpfProgs []string, wcprof bool) (*dagger.Container, error) {
-	registrySvc := registry()
-	engine := dev.
-		WithEBPFProgs(ebpfProgs).
-		WithEngineConfig(`registry."registry:5000"`, `http = true`).
-		WithEngineConfig(`registry."privateregistry:5000"`, `http = true`).
-		WithEngineConfig(`registry."docker.io"`, `mirrors = ["mirror.gcr.io"]`).
-		// TODO: mitigation for https://github.com/dagger/dagger/issues/8031
-		// during our test suite
-		WithEnvVariable("_DAGGER_ENGINE_SYSTEMENV_GODEBUG", "goindex=0").
-		WithServiceBinding("registry", registrySvc).
-		WithServiceBinding("privateregistry", privateRegistry())
-	devEngine, err := engine.Container(
-		ctx,
-		"",    // platform
-		false, // gpuSupport
-		"",    // version
-	)
-	if err != nil {
-		return nil, err
-	}
-	devEnginePlatform, err := devEngine.Platform(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	devBinary := clidev.New(clidev.CLIDevOpts{Ws: dev.Ws}).Binary()
-	// This creates an engine.tar container file that can be used by the integration tests.
-	// In particular, it is used by core/integration/remotecache_test.go to create a
-	// dev engine that can be used to test remote caching.
-	// I also load the dagger binary, so that the remote cache tests can use it to
-	// run dagger queries.
-
-	// These are used by core/integration/remotecache_test.go
-	testEngineUtils := core.NewDirectory().
-		WithFile("engine.tar", devEngine.AsTarball()).
-		WithFile("dagger", devBinary, dagger.DirectoryWithFileOpts{
-			Permissions: 0o755,
-		})
-
-	// The tests also reach the engine by its unix socket, in a volume that
-	// the engine and the test container both mount at /run
-	// (nonNestedDevEngine in core/integration).
-	engineRunVol := core.NewCacheVolume("dagger-dev-engine-test-varrun" + rand.Text())
-	devEngineSvc, err := engine.Service(
-		ctx,
-		"test",                // name
-		false,                 // gpuSupport
-		false,                 // sharedCache
-		false,                 // metrics
-		testEngineNetworkCIDR, // networkCidr
-		true,                  // debugEndpoint
-		wcprof,                // wcprof
-		engineRunVol,          // socketVolume
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// manually starting service to ensure it's not reaped between benchmark prewarm & run
-	// FIXME: just persist the dev engine into a field of the object... cleaner
-	devEngineSvc, err = devEngineSvc.Start(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unstamped: otelgotest is built from otel-go's source.
-	builder := newBuilder(dev.Source, "", "", false)
-	otelgotest, err := builder.otelgotest(ctx)
-	if err != nil {
-		return nil, err
-	}
-	utilDirPath := "/dagger-dev"
-	tests := dev.GoEnv(dev.Source, false).
-		// Tests that compile parts of this repository in the dev engine serve
-		// it the repository's dependencies from this directory, as a file://
-		// module proxy (withRepoGoModules in core/integration).
-		WithMountedDirectory(testGoModuleDownloadsPath, dev.goModuleDownloads()).
-		WithEnvVariable("_DAGGER_TESTS_GO_MODULE_DOWNLOADS", testGoModuleDownloadsPath).
-		WithFile("/usr/local/bin/otelgotest", otelgotest).
-		WithMountedDirectory(utilDirPath, testEngineUtils).
-		WithEnvVariable("_DAGGER_TESTS_ENGINE_TAR", filepath.Join(utilDirPath, "engine.tar")).
-		WithEnvVariable("_DAGGER_TESTS_ENGINE_PLATFORM", string(devEnginePlatform)).
-		// The tests' clients can't detect that they run inside Dagger by
-		// DAGGER_SESSION_PORT, which withoutOuterSession unsets; tell them.
-		WithEnvVariable("_DAGGER_TESTS_IN_DAGGER", "1").
-		WithServiceBinding("daggerengine", devEngineSvc).
-		WithMountedCache(engineSocketDir, engineRunVol).
-		WithServiceBinding("registry", registrySvc)
-
-	return dev.InstallClient(ctx, tests, devEngineSvc)
-}
-
-// testGoModuleDownloadsPath is where the tests container mounts
-// goModuleDownloads.
-const testGoModuleDownloadsPath = "/go-module-downloads"
-
-// goModuleDownloads are the downloads of every module version the source's
-// root go.sum names, as dagger/go serves them: one directory laid out as a Go
-// module proxy, which a file:// GOPROXY serves. Each version is downloaded
-// once, keyed by its path, version and checksums, so the directory is a
-// result on every engine that has it, with no cache volume.
-func (dev *EngineDev) goModuleDownloads() *dagger.Directory {
-	return golang.New(golang.GoOpts{Version: settings.GolangVersion}).
-		ModuleProxy(dev.Source.File("go.sum"))
-}
-
-func registry() *dagger.Service {
-	return core.NewContainer().
-		From("registry:2").
-		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
-}
-
-func privateRegistry() *dagger.Service {
-	const htpasswd = "john:$2y$05$/iP8ud0Fs8o3NLlElyfVVOp6LesJl3oRLYoc3neArZKWX10OhynSC" //nolint:gosec
-	return core.NewContainer().
-		From("registry:2").
-		WithNewFile("/auth/htpasswd", htpasswd).
-		WithEnvVariable("REGISTRY_AUTH", "htpasswd").
-		WithEnvVariable("REGISTRY_AUTH_HTPASSWD_REALM", "Registry Realm").
-		WithEnvVariable("REGISTRY_AUTH_HTPASSWD_PATH", "/auth/htpasswd").
-		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
-}
-
-// GoEnv is a Go environment for working on dagger/dagger: wolfi with the Go
-// toolchain, a C toolchain, and what the engine's tests use, with dagger/go's
-// Go caches, and source as its working directory. It is for running Go code
-// and the go command; dagger/dagger's own binaries and test binaries are
-// built with dagger/go's per-package build, not here.
-func (dev *EngineDev) GoEnv(
-	// The source to work in; the engine's source by default
-	// +optional
-	source *dagger.Directory,
-	// Enable cgo
-	// +optional
-	cgo bool,
-) *dagger.Container {
-	if source == nil {
-		source = dev.Source
-	}
-	base := wolfi.New().
-		Container(wolfi.WolfiContainerOpts{Packages: []string{
-			"go-" + settings.GolangVersion,
-			"ca-certificates",
-			// a C toolchain, for cgo and the race detector
-			"build-base",
-			"git",
-			// protoc, at the version dagger/dagger's own protobuf code needs
-			"protobuf~35",
-			"protobuf-dev~35",
-			// the engine's tests exercise real client-managed agents and
-			// encrypted key loading
-			"openssh-client",
-			"curl",
-		}}).
-		WithEnvVariable("GOPATH", "/go").
-		WithEnvVariable("PATH", "${GOPATH}/bin:${PATH}", dagger.ContainerWithEnvVariableOpts{Expand: true})
-	cgoEnabled := "0"
-	if cgo {
-		cgoEnabled = "1"
-	}
-	ws := source.AsWorkspace()
-	return golang.New(golang.GoOpts{Base: base}).
-		Module(ws, ".").
-		Base(ws).
-		// Go's module index keys imports by path, size and mtime, so normalized
-		// Git trees can alias across builds sharing GOCACHE. Keep the compiled
-		// artifact cache, but read imports from source (dagger/dagger#8031).
-		WithEnvVariable("GODEBUG", "${GODEBUG},goindex=0", dagger.ContainerWithEnvVariableOpts{Expand: true}).
-		WithEnvVariable("CGO_ENABLED", cgoEnabled).
-		WithMountedDirectory(testSourcePath, source).
-		WithWorkdir(testSourcePath)
 }

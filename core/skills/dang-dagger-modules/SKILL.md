@@ -149,7 +149,7 @@ type Test {
 
 - A dependency named `foo` is callable as the root binding `foo`:
   `foo.curve(...)`, `dangchild.value`. Deps with constructor args are called
-  like functions: `engineDev(ws: source).test`.
+  like functions: `engineTests(ws: source).test`.
 - A dependency's types appear module-namespaced: dep `foo`'s `enum EcCurve`
   is `FooEcCurve`, dep `dep`'s `interface Greeter` is `DepGreeter`.
 

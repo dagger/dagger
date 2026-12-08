@@ -610,6 +610,15 @@ func entriesExported(ctx context.Context, ran *dagger.Container, exporter []stri
 	return err
 }
 
+// tailLines keeps the last n lines of s.
+func tailLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) <= n {
+		return strings.Join(lines, "\n")
+	}
+	return fmt.Sprintf("… (%d earlier lines omitted) …\n", len(lines)-n) + strings.Join(lines[len(lines)-n:], "\n")
+}
+
 // The entries an engine image ships can be made again on the state an
 // earlier making left after a prune cut part of it, as a later release's
 // making does: an engine of this build makes them, prunes its cache to half
@@ -912,8 +921,9 @@ func (dev *EngineDev) InstallClient(
 	return client, nil
 }
 
-// withoutOuterSession wraps a command whose Dagger client must reach the dev
-// engine that InstallClient configures. On the v1.0 API, execs get a session
+// withoutOuterSession wraps a command whose Dagger client must reach an
+// engine that the command starts (withSeedEngine), not the engine that runs
+// the command. On the v1.0 API, execs get a session
 // to the engine running them (DAGGER_SESSION_PORT/TOKEN), and Dagger clients
 // prefer that session over _EXPERIMENTAL_DAGGER_RUNNER_HOST. The engine sets
 // those variables when the process starts, so WithoutEnvVariable cannot

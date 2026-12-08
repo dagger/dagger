@@ -5,7 +5,7 @@ package core
 //
 // These exercise the live schema through the shell DSL, so they run on a
 // from-source engine without needing the SDK regenerated for withTools:
-//   dagger --x-release <ver> call engine-dev test \
+//   dagger --x-release <ver> call engine-tests test \
 //     --run 'TestLLM/TestObjectToolset' --pkg ./core/integration --test-verbose
 
 import (

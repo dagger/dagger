@@ -114,7 +114,7 @@ type GoClientDev {
   Build a container to run the go toolchain
   """
   pub devContainer: Container! {
-    let ctr = engineDev(ws: self.ws)
+    let ctr = engineTests(ws: self.ws)
       .goEnv(source: workspaceDir)
       .withWorkdir(sourcePath)
     # "sdk" is an arbitrary name for state persistence
@@ -139,7 +139,7 @@ type GoClientDev {
     let client = engine
       .installClient(service: engine.service("sdk"))
       .withMountedDirectory("/app", workspaceDir)
-    engine.testModule(
+    engineTests(ws: self.ws).testModule(
       container: client,
       source: workspaceDir,
       module: sourcePath,

@@ -20,7 +20,7 @@
 #   - `query`: send raw GraphQL straight to the engine.
 #   - `debugGet`/`debugJq`: curl the engine's debug HTTP server (routes are
 #     defined in cmd/engine/debug.go).
-#   - `engineTest`: run engine tests via the engine-dev toolchain (spins its
+#   - `engineTest`: run engine tests via the engine-tests toolchain (spins its
 #     own ephemeral engine; independent of `start`), optionally recording a
 #     wcprof capture of that engine.
 #   - `dumpId`: build and run the repo's own `cmd/dump-id` against a file in
@@ -350,15 +350,15 @@ type EngineLab {
   }
 
   """
-  Run engine tests via the engine-dev toolchain — the equivalent of `dagger
-  api call engine-dev test`. Rebuilds an ephemeral dev engine from the
+  Run engine tests via the engine-tests toolchain — the equivalent of `dagger
+  api call engine-tests test`. Rebuilds an ephemeral dev engine from the
   workspace source and runs the tests against it (independent of `start`).
   Keep runs tight: pkg ./core/integration with run TestSuite/TestSub. On
   failure the error tail is returned; full test output lives in telemetry,
   readable with ReadLogs on the failing span.
 
   With `wcprofCapture` set, the test engine records wcprof from startup
-  (engine-dev's testProfile) and its dump is kept as a capture under that
+  (engine-tests' testProfile) and its dump is kept as a capture under that
   name, exactly like `wcprofCapture` keeps one from the `start` engine: slice
   it with `wcprofReport`, or `compare` it with another capture. Benchmark
   tests gated on _DAGGER_BENCH run in this mode (select them with `run`). A
@@ -385,17 +385,17 @@ type EngineLab {
     """
     wcprofCapture: String! = "",
   ): EngineLab! @cache(policy: FunctionCachePolicy.Never) {
-    # NOTE: engine-dev's test() and testProfile() are +cache="session" on its
+    # NOTE: engine-tests' test() and testProfile() are +cache="session" on its
     # side, so an identical re-run in one session may be served from the
     # session cache; any workspace edit changes the engine source and forces
     # a real re-run.
-    let dev = engineDev(ws: source)
+    let tests = engineTests(ws: source)
     if (wcprofCapture == "") {
-      dev.test(pkg: pkg, run: run, testVerbose: testVerbose)
+      tests.test(pkg: pkg, run: run, testVerbose: testVerbose)
       print("tests passed")
       return self
     }
-    let profiled = dev.testProfile(pkg: pkg, run: run, testVerbose: testVerbose)
+    let profiled = tests.testProfile(pkg: pkg, run: run, testVerbose: testVerbose)
     let status = profiled.{{exitCode, output}}
     # The dump is the same session-cached testProfile result, so reading it
     # does not re-run the tests.
