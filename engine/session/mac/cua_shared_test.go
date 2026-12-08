@@ -3,7 +3,10 @@
 package mac
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,4 +119,130 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 	require.EqualValues(t, 1, deleted.Load())
 	require.NoFileExists(t, pool.path())
 	require.NoDirExists(t, keyDir)
+}
+
+func TestSharedCuaSSHCancelsOnlyItsCommand(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/ssh"); errors.Is(err, os.ErrNotExist) {
+		t.Skip("requires OpenSSH at /usr/bin/ssh")
+	} else {
+		require.NoError(t, err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	dir, err := os.MkdirTemp("/tmp", "dagger-mux-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	const name = "dagger-test"
+	keyDir := filepath.Join(dir, name)
+	require.NoError(t, os.Mkdir(keyDir, 0700))
+	clientKey, private, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	hostKey, _, err := generateCuaSSHKey()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "id_ed25519"), private, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "known_hosts"), append([]byte(name+" "), ssh.MarshalAuthorizedKey(hostKey.PublicKey())...), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(keyDir, "username"), []byte(cuaGuestUser+"\n"), 0600))
+
+	server := &ssh.ServerConfig{PublicKeyCallback: func(info ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		if info.User() != cuaGuestUser || !bytes.Equal(key.Marshal(), clientKey.PublicKey().Marshal()) {
+			return nil, errors.New("unexpected test SSH identity")
+		}
+		return nil, nil
+	}}
+	server.AddHostKey(hostKey)
+	type command struct {
+		ssh.Channel
+		requests <-chan *ssh.Request
+		argv     string
+	}
+	commands := make(chan command, 2)
+	var transports atomic.Int32
+	proxy, err := startCuaSSHProxy(func(context.Context) (net.Conn, error) {
+		transports.Add(1)
+		local, remote := net.Pipe()
+		go func() {
+			defer remote.Close()
+			conn, channels, requests, err := ssh.NewServerConn(remote, server)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			go ssh.DiscardRequests(requests)
+			for channel := range channels {
+				ch, requests, err := channel.Accept()
+				if err != nil {
+					return
+				}
+				request := <-requests
+				var args struct{ Command string }
+				if request == nil || request.Type != "exec" || ssh.Unmarshal(request.Payload, &args) != nil {
+					_ = ch.Close()
+					return
+				}
+				if request.Reply(true, nil) != nil {
+					return
+				}
+				commands <- command{ch, requests, args.Command}
+			}
+		}()
+		return local, nil
+	})
+	require.NoError(t, err)
+	t.Cleanup(proxy.close)
+	g := newGuest(machine{Provider: "cua"})
+	g.controlDir = dir
+	require.NoError(t, g.configureCuaSSH(dir, name, proxy))
+
+	type result struct {
+		output string
+		err    error
+	}
+	start := func(ctx context.Context, label string) (<-chan result, command) {
+		t.Helper()
+		finished := make(chan result, 1)
+		go func() {
+			out, err := g.run(ctx, label, nil)
+			finished <- result{out, err}
+		}()
+		select {
+		case cmd := <-commands:
+			require.Equal(t, "export LC_ALL=C LANG=C; "+label, cmd.argv)
+			return finished, cmd
+		case rejected := <-finished:
+			t.Fatalf("open SSH command %s: %v", label, rejected.err)
+		case <-ctx.Done():
+			t.Fatalf("wait for SSH command %s: %v", label, ctx.Err())
+		}
+		return nil, command{}
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	canceled, canceledCmd := start(cancelCtx, "cancel")
+	survivor, survivorCmd := start(ctx, "survivor")
+	cancel()
+	select {
+	case result := <-canceled:
+		require.Error(t, result.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case _, open := <-canceledCmd.requests:
+		require.False(t, open, "canceled command's SSH channel is still open")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, err = io.WriteString(survivorCmd, "survivor\n")
+	require.NoError(t, err)
+	_, err = survivorCmd.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+	require.NoError(t, err)
+	require.NoError(t, survivorCmd.Close())
+	select {
+	case result := <-survivor:
+		require.NoError(t, result.err)
+		require.Equal(t, "survivor", result.output)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.EqualValues(t, 1, transports.Load())
 }
