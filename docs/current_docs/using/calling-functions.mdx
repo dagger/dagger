@@ -71,8 +71,22 @@ By default the result is printed to your terminal. Format it as JSON:
 dagger api call go module --path=. generate-directories --json
 ```
 
-Or save a returned file or directory to the host:
+### Retrieve a file from a container
+
+Writing a file inside a container does not write it to the checkout, even if the container started with a copy or mount of the project directory. For example, in the [Python SDK test report example](../reference/sdks/python.mdx#checks-generators-and-services), pytest writes `/tmp/junit.xml` inside the test container. The module's `test-report` function selects that file from the container after pytest runs and returns it as a `File`.
+
+With that module installed as `my-module`, choose what to do with the returned file. To read it in the terminal, chain the `File.contents` function:
 
 ```shell
-dagger api call build --output=./dist
+dagger api call my-module test-report contents
 ```
+
+To save the report instead, end the call at `test-report` and choose a path on the host:
+
+```shell
+dagger api call my-module test-report --output=./junit.xml
+```
+
+The second command writes `junit.xml` in the current directory. `--output` also works for a returned `Directory`. If another module needs the report, [pass the `File` directly](../config/module-wiring.mdx#wire-a-file-directory-or-workspace) rather than exporting it and reading it back in.
+
+Use `--output` to retrieve an artifact. To propose edits to project files for review, return a `Changeset` instead; see [Generating code](./generating.mdx).
