@@ -21,6 +21,7 @@ import (
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
+	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	telemetry "github.com/dagger/otel-go"
@@ -417,6 +418,10 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if !c.SupportsCommandOutputPaths() {
 		return errors.New("the Mac worker must support REAPI output_paths")
 	}
+	// Keep the archive and its CAS digest unchanged. Legacy providers that do
+	// not advertise Zstd continue to use the uncompressed ByteStream.
+	compressed := enableMacArchiveCompression(ctx, c)
+	span.SetAttributes(attribute.Bool("dagger.io/mac.reapi.compressed_bytestream", compressed))
 	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
 	timeout := a.TimeoutSeconds
 	if timeout == 0 {
@@ -540,6 +545,19 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		return failure
 	}
 	return downloadOutputs(ctx, c, a, ec, dest, out)
+}
+
+// The SDK verifies capabilities at startup but does not expose the cached
+// response. Query it for optional compression, retaining the working client
+// if this request fails.
+func enableMacArchiveCompression(ctx context.Context, client *rc.Client) bool {
+	caps, err := client.GetCapabilities(ctx)
+	if err != nil || !slices.Contains(caps.GetCacheCapabilities().GetSupportedCompressors(), repb.Compressor_ZSTD) {
+		return false
+	}
+	// Small control blobs do not benefit from stream compression.
+	client.CompressedBytestreamThreshold = 1024 * 1024
+	return true
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
