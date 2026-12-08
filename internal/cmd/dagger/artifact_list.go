@@ -20,11 +20,16 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	all, _ := cmd.Flags().GetBool("all")
 	format, _ := cmd.Flags().GetString("format")
 	var groups []listedMatrix
-	if !all && format == "table" {
+	if !all && (format == "table" || format == "link") {
 		var err error
-		groups, err = readMatrixSummaries(ctx, dag, selection, artifactTypeHeadings(cmd))
+		groups, err = readMatrixSummaries(ctx, dag, selection, format == "table" && artifactTypeHeadings(cmd))
 		if err != nil {
 			return err
+		}
+		if absolute && format == "link" {
+			if err := pinMatrixLinks(ctx, dag, groups); err != nil {
+				return err
+			}
 		}
 	} else {
 		opts := artifactListOptions{absolute: absolute, linksOnly: format == "link", descriptions: format == "cli"}
@@ -34,8 +39,8 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 		}
 		groups = listMatrices(items, artifactTypeHeadings(cmd) && (!all || format != "table"))
 	}
-	if !all && (format == "link" || format == "cli") {
-		if err := readMatrixLinks(ctx, dag, selection, groups, absolute); err != nil {
+	if !all && format == "cli" {
+		if err := readMatrixReplayLinks(ctx, dag, selection, groups, absolute); err != nil {
 			return err
 		}
 	}

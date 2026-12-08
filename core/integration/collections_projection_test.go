@@ -80,7 +80,11 @@ func (*Probe) Run() error { panic("check evaluated") }
 			"ToolsCases":   "tools-probe",
 		}, dimensions)
 		for _, platform := range []string{"linux", "windows"} {
-			_, err := ctr.With(daggerExec("check", "-l", "tools/"+platform+"/modules/cases/run", "-f=link")).Stdout(ctx)
+			path := "tools/" + platform + "/modules/cases/run"
+			out, err := ctr.With(daggerExec("check", "-l", path, "-f=link")).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "dag://#ToolsProbe.run\n", out)
+			_, err = ctr.With(daggerExec("check", "-la", path, "-f=link")).Stdout(ctx)
 			requireErrOut(t, err, "collection evaluated")
 		}
 	})

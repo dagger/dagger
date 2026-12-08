@@ -775,12 +775,10 @@ func (*Part) Verify() error { return nil }
 			return strings.Fields(out)
 		}
 		require.ElementsMatch(t, []string{verify, other}, list(verify, other))
-		links := list("--skip="+skipped, verify, other)
-		require.Contains(t, links, other)
-		require.NotContains(t, links, skipped)
-		rows := slices.DeleteFunc(links, func(link string) bool { return link == other })
-		require.NotEmpty(t, rows)
-		require.ElementsMatch(t, list("-a", "--skip="+skipped, verify, other), append(rows, list("-a", other)...))
+		require.ElementsMatch(t, []string{verify, other}, list("--skip="+skipped, verify, other))
+		rows := list("-a", verify, other)
+		require.Contains(t, rows, skipped)
+		require.ElementsMatch(t, slices.DeleteFunc(rows, func(row string) bool { return row == skipped }), list("-a", "--skip="+skipped, verify, other))
 	})
 	t.Run("name distinguishes checks on the same item", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "-a", "-f=cli", "items/verify", "--collections-item=items.a")).Stdout(ctx)

@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
+	"github.com/dagger/dagger/core/workspace"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/spf13/cobra"
 	"github.com/vektah/gqlparser/v2/gqlerror"
@@ -115,6 +116,9 @@ func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *cor
 		}
 		groups = response.Node.Matrices
 	}
+	for i := range groups {
+		groups[i].selection = (&dagaddress.Address{Matrix: groups[i].Name}).String()
+	}
 	failures, err := artifactLoadFailures(ctx, dag, selection)
 	if err != nil {
 		return nil, err
@@ -142,18 +146,23 @@ func reportArtifactMatrices(ctx context.Context, cmd *cobra.Command, groups []li
 		}
 	}()
 	switch format {
-	case "link", "cli":
-		links := matrixLinks(groups, all)
-		if format == "cli" {
-			if err := writeArtifactCLI(out, links, nil, artifactListReplayArgs(cmd), artifactCLICommand(cmd)); err != nil {
-				return err
+	case "link":
+		for _, group := range groups {
+			if !all {
+				if _, err := fmt.Fprintln(out, group.selection); err != nil {
+					return err
+				}
+				continue
 			}
-		} else {
-			for _, link := range links {
-				if _, err := fmt.Fprintln(out, link.URI); err != nil {
+			for _, row := range group.items {
+				if _, err := fmt.Fprintln(out, row.URI); err != nil {
 					return err
 				}
 			}
+		}
+	case "cli":
+		if err := writeArtifactCLI(out, matrixLinks(groups, all), nil, artifactListReplayArgs(cmd), artifactCLICommand(cmd)); err != nil {
+			return err
 		}
 	case "table":
 		if err := writeMatrixTables(out, groups, byType, all); err != nil {
@@ -166,9 +175,40 @@ func reportArtifactMatrices(ctx context.Context, cmd *cobra.Command, groups []li
 	return nil
 }
 
+func pinMatrixLinks(ctx context.Context, dag *dagger.Client, groups []listedMatrix) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	ws := core.NewQuery(dag).CurrentWorkspace()
+	address, err := ws.Address(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(address, "file://") {
+		return fmt.Errorf("workspace %s has no Git address", address)
+	}
+	sha, err := ws.Git().Head().CommitSHA(ctx)
+	if err != nil {
+		return err
+	}
+	path, commit, err := workspace.PinnedGitAddress(address, sha)
+	if err != nil {
+		return err
+	}
+	for i := range groups {
+		addr, err := dagaddress.Parse(groups[i].selection)
+		if err != nil {
+			return err
+		}
+		addr.Absolute, addr.Workspace, addr.Version = true, path, commit
+		groups[i].selection = addr.String()
+	}
+	return nil
+}
+
 // Ask the engine to encode each selected matrix. A policy or path selection
 // can require several row links, in which case matrixLinks keeps those rows.
-func readMatrixLinks(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, groups []listedMatrix, absolute bool) error {
+func readMatrixReplayLinks(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, groups []listedMatrix, absolute bool) error {
 	var fields strings.Builder
 	for i := range groups {
 		group := &groups[i]

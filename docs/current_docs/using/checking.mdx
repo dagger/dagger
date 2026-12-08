@@ -32,7 +32,7 @@ With `--all`, matrices with one selected check appear first by name. Each larger
 dagger check -l --all
 ```
 
-Use `--format=cli` to print a command for each selected check. Use `--format=link` to print its DAG link.
+Use `dagger check -l --format=link` to print one DAG link per matrix. Add `--all` to print one link per selected check. Use `--format=cli` to print commands.
 
 ```shell
 dagger check -l --all --format=cli --go-package=store

@@ -18,7 +18,6 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/util/gitutil"
 )
 
 // ArtifactDimensionKey selects an item from a named dimension.
@@ -196,25 +195,10 @@ func (ws *Workspace) GitAddress() (address, commit string, err error) {
 	if !ok || ref.Self() == nil {
 		return "", "", fmt.Errorf("workspace %s has no Git address", ws.Address)
 	}
-	// The address is <cloneRef>[/<subdir>]@<version>; the version is what the
-	// user requested, and the ref carries the commit it resolved to.
-	urls, err := gitutil.ParseCloneURL(ws.Address)
-	if err != nil {
-		return "", "", fmt.Errorf("parse workspace Git address: %w", err)
-	}
-	location := urls[0]
-	address = workspace.NormalizeGitRemote(location.Remote())
-	if address == "" {
-		return "", "", fmt.Errorf("workspace %s has no Git address", ws.Address)
-	}
-	if gitRef := ref.Self().Ref; gitRef != nil && gitutil.IsCommitSHA(gitRef.SHA) {
+	if gitRef := ref.Self().Ref; gitRef != nil {
 		commit = gitRef.SHA
-	} else if location.Fragment != nil && gitutil.IsCommitSHA(location.Fragment.Ref) {
-		commit = location.Fragment.Ref
-	} else {
-		return "", "", fmt.Errorf("workspace %s is not pinned to a commit", ws.Address)
 	}
-	return address, commit, nil
+	return workspace.PinnedGitAddress(ws.Address, commit)
 }
 
 type ArtifactDimensionFilter struct {
