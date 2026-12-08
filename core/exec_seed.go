@@ -46,11 +46,24 @@ type execSeedBucket struct {
 }
 
 type execSeedStore struct {
-	mu       sync.Mutex
-	maxSeeds int
-	maxBytes int64
-	buckets  map[bkcache.SnapshotManager]*execSeedBucket
-	bgWG     sync.WaitGroup
+	mu         sync.Mutex
+	maxSeeds   int
+	maxBytes   int64
+	buckets    map[bkcache.SnapshotManager]*execSeedBucket
+	bgWG       sync.WaitGroup
+	remoteOnce sync.Once
+	remote     *execSeedRemoteClient
+}
+
+func (s *execSeedStore) remoteClient() *execSeedRemoteClient {
+	if s == globalExecSeeds {
+		s.remoteOnce.Do(func() {
+			if s.remote == nil {
+				s.remote = newExecSeedRemoteFromEnv()
+			}
+		})
+	}
+	return s.remote
 }
 
 func (s *execSeedStore) waitAsync() {
@@ -225,6 +238,7 @@ func (s *execSeedStore) Put(ctx context.Context, cache bkcache.SnapshotManager, 
 			_ = cache.RemoveLease(bgCtx, oldLease)
 		}
 	}()
+	s.publishRemoteAsync(cache, key, snapshotID)
 }
 
 // Prune removes volatile exec seed leases for cache. When targetBytes < 0, all
@@ -282,6 +296,11 @@ func prepareExecSeedMount(
 ) (bkcache.MutableRef, int, error) {
 	prior, depth := globalExecSeeds.Get(ctx, cache, seedKey)
 	if prior == nil {
+		if hydrated, err := globalExecSeeds.hydrateFromRemote(ctx, cache, seedKey, desc); err != nil {
+			slog.Warn("exec seed remote hydrate failed; starting empty", "seedKey", seedKey, "error", err)
+		} else if hydrated != nil {
+			return hydrated, 0, nil
+		}
 		m, err := cache.New(ctx, nil, bkcache.WithDescription(desc))
 		return m, 0, err
 	}
