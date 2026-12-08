@@ -14,15 +14,15 @@ import (
 // print. The engine pushes it the display text of every span, as it does
 // every frontend but the pretty one (LiveLogsFrontend).
 //
-// Like the pretty frontends it is a FoldFrontend that folds the live
-// session's trace alone (SetSpanQuery): from then on its DB folds the spans
-// of that trace it receives (see dagui.Fold), reading none back, and keeps
-// the text of the primary span's logs alone (DB.PrimaryLogsOnly), which is
-// all it reads at exit, with whether the primary span failed or caused a
-// failure (normalizeFrontendExit). The primary span of a live session is a
-// span the CLI started itself, never the creator of a digest. Until then,
-// and for any other trace (one replayed by `dagger trace`, whose primary
-// span may be one), it keeps every span and every line.
+// Like the pretty frontends it is a FoldFrontend: once it is told the live
+// session's trace (SetSpanQuery), its DB folds the spans of that trace alone
+// (see dagui.Fold), reading none back, and keeps the text of the primary
+// span's logs alone (DB.PrimaryLogsOnly, of the whole DB), which is all it
+// reads at exit, with whether the primary span failed or caused a failure
+// (normalizeFrontendExit). The primary span of a live session is a span the
+// CLI started itself, never the creator of a digest. Until then, and for a
+// trace replayed by `dagger trace` (whose primary span may be one), which
+// never tells it, it keeps every span and every line.
 //
 // Failure reaches a span only through its cause links
 // (dagui.Span.PropagateStatusToParentsAndLinks), and a folded span can't be
@@ -40,7 +40,6 @@ func NewSilent(w io.Writer, fold bool) Frontend {
 	fe := &frontendSilent{}
 	var opts []dagui.DBOption
 	if fold && os.Getenv(NoFoldEnv) == "" {
-		fe.folding = true
 		opts = append(opts, dagui.WithFold(dagui.FoldOptions{
 			Retain:            fe.retain,
 			Foldable:          fe.foldable,
@@ -59,8 +58,6 @@ func NewSilent(w io.Writer, fold bool) Frontend {
 type frontendSilent struct {
 	*frontendPlain
 
-	// folding is set when its DB folds (once it's told the live trace).
-	folding bool
 	// live and trace are the live session's trace, once SetSpanQuery says it.
 	// The DB reads them, under frontendPlain.mu as everything of its.
 	live  bool
