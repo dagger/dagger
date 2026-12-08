@@ -5,7 +5,10 @@ mkdir build cache
 for name in runner storage scheduler worker; do
   case "$name" in
     worker)
-      for _ in $(seq 1 120); do [ ! -S queue ] || break; sleep 0.1; done
+      # The scheduler usually opens its socket in less than 100 ms.
+      if [ ! -S queue ]; then sleep 0.025; fi
+      if [ ! -S queue ]; then sleep 0.075; fi
+      for _ in $(seq 1 119); do [ ! -S queue ] || break; sleep 0.1; done
       ;;
   esac
   echo "(import 'cluster.libsonnet').$name" > "$name.jsonnet"
@@ -17,11 +20,20 @@ for name in runner storage scheduler worker; do
   ) </dev/null > "$name.log" 2>&1 &
   echo "$!" >> pids
 done
-for _ in $(seq 1 120); do
+worker_ready() {
   while IFS= read -r pid; do
     kill -0 "$pid" 2>/dev/null || { cat ./*.log >&2; exit 1; }
   done < pids
-  if [ -S api ] && [ -S runner ] && [ -S queue ]; then exit 0; fi
+  [ -S api ] && [ -S runner ] && [ -S queue ]
+}
+# Check early for fast starts, then use the normal polling rate. The first
+# three delays replace one 250 ms sleep, keeping the 30 second budget.
+for delay in 0.025 0.075 0.15; do
+  if worker_ready; then exit 0; fi
+  sleep "$delay"
+done
+for _ in $(seq 1 119); do
+  if worker_ready; then exit 0; fi
   sleep 0.25
 done
 cat ./*.log >&2
