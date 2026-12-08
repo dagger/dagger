@@ -18,6 +18,7 @@ local platform = { properties: [{ name: 'dagger.mac.state', value: std.extVar('M
 {
   storage: common + {
     grpcServers: listen('api'),
+    supportedCompressors: ['ZSTD'],
     schedulers: { '': { endpoint: socket('execute') } },
     executeAuthorizer: { allow: {} },
     contentAddressableStorageServer: access + {
