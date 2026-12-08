@@ -3,7 +3,7 @@ package daggercmd
 import (
 	"context"
 	"errors"
-	"strings"
+	"fmt"
 	"sync"
 
 	"dagger.io/dagger/core"
@@ -38,15 +38,27 @@ func (item artifactExecutionItem) checkGroupKey() checkGroupKey {
 	return key
 }
 
-func isMissingCheckGroupField(err error) bool {
+// missingQueryFields returns the fields an engine rejected a query for not
+// having, as "Type.field", when that is all it rejected the query for.
+// Hidden fields the CLI reads, such as Artifact.__checkGroup, are missing
+// from older engines.
+func missingQueryFields(err error) []string {
 	var httpErr *graphql.HTTPError
-	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) != 1 {
-		return false
+	if !errors.As(err, &httpErr) || len(httpErr.Response.Errors) == 0 {
+		return nil
 	}
-	gqlErr := httpErr.Response.Errors[0]
-	return gqlErr != nil && len(gqlErr.Path) == 0 &&
-		gqlErr.Extensions["code"] == "GRAPHQL_VALIDATION_FAILED" &&
-		strings.HasPrefix(gqlErr.Message, `Cannot query field "__checkGroup" on type "Artifact".`)
+	var fields []string
+	for _, gqlErr := range httpErr.Response.Errors {
+		if gqlErr == nil || len(gqlErr.Path) != 0 || gqlErr.Extensions["code"] != "GRAPHQL_VALIDATION_FAILED" {
+			return nil
+		}
+		var field, typeName string
+		if n, scanErr := fmt.Sscanf(gqlErr.Message, "Cannot query field %q on type %q.", &field, &typeName); scanErr != nil || n != 2 {
+			return nil
+		}
+		fields = append(fields, typeName+"."+field)
+	}
+	return fields
 }
 
 func newCheckGroups(ctx context.Context, items []artifactExecutionItem) checkGroups {

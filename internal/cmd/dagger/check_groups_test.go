@@ -3,6 +3,7 @@ package daggercmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -79,12 +80,26 @@ func TestCheckGroupsKeepWorkspacesSeparate(t *testing.T) {
 	require.Equal(t, 1, groups[second.checkGroupKey()].remaining)
 }
 
-func TestMissingCheckGroupField(t *testing.T) {
-	missing := `Cannot query field "__checkGroup" on type "Artifact".`
-	validation := &gqlerror.Error{Message: missing, Extensions: map[string]any{"code": "GRAPHQL_VALIDATION_FAILED"}}
-	require.True(t, isMissingCheckGroupField(&graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List{validation}}}))
-	resolver := *validation
+func TestMissingQueryFields(t *testing.T) {
+	missing := func(field, typeName string) *gqlerror.Error {
+		return &gqlerror.Error{
+			Message:    fmt.Sprintf("Cannot query field %q on type %q.", field, typeName),
+			Extensions: map[string]any{"code": "GRAPHQL_VALIDATION_FAILED"},
+		}
+	}
+	httpErr := func(errs ...*gqlerror.Error) error {
+		return &graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List(errs)}}
+	}
+	require.Equal(t, []string{"Artifact.__checkGroup"}, missingQueryFields(httpErr(missing("__checkGroup", "Artifact"))))
+	require.Equal(t, []string{"Artifact.__checkGroup", "Artifacts.__evaluationOrder"},
+		missingQueryFields(httpErr(missing("__checkGroup", "Artifact"), missing("__evaluationOrder", "Artifacts"))))
+	// An error at a path comes from resolving, not validation.
+	resolver := missing("__checkGroup", "Artifact")
 	resolver.Path = ast.Path{ast.PathName("node")}
-	require.False(t, isMissingCheckGroupField(&graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List{&resolver}}}))
-	require.False(t, isMissingCheckGroupField(errors.New(missing)))
+	require.Nil(t, missingQueryFields(httpErr(resolver)))
+	// Any other error beside a missing field fails the query.
+	other := &gqlerror.Error{Message: "something else", Extensions: map[string]any{"code": "GRAPHQL_VALIDATION_FAILED"}}
+	require.Nil(t, missingQueryFields(httpErr(missing("__checkGroup", "Artifact"), other)))
+	require.Nil(t, missingQueryFields(errors.New(missing("__checkGroup", "Artifact").Message)))
+	require.Nil(t, missingQueryFields(nil))
 }
