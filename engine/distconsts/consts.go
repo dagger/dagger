@@ -74,13 +74,12 @@ func GoSDKBuildFlags() []string {
 }
 
 // GoSDKGolangImage is the image the built-in Go SDK's container starts from:
-// the Go toolchain image dagger/go compiles in at GolangVersion (its
-// Go.image). It is a tag, which a session resolves once for both, so codegen
-// runs the Go that built the archives it reads: the export driver serves
-// archives only to that Go. The engine image's entries ship the image as the
-// tag resolves when the image is made. cmd/engine-image-entries fails when
-// dagger/go names another, so move them together.
-const GoSDKGolangImage = GolangImage
+// the Go toolchain image dagger/go builds in at GolangVersion (its
+// go.image), named by digest, so the SDK's container and dagger/go's builds
+// share one image, which the engine image's entries ship.
+// cmd/engine-image-entries fails when dagger/go names another, so move them
+// together.
+const GoSDKGolangImage = "golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
 
 // GoSDKBasePackages are the Alpine packages the built-in Go SDK's container
 // adds to the Go toolchain image, for downloads of private modules: git and

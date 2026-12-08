@@ -7,4 +7,4 @@ source = "./internal/dagger/entrypoint"
 
 [[dependencies]]
 name = "go"
-source = "github.com/dagger/go@490a31514f3fc32ed7360db84a0c52b900b161e5"
+source = "github.com/dagger/go@0f85eb8a676e3901e647ee211808b889dc168310"
