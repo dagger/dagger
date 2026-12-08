@@ -87,3 +87,76 @@ func TestPrimaryLogsOnDemand(t *testing.T) {
 		t.Fatal("display text did not flag its span")
 	}
 }
+
+// A frontend that prints only the primary span's output keeps only that
+// text: the rest is dropped as it arrives, including text parked for a digest
+// whose creator hasn't arrived, which would wait for it forever.
+func TestPrimaryLogsOnly(t *testing.T) {
+	traceID := TraceID{TraceID: trace.TraceID{1}}
+	primary := SpanID{SpanID: trace.SpanID{1}}
+	other := SpanID{SpanID: trace.SpanID{2}}
+	creator := SpanID{SpanID: trace.SpanID{3}}
+	outputDig := "xxh3:output"
+	records := func() []sdklog.Record {
+		return []sdklog.Record{
+			newTestLogRecord(traceID.TraceID, primary.SpanID, "first "),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "elsewhere"),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "parked",
+				attribute.String(telemetry.DagDigestAttr, outputDig)),
+			newTestLogRecord(traceID.TraceID, primary.SpanID, "second"),
+			newTestLogRecord(traceID.TraceID, other.SpanID, "renamed",
+				attribute.String(telemetryattrs.LogRoleAttr, telemetryattrs.LogRoleSpanName)),
+		}
+	}
+	primaryText := func(db *DB) (text []string) {
+		for _, record := range db.PrimaryLogs[primary] {
+			body, _ := LogBodyString(record)
+			text = append(text, body)
+		}
+		return text
+	}
+
+	t.Run("by default every span's text is kept", func(t *testing.T) {
+		db := NewDB()
+		db.PrimarySpan = primary
+		db.IngestLogs(records())
+		if len(db.pendingLogsByOutput) != 1 || !db.SpanHasLogs(other) {
+			t.Fatalf("control: parked %d digests, other span has logs %v", len(db.pendingLogsByOutput), db.SpanHasLogs(other))
+		}
+	})
+
+	t.Run("only the primary's", func(t *testing.T) {
+		db := NewDB()
+		db.PrimarySpan = primary
+		db.PrimaryLogsOnly = true
+		db.IngestLogs(records())
+		if got := primaryText(db); len(got) != 2 || got[0] != "first " || got[1] != "second" {
+			t.Fatalf("primary output = %q, want [\"first \" \"second\"]", got)
+		}
+		if len(db.pendingLogsByOutput) != 0 {
+			t.Fatalf("text parked for a digest: %d", len(db.pendingLogsByOutput))
+		}
+		if db.SpanHasLogs(other) {
+			t.Fatal("dropped text flagged its span as having logs")
+		}
+		// semantic records are not text: they still apply
+		if span := db.Spans.Map[other]; span == nil || span.Name != "renamed" {
+			t.Fatalf("span name record ignored: %+v", span)
+		}
+		// the creator arrives: nothing waits for it
+		db.ImportSnapshots([]SpanSnapshot{{
+			ID:         creator,
+			TraceID:    traceID,
+			StartTime:  time.Unix(1, 0),
+			EndTime:    time.Unix(2, 0),
+			CallDigest: "xxh3:call",
+			Output:     outputDig,
+		}})
+		if got := db.DrainResolvedLogs(creator); len(got) != 0 {
+			t.Fatalf("creator received %d parked records", len(got))
+		}
+		if db.Spans.Map[creator].HasLogs {
+			t.Fatal("creator flagged as having logs by dropped text")
+		}
+	})
+}

@@ -181,6 +181,14 @@ type DB struct {
 	// span's output as it streams in: a frontend reading display text on
 	// demand fetches the primary output once, at exit, instead.
 	PrimaryLogsOnDemand bool
+	// PrimaryLogsOnly makes the DB keep the text of the primary span's logs
+	// alone, for a frontend that prints nothing else (--silent): text routed
+	// to any other span is dropped as it arrives, and text naming a digest
+	// whose creator has not arrived is not parked for it. The primary span
+	// is started by the CLI itself, so it is never the creator of a digest
+	// (see routeLog); dropping the parked text loses nothing it could route
+	// to the primary. Semantic records are still ingested.
+	PrimaryLogsOnly bool
 
 	// PartialTrace marks a DB holding only part of a trace, loaded in parts
 	// by span. A row's waiting is then computed only once its whole subtree
@@ -965,6 +973,9 @@ func (db *DB) ingestLogs(logs []sdklog.Record, collectRenderable bool) []sdklog.
 			continue
 		}
 		spanID, pendingKey := db.routeLog(log)
+		if db.PrimaryLogsOnly && (pendingKey != nil || spanID != db.PrimarySpan) {
+			continue
+		}
 		if pendingKey != nil {
 			db.pendingLogsByOutput[*pendingKey] = append(db.pendingLogsByOutput[*pendingKey], log)
 			continue
