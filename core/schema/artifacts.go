@@ -109,6 +109,9 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			items, err := keptExpansion(ctx, parent.EvaluationItems)
 			return core.ArtifactItems{Array: items}, err
 		}), artifactsFromContent),
+		dagql.NodeFunc("__evaluationOrder", s.evaluationOrder).
+			DoNotCache("Reads __evaluationItems, which carries the cache policy.").
+			Doc("The order to start __evaluationItems in, as 0-based indexes into it: round-robin over their address tree, as asChecks starts its checks."),
 		dagql.Func("items", s.items).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.Func("one", s.one).View(BeforeVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact; fail if there are zero or multiple matches. Several matches are listed, one address per line."),
 		dagql.NodeFunc("one", s.selectionOne).View(AfterVersion(artifactDimensionViewVersion)).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
@@ -1225,6 +1228,22 @@ func (*artifactsSchema) asChangesets(ctx context.Context, parent dagql.ObjectRes
 }
 func (*artifactsSchema) asServices(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.ObjectResultArray[*core.Service], error) {
 	return artifactValuesAs[*core.Service](ctx, parent)
+}
+
+func (*artifactsSchema) evaluationOrder(ctx context.Context, parent dagql.ObjectResult[*core.Artifacts], _ struct{}) (dagql.Array[dagql.Int], error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var items dagql.ObjectResultArray[*core.Artifact]
+	if err := srv.Select(ctx, parent, &items, dagql.Selector{Field: "__evaluationItems"}); err != nil {
+		return nil, err
+	}
+	artifacts := make([]*core.Artifact, len(items))
+	for i, item := range items {
+		artifacts[i] = item.Self()
+	}
+	return dagql.NewIntArray(core.ArtifactTreeOrder(artifacts)...), nil
 }
 
 func artifactValuesAs[T dagql.Typed](ctx context.Context, parent dagql.ObjectResult[*core.Artifacts]) (dagql.ObjectResultArray[T], error) {
