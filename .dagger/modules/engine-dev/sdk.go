@@ -17,6 +17,7 @@ import (
 
 	"dagger/engine-dev/internal/dagger"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
+	pythonclientpayload "dagger/engine-dev/internal/dagger/clients/python-client-payload"
 
 	"github.com/dagger/dagger/sdk/typescript/runtime/tsdistconsts"
 )
@@ -58,104 +59,19 @@ func (build *Builder) clientPayloads(ctx context.Context) ([]clientPayload, erro
 	}, nil
 }
 
+// pythonClientPayload is the Python client payload of the image. The
+// python-client-payload module holds what to build: the builder gives only
+// its source and its platform.
 func (build *Builder) pythonClientPayload() *dagger.Directory {
-	pythonImageSource := build.source.Directory("sdk/python/runtime/images/base")
-	uvImageSource := build.source.Directory("sdk/python/runtime/images/uv")
-
-	pySrc := core.NewDirectory().WithDirectory(
-		"/",
-		build.source.Directory("sdk/python"),
-		dagger.DirectoryWithDirectoryOpts{
-			Include: []string{
-				"pyproject.toml",
-				"uv.lock",
-				"src/**/*.py",
-				"src/**/*.typed",
-				"codegen/",
-				"runtime/",
-				"LICENSE",
-				"README.md",
-			},
-			// These components are not needed in modules
-			Exclude: []string{
-				"src/dagger/_engine/",
-				"src/dagger/provisioning/",
-			},
-		},
-	)
-
-	buildBase := pythonImageSource.DockerBuild(dagger.DirectoryDockerBuildOpts{
-		Target: "base",
-	})
-
-	buildUV := uvImageSource.DockerBuild(dagger.DirectoryDockerBuildOpts{
-		Target: "uv",
-	})
-
-	targetUV := uvImageSource.DockerBuild(dagger.DirectoryDockerBuildOpts{
-		Platform: build.platform,
-		Target:   "uv",
-	})
-
-	// bundle the codegen script and its dependencies into a single executable
-	codegen := build.withRerun(buildBase).
-		WithWorkdir("/src").
-		WithDirectory(
-			"/usr/local/bin",
-			buildUV.Rootfs(),
-			dagger.ContainerWithDirectoryOpts{Include: []string{"uv*"}},
-		).
-		// mount the whole uv workspace so the export honors uv.lock instead of
-		// resolving the latest versions of codegen's dependencies
-		WithMountedDirectory("", pySrc).
-		WithEnvVariable("UV_NATIVE_TLS", "true").
-		WithExec([]string{
-			"uv", "export",
-			"--frozen",
-			"--no-hashes",
-			"--no-editable",
-			"--package", "codegen",
-			"-o", "/requirements.txt",
-		}).
-		WithExec([]string{
-			"uvx", "shiv==1.0.8", // this version doesn't need to be constantly updated
-			"--reproducible",
-			"--compressed",
-			"-e", "codegen.cli:main",
-			"-o", "/codegen",
-			"-r", "/requirements.txt",
-		}).
-		// shiv adds its bootstrap module's files in the order their
-		// directory lists them, which differs from one build to the next, so
-		// the same files made different bytes. Its members go in name order,
-		// each with the contents and date shiv gave it, after the launcher line.
-		WithExec([]string{"python3", "-c", sortZipMembers, "/codegen"}).
-		File("/codegen")
-
-	return pySrc.
-		// bundle the uv binaries
-		WithDirectory("dist", targetUV.Rootfs(), dagger.DirectoryWithDirectoryOpts{
-			Include: []string{"uv*"},
-		}).
-		WithFile("dist/codegen", codegen)
+	return pythonclientpayload.New(build.source.AsWorkspace()).
+		Payload(pythonclientpayload.PythonClientPayloadPayloadOpts{Platform: build.Platform()})
 }
 
-// sortZipMembers is a Python program that rewrites the zip application at
-// its first argument with its members in name order, keeping what comes
-// before the archive (the launcher line), each member's contents and date,
-// and the file's mode.
-const sortZipMembers = `import os, sys, zipfile
-path = sys.argv[1]
-with open(path, "rb") as f:
-    data = f.read()
-with zipfile.ZipFile(path) as src, open(path + ".sorted", "wb") as out:
-    out.write(data[:data.index(b"PK\x03\x04")])
-    with zipfile.ZipFile(out, "w") as dst:
-        for info in sorted(src.infolist(), key=lambda i: i.filename):
-            dst.writestr(info, src.read(info))
-os.chmod(path + ".sorted", os.stat(path).st_mode)
-os.replace(path + ".sorted", path)
-`
+// pythonClientPayloadReproducible fails if two separate builds of the Python
+// client payload differ.
+func (build *Builder) pythonClientPayloadReproducible(ctx context.Context) error {
+	return pythonclientpayload.New(build.source.AsWorkspace()).Reproducible(ctx)
+}
 
 const typescriptClientPayloadTSXVersion = "4.15.6"
 

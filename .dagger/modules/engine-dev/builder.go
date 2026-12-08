@@ -46,7 +46,8 @@ type Builder struct {
 
 	// rerun, when set, is in the environment of the build steps that have
 	// built to different bytes before, so that builders with different
-	// values run those steps apart in one engine (rerunOutputs).
+	// values run those steps apart in one engine
+	// (goClientPayloadReproducible).
 	rerun string
 }
 
@@ -83,21 +84,6 @@ func (build *Builder) withRerun(ctr *dagger.Container) *dagger.Container {
 		return ctr
 	}
 	return ctr.WithEnvVariable("ENGINE_DEV_RERUN", build.rerun)
-}
-
-// rerunOutputs are the outputs of the build steps that have built to
-// different bytes before, by what they are: the Go client payload and the
-// Python client payload. The qemu module checks QEMU's emulators itself
-// (qemuReproducible).
-func (build *Builder) rerunOutputs(ctx context.Context) (map[string]*dagger.Directory, error) {
-	goPayload, err := build.goClientPayload(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]*dagger.Directory{
-		"the Go client payload":     goPayload,
-		"the Python client payload": build.pythonClientPayload(),
-	}, nil
 }
 
 func (build *Builder) withPlatform(p dagger.Platform) *Builder {

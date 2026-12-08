@@ -48,7 +48,7 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("ExportDriver", typeDef.withObject("File"))
             .withDescription("Build the export driver the Go SDK's code generation loads packages\nthrough: a GOPACKAGESDRIVER that serves the export data of what they import\nfrom dagger/go's archives, so the go command compiles none of it.")
-            .withSourceMap(sourceMap("main.go", 814, 1))
+            .withSourceMap(sourceMap("main.go", 808, 1))
         )
         .withFunction(
           function("GoEnv", typeDef.withObject("Container"))
@@ -69,9 +69,9 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("InstallClient", typeDef.withObject("Container"))
             .withDescription("Configure the given client container so that it can connect to the given engine service")
-            .withSourceMap(sourceMap("main.go", 753, 1))
-            .withArg("client", typeDef.withObject("Container").withOptional(true), description: "The client container to configure", sourceMap: sourceMap("main.go", 757, 2))
-            .withArg("service", typeDef.withObject("Service").withOptional(true), description: "The engine service to bind", sourceMap: sourceMap("main.go", 760, 2))
+            .withSourceMap(sourceMap("main.go", 747, 1))
+            .withArg("client", typeDef.withObject("Container").withOptional(true), description: "The client container to configure", sourceMap: sourceMap("main.go", 751, 2))
+            .withArg("service", typeDef.withObject("Service").withOptional(true), description: "The engine service to bind", sourceMap: sourceMap("main.go", 754, 2))
         )
         .withFunction(
           function("LoadToDocker", typeDef.withObject("LoadedEngine"))
@@ -91,17 +91,17 @@ type Entrypoint implements ModuleEntrypoint {
           function("Publish", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Publish all engine images to a registry")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)
-            .withSourceMap(sourceMap("main.go", 900, 1))
-            .withArg("image", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Image target to push to", defaultValue: ("\"ghcr.io/dagger/engine\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 905, 2))
-            .withArg("tag", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "List of tags to use", sourceMap: sourceMap("main.go", 907, 2))
-            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 910, 2))
-            .withArg("registryUsername", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true).withOptional(true), sourceMap: sourceMap("main.go", 913, 2))
-            .withArg("registryPassword", typeDef.withObject("Secret").withOptional(true), sourceMap: sourceMap("main.go", 915, 2))
+            .withSourceMap(sourceMap("main.go", 894, 1))
+            .withArg("image", typeDef.withKind(TypeDefKind.STRING_KIND), description: "Image target to push to", defaultValue: ("\"ghcr.io/dagger/engine\"" :: Dagger.JSON!), sourceMap: sourceMap("main.go", 899, 2))
+            .withArg("tag", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "List of tags to use", sourceMap: sourceMap("main.go", 901, 2))
+            .withArg("dryRun", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 904, 2))
+            .withArg("registryUsername", typeDef.withKind(TypeDefKind.STRING_KIND).withOptional(true).withOptional(true), sourceMap: sourceMap("main.go", 907, 2))
+            .withArg("registryPassword", typeDef.withObject("Secret").withOptional(true), sourceMap: sourceMap("main.go", 909, 2))
         )
         .withFunction(
           function("ReleaseDryRun", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Every engine image target of a release builds, with its entries, without\nbeing pushed, with only the engine and the CLI carrying the commit; the\nentries can be made again after a prune; and the build steps that have\nbuilt to different bytes before build to the same bytes twice.")
-            .withSourceMap(sourceMap("main.go", 849, 1))
+            .withSourceMap(sourceMap("main.go", 843, 1))
             .withCheck
         )
         .withFunction(
@@ -112,11 +112,11 @@ type Entrypoint implements ModuleEntrypoint {
         .withFunction(
           function("Service", typeDef.withObject("Service"))
             .withDescription("Create a test engine service")
-            .withSourceMap(sourceMap("main.go", 702, 1))
-            .withArg("name", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 704, 2))
-            .withArg("gpuSupport", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 706, 2))
-            .withArg("sharedCache", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 708, 2))
-            .withArg("metrics", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 710, 2))
+            .withSourceMap(sourceMap("main.go", 696, 1))
+            .withArg("name", typeDef.withKind(TypeDefKind.STRING_KIND), sourceMap: sourceMap("main.go", 698, 2))
+            .withArg("gpuSupport", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 700, 2))
+            .withArg("sharedCache", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 702, 2))
+            .withArg("metrics", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), sourceMap: sourceMap("main.go", 704, 2))
         )
         .withFunction(
           function("Test", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))

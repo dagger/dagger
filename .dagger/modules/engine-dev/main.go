@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/util/parallel"
@@ -607,53 +607,47 @@ echo "the two makings ship the same $(wc -l < /blobs) blobs"
 // ReleaseDryRun checks it.
 func (dev *EngineDev) ReproducibleBuild(ctx context.Context) error {
 	builder := dev.builder(ctx, "")
-	var runs [2]map[string]*dagger.Directory
+	// The qemu and python-client-payload modules check their own builds.
+	// The checks run apart and none stops another, so one error names all
+	// the builds that differ.
+	checks := []func(context.Context) error{
+		builder.qemuReproducible,
+		builder.pythonClientPayloadReproducible,
+		builder.goClientPayloadReproducible,
+	}
+	errs := make([]error, len(checks))
+	var wg sync.WaitGroup
+	for i, check := range checks {
+		wg.Go(func() { errs[i] = check(ctx) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// goClientPayloadReproducible fails if two separate builds of the Go client
+// payload differ, and names the files that do.
+func (build *Builder) goClientPayloadReproducible(ctx context.Context) error {
+	var runs [2]*dagger.Directory
+	var sums [2]string
 	for i := range runs {
 		var err error
-		runs[i], err = builder.WithRerun(strconv.Itoa(i + 1)).rerunOutputs(ctx)
+		runs[i], err = build.WithRerun(strconv.Itoa(i + 1)).goClientPayload(ctx)
 		if err != nil {
 			return err
 		}
+		sums[i], err = runs[i].Digest(ctx)
+		if err != nil {
+			return fmt.Errorf("the Go client payload: %w", err)
+		}
 	}
-	var names []string
-	for name := range runs[0] {
-		names = append(names, name)
+	if sums[0] == sums[1] {
+		return nil
 	}
-	sort.Strings(names)
-	// The qemu module checks its own emulators, apart from the group below
-	// and its context: neither stops the other, so one error names all.
-	qemuChecked := make(chan error, 1)
-	go func(ctx context.Context) { qemuChecked <- builder.qemuReproducible(ctx) }(ctx)
-	differ := make([]string, len(names))
-	eg, ctx := errgroup.WithContext(ctx)
-	for i, name := range names {
-		eg.Go(func() error {
-			a, b := runs[0][name], runs[1][name]
-			sumA, err := a.Digest(ctx)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			sumB, err := b.Digest(ctx)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			if sumA == sumB {
-				return nil
-			}
-			files, err := differentFiles(ctx, a, b)
-			if err != nil {
-				return fmt.Errorf("%s differ; listing the files that do: %w", name, err)
-			}
-			differ[i] = name + ": " + strings.Join(files, ", ")
-			return nil
-		})
+	files, err := differentFiles(ctx, runs[0], runs[1])
+	if err != nil {
+		return fmt.Errorf("two builds of the Go client payload differ; listing the files that do: %w", err)
 	}
-	err := eg.Wait()
-	differ = slices.DeleteFunc(differ, func(s string) bool { return s == "" })
-	if err == nil && len(differ) > 0 {
-		err = fmt.Errorf("two builds gave different bytes:\n%s", strings.Join(differ, "\n"))
-	}
-	return errors.Join(<-qemuChecked, err)
+	return fmt.Errorf("two builds of the Go client payload differ: %s", strings.Join(files, ", "))
 }
 
 // differentFiles are the paths of the regular files whose content differs

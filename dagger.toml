@@ -278,6 +278,9 @@ clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/e
 is-module = true
 clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "github.com/dagger/java-sdk@v1.6.2"]
 
+[sdks.dang.scopes.".dagger/modules/python-client-payload"]
+is-module = true
+
 [sdks.dang.scopes.".dagger/modules/qemu"]
 is-module = true
 clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
@@ -351,7 +354,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
-clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins", "./.dagger/modules/tini"]
+clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins", "./.dagger/modules/tini", "./.dagger/modules/python-client-payload"]
 
 [sdks.go.scopes.".dagger/modules/engine-dev".settings]
 dangEntrypoint = true
