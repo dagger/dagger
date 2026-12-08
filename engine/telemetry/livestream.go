@@ -50,6 +50,10 @@ const (
 	// non-default value is LiveDisplayPresence.
 	LiveDisplayParam    = "display"
 	LiveDisplayPresence = "presence"
+	// LiveObserverParam marks a subscription of another process than the
+	// client: it gets every row, the ones that the client reported about
+	// itself included.
+	LiveObserverParam = "observer"
 
 	liveFrameHeaderSize = 16
 	// MaxLivePayloadSize bounds each protobuf frame while allowing a stream to

@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package dagger.hostshare;
+
+option go_package = "hostshare";
+
+// Watcher receives the events of the guest sessions of a shared host
+// (Query.shareHost). The engine calls it on the holder, for every guest
+// session, and on each guest client that serves it, for the other sessions of
+// the same guest host.
+service Watcher {
+  rpc GuestSession(GuestSessionEvent) returns (Ack);
+}
+
+message GuestSessionEvent {
+  enum Kind {
+    START = 0;
+    // The session's client disconnected. The session continues.
+    DETACH = 1;
+    END = 2;
+    // The session has no more requests in progress. Only guest clients
+    // receive it.
+    IDLE = 3;
+  }
+  Kind kind = 1;
+  string session_id = 2;
+  // What the guest declares about itself.
+  string host = 3;
+  string host_id = 4;
+  string command = 5;
+}
+
+message Ack {}

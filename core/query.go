@@ -244,6 +244,17 @@ type Server interface {
 	// archive. Only the session's main client may set it.
 	SetSessionTitle(ctx context.Context, title string) error
 
+	// ShareHost shares the calling client's context with other clients of
+	// this engine and returns the ID of the share. Only a session's main
+	// client may share. The share ends with the client's session. With
+	// only, the share lends only those parts of the client's host.
+	ShareHost(ctx context.Context, only []string) (string, error)
+
+	// GuestSessions lists the guest sessions of the calling client's
+	// shared host: every guest session when the client shares its host, and
+	// otherwise the other sessions that the same guest host started.
+	GuestSessions(ctx context.Context) ([]GuestSession, error)
+
 	// SessionScopedContext returns a context that lives for the remainder of
 	// the current client's session: it is detached from the given context's
 	// cancellation and is canceled when the session begins closing. Use it

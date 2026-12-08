@@ -246,6 +246,17 @@ type ClientMetadata struct {
 	// no user-level config is consulted.
 	UserConfigPath string `json:"user_config_path,omitempty"`
 
+	// SharedHost is the ID of a shared host (Query.shareHost) that this
+	// client asks to run on, as a guest. The holder of the host then serves
+	// its user config file and the parts of its host that it lends (files,
+	// secrets, sockets, tunnels, credentials). This client serves the rest.
+	// Only a session's main client may set it.
+	SharedHost string `json:"shared_host,omitempty"`
+
+	// Command is the command line that this client runs, for listings of the
+	// guest sessions of a shared host. Nothing functional.
+	Command string `json:"command,omitempty"`
+
 	// LLMConfig is this client's LLM routing configuration, assembled by the
 	// client from its config file, environment and .env. Credentials in it
 	// are secret URIs resolved against this client's session. See

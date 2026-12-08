@@ -12037,6 +12037,84 @@ impl Node for GitRepository {
     }
 }
 #[derive(Clone)]
+pub struct GuestSession {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for GuestSession {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for GuestSession {
+    fn graphql_type() -> &'static str {
+        "GuestSession"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl GuestSession {
+    /// A unique identifier for this GuestSession.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The ID of the session.
+    pub async fn session_id(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("sessionId");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The ID of the session's main client.
+    pub async fn client_id(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("clientId");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The command line that started the session.
+    pub async fn command(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("command");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The hostname of the client that started the session.
+    pub async fn hostname(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("hostname");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// When the session started, in RFC3339 format.
+    pub async fn started_at(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("startedAt");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// A client is connected to the session.
+    pub async fn attached(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("attached");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The session has requests in flight.
+    pub async fn running(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("running");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for GuestSession {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
 pub struct HttpState {
     pub proc: Option<Arc<DaggerSessionProc>>,
     pub selection: Selection,
@@ -16258,6 +16336,12 @@ pub struct Query {
     pub graphql_client: DynGraphQLClient,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct QueryShareHostOpts<'a> {
+    /// Lend only these parts of the host: "files", "secrets", "network", "git", "docker", or the name of a secret provider ("op", "vault"). A guest uses its own host for the other parts. In every share, a guest keeps its own terminal, prompts and standard streams.
+    #[builder(setter(into, strip_option), default)]
+    pub only: Option<Vec<&'a str>>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct QueryFileOpts {
     /// Permissions of the new file. Example: 0600
     #[builder(setter(into, strip_option), default)]
@@ -16489,6 +16573,50 @@ impl Query {
         let mut query = self.selection.select("setSessionTitle");
         query = query.arg("title", title.into());
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Share the calling client's host with other clients of this engine.
+    /// The host of a client is its machine: files, secrets, sockets, network tunnels, credentials, and its user-level configuration. The engine returns the calling client's host ID, which the client proves with its host key. A client that connects with this ID runs on the shared host, as a guest: the calling client serves the host requests of the guest. The share ends when the calling client's session ends. Only a session's main client may share its host, and only one time.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn share_host(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("shareHost");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Share the calling client's host with other clients of this engine.
+    /// The host of a client is its machine: files, secrets, sockets, network tunnels, credentials, and its user-level configuration. The engine returns the calling client's host ID, which the client proves with its host key. A client that connects with this ID runs on the shared host, as a guest: the calling client serves the host requests of the guest. The share ends when the calling client's session ends. Only a session's main client may share its host, and only one time.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub async fn share_host_opts<'a>(
+        &self,
+        opts: QueryShareHostOpts<'a>,
+    ) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("shareHost");
+        if let Some(only) = opts.only {
+            query = query.arg("only", only);
+        }
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// List the guest sessions of the calling client's shared host.
+    /// The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+    pub async fn guest_sessions(&self) -> Result<Vec<GuestSession>, DaggerError> {
+        let query = self.selection.select("guestSessions");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| GuestSession {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("GuestSession"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
     }
     /// Creates an empty directory.
     pub fn directory(&self) -> Directory {

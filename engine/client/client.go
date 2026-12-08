@@ -61,6 +61,8 @@ import (
 	"github.com/dagger/dagger/engine/client/secretprovider"
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/session/h2c"
+	"github.com/dagger/dagger/engine/session/hostkey"
+	"github.com/dagger/dagger/engine/session/hostshare"
 	"github.com/dagger/dagger/engine/session/pipe"
 	"github.com/dagger/dagger/engine/session/prompt"
 	"github.com/dagger/dagger/engine/session/store"
@@ -169,6 +171,25 @@ type Params struct {
 	// UserConfigPath is the caller-host path to the user-level Dagger config
 	// file, read by the engine for user-level workspace overrides.
 	UserConfigPath string
+
+	// SharedHost is the ID of a shared host that this client asks to run
+	// on. See engine.ClientMetadata.SharedHost.
+	SharedHost string
+
+	// Command is the command line that this client runs, for listings of the
+	// guest sessions of a shared host.
+	Command string
+
+	// OnGuestCall approves and records each call that the engine makes on
+	// this host for a guest of the host share that this client holds
+	// (Query.shareHost). An error refuses the call. Without it, the
+	// client serves every guest.
+	OnGuestCall func(context.Context, engine.GuestCall) error
+
+	// OnGuestSession receives the events of guest sessions: of every guest
+	// session when this client shares its host, and of the other
+	// sessions of the same host when this client is a guest.
+	OnGuestSession hostshare.WatcherAttachable
 
 	// LLMConfig is this client's LLM routing configuration; credentials in
 	// it are secret URIs the engine resolves against this client.
@@ -281,6 +302,9 @@ type Client struct {
 
 	hostname       string
 	stableClientID string
+	// hostKey proves stableClientID to the engine. It is nil when the client
+	// has no host key.
+	hostKey *hostkey.Key
 
 	// primarySpan is the span Connect was called under (e.g. the CLI's
 	// command span): the span this client's session is presented as.
@@ -430,7 +454,12 @@ func Connect(ctx context.Context, params Params) (_ *Client, rerr error) {
 		return nil, fmt.Errorf("cache config from env: %w", err)
 	}
 
-	c.stableClientID = GetHostStableID(slog)
+	c.hostKey = LoadHostKey(slog)
+	if c.hostKey != nil {
+		c.stableClientID = c.hostKey.ID()
+	} else {
+		c.stableClientID = rand.Text()
+	}
 
 	if err := c.startEngine(connectCtx, params); err != nil {
 		return nil, fmt.Errorf("start engine: %w", err)
@@ -752,6 +781,9 @@ func (c *Client) startSession(ctx context.Context) (rerr error) {
 	if err != nil {
 		return err
 	}
+	if c.hostKey != nil {
+		attachables = append(attachables, hostkey.Attachable{Key: c.hostKey})
+	}
 
 	sessionConn, err := c.DialContext(ctx, "", "")
 	if err != nil {
@@ -816,6 +848,9 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 	attachables = append(attachables, filesyncer.AsSource(), filesyncer.AsTarget())
 	if c.Params.PromptHandler != nil {
 		attachables = append(attachables, prompt.NewPromptAttachable(c.Params.PromptHandler))
+	}
+	if c.Params.OnGuestSession != nil {
+		attachables = append(attachables, c.Params.OnGuestSession)
 	}
 
 	if c.imageLoader != nil {
@@ -884,6 +919,7 @@ func (c *Client) startE2ESession(ctx context.Context, callerSessionConn *grpc.Cl
 // cancelled command still needs them to persist workspace locks and finish
 // other cleanup; Close stops them after the engine acknowledges shutdown.
 func (c *Client) runSessionAttachables() {
+	c.sessionSrv.OnGuestCall = c.Params.OnGuestCall
 	c.eg.Go(func() error {
 		ctx, cancel, err := c.withClientCloseCancel(c.internalCtx)
 		if err != nil {
@@ -1006,7 +1042,21 @@ func ConnectSessionAttachables(
 }
 
 func NewSessionAttachablesServer(ctx context.Context, conn net.Conn, attachables ...SessionAttachable) *SessionAttachablesServer {
-	srv := grpc.NewServer()
+	sessionSrv := &SessionAttachablesServer{Attachables: attachables, Conn: conn}
+	srv := grpc.NewServer(
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			if err := sessionSrv.checkGuestCall(ctx); err != nil {
+				return nil, err
+			}
+			return handler(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if err := sessionSrv.checkGuestCall(stream.Context()); err != nil {
+				return err
+			}
+			return handler(srv, stream)
+		}),
+	)
 	healthSrv := newHealthCheckObserver(time.Now())
 	grpc_health_v1.RegisterHealthServer(srv, healthSrv)
 	for _, attachable := range attachables {
@@ -1020,13 +1070,8 @@ func NewSessionAttachablesServer(ctx context.Context, conn net.Conn, attachables
 		}
 	}
 
-	return &SessionAttachablesServer{
-		Server:      srv,
-		Attachables: attachables,
-		MethodURLs:  methodURLs,
-		Conn:        conn,
-		health:      healthSrv,
-	}
+	sessionSrv.Server, sessionSrv.MethodURLs, sessionSrv.health = srv, methodURLs, healthSrv
+	return sessionSrv
 }
 
 func sessionMethodURL(service, method string) string {
@@ -1039,7 +1084,27 @@ type SessionAttachablesServer struct {
 	Conn        net.Conn
 	Attachables []SessionAttachable
 
+	// OnGuestCall, when set before the server runs, approves and records
+	// each call that the engine makes for a guest of the host share that
+	// this client holds. An error refuses the call.
+	OnGuestCall func(context.Context, engine.GuestCall) error
+
 	health *healthCheckObserver
+}
+
+// checkGuestCall runs before every call to the server.
+func (s *SessionAttachablesServer) checkGuestCall(ctx context.Context) error {
+	call, ok, err := engine.GuestCallFromIncomingContext(ctx)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if !ok || s.OnGuestCall == nil {
+		return nil
+	}
+	if err := s.OnGuestCall(ctx, call); err != nil {
+		return status.Error(codes.PermissionDenied, err.Error())
+	}
+	return nil
 }
 
 // healthCheckObserver serves the standard gRPC health service that the engine
@@ -2298,6 +2363,8 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 	if c.UserConfigPath != "" {
 		md.UserConfigPath = c.UserConfigPath
 	}
+	md.SharedHost = c.SharedHost
+	md.Command = c.Command
 	if !c.LLMConfig.IsEmpty() {
 		md.LLMConfig = c.LLMConfig
 	}

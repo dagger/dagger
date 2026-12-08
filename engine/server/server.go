@@ -255,6 +255,10 @@ type Server struct {
 	clientDBs          *clientdb.DBs
 	archives           *archive.Manager
 
+	// hostShares holds the live host shares by ID.
+	hostShares   map[string]*hostShare
+	hostSharesMu sync.RWMutex
+
 	locker *locker.Locker
 
 	secretSalt []byte
@@ -321,6 +325,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		},
 
 		daggerSessions:     make(map[string]*daggerSession),
+		hostShares:         make(map[string]*hostShare),
 		releasedSessionIDs: make(map[string]struct{}),
 
 		stateDiscarded: cfg.State.Discarded,

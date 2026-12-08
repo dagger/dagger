@@ -127,6 +127,12 @@ type daggerSession struct {
 
 	attachables *sessionAttachableManager
 
+	// sharedHost is the host of the session's main client when the session
+	// is a guest of a shared host. heldShare is the host share that
+	// the session's main client holds. See shared_context.go.
+	sharedHost atomic.Pointer[sharedHost]
+	heldShare  atomic.Pointer[hostShare]
+
 	// engineUtilClient is the session-owned engine gateway. Its caller routing
 	// is derived from immutable client metadata in context and the session's
 	// record/attachable graph, so host access never requires the metadata
@@ -1327,6 +1333,7 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 	sess.beginClientScopeTeardown()
 	sess.beginClosing()
 	sess.endMainClientAttachables()
+	srv.releaseHostShares(ctx, sess)
 	// The session counts as live until its teardown ends, and then says
 	// whether it sent its completion marker.
 	var marker bool
@@ -1652,6 +1659,10 @@ type ClientInitOpts struct {
 	requestOwner    string
 	requestLeaseOut **engine.ClientLifecycleLease
 
+	// guestHostID is the stable host ID that a root client declared before
+	// applyHostShare replaced it with the holder's.
+	guestHostID string
+
 	// InertAttachables marks an in-engine SDK client that must not access any
 	// caller-host session attachables.
 	InertAttachables bool
@@ -1907,6 +1918,9 @@ func (sess *daggerSession) resolveClientAttachableCaller(
 	}
 	if attachablesClientID == "" {
 		attachablesClientID = record.clientID
+	}
+	if host := sess.sharedHostFor(attachablesClientID); host != nil {
+		return host, true, nil
 	}
 	if sess.attachables != nil {
 		if caller, ok := sess.attachables.Lookup(attachablesClientID); ok {
@@ -2246,8 +2260,20 @@ func (srv *Server) getOrInitClient(
 		if err := srv.initializeDaggerSession(opts.ClientMetadata, sess, failureCleanups); err != nil {
 			return nil, nil, fmt.Errorf("initialize session: %w", err)
 		}
+		if opts.RootClient && opts.ClientMetadata.SharedHost != "" {
+			leave, err := srv.bindGuestSession(sess, opts.ClientMetadata, opts.guestHostID)
+			if err != nil {
+				return nil, nil, err
+			}
+			failureCleanups.Add("leave shared host", cleanups.Infallible(leave))
+		}
 	case sessionStateInitialized:
-		// nothing to do
+		// A session is bound to a shared host when it starts, or never.
+		if opts.RootClient && opts.ClientMetadata.SharedHost != "" {
+			if sc := sess.guestOf(); sc == nil || sc.id != opts.ClientMetadata.SharedHost {
+				return nil, nil, fmt.Errorf("session %q does not run on shared host %s", sessionID, opts.ClientMetadata.SharedHost)
+			}
+		}
 	case sessionStateRemoved:
 		return nil, nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q removed", sessionID)}
 	}
@@ -2491,6 +2517,10 @@ func (srv *Server) releaseClientConnection(ctx context.Context, sess *daggerSess
 		return
 	}
 
+	if sess.detachGuest(client) {
+		return
+	}
+
 	// The teardown decision itself is (re-)made inside reapDaggerSession under
 	// lifecycleMu, so a concurrent getOrInitClient (which bumps activeCount
 	// under lifecycleMu) either lands before the reap and aborts it, or
@@ -2549,9 +2579,19 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var guestHostID string
+	if clientMetadata.SharedHost != "" {
+		guestHostID, err = srv.applyHostShare(clientMetadata)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+	}
+
 	httpHandlerFunc(srv.serveHTTPToClient, &ClientInitOpts{
 		ClientMetadata: clientMetadata,
 		RootClient:     true,
+		guestHostID:    guestHostID,
 	}).ServeHTTP(w, r)
 }
 
@@ -2693,6 +2733,8 @@ func nestedClientMetadataForRequest(h http.Header, nestedClientMetadata *engine.
 	clientMetadata.Workspace = workspaceRef
 	clientMetadata.WorkspaceEnv = workspaceEnv
 	clientMetadata.UserConfigPath = userConfigPath
+	// Only a session's main client can ask for a shared host.
+	clientMetadata.SharedHost = ""
 	clientMetadata.LLMConfig = llmConfig
 	return &clientMetadata
 }
@@ -2922,6 +2964,21 @@ func (srv *Server) serveChildClient(ctx context.Context, w http.ResponseWriter, 
 	if md.ClientID == "" {
 		return httpErr(errors.New("child client metadata is missing client ID"), http.StatusBadRequest)
 	}
+	// The child's host is its parent's. When that is the shared host of a
+	// guest session, the holder's user config file applies, not the one
+	// that the child declares.
+	sess := parent.daggerSession
+	if caller, _, _ := sess.resolveClientAttachableCaller(ctx, parent.clientRecord, true, nil); caller != nil {
+		if _, shared := caller.(*sharedHost); shared {
+			parentMD, err := sess.clientMetadataSnapshot(parent.clientRecord)
+			if err != nil {
+				return httpErr(err, http.StatusInternalServerError)
+			}
+			md.UserConfigPath = parentMD.UserConfigPath
+			h = md.AppendToHTTPHeaders(http.Header{})
+			direct = h.Get(engine.ClientMetadataMetaKey)
+		}
+	}
 	child, err := srv.childClient(ctx, parent, md.ClientID, h)
 	if err != nil {
 		return httpErr(fmt.Errorf("serve child client %q: %w", md.ClientID, err), http.StatusInternalServerError)
@@ -3104,13 +3161,26 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 	defer func() {
 		sess.dagqlMu.Lock()
 		sess.dagqlInFlight--
-		if sess.dagqlInFlight == 0 {
+		idle := sess.dagqlInFlight == 0
+		if idle {
 			sess.dagqlCond.Broadcast()
 		}
 		sess.dagqlMu.Unlock()
+		if idle {
+			sess.notifyIdle()
+		}
 	}()
 
-	ctx := sess.withClosingCancel(r.Context())
+	reqCtx := r.Context()
+	if sess.sharedHostFor(client.clientID) != nil {
+		// The work of a guest session continues when its client's connection
+		// drops. The session's close (a shutdown, or the end of the share)
+		// and the engine's shutdown still cancel it.
+		detached, endRequest := context.WithCancel(context.WithoutCancel(reqCtx))
+		defer endRequest()
+		reqCtx = srv.withShutdownCancel(detached)
+	}
+	ctx := sess.withClosingCancel(reqCtx)
 
 	// A request may opt out of telemetry wholesale (e.g. the CLI's context
 	// visualizer polling ever-growing read-only conversation state, whose
@@ -3221,7 +3291,12 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 	sess.scopeMu.Unlock()
 	if waitForAttachables {
 		profWait := wcprof.BeginWaitIdent(ctx, "session:attachables", wcprof.WaitReasonIO)
-		_, err := sess.getClientCaller(ctx, client.clientID)
+		caller, err := sess.getClientCaller(ctx, client.clientID)
+		if host, ok := caller.(*sharedHost); ok && err == nil {
+			// A shared host is there from the start. The guest's own client
+			// serves a part of it, and connects like any client.
+			_, err = host.guestCaller(ctx)
+		}
 		profWait.End()
 		if err != nil {
 			return gqlErr(fmt.Errorf("waiting for client session attachables: %w", err), http.StatusInternalServerError)
@@ -4265,6 +4340,9 @@ func (srv *Server) clientAttachableCallerWithin(
 	}
 	if attachablesClientID == "" {
 		attachablesClientID = record.clientID
+	}
+	if host := record.daggerSession.sharedHostFor(attachablesClientID); host != nil {
+		return host, nil
 	}
 	if ifAvailable {
 		caller, _ := record.daggerSession.attachables.Lookup(attachablesClientID)
