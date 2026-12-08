@@ -72,12 +72,14 @@ func TestMatrixLinks(t *testing.T) {
 		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=a"),
 		matrixItem(t, "Check", "dag://#Cases.test&suite=go&case=b"),
 	}
+	rows[0].Description = "Only applies to one row."
 	groups := listMatrices(rows, false)
 	require.Equal(t, rows, matrixLinks(groups, false))
 	groups[0].selection = "dag://#Cases.test&suite=go"
 	grouped := matrixLinks(groups, false)
 	require.Len(t, grouped, 1)
 	require.Equal(t, groups[0].selection, grouped[0].URI)
+	require.Empty(t, grouped[0].Description)
 	require.Equal(t, rows, matrixLinks(groups, true))
 }
 

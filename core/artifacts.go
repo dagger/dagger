@@ -761,13 +761,19 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 
 func (a *Artifacts) selectorForURI() (ArtifactSelector, error) {
 	sel := a.Selector.clone()
-	if len(sel.ExcludedURIs) > 0 {
-		return sel, fmt.Errorf("one DAG address cannot express exclusion of %s", strings.Join(sel.ExcludedURIs, ", "))
+	for _, uri := range sel.ExcludedURIs {
+		excluded, err := dagaddress.Parse(uri)
+		if err != nil {
+			return sel, err
+		}
+		if sel.Matrix == "" || excluded.Matrix == "" || excluded.Matrix == sel.Matrix {
+			return sel, fmt.Errorf("one DAG address cannot express exclusion of %s", uri)
+		}
 	}
 	if sel.PartialPaths && len(sel.Paths) != 0 {
 		return sel, fmt.Errorf("one DAG address cannot express a filter that selects only some artifacts at the same path")
 	}
-	if len(sel.IncludeMatrices) > 0 {
+	if len(sel.IncludeMatrices) > 0 && !(a.CompleteSchema && slices.Contains(sel.IncludeMatrices, sel.Matrix)) {
 		return sel, fmt.Errorf("one DAG address cannot express a union of matrices and paths")
 	}
 	if sel.Matrix == "" && !slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys }) {

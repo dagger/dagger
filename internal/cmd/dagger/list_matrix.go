@@ -162,14 +162,28 @@ func readMatrixLinks(ctx context.Context, dag *dagger.Client, selection *core.Ar
 	err = dag.Do(ctx, &dagger.Request{Query: `query($id: ID!) {
 		node(id: $id) { ... on Artifacts { ` + fields.String() + ` } }
 	}`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if err != nil {
-		if matrixLinksNeedRows(err) {
-			return nil
-		}
+	if err != nil && !matrixLinksNeedRows(err) {
 		return err
 	}
 	for i := range groups {
+		group := &groups[i]
+		if group.selection == group.link {
+			continue
+		}
 		uri := response.Node[fmt.Sprintf("m%d", i)].URI
+		if err != nil {
+			// DagQL discards the whole response when one matrix needs row links.
+			matrix := (&dagaddress.Address{Matrix: group.Name}).String()
+			r := core.Ref[*core.Artifacts](core.NewQuery(dag), id)
+			var groupErr error
+			uri, groupErr = r.FilterURI(matrix).URI(ctx)
+			if matrixLinksNeedRows(groupErr) {
+				continue
+			}
+			if groupErr != nil {
+				return groupErr
+			}
+		}
 		if uri == "" {
 			continue
 		}
@@ -211,6 +225,7 @@ func matrixLinks(groups []listedMatrix, expanded bool) []listedArtifact {
 		} else {
 			row := group.items[0]
 			row.URI = group.selection
+			row.Description = group.Description
 			links = append(links, row)
 		}
 	}

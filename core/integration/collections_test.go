@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -762,6 +763,24 @@ func (*Part) Verify() error { return nil }
 		out, err = base.With(daggerExec("check", "-l", "--check=/items/verify", "-a", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\ndag://#CollectionsItem.verify&collections-item=items.b\ndag://#CollectionsItem.verify&collections-item=items.c\n", out)
+	})
+	t.Run("a skip keeps other matrices grouped", func(ctx context.Context, t *testctx.T) {
+		const verify = "dag://#CollectionsItem.verify"
+		const other = "dag://#CollectionsItem.otherCheck"
+		const skipped = verify + "&collections-item=items.a"
+		list := func(args ...string) []string {
+			t.Helper()
+			out, err := base.With(daggerExec(append([]string{"check", "-l", "-f=link"}, args...)...)).Stdout(ctx)
+			require.NoError(t, err)
+			return strings.Fields(out)
+		}
+		require.ElementsMatch(t, []string{verify, other}, list(verify, other))
+		links := list("--skip="+skipped, verify, other)
+		require.Contains(t, links, other)
+		require.NotContains(t, links, skipped)
+		rows := slices.DeleteFunc(links, func(link string) bool { return link == other })
+		require.NotEmpty(t, rows)
+		require.ElementsMatch(t, list("-a", "--skip="+skipped, verify, other), append(rows, list("-a", other)...))
 	})
 	t.Run("name distinguishes checks on the same item", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "-a", "-f=cli", "items/verify", "--collections-item=items.a")).Stdout(ctx)
