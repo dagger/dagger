@@ -126,7 +126,9 @@ type FoldOptions struct {
 	// Foldable reports whether the spans of a trace may fold: those Load
 	// can read back. Nil folds every trace's.
 	Foldable func(trace TraceID) bool
-	// NoFoldedCalls keeps no call for folded spans (measurement only).
+	// NoFoldedCalls keeps no call for folded spans: for a frontend that
+	// renders no row (--silent), whose rows would read them, and for
+	// measurement.
 	NoFoldedCalls bool
 	// Asked is called when rendering first asks about folded spans by digest
 	// since Fold.RetainAsked last ran (see fold_args.go): the frontend is to
