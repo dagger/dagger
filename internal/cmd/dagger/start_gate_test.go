@@ -10,14 +10,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// runGated runs one job per rank, launched in a random order, each holding
-// its slot for hold. It returns the ranks in the order they took a slot, and
-// the most that held one at once.
-func runGated(t *testing.T, ctx context.Context, gate *startGate, ranks int, hold time.Duration) ([]int, int) {
+// runGated runs one job per rank, launched in a random order. The first
+// limit jobs to take a slot hold it until limit hold one at once, so that the
+// slots fill however slowly the host starts them, then a moment longer, so
+// that a job beyond the limit would show. It returns the ranks in the order
+// they took a slot, and the most that held one at once.
+func runGated(t *testing.T, ctx context.Context, gate *startGate, ranks, limit int) ([]int, int) {
 	t.Helper()
 	var mu sync.Mutex
 	var started []int
 	running, peak := 0, 0
+	full := make(chan struct{})
+	filled := false
 	var wg sync.WaitGroup
 	for _, rank := range rand.Perm(ranks) {
 		wg.Go(func() {
@@ -27,10 +31,22 @@ func runGated(t *testing.T, ctx context.Context, gate *startGate, ranks int, hol
 			defer gate.release()
 			mu.Lock()
 			started = append(started, rank)
+			first := len(started) <= limit
 			running++
 			peak = max(peak, running)
+			if running == limit && !filled {
+				filled = true
+				close(full)
+			}
 			mu.Unlock()
-			time.Sleep(hold)
+			if first {
+				select {
+				case <-full:
+				case <-time.After(30 * time.Second):
+					t.Errorf("%d jobs never held a slot at once", limit)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
 			mu.Lock()
 			running--
 			mu.Unlock()
@@ -41,7 +57,7 @@ func runGated(t *testing.T, ctx context.Context, gate *startGate, ranks int, hol
 }
 
 func TestStartGateStartsInRankOrder(t *testing.T) {
-	started, peak := runGated(t, t.Context(), newStartGate(1, 20), 20, 0)
+	started, peak := runGated(t, t.Context(), newStartGate(1, 20), 20, 1)
 	want := make([]int, 20)
 	for i := range want {
 		want[i] = i
@@ -51,7 +67,7 @@ func TestStartGateStartsInRankOrder(t *testing.T) {
 }
 
 func TestStartGateBoundsConcurrency(t *testing.T) {
-	started, peak := runGated(t, t.Context(), newStartGate(4, 16), 16, 20*time.Millisecond)
+	started, peak := runGated(t, t.Context(), newStartGate(4, 16), 16, 4)
 	require.Len(t, started, 16)
 	require.Equal(t, 4, peak)
 	// Slots go to ranks in order, so each of the first four starts before
@@ -145,4 +161,10 @@ func TestArtifactStartRanks(t *testing.T) {
 	ranks, n := artifactStartRanks([]int{3, 0, 4, 1, 2}, func(i int) bool { return !remote[i] })
 	require.Equal(t, 3, n)
 	require.Equal(t, []int{0, -1, 2, -1, 1}, ranks)
+}
+
+func TestParallelDefaults(t *testing.T) {
+	// dagger check and dagger generate run every item at once by default.
+	require.Equal(t, "0", checksCmd.Flags().Lookup("parallel").DefValue)
+	require.Equal(t, "0", generateCmd.Flags().Lookup("parallel").DefValue)
 }

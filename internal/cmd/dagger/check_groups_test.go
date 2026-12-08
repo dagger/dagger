@@ -91,6 +91,10 @@ func TestMissingQueryFields(t *testing.T) {
 		return &graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List(errs)}}
 	}
 	require.Equal(t, []string{"Artifact.__checkGroup"}, missingQueryFields(httpErr(missing("__checkGroup", "Artifact"))))
+	// The parser may suggest a field it has.
+	suggested := missing("__evaluationOrder", "Artifacts")
+	suggested.Message += ` Did you mean "__evaluationItems"?`
+	require.Equal(t, []string{"Artifacts.__evaluationOrder"}, missingQueryFields(httpErr(suggested)))
 	require.Equal(t, []string{"Artifact.__checkGroup", "Artifacts.__evaluationOrder"},
 		missingQueryFields(httpErr(missing("__checkGroup", "Artifact"), missing("__evaluationOrder", "Artifacts"))))
 	// An error at a path comes from resolving, not validation.

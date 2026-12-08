@@ -20,36 +20,40 @@ type startGate struct {
 	// next is the lowest rank that hasn't taken or given up its turn.
 	next int
 	done []bool
-	// changed is closed, and replaced, whenever a waiting job may proceed.
-	changed chan struct{}
+	// waiters holds, for each rank waiting in acquire, the channel that
+	// wakes it. Only the next rank is woken, and only when a slot is free,
+	// so each change wakes at most one job.
+	waiters []chan struct{}
 }
 
 func newStartGate(limit, ranks int) *startGate {
-	return &startGate{limit: limit, done: make([]bool, ranks), changed: make(chan struct{})}
+	return &startGate{limit: limit, done: make([]bool, ranks), waiters: make([]chan struct{}, ranks)}
 }
 
 // acquire waits for rank's turn and a free slot, and takes the slot. If ctx
 // is done first, it gives up rank's turn and returns ctx's error.
 func (g *startGate) acquire(ctx context.Context, rank int) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for {
-		g.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			g.finishTurn(rank)
-			g.mu.Unlock()
 			return err
 		}
 		if rank == g.next && g.running < g.limit {
 			g.running++
 			g.finishTurn(rank)
-			g.mu.Unlock()
 			return nil
 		}
-		changed := g.changed
+		wake := make(chan struct{})
+		g.waiters[rank] = wake
 		g.mu.Unlock()
 		select {
 		case <-ctx.Done():
-		case <-changed:
+		case <-wake:
 		}
+		g.mu.Lock()
+		g.waiters[rank] = nil
 	}
 }
 
@@ -58,7 +62,7 @@ func (g *startGate) release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.running--
-	g.broadcast()
+	g.wakeNext()
 }
 
 // skip gives up rank's turn without taking a slot.
@@ -76,10 +80,17 @@ func (g *startGate) finishTurn(rank int) {
 	for g.next < len(g.done) && g.done[g.next] {
 		g.next++
 	}
-	g.broadcast()
+	g.wakeNext()
 }
 
-func (g *startGate) broadcast() {
-	close(g.changed)
-	g.changed = make(chan struct{})
+// wakeNext wakes the next rank if it is waiting and a slot is free. A rank
+// that isn't waiting yet checks for itself when it calls acquire.
+func (g *startGate) wakeNext() {
+	if g.running >= g.limit || g.next >= len(g.waiters) {
+		return
+	}
+	if wake := g.waiters[g.next]; wake != nil {
+		close(wake)
+		g.waiters[g.next] = nil
+	}
 }
