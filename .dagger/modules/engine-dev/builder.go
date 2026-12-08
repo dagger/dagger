@@ -277,12 +277,6 @@ func (build *Builder) imageEntriesBinary() *dagger.File {
 	return build.binary("./cmd/engine-image-entries")
 }
 
-// introspectBinary is cmd/introspect, which prints the engine API's schema
-// without running an engine.
-func (build *Builder) introspectBinary() *dagger.File {
-	return build.binary("./cmd/introspect")
-}
-
 // engineBinary is the engine. It reports its commit (engine.FullVersion), so
 // it is stamped with it: with the CLI (cli-dev), the only binary of the image
 // that is.

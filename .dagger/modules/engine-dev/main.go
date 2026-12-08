@@ -808,69 +808,6 @@ func withoutOuterSession(args ...string) []string {
 	return append([]string{"env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN"}, args...)
 }
 
-// Introspect the engine API schema, and return it as a json-encoded file.
-// This file is used to generate clients. It is the engine's answer to
-// an introspection query from a client of its own version, computed
-// in-process by the introspect tool, so no engine is built or started.
-func (dev *EngineDev) IntrospectionJSON(ctx context.Context) (*dagger.File, error) {
-	ctr, err := dev.introspectContainer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	schemaPath := "schema.json"
-	return ctr.
-		WithExec(
-			[]string{"introspect", "introspect"},
-			dagger.ContainerWithExecOpts{RedirectStdout: schemaPath},
-		).
-		File(schemaPath), nil
-}
-
-// Introspect the engine API schema, and return it as a graphql schema
-func (dev *EngineDev) GraphqlSchema(
-	ctx context.Context,
-	// +optional
-	version string,
-) (*dagger.File, error) {
-	ctr, err := dev.introspectContainer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	schemaPath := "schema.graphqls"
-	return ctr.
-		WithExec(
-			[]string{"introspect", "--version=" + version, "schema"},
-			dagger.ContainerWithExecOpts{RedirectStdout: schemaPath},
-		).
-		File(schemaPath), nil
-}
-
-// introspectContainer is a container with the introspect tool installed. The
-// tool and the container it runs in are built at the same time: neither needs
-// the other.
-func (dev *EngineDev) introspectContainer(ctx context.Context) (*dagger.Container, error) {
-	base := wolfi.New().Container()
-	var introspect *dagger.File
-	eg, egctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		// Built without the source's commit: the schema doesn't read it, and
-		// a stamp would rebuild the tool, and rerun everything generated
-		// from its schema, on every commit.
-		builder := newBuilder(dev.Source, "", "", false)
-		introspect = builder.introspectBinary()
-		_, err := introspect.Sync(egctx)
-		return err
-	})
-	eg.Go(func() error {
-		_, err := base.Sync(egctx)
-		return err
-	})
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
-	return base.WithFile("/usr/local/bin/introspect", introspect), nil
-}
-
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
