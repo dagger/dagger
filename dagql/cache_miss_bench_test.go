@@ -98,6 +98,18 @@ func BenchmarkResultCallClone(b *testing.B) {
 	}
 }
 
+// BenchmarkResultCallCloneDetached measures the clone that copies every string
+// of the same frame, which a miss makes once, where the request's frame becomes
+// the result's.
+func BenchmarkResultCallCloneDetached(b *testing.B) {
+	frame, _ := benchmarkMetadataFixtureCall(benchmarkMetadataRich, 0, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		benchmarkResultCallSink = frame.cloneDetached()
+	}
+}
+
 // BenchmarkResultCallFork measures the fork of a frame, which each element of
 // a list result takes from the list's frame.
 func BenchmarkResultCallFork(b *testing.B) {

@@ -2437,7 +2437,9 @@ func NewResultForCall[T Typed](
 		return res, fmt.Errorf("cannot create Result for %T, it is already a Result", self)
 	}
 
-	return newDetachedResult(call, self), nil
+	// The call is the request's, as NewResultForCurrentCall passes it, so this
+	// is where its strings stop being slices of the request's text.
+	return newResultWithFrame(call.cloneDetached(), self), nil
 }
 
 func NewObjectResultForCurrentCall[T Typed](

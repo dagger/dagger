@@ -4760,12 +4760,17 @@ func (oc *ongoingCall) releaseSharedWorkLeases(ctx context.Context) error {
 	return err
 }
 
-// newDetachedResult creates a non-cache-backed Result from an explicit call frame and value.
+// newDetachedResult creates a non-cache-backed Result from an explicit call
+// frame and value. The result holds a clone of the frame, which shares the
+// frame's strings: the frame is one the cache or another result holds, not
+// one built from a request (NewResultForCall detaches those).
 func newDetachedResult[T Typed](call *ResultCall, self T) Result[T] {
-	var resultCall *ResultCall
-	if call != nil {
-		resultCall = call.clone()
-	}
+	return newResultWithFrame(call.clone(), self)
+}
+
+// newResultWithFrame creates a non-cache-backed Result that holds resultCall
+// itself, which the caller must not use again.
+func newResultWithFrame[T Typed](resultCall *ResultCall, self T) Result[T] {
 	return Result[T]{
 		shared: &sharedResult{
 			self:       self,
@@ -7799,7 +7804,7 @@ func (c *Cache) getOrInitCallInner(
 
 		detached := &sharedResult{
 			self:       val.Unwrap(),
-			resultCall: req.ResultCall.clone(),
+			resultCall: req.ResultCall.cloneDetached(),
 			hasValue:   true,
 		}
 		if shared := val.cacheSharedResult(); shared != nil {
@@ -8562,7 +8567,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				}
 			}
 			if oc.res.loadResultCall() == nil {
-				oc.res.storeResultCall(req.ResultCall.clone())
+				oc.res.storeResultCall(req.ResultCall.cloneDetached())
 				c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_request_frame", nil, oc.res.loadResultCall())
 			}
 			oc.res.hasValue = true

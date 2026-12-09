@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
 	"weak"
 
 	digest "github.com/opencontainers/go-digest"
@@ -391,6 +392,185 @@ func TestCloneCountsItsBytesAsItAllocatesThem(t *testing.T) {
 	cp := frameForClone().clone()
 	assert.Assert(t, cp.Receiver.Call != nil && cp.Receiver.Call == cp.Module.ResultRef.Call, "the clone keeps the sharing")
 	assert.Equal(t, (*ResultCall)(nil), (*ResultCall)(nil).clone())
+}
+
+// slicedFrom reports whether s is a slice of text: its first byte is one of
+// text's.
+func slicedFrom(s, text string) bool {
+	if s == "" {
+		return false
+	}
+	p, base := uintptr(unsafe.Pointer(unsafe.StringData(s))), uintptr(unsafe.Pointer(unsafe.StringData(text)))
+	return p >= base && p < base+uintptr(len(text))
+}
+
+// A frame built from a request holds slices of the request's text (the GraphQL
+// lexer returns a name, and a string with no escape, as a slice of its input),
+// and a slice keeps its whole text alive. The detached clone, which is made
+// once where the frame becomes the cache's or a result's, keeps copies, so the
+// text of a request is not held by the result made from it. Later clones of
+// that clone share its strings instead of copying them again.
+func TestCloneDetachedKeepsNoSliceOfTheTextItWasBuiltFrom(t *testing.T) {
+	t.Parallel()
+
+	// The request: a query of a few kilobytes, built at run time so that no
+	// string is a constant the compiler shares.
+	var query strings.Builder
+	at := map[string][2]int{}
+	for _, word := range []string{"withExec", "args", "contents", "view", "Container", "ENUM", "modname", "modref", "modpin", "opaque", "digested"} {
+		query.WriteString(strings.Repeat(" ", 200))
+		at[word] = [2]int{query.Len(), query.Len() + len(word)}
+		query.WriteString(word)
+	}
+	text := query.String()
+	part := func(word string) string { return text[at[word][0]:at[word][1]] }
+
+	frame := &ResultCall{
+		Kind:  ResultCallKindField,
+		Type:  &ResultCallType{NamedType: part("Container"), NonNull: true},
+		Field: part("withExec"),
+		View:  call.View(part("view")),
+		Module: &ResultCallModule{
+			ResultRef: &ResultCallRef{ResultID: 3},
+			Name:      part("modname"), Ref: part("modref"), Pin: part("modpin"),
+		},
+		Args: []*ResultCallArg{
+			{Name: part("args"), Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: part("contents")}},
+			{Name: part("opaque"), Value: &ResultCallLiteral{Kind: ResultCallLiteralKindEnum, EnumValue: part("ENUM")}},
+			{Name: part("digested"), Value: &ResultCallLiteral{Kind: ResultCallLiteralKindDigestedString, DigestedStringValue: part("digested")}},
+		},
+	}
+	strs := func(f *ResultCall) map[string]string {
+		return map[string]string{
+			"field": f.Field, "view": string(f.View), "type": f.Type.NamedType, "module name": f.Module.Name,
+			"module ref": f.Module.Ref, "module pin": f.Module.Pin, "argument name": f.Args[0].Name,
+			"string value": f.Args[0].Value.StringValue, "enum value": f.Args[1].Value.EnumValue,
+			"digested value": f.Args[2].Value.DigestedStringValue,
+		}
+	}
+	for name, s := range strs(frame) {
+		assert.Assert(t, slicedFrom(s, text), "the fixture's %s is a slice of the text", name)
+	}
+
+	detached := frame.cloneDetached()
+	for name, s := range strs(detached) {
+		assert.Assert(t, !slicedFrom(s, text), "the detached clone's %s still points into the request's text", name)
+	}
+	assert.DeepEqual(t, strs(frame), strs(detached))
+	assert.Equal(t, measureResultCall(frame), measureResultCall(detached), "the copies are counted as the strings were")
+	assert.Equal(t, detached.spineBytes(), detached.ownBytes.Load(), "the detached clone counts what it holds")
+
+	// A clone of the detached frame shares its strings: the second copy of a
+	// frame the cache holds does not copy them again, and the two frames are
+	// still separate nodes.
+	again := detached.clone()
+	for name, s := range strs(detached) {
+		assert.Equal(t, unsafe.StringData(s), unsafe.StringData(strs(again)[name]), "the clone shares the detached frame's %s", name)
+	}
+	assert.Assert(t, again != detached && again.Args[0] != detached.Args[0] && again.Args[0].Value != detached.Args[0].Value && again.Module != detached.Module)
+	again.Args[0].Value.StringValue = "changed"
+	assert.Equal(t, part("contents"), detached.Args[0].Value.StringValue, "changing the clone leaves the frame it came from")
+
+	// The clone of a request's frame that is not detached shares the request's
+	// strings, which is what the cache's other clones rely on being cheap.
+	plain := frame.clone()
+	assert.Equal(t, unsafe.StringData(frame.Field), unsafe.StringData(plain.Field))
+	assert.Equal(t, unsafe.StringData(frame.Args[0].Value.StringValue), unsafe.StringData(plain.Args[0].Value.StringValue))
+}
+
+// The frame a result keeps is detached from the request's text where the frame
+// first becomes the result's, whichever way that happens: a result made for the
+// call, a value the cache publishes with no frame of its own, and one that
+// brings the frame that NewResultForCall made.
+func TestResultsHoldNoSliceOfTheRequestText(t *testing.T) {
+	t.Parallel()
+
+	ctx := cacheTestContext(t.Context())
+	c, err := NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	t.Cleanup(func() { assert.NilError(t, c.CloseDiscardingPersistence()) })
+
+	var query strings.Builder
+	at := map[string][2]int{}
+	words := func(names ...string) {
+		for _, word := range names {
+			query.WriteString(strings.Repeat(" ", 300))
+			at[word] = [2]int{query.Len(), query.Len() + len(word)}
+			query.WriteString(word)
+		}
+	}
+	words("fieldA", "fieldB", "fieldC", "argument", "value")
+	text := query.String()
+	part := func(word string) string { return text[at[word][0]:at[word][1]] }
+	request := func(field string) *ResultCall {
+		return &ResultCall{
+			Kind:  ResultCallKindField,
+			Type:  NewResultCallType(Int(0).Type()),
+			Field: part(field),
+			Args:  []*ResultCallArg{{Name: part("argument"), Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: part("value")}}},
+		}
+	}
+	assertDetached := func(res AnyResult, what string) {
+		t.Helper()
+		frame := res.cacheSharedResult().loadResultCall()
+		assert.Assert(t, frame != nil, "%s: the result has a frame", what)
+		assert.Assert(t, !slicedFrom(frame.Field, text), "%s: the field name is a slice of the request's text", what)
+		assert.Assert(t, !slicedFrom(frame.Args[0].Name, text), "%s: the argument name is a slice of the request's text", what)
+		assert.Assert(t, !slicedFrom(frame.Args[0].Value.StringValue, text), "%s: the string argument is a slice of the request's text", what)
+	}
+
+	// A result made for the request's call, which is what a field's resolver does.
+	made := cacheTestIntResult(request("fieldA"), 1)
+	assertDetached(made, "NewResultForCall")
+
+	// A value with a frame of its own: the cache keeps a copy of that frame.
+	req := request("fieldB")
+	res, err := c.GetOrInitCall(ctx, "s", noopTypeResolver{}, &CallRequest{ResultCall: req, IsPersistable: true}, ValueFunc(cacheTestIntResult(req, 2)))
+	assert.NilError(t, err)
+	assertDetached(res, "a published value with its frame")
+
+	// A value with no frame: the cache keeps a copy of the request's.
+	req = request("fieldC")
+	res, err = c.GetOrInitCall(ctx, "s", noopTypeResolver{}, &CallRequest{ResultCall: req, IsPersistable: true}, ValueFunc(cacheTestPlainResult(NewInt(3))))
+	assert.NilError(t, err)
+	assertDetached(res, "a published value with no frame")
+	assert.Assert(t, slicedFrom(req.Field, text), "the request's own frame is left alone")
+}
+
+// An element of a list is made from its list's frame, which the list's result
+// holds, so its frame shares the strings of the list's, wherever the list's
+// recipe has a large string argument, instead of copying them for each element.
+func TestListElementsShareTheStringsOfTheirListsFrame(t *testing.T) {
+	t.Parallel()
+
+	large := strings.Repeat("l", 1<<16)
+	list := NewIntArray(10, 20, 30)
+	parent := (&ResultCall{
+		Kind:  ResultCallKindField,
+		Type:  NewResultCallType(list.Type()),
+		Field: "numbers",
+		Args:  []*ResultCallArg{{Name: "source", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: large}}},
+	}).cloneDetached()
+
+	for _, enumerable := range []Enumerable{
+		list,
+		DynamicArrayOutput{Elem: NewInt(0), Values: []Typed{NewInt(10), NewInt(20), NewInt(30)}},
+		DynamicArrayInput{Elem: NewInt(0), Values: []Input{NewInt(10), NewInt(20), NewInt(30)}},
+	} {
+		for i := 1; i <= 3; i++ {
+			res, err := enumerable.NthValue(i, parent)
+			assert.NilError(t, err)
+			frame := res.cacheSharedResult().loadResultCall()
+			assert.Assert(t, frame != nil && frame != parent)
+			assert.Equal(t, int64(i), frame.Nth)
+			assert.Assert(t, frame.Type != nil && frame.Type.Elem == nil && frame.Type.NamedType == "Int", "%T element %d has the type of the list's element: %+v", enumerable, i, frame.Type)
+			assert.Equal(t, unsafe.StringData(parent.Args[0].Value.StringValue), unsafe.StringData(frame.Args[0].Value.StringValue), "%T element %d shares the list's string argument", enumerable, i)
+			assert.Equal(t, parent.Field, frame.Field)
+			assert.Assert(t, frame.Args[0] != parent.Args[0], "the element's frame is its own")
+			assert.Equal(t, measureResultCall(frame)+frameNodesBytes, frame.totalBytes(), "%T element %d counts the nodes it has, without the list's type", enumerable, i)
+			assert.Assert(t, parent.Nth == 0 && parent.Type.Elem != nil, "the list's frame is left alone")
+		}
+	}
 }
 
 // Sealing counts a frame again after something changed it, which is what a decode

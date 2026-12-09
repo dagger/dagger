@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -21,6 +22,23 @@ const (
 	ResultCallKindField     ResultCallKind = "field"
 	ResultCallKindSynthetic ResultCallKind = "synthetic"
 )
+
+// A frame built from a client's request holds its field and argument names, and
+// the string arguments that have no escape, as slices of the request's text: the
+// GraphQL lexer returns each of them as a slice of its input, so each keeps the
+// whole text alive, kilobytes for a name of a few bytes. The frame's bytes count
+// the lengths of its strings, so the text would also be memory the estimate
+// misses. cloneDetached makes the copy that the cache or a result keeps for
+// good, with a copy of every string, and is used once, where a frame built from
+// a request first becomes theirs. A clone (clone) of a frame that is theirs
+// already shares its strings, which no one changes, so it copies none.
+
+// internedString returns a copy of s that holds only its own bytes, and that the
+// process shares with the other frames that hold the same name while the
+// process holds one (unique), since a cache holds few distinct names and many
+// frames. The sharing may end at a collection: the copy is never a slice of
+// anything larger, and that is all the caller may rely on.
+func internedString(s string) string { return handleString(internString(s)) }
 
 type ResultCallType struct {
 	NamedType string          `json:"namedType,omitempty"`
@@ -40,13 +58,19 @@ func NewResultCallType(gqlType *ast.Type) *ResultCallType {
 }
 
 func (typ *ResultCallType) clone() *ResultCallType {
+	return typ.cloneWith(nil)
+}
+
+// cloneWith is clone with memo's choice of whether the clone copies its names
+// (memo may be nil, which shares them).
+func (typ *ResultCallType) cloneWith(memo *resultCallCloneMemo) *ResultCallType {
 	if typ == nil {
 		return nil
 	}
 	return &ResultCallType{
-		NamedType: typ.NamedType,
+		NamedType: memo.name(typ.NamedType),
 		NonNull:   typ.NonNull,
-		Elem:      typ.Elem.clone(),
+		Elem:      typ.Elem.cloneWith(memo),
 	}
 }
 
@@ -93,6 +117,27 @@ type ResultCallModule struct {
 type resultCallCloneMemo struct {
 	frames map[*ResultCall]*ResultCall
 	bytes  int64
+	// detach makes the clone hold a copy of each of its strings, instead of
+	// sharing the original's (cloneDetached).
+	detach bool
+}
+
+// name returns the name as the clone holds it: a copy when the clone detaches,
+// and the same string otherwise. A nil memo shares.
+func (memo *resultCallCloneMemo) name(s string) string {
+	if memo == nil || !memo.detach {
+		return s
+	}
+	return internedString(s)
+}
+
+// text returns the value as the clone holds it: a copy of its own bytes when
+// the clone detaches, and the same string otherwise.
+func (memo *resultCallCloneMemo) text(s string) string {
+	if memo == nil || !memo.detach {
+		return s
+	}
+	return strings.Clone(s)
 }
 
 func newResultCallCloneMemo() *resultCallCloneMemo {
@@ -109,9 +154,9 @@ func (mod *ResultCallModule) cloneWith(memo *resultCallCloneMemo) *ResultCallMod
 	}
 	return &ResultCallModule{
 		ResultRef: mod.ResultRef.cloneWith(memo),
-		Name:      mod.Name,
-		Ref:       mod.Ref,
-		Pin:       mod.Pin,
+		Name:      memo.name(mod.Name),
+		Ref:       memo.name(mod.Ref),
+		Pin:       memo.name(mod.Pin),
 	}
 }
 
@@ -126,7 +171,7 @@ func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
 		return nil
 	}
 	cp := &ResultCallArg{
-		Name:        arg.Name,
+		Name:        memo.name(arg.Name),
 		IsSensitive: arg.IsSensitive,
 		Value:       arg.Value.cloneWith(memo),
 	}
@@ -177,10 +222,10 @@ func (lit *ResultCallLiteral) cloneWith(memo *resultCallCloneMemo) *ResultCallLi
 		BoolValue:            lit.BoolValue,
 		IntValue:             lit.IntValue,
 		FloatValue:           lit.FloatValue,
-		StringValue:          lit.StringValue,
+		StringValue:          memo.text(lit.StringValue),
 		BytesValue:           slices.Clone(lit.BytesValue),
-		EnumValue:            lit.EnumValue,
-		DigestedStringValue:  lit.DigestedStringValue,
+		EnumValue:            memo.name(lit.EnumValue),
+		DigestedStringValue:  memo.text(lit.DigestedStringValue),
 		DigestedStringDigest: lit.DigestedStringDigest,
 		ResultRef:            lit.ResultRef.cloneWith(memo),
 	}
@@ -331,11 +376,46 @@ type ResultCallStructuralInputRef struct {
 }
 
 // clone returns a deep copy of frame, with the bytes it holds recorded on it.
+// The copy shares the frame's strings.
 func (frame *ResultCall) clone() *ResultCall {
+	return frame.cloneFor(false)
+}
+
+// cloneDetached is clone with a copy of every string of the frame, so that the
+// copy keeps nothing of the text the frame's strings are slices of. Use it
+// where a frame built from a request first becomes the cache's or a result's,
+// and clone for the copies made after that.
+func (frame *ResultCall) cloneDetached() *ResultCall {
+	return frame.cloneFor(true)
+}
+
+// cloneElement is clone for the frame of the nth element of the list that the
+// frame is the call of: the clone has the element's number and the list's
+// element type, in place of the list's type, and it records the bytes of that
+// frame with the one walk of the clone, as clone does.
+func (frame *ResultCall) cloneElement(nth int) *ResultCall {
 	if frame == nil {
 		return nil
 	}
 	memo := newResultCallCloneMemo()
+	cp := frame.cloneWith(memo)
+	cp.Nth = int64(nth)
+	if cp.Type != nil {
+		// The walk counted the list's type, which the element's frame has no
+		// node for.
+		memo.bytes -= resultCallTypeBytes + int64(len(cp.Type.NamedType))
+		cp.Type = cp.Type.Elem
+	}
+	cp.recordBytes(memo.bytes)
+	return cp
+}
+
+func (frame *ResultCall) cloneFor(detach bool) *ResultCall {
+	if frame == nil {
+		return nil
+	}
+	memo := newResultCallCloneMemo()
+	memo.detach = detach
 	cp := frame.cloneWith(memo)
 	cp.recordBytes(memo.bytes)
 	return cp
@@ -350,10 +430,10 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 	}
 	cp := &ResultCall{
 		Kind:         frame.Kind,
-		Type:         frame.Type.clone(),
-		Field:        frame.Field,
-		SyntheticOp:  frame.SyntheticOp,
-		View:         frame.View,
+		Type:         frame.Type.cloneWith(memo),
+		Field:        memo.name(frame.Field),
+		SyntheticOp:  memo.name(frame.SyntheticOp),
+		View:         call.View(memo.name(string(frame.View))),
 		Nth:          frame.Nth,
 		EffectIDs:    slices.Clone(frame.EffectIDs),
 		ExtraDigests: slices.Clone(frame.ExtraDigests),

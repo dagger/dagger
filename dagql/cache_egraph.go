@@ -2182,7 +2182,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	// An entry with a frame keeps it, decoded or held compressed in its
 	// stored body: a call that returned it teaches it identity, not a frame.
 	if requestFrame != nil && !res.hasCallFrameLocked() {
-		c.storeResultCallLocked(res, requestFrame.clone())
+		c.storeResultCallLocked(res, requestFrame.cloneDetached())
 		c.traceResultCallFrameUpdated(ctx, res, "index_wait_result_request_frame", nil, res.loadResultCall())
 	}
 	c.traceResultCreated(ctx, res)
