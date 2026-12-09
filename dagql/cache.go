@@ -131,6 +131,15 @@ const (
 	cacheMetadataResultEstimatedBytes    int64 = 2304
 	cacheMetadataTermEstimatedBytes      int64 = 384
 	cacheMetadataClassSlotEstimatedBytes int64 = 576
+	// cacheMetadataDigestEstimatedBytes is the weight of a digest of the cache's
+	// digest index. The count is in the estimate and in every prune record, and
+	// its weight is 0 until the weights are fitted with it.
+	cacheMetadataDigestEstimatedBytes int64 = 0
+	// cacheMetadataEdgeEstimatedBytes is the weight of a dependency edge: the
+	// number in its parent's list of dependencies and the one in its
+	// dependency's list of parents. Like the digest's, its weight is 0 until
+	// the weights are fitted with it.
+	cacheMetadataEdgeEstimatedBytes int64 = 0
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -141,6 +150,14 @@ type CacheMetadataEstimate struct {
 	ResultCount     int
 	TermCount       int
 	ClassSlotCount  int
+	// DigestCount is the number of digests in the cache's digest index
+	// (egraphDigestToClass), which a result with more digests has more of.
+	DigestCount int
+	// EdgeCount is the number of dependency edges between the cache's results:
+	// each is a number in the parent's list of dependencies and one in the
+	// dependency's list of parents (sharedResult.deps and depParents), which
+	// a result of an engine that runs many calls has dozens of.
+	EdgeCount       int
 	OfferOwnerCount int
 	OfferOwnerBytes int64
 	PayloadBytes    int64
@@ -2381,6 +2398,7 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 			onReleases = append(onReleases, res.onRelease)
 		}
 		res.deps = nil
+		c.dependencyEdges -= int64(len(res.depParents))
 		res.depParents = nil
 
 		for _, depID := range depIDs {
@@ -3264,6 +3282,13 @@ type Cache struct {
 	// loses its last. A cache that doesn't count frames (countsFrames) keeps it
 	// at 0.
 	resultFrameBytes atomic.Int64
+	// dependencyEdges is the number of dependency edges of the results of
+	// resultsByID, as the lists of parents of the results hold them
+	// (depParents): it changes where a result's edge to a dependency is made
+	// (rememberDependencyEdgeLocked) and forgotten (forgetDependencyEdgeLocked),
+	// and when a result leaves the cache with parents still listed. It changes
+	// under egraphMu held for writing.
+	dependencyEdges int64
 	// externalBytes reports the memory the engine holds for the snapshots the
 	// results own (WithExternalBytes), or is nil.
 	externalBytes func() int64
@@ -5135,7 +5160,9 @@ func (c *Cache) rememberDependencyEdgeLocked(parentRes *sharedResult, depRes *sh
 	if parentRes == nil || depRes == nil || parentRes.id == 0 || depRes.id == 0 || parentRes.id == depRes.id {
 		return
 	}
-	depRes.depParents.add(parentRes.id)
+	if depRes.depParents.add(parentRes.id) {
+		c.dependencyEdges++
+	}
 }
 
 // forgetDependencyEdgeLocked forgets that the entry numbered parentID
@@ -5148,7 +5175,9 @@ func (c *Cache) forgetDependencyEdgeLocked(parentID sharedResultID, depID shared
 	if depRes == nil {
 		return
 	}
-	depRes.depParents.remove(parentID)
+	if depRes.depParents.remove(parentID) {
+		c.dependencyEdges--
+	}
 }
 
 type Result[T Typed] struct {
@@ -7033,6 +7062,8 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		ResultCount:     len(c.resultsByID),
 		TermCount:       len(c.egraphTerms),
 		ClassSlotCount:  classSlots,
+		DigestCount:     len(c.egraphDigestToClass),
+		EdgeCount:       int(c.dependencyEdges),
 		OfferOwnerCount: len(c.offerOwners),
 		PayloadBytes:    c.resultPayloadBytes.Load(),
 		FrameBytes:      c.resultFrameBytes.Load(),
@@ -7044,7 +7075,9 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
-		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
+		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
 	return estimate
 }
 
@@ -8418,6 +8451,7 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	}
 	c.removeResultFromEgraphLocked(ctx, res)
 	res.deps = nil
+	c.dependencyEdges -= int64(len(res.depParents))
 	res.depParents = nil
 
 	var (
