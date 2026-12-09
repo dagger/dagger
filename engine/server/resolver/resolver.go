@@ -21,7 +21,6 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/dagger/dagger/auth"
-	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/sources/netconfhttp"
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
 	bkauth "github.com/dagger/dagger/internal/buildkit/session/auth"
@@ -287,25 +286,7 @@ func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *Pull
 	if err != nil {
 		return nil, err
 	}
-	var manifestDesc ocispecs.Descriptor
-	var manifest ocispecs.Manifest
-	if opts.ResolveMode == ResolveModeDefault {
-		metadata, err := r.ensureImageConfigMetadata(ctx, resolvedRef, rootDesc, fetcher, platformMatcher, true)
-		if err != nil {
-			return nil, err
-		}
-		manifestDesc = metadata.manifestDesc
-		manifest = metadata.manifest
-	} else {
-		provider := contentutil.FromFetcher(fetcher)
-		var err error
-		manifestDesc, manifest, err = resolveManifestDescriptor(ctx, provider, rootDesc, platformMatcher, true)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	leaseCtx, release, err := bkcache.WithLease(ctx, r.leaseManager, leases.WithExpiration(imageMetadataLeaseTTL), bkcache.MakeTemporary)
+	leaseCtx, release, err := r.newPullLease(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +295,24 @@ func (r *Resolver) Pull(ctx context.Context, ref string, opts PullOpts) (_ *Pull
 			release(context.WithoutCancel(leaseCtx))
 		}
 	}()
+
+	var manifestDesc ocispecs.Descriptor
+	var manifest ocispecs.Manifest
+	if opts.ResolveMode == ResolveModeDefault {
+		metadata, err := r.ensureImageConfigMetadata(leaseCtx, resolvedRef, rootDesc, fetcher, platformMatcher, true)
+		if err != nil {
+			return nil, err
+		}
+		manifestDesc = metadata.manifestDesc
+		manifest = metadata.manifest
+	} else {
+		provider := contentutil.FromFetcher(fetcher)
+		var err error
+		manifestDesc, manifest, err = resolveManifestDescriptor(leaseCtx, provider, rootDesc, platformMatcher, true)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	metadata := map[digest.Digest]ocispecs.Descriptor{}
 	recordNonLayers := images.HandlerFunc(func(ctx context.Context, desc ocispecs.Descriptor) ([]ocispecs.Descriptor, error) {
@@ -503,26 +502,45 @@ func (r *Resolver) tryLocalCanonicalClosure(
 	if err != nil {
 		return nil, false, nil, err
 	}
-	if ok, err := r.localClosureHasMatchingSource(ctx, refspec, closure); err != nil {
-		return nil, false, nil, err
-	} else if !ok {
-		return nil, false, nil, nil
-	}
 
-	leaseCtx, release, err := bkcache.WithLease(ctx, r.leaseManager, leases.WithExpiration(imageMetadataLeaseTTL), bkcache.MakeTemporary)
+	// The closure's blobs are held by the pull's lease before they're checked
+	// a last time: a blob a prune's collection removed before then is missing
+	// now, and the pull reads the image from the registry; one present now
+	// stays while the lease holds it.
+	leaseCtx, release, err := r.newPullLease(ctx)
 	if err != nil {
 		return nil, false, nil, err
 	}
+	// Every return but the last, an error's included, lets the lease go.
+	kept := false
 	defer func() {
-		if rerr != nil {
+		if !kept {
 			release(context.WithoutCancel(leaseCtx))
 		}
 	}()
 	if err := r.attachLocalizedClosureToLease(leaseCtx, closure); err != nil {
 		return nil, false, nil, err
 	}
+	if ok, err := r.localClosureStillPresent(ctx, refspec, closure); err != nil {
+		return nil, false, nil, err
+	} else if !ok {
+		return nil, false, nil, nil
+	}
 
+	kept = true
 	return closure, true, release, nil
+}
+
+// localClosureStillPresent reports whether every blob of closure is in the
+// content store, from the source refspec names.
+func (r *Resolver) localClosureStillPresent(ctx context.Context, refspec ctdreference.Spec, closure *localizedImageClosure) (bool, error) {
+	if _, err := r.contentStore.Info(ctx, closure.ManifestDesc.Digest); err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return r.localClosureHasMatchingSource(ctx, refspec, closure)
 }
 
 func (r *Resolver) localClosureHasMatchingSource(ctx context.Context, refspec ctdreference.Spec, closure *localizedImageClosure) (bool, error) {
