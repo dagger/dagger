@@ -12,6 +12,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -855,6 +856,113 @@ func (ChecksSuite) TestChecksParallel(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		require.Contains(t, out, "DAGGER_CHECK_PARALLEL")
+	})
+}
+
+// TestChecksStartAcrossTheTree covers the order checks start in: round-robin
+// over their address tree, when fewer than all of them run at once. The 120
+// items of a collection all wait on one shared exec, which ends only once a
+// sibling check of the collection, listed after it, has started. asChecks
+// runs 100 at once, dagql's bound, and dagger check runs 10 at once with
+// --parallel 10. In list order, the collection's items would take every
+// slot, and the shared exec would wait out its 60 seconds and fail; so
+// would dagger check with slots given out in no fixed order, nearly every
+// time at 10. In tree order, the sibling starts in the first round.
+func (ChecksSuite) TestChecksStartAcrossTheTree(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	fixture := func() *core.Container {
+		// A fresh cache volume per run, so no run sees another's marker.
+		volume := "check-order-" + rand.Text()
+		names := make([]string, 120)
+		for i := range names {
+			names[i] = fmt.Sprintf("%q", fmt.Sprintf("case%03d", i))
+		}
+		return artifactViewWorkspace(t, c, fmt.Sprintf(`type View {
+  cases: Cases! { Cases(names: [%s]) }
+  sibling: Void @check {
+    container.from("alpine:3.20")
+      .withMountedCache("/sync", cacheVolume(%[2]q))
+      .withExec(["touch", "/sync/started"])
+      .sync
+    null
+  }
+}
+type Cases @collection {
+  names: [String!]! @keys
+  item(name: String!): Case! @get { Case(name: name) }
+}
+type Case {
+  let name: String!
+  check: Void @check {
+    container.from("alpine:3.20")
+      .withMountedCache("/sync", cacheVolume(%[2]q))
+      .withExec(["sh", "-c", "i=0; until [ -e /sync/started ]; do i=$((i+1)); if [ $i -gt 600 ]; then echo 'the sibling check never started' >&2; exit 1; fi; sleep 0.1; done"])
+      .sync
+    null
+  }
+}`, strings.Join(names, ", "), volume))
+	}
+
+	t.Run("asChecks", func(ctx context.Context, t *testctx.T) {
+		out, err := fixture().
+			With(daggerQuery(`{ currentWorkspace { artifacts { filterTypes(types: ["Check"]) { asChecks { sync { pass error { message } } } } } } }`)).
+			Stdout(ctx)
+		require.NoError(t, err, out)
+		var res struct {
+			CurrentWorkspace struct {
+				Artifacts struct {
+					FilterTypes struct {
+						AsChecks []struct {
+							Sync struct {
+								Pass  bool
+								Error *struct{ Message string }
+							}
+						}
+					}
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &res), out)
+		checks := res.CurrentWorkspace.Artifacts.FilterTypes.AsChecks
+		require.Len(t, checks, 121)
+		for _, check := range checks {
+			require.True(t, check.Sync.Pass, "%+v", check.Sync.Error)
+		}
+	})
+
+	t.Run("dagger check", func(ctx context.Context, t *testctx.T) {
+		out, err := fixture().
+			With(daggerExec("--progress=report", "check", "--generated=false", "--parallel", "10")).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+	})
+
+	t.Run("the start order indexes the items the CLI runs", func(ctx context.Context, t *testctx.T) {
+		// The CLI starts __evaluationItems in __evaluationOrder: the sibling
+		// is second, after the collection's first item.
+		out, err := fixture().
+			With(daggerQuery(`{ currentWorkspace { artifacts { filterTypes(types: ["Check"]) { __evaluationItems { path } __evaluationOrder } } } }`)).
+			Stdout(ctx)
+		require.NoError(t, err, out)
+		var res struct {
+			CurrentWorkspace struct {
+				Artifacts struct {
+					FilterTypes struct {
+						EvaluationItems []struct{ Path []string } `json:"__evaluationItems"`
+						EvaluationOrder []int                     `json:"__evaluationOrder"`
+					}
+				}
+			}
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &res), out)
+		selection := res.CurrentWorkspace.Artifacts.FilterTypes
+		require.Len(t, selection.EvaluationItems, 121)
+		require.Len(t, selection.EvaluationOrder, 121)
+		require.Equal(t, []string{"cases", "check"}, selection.EvaluationItems[selection.EvaluationOrder[0]].Path)
+		require.Equal(t, []string{"sibling"}, selection.EvaluationItems[selection.EvaluationOrder[1]].Path)
+		for _, i := range selection.EvaluationOrder[2:] {
+			require.Equal(t, []string{"cases", "check"}, selection.EvaluationItems[i].Path)
+		}
 	})
 }
 

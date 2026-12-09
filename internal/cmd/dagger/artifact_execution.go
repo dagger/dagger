@@ -20,7 +20,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/semaphore"
 )
 
 type artifactObjectValue struct {
@@ -63,40 +62,42 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 		finishArtifactPreparation(ctx, err)
 		return nil, err
 	}
-	var response struct {
-		Selection struct{ Items []artifactExecutionItem }
-	}
-	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		 items: __evaluationItems { id uri(dimensionKeys: true) typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } }
-		} } }`
-	err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if isMissingCheckGroupField(err) {
-		// Older engines keep their existing reporting behavior.
-		query = strings.Replace(query, "checkGroup: __checkGroup ", "", 1)
-		err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	}
+	items, startOrder, err := queryEvaluationItems(preparationCtx, dag, id)
 	if err != nil {
 		finishArtifactPreparation(ctx, err)
 		return nil, err
 	}
 	finishArtifactPreparation(ctx, nil)
-	groups := newCheckGroups(ctx, response.Selection.Items)
+	groups := newCheckGroups(ctx, items)
 	defer groups.close()
-	results := make([]artifactValueResult, len(response.Selection.Items))
+	results := make([]artifactValueResult, len(items))
 	// Each With method copies the job list. Configure each job from empty
 	// defaults and collect it once, so building the list stays linear.
 	defaults := parallel.New().WithRollupSpans(true)
 	jobs := parallel.New().WithFailFast(failFast)
-	jobs.Jobs = make([]parallel.Job, 0, len(response.Selection.Items))
-	var limit *semaphore.Weighted
+	jobs.Jobs = make([]parallel.Job, 0, len(items))
+	isRemote := func(item artifactExecutionItem) bool {
+		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
+		return isCheck && checksScaleOut && item.LoadError == "" && item.Workspace != nil
+	}
+	// Local items take the limit's slots in the engine's start order. Remote
+	// ones never take a slot, so they have no rank.
+	var gate *startGate
+	var ranks []int
 	if maxConcurrency > 0 {
-		limit = semaphore.NewWeighted(int64(maxConcurrency))
+		order, err := artifactStartOrder(startOrder, len(items))
+		if err != nil {
+			return nil, err
+		}
+		var local int
+		ranks, local = artifactStartRanks(order, func(i int) bool { return !isRemote(items[i]) })
+		gate = newStartGate(maxConcurrency, local)
 	}
 	var syncFields sync.Map
-	for i, item := range response.Selection.Items {
+	for i, item := range items {
 		results[i].Artifact.URI, results[i].Artifact.Path = item.URI, item.Path
 		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
-		remote := isCheck && checksScaleOut && item.LoadError == "" && item.Workspace != nil
+		remote := isRemote(item)
 		var attrs []attribute.KeyValue
 		isGenerator := slices.Contains(item.Directives, "generate")
 		if isGenerator {
@@ -108,10 +109,11 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 				defer func() { group.finish(jobErr) }()
 			}
 			err := ctx.Err()
-			if err == nil && limit != nil && !remote {
-				err = limit.Acquire(ctx, 1)
-				if err == nil {
-					defer limit.Release(1)
+			if gate != nil && !remote {
+				if err != nil {
+					gate.skip(ranks[i])
+				} else if err = gate.acquire(ctx, ranks[i]); err == nil {
+					defer gate.release()
 				}
 			}
 			if err == nil {
@@ -152,6 +154,83 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 		}
 	}
 	return results, nil
+}
+
+// queryEvaluationItems reads the items of a selection to evaluate, and the
+// engine's order to start them in (see Artifacts.__evaluationOrder).
+func queryEvaluationItems(ctx context.Context, dag *dagger.Client, id core.ID) ([]artifactExecutionItem, []int, error) {
+	var response struct {
+		Selection struct {
+			Items []artifactExecutionItem
+			Order []int
+		}
+	}
+	// Older engines lack the hidden fields: without __checkGroup they keep
+	// their existing reporting, and without __evaluationOrder items start in
+	// list order.
+	optional := map[string]string{
+		"Artifact.__checkGroup":       "checkGroup: __checkGroup ",
+		"Artifacts.__evaluationOrder": "order: __evaluationOrder",
+	}
+	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
+		 items: __evaluationItems { id uri(dimensionKeys: true) typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } }
+		 order: __evaluationOrder
+		} } }`
+	var err error
+	for {
+		err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+		stripped := query
+		for _, field := range missingQueryFields(err) {
+			if text := optional[field]; text != "" {
+				stripped = strings.Replace(stripped, text, "", 1)
+			}
+		}
+		if stripped == query {
+			break
+		}
+		query = stripped
+	}
+	return response.Selection.Items, response.Selection.Order, err
+}
+
+// artifactStartOrder checks the engine's start order for n items (see
+// Artifacts.__evaluationOrder): indexes into the items, each named once. An
+// engine without the field gives none, and items start in list order.
+func artifactStartOrder(order []int, n int) ([]int, error) {
+	if order == nil {
+		order = make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+		return order, nil
+	}
+	if len(order) != n {
+		return nil, fmt.Errorf("start order names %d items of %d", len(order), n)
+	}
+	seen := make([]bool, n)
+	for _, i := range order {
+		if i < 0 || i >= n || seen[i] {
+			return nil, fmt.Errorf("start order is not a permutation of %d items", n)
+		}
+		seen[i] = true
+	}
+	return order, nil
+}
+
+// artifactStartRanks gives each item that takes a local slot its rank in
+// order, and every other item -1. It returns the ranks by item, and how many
+// items have one.
+func artifactStartRanks(order []int, local func(int) bool) ([]int, int) {
+	ranks := make([]int, len(order))
+	n := 0
+	for _, i := range order {
+		ranks[i] = -1
+		if local(i) {
+			ranks[i] = n
+			n++
+		}
+	}
+	return ranks, n
 }
 
 func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, result *artifactValueResult, syncFields *sync.Map) error {
