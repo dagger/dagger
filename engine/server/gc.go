@@ -37,14 +37,25 @@ const (
 	localCacheGCGracefulShutdown
 )
 
-func resolveDagqlCacheGCConfig(gcCfg config.GCConfig, bkCfg bkconfig.GCConfig) (enabled bool, maximumBytes, targetBytes int64, _ error) {
+// resolveDagqlCacheGCConfig resolves the ceiling of the dagql cache's memory
+// estimate, and the size a prune brings it down to. An operator's value is
+// used as it is. A field the operator left unset takes the fixed default, so
+// that every configuration that is valid with the fixed defaults stays so.
+// Only when the operator set neither field are the limits shares of memory,
+// the engine's memory (engineMemory), and only when it is known (not 0).
+func resolveDagqlCacheGCConfig(gcCfg config.GCConfig, bkCfg bkconfig.GCConfig, memory int64) (enabled bool, maximumBytes, targetBytes int64, _ error) {
+	defaultMaximum, defaultTarget := dagqlCacheDefaultMaxEstimatedBytes, dagqlCacheDefaultTargetEstimatedBytes
+	if memory > 0 && gcCfg.DagqlCache.MaxEstimatedBytes == 0 && gcCfg.DagqlCache.TargetEstimatedBytes == 0 {
+		defaultMaximum = percentOf(memory, dagqlCacheMaxMemoryPercent)
+		defaultTarget = percentOf(memory, dagqlCacheTargetMemoryPercent)
+	}
 	maximumBytes = gcCfg.DagqlCache.MaxEstimatedBytes
 	if maximumBytes == 0 {
-		maximumBytes = dagqlCacheDefaultMaxEstimatedBytes
+		maximumBytes = defaultMaximum
 	}
 	targetBytes = gcCfg.DagqlCache.TargetEstimatedBytes
 	if targetBytes == 0 {
-		targetBytes = dagqlCacheDefaultTargetEstimatedBytes
+		targetBytes = defaultTarget
 	}
 	if maximumBytes <= 0 {
 		return false, 0, 0, fmt.Errorf(

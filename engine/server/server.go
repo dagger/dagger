@@ -335,7 +335,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	srv.shutdownCtx, srv.shutdownCancel = context.WithCancelCause(context.Background())
 
 	var err error
-	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig); err != nil {
+	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig, configureEngineMemory()); err != nil {
 		return nil, err
 	}
 
@@ -682,8 +682,8 @@ func loadSecretSalt(rootDir string) ([]byte, error) {
 	return secretSalt, nil
 }
 
-func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig) error {
-	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig)
+func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig, memory int64) error {
+	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig, memory)
 	if err != nil {
 		return err
 	}
