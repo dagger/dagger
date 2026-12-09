@@ -38,6 +38,25 @@ func readTestWorkspaceTree(t *testing.T, root string) *WorkspaceTree {
 	return tree
 }
 
+func TestMacWorkspaceVerifiesDownloadedPayload(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("expected data")
+	expected := digest.NewFromBlob(payload)
+	blobs := map[digest.Digest]*rc.TreeOutput{expected: {}}
+	file := filepath.Join(dir, expected.Hash)
+
+	require.NoError(t, os.WriteFile(file, payload, 0600))
+	require.NoError(t, verifyWorkspacePayloads(t.Context(), dir, blobs))
+
+	corrupt := []byte("tampered data")
+	require.Len(t, corrupt, len(payload))
+	require.NoError(t, os.WriteFile(file, corrupt, 0600))
+	require.ErrorContains(t, verifyWorkspacePayloads(t.Context(), dir, blobs), "payload digest mismatch")
+
+	require.NoError(t, os.WriteFile(file, payload[:len(payload)-1], 0600))
+	require.ErrorContains(t, verifyWorkspacePayloads(t.Context(), dir, blobs), "payload digest mismatch")
+}
+
 func TestMacWorkspaceTreeReadsOnlySelectedPayloads(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, workspaceBlobs), 0700))

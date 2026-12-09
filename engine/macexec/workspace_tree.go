@@ -110,6 +110,11 @@ func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context,
 	if err != nil {
 		return err
 	}
+	// Batched CAS reads can accept a reported digest without hashing the body.
+	// Verify new downloads before they become part of an action result.
+	if err := verifyWorkspacePayloads(ctx, dir, blobs); err != nil {
+		return err
+	}
 	span.SetAttributes(
 		attribute.Int("dagger.io/mac.output.entries", len(records)),
 		attribute.Int64("dagger.io/mac.output.bytes", bytes),
@@ -186,6 +191,26 @@ func reuseWorkspacePayloads(ctx context.Context, src *WorkspaceInput, dest strin
 		delete(blobs, dg)
 	}
 	return retained, nil
+}
+
+func verifyWorkspacePayloads(ctx context.Context, dir string, blobs map[digest.Digest]*rc.TreeOutput) error {
+	for expected := range blobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := os.Open(filepath.Join(dir, expected.Hash))
+		if err != nil {
+			return err
+		}
+		actual, err := digest.NewFromReader(workspaceReader{ctx, f})
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		if actual != expected {
+			return fmt.Errorf("Mac workspace payload digest mismatch: got %s, expected %s", actual, expected)
+		}
+	}
+	return ctx.Err()
 }
 
 func writeWorkspaceIndex(root string, records []workspaceRecord) error {
