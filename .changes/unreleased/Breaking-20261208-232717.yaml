@@ -1,0 +1,6 @@
+kind: Breaking
+body: The beta.32 engine changes the Artifacts API, including for clients that request beta.31. Replace `Artifacts.pathDefinitions` with `Artifacts.matrices` to list groups of artifacts. Replace `Artifacts.dimensionItems` with a selection of the item type and call `Artifacts.items` to list its rows. Remove the `dimensionKeys` and `typeAssertion` arguments from `Artifact.uri` and the `all` argument from `Artifact.dimensionKeys`.
+time: 2026-12-08T23:27:17.853928-08:00
+custom:
+    Author: shykes
+    PR: "15363"
