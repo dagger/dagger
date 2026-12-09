@@ -34,12 +34,11 @@ import (
 )
 
 type Action struct {
-	Args, Outputs    []string
+	Args             []string
 	Workdir          string
 	Env              map[string]string
 	ServiceEndpoints map[string]ServiceEndpoint `json:",omitempty"`
 	SkipCache        bool
-	FullWorkspace    bool   `json:",omitempty"`
 	Root             string `json:",omitempty"`
 	TimeoutSeconds   int    `json:",omitempty"`
 }
@@ -86,33 +85,6 @@ func (a Action) Validate() error {
 		}
 	} else if err := LocalPath(a.Workdir, true); err != nil {
 		return err
-	}
-	if a.FullWorkspace && len(a.Outputs) > 0 {
-		return errors.New("full Mac workspace output cannot include individual paths")
-	}
-	if len(a.Outputs) > 0 && path.IsAbs(a.Workdir) {
-		return errors.New("Mac outputs require a working directory inside the workspace")
-	}
-	return ValidateOutputPaths(a.Outputs)
-}
-
-func ValidateOutputPaths(outputs []string) error {
-	seen := map[string]bool{}
-	for _, p := range outputs {
-		if err := LocalPath(p, false); err != nil {
-			return err
-		}
-		if seen[p] {
-			return fmt.Errorf("duplicate output %q", p)
-		}
-		seen[p] = true
-	}
-	for p := range seen {
-		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
-			if seen[parent] {
-				return fmt.Errorf("overlapping outputs %q and %q", parent, p)
-			}
-		}
 	}
 	return nil
 }
@@ -344,10 +316,8 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	// A file archive can pass structural checks and still fail to restore
 	// metadata on the engine filesystem. Check it before retaining the VM.
-	if action.FullWorkspace {
-		if err := verifyCapturedWorkspace(ctx, dest); err != nil {
-			return nil, errors.Join(err, finishLease(ctx, stream, false, false))
-		}
+	if err := verifyCapturedWorkspace(ctx, dest); err != nil {
+		return nil, errors.Join(err, finishLease(ctx, stream, false, false))
 	}
 	if err := stream.Send(&mac.LeaseRequest{CaptureMachine: true}); err != nil {
 		return nil, err
@@ -461,10 +431,6 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if measureSimulator {
 		a.SkipCache = true
 	}
-	outputCount := strconv.Itoa(len(a.Outputs))
-	if a.FullWorkspace {
-		outputCount = "all"
-	}
 	args := []string{"/usr/bin/perl", "workspace.pl"}
 	if a.Root != "" {
 		args = append(args, "--container-root", a.Root)
@@ -472,8 +438,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if holdFailure {
 		args = append(args, "--hold-failure")
 	}
-	args = append(args, a.Workdir, secretFile, string(mode), outputCount)
-	args = append(args, a.Outputs...)
+	args = append(args, a.Workdir, secretFile, string(mode))
 	if asRoot {
 		args = append([]string{"/usr/bin/sudo", "-n", "--preserve-env", "--"}, args...)
 	}
@@ -496,17 +461,14 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 		a.Env = env
 	}
-	var outputs []string
-	if a.FullWorkspace || len(a.Outputs) > 0 {
-		outputs = []string{outputArchive}
-	}
+	outputs := []string{workspaceHeaders}
 	if measureSimulator {
 		outputs = append(outputs, simulatorUsageFile)
 	}
 	if holdFailure {
 		outputs = append(outputs, failureMarker)
 	}
-	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, Timeout: time.Duration(timeout) * time.Second,
+	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, OutputDirs: []string{workspaceBlobs}, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  platform,
 		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "input.paths", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
@@ -607,7 +569,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			return err
 		}
 	}
-	return downloadOutputs(ctx, c, a, ec, dest, out, hostBlobs, params)
+	return downloadOutputs(ctx, c, ec, src, dest, out, hostBlobs, params)
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
@@ -622,53 +584,11 @@ func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.M
 	return err == nil && string(data) == want
 }
 
-func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Context, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
+func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs")
 	defer endMacSpan(span, &rerr)
-	if a.FullWorkspace || len(a.Outputs) > 0 {
-		digest, ok := ec.Metadata.OutputFileDigests[outputArchive]
-		if !ok {
-			return errors.New("worker did not return the Mac output archive")
-		}
-		p := filepath.Join(dest, outputArchive)
-		transferCtx, transfer := startMacSpan(ctx, "Transfer Mac output archive")
-		moved, err := c.ReadBlobToFile(transferCtx, digest, p)
-		if moved != nil {
-			transfer.SetAttributes(attribute.Int64("dagger.io/mac.output.downloaded_bytes", moved.RealMoved))
-		}
-		endMacSpan(transfer, &err)
-		if err != nil {
-			return err
-		}
-		validationCtx, validation := startMacSpan(ctx, "Validate Mac output archive")
-		entries, bytes, err := validateWorkspaceOutputs(validationCtx, p, a.WorkspaceOutputPaths())
-		endMacSpan(validation, &err)
-		if err != nil {
-			return err
-		}
-		span.SetAttributes(
-			attribute.Int("dagger.io/mac.output.entries", entries),
-			attribute.Int64("dagger.io/mac.output.bytes", bytes),
-			attribute.Int64("dagger.io/mac.output.archive.bytes", digest.Size),
-		)
-		if hostBlobs != nil && hostBlobs.retainOutputs {
-			_ = hostBlobs.retainArchive(ctx, p, digest, params)
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
+	if err := downloadWorkspaceTree(ctx, c, ec, src, dest, span, hostBlobs, params); err != nil {
+		return err
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
-}
-
-// WorkspaceOutputPaths returns the output paths relative to the workspace root.
-func (a Action) WorkspaceOutputPaths() []string {
-	if a.FullWorkspace {
-		return []string{"."}
-	}
-	paths := make([]string, len(a.Outputs))
-	for i, name := range a.Outputs {
-		paths[i] = path.Join(a.Workdir, name)
-	}
-	return paths
 }

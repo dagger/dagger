@@ -6,97 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
-	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
 )
-
-func TestMacOutputReplacements(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	write := func(root, path, body string, mode os.FileMode) {
-		name := filepath.Join(root, path)
-		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
-		require.NoError(t, os.WriteFile(name, []byte(body), mode))
-	}
-
-	write(dst, "out/old", "old", 0644)
-	write(dst, "deleted", "old", 0644)
-	write(dst, "dir-to-file/old", "old", 0644)
-	write(dst, "file-to-dir", "old", 0644)
-	write(dst, "kept", "same", 0644)
-	write(dst, "parent/unlisted", "same", 0644)
-	require.NoError(t, os.Chmod(filepath.Join(dst, "parent"), 0700))
-	mtime := time.Unix(978307200, 5678)
-	require.NoError(t, os.Chtimes(filepath.Join(dst, "parent"), mtime, mtime))
-	require.NoError(t, os.Symlink("kept", filepath.Join(dst, "link")))
-	write(src, "out/tool", "new", 0710)
-	require.NoError(t, os.Link(filepath.Join(src, "out/tool"), filepath.Join(src, "hardlink")))
-	require.NoError(t, os.Chmod(filepath.Join(src, "out"), 0750))
-	require.NoError(t, os.Chtimes(filepath.Join(src, "out"), mtime, mtime))
-	require.NoError(t, os.Chtimes(filepath.Join(src, "out/tool"), mtime, mtime))
-	require.NoError(t, xattr.Set(filepath.Join(src, "out/tool"), "user.com.dagger.test", []byte("metadata")))
-	write(src, "dir-to-file", "new", 0644)
-	write(src, "file-to-dir/new", "new", 0644)
-	write(src, "parent/output", "new", 0644)
-	require.NoError(t, os.Symlink("out/tool", filepath.Join(src, "link")))
-
-	require.NoError(t, replaceMacOutputs(t.Context(), src, dst, []string{"out", "deleted", "dir-to-file", "file-to-dir", "parent/output", "link", "hardlink"}))
-	for path, want := range map[string]string{
-		"kept": "same", "out/tool": "new", "dir-to-file": "new", "file-to-dir/new": "new",
-		"parent/unlisted": "same", "parent/output": "new",
-	} {
-		data, err := os.ReadFile(filepath.Join(dst, path))
-		require.NoError(t, err)
-		require.Equal(t, want, string(data))
-	}
-	for _, path := range []string{"out/old", "deleted"} {
-		_, err := os.Lstat(filepath.Join(dst, path))
-		require.ErrorIs(t, err, os.ErrNotExist)
-	}
-	tool, err := os.Stat(filepath.Join(dst, "out/tool"))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0710), tool.Mode().Perm())
-	require.Equal(t, mtime.UnixNano(), tool.ModTime().UnixNano())
-	bundle, err := os.Stat(filepath.Join(dst, "out"))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0750), bundle.Mode().Perm())
-	require.Equal(t, mtime.UnixNano(), bundle.ModTime().UnixNano())
-	hardlink, err := os.Stat(filepath.Join(dst, "hardlink"))
-	require.NoError(t, err)
-	require.True(t, os.SameFile(tool, hardlink))
-	attr, err := xattr.Get(filepath.Join(dst, "out/tool"), "user.com.dagger.test")
-	require.NoError(t, err)
-	require.Equal(t, []byte("metadata"), attr)
-	parent, err := os.Stat(filepath.Join(dst, "parent"))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0700), parent.Mode().Perm())
-	require.Equal(t, mtime.UnixNano(), parent.ModTime().UnixNano())
-	target, err := os.Readlink(filepath.Join(dst, "link"))
-	require.NoError(t, err)
-	require.Equal(t, "out/tool", target)
-}
-
-func TestMacOutputsRejectSymlinkAncestor(t *testing.T) {
-	src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(outside, "file"), []byte("keep"), 0644))
-	require.NoError(t, os.Symlink(outside, filepath.Join(dst, "parent")))
-	err := replaceMacOutputs(t.Context(), src, dst, []string{"parent/file"})
-	require.ErrorContains(t, err, "non-directory workspace ancestor")
-	got, err := os.ReadFile(filepath.Join(outside, "file"))
-	require.NoError(t, err)
-	require.Equal(t, "keep", string(got))
-}
 
 func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	ctx := t.Context()
@@ -210,24 +131,15 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 
 	containerSpec := spec
 	containerSpec.PrivateMachine = true
-	containerSpec.Action.FullWorkspace = true
+	containerSpec.WorkspaceFormat = macActionWorkspaceFormat
 	containerSpec.Action.Root = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef/container"
 	containerOutput := selectAction(first, firstInput, containerSpec)
 	require.NotEqual(t, output, containerOutput)
 	require.Equal(t, containerOutput, selectAction(second, secondInput, containerSpec))
 
-	selectedSpec := containerSpec
-	selectedSpec.Action.FullWorkspace = false
-	selectedSpec.Action.Outputs = []string{"build"}
-	selectedOutput := selectAction(first, firstInput, selectedSpec)
-	require.NotEqual(t, containerOutput, selectedOutput)
-	require.Equal(t, selectedOutput, selectAction(second, secondInput, selectedSpec))
-	noOutputsSpec := selectedSpec
-	noOutputsSpec.Action.Outputs = []string{}
-	noOutputs := selectAction(first, firstInput, noOutputsSpec)
-	require.NotEqual(t, containerOutput, noOutputs)
-	require.NotEqual(t, selectedOutput, noOutputs)
-	require.Equal(t, noOutputs, selectAction(second, secondInput, noOutputsSpec))
+	nextFormat := containerSpec
+	nextFormat.WorkspaceFormat++
+	require.NotEqual(t, containerOutput, selectAction(second, secondInput, nextFormat))
 
 	sharedSpec := containerSpec
 	sharedSpec.AllowSharedMachine = true
@@ -258,7 +170,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.NotEqual(t, queriedOutput, selectAction(sibling, siblingInput, queriedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(first, firstInput, queriedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(second, secondInput, queriedSpec))
-	require.EqualValues(t, 17, runs.Load())
+	require.EqualValues(t, 16, runs.Load())
 
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
@@ -271,12 +183,10 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
 	require.Equal(t, copied, selectAction(third, thirdInput, changed))
 	require.Equal(t, containerOutput, selectAction(third, thirdInput, containerSpec))
-	require.Equal(t, selectedOutput, selectAction(third, thirdInput, selectedSpec))
-	require.Equal(t, noOutputs, selectAction(third, thirdInput, noOutputsSpec))
 	require.Equal(t, sharedOutput, selectAction(third, thirdInput, sharedSpec))
 	require.Equal(t, nestedOutput, selectAction(third, thirdInput, nestedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(third, thirdInput, queriedSpec))
-	require.EqualValues(t, 18, runs.Load())
+	require.EqualValues(t, 17, runs.Load())
 }
 
 func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {

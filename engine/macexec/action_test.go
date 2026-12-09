@@ -51,11 +51,7 @@ func TestAcquireLeasePropagatesCallerSpan(t *testing.T) {
 	require.Equal(t, caller.SpanContext(), spans[0].Parent())
 }
 
-func TestDeclaredOutputs(t *testing.T) {
-	for _, out := range [][]string{{"../escape"}, {"a", "a/b"}, {"x", "x"}, {"."}, {"/tmp/file"}} {
-		require.Error(t, (Action{Args: []string{"true"}, Workdir: ".", Outputs: out}).Validate())
-	}
-	require.NoError(t, (Action{Args: []string{"true"}, Workdir: "[src]", Outputs: []string{"file*"}}).Validate())
+func TestMacActionRejectsNullArgument(t *testing.T) {
 	require.Error(t, (Action{Args: []string{"true", "a\u0000b"}, Workdir: "."}).Validate())
 }
 
@@ -128,7 +124,7 @@ func TestBuildbarn(t *testing.T) {
 		ln -s nonexistent direct-link
 		rm omitted
 		uname -s
-	`}, Workdir: "src", Outputs: []string{"bundle", "hardlink", "direct-link", "omitted"}, Env: map[string]string{"PATH": "/usr/bin:/bin", "TZ": "UTC"}}
+	`}, Workdir: "src", Env: map[string]string{"PATH": "/usr/bin:/bin", "TZ": "UTC"}}
 	packed, err := PrepareWorkspace(ctx, src)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, packed.Close()) })
@@ -143,11 +139,9 @@ func TestBuildbarn(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "Darwin\n", string(stdout))
 		contents := t.TempDir()
-		archive, size, err := openOutputArchive(filepath.Join(dest, outputArchive))
+		tree, err := OpenWorkspaceTree(dest)
 		require.NoError(t, err)
-		_, _, err = readWorkspaceOutputs(ctx, archive, size, contents, a.WorkspaceOutputPaths())
-		require.NoError(t, err)
-		require.NoError(t, archive.Close())
+		require.NoError(t, tree.Extract(ctx, ".", contents))
 		root := filepath.Join(contents, "src", "bundle")
 		link, err := os.Readlink(filepath.Join(root, "link"))
 		require.NoError(t, err)

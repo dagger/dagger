@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -170,24 +171,36 @@ func (cache *macHostBlobs) seed(ctx context.Context, cas *rc.Client, archive str
 	return missing, err
 }
 
-func (cache *macHostBlobs) retainArchive(ctx context.Context, archive string, blob digest.Digest, params *repb.RepMaxCdcParams) error {
-	file, err := os.Open(archive)
-	if err != nil {
-		return err
+// Retain newly downloaded payloads while the worker CAS is still available.
+// The provider cache is optional, so a missed retain does not fail the action.
+func (cache *macHostBlobs) retainWorkspacePayloads(ctx context.Context, dir string, blobs map[digest.Digest]*rc.TreeOutput, params *repb.RepMaxCdcParams) {
+	ctx, cancel := context.WithTimeout(ctx, hostBlobTimeout)
+	defer cancel()
+	var chunks []hostBlobChunk
+	for dg, out := range blobs {
+		if ctx.Err() != nil {
+			return
+		}
+		if dg.Size == 0 {
+			continue
+		}
+		file, err := os.Open(filepath.Join(dir, out.Path))
+		if err != nil {
+			continue
+		}
+		parts, err := hostBlobChunks(ctx, file, dg, params)
+		if closeErr := file.Close(); err == nil && closeErr == nil {
+			chunks = append(chunks, parts...)
+		}
 	}
-	defer file.Close()
-	chunks, err := hostBlobChunks(ctx, file, blob, params)
-	if err != nil {
-		return err
-	}
-	return cache.retain(ctx, "output", chunks)
+	_ = cache.retain(ctx, "output", chunks)
 }
 
 func (cache *macHostBlobs) retain(ctx context.Context, kind string, chunks []hostBlobChunk) (rerr error) {
 	if len(chunks) == 0 {
 		return nil
 	}
-	ctx, span := startMacSpan(ctx, "Retain Mac "+kind+" archive")
+	ctx, span := startMacSpan(ctx, "Retain Mac "+kind+" blobs")
 	defer endMacSpan(span, &rerr)
 	ctx, cancel := context.WithTimeout(ctx, hostBlobTimeout)
 	defer cancel()

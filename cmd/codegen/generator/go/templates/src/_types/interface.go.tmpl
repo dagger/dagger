@@ -109,7 +109,7 @@ type {{ $field | FieldOptionsStructName }} struct {
 	{{- range $arg := $field.Args }}
 	{{- if IsArgOptional $arg }}
 	// `{{ $arg.Name }}` optional argument
-	if {{ OptionalArgIsSet $arg }} {
+	if !querybuilder.IsZeroValue(opts[i].{{ $arg.Name | FormatName }}) {
 		q = q.Arg("{{ $arg.Name }}", opts[i].{{ $arg.Name | FormatName }})
 	}
 	{{- end }}

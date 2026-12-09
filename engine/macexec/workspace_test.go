@@ -5,16 +5,47 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
+	"github.com/pkg/xattr"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMacWorkspacePayloadOffsets(t *testing.T) {
+	root := t.TempDir()
+	files := map[string][]byte{
+		"empty":                    {},
+		"small":                    []byte("hello"),
+		strings.Repeat("long", 40): bytes.Repeat([]byte("x"), 513),
+	}
+	for name, data := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), data, 0644))
+	}
+	input, err := PrepareWorkspace(t.Context(), root)
+	require.NoError(t, err)
+	defer input.Close()
+	archive, err := os.Open(filepath.Join(input.dir, "input.tar"))
+	require.NoError(t, err)
+	defer archive.Close()
+	for _, data := range files {
+		key := digest.NewFromBlob(data)
+		offset, ok := input.payloads[key]
+		require.True(t, ok)
+		got, err := io.ReadAll(io.NewSectionReader(archive, offset, key.Size))
+		require.NoError(t, err)
+		require.Equal(t, data, got)
+	}
+}
 
 func TestMacWorkspaceDigestIncludesMetadata(t *testing.T) {
 	src := t.TempDir()
@@ -60,7 +91,7 @@ func TestMacWorkspaceDigestAcrossIndependentMounts(t *testing.T) {
 	require.Equal(t, digest(time.Unix(20, 0)), digest(time.Unix(30, 0)))
 }
 
-func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
+func TestMacWorkspaceHeadersRejectInvalidPaths(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		entries []tar.Header
@@ -92,21 +123,23 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 		{
 			name: "out of scope",
 			entries: []tar.Header{
-				{Name: "outside", Typeflag: tar.TypeReg},
+				{Name: "../outside", Typeflag: tar.TypeReg},
 			},
-			want: "undeclared Mac output",
+			want: "workspace-relative path",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			tw := tar.NewWriter(&buf)
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir}))
 			for _, h := range tc.entries {
 				require.NoError(t, tw.WriteHeader(&h))
 			}
 			require.NoError(t, tw.Close())
-			entries, outputBytes, err := readWorkspaceOutputs(t.Context(), &buf, int64(buf.Len()), t.TempDir(), []string{"out"})
+			empty := &rc.TreeOutput{Digest: digest.Empty}
+			records, _, outputBytes, err := indexWorkspaceHeaders(t.Context(), &buf, map[string]*rc.TreeOutput{workspaceBlobs + "/0": empty})
 			require.ErrorContains(t, err, tc.want)
-			require.Zero(t, entries)
+			require.Empty(t, records)
 			require.Zero(t, outputBytes)
 		})
 	}
@@ -114,24 +147,18 @@ func TestMacOutputArchiveRejectsOutOfScopeWrites(t *testing.T) {
 
 func TestCapturedWorkspaceMustRestoreBeforeSavingMachine(t *testing.T) {
 	output := t.TempDir()
-	archive := filepath.Join(output, outputArchive)
-	file, err := os.Create(archive)
-	require.NoError(t, err)
-	w := tar.NewWriter(file)
-	require.NoError(t, w.WriteHeader(&tar.Header{
-		Name: "tool", Typeflag: tar.TypeReg, Mode: 0755, Format: tar.FormatPAX,
-		PAXRecords: map[string]string{workspaceAttributePrefix + "example": "!"},
+	require.NoError(t, writeWorkspaceIndex(output, []workspaceRecord{
+		{Header: tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0755}},
+		{Header: tar.Header{
+			Name: "tool", Typeflag: tar.TypeReg, Mode: 0755,
+			PAXRecords: map[string]string{workspaceAttributePrefix + "example": "!"},
+		}},
 	}))
-	require.NoError(t, w.Close())
-	require.NoError(t, file.Close())
-
-	_, _, err = validateWorkspaceOutputs(t.Context(), archive, []string{"."})
-	require.NoError(t, err)
 	require.ErrorContains(t, verifyCapturedWorkspace(t.Context(), output), "decode Mac extended attribute")
 	files, err := os.ReadDir(output)
 	require.NoError(t, err)
 	require.Len(t, files, 1)
-	require.Equal(t, outputArchive, files[0].Name())
+	require.Equal(t, workspaceIndex, files[0].Name())
 }
 
 func TestFullMacWorkspaceCapture(t *testing.T) {
@@ -163,10 +190,14 @@ sub sample_processes {
 `)...)
 	require.NoError(t, os.WriteFile(filepath.Join(packed.dir, "simulator.pl"), samples, 0600))
 	marker := filepath.Join(t.TempDir(), "background-process-ran")
-	cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", string(actionPrivate), "all",
+	cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", string(actionPrivate),
 		"/bin/sh", "-ec", `
 			(/bin/sleep 1; /usr/bin/touch "$1") </dev/null >/dev/null 2>&1 &
-			rm removed; printf changed > retained; touch new .hidden ../machine-file
+			rm removed
+			printf changed > retained
+			chmod 751 retained
+			/usr/bin/xattr -w org.dagger.test captured retained
+			touch new .hidden ../machine-file
 		`, "private-test", marker)
 	cmd.Dir = packed.dir
 	log, err := cmd.CombinedOutput()
@@ -187,7 +218,8 @@ sub sample_processes {
 	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
 
 	dst := t.TempDir()
-	require.NoError(t, ExtractFullWorkspace(t.Context(), packed.dir, dst))
+	tree := readTestWorkspaceTree(t, packed.dir)
+	require.NoError(t, tree.Extract(t.Context(), ".", dst))
 	files, err := os.ReadDir(dst)
 	require.NoError(t, err)
 	require.Len(t, files, 3)
@@ -197,61 +229,24 @@ sub sample_processes {
 	contents, err := os.ReadFile(filepath.Join(dst, "retained"))
 	require.NoError(t, err)
 	require.Equal(t, "changed", string(contents))
+	info, err := os.Stat(filepath.Join(dst, "retained"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0751), info.Mode().Perm())
+	value, err := xattr.Get(filepath.Join(dst, "retained"), "org.dagger.test")
+	require.NoError(t, err)
+	require.Equal(t, "captured", string(value))
 
-	cmd = exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, filepath.Dir(root), "", "shared", "0",
+	next, err := PrepareWorkspace(t.Context(), src)
+	require.NoError(t, err)
+	defer next.Close()
+	cmd = exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", "--container-root", root, filepath.Dir(root), "", "shared",
 		"/bin/sh", "-ec", "test -f machine-file; test -f container/retained")
-	cmd.Dir = packed.dir
+	cmd.Dir = next.dir
 	log, err = cmd.CombinedOutput()
 	require.NoError(t, err, "%s", log)
 	_, err = os.Lstat(root)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
-}
-
-func TestSelectedMacWorkspaceCapture(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("requires the macOS tar implementation")
-	}
-	src := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(src, "src"), 0755))
-	require.NoError(t, os.WriteFile(filepath.Join(src, "src", "obsolete"), []byte("old"), 0600))
-	packed, err := PrepareWorkspace(t.Context(), src)
-	require.NoError(t, err)
-	defer packed.Close()
-	key := make([]byte, 16)
-	_, err = rand.Read(key)
-	require.NoError(t, err)
-	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
-
-	run := func(outputs, shell string, paths ...string) {
-		t.Helper()
-		args := []string{"workspace.pl", "--container-root", root, "src", "", string(actionBatch), outputs}
-		args = append(args, paths...)
-		args = append(args, "/bin/sh", "-ec", shell)
-		cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", args...)
-		cmd.Dir = packed.dir
-		log, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", log)
-	}
-	run("3", "test ! -e build; mkdir build; echo new > build/tool; rm obsolete; touch ignored", "obsolete", "build/tool", "missing")
-	require.NoError(t, WithWorkspaceOutputs(t.Context(), packed.dir, []string{"src/obsolete", "src/build/tool", "src/missing"}, func(root string) error {
-		tool, err := os.ReadFile(filepath.Join(root, "src", "build", "tool"))
-		require.NoError(t, err)
-		require.Equal(t, "new\n", string(tool))
-		require.NoFileExists(t, filepath.Join(root, "src", "obsolete"))
-		require.NoFileExists(t, filepath.Join(root, "src", "missing"))
-		require.NoFileExists(t, filepath.Join(root, "src", "ignored"))
-		return nil
-	}))
-	run("1", "cd ..; rm -rf src", "obsolete")
-	require.NoError(t, WithWorkspaceOutputs(t.Context(), packed.dir, []string{"src/obsolete"}, func(root string) error {
-		require.NoDirExists(t, filepath.Join(root, "src"))
-		return nil
-	}))
-	require.NoError(t, os.Remove(filepath.Join(packed.dir, outputArchive)))
-	run("0", "touch ignored")
-	require.NoFileExists(t, filepath.Join(packed.dir, outputArchive))
 }
 
 func TestFailedMacWorkspaceIsAvailableToDebugger(t *testing.T) {
@@ -268,7 +263,7 @@ func TestFailedMacWorkspaceIsAvailableToDebugger(t *testing.T) {
 	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
 	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
 
-	cmd := exec.CommandContext(ctx, "/usr/bin/perl", "workspace.pl", "--container-root", root, "--hold-failure", ".", "", string(actionPrivate), "all",
+	cmd := exec.CommandContext(ctx, "/usr/bin/perl", "workspace.pl", "--container-root", root, "--hold-failure", ".", "", string(actionPrivate),
 		"/bin/sh", "-ec", `
 			printf 'started\n' >> attempts
 			printf 'inspect this' > failed-output
@@ -288,7 +283,7 @@ func TestFailedMacWorkspaceIsAvailableToDebugger(t *testing.T) {
 	marker, err := os.ReadFile(filepath.Join(packed.dir, failureMarker))
 	require.NoError(t, err)
 	require.Equal(t, "7\n", string(marker))
-	require.NoFileExists(t, filepath.Join(packed.dir, outputArchive))
+	require.NoFileExists(t, filepath.Join(packed.dir, workspaceHeaders))
 }
 
 func TestMacWorkspaceGuestPathPreflight(t *testing.T) {

@@ -322,16 +322,16 @@ func (lazy *MacWorkspaceLazy) AttachDependencies(_ context.Context, attach func(
 const persistedDirectoryLazyKindMacWorkspace = "mac.workspace"
 
 type persistedMacWorkspaceLazy struct {
-	Services         []persistedServiceBinding `json:",omitempty"`
-	Parent           uint64
-	Output           uint64
-	Machine          uint64
-	Spec             MacWorkspaceSpec
-	Secrets          []uint64
-	Paths            []string
-	SystemState      uint64 `json:",omitempty"`
-	PreviousAction   uint64 `json:",omitempty"`
-	ReplaceWorkspace bool   `json:",omitempty"`
+	Services       []persistedServiceBinding `json:",omitempty"`
+	Parent         uint64
+	Output         uint64
+	Machine        uint64
+	Spec           MacWorkspaceSpec
+	Secrets        []uint64
+	SystemState    uint64 `json:",omitempty"`
+	PreviousAction uint64 `json:",omitempty"`
+	ProjectionPath string `json:",omitempty"`
+	ProjectFile    bool   `json:",omitempty"`
 }
 
 var persistedMacWorkspaceVisitor = persistedLazyStructVisitor(func(p *persistedMacWorkspaceLazy, w *persistedRefWalker) error {
@@ -357,7 +357,7 @@ var persistedMacWorkspaceVisitor = persistedLazyStructVisitor(func(p *persistedM
 })
 
 func (lazy *MacWorkspaceLazy) EncodePersisted(_ context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
-	p := persistedMacWorkspaceLazy{Spec: lazy.Spec, Paths: lazy.Paths, ReplaceWorkspace: lazy.ReplaceWorkspace}
+	p := persistedMacWorkspaceLazy{Spec: lazy.Spec, ProjectionPath: lazy.ProjectionPath, ProjectFile: lazy.ProjectFile}
 	var err error
 	p.Services, err = encodePersistedServiceBindings(enc, "Mac workspace", lazy.Services)
 	if err != nil {
@@ -406,7 +406,7 @@ func decodeMacWorkspaceLazy(ctx context.Context, dec *dagql.PersistDecodeContext
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
-	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Spec: p.Spec, Paths: p.Paths, ReplaceWorkspace: p.ReplaceWorkspace}
+	lazy := &MacWorkspaceLazy{LazyState: NewLazyState(), Spec: p.Spec, ProjectionPath: p.ProjectionPath, ProjectFile: p.ProjectFile}
 	var err error
 	lazy.Services, err = decodePersistedServiceBindings(ctx, dec, "Mac workspace", p.Services)
 	if err != nil {

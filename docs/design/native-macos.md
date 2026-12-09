@@ -89,7 +89,6 @@ type MacContainer implements Node {
     noCache: Boolean = false
     timeoutSeconds: Int = 0
     disableDaggerInDagger: Boolean = false
-    outputs: [String!]
   ): MacContainer! @reevaluate(when: ["noCache"])
 
   withSystemExec(
@@ -304,16 +303,16 @@ The Engine must perform these functions:
 
 - Configure or connect to compatible schedulers, workers and content-addressable storage (CAS).
 - Select a worker with the requested VM state and reserve a runner slot for each command.
-- Translate container commands into REAPI actions with a verified input and the selected capture policy.
+- Send the command and its verified input files to the worker.
 - Transfer outputs with the file metadata that native tools require.
 - Handle cancellation, timeouts, failure and retries.
 - Associate remote execution results and resource measurements with the original DagQL trace.
 
 A managed shared VM starts one Buildbarn storage service, scheduler and worker. They run until the VM stops. The worker can run up to four independent commands at once. Each command gets a fresh runner process, macOS user and build directory. Dagger assigns the command to a free runner slot. Before dispatch, the provider checks that the command still holds that slot. Dedicated VMs and providers without shared-worker support use a private Buildbarn stack for each command.
 
-Buildbarn receives commands and file inputs. Dagger tracks the MacContainer and its dependencies. By default, the engine saves the full workspace after a command. To keep only selected changes, pass paths relative to the working directory, for example `outputs: ["pkg.a"]`. The result contains the original workspace with those paths updated or removed. Pass `outputs: []` to keep the original workspace and read command output with `stdout()`. The engine collects the requested files before releasing the runner slot. Later file reads use the saved result.
+After a command, the engine saves a list of workspace entries and their metadata. Each file is identified by a hash of its contents. The engine reuses matching input bytes and copies new file contents from the VM before releasing it. This makes the result available after VM shutdown.
 
-The [two-package Go build](../../examples/native-mac#compile-two-go-packages-in-parallel) used one warm VM. Full capture returned 32.4 MB in 12.7 s. Selected outputs returned 1.1 MB in 9.4 s. After a one-package edit, both builds ran only the changed compiler action and the link. Full capture returned 24.2 MB in 9.5 s, and selected outputs returned 1.1 MB in 7.2 s. Each pair produced identical executables. These are bytes transferred from the VM and elapsed times for one run per case, with full capture first. [Build trace](https://dagger.cloud/dagger/traces/3785526079b2785d08b1ffd00d8b6686)
+A caller can read `mac.withExec(args).file("pkg.a")` without unpacking the other files. A later directory read uses the same saved command result. A command that needs the whole workspace can read it all. The choice of what to read does not change the cache key of the command. A later command that changes the workspace, or a Dagger directory operation such as adding a file, can require the complete workspace.
 
 In a managed VM, the median of six warm commands was 1.90 s with the shared worker and 2.36 s with a fresh stack. The first command took 42.5 s and 32.3 s respectively, with one cold run per configuration. With the host cache off, two different commands used the same 4 MiB input. The engine uploaded 4,197,428 bytes for the first command and 1,623 bytes for the second. Both exported files matched the input digest. [Shared worker trace](https://dagger.cloud/dagger/traces/224b1b68830f7cf10401fa6285dedfee) · [Fresh stack trace](https://dagger.cloud/dagger/traces/2c880503205deb88289342d522de5f57)
 

@@ -31,7 +31,7 @@ type NativeMac {
       .withFile("first.a", archives.first)
       .withFile("second.a", archives.second)
       .withFile("link-go.sh", Dagger.currentModule.source.file("link-go.sh"))
-      .withExec(["/bin/sh", "link-go.sh"], outputs: ["app"])
+      .withExec(["/bin/sh", "link-go.sh"])
       .file("app")
   }
 
@@ -58,7 +58,7 @@ type NativeMac {
     goBase
       .withFile("go.tar.gz", goArchive)
       .withFile("prepare-go-runtime.sh", Dagger.currentModule.source.file("prepare-go-runtime.sh"))
-      .withExec(["/bin/sh", "prepare-go-runtime.sh"], outputs: ["runtime"])
+      .withExec(["/bin/sh", "prepare-go-runtime.sh"])
       .directory("runtime")
   }
 
@@ -73,7 +73,6 @@ type NativeMac {
           "exec ./compile -trimpath \"$PWD=>$1\" -p \"$1\" -pack -o \"$2.a\" \"$2.go\"",
           "compile", "example.com/native-mac-demo/" + name, name,
         ],
-        outputs: [archive],
       )
       .file(archive)
   }
