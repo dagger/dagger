@@ -148,7 +148,9 @@ func metadataDirectResultBytes(estimate CacheMetadataEstimate) int64 {
 		return 0
 	}
 	sharedGraphBytes := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
-		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
+		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
 	return cacheMetadataResultEstimatedBytes +
 		(sharedGraphBytes+int64(estimate.ResultCount)-1)/int64(estimate.ResultCount)
 }
@@ -399,18 +401,28 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"triggered", report.Triggered,
 		"maximumEstimatedBytes", report.MaximumEstimatedBytes,
 		"targetEstimatedBytes", report.TargetEstimatedBytes,
+		// Every term of the estimate, before the prune and after it, so that the
+		// estimate under any weights can be worked out from the records.
 		"beforeEstimatedBytes", report.Before.EstimatedBytes,
 		"beforeResults", report.Before.ResultCount,
 		"beforeTerms", report.Before.TermCount,
 		"beforeClassSlots", report.Before.ClassSlotCount,
+		"beforeDigests", report.Before.DigestCount,
+		"beforeEdges", report.Before.EdgeCount,
+		"beforeOfferOwnerBytes", report.Before.OfferOwnerBytes,
 		"beforePayloadBytes", report.Before.PayloadBytes,
 		"beforeFrameBytes", report.Before.FrameBytes,
 		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
-		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
 		"afterPruneTerms", report.AfterPrune.TermCount,
 		"afterPruneClassSlots", report.AfterPrune.ClassSlotCount,
+		"afterPruneDigests", report.AfterPrune.DigestCount,
+		"afterPruneEdges", report.AfterPrune.EdgeCount,
+		"afterPruneOfferOwnerBytes", report.AfterPrune.OfferOwnerBytes,
+		"afterPrunePayloadBytes", report.AfterPrune.PayloadBytes,
+		"afterPruneFrameBytes", report.AfterPrune.FrameBytes,
+		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"candidateCount", report.CandidateCount,
 		"removableBytes", report.RemovableBytes,
 		"plannedRootCount", report.PlannedRootCount,

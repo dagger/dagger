@@ -108,6 +108,43 @@ func TestCachePruneMetadataEstimateLogsOnlyAfterTrigger(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, report.Triggered)
 	assert.Equal(t, 1, strings.Count(logs.String(), "dagql metadata prune finished"))
+	// The record carries every term of the estimate, before the prune and after
+	// it, so that the estimate under any weights can be worked out from it.
+	for _, when := range []string{"before", "afterPrune"} {
+		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "ExternalBytes", "EstimatedBytes"} {
+			assert.Assert(t, strings.Contains(logs.String(), " "+when+term+"="), "the prune record has no %s%s", when, term)
+		}
+	}
+}
+
+// The digest count is the number of digests in the cache's digest index, and it
+// is in the estimate with a weight, which is 0 until the weights are fitted with
+// it: the estimate is what the other terms make it.
+func TestCacheMetadataEstimateCountsTheDigestsOfTheDigestIndex(t *testing.T) {
+	t.Parallel()
+
+	ctx := cacheTestContext(t.Context())
+	c, err := NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, 0, c.MetadataEstimate().DigestCount)
+	for i := range 5 {
+		call := cacheTestIntCall(fmt.Sprintf("digest-count-%d", i))
+		_, err := c.GetOrInitCall(ctx, cacheTestSessionID(t, ctx), noopTypeResolver{}, &CallRequest{ResultCall: call}, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(NewInt(int64(i)), call)
+		})
+		assert.NilError(t, err)
+	}
+	estimate := c.MetadataEstimate()
+	c.egraphMu.RLock()
+	indexed := len(c.egraphDigestToClass)
+	c.egraphMu.RUnlock()
+	assert.Assert(t, indexed >= 5)
+	assert.Equal(t, indexed, estimate.DigestCount)
+	assert.Equal(t, cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount)+
+		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount)+
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)+
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount)+
+		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
 }
 
 func TestCacheMetadataPruneCandidateOrder(t *testing.T) {
