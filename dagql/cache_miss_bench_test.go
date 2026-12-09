@@ -23,6 +23,7 @@ func BenchmarkCacheMiss(b *testing.B) {
 		benchmarkMetadataMinimal,
 		benchmarkMetadataRich,
 		benchmarkMetadataShared,
+		benchmarkMetadataMixed,
 	} {
 		b.Run(string(fixture), func(b *testing.B) {
 			ctx := benchmarkMetadataContext(b, io.Discard)
@@ -32,7 +33,7 @@ func BenchmarkCacheMiss(b *testing.B) {
 			}
 			const sessionID = "cache-miss-benchmark"
 			var sharedDependency AnyResult
-			if fixture == benchmarkMetadataShared {
+			if fixture == benchmarkMetadataShared || fixture == benchmarkMetadataMixed {
 				call := cacheTestIntCall(string(fixture) + "-receiver")
 				sharedDependency, err = c.GetOrInitCall(ctx, sessionID, noopTypeResolver{}, &CallRequest{
 					ResultCall: call,

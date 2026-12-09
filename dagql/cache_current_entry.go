@@ -165,7 +165,7 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.expiresAtUnix = 0
 	cur.recordType = fresh.recordType
 	cur.description = fresh.description
-	cur.storeResultCall(fresh.loadResultCall())
+	c.storeResultCallLocked(cur, fresh.loadResultCall())
 
 	cur.payloadMu.Lock()
 	// A capture reads these with the value (loadPayloadState), outside

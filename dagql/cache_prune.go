@@ -32,7 +32,10 @@ type pruneSnapshotResult struct {
 	deps              []sharedResultID
 	offers            []offerOwnerID
 	directResultBytes int64
-	usageIdentities   []string
+	// ownsSnapshots is that the entry has snapshot owner links, which the
+	// engine's memory for snapshots is shared among (prorateExternalBytes).
+	ownsSnapshots   bool
+	usageIdentities []string
 	// entry is the entry's usage, without its call label, which only the
 	// entries a pass removes take (prunePlanLabels). frame is its call frame
 	// as the snapshot read it, which the label and the log of a removed
@@ -217,12 +220,13 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		return report, err
 	}
 
+	external := c.readExternalBytes()
 	step := c.lockGraphAs(ctx, "dagql.prune.metadataEstimate")
 	// Classes that ended since the last collection, joined into another or
 	// made and never used, hold no entry: they are freed before the
 	// estimate counts them, as the next collection would free them.
 	c.freeEndedEqClassesLocked()
-	report.Before = c.metadataPruneEstimateLocked()
+	report.Before = c.metadataPruneEstimateLocked(external)
 	report.AfterPrune = report.Before
 	if report.Before.EstimatedBytes <= maximumBytes {
 		c.unlockGraphAs(step)
@@ -247,6 +251,7 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	if err != nil {
 		return report, err
 	}
+	snapshot.prorateExternalBytes(report.Before.ExternalBytes)
 	activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
 	if err != nil {
 		return report, err
@@ -311,9 +316,7 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		}
 	}
 
-	step = c.lockGraphAs(ctx, "dagql.prune.metadataMeasure")
-	report.AfterPrune = c.metadataPruneEstimateLocked()
-	c.unlockGraphAs(step)
+	report.AfterPrune = c.measurePrunedEstimate(ctx)
 
 	if report.RemovedPersistedRootCount > 0 && c.snapshotGC != nil {
 		report.SnapshotGCAttempted = true
@@ -321,19 +324,74 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			return report, fmt.Errorf("snapshot gc after metadata prune: %w", err)
 		}
 		report.SnapshotGCSucceeded = true
+		// Collecting the snapshots frees what the engine holds for them, so
+		// the report counts that too.
+		report.AfterPrune = c.measurePrunedEstimate(ctx)
 	}
 
 	return report, nil
 }
 
+// measurePrunedEstimate is the memory stage's measure as a pass finds it now.
+func (c *Cache) measurePrunedEstimate(ctx context.Context) CacheMetadataEstimate {
+	external := c.readExternalBytes()
+	step := c.lockGraphAs(ctx, "dagql.prune.metadataMeasure")
+	defer c.unlockGraphAs(step)
+	return c.metadataPruneEstimateLocked(external)
+}
+
+// prorateExternalBytes shares the bytes the engine holds for the cache's
+// snapshots among the results that own snapshots, each of which frees its share
+// when a pass removes it. A cache none of whose results owns a snapshot shares
+// them among all its results. A result whose snapshot another result or a
+// session keeps frees less than its share, which the pass's last measure
+// shows.
+func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
+	if external <= 0 || len(snapshot.results) == 0 {
+		return
+	}
+	holders := 0
+	for _, res := range snapshot.results {
+		if res.ownsSnapshots {
+			holders++
+		}
+	}
+	sharers := holders
+	if sharers == 0 {
+		sharers = len(snapshot.results)
+	}
+	// The shares add up to the bytes: the sharers with the lowest IDs take one
+	// more byte each until the remainder is spent, so the same snapshot gives
+	// every pass the same shares.
+	ids := make([]sharedResultID, 0, sharers)
+	for id, res := range snapshot.results {
+		if holders == 0 || res.ownsSnapshots {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	share, remainder := external/int64(sharers), external%int64(sharers)
+	for _, id := range ids {
+		res := snapshot.results[id]
+		credit := share
+		if remainder > 0 {
+			credit++
+			remainder--
+		}
+		res.directResultBytes += credit
+		res.entry.SizeBytes += credit
+		snapshot.results[id] = res
+	}
+}
+
 // metadataPruneEstimateLocked is what the memory stage measures: an engine's
 // structural estimate, or a blob-backed cache's pool (poolEstimateLocked).
 // Requires egraphMu.
-func (c *Cache) metadataPruneEstimateLocked() CacheMetadataEstimate {
+func (c *Cache) metadataPruneEstimateLocked(external int64) CacheMetadataEstimate {
 	if c.blobBacked {
 		return c.poolEstimateLocked()
 	}
-	return c.cacheMetadataEstimateLocked()
+	return c.cacheMetadataEstimateLocked(external)
 }
 
 func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err error) {
@@ -345,7 +403,11 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"beforeResults", report.Before.ResultCount,
 		"beforeTerms", report.Before.TermCount,
 		"beforeClassSlots", report.Before.ClassSlotCount,
+		"beforePayloadBytes", report.Before.PayloadBytes,
+		"beforeFrameBytes", report.Before.FrameBytes,
+		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
+		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
 		"afterPruneTerms", report.AfterPrune.TermCount,
 		"afterPruneClassSlots", report.AfterPrune.ClassSlotCount,
@@ -727,6 +789,7 @@ func (c *Cache) snapshotPruneStateLocked(
 			persistedEdgeUnpruneable: edge.unpruneable,
 			imageHeld:                image != nil,
 			expiresAtUnix:            edge.expiresAtUnix,
+			ownsSnapshots:            len(state.snapshotOwnerLinks) > 0,
 		}
 		if mode == pruneSnapshotMetadata {
 			direct := c.pruneDirectBytesLocked(res, directResultBytes)
@@ -803,13 +866,13 @@ func (c *Cache) pruneIncomingLocked(res *sharedResult, state sharedResultPayload
 }
 
 // pruneDirectBytesLocked is what the memory stage frees with res: an
-// engine's uniform share and its payload, or a blob-backed cache's value's
-// own bytes. Requires egraphMu.
+// engine's uniform share, its payload and the frame it pays for, or a
+// blob-backed cache's value's own bytes. Requires egraphMu.
 func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform int64) int64 {
 	if c.blobBacked {
 		return res.storedValueBytes()
 	}
-	return uniform + res.payloadBytes.Load()
+	return uniform + res.payloadBytes.Load() + res.paidFrameBytes()
 }
 
 // measuredSizes returns the disk stage's sizes of res's usage identities: its

@@ -86,13 +86,24 @@ type ResultCallModule struct {
 // still fully independent of the original (distinct nodes); only sharing *within*
 // one clone is preserved, which is safe because frames are frozen provenance
 // (never mutated in place below the top-level spine).
-type resultCallCloneMemo = map[*ResultCall]*ResultCall
-
-func (mod *ResultCallModule) clone() *ResultCallModule {
-	return mod.cloneWith(resultCallCloneMemo{})
+//
+// The memo also counts the bytes the clone allocates (bytes), node by node as
+// each is made, so the clone's size is known when the clone is done and nothing
+// walks it again (result_call_bytes.go).
+type resultCallCloneMemo struct {
+	frames map[*ResultCall]*ResultCall
+	bytes  int64
 }
 
-func (mod *ResultCallModule) cloneWith(memo resultCallCloneMemo) *ResultCallModule {
+func newResultCallCloneMemo() *resultCallCloneMemo {
+	return &resultCallCloneMemo{frames: map[*ResultCall]*ResultCall{}}
+}
+
+func (mod *ResultCallModule) clone() *ResultCallModule {
+	return mod.cloneWith(newResultCallCloneMemo())
+}
+
+func (mod *ResultCallModule) cloneWith(memo *resultCallCloneMemo) *ResultCallModule {
 	if mod == nil {
 		return nil
 	}
@@ -110,15 +121,17 @@ type ResultCallArg struct {
 	Value       *ResultCallLiteral `json:"value,omitempty"`
 }
 
-func (arg *ResultCallArg) cloneWith(memo resultCallCloneMemo) *ResultCallArg {
+func (arg *ResultCallArg) cloneWith(memo *resultCallCloneMemo) *ResultCallArg {
 	if arg == nil {
 		return nil
 	}
-	return &ResultCallArg{
+	cp := &ResultCallArg{
 		Name:        arg.Name,
 		IsSensitive: arg.IsSensitive,
 		Value:       arg.Value.cloneWith(memo),
 	}
+	memo.bytes += cp.nodeBytes()
+	return cp
 }
 
 type ResultCallLiteralKind string
@@ -155,7 +168,7 @@ type ResultCallLiteral struct {
 	ObjectFields []*ResultCallArg     `json:"objectFields,omitempty"`
 }
 
-func (lit *ResultCallLiteral) cloneWith(memo resultCallCloneMemo) *ResultCallLiteral {
+func (lit *ResultCallLiteral) cloneWith(memo *resultCallCloneMemo) *ResultCallLiteral {
 	if lit == nil {
 		return nil
 	}
@@ -183,6 +196,7 @@ func (lit *ResultCallLiteral) cloneWith(memo resultCallCloneMemo) *ResultCallLit
 			cp.ObjectFields = append(cp.ObjectFields, field.cloneWith(memo))
 		}
 	}
+	memo.bytes += cp.nodeBytes()
 	return cp
 }
 
@@ -272,6 +286,27 @@ type ResultCall struct {
 	// set once a frame with no content digest has it: what a clone carries
 	// as ContentPreferred.
 	contentPreferredComputed atomic.Pointer[ResultCallContentPreferred]
+
+	// ownBytes is the memory the frame takes that no other frame shares, its
+	// spine, which the cache counts while a result holds the frame
+	// (result_call_bytes.go). A clone sets it as it makes the frame, a fork when
+	// it is made, and sealBytes sets it for a frame decoded or changed after its
+	// clone. For a frame made some other way it is 0 until the frame is first
+	// held, when it is measured. It is set before the frame is published and
+	// changes only by a seal that runs before then.
+	ownBytes atomic.Int64
+	// nodes is the record of the memory of the nodes the frame shares with its
+	// forks, which a clone or a decode made with the frame, and which every fork
+	// of the frame points at. It is set before the frame is published and never
+	// changes after. It is nil for a frame made some other way, which counts all
+	// of its memory as its own (chargedBytes).
+	nodes *frameNodes
+	// holders is how many results of the cache hold the frame. The cache
+	// counts the frame while it is above 0: it adds the frame's bytes when a
+	// first result holds the frame and takes them away when the last lets go
+	// (hold, unhold). A count and not a payer, so that results can share a frame
+	// without a copy and one of them going leaves the others holding it.
+	holders atomic.Int32
 }
 
 // ResultCallContentPreferred is a content-preferred digest an engine
@@ -295,15 +330,22 @@ type ResultCallStructuralInputRef struct {
 	Digest digest.Digest
 }
 
+// clone returns a deep copy of frame, with the bytes it holds recorded on it.
 func (frame *ResultCall) clone() *ResultCall {
-	return frame.cloneWith(resultCallCloneMemo{})
-}
-
-func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 	if frame == nil {
 		return nil
 	}
-	if cp := memo[frame]; cp != nil {
+	memo := newResultCallCloneMemo()
+	cp := frame.cloneWith(memo)
+	cp.recordBytes(memo.bytes)
+	return cp
+}
+
+func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
+	if frame == nil {
+		return nil
+	}
+	if cp := memo.frames[frame]; cp != nil {
 		return cp
 	}
 	cp := &ResultCall{
@@ -323,7 +365,7 @@ func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 	}
 	// Register before recursing so a shared (or, defensively, cyclic) sub-DAG
 	// resolves to this same clone instead of being re-expanded into a tree.
-	memo[frame] = cp
+	memo.frames[frame] = cp
 	cp.Receiver = frame.Receiver.cloneWith(memo)
 	cp.Module = frame.Module.cloneWith(memo)
 	if len(frame.Args) > 0 {
@@ -338,6 +380,7 @@ func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 			cp.ImplicitInputs = append(cp.ImplicitInputs, arg.cloneWith(memo))
 		}
 	}
+	memo.bytes += cp.nodeBytes()
 	return cp
 }
 
@@ -345,7 +388,7 @@ func (frame *ResultCall) fork() *ResultCall {
 	if frame == nil {
 		return nil
 	}
-	return &ResultCall{
+	fork := &ResultCall{
 		Kind:           frame.Kind,
 		Type:           frame.Type,
 		Field:          frame.Field,
@@ -366,6 +409,12 @@ func (frame *ResultCall) fork() *ResultCall {
 		// An element of a list that follows from its inputs does too.
 		FollowsFromInputs: frame.FollowsFromInputs,
 	}
+	// What the fork allocated is its spine and four slices. The rest of it is
+	// the nodes it shares with the source, which the record of them counts for
+	// as long as a held frame uses them.
+	fork.nodes = frame.nodes
+	fork.ownBytes.Store(fork.forkBytes())
+	return fork
 }
 
 func (frame *ResultCall) RecipeDigest(ctx context.Context) (digest.Digest, error) {
@@ -1321,10 +1370,11 @@ func (ref ResultCallStructuralInputRef) inputDigest(c *Cache) (digest.Digest, er
 	}
 }
 
-func (ref *ResultCallRef) cloneWith(memo resultCallCloneMemo) *ResultCallRef {
+func (ref *ResultCallRef) cloneWith(memo *resultCallCloneMemo) *ResultCallRef {
 	if ref == nil {
 		return nil
 	}
+	memo.bytes += resultCallRefBytes
 	return &ResultCallRef{
 		ResultID: ref.ResultID,
 		Call:     ref.Call.cloneWith(memo),

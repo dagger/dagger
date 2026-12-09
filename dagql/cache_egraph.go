@@ -1558,6 +1558,7 @@ func (c *Cache) teachContentDigest(ctx context.Context, shared *sharedResult, co
 			return false, nil
 		}
 		frame := frameWithContentDigest(baseFrame, contentDigest, additionalLabels)
+		c.countFork(frame)
 
 		requestDigest, err := frame.deriveRecipeDigest(c)
 		if err != nil {
@@ -1630,7 +1631,7 @@ func (c *Cache) teachContentDigest(ctx context.Context, shared *sharedResult, co
 			c.egraphMu.Unlock()
 			return false, err
 		}
-		shared.storeResultCall(frame)
+		c.storeResultCallLocked(shared, frame)
 		if body != nil {
 			// The new frame goes into a new body, held in it if it can be. The
 			// entry, whose record a body held, holds its light envelope.
@@ -1652,6 +1653,15 @@ func (c *Cache) teachContentDigest(ctx context.Context, shared *sharedResult, co
 		c.traceResultCallFrameUpdated(ctx, shared, "teach_content_digest", baseFrame, frame)
 		c.egraphMu.Unlock()
 		return true, nil
+	}
+}
+
+// countFork gives a fork of a frame the memory it takes for itself, when the
+// cache counts its frames: the fork points at the nodes the base frame has,
+// whoever holds it, and counts its spine and the digests it added.
+func (c *Cache) countFork(frame *ResultCall) {
+	if c.countsFrames {
+		frame.ownBytes.Store(frame.forkBytes())
 	}
 }
 
@@ -2172,7 +2182,7 @@ func (c *Cache) indexWaitResultInEgraphLocked(
 	// An entry with a frame keeps it, decoded or held compressed in its
 	// stored body: a call that returned it teaches it identity, not a frame.
 	if requestFrame != nil && !res.hasCallFrameLocked() {
-		res.storeResultCall(requestFrame.clone())
+		c.storeResultCallLocked(res, requestFrame.clone())
 		c.traceResultCallFrameUpdated(ctx, res, "index_wait_result_request_frame", nil, res.loadResultCall())
 	}
 	c.traceResultCreated(ctx, res)
@@ -2298,6 +2308,9 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 		oldFrame, _ = res.entryFrameLocked().decode()
 	}
 	depCount := len(res.deps)
+	if c.resultsByID[res.id] == res {
+		c.releaseFrameLocked(res.loadResultCall())
+	}
 	res.dropResultCall()
 	c.deleteResultLocked(res)
 	c.traceResultRemoved(ctx, res, oldFrame, depCount)
@@ -2369,6 +2382,7 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.restoredDigestGroups = nil
 	c.resultsByID = nil
 	c.resultPayloadBytes.Store(0)
+	c.resultFrameBytes.Store(0)
 	c.entriesByRecipe = nil
 	c.remoteCaches = nil
 	c.freeEqClassIDs = nil

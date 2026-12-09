@@ -186,6 +186,13 @@ type GitCommitMetadata struct {
 	CommitterEmail string
 	Message        string
 	ParentSHAs     []string
+
+	// rawBytes is the length of the commit object that parseGitCommitMetadata
+	// read the metadata from. The tree and parent hashes, the names, the emails
+	// and the message are substrings of it, so the whole object stays in memory
+	// while any of them does, with the headers that the metadata has no field
+	// for, such as a signature.
+	rawBytes int
 }
 
 type GitRefBackend interface {
@@ -1289,6 +1296,7 @@ func parseGitCommitMetadata(sha string, raw string) (*GitCommitMetadata, error) 
 		SHA:      sha,
 		ShortSHA: sha,
 		Message:  strings.TrimSuffix(message, "\n"),
+		rawBytes: len(raw),
 	}
 	if len(sha) > 7 {
 		meta.ShortSHA = sha[:7]

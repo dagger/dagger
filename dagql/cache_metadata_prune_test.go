@@ -33,7 +33,7 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 	t.Parallel()
 
 	c := &Cache{}
-	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(), CacheMetadataEstimate{})
+	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), CacheMetadataEstimate{})
 
 	c.resultsByID = map[sharedResultID]*sharedResult{
 		1: {id: 1},
@@ -46,7 +46,7 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 	}
 	c.egraphParents = make([]eqClassID, 6)
 
-	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(), CacheMetadataEstimate{
+	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), CacheMetadataEstimate{
 		ResultCount:    2,
 		TermCount:      3,
 		ClassSlotCount: 5,
@@ -269,8 +269,10 @@ func TestCachePruneMetadataEstimateSkipsPhysicalMeasurementAndUsesColdOrder(t *t
 	before := c.MetadataEstimate()
 	directBytes := metadataDirectResultBytes(before)
 	snapshot := c.snapshotPruneState(pruneSnapshotMetadata, directBytes)
-	for _, res := range snapshot.results {
-		assert.Equal(t, directBytes, res.directResultBytes)
+	for id, res := range snapshot.results {
+		// Each result's share, and the frame it pays for.
+		frame := c.resultsByID[id].paidFrameBytes()
+		assert.Equal(t, directBytes+frame, res.directResultBytes)
 		assert.Equal(t, "", res.entry.ID)
 		assert.Equal(t, "", res.entry.Description)
 		assert.Equal(t, "", res.entry.DagqlCall)
