@@ -196,6 +196,23 @@ func TestStoredReaderReadsModuleObjectsByTheirFields(t *testing.T) {
 		require.Empty(t, calls, "nothing was asked about them")
 	})
 
+	t.Run("an object stored inline", func(t *testing.T) {
+		// A declared object is stored by a handle, or inline as a map, whichever
+		// the SDK made of it: the content digest takes both by its type, its module
+		// and its fields. They are read alike.
+		byHandle, ok := r.value(handle(1), object, true, false)
+		require.True(t, ok)
+		inline, ok := r.inline(map[string]any{"name": "same"}, &core.ObjectTypeDef{Name: "Thing"}, true, false)
+		require.True(t, ok)
+		require.Equal(t, byHandle, inline)
+
+		// A map that no type says anything about is data: it has no type.
+		data, ok := r.inline(map[string]any{"name": "same"}, nil, true, false)
+		require.True(t, ok)
+		require.Empty(t, data.Type)
+		require.Equal(t, inline.Entries, data.Entries)
+	})
+
 	t.Run("no reader", func(t *testing.T) {
 		v, ok := (&storedReader{holder: holder}).value(handle(1), nil, true, true)
 		require.True(t, ok)

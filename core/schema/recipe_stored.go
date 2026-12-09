@@ -43,6 +43,14 @@ type moduleObjects func(holder *core.ModuleObject, id *call.ID, ownOnly bool) (r
 // digest takes by their content. Both rules hold at every depth of the objects
 // stored inline, whose types say which of their keys are private. objects reads
 // a module object, and is nil where none is read so.
+//
+// An object stored inline in a field the module declares as an object has the
+// type of the declaration, as the object that a handle names has, so that the
+// two are the same where their fields are. The module of an object is not
+// carried: the content digest takes it, and the calls scope the holder's module,
+// which includes the modules the holder depends on, so that a change to the
+// code of the module of an object kept in a field is a reason of the holder's
+// module already.
 func storedOf(obj *core.ModuleObject, objects moduleObjects) *recipediff.Stored {
 	if obj == nil || obj.TypeDef == nil {
 		return nil
@@ -164,7 +172,7 @@ func (r *storedReader) value(v any, def *core.TypeDef, mayHoldID, private bool) 
 	case []any:
 		return r.list(x, def, mayHoldID, private)
 	case map[string]any:
-		return r.inline(x, def, mayHoldID, private)
+		return r.inline(x, r.object(def), mayHoldID, private)
 	}
 	return recipediff.StoredValue{}, false
 }
@@ -204,15 +212,19 @@ func (r *storedReader) list(items []any, def *core.TypeDef, mayHoldID, private b
 }
 
 // inline converts a map: an object stored inline, or data. An object is of the
-// type that def declares, which says which of its keys are fields the module
-// declares, and so which are private. A map that no type of the module says
-// anything about is read by what it holds.
-func (r *storedReader) inline(m map[string]any, def *core.TypeDef, mayHoldID, private bool) (recipediff.StoredValue, bool) {
+// type object, which says which of its keys are fields the module declares, and
+// so which are private. A map that no type of the module says anything about,
+// for which object is nil, is read by what it holds.
+func (r *storedReader) inline(m map[string]any, object *core.ObjectTypeDef, mayHoldID, private bool) (recipediff.StoredValue, bool) {
 	if _, ok := m[collectionBaseKey]; ok {
 		return recipediff.StoredValue{}, false
 	}
-	object := r.object(def)
 	entries := recipediff.StoredValue{Kind: recipediff.StoredMap, Entries: make(map[string]recipediff.StoredValue, len(m))}
+	if object != nil {
+		// The same object that a handle names is read with its type, so that the
+		// two are the same where their fields are.
+		entries.Type = object.Name
+	}
 	for key, item := range m {
 		var value recipediff.StoredValue
 		var ok bool

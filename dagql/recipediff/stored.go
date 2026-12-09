@@ -54,7 +54,9 @@ type StoredValue struct {
 	Entries map[string]StoredValue
 	// Type is the name of the type of a StoredMap that is an object of a module's
 	// own type, which the content digest takes by its type and its fields, and
-	// not by the call that made it. It is empty for any other map.
+	// not by the call that made it: one that a field keeps by its handle, or
+	// stores inline as the type of its declaration. It is empty for any other
+	// map.
 	Type string
 }
 
