@@ -61,10 +61,16 @@ public-docs
 Docs.lint   2
 `, out.String())
 
-	items = append(items, matrixItem(t, "Check", "dag://#Cases.test&suite=x4"))
+	items = append(items,
+		matrixItem(t, "Check", "dag://#Cases.test&suite=x4"),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case="),
+		matrixItem(t, "Check", "dag://#Cases.test&suite=x4&case=—"),
+	)
 	out.Reset()
 	require.NoError(t, writeMatrixTables(&out, listMatrices(items, false), false, true))
-	require.Contains(t, out.String(), "\nx4     é\nx4     a\n")
+	for _, value := range []string{"é", "a", "—", `""`, `"—"`} {
+		require.Contains(t, out.String(), "\nx4     "+value+"\n")
+	}
 }
 
 func TestMatrixLinks(t *testing.T) {

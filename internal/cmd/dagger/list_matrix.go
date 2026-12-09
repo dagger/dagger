@@ -426,7 +426,7 @@ func writeMatrixRows(out io.Writer, group listedMatrix) {
 				continue
 			}
 			value := pair.Key
-			if value == "" || strings.TrimSpace(value) != value || value == "*" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			if value == "" || strings.TrimSpace(value) != value || value == "*" || value == "—" || strings.HasPrefix(value, "\"") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
 				value = strconv.Quote(value)
 			}
 			i := slices.Index(columns, pair.Dimension)
@@ -450,7 +450,9 @@ func writeMatrixRows(out io.Writer, group listedMatrix) {
 		sameParent := uniform && i > 1
 		for j, cell := range row {
 			sameParent = sameParent && cell == rows[i-1][j]
-			if sameParent && j+1 < len(row) {
+			if cell == "" {
+				cell = "—"
+			} else if sameParent && j+1 < len(row) {
 				cell = ""
 			}
 			line.WriteString(cell)
