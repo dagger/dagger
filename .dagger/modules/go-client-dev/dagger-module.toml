@@ -10,7 +10,7 @@ engineVersion = "v1.0.0-0"
 
 [[dependencies]]
   name = "core-codegen"
-  source = "github.com/dagger/go-sdk/helpers/core-codegen@v1.9.3"
+  source = "github.com/dagger/go-sdk/helpers/core-codegen@v1.11.0"
 
 [[dependencies]]
   name = "engine-dev"
