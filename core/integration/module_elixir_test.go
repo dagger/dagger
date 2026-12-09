@@ -265,10 +265,10 @@ func (ElixirSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Contains(t, out, "passing-check")
-		require.Contains(t, out, "failing-check")
-		require.Contains(t, out, "passing-container")
-		require.Contains(t, out, "failing-container")
+		require.Contains(t, out, "passingCheck")
+		require.Contains(t, out, "failingCheck")
+		require.Contains(t, out, "passingContainer")
+		require.Contains(t, out, "failingContainer")
 	})
 
 	t.Run("run passing checks", func(ctx context.Context, t *testctx.T) {
@@ -279,8 +279,8 @@ func (ElixirSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Regexp(t, `passing-check.*OK`, out)
-		require.Regexp(t, `passing-container.*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=passingCheck .*OK`, out)
+		require.Regexp(t, `dag\+check://\?name=passingContainer .*OK`, out)
 	})
 
 	t.Run("run failing checks", func(ctx context.Context, t *testctx.T) {
@@ -291,8 +291,8 @@ func (ElixirSuite) TestCheck(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 
 		require.NoError(t, err)
-		require.Regexp(t, `failing-check.*ERROR`, out)
-		require.Regexp(t, `failing-container.*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?name=failingCheck .*ERROR`, out)
+		require.Regexp(t, `dag\+check://\?name=failingContainer .*ERROR`, out)
 	})
 }
 

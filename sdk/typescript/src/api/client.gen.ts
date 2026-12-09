@@ -20751,9 +20751,9 @@ export class WorkspaceSDK extends BaseClient {
   /**
    * Generate the modules and clients managed by this SDK.
    */
-  generate = (): Changeset => {
+  generate = (): Generator => {
     const ctx = this._ctx.select("generate")
-    return new Changeset(ctx)
+    return new Generator(ctx)
   }
 
   /**

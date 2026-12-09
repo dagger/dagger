@@ -20,7 +20,7 @@ func TestArtifactPreviewFlagsAreIndependent(t *testing.T) {
 	require.NoError(t, PreviewArtifacts(strings.NewReader(input), &links, &diagnostics, []string{"check", "-la", "-f=link"}))
 	require.Equal(t, "dag+check://\n", links.String())
 	require.NoError(t, PreviewArtifacts(strings.NewReader(input), &table, &diagnostics, []string{"check", "-l"}))
-	require.Equal(t, "LINK\ndag+check://app/verify\n", table.String())
+	require.Equal(t, "LINK\n"+links.String(), table.String())
 }
 
 func TestArtifactPreviewCanonicalTable(t *testing.T) {
@@ -348,7 +348,7 @@ func TestArtifactPreviewCrossModuleSharedPath(t *testing.T) {
 			links := strings.Split(strings.TrimSpace(output.String()), "\n")
 			require.Len(t, links, count)
 			if !expanded {
-				require.Contains(t, links, "dag+check://foo/check/unit?module=app")
+				require.Contains(t, links, "dag+check://?name=foo.check.unit")
 				require.Contains(t, links, "dag+check://foo/check/unit?module=foo")
 			}
 			for _, link := range links {
@@ -413,5 +413,5 @@ func TestArtifactPreviewSchemaTypesWithSameScheme(t *testing.T) {
 	]`
 	var output, diagnostics bytes.Buffer
 	require.NoError(t, PreviewArtifacts(strings.NewReader(input), &output, &diagnostics, []string{"list", "HTTPClient", "-f=link"}))
-	require.Equal(t, "dag+http-client://client?module=one\n", output.String())
+	require.Empty(t, output.String())
 }

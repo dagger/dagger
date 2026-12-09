@@ -174,13 +174,10 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 	case a.TypeName == "":
 		addr.Path = path
 	default:
-		key := path
-		if !opts.Full && a.TypeKeyName != "" && len(dimensions) > 0 && slices.Equal(dimensions, a.projectedDimensions()) {
-			key = a.TypeKeyName
-		}
+		key := a.uriTypeKey(path, dimensions, opts)
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName("type:" + a.TypeName), Key: key, HasKey: true})
 	}
-	if opts.Canonical && !usePlan && a.links != nil {
+	if (opts.Canonical || opts.TypeAssertion) && !usePlan && a.links != nil {
 		a.addCanonicalURIQualifiers(addr, opts)
 	}
 	addr.Query = append(addr.Query, keys...)
@@ -200,6 +197,16 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 		addr.Version = commit
 	}
 	return addr.String(), nil
+}
+
+func (a *Artifact) uriTypeKey(path string, dimensions []string, opts ArtifactURIOpts) string {
+	if !opts.Canonical && opts.TypeAssertion && a.links != nil && (a.links.Typed == nil || strings.HasPrefix(a.links.Typed.TypeKey, "/")) {
+		return "/" + path
+	}
+	if !opts.Full && a.TypeKeyName != "" && len(dimensions) > 0 && slices.Equal(dimensions, a.projectedDimensions()) {
+		return a.TypeKeyName
+	}
+	return path
 }
 
 func (a *Artifact) uriDimensionKeys(canonical bool) ([]dagaddress.Pair, []string) {
@@ -230,6 +237,14 @@ func (a *Artifact) addCanonicalURIQualifiers(addr *dagaddress.Address, opts Arti
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: artifact.ModuleDimension, Key: a.ModuleName, HasKey: a.ModuleName != "", Absent: a.ModuleName == ""})
 	}
 	if !opts.DimensionKeys {
+		// A literal collection path selects the collection. Its dimension
+		// selects the items under that path.
+		if node := a.Node; node != nil && node.CollectionKey != nil && node.CollectionDimension != nil {
+			id := node.CollectionDimension.CollectionType
+			if id != "" && !slices.Contains(presence, id) {
+				addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id})
+			}
+		}
 		for _, id := range presence {
 			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id})
 		}
@@ -237,23 +252,6 @@ func (a *Artifact) addCanonicalURIQualifiers(addr *dagaddress.Address, opts Arti
 	for _, id := range absent {
 		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id, Absent: true})
 	}
-}
-
-// StaleArtifact is the staleness check of a generator artifact: a Check at the
-// generator's path plus stale, with the generator's keys. It prints the full
-// path in its type key, which names it whatever the loaded scope.
-func (a *Artifact) StaleArtifact() *Artifact {
-	stale := a.Clone()
-	stale.Path = append(slices.Clone(a.Path), "stale")
-	stale.TypeName = "Check"
-	stale.TypeKeyName = ""
-	stale.links = nil
-	if a.links != nil {
-		stale.links = a.links.Stale
-	}
-	stale.addressPlans = nil
-	stale.setStaticDimensions()
-	return stale
 }
 
 // projectedDimensions are the collection dimensions a projected address keys.
@@ -265,6 +263,23 @@ func (a *Artifact) projectedDimensions() []string {
 		}
 	}
 	return dimensions
+}
+
+func (a *Artifact) StaleGenerator() *Artifact {
+	node := a.Node.ArtifactArgumentNode()
+	if node == a.Node || len(a.Path) == 0 {
+		return nil
+	}
+	parent := *a
+	parent.Node = node
+	parent.Path = a.Path[:len(a.Path)-1]
+	parent.TypeName, parent.Directives = "Generator", node.Directives
+	parent.TypeKeyName, parent.addressPlans, parent.links = "", nil, nil
+	if a.links != nil {
+		parent.links = a.links.Generator
+	}
+	parent.setStaticDimensions()
+	return &parent
 }
 
 // Description is the description of the field that supplies the artifact. A
@@ -641,14 +656,7 @@ func (a *Artifact) WorkspaceContext(ctx context.Context) (context.Context, error
 	if ws.Self() == nil {
 		ws = a.ContextWorkspace
 	}
-	if ws.Self() == nil {
-		return ctx, nil
-	}
-	ctx, err := WorkspaceClientContext(ctx, ws.Self())
-	if err != nil {
-		return nil, err
-	}
-	return WorkspaceToContext(ctx, ws), nil
+	return withWorkspaceForEvaluation(ctx, ws)
 }
 
 func (a *Artifacts) WithoutArtifacts(other *Artifacts) (*Artifacts, error) {

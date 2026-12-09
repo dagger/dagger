@@ -217,12 +217,12 @@ func (ArtifactsSuite) TestAbsoluteURI(ctx context.Context, t *testctx.T) {
 		paths [][]string
 	}{
 		{[]string{"list", "-a", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
-		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag+check://verify"}, [][]string{{"verify"}}},
-		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag+generator://generate"}, [][]string{{"generate"}}},
-		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag+service://web"}, [][]string{{"web"}}},
-		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag+expertise://assistant"}, [][]string{{"assistant"}}},
-		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag+container://base"}, [][]string{{"base"}}},
-		{[]string{"list", "containers", "-f=link"}, []string{"dag+container://base", "dag+container://broken", "dag+container://consumer/base"}, [][]string{{"base"}, {"broken"}, {"consumer", "base"}}},
+		{[]string{"check", "-l", "-f=link", "verify"}, []string{"dag+check://?name=verify"}, [][]string{{"verify"}}},
+		{[]string{"generate", "-l", "-f=link", "generate"}, []string{"dag+generator://"}, [][]string{{"generate"}}},
+		{[]string{"start", "-l", "-f=link", "web"}, []string{"dag+service://"}, [][]string{{"web"}}},
+		{[]string{"agent", "-l", "-f=link", "assistant"}, []string{"dag+expertise://"}, [][]string{{"assistant"}}},
+		{[]string{"shell", "-l", "-f=link", "base"}, []string{"dag+container://?module=provider&name=base"}, [][]string{{"base"}}},
+		{[]string{"list", "containers", "-f=link"}, []string{"dag+container://?module=consumer", "dag+container://?module=provider&name=base", "dag+container://?name=broken"}, [][]string{{"consumer", "base"}, {"base"}, {"broken"}}},
 	} {
 		for _, flag := range []string{"--absolute", "--abs"} {
 			t.Run(strings.Join(tc.args, " ")+" "+flag, func(ctx context.Context, t *testctx.T) {
@@ -809,7 +809,7 @@ func (ArtifactsSuite) TestHelpProgress(ctx context.Context, t *testctx.T) {
 		result := base.With(daggerExec("-v", "list", "containers", "--by-provider", "-f=link"))
 		out, err := result.Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag+container://base")
+		require.Contains(t, out, "dag+container://?module=provider&name=base")
 		progress, err := result.Stderr(ctx)
 		require.NoError(t, err)
 		require.Contains(t, progress, "Load available types")
@@ -885,9 +885,29 @@ func (ArtifactsSuite) TestCoreSelection(ctx context.Context, t *testctx.T) {
 	}
 }
 
+// Resolve the links printed by the CLI in the workspace that supplied them.
+func listedItemPaths(ctx context.Context, t *testctx.T, ws *core.Workspace, output string) []string {
+	t.Helper()
+	var paths []string
+	for _, link := range strings.Fields(output) {
+		fields, err := ws.Artifacts().FilterURI(link).One().Path(ctx)
+		require.NoError(t, err, link)
+		paths = append(paths, strings.Join(fields, "/"))
+	}
+	return paths
+}
+
 func (ArtifactsSuite) TestArtifactsCLI(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c).WithDirectory("/work/selected", artifactSource(c))
+	t.Run("list and expanded list use the item link", func(ctx context.Context, t *testctx.T) {
+		for _, flags := range [][]string{nil, {"-a"}} {
+			args := append([]string{"-W", "/work/selected", "list", "containers", "-f=link", "dag://provider/base"}, flags...)
+			out, err := base.With(workspaceSelectionDaggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "dag+container://?module=provider&name=base\n", out)
+		}
+	})
 	t.Run("list descriptions", func(ctx context.Context, t *testctx.T) {
 		source, err := base.File("/work/selected/provider/main.dang").Contents(ctx)
 		require.NoError(t, err)
@@ -1395,21 +1415,21 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 	}
 	// Commands apply the workspace settings.
 	expected := map[string][]string{
-		"checks":           {"dag://verify"},
-		"withGenerated":    {"dag://gen/stale", "dag://verify"},
-		"withoutGenerated": {"dag://verify"},
-		"generators":       {"dag://gen"},
-		"services":         {"dag://serve", "dag://unmarked-service"},
-		"agents":           {"dag://assistant"},
+		"checks":           {"verify"},
+		"withGenerated":    {"gen/stale", "verify"},
+		"withoutGenerated": {"verify"},
+		"generators":       {"gen"},
+		"services":         {"serve", "unmarked-service"},
+		"agents":           {"assistant"},
 	}
 	base := nativeWorkspaceBase(t, c).WithDirectory(".", source).With(nonNestedDevEngine(c))
-	for _, tc := range []struct{ command, flag, expected, scheme string }{
-		{"check", "", "checks", "check"},
-		{"check", "--generated=true", "withGenerated", "check"},
-		{"check", "--generated=false", "withoutGenerated", "check"},
-		{"generate", "", "generators", "generator"},
-		{"start", "", "services", "service"},
-		{"agent", "", "agents", "expertise"},
+	for _, tc := range []struct{ command, flag, expected string }{
+		{"check", "", "checks"},
+		{"check", "--generated=true", "withGenerated"},
+		{"check", "--generated=false", "withoutGenerated"},
+		{"generate", "", "generators"},
+		{"start", "", "services"},
+		{"agent", "", "agents"},
 	} {
 		t.Run(tc.command+tc.flag, func(ctx context.Context, t *testctx.T) {
 			args := []string{tc.command, "-l", "-f=link"}
@@ -1418,11 +1438,7 @@ up.skip = ["skipped-service", "skipped-unmarked-service"]
 			}
 			out, err := base.With(daggerNonNestedExec(args...)).Stdout(ctx)
 			require.NoError(t, err)
-			var want []string
-			for _, uri := range expected[tc.expected] {
-				want = append(want, strings.Replace(uri, "dag://", "dag+"+tc.scheme+"://", 1))
-			}
-			require.Equal(t, strings.Join(want, "\n")+"\n", out)
+			require.ElementsMatch(t, expected[tc.expected], listedItemPaths(ctx, t, source.AsWorkspace(), out))
 		})
 	}
 }
@@ -1538,6 +1554,31 @@ func composeArtifactAgents(ctx context.Context, c *dagger.Client, ws *core.Works
 		return nil, err
 	}
 	return core.Ref[*core.LLM](core.NewQuery(c), id), nil
+}
+
+func (ArtifactsSuite) TestProjectedArtifactsKeepBoundWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	source := dag.Directory().
+		WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
+		WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("tool/main.dang", `type Tool {
+  tools: LLM! { llm.withTools(currentNode) }
+  verify: Void @check { null }
+  generate: Changeset! @generate { directory.changes(directory) }
+}`)
+	tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
+	bound := func(marker string) *core.Artifacts {
+		return tools.WithWorkspace(dag.Directory().WithNewFile("marker", marker).AsWorkspace()).Artifacts()
+	}
+	first, second := bound("a"), bound("b")
+	for _, uri := range []string{"dag://tool/verify", "dag://tool/generate"} {
+		a, err := first.FilterURI(uri).One().Value().ID(ctx)
+		require.NoError(t, err)
+		b, err := second.FilterURI(uri).One().Value().ID(ctx)
+		require.NoError(t, err)
+		require.NotEqual(t, a, b, uri)
+	}
 }
 
 func (ArtifactsSuite) TestCheckCachePolicy(ctx context.Context, t *testctx.T) {
@@ -1700,16 +1741,18 @@ main = true
 		WithNewFile("bad/main.dang", "invalid source")
 	out, err := base.With(daggerNonNestedExec("check", "--scale-out", "dag://good/verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag://?check=good/verify")
+	require.Contains(t, out, "dag+check://good/verify?module=good")
 	out, err = base.With(daggerNonNestedExecFail("check", "--scale-out", "dag://good/fail")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "remote assertion")
 	// -m adds a module outside the workspace configuration.
-	out, err = base.WithNewFile("dagger.toml", "[modules]\n").
-		WithNewFile("marker", "default").
-		With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", "dag://verify")).CombinedOutput(ctx)
+	standalone := base.WithNewFile("dagger.toml", "[modules]\n").WithNewFile("marker", "default")
+	listed, err := standalone.With(daggerNonNestedExec("-m", "./good", "check", "-la", "-f=link", "dag://verify")).Stdout(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, strings.TrimSpace(listed))
+	out, err = standalone.With(daggerNonNestedExec("-m", "./good", "check", "--scale-out", "dag://verify")).CombinedOutput(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, out, "dag://?check=verify")
+	require.Contains(t, out, strings.TrimSpace(listed))
 	// The remote query must preserve explicit arguments and the selected overlay.
 	out, err = base.WithEnvVariable("_EXPERIMENTAL_DAGGER_CHECKS_SCALE_OUT", "1").
 		WithNewFile("scaleout.graphql", `{

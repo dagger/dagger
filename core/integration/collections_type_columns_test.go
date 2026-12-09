@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
 	"mvdan.cc/sh/v3/shell"
@@ -55,7 +54,6 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 				Cells struct {
 					Dimensions []string
 					Items      []item
-					Listing    string
 				}
 				Checks struct{ Items []item }
 			}
@@ -65,7 +63,6 @@ func (*Cell) Check() error { panic("check must stay deferred") }
   cells: filterTypes(types: ["CollectionsCell"]) {
     dimensions(all: true)
     items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
-    listing: __listing(schema: true)
   }
   checks: filterTypes(types: ["Check"]) {
     items { uri(typeAssertion: true) dimensionKeys(all: true) { dimension key } }
@@ -99,17 +96,6 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	}
 	require.ElementsMatch(t, wantCells, coordinateMaps(cells.Items))
 	require.ElementsMatch(t, wantChecks, coordinateMaps(response.CurrentWorkspace.Artifacts.Checks.Items))
-	var schemaRows []struct{ Projection flattening.Field }
-	require.NoError(t, json.Unmarshal([]byte(cells.Listing), &schemaRows))
-	require.Len(t, schemaRows, 1)
-	require.Equal(t, flattening.Field{
-		Module: "collections", Type: "CollectionsCell", LocalPath: []string{},
-		Collections: []flattening.Collection{
-			{Fields: []string{"rows"}, Type: "CollectionsRows", ItemType: "CollectionsRow", KeyName: "row"},
-			{Fields: []string{}, Type: "CollectionsRow", ItemType: "CollectionsCell", KeyName: "column"},
-		},
-	}, schemaRows[0].Projection)
-
 	out, err = base.With(daggerExec("list", "collections-cells", "-a")).Stdout(ctx)
 	require.NoError(t, err)
 	header := strings.SplitN(out, "\n", 2)[0]
@@ -118,6 +104,12 @@ func (*Cell) Check() error { panic("check must stay deferred") }
 	require.NoError(t, err)
 	links := strings.Split(strings.TrimSpace(out), "\n")
 	require.Len(t, links, 4)
+	group, err := base.With(daggerExec("list", "--type=CollectionsCell", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Len(t, strings.Fields(group), 1)
+	replayedGroup, err := base.With(daggerExec("list", "-a", "-f=link", strings.TrimSpace(group))).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, links, strings.Fields(replayedGroup))
 	apiByLink := map[string]item{}
 	for _, cell := range cells.Items {
 		apiByLink[cell.URI] = cell

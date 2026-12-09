@@ -4,8 +4,20 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 )
+
+func withWorkspaceForEvaluation(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+	if ws.Self() == nil {
+		return ctx, nil
+	}
+	ctx, err := WorkspaceClientContext(ctx, ws.Self())
+	if err != nil {
+		return nil, err
+	}
+	return WorkspaceToContext(ctx, ws), nil
+}
 
 // WorkspaceClientContext uses the client that supplied a live workspace.
 // Value workspaces do not depend on a client filesystem.

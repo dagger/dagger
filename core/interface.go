@@ -59,7 +59,7 @@ func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any)
 		if err != nil {
 			return nil, fmt.Errorf("interface typedef: %w", err)
 		}
-		if ok := checkType.IsSubtypeOf(ifaceTypeRes.Self()); !ok {
+		if ok := checkType.IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
 			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
 		}
 
@@ -107,7 +107,7 @@ func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any)
 		if err != nil {
 			return nil, fmt.Errorf("interface typedef: %w", err)
 		}
-		if ok := loadedImplTypeRes.Self().IsSubtypeOf(ifaceTypeRes.Self()); !ok {
+		if ok := loadedImplTypeRes.Self().IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
 			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
 		}
 		return value, nil
@@ -389,17 +389,7 @@ func (iface *InterfaceType) Install(ctx context.Context, dag *dagql.Server) erro
 				Description:      formatGqlDescription(argMetadata.Description),
 				Type:             argMetadata.TypeDef.Self().ToInput(),
 				DeprecatedReason: argMetadata.Deprecated,
-			}
-			// Add @expectedType directive for ID-typed arguments.
-			// Walk through list wrappers to find the underlying type.
-			expectedTypeDef := argMetadata.TypeDef.Self()
-			for expectedTypeDef.Kind == TypeDefKindList && expectedTypeDef.AsList.Valid {
-				expectedTypeDef = expectedTypeDef.AsList.Value.Self().ElementTypeDef.Self()
-			}
-			if expectedTypeDef.Kind == TypeDefKindObject && expectedTypeDef.AsObject.Valid {
-				inputSpec.Directives = append(inputSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsObject.Value.Self().Name))
-			} else if expectedTypeDef.Kind == TypeDefKindInterface && expectedTypeDef.AsInterface.Valid {
-				inputSpec.Directives = append(inputSpec.Directives, dagql.ExpectedTypeDirective(expectedTypeDef.AsInterface.Value.Self().Name))
+				Directives:       argMetadata.TypeDef.Self().expectedTypeDirectives(),
 			}
 			if argMetadata.SourceMap.Valid {
 				inputSpec.Directives = append(inputSpec.Directives, argMetadata.SourceMap.Value.Self().TypeDirective())
@@ -407,6 +397,13 @@ func (iface *InterfaceType) Install(ctx context.Context, dag *dagql.Server) erro
 			fieldSpec.Args.Add(inputSpec)
 		}
 
+		if fnTypeDef.AuthoredReturnType.Self() != nil {
+			legacy := fieldSpec
+			legacy.Type = fnTypeDef.AuthoredReturnType.Self().ToTyped()
+			legacy.ViewFilter = BeforeVersion(fnTypeDef.ProjectionVersion())
+			dagqlIface.AddField(legacy)
+			fieldSpec.ViewFilter = AfterVersion(fnTypeDef.ProjectionVersion())
+		}
 		dagqlIface.AddField(fieldSpec)
 	}
 

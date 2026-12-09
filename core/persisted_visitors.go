@@ -788,7 +788,7 @@ var persistedFunctionVisitor = persistedStructVisitor("", func(p *persistedFunct
 	if err := w.child("returnTypeResultID", &p.ReturnTypeResultID); err != nil {
 		return err
 	}
-	if err := w.child("checkReturnTypeResultID", &p.CheckReturnTypeResultID); err != nil {
+	if err := w.child("checkReturnTypeResultID", &p.AuthoredReturnTypeResultID); err != nil {
 		return err
 	}
 	return w.child("sourceMapResultID", &p.SourceMapResultID)

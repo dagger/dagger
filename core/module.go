@@ -269,6 +269,9 @@ func isExpertiseFunction(fn *Function) bool {
 // module-local type that happens to share its name.
 func returnsCoreObject(fn *Function, name string) bool {
 	ret := fn.ReturnType.Self()
+	if fn.AuthoredReturnType.Self() != nil {
+		ret = fn.AuthoredReturnType.Self()
+	}
 	return !ret.Optional &&
 		ret.Kind == TypeDefKindObject &&
 		ret.AsObject.Value.Self().Name == name &&
@@ -1622,7 +1625,7 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 	if mod.Namer().FieldName(fn.Name) == "id" {
 		return fmt.Errorf("cannot define function with reserved name %q on object %q", fn.Name, obj.Name)
 	}
-	if fn.IsCheck && fn.CheckReturnType.Self() == nil && fn.ReturnType.Self().Kind != TypeDefKindVoid &&
+	if fn.IsCheck && fn.AuthoredReturnType.Self() == nil && fn.ReturnType.Self().Kind != TypeDefKindVoid &&
 		mod.sourceEngineVersionAfter("v1.0.0-0") {
 		if obj.SourceModuleName == "" || fn.ReturnType.Self().ToType().Name() != "Check" {
 			return fmt.Errorf("check %s.%s must return Void", obj.Name, fn.Name)
@@ -1819,14 +1822,21 @@ func (mod *Module) namespaceTypeDef(ctx context.Context, modPath string, typeDef
 			return updated, err
 		}
 		returnTypes := []dagql.ObjectResult[*TypeDef]{returnType}
-		if fn.Self().IsCheck && fn.Self().CheckReturnType.Self() == nil {
-			checkType, err := SelectTypeDefWithServer(ctx, dag, dagql.Selector{
-				Field: "withObject", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String("Check")}},
+		var projection string
+		switch {
+		case fn.Self().IsCheck:
+			projection = "Check"
+		case fn.Self().IsGenerator && returnsCoreObject(fn.Self(), "Changeset"):
+			projection = "Generator"
+		}
+		if projection != "" && fn.Self().AuthoredReturnType.Self() == nil {
+			projectedType, err := SelectTypeDefWithServer(ctx, dag, dagql.Selector{
+				Field: "withObject", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(projection)}},
 			})
 			if err != nil {
 				return updated, err
 			}
-			returnTypes = append(returnTypes, checkType)
+			returnTypes = append(returnTypes, projectedType)
 		}
 		for _, returnType := range returnTypes {
 			if sameAttachedResult(returnType, updated.Self().ReturnType) {

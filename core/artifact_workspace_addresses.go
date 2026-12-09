@@ -1,24 +1,23 @@
-package schema
+package core
 
 import (
 	"context"
 	"fmt"
 
-	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 )
 
-// prepareArtifactAddresses plans each item's shortest address in its
+// PrepareArtifactAddresses plans each item's shortest address in its
 // workspace. A plan expands only the collections whose items could change it,
 // so addressing an artifact outside any collection discovers no collection,
 // and the session's planner expands each collection once.
-func prepareArtifactAddresses(ctx context.Context, items []*core.Artifact, typed bool) ([]*core.Artifact, error) {
-	if !core.Supports(ctx, artifactDimensionViewVersion) {
+func PrepareArtifactAddresses(ctx context.Context, items []*Artifact, typed bool) ([]*Artifact, error) {
+	if !Supports(ctx, ArtifactTypeColumnsVersion) {
 		return items, nil
 	}
-	planners := map[string]*core.ArtifactAddressPlanner{}
-	result := make([]*core.Artifact, len(items))
+	planners := map[string]*ArtifactAddressPlanner{}
+	result := make([]*Artifact, len(items))
 	for i, item := range items {
 		result[i] = item
 		if item.Workspace.Self() == nil || item.LoadFailure != nil || item.HasAddressPlan(typed) || !item.HasCompleteAddressSchema() {
@@ -30,7 +29,7 @@ func prepareArtifactAddresses(ctx context.Context, items []*core.Artifact, typed
 		}
 		key := fmt.Sprint(wsID.EngineResultID())
 		if typed {
-			key += ":" + core.ArtifactTypeName(item.TypeName)
+			key += ":" + ArtifactTypeName(item.TypeName)
 		}
 		planner, ok := planners[key]
 		if !ok {
@@ -65,24 +64,24 @@ func prepareArtifactAddresses(ctx context.Context, items []*core.Artifact, typed
 // session's planner for a selection is shared by every address the session
 // plans in it, so a selection of many collection items reads each
 // collection's listing into it once; the session's cache releases it.
-func workspaceAddressPlanner(ctx context.Context, item *core.Artifact, typed bool) (*core.ArtifactAddressPlanner, error) {
-	srv, err := core.CurrentDagqlServer(ctx)
+func workspaceAddressPlanner(ctx context.Context, item *Artifact, typed bool) (*ArtifactAddressPlanner, error) {
+	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var selection dagql.ObjectResult[*core.Artifacts]
+	var selection dagql.ObjectResult[*Artifacts]
 	if err := srv.Select(ctx, item.Workspace, &selection, dagql.Selector{Field: "artifacts"}); err != nil {
 		return nil, err
 	}
 	if typed {
-		var selected dagql.ObjectResult[*core.Artifacts]
-		if err := srv.Select(ctx, selection, &selected, dagql.Selector{Field: "filterUri", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String("dag+" + core.ArtifactTypeName(item.TypeName) + "://")}}}); err != nil {
+		var selected dagql.ObjectResult[*Artifacts]
+		if err := srv.Select(ctx, selection, &selected, dagql.Selector{Field: "filterUri", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String("dag+" + ArtifactTypeName(item.TypeName) + "://")}}}); err != nil {
 			return nil, err
 		}
 		selection = selected
 	}
-	build := func(context.Context) (*core.ArtifactAddressPlanner, error) {
-		return core.NewArtifactAddressPlanner(selection, typed)
+	build := func(context.Context) (*ArtifactAddressPlanner, error) {
+		return NewArtifactAddressPlanner(selection, typed)
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
@@ -104,7 +103,7 @@ func workspaceAddressPlanner(ctx context.Context, item *core.Artifact, typed boo
 	if err != nil {
 		return nil, err
 	}
-	planner, ok := res.Value().(*core.ArtifactAddressPlanner)
+	planner, ok := res.Value().(*ArtifactAddressPlanner)
 	if !ok {
 		return nil, fmt.Errorf("artifact address planner: unexpected %T", res.Value())
 	}

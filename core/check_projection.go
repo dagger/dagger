@@ -15,13 +15,15 @@ import (
 // requested. It selects the check's hidden run field, which is cached like
 // the function itself, so an unchanged check is a cache hit.
 func (c *Check) runFunction(ctx context.Context) error {
+	ctx = dagql.WithResultScope(ctx, c.ResultScope())
+	ctx, err := withWorkspaceForEvaluation(ctx, c.Workspace)
+	if err != nil {
+		return err
+	}
 	receiver := c.Receiver.Self()
 	srv, err := dagqlServerForModule(ctx, receiver.Module)
 	if err != nil {
 		return err
-	}
-	if c.Workspace.Self() != nil {
-		ctx = WorkspaceToContext(ctx, c.Workspace)
 	}
 	if _, ok := receiver.TypeDef.FunctionByName(c.Function); !ok {
 		return fmt.Errorf("check function %q is missing", c.Function)
@@ -80,7 +82,7 @@ func (c *Check) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, 
 		c.Generator = result.(dagql.ObjectResult[*Generator])
 		owned = append(owned, result)
 	}
-	inputs, deps, err := c.attachInputs(ctx, attach)
+	inputs, deps, err := attachFunctionInputs(ctx, c.Receiver, c.Function, c.Inputs, attach)
 	if err != nil {
 		return nil, err
 	}

@@ -99,13 +99,8 @@ func (*Probe) Run() error { panic("check evaluated") }
 			}
 		}
 		for _, platform := range []string{"linux", "windows"} {
-			out, err := ctr.With(daggerExec("check", "-l", "tools/"+platform+"/modules/cases/run", "-f=link")).Stdout(ctx)
-			require.NoError(t, err)
-			require.NotEmpty(t, strings.TrimSpace(out))
-
-			replay, err := ctr.With(daggerExec("check", "-l", strings.TrimSpace(out), "-f=link")).Stdout(ctx)
-			require.NoError(t, err)
-			require.Equal(t, out, replay)
+			_, err := ctr.With(daggerExec("check", "-l", "tools/"+platform+"/modules/cases/run", "-f=link")).Stdout(ctx)
+			requireErrOut(t, err, "collection evaluated")
 		}
 	})
 

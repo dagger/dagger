@@ -224,9 +224,9 @@ func (WorkspaceSuite) TestGitWorkspaceLoadsWithoutItsWholeTree(ctx context.Conte
 				WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
 				WithWorkdir("/empty")
 
-			out, err := base.With(workspaceSelectionDaggerExec("-W", ref, "check", "-l")).Stdout(ctx)
+			out, err := base.With(workspaceSelectionDaggerExec("-W", ref, "check", "-l", "-f=link")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "verify")
+			require.Equal(t, "dag+check://\n", out)
 
 			out, err = base.With(workspaceSelectionDaggerCall("-W", ref, "probe", "hello")).Stdout(ctx)
 			require.NoError(t, err)

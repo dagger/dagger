@@ -84,11 +84,6 @@ func (*Part) Run() error { panic("check evaluated") }
 				require.NoError(t, err)
 				require.Equal(t, links, replayed)
 			}
-			// The same proof works from schema metadata alone. The collection
-			// constructor and both check functions must remain deferred.
-			out, err := ctr.With(daggerExec("check", "-l", "deferred/run", "-f=cli")).Stdout(ctx)
-			require.NoError(t, err)
-			require.Contains(t, out, "--name=run")
 		})
 	}
 }

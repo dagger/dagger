@@ -76,7 +76,7 @@ func TestCheckCollectionMetadata(t *testing.T) {
 		frame, err := result.ResultCall()
 		require.NoError(t, err)
 		require.Equal(t, "__withAddress", frame.Field)
-		require.Equal(t, call.View(checkCollectionMetadataVersion), frame.View)
+		require.Equal(t, call.View(core.GeneratorProjectionVersion), frame.View)
 		err = srv.Select(ctx, result, &result, dagql.Selector{Field: "sync"})
 		require.NoError(t, err)
 		require.True(t, result.Self().Error.Valid)

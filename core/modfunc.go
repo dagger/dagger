@@ -65,8 +65,8 @@ func NewModFunction(
 ) (*ModuleFunction, error) {
 	modInst := NewUserMod(mod)
 	authoredReturnType := metadata.ReturnType
-	if metadata.CheckReturnType.Self() != nil {
-		authoredReturnType = metadata.CheckReturnType
+	if metadata.AuthoredReturnType.Self() != nil {
+		authoredReturnType = metadata.AuthoredReturnType
 	}
 	returnType, ok, err := modInst.ModTypeFor(ctx, authoredReturnType.Self(), true)
 	if err != nil {
@@ -687,6 +687,16 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	view call.View,
 	req *dagql.CallRequest,
 ) error {
+	retainsWorkspace := fn.metadata.IsGenerator || (fn.metadata.IsCheck && req.Type.NamedType == "Check")
+	if ws, ok := WorkspaceFromContext(ctx); retainsWorkspace && ok {
+		id, err := ws.ID()
+		if err != nil {
+			return err
+		}
+		if err := req.SetImplicitInput(ctx, "boundWorkspace", dagql.NewID[*Workspace](id)); err != nil {
+			return err
+		}
+	}
 	// The agent spawn is composing is deliberately NOT stamped here: it is a
 	// fresh random handle per spawn, so recording it would make every module
 	// call made during composition (tool constructors, helpers) miss the cache

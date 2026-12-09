@@ -23,19 +23,22 @@ func (s checksSchema) Install(srv *dagql.Server) {
 	run.Spec.NoTelemetry = true
 	dagql.Fields[*core.Check]{
 		keptFromContent(dagql.NodeFunc("__withAddress", func(_ context.Context, check dagql.ObjectResult[*core.Check], args struct {
-			Address        string
-			CollectionItem bool `default:"false"`
+			Address          string
+			CollectionItem   bool   `default:"false"`
+			GeneratorAddress string `default:""`
 		}) (*core.Check, error) {
 			copy := check.Self().Clone()
 			copy.Address = args.Address
 			// Keep the artifact's identity separate from the cached check body.
 			copy.CollectionItem = args.CollectionItem
+			copy.StaleGenerator = args.GeneratorAddress
 			if copy.Unaddressed.Self() == nil {
 				copy.Unaddressed = check
 			}
 			return copy, nil
 		}).View(AllVersion).Args(
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
+			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
 		), checkFromContent),
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").Doc("Run the check and retain its result."),
 		run,
@@ -107,7 +110,7 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			return result, failure
 		}
 	}
-	result.Self().ReportResult(ctx, result.HitCache())
+	result.Self().ReportResult(ctx, result.HitCache(), check.Self().StaleGenerator)
 	if result.Self().Error.Valid {
 		failure = result.Self().Error.Value.Self()
 	}

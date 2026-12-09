@@ -24493,10 +24493,10 @@ func (r *WorkspaceSDK) Clients(ctx context.Context) ([]WorkspaceModule, error) {
 }
 
 // Generate the modules and clients managed by this SDK.
-func (r *WorkspaceSDK) Generate() *Changeset {
+func (r *WorkspaceSDK) Generate() *Generator {
 	q := r.query.Select("generate")
 
-	return &Changeset{
+	return &Generator{
 		query:     q,
 		refetchID: r.refetchID,
 	}

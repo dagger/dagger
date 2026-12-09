@@ -43,20 +43,6 @@ func TestArtifactCanonicalLocalPath(t *testing.T) {
 	require.Empty(t, bound.LocalPath())
 }
 
-func TestArtifactCanonicalStalePath(t *testing.T) {
-	module := &ModTreeNode{Name: "app", Parent: &ModTreeNode{}, WorkspaceMain: true}
-	generate := &ModTreeNode{Name: "clientCode", Parent: module}
-	for _, path := range [][]string{generate.CLIPath(), generate.CommandCLIPath()} {
-		entry := &Artifact{ModuleName: "app", Node: generate, Path: path, TypeName: "Generator"}
-		require.Equal(t, []string{"clientCode", "stale"}, entry.StaleArtifact().LocalPath())
-		require.Equal(t, "clientCode.stale", entry.StaleArtifact().StaticDimensionKey("name"))
-	}
-	root := &Artifact{Node: &ModTreeNode{}, TypeName: "Generator"}
-	require.Equal(t, []string{"stale"}, root.StaleArtifact().LocalPath())
-	mainRoot := &Artifact{ModuleName: "app", Node: module, TypeName: "Generator"}
-	require.Equal(t, []string{"stale"}, mainRoot.StaleArtifact().LocalPath())
-}
-
 func TestArtifactCanonicalLoadFailure(t *testing.T) {
 	entry := &Artifact{ModuleName: "app", TypeName: "Check", Path: []string{"app", "load"},
 		LoadFailure: &ModuleLoadFailure{Name: "app", Message: "module unavailable"}}

@@ -12,6 +12,7 @@ type Link struct {
 }
 
 type Links struct {
+	Generator       *Links `json:",omitempty"`
 	Typed, Untyped  *Link
 	CompleteSchema  bool     `json:",omitempty"`
 	TypedAbsent     []string `json:",omitempty"`
@@ -20,7 +21,6 @@ type Links struct {
 	UntypedPresence []string `json:",omitempty"`
 	TypedModule     bool     `json:",omitempty"`
 	UntypedModule   bool     `json:",omitempty"`
-	Stale           *Links   `json:",omitempty"`
 }
 
 func PathAbsentDimensions(paths Paths, target Path, typed bool) []string {
@@ -114,9 +114,6 @@ func PlanLink(paths Paths, target Path, complete, typed bool, cliName func(strin
 		if option.field {
 			slices.Sort(fieldPaths)
 			link.TypeKey = ShortTypeKey(slices.Compact(fieldPaths), target.Key)
-			if link.TypeKey == "/"+target.Key {
-				link.TypeKey = target.Key
-			}
 		}
 		return link
 	}

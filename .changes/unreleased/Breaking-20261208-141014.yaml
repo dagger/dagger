@@ -1,0 +1,6 @@
+kind: Breaking
+body: In the beta.32 GraphQL API, `@generate` fields that returned `Changeset` now return `Generator`. Select `.changeset` to get the generated changes or `.stale` to check whether generated files are up to date.
+time: 2026-12-08T14:10:14.811056-08:00
+custom:
+    Author: shykes
+    PR: "15348"

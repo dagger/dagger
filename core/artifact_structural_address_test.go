@@ -45,29 +45,6 @@ func TestArtifactAbsentPlanUsesCatalogAlias(t *testing.T) {
 	require.Equal(t, "dag+check://?!cell", uri)
 }
 
-func TestArtifactSyntheticStaleHasIndependentAbsenceProof(t *testing.T) {
-	generator := &Artifact{ModuleName: "grid", TypeName: "Generator", Path: []string{"grid", "generate"}}
-	catalog := &Artifacts{CompleteSchema: true, Entries: []*Artifact{generator}, AllPaths: artifact.Paths{
-		{Module: "grid", Type: "type:Generator", Key: "grid/generate"},
-		{Module: "grid", Type: "type:Check", Key: "grid/generate/stale"},
-		{Module: "grid", Type: "type:Check", Key: "grid/generate/stale", Dimensions: []string{"Cell"}},
-	}}
-	require.NoError(t, catalog.NameEntries())
-	require.Empty(t, generator.links.TypedAbsent)
-	stale := generator.StaleArtifact()
-	require.Equal(t, []string{"Cell"}, stale.links.TypedAbsent)
-	for _, opts := range []ArtifactURIOpts{{Canonical: true, TypeAssertion: true}, {Canonical: true, TypeAssertion: true, Full: true}} {
-		uri, err := stale.URI(opts)
-		require.NoError(t, err)
-		addr, err := dagaddress.Parse(uri)
-		require.NoError(t, err)
-		require.Contains(t, addr.Query, dagaddress.Pair{Dimension: "Cell", Absent: true})
-		if opts.Canonical && !opts.Full {
-			require.Equal(t, "grid/generate/stale", addr.Path)
-		}
-	}
-}
-
 func TestArtifactPathDefinitionsRetainModuleAndStructure(t *testing.T) {
 	cell := &ArtifactDimension{Identifier: "Cell", CollectionType: "Cell", Kind: "COLLECTION", Name: "cell", ItemType: "Check"}
 	parent := &Artifact{ModuleName: "alpha", TypeName: "Check", Path: []string{"shared"}}

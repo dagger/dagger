@@ -67,7 +67,7 @@ func (UpSuite) TestUpDirectSDK(ctx context.Context, t *testctx.T) {
 			require.NoError(t, err)
 			require.Contains(t, out, "web")
 			require.Contains(t, out, "redis")
-			require.Contains(t, out, "infra/database")
+			require.Contains(t, out, "infra.database")
 		})
 	}
 }
@@ -291,7 +291,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "check-service")
+		require.Regexp(t, `dag\+check:// .*OK`, out)
 	})
 
 	t.Run("short-form main ref via settings", func(ctx context.Context, t *testctx.T) {
@@ -457,7 +457,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "check-service")
+		require.Regexp(t, `dag\+check:// .*OK`, out)
 
 		// Filtered: only the named module loads up front; the referenced
 		// module (hello-with-services) must be loaded when the wiring
@@ -466,7 +466,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "check-service")
+		require.Regexp(t, `dag\+check:// .*OK`, out)
 	})
 
 	t.Run("dag address is a hard error", func(ctx context.Context, t *testctx.T) {
@@ -683,9 +683,9 @@ up.skip = ["redis"]
 
 	out, err := ctr.With(daggerExec("start", "-l", "-f=link")).CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "hello-with-services/web")
-	require.NotContains(t, out, "hello-with-services/redis")
-	require.Contains(t, out, "hello-with-services/infra/database")
+	require.Contains(t, out, "web")
+	require.NotContains(t, out, "redis")
+	require.Contains(t, out, "infra.database")
 }
 
 func (UpSuite) TestWorkspaceUpPortMapping(ctx context.Context, t *testctx.T) {
@@ -736,9 +736,9 @@ source = "../%s"
 				With(daggerExec("start", "-l", "-f=link")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "dag+service://"+tc.path+"/web")
-			require.Contains(t, out, "dag+service://"+tc.path+"/redis")
-			require.Contains(t, out, "dag+service://"+tc.path+"/infra/database")
+			require.Contains(t, out, "dag+service://?name=web")
+			require.Contains(t, out, "dag+service://?name=redis")
+			require.Contains(t, out, "dag+service://?name=infra.database")
 		})
 	}
 }
