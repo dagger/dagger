@@ -1586,7 +1586,8 @@ func (ModuleSuite) TestContextGitUnusableRepo(ctx context.Context, t *testctx.T)
 		_, err := brokenGit(c).With(daggerCall("optional-repo")).Sync(ctx)
 		require.Error(t, err)
 		require.NoError(t, c.Close())
-		require.Contains(t, logs.String(), "not a git repository")
+		// git 2.56 reworded this error (git commit 54a441bcea); older clients still print the old one.
+		require.Regexp(t, `not a git repository|gitfile does not point to a valid repository`, logs.String())
 	})
 
 	t.Run("optional repo resolves in a real repo", func(ctx context.Context, t *testctx.T) {
