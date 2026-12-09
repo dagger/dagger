@@ -96,7 +96,7 @@ func (r *runtime) eval(
 			return nil, returnRaisedError(ctx, fnCall, err)
 		}
 
-		if flushErr := query.Server.FlushSessionTelemetry(ctx); flushErr != nil {
+		if flushErr := query.Server.FlushSessionTracesAndLogs(ctx); flushErr != nil {
 			slog.Debug("failed to flush telemetry after Dang eval", "error", flushErr)
 		}
 

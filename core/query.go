@@ -237,8 +237,11 @@ type Server interface {
 	// resolve operator-managed volumes at exec time.
 	EngineVolumeState() EngineVolumeState
 
-	// Flush telemetry for all clients in the current session.
-	FlushSessionTelemetry(ctx context.Context) error
+	// Flush the current session's traces and logs, so that the spans and
+	// logs recorded so far are stored. Client metrics are not flushed: nothing
+	// that calls this reads them, and each client's metrics are collected by
+	// its own periodic reader and when it shuts down.
+	FlushSessionTracesAndLogs(ctx context.Context) error
 
 	// Name the current session: its trace and, for agent sessions, its engine
 	// archive. Only the session's main client may set it.

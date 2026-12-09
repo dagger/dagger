@@ -993,22 +993,46 @@ func (sess *daggerSession) StoreTelemetrySeenKey(key string) {
 }
 
 // inflightSessionTelemetryFlushes counts engine-wide concurrent session-level
-// telemetry flushes. Every flush fans out to every client in its session, so
-// concurrent flushes multiply pressure on the same client stores; the gauge makes
-// that amplification visible next to each flush's duration.
+// telemetry flushes. A flush that includes metrics fans out to every live
+// client runtime in its session, so concurrent flushes multiply pressure on
+// the same client stores; the gauge makes that amplification visible next to
+// each flush's duration.
 var inflightSessionTelemetryFlushes atomic.Int64
 
+// FlushTelemetry flushes the session's traces and logs, then the metrics of
+// every live client runtime. It is the barrier for callers that read or hand
+// out everything the session recorded so far: the CLI's end barrier, archive
+// lookups, the telemetry store's readers and client shutdown.
 func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "session", true)
+}
+
+// FlushTracesAndLogs flushes the session's trace and log providers and no
+// client's metrics. A caller that only needs the spans and logs it produced
+// stored uses it, because the metric flush fans out to every live client
+// runtime in the session, which grows with the session's concurrent calls.
+func (sess *daggerSession) FlushTracesAndLogs(ctx context.Context, reason string) error {
+	return sess.flushTelemetry(ctx, reason, "traces and logs", false)
+}
+
+// flushTelemetry flushes the session's trace and log providers, and the
+// metrics of every live client runtime when withMetrics is set. scope says
+// which kind of flush it is in the logs.
+func (sess *daggerSession) flushTelemetry(ctx context.Context, reason, scope string, withMetrics bool) error {
 	inflight := inflightSessionTelemetryFlushes.Add(1)
 	defer inflightSessionTelemetryFlushes.Add(-1)
 
-	clients := sess.clientMetricRuntimes()
+	var clients []*clientRuntime
+	if withMetrics {
+		clients = sess.clientMetricRuntimes()
+	}
 	sess.clientMu.RLock()
 	records := len(sess.clientRecords)
 	sess.clientMu.RUnlock()
 
 	lg := slog.With(
 		"sessionID", sess.sessionID,
+		"scope", scope,
 		"reason", reason,
 		"clients", records,
 		"inflightSessionFlushes", inflight)
@@ -1026,9 +1050,11 @@ func (sess *daggerSession) FlushTelemetry(ctx context.Context, reason string) er
 	if sess.loggerProvider != nil {
 		logDur = timedProviderOp(ctx, &errs, sess.loggerProvider.ForceFlush)
 	}
-	metricStart := time.Now()
-	errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
-	metricDur = time.Since(metricStart)
+	if withMetrics {
+		metricStart := time.Now()
+		errs = errors.Join(errs, runClientMetricOp(ctx, clients, "flush metrics", (*clientRuntime).flushMetrics))
+		metricDur = time.Since(metricStart)
+	}
 	logClientTelemetryOp(lg, "session telemetry flush", start, traceDur, logDur, metricDur, errs)
 	return errs
 }
@@ -4912,13 +4938,14 @@ func (srv *Server) SecretSalt() []byte {
 	return srv.secretSalt
 }
 
-// Provides access to the client's telemetry database.
-func (srv *Server) FlushSessionTelemetry(ctx context.Context) error {
+// FlushSessionTracesAndLogs stores the session's spans and logs recorded so
+// far, as core.Server documents. It flushes no client's metrics.
+func (srv *Server) FlushSessionTracesAndLogs(ctx context.Context) error {
 	record, err := srv.clientRecordFromContext(ctx)
 	if err != nil {
 		return err
 	}
-	return record.daggerSession.FlushTelemetry(ctx, "FlushSessionTelemetry API")
+	return record.daggerSession.FlushTracesAndLogs(ctx, "FlushSessionTracesAndLogs API")
 }
 
 func (srv *Server) ClientTelemetry(ctx context.Context, sessID, clientID string) (*clientdb.DB, error) {
