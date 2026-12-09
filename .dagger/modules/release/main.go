@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -197,6 +198,25 @@ func (r *Release) Publish( //nolint:gocyclo
 		// this is a public release
 		tags = append(tags, "latest")
 	}
+
+	cliDevOpts := clidev.CLIDevOpts{
+		// Dependencies don't inherit the workspace; forward it explicitly.
+		Ws: r.Workspace,
+	}
+	if version != "" {
+		cliDevOpts.Version = version
+	}
+	cliDev := clidev.New(cliDevOpts)
+	// Build the CLI while the engine builds; the CLI publish below reuses this
+	// build. A dry run uploads nothing, so the CLI still goes out after the
+	// engine, and a build error comes back from that publish.
+	var cliBuild sync.WaitGroup
+	if !dryRun {
+		cliBuild.Go(func() {
+			_, _ = cliDev.Publish(tag, commit, githubOrgName, clidev.CLIDevPublishOpts{DryRun: true}).Sync(ctx)
+		})
+	}
+
 	err := enginedev.New(r.Workspace).Publish(ctx, tags, enginedev.EngineDevPublishOpts{
 		Image:            registryImage,
 		RegistryUsername: registryUsername,
@@ -208,19 +228,12 @@ func (r *Release) Publish( //nolint:gocyclo
 	}
 	report.Artifacts = append(report.Artifacts, artifact)
 	engineArtifact := artifact
+	cliBuild.Wait()
 
 	artifact = &ReleaseReportArtifact{
 		Name: "🚗 CLI",
 		Tag:  tag,
 	}
-	cliDevOpts := clidev.CLIDevOpts{
-		// Dependencies don't inherit the workspace; forward it explicitly.
-		Ws: r.Workspace,
-	}
-	if version != "" {
-		cliDevOpts.Version = version
-	}
-	cliDev := clidev.New(cliDevOpts)
 	switch {
 	case !dryRun && len(engineArtifact.Errors) > 0:
 		// The CLI pulls the engine image matching its version on first use,
