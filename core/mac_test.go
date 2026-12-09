@@ -216,6 +216,19 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.NotEqual(t, output, containerOutput)
 	require.Equal(t, containerOutput, selectAction(second, secondInput, containerSpec))
 
+	selectedSpec := containerSpec
+	selectedSpec.Action.FullWorkspace = false
+	selectedSpec.Action.Outputs = []string{"build"}
+	selectedOutput := selectAction(first, firstInput, selectedSpec)
+	require.NotEqual(t, containerOutput, selectedOutput)
+	require.Equal(t, selectedOutput, selectAction(second, secondInput, selectedSpec))
+	noOutputsSpec := selectedSpec
+	noOutputsSpec.Action.Outputs = []string{}
+	noOutputs := selectAction(first, firstInput, noOutputsSpec)
+	require.NotEqual(t, containerOutput, noOutputs)
+	require.NotEqual(t, selectedOutput, noOutputs)
+	require.Equal(t, noOutputs, selectAction(second, secondInput, noOutputsSpec))
+
 	sharedSpec := containerSpec
 	sharedSpec.AllowSharedMachine = true
 	sharedOutput := selectAction(first, firstInput, sharedSpec)
@@ -245,7 +258,7 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	require.NotEqual(t, queriedOutput, selectAction(sibling, siblingInput, queriedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(first, firstInput, queriedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(second, secondInput, queriedSpec))
-	require.EqualValues(t, 15, runs.Load())
+	require.EqualValues(t, 17, runs.Load())
 
 	require.NoError(t, cache.ReleaseSession(first, "first"))
 	require.NoError(t, cache.ReleaseSession(second, "second"))
@@ -258,10 +271,12 @@ func TestMacActionCacheUsesWorkspaceContent(t *testing.T) {
 	changed.CopyReplay = []macCopyReplayKey{firstFile, secondFile}
 	require.Equal(t, copied, selectAction(third, thirdInput, changed))
 	require.Equal(t, containerOutput, selectAction(third, thirdInput, containerSpec))
+	require.Equal(t, selectedOutput, selectAction(third, thirdInput, selectedSpec))
+	require.Equal(t, noOutputs, selectAction(third, thirdInput, noOutputsSpec))
 	require.Equal(t, sharedOutput, selectAction(third, thirdInput, sharedSpec))
 	require.Equal(t, nestedOutput, selectAction(third, thirdInput, nestedSpec))
 	require.NotEqual(t, queriedOutput, selectAction(third, thirdInput, queriedSpec))
-	require.EqualValues(t, 16, runs.Load())
+	require.EqualValues(t, 18, runs.Load())
 }
 
 func TestMacCopyCacheRejectsSystemReplay(t *testing.T) {

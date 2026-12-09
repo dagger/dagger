@@ -88,7 +88,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("secret").Doc("Secret whose value the command receives.")),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.").
-			Args(execArgs...),
+			Args(append(slices.Clone(execArgs), dagql.Arg("outputs").Doc("Paths to keep, relative to a working directory inside the workspace. A missing path removes the original entry. An empty list keeps the original workspace. If omitted, keep the full workspace."))...),
 		dagql.FuncWithDynamicInputs("withSystemExec", s.systemExec, s.observeSystemExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.").
 			Args(execArgs...),
@@ -161,31 +161,50 @@ func observePrivateMac[T dagql.Typed, A any](ctx context.Context, _ dagql.Object
 	return core.ObservePrivateMac(ctx)
 }
 
-type macExecArgs struct {
+type MacExecArgs struct {
 	Args                  []string
 	NoCache               bool `default:"false"`
 	TimeoutSeconds        int  `default:"0"`
 	DisableDaggerInDagger bool `default:"false"`
 }
 
-func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
-	return core.MacContainerExec(ctx, c, core.MacContainerExecArgs(a))
+func (a MacExecArgs) coreArgs() core.MacContainerExecArgs {
+	return core.MacContainerExecArgs{
+		Args: a.Args, NoCache: a.NoCache, TimeoutSeconds: a.TimeoutSeconds,
+		DisableDaggerInDagger: a.DisableDaggerInDagger,
+	}
 }
 
-func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, req *dagql.CallRequest) error {
+type macWorkspaceExecArgs struct {
+	MacExecArgs
+	Outputs dagql.Optional[dagql.ArrayInput[dagql.String]]
+}
+
+func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macWorkspaceExecArgs) (*core.MacContainer, error) {
+	args := a.coreArgs()
+	if a.Outputs.Valid {
+		args.Outputs = make([]string, len(a.Outputs.Value))
+		for i, output := range a.Outputs.Value {
+			args.Outputs[i] = string(output)
+		}
+	}
+	return core.MacContainerExec(ctx, c, args)
+}
+
+func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macWorkspaceExecArgs, req *dagql.CallRequest) error {
 	// Earlier versions of withExec captured the VM filesystem by default.
 	if err := req.SetImplicitInput(ctx, "macContainerExecVersion", dagql.Int(2)); err != nil {
 		return err
 	}
-	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a), false)
+	return core.ObserveMacContainerExec(ctx, c.Self(), a.coreArgs(), false)
 }
 
-func (macSchema) systemExec(ctx context.Context, c *core.MacContainer, a macExecArgs) (*core.MacContainer, error) {
-	return core.MacContainerSystemExec(ctx, c, core.MacContainerExecArgs(a))
+func (macSchema) systemExec(ctx context.Context, c *core.MacContainer, a MacExecArgs) (*core.MacContainer, error) {
+	return core.MacContainerSystemExec(ctx, c, a.coreArgs())
 }
 
-func (macSchema) observeSystemExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macExecArgs, _ *dagql.CallRequest) error {
-	return core.ObserveMacContainerExec(ctx, c.Self(), core.MacContainerExecArgs(a), true)
+func (macSchema) observeSystemExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a MacExecArgs, _ *dagql.CallRequest) error {
+	return core.ObserveMacContainerExec(ctx, c.Self(), a.coreArgs(), true)
 }
 
 func (macSchema) sync(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], _ struct{}) (dagql.ObjectResult[*core.MacContainer], error) {

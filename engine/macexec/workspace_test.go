@@ -208,6 +208,52 @@ sub sample_processes {
 	require.FileExists(t, filepath.Join(filepath.Dir(root), "machine-file"))
 }
 
+func TestSelectedMacWorkspaceCapture(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the macOS tar implementation")
+	}
+	src := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(src, "src"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "src", "obsolete"), []byte("old"), 0600))
+	packed, err := PrepareWorkspace(t.Context(), src)
+	require.NoError(t, err)
+	defer packed.Close()
+	key := make([]byte, 16)
+	_, err = rand.Read(key)
+	require.NoError(t, err)
+	root := fmt.Sprintf("/private/tmp/dagger-mac-container-%x/container", key)
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
+
+	run := func(outputs, shell string, paths ...string) {
+		t.Helper()
+		args := []string{"workspace.pl", "--container-root", root, "src", "", string(actionBatch), outputs}
+		args = append(args, paths...)
+		args = append(args, "/bin/sh", "-ec", shell)
+		cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", args...)
+		cmd.Dir = packed.dir
+		log, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", log)
+	}
+	run("3", "test ! -e build; mkdir build; echo new > build/tool; rm obsolete; touch ignored", "obsolete", "build/tool", "missing")
+	require.NoError(t, WithWorkspaceOutputs(t.Context(), packed.dir, []string{"src/obsolete", "src/build/tool", "src/missing"}, func(root string) error {
+		tool, err := os.ReadFile(filepath.Join(root, "src", "build", "tool"))
+		require.NoError(t, err)
+		require.Equal(t, "new\n", string(tool))
+		require.NoFileExists(t, filepath.Join(root, "src", "obsolete"))
+		require.NoFileExists(t, filepath.Join(root, "src", "missing"))
+		require.NoFileExists(t, filepath.Join(root, "src", "ignored"))
+		return nil
+	}))
+	run("1", "cd ..; rm -rf src", "obsolete")
+	require.NoError(t, WithWorkspaceOutputs(t.Context(), packed.dir, []string{"src/obsolete"}, func(root string) error {
+		require.NoDirExists(t, filepath.Join(root, "src"))
+		return nil
+	}))
+	require.NoError(t, os.Remove(filepath.Join(packed.dir, outputArchive)))
+	run("0", "touch ignored")
+	require.NoFileExists(t, filepath.Join(packed.dir, outputArchive))
+}
+
 func TestFailedMacWorkspaceIsAvailableToDebugger(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("requires the macOS tar implementation")

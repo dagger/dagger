@@ -90,6 +90,9 @@ func (a Action) Validate() error {
 	if a.FullWorkspace && len(a.Outputs) > 0 {
 		return errors.New("full Mac workspace output cannot include individual paths")
 	}
+	if len(a.Outputs) > 0 && path.IsAbs(a.Workdir) {
+		return errors.New("Mac outputs require a working directory inside the workspace")
+	}
 	return ValidateOutputPaths(a.Outputs)
 }
 
@@ -638,7 +641,7 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 			return err
 		}
 		validationCtx, validation := startMacSpan(ctx, "Validate Mac output archive")
-		entries, bytes, err := validateWorkspaceOutputs(validationCtx, p, actionOutputPaths(a))
+		entries, bytes, err := validateWorkspaceOutputs(validationCtx, p, a.WorkspaceOutputPaths())
 		endMacSpan(validation, &err)
 		if err != nil {
 			return err
@@ -658,7 +661,8 @@ func downloadOutputs(ctx context.Context, c *rc.Client, a Action, ec *rexec.Cont
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
 }
 
-func actionOutputPaths(a Action) []string {
+// WorkspaceOutputPaths returns the output paths relative to the workspace root.
+func (a Action) WorkspaceOutputPaths() []string {
 	if a.FullWorkspace {
 		return []string{"."}
 	}

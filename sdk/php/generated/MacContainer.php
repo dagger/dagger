@@ -120,6 +120,7 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
         ?bool $noCache = false,
         ?int $timeoutSeconds = 0,
         ?bool $disableDaggerInDagger = false,
+        ?array $outputs = null,
     ): MacContainer {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExec');
         $innerQueryBuilder->setArgument('args', $args);
@@ -131,6 +132,9 @@ class MacContainer extends Client\AbstractObject implements Client\IdAble, Node
         }
         if (null !== $disableDaggerInDagger) {
         $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
+        }
+        if (null !== $outputs) {
+        $innerQueryBuilder->setArgument('outputs', $outputs);
         }
         return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
