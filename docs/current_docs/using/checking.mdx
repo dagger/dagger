@@ -19,11 +19,11 @@ dagger check -l
 ```
 
 ```text
-MODULE         GO-PACKAGE  GO-TEST  GOLANGCI-LINT-PROJECT  CHECK  DESCRIPTION
-dang-sdk                                                   stale  staleness check: re-generate modules and clients managed by the Dang SDK
-go             *                                           stale  staleness check: run go generate in this package
-go             *           *                               test   Run this test.
-golangci-lint                       *                      lint   Run golangci-lint in this project.
+MODULE         GO-GENERATOR  GO-PACKAGE  GO-TEST  GOLANGCI-LINT-PROJECT  CHECK  DESCRIPTION
+dang-sdk                                                                 stale  staleness check: re-generate modules and clients managed by the Dang SDK
+go             *                                                         stale  staleness check: run go generate in this directory
+go                           *           *                               test   Run this test.
+golangci-lint                                     *                      lint   Run golangci-lint in this project.
 # Use --all to expand collections and list each item.
 ```
 
@@ -34,15 +34,15 @@ dagger check -l --all
 ```
 
 ```text
-MODULE         GOLANGCI-LINT-PROJECT  GO-PACKAGE  GO-TEST       CHECK  DESCRIPTION
-dang-sdk                                                        stale  staleness check: re-generate modules and clients managed by the Dang SDK
-golangci-lint  .                                                lint   Run golangci-lint in this project.
-go                                    .                         stale  staleness check: run go generate in this package
-go                                    store                     stale  staleness check: run go generate in this package
-go                                    version                   stale  staleness check: run go generate in this package
-go                                    .           TestHello     test   Run this test.
-go                                    store       TestDatabase  test   Run this test.
-go                                    store       TestFixture   test   Run this test.
+MODULE         GOLANGCI-LINT-PROJECT  GO-GENERATOR  GO-PACKAGE  GO-TEST       CHECK  DESCRIPTION
+dang-sdk                                                                      stale  staleness check: re-generate modules and clients managed by the Dang SDK
+golangci-lint  .                                                              lint   Run golangci-lint in this project.
+go                                    .                                       stale  staleness check: run go generate in this directory
+go                                    store                                   stale  staleness check: run go generate in this directory
+go                                    version                                 stale  staleness check: run go generate in this directory
+go                                                  .           TestHello     test   Run this test.
+go                                                  store       TestDatabase  test   Run this test.
+go                                                  store       TestFixture   test   Run this test.
 ```
 
 A row with `*` is listed even when the module found no items. If a module's rows disappear with `--all`, it found nothing to check, which usually means the project lacks the config file the module looks for, such as `.golangci.yml`.
@@ -54,7 +54,6 @@ dagger check -l --all --format=cli --go-package=store
 ```
 
 ```text
---go --go-package=store --check=stale            # staleness check: run go generate in this package
 --go --go-package=store --go-test=TestDatabase   # Run this test.
 --go --go-package=store --go-test=TestFixture    # Run this test.
 ```
@@ -227,7 +226,7 @@ dagger check --fail-fast
 
 ## Checks and generators
 
-Each generator returns a `Changeset`. Its `stale` field is a `Check` that passes when the changeset is empty. For example, `dag://go/packages/generate/stale` checks `dag://go/packages/generate`.
+Each generator returns a `Changeset`. Its `stale` field is a `Check` that passes when the changeset is empty. For example, `dag://go/generators/generate/stale` checks `dag://go/generators/generate`.
 
 Generated-file checks run by default, together with annotated check functions. Use `--generated=false` to skip generated-file checks:
 

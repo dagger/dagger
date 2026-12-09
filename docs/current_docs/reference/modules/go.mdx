@@ -23,8 +23,8 @@ dagger module install dagger.io/go
 | Address | Kind | What it does |
 | --- | --- | --- |
 | `go/packages/tests/test` | Check | Runs the selected tests, one `go test` per package |
-| `go/packages/generate` | Generator | Runs `go generate` in the selected packages |
-| `go/packages/generate/stale` | Check | Fails when `go generate` would change a committed file |
+| `go/generators/generate` | Generator | Runs `go generate` in the selected directories |
+| `go/generators/generate/stale` | Check | Fails when `go generate` would change a committed file |
 
 ```bash
 dagger check --go                     # run every Go check
@@ -42,15 +42,17 @@ as spans in the Dagger TUI and Dagger Cloud.
 | `--go-package` | `packages` | Package directory, relative to the workspace root, such as `sdk/go/cmd/dagger`. The root package is `.` |
 | `--go-test` | `tests`, on a package | Test, fuzz, or example function name, such as `TestConnect` |
 | `--go-platform` | `platforms`, on a package | `GOOS/GOARCH` pair, such as `linux/arm64` |
+| `--go-generator` | `generators` | Directory with a `//go:generate` line, relative to the workspace root |
 
-List the keys with `dagger list go-packages -a`, `dagger list go-tests -a`, and
-`dagger list go-platforms -a`. Combine the flags to narrow a selection:
+List the keys with `dagger list go-packages -a`, `dagger list go-tests -a`,
+`dagger list go-platforms -a`, and `dagger list go-generators -a`. Combine the
+flags to narrow a selection:
 
 ```bash
 dagger check --go-package=sdk/go                          # every check in one package
 dagger check --go-test=TestConnect                        # TestConnect in every package that has one
 dagger check --go-package=sdk/go --go-test=TestConnect    # one test
-dagger generate --go-package=sdk/go/internal/gen          # one generator
+dagger generate --go-generator=sdk/go/internal/gen        # one generator
 ```
 
 A test name in two packages is two keys, so `--go-test` alone selects both and
@@ -127,14 +129,15 @@ module, with the same rules as `test`, and applies in every module:
 
 ## Generate code
 
-`go/packages/generate` runs `go generate .` in each selected package, and
-returns the result as a changeset to review before applying.
+`go/generators/generate` runs `go generate .` in a directory, and returns the
+result as a changeset to review before applying.
 
-The selected packages of one Go module run together, in lexical path order, and
-share a container, so a later command can use an earlier one's output. With
-every package selected, that is `go generate ./...` for each Go module. A
-package generated on its own runs against the committed source of the others.
-Go modules run independently.
+Each directory with a `//go:generate` line that the `generate` setting selects
+is a generator, keyed by its path in the `generators` collection, which covers
+the workspace's Go modules. Other directories have none.
+
+A generator runs against the committed source, alone: it does not see what the
+generators of other directories write.
 
 A directory can pick the container its generators run in with
 `//go:generate:container`, naming a workspace container such as

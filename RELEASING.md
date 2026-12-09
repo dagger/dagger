@@ -399,14 +399,13 @@ after a successful publish job.
 
   ```console
   dagger generate 'release:*target-version' -y
-  dagger generate 'dag://?golang-package=sdk/go/engineconn&name=generate' -y
+  dagger generate 'dag://?golang-generator=sdk/go/engineconn&name=generate' -y
   ```
 
   The second command runs only the Go generator of `sdk/go/engineconn`, which
-  writes the only Go file derived from `internal/version/VERSION`. Selecting
-  every Go package's generator (`golang:modules:packages:generate`) runs
-  hundreds of them, and during `v1.0.0-beta.29` that made the engine
-  unreachable. The two selections can't be combined in one command.
+  writes the only Go file derived from `internal/version/VERSION`.
+  `golang:generators:generate` would run every Go generator in the repository.
+  The two selections can't be combined in one command.
 
   This updates source files for the next release. Already-published artifacts and
   the versioned docs snapshot stay at the released version; `current_docs` is the
