@@ -20,7 +20,7 @@ import (
 type macSchema struct{}
 
 const macAPIViewVersion = "v1.0.0-beta.32"
-const macContainerExecVersion = 3
+const macContainerExecVersion = 4
 const macMachineInternalView = dagql.ExactView("internal-mac-machine")
 
 const (
@@ -423,10 +423,6 @@ func (macSchema) directory(ctx context.Context, c *core.MacContainer, a struct{ 
 		}
 		p = "result"
 	}
-	projected, ok, err := core.ProjectMacWorkspace(ctx, src, p, false)
-	if ok || err != nil {
-		return projected, err
-	}
 	return macSelectDirectory(ctx, src, "directory", macPathArg(p))
 }
 
@@ -445,13 +441,6 @@ func (macSchema) file(ctx context.Context, c *core.MacContainer, a struct{ Path 
 			return f, err
 		}
 		p = "result"
-	}
-	projected, ok, err := core.ProjectMacWorkspace(ctx, src, p, true)
-	if err != nil {
-		return f, err
-	}
-	if ok {
-		src, p = projected, path.Base(p)
 	}
 	err = dagql.CurrentDagqlServer(ctx).Select(ctx, src, &f, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg(p)}})
 	return

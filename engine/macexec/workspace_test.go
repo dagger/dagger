@@ -147,7 +147,7 @@ func TestMacWorkspaceHeadersRejectInvalidPaths(t *testing.T) {
 
 func TestCapturedWorkspaceMustRestoreBeforeSavingMachine(t *testing.T) {
 	output := t.TempDir()
-	require.NoError(t, writeWorkspaceIndex(output, []workspaceRecord{
+	require.NoError(t, writeWorkspaceIndex(output, "", []workspaceRecord{
 		{Header: tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0755}},
 		{Header: tar.Header{
 			Name: "tool", Typeflag: tar.TypeReg, Mode: 0755,

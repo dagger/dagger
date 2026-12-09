@@ -100,6 +100,17 @@ func TestMacContainerExecProjectsWorkspace(t *testing.T) {
 	require.Equal(t, "src/build/binary", projection.ProjectionPath)
 	require.True(t, projection.ProjectFile)
 	require.Same(t, action.Self(), projection.Output.Self())
+
+	require.NoError(t, srv.Select(ctx, subtree, &file,
+		dagql.Selector{Field: "directory", Args: []dagql.NamedInput{macPathArg("nested")}},
+		dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg("relative-link")}},
+	))
+	fileParent = file.Self().Lazy.(*core.FileSubfileLazy).Parent
+	projection = fileParent.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.Equal(t, "src/build/nested/relative-link", projection.ProjectionPath)
+	require.True(t, projection.ProjectFile)
+	require.Same(t, action.Self(), projection.Output.Self())
+
 }
 
 func TestMacContainerSystemExecRejectsSecrets(t *testing.T) {

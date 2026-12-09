@@ -429,9 +429,16 @@ func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Direc
 // ProjectMacWorkspace selects a path directly from a captured action.
 func ProjectMacWorkspace(ctx context.Context, workspace dagql.ObjectResult[*Directory], name string, file bool) (result dagql.ObjectResult[*Directory], ok bool, err error) {
 	lazy, ok := workspace.Self().Lazy.(*MacWorkspaceLazy)
-	if !ok || lazy.Output.Self() == nil || lazy.ProjectionPath != "" {
+	if !ok || lazy.Output.Self() == nil || lazy.ProjectFile {
 		return result, false, nil
 	}
+	// Keep nested selections relative to the original capture so a symlink
+	// can refer to a sibling outside an intermediate directory.
+	err = macexec.LocalPath(name, false)
+	if err != nil {
+		return result, true, err
+	}
+	name = path.Join(lazy.ProjectionPath, name)
 	id, err := lazy.Output.ID()
 	if err != nil {
 		return result, true, err

@@ -175,7 +175,7 @@ func (*MacTenant) TypeDescription() string {
 	return "A native macOS workspace with declared inputs and outputs."
 }
 
-const macActionWorkspaceFormat = 1
+const macActionWorkspaceFormat = 2
 
 type MacActionSpec struct {
 	WorkspaceFormat    int  `json:",omitempty"`
