@@ -46,11 +46,11 @@ source = ".dagger/modules/engine-tests"
 source = ".dagger/modules/go-client-dev"
 legacy-default-path = true
 
-[modules.golang]
+[modules.go]
 source = "github.com/dagger/go@v0.5.0"
 legacy-default-path = true
 
-[modules.golang.settings]
+[modules.go.settings]
 base = "dag://dagger-dev/go-base"
 generate = [
   "dagql/**",
