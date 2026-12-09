@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"go.etcd.io/bbolt/errors"
 )
@@ -119,6 +120,11 @@ type bucketData struct {
 	seq  uint64
 	gen  uint64
 	id   uint64
+	// bytes is what this version holds: itself, each of its entries, their keys
+	// and values, and the bytes of each bucket under it. A write transaction
+	// changes it only for the versions it owns, which it keeps current as it
+	// writes (addBytes), so a version is read at one number however deep it is.
+	bytes int64
 	// ro is the read-only handle every read transaction shares for this
 	// version, made by the first to open it. Only committed versions get one.
 	ro atomic.Pointer[Bucket]
@@ -309,6 +315,95 @@ type DB struct {
 	closed atomic.Bool
 }
 
+const (
+	nodeBytes = int64(unsafe.Sizeof(node{}))
+	// bucketDataBytes is what each version of a bucket takes: its struct, and
+	// the read-only handle that the first read transaction to open the version
+	// leaves on it (bucketData.ro), which lives as long as the version does.
+	// The handle is counted for every version, though a version that is never
+	// opened has none: a busy engine opens nearly every bucket it keeps (the
+	// handles are about as many as the buckets), and they do not grow with the
+	// reads, only with the stored buckets.
+	bucketDataBytes = int64(unsafe.Sizeof(bucketData{})) + int64(unsafe.Sizeof(Bucket{}))
+)
+
+// sizeClasses are the sizes of the Go allocator's classes from 16 bytes to
+// 32 KiB (runtime/sizeclasses.go): an allocation takes the smallest class that
+// holds it.
+var sizeClasses = [...]int{
+	16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256,
+	288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 896, 1024, 1152,
+	1280, 1408, 1536, 1792, 2048, 2304, 2688, 3072, 3200, 3456, 4096, 4864, 5376,
+	6144, 6528, 6784, 6912, 8192, 9472, 9728, 10240, 10880, 12288, 13568, 14336,
+	16384, 18432, 19072, 20480, 21760, 24576, 27264, 28672, 32768,
+}
+
+// heapBytes is what an allocation of n bytes takes from the heap: the smallest
+// size class that holds it, a multiple of the page size above the largest, and
+// n rounded up to a word below 16 bytes, where the allocator packs the small
+// ones together. A key and value share one allocation, and the counts of the
+// database follow the heap, not the lengths, since each entry of a busy
+// engine's metadata is a few dozen bytes, where the class's slack is a fifth
+// of them.
+func heapBytes(n int) int64 {
+	switch {
+	case n <= 0:
+		return 0
+	case n < 16:
+		return int64(n+7) &^ 7
+	case n > sizeClasses[len(sizeClasses)-1]:
+		return int64(n+8191) &^ 8191
+	}
+	lo, hi := 0, len(sizeClasses)-1
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if sizeClasses[mid] < n {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return int64(sizeClasses[lo])
+}
+
+// MemoryBytes is the memory the committed version of the database holds: each
+// of its entries, a bucket's version, the keys and the values. Versions that
+// only a running read transaction keeps, and the transactions' own handles, are
+// not counted. Each bucket version holds its own count, so this reads one number.
+func (db *DB) MemoryBytes() int64 { return db.root.Load().bytes }
+
+// openDBs are the databases opened and not yet closed.
+var openDBs struct {
+	sync.Mutex
+	set map[*DB]struct{}
+}
+
+// TotalMemoryBytes is MemoryBytes summed over every database open now.
+func TotalMemoryBytes() int64 {
+	openDBs.Lock()
+	defer openDBs.Unlock()
+	var total int64
+	for db := range openDBs.set {
+		total += db.MemoryBytes()
+	}
+	return total
+}
+
+func (db *DB) register() {
+	openDBs.Lock()
+	defer openDBs.Unlock()
+	if openDBs.set == nil {
+		openDBs.set = map[*DB]struct{}{}
+	}
+	openDBs.set[db] = struct{}{}
+}
+
+func (db *DB) unregister() {
+	openDBs.Lock()
+	defer openDBs.Unlock()
+	delete(openDBs.set, db)
+}
+
 func (db *DB) Path() string     { return db.path }
 func (db *DB) GoString() string { return fmt.Sprintf("bolt.DB{path:%q}", db.path) }
 func (db *DB) String() string   { return fmt.Sprintf("DB<%q>", db.path) }
@@ -497,6 +592,32 @@ func (b *Bucket) cur() *bucketData {
 	return b.data
 }
 
+// live is whether b, and every bucket above it, is still in the database. A
+// write through a handle that is not changes nothing the database holds, so it
+// adds nothing to the byte counts (addBytes).
+func (b *Bucket) live() bool {
+	for a := b; a != nil; a = a.parent {
+		a.cur()
+		if a.detached {
+			return false
+		}
+	}
+	return true
+}
+
+// addBytes adds delta to the bytes of b's version and of each version above it,
+// for a write that b's mutable has just made to b's version. Mutable made every
+// one of those versions the transaction's own, so none is shared with a
+// committed version.
+func (b *Bucket) addBytes(delta int64) {
+	if !b.live() {
+		return
+	}
+	for a := b; a != nil; a = a.parent {
+		a.data.bytes += delta
+	}
+}
+
 // mutable makes b's data owned by the write transaction, linking the new
 // version into its parent.
 func (b *Bucket) mutable() *bucketData {
@@ -504,7 +625,7 @@ func (b *Bucket) mutable() *bucketData {
 	if d.gen == b.tx.gen {
 		return d
 	}
-	d = &bucketData{root: d.root, seq: d.seq, gen: b.tx.gen, id: d.id}
+	d = &bucketData{root: d.root, seq: d.seq, gen: b.tx.gen, id: d.id, bytes: d.bytes}
 	b.data = d
 	if b.parent != nil && !b.detached {
 		pd := b.parent.mutable()
@@ -574,9 +695,10 @@ func (b *Bucket) CreateBucket(key []byte) (*Bucket, error) {
 func (b *Bucket) create(key []byte) *Bucket {
 	d := b.mutable()
 	b.tx.db.ids++
-	nd := &bucketData{gen: b.tx.gen, id: b.tx.db.ids}
+	nd := &bucketData{gen: b.tx.gen, id: b.tx.db.ids, bytes: bucketDataBytes}
 	k := bytes.Clone(key)
 	d.root = upsert(d.root, k, k, uint32(len(k)), nd, prio(k), b.tx.gen)
+	b.addBytes(nodeBytes + heapBytes(len(k)) + bucketDataBytes)
 	b.tx.relinks++
 	b.seen = b.tx.relinks
 	c := b.tx.handle()
@@ -613,6 +735,7 @@ func (b *Bucket) DeleteBucket(key []byte) error {
 	}
 	d := b.mutable()
 	d.root = remove(d.root, key, b.tx.gen)
+	b.addBytes(-(nodeBytes + heapBytes(len(n.kv)) + n.bkt.bytes))
 	b.tx.relinks++
 	b.seen = b.tx.relinks
 	return nil
@@ -653,7 +776,18 @@ func (b *Bucket) Put(key []byte, value []byte) error {
 	} else {
 		p = prio(key)
 	}
+	// An entry this transaction already wrote is replaced in place, so its
+	// old size is read before upsert.
+	var oldLen int
+	if n != nil {
+		oldLen = len(n.kv)
+	}
 	d.root = upsert(d.root, kv[:len(key)], kv, uint32(len(key)), nil, p, b.tx.gen)
+	if n != nil {
+		b.addBytes(heapBytes(len(kv)) - heapBytes(oldLen))
+	} else {
+		b.addBytes(nodeBytes + heapBytes(len(kv)))
+	}
 	return nil
 }
 
@@ -670,6 +804,7 @@ func (b *Bucket) Delete(key []byte) error {
 	}
 	d := b.mutable()
 	d.root = remove(d.root, key, b.tx.gen)
+	b.addBytes(-(nodeBytes + heapBytes(len(n.kv))))
 	return nil
 }
 
