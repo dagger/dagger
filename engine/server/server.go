@@ -1407,11 +1407,13 @@ func (srv *Server) DagqlCacheEntries() int {
 	return srv.engineCache.Size()
 }
 
-func (srv *Server) DagqlCacheMetadataEstimatedBytes() int64 {
+// DagqlCacheMetadataEstimate returns the engine cache's metadata estimate: the
+// counts it is built from, each byte term and the total, read together.
+func (srv *Server) DagqlCacheMetadataEstimate() dagql.CacheMetadataEstimate {
 	if srv.engineCache == nil {
-		return 0
+		return dagql.CacheMetadataEstimate{}
 	}
-	return srv.engineCache.MetadataEstimate().EstimatedBytes
+	return srv.engineCache.MetadataEstimate()
 }
 
 func (srv *Server) DagqlCacheEntryStats() dagql.CacheEntryStats {
@@ -1511,4 +1513,33 @@ func snapshotMemoryBytes(manager bkcache.SnapshotManager) func() int64 {
 	return func() int64 {
 		return bolt.TotalMemoryBytes() + manager.MemoryBytes()
 	}
+}
+
+// ExternalMemory is what the engine holds in memory for its snapshots, by
+// source: the maps of the snapshot manager, in the groups that add up to them,
+// and the metadata databases of containerd.
+type ExternalMemory struct {
+	SnapshotManagerParts []bkcache.MemoryPart
+	MetadataDB           int64
+}
+
+// SnapshotManager returns the sum of the parts of the snapshot manager's maps.
+func (m ExternalMemory) SnapshotManager() int64 {
+	var n int64
+	for _, part := range m.SnapshotManagerParts {
+		n += part.Bytes
+	}
+	return n
+}
+
+// ExternalMemory returns the two sources of what snapshotMemoryBytes reports,
+// the snapshot manager with its parts, and the metadata databases of containerd,
+// each read once.
+func (srv *Server) ExternalMemory() ExternalMemory {
+	var m ExternalMemory
+	if parter, ok := srv.workerCache.(interface{ MemoryParts() []bkcache.MemoryPart }); ok {
+		m.SnapshotManagerParts = parter.MemoryParts()
+	}
+	m.MetadataDB = bolt.TotalMemoryBytes()
+	return m
 }

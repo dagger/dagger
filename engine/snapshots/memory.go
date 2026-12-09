@@ -281,3 +281,31 @@ func (s *metadataStore) memoryBytes() int64 {
 func (cm *snapshotManager) MemoryBytes() int64 {
 	return cm.mem.total() + cm.metadataStore.memoryBytes()
 }
+
+// MemoryPart is one group of the manager's maps and the bytes it counts.
+type MemoryPart struct {
+	Name  string
+	Bytes int64
+}
+
+// MemoryParts returns the groups that MemoryBytes adds up, so that each can be
+// set against the part of the heap that holds it: the records, the imported
+// layers, the blobs recorded for each snapshot and those attached to every
+// owner, the owner leases, the snapshots' metadata and the content-hash files.
+// Like MemoryBytes it takes no lock, and each part is read once, so the parts of
+// one call add up to the total of that reading.
+func (cm *snapshotManager) MemoryParts() []MemoryPart {
+	hashFiles := int64(0)
+	if cm.metadataStore.hashFiles != nil {
+		hashFiles = cm.metadataStore.hashFiles.bytes.Load()
+	}
+	return []MemoryPart{
+		{"records", cm.mem.records.Load()},
+		{"imported", cm.mem.imported.Load()},
+		{"content", cm.mem.content.Load()},
+		{"owned", cm.mem.owned.Load()},
+		{"leases", cm.mem.leases.Load()},
+		{"metadata", cm.metadataStore.bytes.Load()},
+		{"hash_files", hashFiles},
+	}
+}

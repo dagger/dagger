@@ -374,6 +374,60 @@ func liveHeapBytes() uint64 {
 	return m.HeapAlloc
 }
 
+// The parts of the manager's byte count are the groups of its maps, each grows
+// with the writes to the maps it counts, and they add up to the total.
+func TestMemoryPartsAddUpToMemoryBytes(t *testing.T) {
+	t.Parallel()
+
+	cm := &snapshotManager{
+		metadataStore:          newMetadataStore(),
+		records:                map[string]*cacheRecord{},
+		snapshotContentDigests: map[string]map[digest.Digest]struct{}{},
+		snapshotContentOwned:   map[string]map[digest.Digest]struct{}{},
+		importedLayerByBlob:    map[ImportedLayerBlobKey]string{},
+		importedLayerByDiff:    map[ImportedLayerDiffKey]string{},
+		snapshotOwnerLeases:    map[string]map[string]struct{}{},
+		leaseOwnedSnapshots:    map[string]map[string]struct{}{},
+	}
+	files, err := newContentHashFiles(t.TempDir())
+	require.NoError(t, err)
+	cm.metadataStore.hashFiles = files
+
+	parts := func() map[string]int64 {
+		got := map[string]int64{}
+		var sum int64
+		for _, part := range cm.MemoryParts() {
+			_, dup := got[part.Name]
+			require.False(t, dup, part.Name)
+			got[part.Name] = part.Bytes
+			sum += part.Bytes
+		}
+		require.Equal(t, cm.MemoryBytes(), sum, "the parts add up to the total")
+		return got
+	}
+	empty := parts()
+	require.Len(t, empty, 7)
+
+	cm.mu.Lock()
+	cm.setRecordLocked("snapshot-1", &cacheRecord{})
+	cm.recordContentLocked("snapshot-1", digest.FromString("a"))
+	cm.markContentOwnedLocked("snapshot-1", digest.FromString("a"))
+	cm.addOwnerLocked("snapshot-1", "lease-1")
+	cm.setImportedByBlobLocked(ImportedLayerBlobKey{}, "snapshot-1")
+	cm.mu.Unlock()
+	files.mu.Lock()
+	files.setMemLocked("snapshot-1", make([]byte, 4096))
+	files.mu.Unlock()
+	require.NoError(t, cm.metadataStore.getOrCreate("snapshot-1").SetString(keyDescription, "described", ""))
+
+	after := parts()
+	for _, name := range []string{"records", "imported", "content", "owned", "leases", "metadata", "hash_files"} {
+		require.Greater(t, after[name], empty[name], "%s grows with its writes", name)
+	}
+	require.Equal(t, recordBytes, after["records"]-empty["records"])
+	require.Equal(t, 2*(setBytes+idMemberBytes), after["leases"]-empty["leases"], "an owner is a member of two sets")
+}
+
 // A manager that holds many snapshots counts about the heap they take. Each
 // snapshot has the metadata of a layer, a record, an imported layer, the blob it
 // was made from, and the leases that own it; the counted bytes are compared with
