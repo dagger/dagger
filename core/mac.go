@@ -7,13 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
@@ -21,7 +16,6 @@ import (
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
-	"github.com/dagger/dagger/util/layercopy"
 	"github.com/vektah/gqlparser/v2/ast"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -181,7 +175,10 @@ func (*MacTenant) TypeDescription() string {
 	return "A native macOS workspace with declared inputs and outputs."
 }
 
+const macActionWorkspaceFormat = 1
+
 type MacActionSpec struct {
+	WorkspaceFormat    int  `json:",omitempty"`
 	NestedSession      bool `json:",omitempty"`
 	Action             macexec.Action
 	Environment        string
@@ -211,10 +208,10 @@ type MacWorkspaceSpec struct {
 	CaptureMachine     bool `json:",omitempty"`
 	AsRoot             bool `json:",omitempty"`
 	AllowSharedMachine bool `json:",omitempty"`
+	GuestCopy          bool `json:",omitempty"`
 }
 
-// MacWorkspaceLazy represents either one client-bound action or the overlay
-// that applies its declared outputs to the input workspace.
+// MacWorkspaceLazy represents a deferred action or a projection of its workspace.
 type MacWorkspaceLazy struct {
 	Services ServiceBindings
 	LazyState
@@ -223,20 +220,17 @@ type MacWorkspaceLazy struct {
 	Spec               MacWorkspaceSpec
 	Secrets            []dagql.ObjectResult[*Secret]
 	Output             dagql.ObjectResult[*Directory]
-	Paths              []string
 	SystemState        dagql.ObjectResult[*Directory]
 	PreviousAction     dagql.ObjectResult[*Directory]
-	ReplaceWorkspace   bool
+	ProjectionPath     string
+	ProjectFile        bool
 	actionObservations atomic.Pointer[[]dagql.ObservedInput]
 }
 
 func (lazy *MacWorkspaceLazy) Evaluate(ctx context.Context, dir *Directory) error {
 	return dir.evaluateLazy(ctx, &lazy.LazyState, "Mac workspace", func(ctx context.Context) error {
 		if lazy.Output.Self() != nil {
-			if lazy.ReplaceWorkspace {
-				return dir.replaceMacWorkspace(ctx, lazy.Output)
-			}
-			return dir.withMacOutputs(ctx, lazy.Parent, lazy.Output, lazy.Paths)
+			return dir.replaceMacWorkspace(ctx, lazy.Output, lazy.ProjectionPath, lazy.ProjectFile)
 		}
 		return lazy.evaluateAction(ctx, dir)
 	})
@@ -250,6 +244,11 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 			}
 		}
 	}()
+	if lazy.Spec.GuestCopy && lazy.PreviousAction.Self() != nil {
+		if _, err := lazy.PreviousAction.Self().Snapshot.GetOrEval(ctx, lazy.PreviousAction.Result); err != nil {
+			return err
+		}
+	}
 	// Materialize independent inputs before reserving a Mac or preparing state.
 	if _, err := lazy.Parent.Self().Snapshot.GetOrEval(ctx, lazy.Parent.Result); err != nil {
 		return err
@@ -490,6 +489,7 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 		spec.AppliedCopies = len(state.recipe.SystemCopies)
 		spec.AppliedCommands = len(state.recipe.System)
 	}
+	spec.WorkspaceFormat = macActionWorkspaceFormat
 	spec.Workspace = packed.Digest
 	spec.Persist = state.environment.Revision != ""
 	spec.PrivateMachine = state.lease.PrivateMachine
@@ -809,50 +809,6 @@ func macInputIsPrivate(ctx context.Context, res dagql.ObjectResult[*Directory]) 
 	return cache.RequiresSessionResourcesExcept(res, macWorkspaceHandle(md.SessionID, false)), nil
 }
 
-// withMacOutputs replaces the declared paths with the captured nodes. A missing
-// output removes its old node. Undeclared parents retain their original metadata.
-func (dir *Directory) withMacOutputs(ctx context.Context, input, action dagql.ObjectResult[*Directory], paths []string) error {
-	// Always evaluate action, including commands that declare no output paths.
-	if _, err := action.Self().Snapshot.GetOrEval(ctx, action.Result); err != nil {
-		return err
-	}
-	if len(paths) == 0 {
-		return dir.copyMacSnapshot(ctx, input)
-	}
-	src, err := input.Self().Snapshot.GetOrEval(ctx, input.Result)
-	if err != nil {
-		return err
-	}
-	query, err := CurrentQuery(ctx)
-	if err != nil {
-		return err
-	}
-	ref, err := query.SnapshotManager().New(ctx, src, bkcache.WithDescription("Mac workspace outputs"))
-	if err != nil {
-		return err
-	}
-	defer ref.Release(context.WithoutCancel(ctx))
-	applyCtx, apply := dagql.BeginStep(ctx, "apply Mac workspace outputs")
-	err = action.Self().Mount(applyCtx, action, func(root string) error {
-		return macexec.WithWorkspaceOutputs(applyCtx, root, paths, func(outputs string) error {
-			return MountRef(applyCtx, ref, func(dest string, _ *mount.Mount) error {
-				return replaceMacOutputs(applyCtx, outputs, dest, paths)
-			})
-		})
-	})
-	apply.End(err)
-	if err != nil {
-		return err
-	}
-	snapshot, err := ref.Commit(ctx)
-	if err != nil {
-		return err
-	}
-	dir.SetPath("/")
-	dir.SetSnapshot(snapshot)
-	return nil
-}
-
 // copyMacSnapshot opens an independent reference for this directory result.
 func (dir *Directory) copyMacSnapshot(ctx context.Context, source dagql.ObjectResult[*Directory]) error {
 	snapshot, err := source.Self().Snapshot.GetOrEval(ctx, source.Result)
@@ -871,77 +827,5 @@ func (dir *Directory) copyMacSnapshot(ctx context.Context, source dagql.ObjectRe
 	}
 	dir.SetPath("/")
 	dir.SetSnapshot(snapshot)
-	return nil
-}
-
-func replaceMacOutputs(ctx context.Context, source, target string, paths []string) (rerr error) {
-	if err := macexec.ValidateOutputPaths(paths); err != nil {
-		return err
-	}
-	// Snapshot existing ancestors before any output changes them. Creating or
-	// deleting a declared child must not change an undeclared directory's time.
-	root, err := os.Lstat(target)
-	if err != nil {
-		return err
-	}
-	parents := map[string]time.Time{"": root.ModTime()}
-	for _, name := range paths {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		parent := ""
-		parts := strings.Split(name, "/")
-		for _, part := range parts[:len(parts)-1] {
-			parent = filepath.Join(parent, part)
-			if _, ok := parents[parent]; ok {
-				continue
-			}
-			info, err := os.Lstat(filepath.Join(target, parent))
-			if errors.Is(err, fs.ErrNotExist) {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if !info.IsDir() {
-				return fmt.Errorf("Mac output %q has a non-directory workspace ancestor %q", name, parent)
-			}
-			parents[parent] = info.ModTime()
-		}
-	}
-	copier, err := layercopy.NewCopier(layercopy.Mount{Root: target})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		rerr = errors.Join(rerr, copier.Close())
-		if rerr != nil {
-			return
-		}
-		for name, mtime := range parents {
-			p := filepath.Join(target, name)
-			info, err := os.Lstat(p)
-			if err == nil && !info.ModTime().Equal(mtime) {
-				err = os.Chtimes(p, time.Time{}, mtime)
-			}
-			rerr = errors.Join(rerr, err)
-		}
-	}()
-	for _, name := range paths {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := os.RemoveAll(filepath.Join(target, name)); err != nil {
-			return err
-		}
-		if _, err := os.Lstat(filepath.Join(source, name)); errors.Is(err, fs.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return err
-		}
-		if err := copier.Copy(ctx, layercopy.Mount{Root: source}, name, name, layercopy.CopyOptions{ReplaceExisting: true, DisableSourceHardlinks: true}); err != nil {
-			return err
-		}
-	}
 	return nil
 }

@@ -14900,16 +14900,13 @@ pub struct MacContainerWithServiceEndpointVariableOpts<'a> {
     pub scheme: Option<&'a str>,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct MacContainerWithExecOpts<'a> {
+pub struct MacContainerWithExecOpts {
     /// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     #[builder(setter(into, strip_option), default)]
     pub disable_dagger_in_dagger: Option<bool>,
     /// Run even if Dagger has a cached result for these inputs.
     #[builder(setter(into, strip_option), default)]
     pub no_cache: Option<bool>,
-    /// Paths to keep, relative to a working directory inside the workspace. A missing path removes the original entry. An empty list keeps the original workspace. If omitted, keep the full workspace.
-    #[builder(setter(into, strip_option), default)]
-    pub outputs: Option<Vec<&'a str>>,
     /// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
     #[builder(setter(into, strip_option), default)]
     pub timeout_seconds: Option<isize>,
@@ -15174,10 +15171,10 @@ impl MacContainer {
     ///
     /// * `args` - Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn with_exec_opts<'a>(
+    pub fn with_exec_opts(
         &self,
         args: Vec<impl Into<String>>,
-        opts: MacContainerWithExecOpts<'a>,
+        opts: MacContainerWithExecOpts,
     ) -> MacContainer {
         let mut query = self.selection.select("withExec");
         query = query.arg(
@@ -15192,9 +15189,6 @@ impl MacContainer {
         }
         if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
             query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
-        }
-        if let Some(outputs) = opts.outputs {
-            query = query.arg("outputs", outputs);
         }
         MacContainer {
             proc: self.proc.clone(),

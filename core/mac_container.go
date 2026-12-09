@@ -129,7 +129,6 @@ func (c *MacContainer) AttachDependencyResults(_ context.Context, _ dagql.AnyRes
 
 type MacContainerExecArgs struct {
 	Args                  []string
-	Outputs               []string
 	NoCache               bool
 	TimeoutSeconds        int
 	DisableDaggerInDagger bool
@@ -211,14 +210,11 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		return nil, errors.New("Mac service endpoint variables require a service binding")
 	}
 	action := macexec.Action{
-		Args: slices.Clone(a.Args), Outputs: slices.Clone(a.Outputs), Workdir: c.Workdir, Env: maps.Clone(c.Env),
+		Args: slices.Clone(a.Args), Workdir: c.Workdir, Env: maps.Clone(c.Env),
 		ServiceEndpoints: maps.Clone(c.ServiceEndpoints),
-		Root:             c.Root, FullWorkspace: a.Outputs == nil, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
+		Root:             c.Root, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
 	system := mode == macExecSystem
-	if system && !action.FullWorkspace {
-		return nil, errors.New("withSystemExec requires full workspace capture")
-	}
 	if system && len(c.Secrets) != 0 {
 		return nil, errors.New("withSystemExec cannot use secret variables. Use withExec for commands with secrets")
 	}
@@ -227,7 +223,7 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	}
 	spec := MacWorkspaceSpec{
 		Action: action, SecretNames: slices.Sorted(maps.Keys(c.Secrets)), PrivateMachine: true,
-		CaptureMachine: system, AsRoot: system, NestedSession: !a.DisableDaggerInDagger,
+		CaptureMachine: system, AsRoot: system, NestedSession: !a.DisableDaggerInDagger, GuestCopy: mode == macExecCopy,
 	}
 	spec.AllowSharedMachine = mode == macExecWorkspace && spec.canShareMacContainerMachine(c.Machine.Self(), c.SystemState.Self() != nil)
 	for _, binding := range c.Services {
@@ -357,7 +353,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err := spec.Action.Validate(); err != nil {
 		return res, err
 	}
-	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || (spec.CaptureMachine && !spec.Action.FullWorkspace) || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) || (len(spec.Action.ServiceEndpoints) > 0 && len(a.Services) == 0) {
+	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) || (len(spec.Action.ServiceEndpoints) > 0 && len(a.Services) == 0) {
 		return res, errors.New("invalid Mac container action")
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
@@ -402,6 +398,8 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 
 type macContainerWorkspaceArgs struct {
 	Action DirectoryID `internal:"true"`
+	Path   string      `internal:"true" default:""`
+	File   bool        `internal:"true" default:"false"`
 }
 
 func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Directory], a macContainerWorkspaceArgs) (*Directory, error) {
@@ -410,22 +408,56 @@ func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Direc
 		return nil, err
 	}
 	lazy, ok := action.Self().Lazy.(*MacWorkspaceLazy)
-	if !ok {
+	if !ok || lazy.Output.Self() != nil || !lazy.Spec.PrivateMachine {
 		return nil, errors.New("invalid Mac container action")
+	}
+	if a.File && a.Path == "" {
+		return nil, errors.New("invalid Mac workspace projection")
+	}
+	if a.Path != "" {
+		if err := macexec.LocalPath(a.Path, false); err != nil {
+			return nil, err
+		}
 	}
 	dagql.DeclinePersistence(ctx)
 	return NewMacDirectory(parent, &MacWorkspaceLazy{
 		LazyState: NewLazyState(), Parent: parent, Output: action,
-		ReplaceWorkspace: lazy.Spec.Action.FullWorkspace, Paths: lazy.Spec.Action.WorkspaceOutputPaths(),
+		ProjectionPath: a.Path, ProjectFile: a.File,
 	}), nil
 }
 
-// EvaluateMacContainer evaluates the workspace and any preceding action.
+// ProjectMacWorkspace selects a path directly from a captured action.
+func ProjectMacWorkspace(ctx context.Context, workspace dagql.ObjectResult[*Directory], name string, file bool) (result dagql.ObjectResult[*Directory], ok bool, err error) {
+	lazy, ok := workspace.Self().Lazy.(*MacWorkspaceLazy)
+	if !ok || lazy.Output.Self() == nil || lazy.ProjectionPath != "" {
+		return result, false, nil
+	}
+	id, err := lazy.Output.ID()
+	if err != nil {
+		return result, true, err
+	}
+	err = dagql.CurrentDagqlServer(ctx).Select(ctx, lazy.Parent, &result, dagql.Selector{
+		Field: "__macContainerWorkspace",
+		Args: []dagql.NamedInput{
+			{Name: "action", Value: dagql.NewID[*Directory](id)},
+			{Name: "path", Value: dagql.String(name)},
+			{Name: "file", Value: dagql.Boolean(file)},
+		},
+	})
+	return result, true, err
+}
+
+// EvaluateMacContainer evaluates pending commands and staged changes.
+// An unmodified capture needs no filesystem extraction here.
 func EvaluateMacContainer(ctx context.Context, c *MacContainer) error {
 	if err := ObserveMacContainerOutputs(ctx, c); err != nil {
 		return err
 	}
-	_, err := c.Workspace.Self().Snapshot.GetOrEval(ctx, c.Workspace.Result)
+	workspace := c.Workspace
+	if lazy, ok := workspace.Self().Lazy.(*MacWorkspaceLazy); ok && lazy.Output.Self() != nil && lazy.ProjectionPath == "" {
+		workspace = lazy.Output
+	}
+	_, err := workspace.Self().Snapshot.GetOrEval(ctx, workspace.Result)
 	return err
 }
 
@@ -509,9 +541,6 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 	if name == "/" || name == c.Root || strings.HasPrefix(c.Root, name+"/") {
 		return out, errors.New("cannot copy a directory in the Mac VM that contains the container workspace")
 	}
-	if err := EvaluateMacContainer(ctx, c); err != nil {
-		return out, err
-	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	branch := *c
 	branch.Workdir, branch.Secrets, branch.Services, branch.ServiceEndpoints = ".", nil, nil, nil
@@ -519,7 +548,7 @@ func MacContainerGuestPath(ctx context.Context, c *MacContainer, name string) (o
 		return out, err
 	}
 	result, err := macContainerExec(ctx, &branch, MacContainerExecArgs{
-		Args: []string{"/bin/cp", "-pRH", name, "result"}, NoCache: true,
+		Args: []string{"/bin/cp", "-pRH", name, "result"}, NoCache: true, DisableDaggerInDagger: true,
 	}, macExecCopy)
 	if err != nil {
 		return out, err
@@ -631,7 +660,7 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	return errors.Join(err, context.Cause(ctx))
 }
 
-func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.ObjectResult[*Directory]) error {
+func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.ObjectResult[*Directory], name string, file bool) error {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return err
@@ -646,7 +675,17 @@ func (dir *Directory) replaceMacWorkspace(ctx context.Context, action dagql.Obje
 	defer ref.Release(context.WithoutCancel(ctx))
 	err = action.Self().Mount(ctx, action, func(root string) error {
 		return MountRef(ctx, ref, func(dest string, _ *mount.Mount) error {
-			return macexec.ExtractFullWorkspace(ctx, root, dest)
+			tree, err := macexec.OpenWorkspaceTree(root)
+			if err != nil {
+				return err
+			}
+			if file {
+				return tree.ExtractFile(ctx, name, filepath.Join(dest, path.Base(name)))
+			}
+			if name == "" {
+				name = "."
+			}
+			return tree.Extract(ctx, name, dest)
 		})
 	})
 	if err != nil {

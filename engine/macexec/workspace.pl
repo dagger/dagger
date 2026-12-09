@@ -168,35 +168,24 @@ exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
 my $hold_failure = defined $container_root && @ARGV && $ARGV[0] eq "--hold-failure";
 shift @ARGV if $hold_failure;
 
-my ($workdir, $secret_file, $mode, $count) = splice @ARGV, 0, 4;
-my $full_workspace = $count eq "all";
-my @outputs = $full_workspace ? () : splice @ARGV, 0, $count;
+my ($workdir, $secret_file, $mode) = splice @ARGV, 0, 3;
 sub directory_path {
-    my ($base, $relative, $create) = @_;
+    my ($base, $relative) = @_;
     lstat($base) && -d _ && !-l _ or die "Invalid Mac workspace directory $base\n";
     for my $part (split m{/}, $relative) {
         next if $part eq ".";
         $base .= "/$part";
         if (!lstat($base)) {
             die "Read Mac workspace directory $base: $!\n" if $! != ENOENT;
-            return if !$create;
-            mkdir $base or die "Create Mac output directory $base: $!\n";
-        } else {
-            -d _ && !-l _ or die "Invalid Mac workspace directory $base\n";
+            return;
         }
+        -d _ && !-l _ or die "Invalid Mac workspace directory $base\n";
     }
     return $base;
 }
-my $working = $container_root && $workdir =~ m{^/} ? $workdir : directory_path($workspace, $workdir, 0);
+my $working = $container_root && $workdir =~ m{^/} ? $workdir : directory_path($workspace, $workdir);
 defined $working or die "Missing Mac working directory\n";
 chdir $working or die "Open Mac working directory: $!\n";
-
-# Buildbarn normally prepares the parents of the declared outputs.
-if (!$container_root) {
-    for my $output (@outputs) {
-        directory_path($working, $1, 1) if $output =~ m{^(.+)/[^/]+$}s;
-    }
-}
 
 my $sample_dest = "$control/simulator-usage";
 my $sampler;
@@ -251,39 +240,87 @@ if ($status != 0) {
     }
     exit($exit_code);
 }
-if ($full_workspace) {
-    lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
-    system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, ".") == 0
-        or die "Capture Mac workspace: $?\n";
-    publish_control_file("$control/outputs.tar");
-    remove_container_workspace();
-    exit 0;
-}
-if (!@outputs) {
-    remove_container_workspace();
-    exit 0;
+# Keep all tar headers and extended records, but publish each regular file
+# body as a separate CAS output. The engine can skip any body it already has.
+sub capture_workspace_tree {
+    my $blob_dir = "$control/workspace-blobs";
+    my $index = "$control/workspace-headers";
+    mkdir $blob_dir, 0755 or die "Create Mac workspace payload directory: $!\n";
+    publish_control_file($blob_dir);
+    open my $headers, ">", $index or die "Create Mac workspace headers: $!\n";
+    open my $stream, "-|", @tar, "-c", "--format=pax", "-f", "-", "-C", $workspace, "."
+        or die "Start Mac workspace capture: $!\n";
+    my ($file, $pax_size) = (0, undef);
+    while (my $header = read_tar_bytes($stream, 512)) {
+        if ($header eq "\0" x 512) {
+            print {$headers} $header, read_tar_bytes($stream, 512) or die "Write Mac workspace headers: $!\n";
+            last;
+        }
+        my $kind = substr($header, 156, 1);
+        my $octal_size = substr($header, 124, 12);
+        my $size;
+        if (ord(substr($octal_size, 0, 1)) & 0x80) {
+            die "Invalid Mac workspace size\n" if substr($octal_size, 0, 4) ne "\x80\0\0\0";
+            $size = unpack("Q>", substr($octal_size, 4));
+            die "Invalid Mac workspace size\n" if $size > 9223372036854775296;
+        } else {
+            $octal_size =~ /^ *([0-7]+)[\0 ]*$/ or die "Invalid Mac workspace size\n";
+            $size = oct($1);
+        }
+        print {$headers} $header or die "Write Mac workspace headers: $!\n";
+        if ($kind eq "0" || $kind eq "\0") {
+            $size = $pax_size if defined $pax_size;
+            $pax_size = undef;
+            my $name = "$blob_dir/" . $file++;
+            open my $payload, ">", $name or die "Create Mac workspace payload: $!\n";
+            my $remaining = $size;
+            while ($remaining > 0) {
+                my $chunk = read_tar_bytes($stream, $remaining > 1048576 ? 1048576 : $remaining);
+                print {$payload} $chunk or die "Write Mac workspace payload: $!\n";
+                $remaining -= length $chunk;
+            }
+            close $payload or die "Close Mac workspace payload: $!\n";
+            publish_control_file($name);
+        } elsif ($kind eq "x") {
+            my $data = read_tar_bytes($stream, $size);
+            print {$headers} $data or die "Write Mac workspace headers: $!\n";
+            while (length $data) {
+                $data =~ /^([1-9][0-9]*) / or die "Invalid Mac workspace PAX record\n";
+                my $length = $1;
+                $length > length($1) + 1 && $length <= length($data)
+                    or die "Invalid Mac workspace PAX record size\n";
+                my $record = substr($data, 0, $length, "");
+                if ($record =~ /^[0-9]+ size=([0-9]+)\n$/) {
+                    $pax_size = 0 + $1;
+                }
+            }
+        } else {
+            die "Unsupported Mac workspace file type $kind\n" unless $kind =~ /^[125]$/ && $size == 0;
+            $pax_size = undef;
+        }
+        my $padding = read_tar_bytes($stream, (512 - $size % 512) % 512);
+        if ($kind eq "x") {
+            print {$headers} $padding or die "Write Mac workspace headers: $!\n";
+        }
+    }
+    # Some tar versions pad the archive to their full record length.
+    1 while read($stream, my $padding, 8192);
+    close $stream or die "Capture Mac workspace: $?\n";
+    close $headers or die "Close Mac workspace headers: $!\n";
+    publish_control_file($index);
 }
 
-# Use lstat so a dangling symlink is an output, and reject any symlink
-# ancestor before asking tar to read a declared path.
-chdir $control or die "Open Mac action control directory: $!\n";
-lstat($workspace) && -d _ && !-l _ or die "Invalid Mac workspace\n";
-my $prefix = $workdir eq "." ? "" : "$workdir/";
-open my $list, ">", "$control/outputs.list" or die "Create Mac output list: $!\n";
-for my $output (@outputs) {
-    my $entry = "$prefix$output";
-    if ($entry =~ m{^(.+)/[^/]+$}s) {
-        next if !directory_path($workspace, $1, 0);
+sub read_tar_bytes {
+    my ($stream, $size) = @_;
+    my $data = "";
+    while (length($data) < $size) {
+        my $n = read($stream, $data, $size - length($data), length($data));
+        defined $n or die "Read Mac workspace capture: $!\n";
+        die "Truncated Mac workspace capture\n" if !$n;
     }
-    if (lstat("$workspace/$entry")) {
-        -f _ || -d _ || -l _ or die "Unsupported Mac output type at $output\n";
-        print {$list} "$entry\0" or die "Write Mac output list: $!\n";
-    } elsif ($! != ENOENT) {
-        die "Read Mac output $output: $!\n";
-    }
+    return $data;
 }
-close $list or die "Close Mac output list: $!\n";
-system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, "--null", "-T", "$control/outputs.list") == 0
-    or die "Capture Mac outputs: $?\n";
-publish_control_file("$control/outputs.tar");
+
+lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
+capture_workspace_tree();
 remove_container_workspace();

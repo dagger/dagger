@@ -20,6 +20,7 @@ import (
 type macSchema struct{}
 
 const macAPIViewVersion = "v1.0.0-beta.32"
+const macContainerExecVersion = 3
 const macMachineInternalView = dagql.ExactView("internal-mac-machine")
 
 const (
@@ -88,7 +89,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("name").Doc(macEnvNameDoc), dagql.Arg("secret").Doc("Secret whose value the command receives.")),
 		dagql.FuncWithDynamicInputs("withExec", s.exec, s.observeExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.").
-			Args(append(slices.Clone(execArgs), dagql.Arg("outputs").Doc("Paths to keep, relative to a working directory inside the workspace. A missing path removes the original entry. An empty list keeps the original workspace. If omitted, keep the full workspace."))...),
+			Args(execArgs...),
 		dagql.FuncWithDynamicInputs("withSystemExec", s.systemExec, s.observeSystemExec).WithInput(dagql.PerCallWhen("noCache", dagql.PerClientInput), core.MacExecutionParentInput).
 			Doc("Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.").
 			Args(execArgs...),
@@ -175,25 +176,12 @@ func (a MacExecArgs) coreArgs() core.MacContainerExecArgs {
 	}
 }
 
-type macWorkspaceExecArgs struct {
-	MacExecArgs
-	Outputs dagql.Optional[dagql.ArrayInput[dagql.String]]
+func (macSchema) exec(ctx context.Context, c *core.MacContainer, a MacExecArgs) (*core.MacContainer, error) {
+	return core.MacContainerExec(ctx, c, a.coreArgs())
 }
 
-func (macSchema) exec(ctx context.Context, c *core.MacContainer, a macWorkspaceExecArgs) (*core.MacContainer, error) {
-	args := a.coreArgs()
-	if a.Outputs.Valid {
-		args.Outputs = make([]string, len(a.Outputs.Value))
-		for i, output := range a.Outputs.Value {
-			args.Outputs[i] = string(output)
-		}
-	}
-	return core.MacContainerExec(ctx, c, args)
-}
-
-func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a macWorkspaceExecArgs, req *dagql.CallRequest) error {
-	// Earlier versions of withExec captured the VM filesystem by default.
-	if err := req.SetImplicitInput(ctx, "macContainerExecVersion", dagql.Int(2)); err != nil {
+func (macSchema) observeExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a MacExecArgs, req *dagql.CallRequest) error {
+	if err := req.SetImplicitInput(ctx, "macContainerExecVersion", dagql.Int(macContainerExecVersion)); err != nil {
 		return err
 	}
 	return core.ObserveMacContainerExec(ctx, c.Self(), a.coreArgs(), false)
@@ -203,7 +191,10 @@ func (macSchema) systemExec(ctx context.Context, c *core.MacContainer, a MacExec
 	return core.MacContainerSystemExec(ctx, c, a.coreArgs())
 }
 
-func (macSchema) observeSystemExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a MacExecArgs, _ *dagql.CallRequest) error {
+func (macSchema) observeSystemExec(ctx context.Context, c dagql.ObjectResult[*core.MacContainer], a MacExecArgs, req *dagql.CallRequest) error {
+	if err := req.SetImplicitInput(ctx, "macContainerExecVersion", dagql.Int(macContainerExecVersion)); err != nil {
+		return err
+	}
 	return core.ObserveMacContainerExec(ctx, c.Self(), a.coreArgs(), true)
 }
 
@@ -432,6 +423,10 @@ func (macSchema) directory(ctx context.Context, c *core.MacContainer, a struct{ 
 		}
 		p = "result"
 	}
+	projected, ok, err := core.ProjectMacWorkspace(ctx, src, p, false)
+	if ok || err != nil {
+		return projected, err
+	}
 	return macSelectDirectory(ctx, src, "directory", macPathArg(p))
 }
 
@@ -450,6 +445,13 @@ func (macSchema) file(ctx context.Context, c *core.MacContainer, a struct{ Path 
 			return f, err
 		}
 		p = "result"
+	}
+	projected, ok, err := core.ProjectMacWorkspace(ctx, src, p, true)
+	if err != nil {
+		return f, err
+	}
+	if ok {
+		src, p = projected, path.Base(p)
 	}
 	err = dagql.CurrentDagqlServer(ctx).Select(ctx, src, &f, dagql.Selector{Field: "file", Args: []dagql.NamedInput{macPathArg(p)}})
 	return

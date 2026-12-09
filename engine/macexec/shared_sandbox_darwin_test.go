@@ -36,7 +36,7 @@ func TestSharedMacWorkspaceWriteScope(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(lease, name), data, 0600))
 	}
 	args, err := sharedWorkspaceCommand(root, id, []string{
-		"/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", "shared", "all",
+		"/usr/bin/perl", "workspace.pl", "--container-root", root, ".", "", "shared",
 		"/bin/sh", "-ec", `
 			echo kept > artifact
 			echo scratch > "$TMPDIR/scratch"
@@ -55,7 +55,8 @@ func TestSharedMacWorkspaceWriteScope(t *testing.T) {
 	require.NoDirExists(t, filepath.Dir(root))
 	require.FileExists(t, filepath.Join(lease, "scratch"))
 	dst := t.TempDir()
-	require.NoError(t, ExtractFullWorkspace(t.Context(), lease, dst))
+	tree := readTestWorkspaceTree(t, lease)
+	require.NoError(t, tree.Extract(t.Context(), ".", dst))
 	data, err := os.ReadFile(filepath.Join(dst, "artifact"))
 	require.NoError(t, err)
 	require.Equal(t, "kept\n", string(data))

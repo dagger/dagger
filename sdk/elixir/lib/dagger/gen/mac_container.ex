@@ -157,8 +157,7 @@ defmodule Dagger.MacContainer do
   @spec with_exec(t(), [String.t()], [
           {:no_cache, boolean() | nil},
           {:timeout_seconds, integer() | nil},
-          {:disable_dagger_in_dagger, boolean() | nil},
-          {:outputs, [String.t()]}
+          {:disable_dagger_in_dagger, boolean() | nil}
         ]) :: Dagger.MacContainer.t()
   def with_exec(%__MODULE__{} = mac_container, args, optional_args \\ []) do
     query_builder =
@@ -168,7 +167,6 @@ defmodule Dagger.MacContainer do
       |> QB.maybe_put_arg("noCache", optional_args[:no_cache])
       |> QB.maybe_put_arg("timeoutSeconds", optional_args[:timeout_seconds])
       |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
-      |> QB.maybe_put_arg("outputs", optional_args[:outputs])
 
     %Dagger.MacContainer{
       query_builder: query_builder,

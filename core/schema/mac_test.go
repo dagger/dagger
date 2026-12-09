@@ -24,6 +24,7 @@ func TestMacContainerSelectionsStayLazy(t *testing.T) {
 				withExec(args: ["false"]) {
 					directory(path: ".") { id }
 					file(path: "out") { id }
+					guestFile: file(path: "/Users/dagger/payload") { id }
 				}
 			}
 		}
@@ -329,14 +330,7 @@ func TestMacSchemaViewsAndCodegen(t *testing.T) {
 				exec := schemaField(container, name)
 				require.NotNil(t, exec)
 				require.Equal(t, "MacContainer", exec.TypeRef.OfType.Name)
-				if name == "withExec" {
-					require.Len(t, exec.Args, 5)
-					outputs := schemaArgument(t, exec, "outputs")
-					require.True(t, outputs.IsOptional())
-					require.Nil(t, outputs.DefaultValue)
-				} else {
-					require.Len(t, exec.Args, 4)
-				}
+				require.Len(t, exec.Args, 4)
 				require.False(t, schemaArgument(t, exec, "args").IsOptional())
 				require.Equal(t, "false", *schemaArgument(t, exec, "noCache").DefaultValue)
 				require.Equal(t, "0", *schemaArgument(t, exec, "timeoutSeconds").DefaultValue)

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/pkg/xattr"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -31,7 +33,6 @@ var workspaceScript []byte
 var simulatorScript []byte
 
 const (
-	outputArchive      = "outputs.tar"
 	simulatorUsageFile = "simulator-usage"
 )
 
@@ -40,6 +41,8 @@ const (
 type WorkspaceInput struct {
 	Digest string
 	dir    string
+	// Byte offsets in input.tar for file contents already on the engine.
+	payloads map[digest.Digest]int64
 }
 
 func (w *WorkspaceInput) Close() error { return os.RemoveAll(w.dir) }
@@ -57,7 +60,7 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	if err != nil {
 		return nil, err
 	}
-	w := &WorkspaceInput{dir: dir}
+	w := &WorkspaceInput{dir: dir, payloads: make(map[digest.Digest]int64)}
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, w.Close())
@@ -86,7 +89,7 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	simulatorHash := sha256.Sum256(simulatorScript)
 	hash.Write(simulatorHash[:])
 	archive := bufio.NewWriterSize(io.MultiWriter(f, hash), 128*1024)
-	entries, payloadBytes, err := writeWorkspace(ctx, src, archive, paths)
+	entries, payloadBytes, err := writeWorkspace(ctx, src, archive, paths, w.payloads)
 	if err := errors.Join(err, archive.Flush(), paths.Flush(), manifest.Close(), f.Close()); err != nil {
 		return nil, err
 	}
@@ -105,12 +108,24 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 
 // WriteInputArchive writes a canonical tar archive of the files under root.
 func WriteInputArchive(ctx context.Context, root string, dst io.Writer) error {
-	_, _, err := writeWorkspace(ctx, root, dst, io.Discard)
+	_, _, err := writeWorkspace(ctx, root, dst, io.Discard, nil)
 	return err
 }
 
-func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) (int, int64, error) {
-	tw := tar.NewWriter(dst)
+type archiveWriter struct {
+	io.Writer
+	offset int64
+}
+
+func (w *archiveWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.offset += int64(n)
+	return n, err
+}
+
+func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer, payloads map[digest.Digest]int64) (int, int64, error) {
+	archive := &archiveWriter{Writer: dst}
+	tw := tar.NewWriter(archive)
 	links := make(map[fileIdentity]string)
 	copyBuffer := make([]byte, 32*1024)
 	var entries int
@@ -192,7 +207,16 @@ func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer) (int
 		if err != nil {
 			return err
 		}
-		n, err := io.CopyBuffer(tw, workspaceReader{ctx, f}, copyBuffer)
+		var body io.Writer = tw
+		offset := archive.offset
+		hash := sha256.New()
+		if payloads != nil {
+			body = io.MultiWriter(tw, hash)
+		}
+		n, err := io.CopyBuffer(body, workspaceReader{ctx, f}, copyBuffer)
+		if payloads != nil && err == nil {
+			payloads[digest.Digest{Hash: fmt.Sprintf("%x", hash.Sum(nil)), Size: n}] = offset
+		}
 		bytes += n
 		return errors.Join(err, f.Close())
 	})
@@ -288,87 +312,32 @@ type directoryMetadata struct {
 	header *tar.Header
 }
 
-// WithWorkspaceOutputs reads the native archive from the immutable action
-// snapshot, then makes the declared paths available in a private staging
-// directory. The archive remains authoritative when an OCI snapshot transfer
-// would otherwise reduce the precision of filesystem metadata.
-func WithWorkspaceOutputs(ctx context.Context, root string, outputs []string, apply func(string) error) (rerr error) {
-	archive, size, err := openOutputArchive(filepath.Join(root, outputArchive))
-	if err != nil {
-		return err
-	}
-	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
-	dest, err := os.MkdirTemp("", "dagger-mac-outputs-")
-	if err != nil {
-		return err
-	}
-	defer func() { rerr = errors.Join(rerr, os.RemoveAll(dest)) }()
-	if err := unpackWorkspaceOutputs(ctx, archive, size, dest, outputs); err != nil {
-		return err
-	}
-	return apply(dest)
-}
-
 func verifyCapturedWorkspace(ctx context.Context, output string) (rerr error) {
+	tree, err := OpenWorkspaceTree(output)
+	if err != nil {
+		return err
+	}
 	dest, err := os.MkdirTemp(output, ".verify-workspace-")
 	if err != nil {
 		return err
 	}
 	defer func() { rerr = errors.Join(rerr, os.RemoveAll(dest)) }()
-	return ExtractFullWorkspace(ctx, output, dest)
-}
-
-// ExtractFullWorkspace materializes all files in a validated workspace archive.
-// The destination must be a new, empty snapshot.
-func ExtractFullWorkspace(ctx context.Context, root, dest string) (rerr error) {
-	archive, size, err := openOutputArchive(filepath.Join(root, outputArchive))
-	if err != nil {
-		return err
-	}
-	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
-	return unpackWorkspaceOutputs(ctx, archive, size, dest, []string{"."})
-}
-
-func unpackWorkspaceOutputs(ctx context.Context, archive io.Reader, size int64, dest string, outputs []string) (rerr error) {
-	ctx, span := startMacSpan(ctx, "Unpack Mac outputs")
-	defer endMacSpan(span, &rerr)
-	entries, bytes, err := readWorkspaceOutputs(ctx, archive, size, dest, outputs)
-	span.SetAttributes(
-		attribute.Int("dagger.io/mac.output.entries", entries),
-		attribute.Int64("dagger.io/mac.output.bytes", bytes),
-		attribute.Int64("dagger.io/mac.output.archive.bytes", size),
-	)
+	// Verify filesystem metadata before saving a VM state. The result already
+	// holds verified content blobs, so empty files suffice for this check.
+	_, _, err = materializeWorkspace(dest, func(visit func(string, *tar.Header, io.Reader) error) (int, int64, error) {
+		return tree.visit(ctx, ".", true, visit)
+	})
 	return err
 }
 
-func openOutputArchive(name string) (*os.File, int64, error) {
-	st, err := os.Lstat(name)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, 0, errors.New("expected a regular Mac output archive")
-	}
-	archive, err := os.Open(name)
-	return archive, st.Size(), err
-}
-
-func validateWorkspaceOutputs(ctx context.Context, name string, outputs []string) (_ int, _ int64, rerr error) {
-	archive, size, err := openOutputArchive(name)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() { rerr = errors.Join(rerr, archive.Close()) }()
-	return walkWorkspaceOutputs(ctx, archive, size, outputs, nil)
-}
-
-func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, outputs []string, visit func(string, *tar.Header, io.Reader) error) (int, int64, error) {
-	tr := tar.NewReader(workspaceReader{ctx, io.LimitReader(archive, archiveBytes)})
+func visitWorkspaceOutputHeaders(ctx context.Context, tr *tar.Reader, visit func(string, *tar.Header) error) (int, int64, error) {
 	entries := make(map[string]byte)
 	parents := make(map[string]bool)
 	var bytes int64
-	fullWorkspace := slices.Equal(outputs, []string{"."})
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
 		h, err := tr.Next()
 		if err == io.EOF {
 			return len(entries), bytes, nil
@@ -376,21 +345,15 @@ func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 		if err != nil {
 			return 0, 0, err
 		}
-		name := strings.TrimSuffix(h.Name, "/")
-		if fullWorkspace {
-			name = strings.TrimPrefix(name, "./")
-			if h.Typeflag == tar.TypeLink {
-				h.Linkname = strings.TrimPrefix(h.Linkname, "./")
-			}
-			if name == "." && h.Typeflag != tar.TypeDir {
-				return 0, 0, errors.New("the Mac workspace root must be a directory")
-			}
+		name := strings.TrimPrefix(strings.TrimSuffix(h.Name, "/"), "./")
+		if h.Typeflag == tar.TypeLink {
+			h.Linkname = strings.TrimPrefix(h.Linkname, "./")
 		}
-		if err := LocalPath(name, fullWorkspace); err != nil {
+		if name == "." && h.Typeflag != tar.TypeDir {
+			return 0, 0, errors.New("the Mac workspace root must be a directory")
+		}
+		if err := LocalPath(name, true); err != nil {
 			return 0, 0, err
-		}
-		if !slices.ContainsFunc(outputs, func(decl string) bool { return decl == "." || name == decl || strings.HasPrefix(name, decl+"/") }) {
-			return 0, 0, fmt.Errorf("undeclared Mac output %q", name)
 		}
 		if _, ok := entries[name]; ok {
 			return 0, 0, fmt.Errorf("duplicate Mac output %q", name)
@@ -407,7 +370,7 @@ func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 		switch h.Typeflag {
 		case tar.TypeDir, tar.TypeSymlink:
 		case tar.TypeReg:
-			if h.Size < 0 || h.Size > archiveBytes-bytes {
+			if h.Size < 0 || h.Size > math.MaxInt64-bytes {
 				return 0, 0, fmt.Errorf("invalid Mac output size for %q", name)
 			}
 			bytes += h.Size
@@ -419,22 +382,22 @@ func walkWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 			return 0, 0, fmt.Errorf("unsupported Mac output file type at %q", name)
 		}
 		entries[name] = h.Typeflag
-		if visit != nil {
-			if err := visit(name, h, tr); err != nil {
-				return 0, 0, err
-			}
+		if err := visit(name, h); err != nil {
+			return 0, 0, err
 		}
 	}
 }
 
-func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes int64, root string, outputs []string) (_ int, _ int64, rerr error) {
+type visitWorkspaceEntries func(func(string, *tar.Header, io.Reader) error) (int, int64, error)
+
+func materializeWorkspace(root string, entries visitWorkspaceEntries) (_ int, _ int64, rerr error) {
 	dst, err := os.OpenRoot(root)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { rerr = errors.Join(rerr, dst.Close()) }()
 	var directories []directoryMetadata
-	entries, bytes, err := walkWorkspaceOutputs(ctx, archive, archiveBytes, outputs, func(name string, h *tar.Header, data io.Reader) error {
+	count, bytes, err := entries(func(name string, h *tar.Header, data io.Reader) error {
 		if err := createOutputParents(dst, path.Dir(name)); err != nil {
 			return err
 		}
@@ -483,7 +446,7 @@ func readWorkspaceOutputs(ctx context.Context, archive io.Reader, archiveBytes i
 			return 0, 0, err
 		}
 	}
-	return entries, bytes, nil
+	return count, bytes, nil
 }
 
 // Never traverse a symlink when creating a descendant of an output node.
