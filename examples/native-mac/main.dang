@@ -16,6 +16,54 @@ type NativeMac {
   }
 
   """
+  Compile two Go packages on a Mac and link them into an executable.
+  """
+  pub goBuild(source: Directory!): File! {
+    let archives = {{
+      first: compileGoPackage(source.file("first/first.go"), "first").sync,
+      second: compileGoPackage(source.file("second/second.go"), "second").sync,
+    }}
+    goMachine
+      .withFile("main.go", source.file("main.go"))
+      .withFile("first.a", archives.first)
+      .withFile("second.a", archives.second)
+      .withFile("link-go.sh", Dagger.currentModule.source.file("link-go.sh"))
+      .withExec(["/bin/sh", "link-go.sh"], outputs: ["app"])
+      .file("app")
+  }
+
+  let goArchive: File! {
+    Dagger.http("https://go.dev/dl/go1.26.3.darwin-arm64.tar.gz")
+  }
+
+  let goCompiler: File! {
+    goArchive.extract(include: ["go/pkg/tool/darwin_arm64/compile"])
+      .file("go/pkg/tool/darwin_arm64/compile")
+  }
+
+  let goMachine: MacContainer! {
+    Dagger.mac(arch: "arm64", macOSVersion: macOSVersion)
+      .withFile("go.tar.gz", goArchive)
+      .withFile("install-go.sh", Dagger.currentModule.source.file("install-go.sh"))
+      .withSystemExec(["/bin/sh", "install-go.sh"])
+  }
+
+  let compileGoPackage(source: File!, name: String!): File! {
+    let archive = name + ".a"
+    Dagger.mac(arch: "arm64", macOSVersion: macOSVersion)
+      .withFile("compile", goCompiler)
+      .withFile(name + ".go", source)
+      .withExec(
+        [
+          "./compile", "-p", "example.com/native-mac-demo/" + name,
+          "-pack", "-o", archive, name + ".go",
+        ],
+        outputs: [archive],
+      )
+      .file(archive)
+  }
+
+  """
 Return a resource bundle with a validated binary property list.
   """
   pub bundle(resources: Directory!, info: File!): Directory! {

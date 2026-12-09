@@ -124,6 +124,26 @@ cat "$result_dir/validation.txt"
 
 Expect a binary property list, the resource text, and a successful validation report.
 
+## Compile two Go packages in parallel
+
+Use an Apple silicon Mac provider that supports VM snapshots. Each compile command gets its own workspace with the Go compiler and one source file. The commands can run in parallel on a shared Mac VM. Each command returns one package archive. For the link command, Dagger installs Go and prepares the Go runtime archives in a VM snapshot. The link command reads both package archives and returns the executable.
+
+Run these commands from the repository root on an Apple silicon Mac.
+
+```sh
+work=$(mktemp -d)
+cp -R ./examples/native-mac/fixtures/go-app "$work/source"
+
+dagger -m ./examples/native-mac api call --output="$work/app" go-build --source="$work/source"
+"$work/app"
+
+sed -i '' 's/"Hello"/"Welcome"/' "$work/source/first/first.go"
+dagger -m ./examples/native-mac api call --output="$work/app" go-build --source="$work/source"
+"$work/app"
+```
+
+The first run prints `Hello Mac`. The second run prints `Welcome Mac`. Dagger reuses the second package archive and runs the first compilation and the link again.
+
 ## Reach two services from a Mac command
 
 Run this command from the repository root.
