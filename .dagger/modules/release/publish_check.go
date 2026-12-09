@@ -17,6 +17,7 @@ import (
 
 	"dagger.io/dagger/core"
 	"golang.org/x/mod/semver"
+	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/yaml"
 )
 
@@ -43,6 +44,7 @@ type publishCheckEnv struct {
 
 	// releaseEngineImage is the engine image release runs on.
 	releaseEngineImage string
+	networkCIDR        string
 
 	awsBucket                 string
 	awsCloudfrontDistribution string
@@ -94,11 +96,7 @@ func (r *Release) PublishWithMockEndpoints(
 		return err
 	}
 
-	engine, err := env.releaseEngine(ctx)
-	if err != nil {
-		return err
-	}
-	engine, err = engine.Start(ctx)
+	engine, err := env.releaseEngine().Start(ctx)
 	if err != nil {
 		return err
 	}
@@ -156,10 +154,10 @@ func (r *Release) PublishWithMockEndpoints(
 	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
 		return err
 	}
-	if err := env.assertInitialCLIReleaseOutputs(ctx); err != nil {
-		return err
-	}
-	if err := env.assertMavenSnapshots(ctx); err != nil {
+	var initialAsserts errgroup.Group
+	initialAsserts.Go(func() error { return env.assertInitialCLIReleaseOutputs(ctx) })
+	initialAsserts.Go(func() error { return env.assertMavenSnapshots(ctx) })
+	if err := initialAsserts.Wait(); err != nil {
 		return err
 	}
 
@@ -211,57 +209,31 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 		return err
 	}
 
-	if err := env.assertStableCLIReleaseArtifacts(ctx); err != nil {
-		return err
-	}
-	if err := env.assertCLIPublishMetadata(ctx); err != nil {
-		return err
-	}
-
-	if err := env.assertRegistryTags(ctx); err != nil {
-		return err
-	}
-	if err := env.assertEngineVersion(ctx); err != nil {
-		return err
-	}
-	if err := env.assertCLIVersion(ctx); err != nil {
-		return err
-	}
-
-	if err := env.assertCLIPackageManagers(ctx); err != nil {
-		return err
-	}
+	var taggedAsserts errgroup.Group
+	taggedAsserts.Go(func() error { return env.assertStableCLIReleaseArtifacts(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIPublishMetadata(ctx) })
+	taggedAsserts.Go(func() error { return env.assertRegistryTags(ctx) })
+	taggedAsserts.Go(func() error { return env.assertEngineVersion(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIVersion(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIPackageManagers(ctx) })
 	if !isPrerelease {
-		if err := env.assertCLIGitHubRelease(ctx); err != nil {
-			return err
-		}
-		if err := env.assertComponentGitHubReleases(ctx); err != nil {
-			return err
-		}
-		if err := env.assertMockEvents(ctx); err != nil {
-			return err
-		}
-	} else if err := env.assertPrereleaseStableOutputsAbsent(ctx); err != nil {
-		return err
+		taggedAsserts.Go(func() error { return env.assertCLIGitHubRelease(ctx) })
+		taggedAsserts.Go(func() error { return env.assertComponentGitHubReleases(ctx) })
+		taggedAsserts.Go(func() error { return env.assertMockEvents(ctx) })
+	} else {
+		taggedAsserts.Go(func() error { return env.assertPrereleaseStableOutputsAbsent(ctx) })
 	}
-	if err := env.assertPackageRegistryRequests(ctx, isPrerelease); err != nil {
+	taggedAsserts.Go(func() error { return env.assertPackageRegistryRequests(ctx, isPrerelease) })
+	taggedAsserts.Go(func() error { return env.assertMavenCentralBundle(ctx) })
+	taggedAsserts.Go(func() error { return env.assertNpmVersion(ctx, isPrerelease) })
+	taggedAsserts.Go(func() error { return env.assertHelmTags(ctx) })
+	taggedAsserts.Go(func() error { return env.assertSDKTags(ctx) })
+	var phpRefs string
+	taggedAsserts.Go(func() (err error) {
+		phpRefs, err = env.phpRefs(ctx)
 		return err
-	}
-	if err := env.assertMavenCentralBundle(ctx); err != nil {
-		return err
-	}
-	if err := env.assertNpmVersion(ctx, isPrerelease); err != nil {
-		return err
-	}
-	if err := env.assertHelmTags(ctx); err != nil {
-		return err
-	}
-	if err := env.assertSDKTags(ctx); err != nil {
-		return err
-	}
-
-	phpRefs, err := env.phpRefs(ctx)
-	if err != nil {
+	})
+	if err := taggedAsserts.Wait(); err != nil {
 		return err
 	}
 
@@ -447,17 +419,25 @@ git push origin HEAD:main
 		return nil, err
 	}
 
-	commit, err := env.gitStdout(ctx, `git clone "$REPO_URL" .
-git rev-parse HEAD
-`)
-	if err != nil {
-		return nil, err
-	}
-	env.commit = strings.TrimSpace(commit)
-	if env.commit == "" {
-		return nil, fmt.Errorf("created release git repo has empty HEAD commit")
-	}
-	env.moduleRef = env.repoURL + "@" + env.commit
+	var setup errgroup.Group
+	setup.Go(func() error {
+		commit, err := gitSetup.WithExec([]string{"git", "-C", "/root/repo", "rev-parse", "HEAD"}).Stdout(ctx)
+		if err != nil {
+			return err
+		}
+		env.commit = strings.TrimSpace(commit)
+		if env.commit == "" {
+			return fmt.Errorf("created release git repo has empty HEAD commit")
+		}
+		env.moduleRef = env.repoURL + "@" + env.commit
+		return nil
+	})
+	setup.Go(func() (err error) {
+		env.networkCIDR, err = enginedev.New(env.workspace, enginedev.EngineDevOpts{
+			SubnetNumber: 91,
+		}).NetworkCidr(ctx)
+		return err
+	})
 
 	// The registry's storage lives on a cache volume so assertPublishOrder can
 	// read when each engine tag was pushed.
@@ -514,6 +494,9 @@ gpg --armor --export > /public.asc
 		WithEntrypoint([]string{"python", "/server.py"}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
+	if err := setup.Wait(); err != nil {
+		return nil, err
+	}
 	return env, nil
 }
 
@@ -543,15 +526,7 @@ func publishCheckRelease(ctx context.Context, source *dagger.Directory) (tag, ve
 	return tag, strings.TrimPrefix(tag, "v"), nil
 }
 
-func (env *publishCheckEnv) releaseEngine(ctx context.Context) (*dagger.Service, error) {
-	dev := enginedev.New(env.workspace, enginedev.EngineDevOpts{
-		SubnetNumber: 91,
-	})
-	networkCIDR, err := dev.NetworkCidr(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+func (env *publishCheckEnv) releaseEngine() *dagger.Service {
 	// Release runs on the engine the Publish workflow publishes with, not on
 	// one built from the tree: that is the engine a real publish runs on.
 	// This replaces the image's default engine.json, so keep a docker.io
@@ -587,11 +562,11 @@ func (env *publishCheckEnv) releaseEngine(ctx context.Context) (*dagger.Service,
 		Args: []string{
 			"--addr", "tcp://0.0.0.0:1234",
 			"--network-name", "dagger-dev",
-			"--network-cidr", networkCIDR,
+			"--network-cidr", env.networkCIDR,
 		},
 		UseEntrypoint:            true,
 		InsecureRootCapabilities: true,
-	}), nil
+	})
 }
 
 // client is a container with the CLI of the release engine's version, bound
@@ -963,15 +938,25 @@ PY
 }
 
 func (env *publishCheckEnv) assertInitialCLIReleaseOutputs(ctx context.Context) error {
-	if err := env.assertS3ArchiveSet(ctx, "dagger/main/"+env.commit, publishCheckArchiveNames(env.commit), false); err != nil {
-		return fmt.Errorf("check main SHA CLI artifacts: %w", err)
-	}
-	if err := env.assertS3ArchiveSet(ctx, "dagger/main/head", publishCheckArchiveNames("head"), false); err != nil {
-		return fmt.Errorf("check main head CLI artifacts: %w", err)
-	}
-
-	events, err := env.mockEvents(ctx)
-	if err != nil {
+	var eg errgroup.Group
+	eg.Go(func() error {
+		if err := env.assertS3ArchiveSet(ctx, "dagger/main/"+env.commit, publishCheckArchiveNames(env.commit), false); err != nil {
+			return fmt.Errorf("check main SHA CLI artifacts: %w", err)
+		}
+		return nil
+	})
+	eg.Go(func() error {
+		if err := env.assertS3ArchiveSet(ctx, "dagger/main/head", publishCheckArchiveNames("head"), false); err != nil {
+			return fmt.Errorf("check main head CLI artifacts: %w", err)
+		}
+		return nil
+	})
+	var events string
+	eg.Go(func() (err error) {
+		events, err = env.mockEvents(ctx)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
 		return err
 	}
 	for _, needle := range []string{
