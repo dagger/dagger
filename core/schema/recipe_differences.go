@@ -139,6 +139,10 @@ func (s *recipeSource) storedOf(id uint64, obj *core.ModuleObject) *recipediff.S
 // ownOnly says so, and for an object the cache does not hold as it was made. The
 // module is told by how it was loaded, which reads no source, so that no module
 // object is taken for its own where the content digest does not take it for one.
+//
+// A result that the cache holds only stored, after a restart or from a merge,
+// has no value to read here. A field of a decoded holder does not name one:
+// decoding a module object loads, and so decodes, every result its fields name.
 func (s *recipeSource) moduleObject(holder *core.ModuleObject, id *call.ID, ownOnly bool) (recipediff.StoredValue, bool) {
 	resultID := id.EngineResultID()
 	view, ok := s.cache.ResultView(resultID)

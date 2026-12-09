@@ -62,8 +62,11 @@ type moduleObjects func(holder *core.ModuleObject, id *call.ID, ownOnly bool) (r
 //     TestObjectsOfOtherModulesKeptInFields).
 //
 // One case is not covered: an object of a module that is not one of the
-// holder's dependencies, such as one handed to the holder as an argument. Its
-// change would be a reason only if the holder's own fields or calls differ.
+// holder's dependencies, such as one handed to the holder as an argument. A
+// change of that module's implementation goes unnamed only when another input
+// of the holder changes too: the walk then reports where the holder's fields
+// differ, and does not go by the calls. When the fields are the same, it falls
+// back to the calls, which name the change.
 func storedOf(obj *core.ModuleObject, objects moduleObjects) *recipediff.Stored {
 	if obj == nil || obj.TypeDef == nil {
 		return nil
