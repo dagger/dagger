@@ -242,7 +242,7 @@ func TestEngineStartNamesWipedCache(t *testing.T) {
 		wiped := cache.Identity().ID
 		require.NoError(t, cache.Close(context.Background()))
 
-		srv := &Server{rootDir: root, workerRootDir: filepath.Join(root, "worker")}
+		srv := &Server{backend: backend{rootDir: root, workerRootDir: filepath.Join(root, "worker")}}
 		require.NoError(t, srv.removeLocalCacheStateOnDisk(ctx))
 		require.Equal(t, wiped, srv.wipedCacheID)
 		// A later wipe in the same start does not replace the first.
@@ -258,7 +258,7 @@ func TestPruneEventsFromGC(t *testing.T) {
 	ctx := boundedContext(t)
 	cache := newGCTestCache(t)
 	srv, exporter := engineEventTestServer(cache)
-	srv.rootDir = t.TempDir()
+	srv.backend.rootDir = t.TempDir()
 	var cold []uint64
 	addCold := func(name string) {
 		sessionCtx, res := addGCTestPersistableResult(t, cache, name, name, dagql.NewInt(1))
@@ -281,9 +281,9 @@ func TestPruneEventsFromGC(t *testing.T) {
 	require.NoError(t, err)
 
 	addCold("automaticDisk")
-	srv.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
+	srv.backend.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
 	require.NoError(t, srv.gcLocked(ctx, localCacheGCScheduled))
-	srv.workerGCPolicies = nil
+	srv.backend.workerGCPolicies = nil
 
 	addCold("automaticMetadata")
 	srv.localCacheGCEnabled = true

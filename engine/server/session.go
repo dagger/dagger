@@ -1214,15 +1214,15 @@ func (srv *Server) initializeDaggerSession(
 	sess.mcpSessions = core.NewMCPSessions()
 	sess.authProvider = auth.NewRegistryAuthProvider()
 	sess.resolver = serverresolver.New(serverresolver.Opts{
-		Hosts: srv.registryHosts,
+		Hosts: srv.backend.registryHosts,
 		Auth: serverresolver.NewSessionAuthSource(
 			sess.authProvider,
 			func(ctx context.Context) (*grpc.ClientConn, error) {
 				return srv.sessionMainClientConn(ctx, sess)
 			},
 		),
-		ContentStore: srv.contentStore,
-		LeaseManager: srv.leaseManager,
+		ContentStore: srv.backend.contentStore,
+		LeaseManager: srv.backend.leaseManager,
 	})
 	failureCleanups.Add("close session resolver", sess.resolver.Close)
 	sess.dagqlCond = sync.NewCond(&sess.dagqlMu)
@@ -1694,12 +1694,12 @@ func (srv *Server) initializeSessionEngineClient(ctx context.Context, sess *dagg
 	dialer.Resolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if len(srv.dns.Nameservers) == 0 {
+			if len(srv.backend.dns.Nameservers) == 0 {
 				return nil, errors.New("no nameservers configured")
 			}
 
 			var errs []error
-			for _, ns := range srv.dns.Nameservers {
+			for _, ns := range srv.backend.dns.Nameservers {
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ns, "53"))
 				if err != nil {
 					errs = append(errs, err)
@@ -1713,7 +1713,7 @@ func (srv *Server) initializeSessionEngineClient(ctx context.Context, sess *dagg
 		},
 	}
 
-	engineUtilOpts := *srv.engineUtilOpts
+	engineUtilOpts := *srv.backend.engineUtilOpts
 	engineUtilOpts.Dialer = dialer
 	engineUtilOpts.GetClientCaller = sess.getClientCaller
 	engineUtilOpts.GetHostServiceCaller = sess.resolveHostServiceCaller
@@ -1764,7 +1764,7 @@ func (srv *Server) initializeClientRuntime(
 		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
 			return ctx, func(context.Context) error { return nil }, nil
 		}
-		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
+		return bkcache.WithLazyLease(ctx, srv.backend.leaseManager, bkcache.MakeTemporary)
 	}))
 	// make query available via context to all APIs
 	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
@@ -3178,7 +3178,7 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 		if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
 			return ctx, func(context.Context) error { return nil }, nil
 		}
-		return bkcache.WithLazyLease(ctx, srv.leaseManager, bkcache.MakeTemporary)
+		return bkcache.WithLazyLease(ctx, srv.backend.leaseManager, bkcache.MakeTemporary)
 	}))
 
 	// make query available via context to all APIs
@@ -4889,22 +4889,22 @@ func (srv *Server) MCPSessions(ctx context.Context) (*core.MCPSessions, error) {
 
 // The default platform for the engine as a whole
 func (srv *Server) Platform() core.Platform {
-	return core.Platform(srv.defaultPlatform)
+	return core.Platform(srv.backend.defaultPlatform)
 }
 
 // The content store for the engine as a whole
 func (srv *Server) OCIStore() content.Store {
-	return srv.contentStore
+	return srv.backend.contentStore
 }
 
 // The dns configuration for the engine as a whole
 func (srv *Server) DNS() *oci.DNSConfig {
-	return srv.dns
+	return srv.backend.dns
 }
 
 // The lease manager for the engine as a whole
 func (srv *Server) LeaseManager() *bkcache.LeaseManager {
-	return srv.leaseManager
+	return srv.backend.leaseManager
 }
 
 // A shared engine-wide salt used when creating cache keys for secrets based on their plaintext
@@ -5084,13 +5084,13 @@ func (srv *Server) cloudEngineClient(
 // otherwise those unshared mnt namespaces may inherit mounts from engine operations
 // and leak them.
 func (srv *Server) CleanMountNS() *os.File {
-	return srv.cleanMntNS
+	return srv.backend.cleanMntNS
 }
 
 func (srv *Server) EngineVolumeState() core.EngineVolumeState {
 	return core.EngineVolumeState{
-		RootDir:                    srv.rootDir,
-		RecursiveReadOnlySupported: srv.recursiveReadOnlyMounts,
+		RootDir:                    srv.backend.rootDir,
+		RecursiveReadOnlySupported: srv.backend.recursiveReadOnlyMounts,
 	}
 }
 

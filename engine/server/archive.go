@@ -36,10 +36,10 @@ import (
 
 func (srv *Server) initArchives() error {
 	// Telemetry archives survive worker cache resets and engine restart.
-	srv.clientDBDir = filepath.Join(srv.rootDir, "telemetry", "clientdbs")
-	srv.clientDBs = clientdb.NewDBs(srv.clientDBDir)
+	srv.backend.clientDBDir = filepath.Join(srv.backend.rootDir, "telemetry", "clientdbs")
+	srv.clientDBs = clientdb.NewDBs(srv.backend.clientDBDir)
 	config := archive.Config{
-		Root:        filepath.Join(srv.rootDir, "telemetry", "archives"),
+		Root:        filepath.Join(srv.backend.rootDir, "telemetry", "archives"),
 		RemoveStore: srv.clientDBs.Remove,
 		StoreSize:   srv.clientDBs.StoreSize,
 	}

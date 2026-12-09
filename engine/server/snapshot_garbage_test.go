@@ -155,11 +155,13 @@ func TestGCLockedCollectsGarbageWhenPruneRemovesNothing(t *testing.T) {
 	requireSnapshotExists(t, store, releasedID)
 
 	srv := &Server{
-		rootDir:         t.TempDir(),
-		engineCache:     newGCTestCache(t),
-		snapshotGarbage: garbage,
-		// Every policy keeps recent entries, so the prune removes nothing.
-		workerGCPolicies: []dagqlCachePrunePolicy{{All: true, KeepDuration: 72 * time.Hour, MaxUsedSpace: 1}},
+		backend: backend{
+			rootDir:         t.TempDir(),
+			snapshotGarbage: garbage,
+			// Every policy keeps recent entries, so the prune removes nothing.
+			workerGCPolicies: []dagqlCachePrunePolicy{{All: true, KeepDuration: 72 * time.Hour, MaxUsedSpace: 1}},
+		},
+		engineCache: newGCTestCache(t),
 	}
 	require.NoError(t, srv.gcLocked(ctx, localCacheGCScheduled))
 	require.False(t, garbage.pending.Load())
@@ -182,9 +184,11 @@ func TestGCLockedCollectsGarbageWithGCDisabled(t *testing.T) {
 	// With gc.enabled=false there are no worker policies and structural
 	// pruning is off.
 	srv := &Server{
-		rootDir:         t.TempDir(),
-		engineCache:     newGCTestCache(t),
-		snapshotGarbage: garbage,
+		backend: backend{
+			rootDir:         t.TempDir(),
+			snapshotGarbage: garbage,
+		},
+		engineCache: newGCTestCache(t),
 	}
 	require.NoError(t, srv.gcLocked(ctx, localCacheGCScheduled))
 	requireSnapshotCollected(t, store, releasedID)
@@ -202,7 +206,7 @@ func TestExplicitPruneCollectsReleasedSnapshots(t *testing.T) {
 	require.NoError(t, released.Release(ctx))
 	require.NoError(t, store.Manager.RemoveLease(ctx, releasedOwner))
 
-	srv := &Server{rootDir: t.TempDir(), engineCache: newGCTestCache(t), snapshotGarbage: garbage}
+	srv := &Server{backend: backend{rootDir: t.TempDir(), snapshotGarbage: garbage}, engineCache: newGCTestCache(t)}
 	_, err := srv.PruneEngineLocalCacheEntries(ctx, core.EngineCachePruneOptions{})
 	require.NoError(t, err)
 	requireSnapshotCollected(t, store, releasedID)

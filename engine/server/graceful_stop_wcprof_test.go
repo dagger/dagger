@@ -26,15 +26,15 @@ func recordGlobally(t *testing.T) {
 // the stop dump writes the server asked for.
 func flushStopDumpAtCleanup(t *testing.T, srv *Server) {
 	t.Helper()
-	t.Cleanup(func() { _ = wcprof.FlushStopDump(wcprof.StopDumpPath(srv.rootDir)) })
+	t.Cleanup(func() { _ = wcprof.FlushStopDump(wcprof.StopDumpPath(srv.backend.rootDir)) })
 }
 
 // readStopDump reads the server's stop dump, once the writes asked for so
 // far are on disk.
 func readStopDump(t *testing.T, srv *Server) (*wcprof.DumpHeader, []wcprof.DumpEvent) {
 	t.Helper()
-	require.NoError(t, wcprof.FlushStopDump(wcprof.StopDumpPath(srv.rootDir)))
-	f, err := os.Open(wcprof.StopDumpPath(srv.rootDir))
+	require.NoError(t, wcprof.FlushStopDump(wcprof.StopDumpPath(srv.backend.rootDir)))
+	f, err := os.Open(wcprof.StopDumpPath(srv.backend.rootDir))
 	require.NoError(t, err)
 	defer f.Close()
 	zr, err := gzip.NewReader(f)
@@ -161,7 +161,7 @@ func TestGracefulStopWritesNoDumpWhenNotRecording(t *testing.T) {
 	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
 	flushStopDumpAtCleanup(t, srv)
 	require.NoError(t, srv.GracefulStop(boundedContext(t)))
-	_, err := os.Stat(wcprof.StopDumpPath(srv.rootDir))
+	_, err := os.Stat(wcprof.StopDumpPath(srv.backend.rootDir))
 	require.True(t, os.IsNotExist(err), "stat = %v, want no stop dump", err)
 }
 
@@ -187,7 +187,7 @@ func TestGracefulStopDumpShowsAHungPhase(t *testing.T) {
 		_ = srv.GracefulStop(stopCtx)
 	}()
 	require.Eventually(t, func() bool {
-		if _, err := os.Stat(wcprof.StopDumpPath(srv.rootDir)); err != nil {
+		if _, err := os.Stat(wcprof.StopDumpPath(srv.backend.rootDir)); err != nil {
 			return false
 		}
 		_, open := stopDump(t, srv)

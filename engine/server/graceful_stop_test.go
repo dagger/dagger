@@ -25,7 +25,7 @@ import (
 func TestGracefulStopReturnsEarlierShutdownErrors(t *testing.T) {
 	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
 	// GracefulStop used to collect this close error and then drop it.
-	srv.engineUtilOpts = &engineutil.Opts{NetworkProviders: map[pb.NetMode]network.Provider{pb.NetMode_UNSET: failingNetworkProvider{}}}
+	srv.backend.engineUtilOpts = &engineutil.Opts{NetworkProviders: map[pb.NetMode]network.Provider{pb.NetMode_UNSET: failingNetworkProvider{}}}
 	err := srv.GracefulStop(boundedContext(t))
 	require.ErrorIs(t, err, errNetworkProviderClose)
 }
@@ -39,7 +39,7 @@ func TestGracefulStopWithDiscardedStateSkipsStateWork(t *testing.T) {
 	srv := newGracefulStopServer(t, path)
 	srv.stateDiscarded = true
 	provider := &closeCountingNetworkProvider{}
-	srv.engineUtilOpts = &engineutil.Opts{NetworkProviders: map[pb.NetMode]network.Provider{pb.NetMode_UNSET: provider}}
+	srv.backend.engineUtilOpts = &engineutil.Opts{NetworkProviders: map[pb.NetMode]network.Provider{pb.NetMode_UNSET: provider}}
 	// a scheduled collection is running, and won't finish before the stop
 	srv.gcmu.Lock()
 	var unlockOnce sync.Once
@@ -61,7 +61,7 @@ func TestGracefulStopWithDiscardedStateSkipsStateWork(t *testing.T) {
 	}
 
 	require.Zero(t, provider.closes.Load(), "the stop released the network namespaces")
-	require.NoError(t, srv.containerdMetaBoltDB.Update(func(*bolt.Tx) error { return nil }), "the stop closed the metadata DBs")
+	require.NoError(t, srv.backend.containerdMetaBoltDB.Update(func(*bolt.Tx) error { return nil }), "the stop closed the metadata DBs")
 	reopened, err := dagql.NewCache(t.Context(), path, nil, nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reopened.CloseDiscardingPersistence()) }()
@@ -91,8 +91,8 @@ func TestGracefulStopWithDiscardedStateKeepsWhatOutlivesTheEngine(t *testing.T) 
 		return time.Unix(clock.Add(60), 0)
 	}})
 	require.NoError(t, err)
-	srv.cacheVolumeDir = store
-	srv.cacheVolumesCfg.CapacityBytes = 3 * mib
+	srv.backend.cacheVolumeDir = store
+	srv.backend.cacheVolumesCfg.CapacityBytes = 3 * mib
 	for _, key := range []string{"old", "mid", "new"} {
 		pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
 		require.NoError(t, err)
@@ -163,8 +163,8 @@ func TestDiscardedStateStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	srv.cacheVolumeDir = store
-	srv.cacheVolumesCfg.CapacityBytes = 3 * mib
+	srv.backend.cacheVolumeDir = store
+	srv.backend.cacheVolumesCfg.CapacityBytes = 3 * mib
 	for _, key := range []string{"old", "mid", "new"} {
 		pin, err := store.Acquire(t.Context(), cachevolumedir.Identity{Key: key}, true, func(context.Context, string) error { return nil })
 		require.NoError(t, err)
