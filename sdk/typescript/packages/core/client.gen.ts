@@ -3377,6 +3377,11 @@ export type MacContainerWithExecOpts = {
    * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
    */
   disableDaggerInDagger?: boolean
+
+  /**
+   * Paths to keep, relative to a working directory inside the workspace. A missing path removes the original entry. An empty list keeps the original workspace. If omitted, keep the full workspace.
+   */
+  outputs?: string[]
 }
 
 export type MacContainerWithServiceEndpointVariableOpts = {
@@ -17766,6 +17771,7 @@ export class MacContainer extends BaseClient {
    * @param opts.noCache Run even if Dagger has a cached result for these inputs.
    * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
    * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   * @param opts.outputs Paths to keep, relative to a working directory inside the workspace. A missing path removes the original entry. An empty list keeps the original workspace. If omitted, keep the full workspace.
    */
   withExec = (args: string[], opts?: MacContainerWithExecOpts): MacContainer => {
 

@@ -15133,6 +15133,7 @@ class MacContainer(Type):
         no_cache: bool | None = False,
         timeout_seconds: int | None = 0,
         disable_dagger_in_dagger: bool | None = False,
+        outputs: list[str] | None = None,
     ) -> Self:
         """Run a command as the unprivileged VM user in the working directory.
         Keep changes to the workspace and discard other VM changes. Eligible
@@ -15151,12 +15152,18 @@ class MacContainer(Type):
         disable_dagger_in_dagger:
             Omit the nested Dagger session and its CLI. By default the VM can
             call the parent Dagger engine.
+        outputs:
+            Paths to keep, relative to a working directory inside the
+            workspace. A missing path removes the original entry. An empty
+            list keeps the original workspace. If omitted, keep the full
+            workspace.
         """
         _args = [
             Arg("args", args),
             Arg("noCache", no_cache, False),
             Arg("timeoutSeconds", timeout_seconds, 0),
             Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+            Arg("outputs", outputs, None),
         ]
         _ctx = self._select("withExec", _args)
         return MacContainer(_ctx)

@@ -89,6 +89,7 @@ type MacContainer implements Node {
     noCache: Boolean = false
     timeoutSeconds: Int = 0
     disableDaggerInDagger: Boolean = false
+    outputs: [String!]
   ): MacContainer! @reevaluate(when: ["noCache"])
 
   withSystemExec(
@@ -153,7 +154,7 @@ Include the resolved base and input VM state, container contents, working direct
 
 ## 5. Isolation and capacity
 
-The VM host owns allocations and cleanup across clients. Eligible `withExec` commands in the same client session can share a running VM from the same base image or saved snapshot. They must use a workspace-relative working directory and cannot use secret variables. Provider support and available capacity determine placement. Each command has a separate macOS user, worker, and scratch directory. If the first command can share a VM, its inputs, command settings, and bound services determine its workspace path. Repeating that recipe gives the same path, even with `noCache`. Descendants keep the path so generated scripts can use absolute paths. If two commands from a saved snapshot need the same workspace path, they take turns on the VM. For a base image, the provider can use a second VM for that path. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the VM share its network. Each service binding gets its own listener port.
+The VM host owns allocations and cleanup across clients. Eligible `withExec` commands in the same client session can share a running VM from the same base image or saved snapshot. They must use a workspace-relative working directory and cannot use secret variables. Provider support and available capacity determine placement. Each active command has its own macOS user, runner process and build directory. If the first command can share a VM, its inputs, command settings, and bound services determine its workspace path. Repeating that recipe gives the same path, even with `noCache`. Descendants keep the path so generated scripts can use absolute paths. If two commands from a saved snapshot need the same workspace path, they take turns on the VM. For a base image, the provider can use a second VM for that path. A macOS sandbox restricts file writes. Use `TMPDIR` for temporary files. Processes in the VM share its network. Each service binding gets its own listener port.
 
 Use a private VM for `withSystemExec`, commands with secret variables, interactive sessions, and providers that cannot isolate shared commands. Top-level commands wait for capacity. The caller can cancel the wait. A nested Mac command returns an error if it needs a busy workspace or all suitable VM slots are occupied. Its parent may hold the resource it needs. Fence a VM after a cleanup failure so it cannot accept new work.
 
@@ -310,7 +311,7 @@ The Engine must perform these functions:
 
 A managed shared VM starts one Buildbarn storage service, scheduler and worker. They run until the VM stops. The worker can run up to four independent commands at once. Each command gets a fresh runner process, macOS user and build directory. Dagger assigns the command to a free runner slot. Before dispatch, the provider checks that the command still holds that slot. Dedicated VMs and providers without shared-worker support use a private Buildbarn stack for each command.
 
-Buildbarn receives commands and file inputs. Dagger tracks the MacContainer and its dependencies. The engine copies and validates the full workspace output before releasing the command lease. Later file reads use the saved output. A future API for selected outputs could release the lease after those outputs have been copied.
+Buildbarn receives commands and file inputs. Dagger tracks the MacContainer and its dependencies. By default, the engine saves the full workspace after a command. To keep only selected changes, pass paths relative to the working directory, for example `outputs: ["pkg.a"]`. The result contains the original workspace with those paths updated or removed. Pass `outputs: []` to keep the original workspace and read command output with `stdout()`. The engine collects the requested files before releasing the runner slot. Later file reads use the saved result.
 
 In a managed VM, the median of six warm commands was 1.90 s with the shared worker and 2.36 s with a fresh stack. The first command took 42.5 s and 32.3 s respectively, with one cold run per configuration. With the host cache off, two different commands used the same 4 MiB input. The engine uploaded 4,197,428 bytes for the first command and 1,623 bytes for the second. Both exported files matched the input digest. [Shared worker trace](https://dagger.cloud/dagger/traces/224b1b68830f7cf10401fa6285dedfee) · [Fresh stack trace](https://dagger.cloud/dagger/traces/2c880503205deb88289342d522de5f57)
 

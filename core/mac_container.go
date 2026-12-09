@@ -129,6 +129,7 @@ func (c *MacContainer) AttachDependencyResults(_ context.Context, _ dagql.AnyRes
 
 type MacContainerExecArgs struct {
 	Args                  []string
+	Outputs               []string
 	NoCache               bool
 	TimeoutSeconds        int
 	DisableDaggerInDagger bool
@@ -210,11 +211,14 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 		return nil, errors.New("Mac service endpoint variables require a service binding")
 	}
 	action := macexec.Action{
-		Args: slices.Clone(a.Args), Workdir: c.Workdir, Env: maps.Clone(c.Env),
+		Args: slices.Clone(a.Args), Outputs: slices.Clone(a.Outputs), Workdir: c.Workdir, Env: maps.Clone(c.Env),
 		ServiceEndpoints: maps.Clone(c.ServiceEndpoints),
-		Root:             c.Root, FullWorkspace: true, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
+		Root:             c.Root, FullWorkspace: a.Outputs == nil, SkipCache: a.NoCache || len(c.Services) != 0, TimeoutSeconds: a.TimeoutSeconds,
 	}
 	system := mode == macExecSystem
+	if system && !action.FullWorkspace {
+		return nil, errors.New("withSystemExec requires full workspace capture")
+	}
 	if system && len(c.Secrets) != 0 {
 		return nil, errors.New("withSystemExec cannot use secret variables. Use withExec for commands with secrets")
 	}
@@ -320,7 +324,6 @@ func macContainerExec(ctx context.Context, c *MacContainer, a MacContainerExecAr
 	}
 	if err := srv.Select(ctx, c.Workspace, &cp.Workspace, dagql.Selector{Field: "__macContainerWorkspace", Args: []dagql.NamedInput{
 		{Name: "action", Value: dagql.NewID[*Directory](id)},
-		{Name: "discard", Value: dagql.Boolean(false)},
 	}}); err != nil {
 		return nil, err
 	}
@@ -354,7 +357,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 	if err := spec.Action.Validate(); err != nil {
 		return res, err
 	}
-	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || len(spec.Action.Outputs) > 0 || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) || (len(spec.Action.ServiceEndpoints) > 0 && len(a.Services) == 0) {
+	if !spec.PrivateMachine || !mac.ValidContainerRoot(spec.Action.Root) || spec.Exclusive || spec.Affinity != "" || (spec.CaptureMachine && !spec.Action.FullWorkspace) || len(spec.SecretNames) != len(a.Secrets) || len(spec.ServiceAliases) != len(a.Services) || (len(spec.Action.ServiceEndpoints) > 0 && len(a.Services) == 0) {
 		return res, errors.New("invalid Mac container action")
 	}
 	srv := dagql.CurrentDagqlServer(ctx)
@@ -398,8 +401,7 @@ func MacContainerAction(ctx context.Context, parent dagql.ObjectResult[*Director
 }
 
 type macContainerWorkspaceArgs struct {
-	Action  DirectoryID `internal:"true"`
-	Discard bool        `internal:"true"`
+	Action DirectoryID `internal:"true"`
 }
 
 func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Directory], a macContainerWorkspaceArgs) (*Directory, error) {
@@ -407,10 +409,14 @@ func MacContainerWorkspace(ctx context.Context, parent dagql.ObjectResult[*Direc
 	if err != nil {
 		return nil, err
 	}
+	lazy, ok := action.Self().Lazy.(*MacWorkspaceLazy)
+	if !ok {
+		return nil, errors.New("invalid Mac container action")
+	}
 	dagql.DeclinePersistence(ctx)
 	return NewMacDirectory(parent, &MacWorkspaceLazy{
 		LazyState: NewLazyState(), Parent: parent, Output: action,
-		ReplaceWorkspace: !a.Discard,
+		ReplaceWorkspace: lazy.Spec.Action.FullWorkspace, Paths: lazy.Spec.Action.WorkspaceOutputPaths(),
 	}), nil
 }
 

@@ -192,8 +192,10 @@ defined $working or die "Missing Mac working directory\n";
 chdir $working or die "Open Mac working directory: $!\n";
 
 # Buildbarn normally prepares the parents of the declared outputs.
-for my $output (@outputs) {
-    directory_path($working, $1, 1) if $output =~ m{^(.+)/[^/]+$}s;
+if (!$container_root) {
+    for my $output (@outputs) {
+        directory_path($working, $1, 1) if $output =~ m{^(.+)/[^/]+$}s;
+    }
 }
 
 my $sample_dest = "$control/simulator-usage";
@@ -264,17 +266,18 @@ if (!@outputs) {
 
 # Use lstat so a dangling symlink is an output, and reject any symlink
 # ancestor before asking tar to read a declared path.
-directory_path($workspace, $workdir, 0) or die "Missing Mac working directory\n";
-chdir $working or die "Open Mac working directory: $!\n";
+chdir $control or die "Open Mac action control directory: $!\n";
+lstat($workspace) && -d _ && !-l _ or die "Invalid Mac workspace\n";
 my $prefix = $workdir eq "." ? "" : "$workdir/";
 open my $list, ">", "$control/outputs.list" or die "Create Mac output list: $!\n";
 for my $output (@outputs) {
-    if ($output =~ m{^(.+)/[^/]+$}s) {
-        next if !directory_path($working, $1, 0);
+    my $entry = "$prefix$output";
+    if ($entry =~ m{^(.+)/[^/]+$}s) {
+        next if !directory_path($workspace, $1, 0);
     }
-    if (lstat($output)) {
+    if (lstat("$workspace/$entry")) {
         -f _ || -d _ || -l _ or die "Unsupported Mac output type at $output\n";
-        print {$list} "$prefix$output\0" or die "Write Mac output list: $!\n";
+        print {$list} "$entry\0" or die "Write Mac output list: $!\n";
     } elsif ($! != ENOENT) {
         die "Read Mac output $output: $!\n";
     }
@@ -282,3 +285,5 @@ for my $output (@outputs) {
 close $list or die "Close Mac output list: $!\n";
 system(@tar, "-c", "--format=pax", "-f", "$control/outputs.tar", "-C", $workspace, "--null", "-T", "$control/outputs.list") == 0
     or die "Capture Mac outputs: $?\n";
+publish_control_file("$control/outputs.tar");
+remove_container_workspace();

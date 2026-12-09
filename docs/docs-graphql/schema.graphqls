@@ -6042,6 +6042,13 @@ type MacContainer implements Node {
     Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
     """
     disableDaggerInDagger: Boolean = false
+
+    """
+    Paths to keep, relative to a working directory inside the workspace. A
+    missing path removes the original entry. An empty list keeps the original
+    workspace. If omitted, keep the full workspace.
+    """
+    outputs: [String!]
   ): MacContainer! @reevaluate(when: ["noCache"])
 
   """

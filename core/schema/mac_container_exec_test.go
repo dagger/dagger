@@ -73,6 +73,52 @@ func TestMacContainerExecBranches(t *testing.T) {
 	require.Nil(t, initial.Self().SystemState.Self())
 }
 
+func TestMacContainerExecOutputs(t *testing.T) {
+	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
+	ctx, _, srv := env.open(t)
+	installMacSyncTestWorkspace(srv)
+	var base, working, outside dagql.ObjectResult[*core.MacContainer]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &base, dagql.Selector{Field: "mac"}))
+	require.NoError(t, srv.Select(ctx, base, &working, dagql.Selector{
+		Field: "withWorkdir", Args: []dagql.NamedInput{macPathArg("src")},
+	}))
+	require.NoError(t, srv.Select(ctx, base, &outside, dagql.Selector{
+		Field: "withWorkdir", Args: []dagql.NamedInput{macPathArg("/Users/dagger")},
+	}))
+
+	run := func(input dagql.ObjectResult[*core.MacContainer], outputs dagql.ArrayInput[dagql.String]) (dagql.ObjectResult[*core.MacContainer], error) {
+		var result dagql.ObjectResult[*core.MacContainer]
+		err := srv.Select(ctx, input, &result, dagql.Selector{
+			Field: "withExec", Args: []dagql.NamedInput{
+				{Name: "args", Value: dagql.ArrayInput[dagql.String]{"true"}},
+				{Name: "outputs", Value: dagql.Opt(outputs)},
+			},
+		})
+		return result, err
+	}
+	selected, err := run(working, dagql.ArrayInput[dagql.String]{"build", "obsolete"})
+	require.NoError(t, err)
+	action := selected.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.False(t, action.Spec.Action.FullWorkspace)
+	require.Equal(t, []string{"build", "obsolete"}, action.Spec.Action.Outputs)
+	require.True(t, action.Spec.AllowSharedMachine)
+	workspace := selected.Self().Workspace.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.False(t, workspace.ReplaceWorkspace)
+	require.Equal(t, []string{"src/build", "src/obsolete"}, workspace.Paths)
+
+	discarded, err := run(working, dagql.ArrayInput[dagql.String]{})
+	require.NoError(t, err)
+	require.False(t, discarded.Self().LastAction.Self().Lazy.(*core.MacWorkspaceLazy).Spec.Action.FullWorkspace)
+	workspace = discarded.Self().Workspace.Self().Lazy.(*core.MacWorkspaceLazy)
+	require.False(t, workspace.ReplaceWorkspace)
+	require.Empty(t, workspace.Paths)
+
+	_, err = run(working, dagql.ArrayInput[dagql.String]{"../outside"})
+	require.ErrorContains(t, err, "expected a clean workspace-relative path")
+	_, err = run(outside, dagql.ArrayInput[dagql.String]{"build"})
+	require.ErrorContains(t, err, "Mac outputs require a working directory inside the workspace")
+}
+
 func TestMacContainerSystemExecRejectsSecrets(t *testing.T) {
 	env := &persistedSchemaTestEnv{dbPath: filepath.Join(t.TempDir(), "cache.db")}
 	ctx, _, srv := env.open(t)

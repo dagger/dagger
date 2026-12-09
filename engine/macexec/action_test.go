@@ -145,7 +145,7 @@ func TestBuildbarn(t *testing.T) {
 		contents := t.TempDir()
 		archive, size, err := openOutputArchive(filepath.Join(dest, outputArchive))
 		require.NoError(t, err)
-		_, _, err = readWorkspaceOutputs(ctx, archive, size, contents, actionOutputPaths(a))
+		_, _, err = readWorkspaceOutputs(ctx, archive, size, contents, a.WorkspaceOutputPaths())
 		require.NoError(t, err)
 		require.NoError(t, archive.Close())
 		root := filepath.Join(contents, "src", "bundle")
