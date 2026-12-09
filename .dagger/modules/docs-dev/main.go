@@ -10,7 +10,7 @@ import (
 
 	"dagger/docs/internal/dagger"
 	"dagger/docs/internal/dagger/clients/docusaurus"
-	enginedev "dagger/docs/internal/dagger/clients/engine-dev"
+	engineschema "dagger/docs/internal/dagger/clients/engine-schema"
 	"dagger/docs/internal/releaseversion"
 
 	"dagger.io/dagger/core"
@@ -237,9 +237,9 @@ func (d DocsDev) References(
 	// +optional
 	version string,
 
-	// Workspace forwarded to engine-dev for VCS stamping (References is the
-	// only docs-dev method that builds). Auto-injected on a direct call;
-	// dependencies don't inherit it.
+	// Workspace that engine-schema reads the engine source from (References
+	// is the only docs-dev method that reads it). Auto-injected on a direct
+	// call; dependencies don't inherit it.
 	// +optional
 	ws *dagger.Workspace,
 ) (*dagger.Changeset, error) {
@@ -247,7 +247,7 @@ func (d DocsDev) References(
 	// 1. Generate the GraphQL schema
 	withGqlSchema := src.WithFile(
 		"docs/docs-graphql/schema.graphqls",
-		enginedev.New(ws).GraphQLSchema(enginedev.EngineDevGraphQLSchemaOpts{
+		engineschema.New(ws).GraphQLSchema(engineschema.EngineSchemaGraphQLSchemaOpts{
 			Version: version,
 		}),
 	)

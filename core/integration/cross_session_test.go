@@ -1757,6 +1757,7 @@ func (DockerfileSuite) TestCrossSessionDockerbuildSockets(ctx context.Context, t
 
 func (ModuleSuite) TestCrossSessionGitSockets(ctx context.Context, t *testctx.T) {
 	tc := getVCSTestCase(t, "git@ssh.bitbucket.org:dagger-modules/private-modules-test.git")
+	skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 	url := tc.gitTestRepoRef
 	ref := tc.gitTestRepoCommit
 

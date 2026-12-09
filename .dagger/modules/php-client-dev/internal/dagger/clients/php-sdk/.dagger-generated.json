@@ -1,7 +1,7 @@
 {
   "version": 1,
   "files": {
-    "dagger.gen.go": "48546900ca613daa45c26a013e784add5b55ac9ab5315441ba8be070960551a7",
+    "dagger.gen.go": "9de1cc1ed48475a58f6e7ecc997339b90284284e314bb68b10d8f5cc04b23766",
     "php-sdk.gen.go": "c18a385568ab9946fc92cef0ae05f8794c16c2e91b8b34832228abaa1863ffac"
   }
 }

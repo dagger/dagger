@@ -1,0 +1,109 @@
+"""
+The CNI plugins of the engine image, built from a release of
+containernetworking/plugins.
+"""
+type CniPlugins {
+  """
+  Release to build, as its tag.
+  """
+  version: String! = "v1.9.0"
+
+  """
+  Checksum of the archive (.tar.gz) of the release's tag. It must start
+  with "sha256:".
+  """
+  checksum: String! = "sha256:5091841a4f379ab6159152b546efc4523d55694c8adc4f19cc7c68f9d1db6d75"
+
+  """
+  The plugins' binaries, built with the dagger/go module: the files bridge,
+  loopback, firewall and host-local.
+
+  The binaries are stripped. They carry no VCS stamp and no module version:
+  the source is a tarball, not a git checkout.
+  """
+  binaries(
+    """
+    Go version to build with, for example "1.27".
+    """
+    goVersion: String!,
+    """
+    Platform the plugins run on. Default: the engine's platform. A
+    variant, such as "v8", is not used.
+    """
+    platform: Platform = null,
+  ): Directory! {
+    if (!checksum.hasPrefix("sha256:")) {
+      raise "checksum must start with sha256: but is \"" + checksum + "\""
+    }
+    let pluginPlatform = platform ?? defaultPlatform
+    let arch = archOf(pluginPlatform)
+    let target = osOf(pluginPlatform) + "/" + arch
+    # The source is the build's workspace, so the build is keyed by its
+    # content and never by the caller's session.
+    let src = source.asWorkspace
+    let tool = go(version: goVersion, buildFlags: ["-ldflags=-s -w"])
+    plugins.reduce(directory) { out, plugin =>
+      out.withFile(
+        Path(plugin).name,
+        tool
+          .module(ws: src, path: plugin)
+          .packages(ws: src)
+          .get(key: plugin)
+          .platforms
+          .get(key: target)
+          .binary(ws: src),
+      )
+    }
+  }
+
+  """
+  Packages of the plugins, as paths in the source. Go names a binary after
+  the last element of its package's path.
+  """
+  let plugins: [String!]! {
+    ["plugins/main/bridge", "plugins/main/loopback", "plugins/meta/firewall", "plugins/ipam/host-local"]
+  }
+
+  """
+  The source tree of the release, from the archive of its tag on
+  github.com.
+
+  The download is an exec, not http() or git(): they ask the server again
+  in every session, and GitHub limits how often a client may ask. An exec's
+  result stays cached, so an engine that has it does not contact GitHub.
+  """
+  let source: Directory! {
+    container
+      .from("alpine:3.22.1")
+      .withExec([
+        "sh", "-ec", '''sh
+          wget -q -O /src.tar "$1"
+          echo "${2#sha256:}  /src.tar" | sha256sum -c -
+          mkdir /src
+          tar xf /src.tar --strip-components=1 -C /src
+          ''',
+        "sh",
+        "https://github.com/containernetworking/plugins/archive/refs/tags/" + version + ".tar.gz",
+        checksum,
+      ])
+      .directory("/src")
+  }
+
+  """
+  The OS of a platform, for example "linux" for "linux/arm64/v8".
+  """
+  let osOf(platform: String!): String! {
+    platform.split("/")[0]!
+  }
+
+  """
+  The architecture of a platform, for example "arm64" for "linux/arm64/v8".
+  """
+  let archOf(platform: String!): String! {
+    let parts = platform.split("/")
+    if (parts.length < 2) {
+      raise "no architecture in platform " + platform
+    }
+    parts[1]!
+  }
+}

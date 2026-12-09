@@ -49,7 +49,7 @@ func TestCommandWaitEmpty(t *testing.T) {
 
 // Opt in on a Linux 6.15+ runner with BPF privileges, a writable cgroup v2
 // mount and a veth default route (the same requirements as the engine).
-// Use engine-dev test --ebpf --pkg ./engine/ebpf/nettracer
+// Use engine-tests test --ebpf --pkg ./engine/ebpf/nettracer
 // to run the network eBPF tests in a privileged test container.
 func TestCommandAccounting(t *testing.T) {
 	testCommandAccounting(t, false)

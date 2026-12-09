@@ -59,7 +59,7 @@ dev = [
     "ruff>=0.3.4",
     "mypy>=1.8.0",
     # test
-    "aiohttp>=3.9.3",
+    "aiohttp>=3.14.4",
     "pytest>=8.0.2",
     "pytest-httpx>=0.30.0",
     "pytest-mock>=3.12.0",

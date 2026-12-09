@@ -10,7 +10,6 @@ import (
 	"dagger/engine-dev/internal/dagger"
 
 	"dagger.io/dagger/core"
-	"github.com/dagger/dagger/engine/distconsts"
 )
 
 // Load the engine container into a Docker engine
@@ -18,12 +17,16 @@ import (
 func (dev *EngineDev) LoadToDocker(
 	ctx context.Context,
 
+	// The socket of the Docker engine to load into
 	docker *dagger.Socket,
 
+	// The name to tag the loaded image with
 	// +optional
 	// +default="localhost/dagger-engine.dev:latest"
 	name string,
 
+	// The platform to build for. Default: the platform of the engine that
+	// runs this build
 	// +optional
 	platform dagger.Platform,
 
@@ -76,9 +79,11 @@ func (dev *EngineDev) LoadToDocker(
 	}, nil
 }
 
+// An engine image loaded into a Docker engine
 type LoadedEngine struct {
 	Loader *dagger.Container // +private
-	Image  string
+	// The name the image is tagged with
+	Image string
 
 	GPUSupport bool // +private
 }
@@ -88,17 +93,24 @@ type LoadedEngine struct {
 func (e LoadedEngine) Start(
 	ctx context.Context,
 
+	// The name of the container, and of the Docker volume for its state. A
+	// container that has the name is stopped and removed first
 	// +optional
 	// +default="dagger-engine.dev"
 	name string,
+	// A Dagger Cloud token for the engine
 	// +optional
 	cloudToken *dagger.Secret,
+	// The URL of the Dagger Cloud API, for the engine
 	// +optional
 	cloudURL string,
 
+	// Publish the engine's debug endpoints on port 6060 of the host
 	// +optional
 	debug bool,
 
+	// Entries to add to the engine container's hosts file, each as
+	// host:address
 	// +optional
 	extraHosts []string,
 ) error {
@@ -149,7 +161,7 @@ func (e LoadedEngine) Start(
 	}
 
 	args = append(args, []string{
-		"-v", name + ":" + distconsts.EngineDefaultStateDir,
+		"-v", name + ":" + settings.EngineDefaultStateDir,
 		"--name", name,
 		"--privileged",
 	}...)

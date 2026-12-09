@@ -12,6 +12,7 @@ import (
 
 	"dagger/rust-client-dev/internal/dagger"
 	enginedev "dagger/rust-client-dev/internal/dagger/clients/engine-dev"
+	engineschema "dagger/rust-client-dev/internal/dagger/clients/engine-schema"
 )
 
 const (
@@ -162,7 +163,7 @@ func (t *RustClientDev) Changes() *dagger.Changeset {
 
 func (t *RustClientDev) WithGeneratedClient() *RustClientDev {
 	relLayer := t.container(true).
-		WithMountedFile("/introspection.json", enginedev.New(t.Ws).IntrospectionJSON()).
+		WithMountedFile("/introspection.json", engineschema.New(t.Ws).IntrospectionJSON()).
 		WithExec([]string{"cargo", "run", "-p", "dagger-bootstrap", "generate", "/introspection.json", "--output", rustGeneratedClientFilePath}).
 		WithExec([]string{"cargo", "fix", "--all", "--allow-no-vcs"}).
 		WithExec([]string{"cargo", "fmt"}).
@@ -290,6 +291,10 @@ func (t *RustClientDev) releaseContainer(
 	versionFlag string,
 ) *dagger.Container {
 	return t.container(false).
-		WithExec([]string{"cargo", "install", "cargo-edit@" + cargoEditVersion, "--locked"}).
+		// cargo-edit goes in the container's own filesystem, and the release
+		// runs without the cache volume: a cache volume's contents can be
+		// absent on any run, so no step may need what another left there.
+		WithExec([]string{"cargo", "install", "cargo-edit@" + cargoEditVersion, "--locked", "--root", "/usr/local"}).
+		WithoutMount("/root/.cargo").
 		WithExec([]string{"cargo", "set-version", "-p", rustSdkCrate, versionFlag})
 }

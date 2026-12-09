@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -228,6 +229,37 @@ type LLMProvider string
 type LLMClient interface {
 	SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (*LLMResponse, error)
 	IsRetryable(err error) bool
+}
+
+// llmTokenMetricAttrs returns the attributes a provider records its token
+// gauges with for one request attempt: the span the request runs under, the
+// endpoint, and an ID of the attempt's own.
+//
+// The request ID is what keeps requests apart. LLM.step starts no span, so
+// every request of an agent's runtime - every step of every turn - and every
+// retry of a request runs under the same span; without the ID they would form
+// one gauge series. Within one export interval the SDK keeps only the series'
+// last value, dropping earlier requests outright, and a consumer summing the
+// series' increases (dagui.LLMTokenMetrics) would count a request only by how
+// much it exceeds the one before. A per-request attribute leaves the span,
+// and with it per-span display, as it was: IDs sort by start, so a span's row
+// still shows its latest request's usage when several land in one export.
+func llmTokenMetricAttrs(ctx context.Context, endpoint *LLMEndpoint) []attribute.KeyValue {
+	spanCtx := trace.SpanContextFromContext(ctx)
+	return []attribute.KeyValue{
+		attribute.String(telemetry.MetricsTraceIDAttr, spanCtx.TraceID().String()),
+		attribute.String(telemetry.MetricsSpanIDAttr, spanCtx.SpanID().String()),
+		attribute.String("model", endpoint.Model),
+		attribute.String("provider", string(endpoint.Provider)),
+		attribute.String(telemetryattrs.LLMRequestIDAttr, newLLMRequestID(time.Now())),
+	}
+}
+
+// newLLMRequestID returns an ID for a request started at start. IDs sort by
+// start time (see telemetryattrs.LLMRequestIDAttr), with a random suffix
+// keeping requests started at the same instant apart.
+func newLLMRequestID(start time.Time) string {
+	return fmt.Sprintf("%016x-%s", start.UnixNano(), rand.Text()[:8])
 }
 
 // LLMCallOpts carries per-call options from the LLM state to the provider.

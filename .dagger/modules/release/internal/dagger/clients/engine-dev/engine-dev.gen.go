@@ -9,8 +9,9 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
-// Creates a complete end-to-end build environment with CLI and engine for interactive testing
-type EngineDev struct { // engine-dev (../../main.go:111:6)
+// Builds the engine and the CLI from the workspace's source, and runs them:
+// the engine container, an engine service, and client containers of it
+type EngineDev struct { // engine-dev (../../main.go:113:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -22,9 +23,6 @@ type EngineDev struct { // engine-dev (../../main.go:111:6)
 	networkCidr            *string
 	publish                *Void
 	reproducibleBuild      *Void
-	test                   *Void
-	testModule             *Void
-	tests                  *string
 }
 type WithEngineDevFunc func(r *EngineDev) *EngineDev
 
@@ -44,23 +42,27 @@ func (r *EngineDev) WithGraphQLQuery(q *querybuilder.Selection) *EngineDev {
 	}
 }
 
-func (r *EngineDev) ClientDockerConfig() *Secret { // engine-dev (../../main.go:121:2)
-	q := r.query.Select("clientDockerConfig")
-
-	return new(Secret).WithGraphQLQuery(q)
-}
-
 // EngineDevContainerOpts contains options for EngineDev.Container
 type EngineDevContainerOpts struct {
-	Platform Platform // engine-dev (../../main.go:168:2)
-
-	GPUSupport bool // engine-dev (../../main.go:170:2)
-
-	Version string // engine-dev (../../main.go:172:2)
+	//
+	// The platform to build for. Default: the platform of the engine that
+	// runs this build
+	//
+	Platform Platform // engine-dev (../../main.go:201:2)
+	//
+	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
+	// only)
+	//
+	GPUSupport bool // engine-dev (../../main.go:205:2)
+	//
+	// The release version to build as, such as v1.0.0. Default: a
+	// development build of the commit
+	//
+	Version string // engine-dev (../../main.go:209:2)
 }
 
 // Build the engine container
-func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // engine-dev (../../main.go:164:1)
+func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // engine-dev (../../main.go:195:1)
 	q := r.query.Select("container")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `platform` optional argument
@@ -80,62 +82,19 @@ func (r *EngineDev) Container(opts ...EngineDevContainerOpts) *Container { // en
 	return new(Container).WithGraphQLQuery(q)
 }
 
+// Generate the Go constants that give the engine's code the settings it
+// reads from build-settings.toml
+func (r *EngineDev) EngineConstants() *Changeset { // engine-dev (../../settings.go:125:1)
+	q := r.query.Select("engineConstants")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
 // Build the export driver the Go SDK's code generation loads packages
 // through: a GOPACKAGESDRIVER that serves the export data of what they import
 // from dagger/go's archives, so the go command compiles none of it.
-func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:856:1)
+func (r *EngineDev) ExportDriver() *File { // engine-dev (../../main.go:939:1)
 	q := r.query.Select("exportDriver")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
-// EngineDevGoEnvOpts contains options for EngineDev.GoEnv
-type EngineDevGoEnvOpts struct {
-	//
-	// The source to work in; the engine's source by default
-	//
-	Source *Directory // engine-dev (../../test.go:882:2)
-	//
-	// Enable cgo
-	//
-	Cgo bool // engine-dev (../../test.go:885:2)
-}
-
-// GoEnv is a Go environment for working on dagger/dagger: wolfi with the Go
-// toolchain, a C toolchain, and what the engine's tests use, with dagger/go's
-// Go caches, and source as its working directory. It is for running Go code
-// and the go command; dagger/dagger's own binaries and test binaries are
-// built with dagger/go's per-package build, not here.
-func (r *EngineDev) GoEnv(opts ...EngineDevGoEnvOpts) *Container { // engine-dev (../../test.go:879:1)
-	q := r.query.Select("goEnv")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `source` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Source) {
-			q = q.Arg("source", opts[i].Source)
-		}
-		// `cgo` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Cgo) {
-			q = q.Arg("cgo", opts[i].Cgo)
-		}
-	}
-
-	return new(Container).WithGraphQLQuery(q)
-}
-
-// EngineDevGraphQLSchemaOpts contains options for EngineDev.GraphQLSchema
-type EngineDevGraphQLSchemaOpts struct {
-	Version string // engine-dev (../../main.go:800:2)
-}
-
-// Introspect the engine API schema, and return it as a graphql schema
-func (r *EngineDev) GraphQLSchema(opts ...EngineDevGraphQLSchemaOpts) *File { // engine-dev (../../main.go:797:1)
-	q := r.query.Select("graphqlSchema")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `version` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Version) {
-			q = q.Arg("version", opts[i].Version)
-		}
-	}
 
 	return new(File).WithGraphQLQuery(q)
 }
@@ -198,9 +157,13 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 // The entries an engine image ships can be made again on the state an
 // earlier making left after a prune cut part of it, as a later release's
 // making does: an engine of this build makes them, prunes its cache to half
-// its size, least recently used first, and makes them again. ReleaseDryRun
+// its size, least recently used first, and makes them again. The two makings
+// ship the same blobs, those of results the prune cut and the engine made
+// again among them: the next image's build, on an engine of its own, then
+// makes the same blobs for every result its commit leaves alone, and a host
+// that holds one image pulls only what the next one changed. ReleaseDryRun
 // checks it.
-func (r *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error { // engine-dev (../../main.go:540:1)
+func (r *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error { // engine-dev (../../main.go:631:1)
 	if r.imageEntriesAfterPrune != nil {
 		return nil
 	}
@@ -209,29 +172,23 @@ func (r *EngineDev) ImageEntriesAfterPrune(ctx context.Context) error { // engin
 	return q.Execute(ctx)
 }
 
-func (r *EngineDev) IncrementSubnet() *EngineDev { // engine-dev (../../main.go:130:1)
-	q := r.query.Select("incrementSubnet")
-
-	return &EngineDev{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
 // EngineDevInstallClientOpts contains options for EngineDev.InstallClient
 type EngineDevInstallClientOpts struct {
 	//
-	// The client container to configure
+	// The client container to configure. Default: a new Wolfi container
 	//
-	Client *Container // engine-dev (../../main.go:724:2)
+	Client *Container // engine-dev (../../main.go:876:2)
 	//
-	// The engine service to bind
+	// The engine service to bind. Default: a new one, as Service creates it
+	// with no argument
 	//
-	Service *Service // engine-dev (../../main.go:727:2)
+	Service *Service // engine-dev (../../main.go:880:2)
 }
 
-// Configure the given client container so that it can connect to the given engine service
-func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:720:1)
+// Configure a client container to use an engine service: bind the service,
+// install the CLI built from the same source, and set the variables by which
+// the CLI finds the engine and the client libraries find the CLI
+func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container { // engine-dev (../../main.go:872:1)
 	q := r.query.Select("installClient")
 	for i := len(opts) - 1; i >= 0; i-- {
 		// `client` optional argument
@@ -247,38 +204,27 @@ func (r *EngineDev) InstallClient(opts ...EngineDevInstallClientOpts) *Container
 	return new(Container).WithGraphQLQuery(q)
 }
 
-// Introspect the engine API schema, and return it as a json-encoded file.
-// This file is used by SDKs to generate clients. It is the engine's answer to
-// an introspection query from a client of its own version, computed
-// in-process by the introspect tool, so no engine is built or started.
-func (r *EngineDev) IntrospectionJSON() *File { // engine-dev (../../main.go:782:1)
-	q := r.query.Select("introspectionJson")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
-// Build the `introspect` tool which introspects the engine API
-func (r *EngineDev) IntrospectionTool() *File { // engine-dev (../../main.go:845:1)
-	q := r.query.Select("introspectionTool")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
 // EngineDevLoadToDockerOpts contains options for EngineDev.LoadToDocker
 type EngineDevLoadToDockerOpts struct {
-
+	//
+	// The name to tag the loaded image with
+	//
+	//
 	// Default: "localhost/dagger-engine.dev:latest"
-	Name string // engine-dev (../../docker.go:25:2)
-
-	Platform Platform // engine-dev (../../docker.go:28:2)
+	Name string // engine-dev (../../docker.go:26:2)
+	//
+	// The platform to build for. Default: the platform of the engine that
+	// runs this build
+	//
+	Platform Platform // engine-dev (../../docker.go:31:2)
 	//
 	// Enable experimental GPU support
 	//
-	GPUSupport bool // engine-dev (../../docker.go:32:2)
+	GPUSupport bool // engine-dev (../../docker.go:35:2)
 }
 
 // Load the engine container into a Docker engine
-func (r *EngineDev) LoadToDocker(docker *Socket, opts ...EngineDevLoadToDockerOpts) *EngineDevLoadedEngine { // engine-dev (../../docker.go:18:1)
+func (r *EngineDev) LoadToDocker(docker *Socket, opts ...EngineDevLoadToDockerOpts) *EngineDevLoadedEngine { // engine-dev (../../docker.go:17:1)
 	assertNotNil("docker", docker)
 	q := r.query.Select("loadToDocker")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -303,7 +249,8 @@ func (r *EngineDev) LoadToDocker(docker *Socket, opts ...EngineDevLoadToDockerOp
 	}
 }
 
-func (r *EngineDev) NetworkCidr(ctx context.Context) (string, error) { // engine-dev (../../main.go:126:1)
+// The default address range of Service, such as 10.90.0.0/16
+func (r *EngineDev) NetworkCidr(ctx context.Context) (string, error) { // engine-dev (../../main.go:138:1)
 	if r.networkCidr != nil {
 		return *r.networkCidr, nil
 	}
@@ -322,17 +269,23 @@ type EngineDevPublishOpts struct {
 	//
 	//
 	// Default: "ghcr.io/dagger/engine"
-	Image string // engine-dev (../../main.go:921:2)
-
-	DryRun bool // engine-dev (../../main.go:926:2)
-
-	RegistryUsername string // engine-dev (../../main.go:929:2)
-
-	RegistryPassword *Secret // engine-dev (../../main.go:931:2)
+	Image string // engine-dev (../../main.go:1030:2)
+	//
+	// Build the images without pushing them
+	//
+	DryRun bool // engine-dev (../../main.go:1036:2)
+	//
+	// The username to log in to the registry with
+	//
+	RegistryUsername string // engine-dev (../../main.go:1040:2)
+	//
+	// The password to log in to the registry with
+	//
+	RegistryPassword *Secret // engine-dev (../../main.go:1043:2)
 }
 
 // Publish all engine images to a registry
-func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:916:1)
+func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDevPublishOpts) error { // engine-dev (../../main.go:1025:1)
 	if r.publish != nil {
 		return nil
 	}
@@ -361,21 +314,21 @@ func (r *EngineDev) Publish(ctx context.Context, tag []string, opts ...EngineDev
 }
 
 // Every engine image target of a release builds, with its entries, without
-// being pushed; the entries can be made again after a prune; and the build
-// steps that have built to different bytes before build to the same bytes
-// twice.
-func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:894:1)
+// being pushed, with only the engine and the CLI carrying the commit; the
+// entries can be made again after a prune; and the build steps that have
+// built to different bytes before build to the same bytes twice.
+func (r *EngineDev) ReleaseDryRun() *Check { // engine-dev (../../main.go:974:1)
 	q := r.query.Select("releaseDryRun")
 
 	return new(Check).WithGraphQLQuery(q)
 }
 
 // The build steps that have built to different bytes before build to the
-// same bytes when they run twice: QEMU's emulators, crun and the Go SDK's
-// files. Two engines that each build the image then hold the same
+// same bytes when they run twice: QEMU's emulators and the Go and Python
+// client payloads. Two engines that each build the image then hold the same
 // image, and the cache can serve what one built on it to the other.
 // ReleaseDryRun checks it.
-func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev (../../main.go:575:1)
+func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev (../../main.go:671:1)
 	if r.reproducibleBuild != nil {
 		return nil
 	}
@@ -386,17 +339,56 @@ func (r *EngineDev) ReproducibleBuild(ctx context.Context) error { // engine-dev
 
 // EngineDevServiceOpts contains options for EngineDev.Service
 type EngineDevServiceOpts struct {
-	GPUSupport bool // engine-dev (../../main.go:673:2)
-
-	SharedCache bool // engine-dev (../../main.go:675:2)
-
-	Metrics bool // engine-dev (../../main.go:677:2)
+	//
+	// A name for this engine, added to the name of its state volume
+	//
+	Name string // engine-dev (../../main.go:774:2)
+	//
+	// Add the NVIDIA driver and container toolkit, for GPU support (amd64
+	// only)
+	//
+	GPUSupport bool // engine-dev (../../main.go:778:2)
+	//
+	// Keep the engine's state between runs, in one volume for every engine
+	// started with this option. Default: a new, empty volume
+	//
+	SharedCache bool // engine-dev (../../main.go:782:2)
+	//
+	// Serve the engine's metrics on port 9090
+	//
+	Metrics bool // engine-dev (../../main.go:785:2)
+	//
+	// The address range the engine gives its containers, such as
+	// 10.88.0.0/16. Default: NetworkCidr
+	//
+	NetworkCidr string // engine-dev (../../main.go:789:2)
+	//
+	// Serve the engine's debug endpoints, such as pprof, on port 6060
+	//
+	DebugEndpoint bool // engine-dev (../../main.go:792:2)
+	//
+	// Record a wall-clock profile (wcprof) of all the engine's work, from its
+	// start, and serve it at /debug/wcprof/dump on port 6060
+	//
+	Wcprof bool // engine-dev (../../main.go:796:2)
+	//
+	// A volume to mount at /run in the engine, which then also listens on
+	// the unix socket /run/dagger-engine.sock. A container that mounts the
+	// same volume at /run reaches the engine by that socket.
+	//
+	SocketVolume *CacheVolume // engine-dev (../../main.go:801:2)
 }
 
-// Create a test engine service
-func (r *EngineDev) Service(name string, opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:669:1)
+// Create an engine service: the engine container, with the services of
+// WithServiceBinding bound to it, that listens on TCP port 1234.
+// InstallClient connects a client container to it.
+func (r *EngineDev) Service(opts ...EngineDevServiceOpts) *Service { // engine-dev (../../main.go:770:1)
 	q := r.query.Select("service")
 	for i := len(opts) - 1; i >= 0; i-- {
+		// `name` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Name) {
+			q = q.Arg("name", opts[i].Name)
+		}
 		// `gpuSupport` optional argument
 		if !querybuilder.IsZeroValue(opts[i].GPUSupport) {
 			q = q.Arg("gpuSupport", opts[i].GPUSupport)
@@ -409,403 +401,36 @@ func (r *EngineDev) Service(name string, opts ...EngineDevServiceOpts) *Service 
 		if !querybuilder.IsZeroValue(opts[i].Metrics) {
 			q = q.Arg("metrics", opts[i].Metrics)
 		}
+		// `networkCidr` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NetworkCidr) {
+			q = q.Arg("networkCidr", opts[i].NetworkCidr)
+		}
+		// `debugEndpoint` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DebugEndpoint) {
+			q = q.Arg("debugEndpoint", opts[i].DebugEndpoint)
+		}
+		// `wcprof` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Wcprof) {
+			q = q.Arg("wcprof", opts[i].Wcprof)
+		}
+		// `socketVolume` optional argument
+		if !querybuilder.IsZeroValue(opts[i].SocketVolume) {
+			q = q.Arg("socketVolume", opts[i].SocketVolume)
+		}
 	}
-	q = q.Arg("name", name)
 
 	return new(Service).WithGraphQLQuery(q)
 }
 
-func (r *EngineDev) Source() *Directory { // engine-dev (../../main.go:112:2)
+// The source the engine is built from
+func (r *EngineDev) Source() *Directory { // engine-dev (../../main.go:115:2)
 	q := r.query.Select("source")
 
 	return new(Directory).WithGraphQLQuery(q)
 }
 
-// EngineDevTestOpts contains options for EngineDev.Test
-type EngineDevTestOpts struct {
-	//
-	// Only run these tests
-	//
-	Run string // engine-dev (../../test.go:58:2)
-	//
-	// Skip these tests
-	//
-	Skip string // engine-dev (../../test.go:61:2)
-
-	// Default: "./..."
-	Pkg string // engine-dev (../../test.go:64:2)
-	//
-	// Abort test run on first failure
-	//
-	FailFast bool // engine-dev (../../test.go:67:2)
-	//
-	// How many tests to run in parallel - defaults to the number of CPUs
-	//
-	Parallel int // engine-dev (../../test.go:70:2)
-	//
-	// How long before timing out the test run
-	//
-	Timeout string // engine-dev (../../test.go:73:2)
-
-	Race bool // engine-dev (../../test.go:75:2)
-
-	// Default: 1
-	Count int // engine-dev (../../test.go:78:2)
-
-	EnvFile *Secret // engine-dev (../../test.go:80:2)
-	//
-	// Enable verbose output
-	//
-	TestVerbose bool // engine-dev (../../test.go:83:2)
-	//
-	// Update golden files
-	//
-	Update bool // engine-dev (../../test.go:86:2)
-	//
-	// Enable the given ebpf progs in the engine during tests
-	//
-	EbpfProgs []string // engine-dev (../../test.go:89:2)
-	//
-	// Enable privileged eBPF tests (Linux 6.15 or newer)
-	//
-	Ebpf bool // engine-dev (../../test.go:92:2)
-	//
-	// Elapsed times after the test runner starts at which to dump engine goroutines
-	//
-	DumpAfter []string // engine-dev (../../test.go:95:2)
-}
-
-// Run core engine tests
-func (r *EngineDev) Test(ctx context.Context, opts ...EngineDevTestOpts) error { // engine-dev (../../test.go:54:1)
-	if r.test != nil {
-		return nil
-	}
-	q := r.query.Select("test")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `run` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Run) {
-			q = q.Arg("run", opts[i].Run)
-		}
-		// `skip` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Skip) {
-			q = q.Arg("skip", opts[i].Skip)
-		}
-		// `pkg` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Pkg) {
-			q = q.Arg("pkg", opts[i].Pkg)
-		}
-		// `failFast` optional argument
-		if !querybuilder.IsZeroValue(opts[i].FailFast) {
-			q = q.Arg("failFast", opts[i].FailFast)
-		}
-		// `parallel` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Parallel) {
-			q = q.Arg("parallel", opts[i].Parallel)
-		}
-		// `timeout` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Timeout) {
-			q = q.Arg("timeout", opts[i].Timeout)
-		}
-		// `race` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Race) {
-			q = q.Arg("race", opts[i].Race)
-		}
-		// `count` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Count) {
-			q = q.Arg("count", opts[i].Count)
-		}
-		// `envFile` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EnvFile) {
-			q = q.Arg("envFile", opts[i].EnvFile)
-		}
-		// `testVerbose` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TestVerbose) {
-			q = q.Arg("testVerbose", opts[i].TestVerbose)
-		}
-		// `update` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Update) {
-			q = q.Arg("update", opts[i].Update)
-		}
-		// `ebpfProgs` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EbpfProgs) {
-			q = q.Arg("ebpfProgs", opts[i].EbpfProgs)
-		}
-		// `ebpf` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Ebpf) {
-			q = q.Arg("ebpf", opts[i].Ebpf)
-		}
-		// `dumpAfter` optional argument
-		if !querybuilder.IsZeroValue(opts[i].DumpAfter) {
-			q = q.Arg("dumpAfter", opts[i].DumpAfter)
-		}
-	}
-
-	return q.Execute(ctx)
-}
-
-// EngineDevTestModuleOpts contains options for EngineDev.TestModule
-type EngineDevTestModuleOpts struct {
-	//
-	// Only run these tests
-	//
-	Run string // engine-dev (../../test.go:142:2)
-	//
-	// Skip these tests
-	//
-	Skip string // engine-dev (../../test.go:145:2)
-	//
-	// Package patterns, relative to the module
-	//
-	//
-	// Default: "./..."
-	Pkg string // engine-dev (../../test.go:149:2)
-	//
-	// Enable verbose output
-	//
-	TestVerbose bool // engine-dev (../../test.go:152:2)
-}
-
-// Run the tests of another Go module, such as the Go SDK's, in the caller's
-// container, as Test runs the engine's: each package's test binary is built
-// by dagger/go's per-package build and run with otelgotest from its package's
-// directory, several packages at once.
-func (r *EngineDev) TestModule(ctx context.Context, container *Container, source *Directory, module string, opts ...EngineDevTestModuleOpts) error { // engine-dev (../../test.go:132:1)
-	assertNotNil("container", container)
-	assertNotNil("source", source)
-	if r.testModule != nil {
-		return nil
-	}
-	q := r.query.Select("testModule")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `run` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Run) {
-			q = q.Arg("run", opts[i].Run)
-		}
-		// `skip` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Skip) {
-			q = q.Arg("skip", opts[i].Skip)
-		}
-		// `pkg` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Pkg) {
-			q = q.Arg("pkg", opts[i].Pkg)
-		}
-		// `testVerbose` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TestVerbose) {
-			q = q.Arg("testVerbose", opts[i].TestVerbose)
-		}
-	}
-	q = q.Arg("container", container)
-	q = q.Arg("source", source)
-	q = q.Arg("module", module)
-
-	return q.Execute(ctx)
-}
-
-// EngineDevTestProfileOpts contains options for EngineDev.TestProfile
-type EngineDevTestProfileOpts struct {
-	//
-	// Only run these tests
-	//
-	Run string // engine-dev (../../test.go:208:2)
-	//
-	// Skip these tests
-	//
-	Skip string // engine-dev (../../test.go:211:2)
-
-	// Default: "./..."
-	Pkg string // engine-dev (../../test.go:214:2)
-	//
-	// Abort test run on first failure
-	//
-	FailFast bool // engine-dev (../../test.go:217:2)
-	//
-	// How many tests to run in parallel - defaults to the number of CPUs
-	//
-	Parallel int // engine-dev (../../test.go:220:2)
-	//
-	// How long before timing out the test run
-	//
-	Timeout string // engine-dev (../../test.go:223:2)
-
-	Race bool // engine-dev (../../test.go:225:2)
-
-	// Default: 1
-	Count int // engine-dev (../../test.go:228:2)
-
-	EnvFile *Secret // engine-dev (../../test.go:230:2)
-	//
-	// Enable verbose output
-	//
-	TestVerbose bool // engine-dev (../../test.go:233:2)
-	//
-	// Enable the given ebpf progs in the engine during tests
-	//
-	EbpfProgs []string // engine-dev (../../test.go:236:2)
-}
-
-// Run core engine tests against an engine recording a wcprof wall-clock
-// profile, and return the recording.
-//
-// The test engine records every session from startup (its --wcprof flag). The
-// dump is fetched from its debug endpoint after `go test` exits, whether or
-// not the tests passed, so a failing run still yields a profile. Benchmark
-// tests gated on _DAGGER_BENCH are opted in, since profiling is what they are
-// for: select them with `run` like any other test.
-func (r *EngineDev) TestProfile(opts ...EngineDevTestProfileOpts) *EngineDevTestProfileResult { // engine-dev (../../test.go:204:1)
-	q := r.query.Select("testProfile")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `run` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Run) {
-			q = q.Arg("run", opts[i].Run)
-		}
-		// `skip` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Skip) {
-			q = q.Arg("skip", opts[i].Skip)
-		}
-		// `pkg` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Pkg) {
-			q = q.Arg("pkg", opts[i].Pkg)
-		}
-		// `failFast` optional argument
-		if !querybuilder.IsZeroValue(opts[i].FailFast) {
-			q = q.Arg("failFast", opts[i].FailFast)
-		}
-		// `parallel` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Parallel) {
-			q = q.Arg("parallel", opts[i].Parallel)
-		}
-		// `timeout` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Timeout) {
-			q = q.Arg("timeout", opts[i].Timeout)
-		}
-		// `race` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Race) {
-			q = q.Arg("race", opts[i].Race)
-		}
-		// `count` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Count) {
-			q = q.Arg("count", opts[i].Count)
-		}
-		// `envFile` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EnvFile) {
-			q = q.Arg("envFile", opts[i].EnvFile)
-		}
-		// `testVerbose` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TestVerbose) {
-			q = q.Arg("testVerbose", opts[i].TestVerbose)
-		}
-		// `ebpfProgs` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EbpfProgs) {
-			q = q.Arg("ebpfProgs", opts[i].EbpfProgs)
-		}
-	}
-
-	return &EngineDevTestProfileResult{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-// EngineDevTestTelemetryOpts contains options for EngineDev.TestTelemetry
-type EngineDevTestTelemetryOpts struct {
-	//
-	// Only run these tests
-	//
-	Run string // engine-dev (../../test.go:313:2)
-	//
-	// Skip these tests
-	//
-	Skip string // engine-dev (../../test.go:316:2)
-
-	Update bool // engine-dev (../../test.go:318:2)
-
-	FailFast bool // engine-dev (../../test.go:320:2)
-
-	Parallel int // engine-dev (../../test.go:322:2)
-
-	Timeout string // engine-dev (../../test.go:324:2)
-
-	Race bool // engine-dev (../../test.go:326:2)
-
-	// Default: 1
-	Count int // engine-dev (../../test.go:328:2)
-
-	EnvFile *Secret // engine-dev (../../test.go:330:2)
-
-	TestVerbose bool // engine-dev (../../test.go:332:2)
-	//
-	// Enable the given ebpf progs in the engine during tests
-	//
-	EbpfProgs []string // engine-dev (../../test.go:335:2)
-}
-
-// Run telemetry tests
-func (r *EngineDev) TestTelemetry(opts ...EngineDevTestTelemetryOpts) *Changeset { // engine-dev (../../test.go:309:1)
-	q := r.query.Select("testTelemetry")
-	for i := len(opts) - 1; i >= 0; i-- {
-		// `run` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Run) {
-			q = q.Arg("run", opts[i].Run)
-		}
-		// `skip` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Skip) {
-			q = q.Arg("skip", opts[i].Skip)
-		}
-		// `update` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Update) {
-			q = q.Arg("update", opts[i].Update)
-		}
-		// `failFast` optional argument
-		if !querybuilder.IsZeroValue(opts[i].FailFast) {
-			q = q.Arg("failFast", opts[i].FailFast)
-		}
-		// `parallel` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Parallel) {
-			q = q.Arg("parallel", opts[i].Parallel)
-		}
-		// `timeout` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Timeout) {
-			q = q.Arg("timeout", opts[i].Timeout)
-		}
-		// `race` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Race) {
-			q = q.Arg("race", opts[i].Race)
-		}
-		// `count` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Count) {
-			q = q.Arg("count", opts[i].Count)
-		}
-		// `envFile` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EnvFile) {
-			q = q.Arg("envFile", opts[i].EnvFile)
-		}
-		// `testVerbose` optional argument
-		if !querybuilder.IsZeroValue(opts[i].TestVerbose) {
-			q = q.Arg("testVerbose", opts[i].TestVerbose)
-		}
-		// `ebpfProgs` optional argument
-		if !querybuilder.IsZeroValue(opts[i].EbpfProgs) {
-			q = q.Arg("ebpfProgs", opts[i].EbpfProgs)
-		}
-	}
-
-	return new(Changeset).WithGraphQLQuery(q)
-}
-
-// List all core engine tests
-func (r *EngineDev) Tests(ctx context.Context) (string, error) { // engine-dev (../../test.go:30:1)
-	if r.tests != nil {
-		return *r.tests, nil
-	}
-	q := r.query.Select("tests")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (../../main.go:135:1)
+// Enable eBPF programs in the engine
+func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (../../main.go:143:1)
 	q := r.query.Select("withEbpfProgs")
 	q = q.Arg("names", names)
 
@@ -815,7 +440,9 @@ func (r *EngineDev) WithEbpfProgs(names []string) *EngineDev { // engine-dev (..
 	}
 }
 
-func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // engine-dev (../../main.go:140:1)
+// Add a table to the engine's configuration file, engine.toml. A table added
+// again replaces the first.
+func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // engine-dev (../../main.go:153:1)
 	q := r.query.Select("withEngineConfig")
 	q = q.Arg("key", key)
 	q = q.Arg("value", value)
@@ -826,10 +453,22 @@ func (r *EngineDev) WithEngineConfig(key string, value string) *EngineDev { // e
 	}
 }
 
+// Set an environment variable in the engine container
+func (r *EngineDev) WithEnvVariable(name string, value string) *EngineDev { // engine-dev (../../main.go:164:1)
+	q := r.query.Select("withEnvVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("value", value)
+
+	return &EngineDev{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Build the engine with the Go builds its image's entries ship, as a release
 // does. An engine of the image's own build makes them (imageEntries). An
-// engine built without ships only the built-in SDKs' files in its entries.
-func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go:158:1)
+// engine built without ships only the client payloads in its entries.
+func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go:189:1)
 	q := r.query.Select("withImageEntries")
 
 	return &EngineDev{
@@ -838,18 +477,13 @@ func (r *EngineDev) WithImageEntries() *EngineDev { // engine-dev (../../main.go
 	}
 }
 
-func (r *EngineDev) WithLogLevel(level string) *EngineDev { // engine-dev (../../main.go:150:1)
-	q := r.query.Select("withLogLevel")
-	q = q.Arg("level", level)
-
-	return &EngineDev{
-		query:     q,
-		refetchID: r.refetchID,
-	}
-}
-
-func (r *EngineDev) WithRace() *EngineDev { // engine-dev (../../main.go:145:1)
-	q := r.query.Select("withRace")
+// Bind a service to the engine service that Service creates. The engine
+// reaches it by its alias, as it reaches a registry it pulls from.
+func (r *EngineDev) WithServiceBinding(alias string, service *Service) *EngineDev { // engine-dev (../../main.go:176:1)
+	assertNotNil("service", service)
+	q := r.query.Select("withServiceBinding")
+	q = q.Arg("alias", alias)
+	q = q.Arg("service", service)
 
 	return &EngineDev{
 		query:     q,
@@ -863,7 +497,8 @@ func (r *EngineDev) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
-type EngineDevLoadedEngine struct { // engine-dev (../../docker.go:79:6)
+// An engine image loaded into a Docker engine
+type EngineDevLoadedEngine struct { // engine-dev (../../docker.go:83:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -939,7 +574,8 @@ func (r *EngineDevLoadedEngine) UnmarshalJSON(bs []byte) error {
 	return nil
 }
 
-func (r *EngineDevLoadedEngine) Image(ctx context.Context) (string, error) { // engine-dev (../../docker.go:81:2)
+// The name the image is tagged with
+func (r *EngineDevLoadedEngine) Image(ctx context.Context) (string, error) { // engine-dev (../../docker.go:86:2)
 	if r.image != nil {
 		return *r.image, nil
 	}
@@ -953,21 +589,34 @@ func (r *EngineDevLoadedEngine) Image(ctx context.Context) (string, error) { // 
 
 // EngineDevLoadedEngineStartOpts contains options for EngineDevLoadedEngine.Start
 type EngineDevLoadedEngineStartOpts struct {
-
+	//
+	// The name of the container, and of the Docker volume for its state. A
+	// container that has the name is stopped and removed first
+	//
+	//
 	// Default: "dagger-engine.dev"
-	Name string // engine-dev (../../docker.go:93:2)
-
-	CloudToken *Secret // engine-dev (../../docker.go:95:2)
-
-	CloudURL string // engine-dev (../../docker.go:97:2)
-
-	Debug bool // engine-dev (../../docker.go:100:2)
-
-	ExtraHosts []string // engine-dev (../../docker.go:103:2)
+	Name string // engine-dev (../../docker.go:100:2)
+	//
+	// A Dagger Cloud token for the engine
+	//
+	CloudToken *Secret // engine-dev (../../docker.go:103:2)
+	//
+	// The URL of the Dagger Cloud API, for the engine
+	//
+	CloudURL string // engine-dev (../../docker.go:106:2)
+	//
+	// Publish the engine's debug endpoints on port 6060 of the host
+	//
+	Debug bool // engine-dev (../../docker.go:110:2)
+	//
+	// Entries to add to the engine container's hosts file, each as
+	// host:address
+	//
+	ExtraHosts []string // engine-dev (../../docker.go:115:2)
 }
 
 // Start the loaded engine container
-func (r *EngineDevLoadedEngine) Start(ctx context.Context, opts ...EngineDevLoadedEngineStartOpts) error { // engine-dev (../../docker.go:88:1)
+func (r *EngineDevLoadedEngine) Start(ctx context.Context, opts ...EngineDevLoadedEngineStartOpts) error { // engine-dev (../../docker.go:93:1)
 	if r.start != nil {
 		return nil
 	}
@@ -1004,142 +653,26 @@ func (r *EngineDevLoadedEngine) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
-// The result of a profiled test run: the test engine's wcprof recording, and
-// how the tests went.
-type EngineDevTestProfileResult struct { // engine-dev (../../test.go:178:6)
-	query *querybuilder.Selection
-	// refetchID is set when this object is built through a field marked
-	// @reevaluate: it fetches its ID on every use, so each use evaluates that
-	// field again.
-	refetchID bool
-
-	exitCode *int
-	id       *ID
-	output   *string
-}
-
-func (r *EngineDevTestProfileResult) WithGraphQLQuery(q *querybuilder.Selection) *EngineDevTestProfileResult {
-	return &EngineDevTestProfileResult{
-		query: q,
-		// The query's origin is unknown: it may go through a field that
-		// must be reevaluated.
-		refetchID: true,
-	}
-}
-
-// The test engine's wcprof dump (engine/wcprof), covering every
-// session the tests opened
-func (r *EngineDevTestProfileResult) Dump() *File { // engine-dev (../../test.go:181:2)
-	q := r.query.Select("dump")
-
-	return new(File).WithGraphQLQuery(q)
-}
-
-// The exit status of `go test`
-func (r *EngineDevTestProfileResult) ExitCode(ctx context.Context) (int, error) { // engine-dev (../../test.go:183:2)
-	if r.exitCode != nil {
-		return *r.exitCode, nil
-	}
-	q := r.query.Select("exitCode")
-
-	var response int
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-// A unique identifier for this EngineDevTestProfileResult.
-func (r *EngineDevTestProfileResult) ID(ctx context.Context) (ID, error) {
-	if r.id != nil {
-		return *r.id, nil
-	}
-	q := r.query.Select("id")
-
-	var response ID
-
-	q = q.Bind(&response)
-	if r.refetchID {
-		return response, q.Execute(ctx)
-	}
-	return memoizedID(ctx, r.query, func() (ID, error) {
-		err := q.Execute(ctx)
-		return response, err
-	})
-}
-
-// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
-func (r *EngineDevTestProfileResult) XXX_GraphQLType() string {
-	return "EngineDevTestProfileResult"
-}
-
-// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
-func (r *EngineDevTestProfileResult) XXX_GraphQLIDType() string {
-	return "ID"
-}
-
-// XXX_GraphQLID is an internal function. It returns the underlying type ID
-func (r *EngineDevTestProfileResult) XXX_GraphQLID(ctx context.Context) (string, error) {
-	id, err := r.ID(ctx)
-	if err != nil {
-		return "", err
-	}
-	return string(id), nil
-}
-
-func (r *EngineDevTestProfileResult) MarshalJSON() ([]byte, error) {
-	id, err := r.ID(marshalCtx)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(id)
-}
-func (r *EngineDevTestProfileResult) UnmarshalJSON(bs []byte) error {
-	var id string
-	err := json.Unmarshal(bs, &id)
-	if err != nil {
-		return err
-	}
-	*r = EngineDevTestProfileResult{query: selectNode(Connect().QueryBuilder(), id, "EngineDevTestProfileResult")}
-	return nil
-}
-
-// The tail of the test output (stdout and stderr)
-func (r *EngineDevTestProfileResult) Output(ctx context.Context) (string, error) { // engine-dev (../../test.go:185:2)
-	if r.output != nil {
-		return *r.output, nil
-	}
-	q := r.query.Select("output")
-
-	var response string
-
-	q = q.Bind(&response)
-	return response, q.Execute(ctx)
-}
-
-// AsNode returns this EngineDevTestProfileResult as a Node.
-// This is a local type conversion — no GraphQL call.
-func (r *EngineDevTestProfileResult) AsNode() Node {
-	return new(NodeClient).WithGraphQLQuery(r.query)
-}
-
 // EngineDevOpts contains options for Query.EngineDev
 type EngineDevOpts struct {
 	//
-	// A configurable part of the IP subnet managed by the engine
-	// Change this to allow nested dagger engines
+	// The default address range of Service, and the range of the engine that
+	// makes the image entries: 10.<subnetNumber>.0.0/16. Change it when the
+	// engine that runs this module uses that range, as a dev engine does.
 	//
 	//
-	// Default: 89
-	SubnetNumber int // engine-dev (../../main.go:32:2)
+	// Default: 90
+	SubnetNumber int // engine-dev (../../main.go:33:2)
 	//
 	// A docker config file with credentials to install on clients,
 	// to ensure they can access private registries
 	//
-	ClientDockerConfig *Secret // engine-dev (../../main.go:36:2)
+	ClientDockerConfig *Secret // engine-dev (../../main.go:37:2)
 }
 
-// Creates a complete end-to-end build environment with CLI and engine for interactive testing
-func (r *Query) EngineDev(ws *Workspace, opts ...EngineDevOpts) *EngineDev { // engine-dev (../../main.go:27:1)
+// Builds the engine and the CLI from the workspace's source, and runs them:
+// the engine container, an engine service, and client containers of it
+func (r *Query) EngineDev(ws *Workspace, opts ...EngineDevOpts) *EngineDev { // engine-dev (../../main.go:26:1)
 	assertNotNil("ws", ws)
 	q := r.query.Select("engineDev")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -1163,7 +696,8 @@ func (r *Query) EngineDev(ws *Workspace, opts ...EngineDevOpts) *EngineDev { // 
 // New calls EngineDev on the default connection.
 // Use Connect(connection).EngineDev to call it on an explicit connection.
 //
-// Creates a complete end-to-end build environment with CLI and engine for interactive testing
+// Builds the engine and the CLI from the workspace's source, and runs them:
+// the engine container, an engine service, and client containers of it
 func New(ws *Workspace, opts ...EngineDevOpts) *EngineDev {
 	return Connect().EngineDev(ws, opts...)
 }

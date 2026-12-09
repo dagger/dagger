@@ -1,0 +1,6 @@
+kind: Changed
+body: The built-in Go SDK builds with dagger/go v0.6.1, and spells its default GOPROXY as dagger/go does, so Go modules reuse the module downloads the engine image ships instead of downloading them again.
+time: 2026-12-08T17:00:00Z
+custom:
+  Author: eunomie
+  PR: "15373"

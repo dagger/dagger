@@ -7,8 +7,13 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/engine/telemetryattrs"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/muesli/termenv"
+	"github.com/stretchr/testify/require"
 	"github.com/vito/tuist"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // TestRenderContextBar locks in the eighth-cell fill math for the status-line
@@ -147,6 +152,44 @@ func TestStatusLineOmitsContextBarWhenUnknown(t *testing.T) {
 	if strings.ContainsAny(line, "█░") {
 		t.Fatalf("expected no gauge when usage is unknown, got:\n%q", line)
 	}
+}
+
+// TestStatusLineFollowsLLMTokenMetrics: the totals are read from the live
+// metrics at render time, so a metric export must re-render the status line
+// itself. Otherwise a turn's last request, whose usage arrives with the
+// export after the turn's final render, stays missing until something else
+// redraws the line.
+func TestStatusLineFollowsLLMTokenMetrics(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+
+	term := tuist.NewHeadlessTerminal(120, 10)
+	fe := newWithTerminal(io.Discard, dagui.NewDB(), term)
+	fe.setupTUI()
+	fe.SetLLMCostFunc(func(string, string, int64, int64, int64, int64) float64 { return 0 })
+	fe.SetStatusLine(StatusLineData{Model: "claude-test", ContextWindow: 200000, ContextPercent: 1})
+	fe.startShell(context.Background(), stubShellHandler{})
+	_ = fe.tui.Step()
+
+	export := func(request string, input int64) {
+		t.Helper()
+		require.NoError(t, fe.MetricExporter().Export(t.Context(), &metricdata.ResourceMetrics{
+			ScopeMetrics: []metricdata.ScopeMetrics{{Metrics: []metricdata.Metrics{{
+				Name: telemetry.LLMInputTokens,
+				Data: metricdata.Gauge[int64]{DataPoints: []metricdata.DataPoint[int64]{{
+					Attributes: attribute.NewSet(
+						attribute.String("model", "claude-test"),
+						attribute.String(telemetry.MetricsSpanIDAttr, "0000000000000001"),
+						attribute.String(telemetryattrs.LLMRequestIDAttr, request),
+					),
+					Value: input,
+				}}},
+			}}}},
+		}))
+	}
+	export("req-1", 10)
+	require.Contains(t, strings.Join(fe.tui.Step(), "\n"), "↑10")
+	export("req-2", 6)
+	require.Contains(t, strings.Join(fe.tui.Step(), "\n"), "↑16")
 }
 
 // TestStatusLineSeededFromResume reproduces the resume ordering: restore
