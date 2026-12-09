@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strings"
 
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
@@ -93,4 +94,51 @@ func (DangSuite) TestModuleObjectHandles(ctx context.Context, t *testctx.T) {
 	require.NotContains(t, out, "view lost")
 	require.NotContains(t, out, "wrong ")
 	require.NotContains(t, out, "excluded parent evaluated")
+}
+
+// privateObjectSource has a function that takes a Workspace, so that its
+// result is keyed by what it holds, and that returns an object keeping one of
+// the module's own objects in a private field.
+const privateObjectSource = `type View {
+  # Its label says only how the object was made: the object doesn't hold it.
+  inner(label: String!, name: String! = "inner"): Inner! { Inner(name: name) }
+}
+
+type Inner {
+  pub name: String!
+
+  outer(ws: Workspace!): Outer! { Outer(inner: self) }
+}
+
+type Outer {
+  let inner: Inner!
+
+  # Run once for each Outer the engine takes for a different one, and not again
+  # for one it takes for the same.
+  minted: String! { UUID.v7 }
+}
+`
+
+// An object of the module held in a private field is keyed by its fields, as
+// it is in a public field, and not by the call that made it. Calls on the
+// result of a function with a Workspace argument are keyed by what it holds, so
+// the same object made by another call is the same key, and an object with
+// other fields is not.
+func (DangSuite) TestModuleObjectPrivateFieldKeys(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, privateObjectSource)
+
+	// Each call is a session of its own on the same engine, so two calls
+	// answer alike only when the second was taken from the first's.
+	minted := func(args ...string) string {
+		out, err := base.With(daggerCall(append(args, "outer", "minted")...)).Stdout(ctx)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+	first := minted("inner", "--label=first")
+	require.Len(t, first, 36)
+	require.Equal(t, first, minted("inner", "--label=again"),
+		"an object made by another call, with the same fields, is the same key")
+	require.NotEqual(t, first, minted("inner", "--label=first", "--name=other"),
+		"an object with other fields is another key")
 }
