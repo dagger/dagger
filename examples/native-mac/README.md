@@ -126,7 +126,7 @@ Expect a binary property list, the resource text, and a successful validation re
 
 ## Compile two Go packages in parallel
 
-Use an Apple silicon Mac provider that supports VM snapshots. Each compile command gets its own workspace with the Go compiler and one source file. The commands can run in parallel on a shared Mac VM. Each command returns one package archive. For the link command, Dagger installs Go and prepares the Go runtime archives in a VM snapshot. The link command reads both package archives and returns the executable.
+Use an Apple silicon Mac provider. Each compile command gets its own workspace with the Go compiler and one source file. The commands can run in parallel on a shared Mac VM. Each command returns one package archive. Dagger prepares and caches the Go runtime archives in a separate workspace. The link command reads the runtime archives and both package archives, then returns the executable.
 
 Run these commands from the repository root on an Apple silicon Mac.
 
