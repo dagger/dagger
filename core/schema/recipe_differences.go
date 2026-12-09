@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/recipediff"
 )
 
@@ -117,16 +118,50 @@ func (s *recipeSource) Result(id uint64) (recipediff.Result, bool) {
 		Lazy: view.Pending && (typeName == "Directory" || typeName == "File"),
 	}
 	if obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value); ok && res.Module && res.Content {
-		res.Stored = func() *recipediff.Stored {
-			if stored, done := s.stored[id]; done {
-				return stored
-			}
-			stored := storedOf(obj)
-			s.stored[id] = stored
-			return stored
-		}
+		res.Stored = func() *recipediff.Stored { return s.storedOf(id, obj) }
 	}
 	return res, true
+}
+
+// storedOf reads what the module object of a result holds, once for each result.
+func (s *recipeSource) storedOf(id uint64, obj *core.ModuleObject) *recipediff.Stored {
+	if stored, done := s.stored[id]; done {
+		return stored
+	}
+	stored := storedOf(obj, s.moduleObject)
+	s.stored[id] = stored
+	return stored
+}
+
+// moduleObject reads the module object that a handle in a field of holder names,
+// by its fields, as the content digest of holder takes it. It says no for a
+// handle of anything else, for an object that is not holder's module's own when
+// ownOnly says so, and for an object the cache does not hold as it was made. The
+// module is told by how it was loaded, which reads no source, so that no module
+// object is taken for its own where the content digest does not take it for one.
+func (s *recipeSource) moduleObject(holder *core.ModuleObject, id *call.ID, ownOnly bool) (recipediff.StoredValue, bool) {
+	resultID := id.EngineResultID()
+	view, ok := s.cache.ResultView(resultID)
+	if !ok {
+		return recipediff.StoredValue{}, false
+	}
+	obj, ok := dagql.UnwrapAs[*core.ModuleObject](view.Value)
+	if !ok || obj.TypeDef == nil || ownOnly && !core.IsModuleObjectOfAsLoaded(obj, holder.Module) {
+		return recipediff.StoredValue{}, false
+	}
+	stored := s.storedOf(resultID, obj)
+	if stored == nil {
+		return recipediff.StoredValue{}, false
+	}
+	object := recipediff.StoredValue{
+		Kind:    recipediff.StoredMap,
+		Type:    obj.TypeDef.Name,
+		Entries: make(map[string]recipediff.StoredValue, len(stored.Fields)),
+	}
+	for _, field := range stored.Fields {
+		object.Entries[field.Name] = field.Value
+	}
+	return object, true
 }
 
 func (s *recipeSource) EquivalentResults(a, b uint64) bool {

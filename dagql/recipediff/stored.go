@@ -39,7 +39,9 @@ const (
 	// StoredList is a list: Items are its elements.
 	StoredList StoredKind = "list"
 	// StoredMap is a map or an object stored inline: Entries are its values by
-	// key. The keys can be data, so they are matched and never reported.
+	// key. The keys can be data, so they are matched and never reported. An
+	// object of a module's own type that a field keeps by its handle, and that
+	// the content digest takes by its fields, is a map too: Type is its type.
 	StoredMap StoredKind = "map"
 )
 
@@ -50,6 +52,10 @@ type StoredValue struct {
 	Result  uint64
 	Items   []StoredValue
 	Entries map[string]StoredValue
+	// Type is the name of the type of a StoredMap that is an object of a module's
+	// own type, which the content digest takes by its type and its fields, and
+	// not by the call that made it. It is empty for any other map.
+	Type string
 }
 
 // compareStored compares two objects of one module type by what they hold. It
@@ -128,6 +134,10 @@ func (n *frameDiff) compareStoredValues(a, b StoredValue, name string) error {
 	case StoredList:
 		return n.compareStoredLists(a.Items, b.Items, name)
 	case StoredMap:
+		if a.Type != b.Type {
+			n.differsValue(name, a.kind(), b.kind())
+			return nil
+		}
 		keys := make([]string, 0, len(a.Entries)+len(b.Entries))
 		for k := range a.Entries {
 			keys = append(keys, k)
@@ -265,7 +275,7 @@ func (n *frameDiff) sameStored(a, b StoredValue) (bool, error) {
 		}
 		return true, nil
 	case StoredMap:
-		if len(a.Entries) != len(b.Entries) {
+		if a.Type != b.Type || len(a.Entries) != len(b.Entries) {
 			return false, nil
 		}
 		for k, va := range a.Entries {
@@ -295,6 +305,9 @@ func (v StoredValue) kind() string {
 	case StoredList:
 		return "list"
 	case StoredMap:
+		if v.Type != "" {
+			return "object"
+		}
 		return "map"
 	}
 	return string(v.Kind)
@@ -348,7 +361,7 @@ func (v StoredValue) writeKey(sb *strings.Builder) {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
-		sb.WriteString("{")
+		fmt.Fprintf(sb, "%d:%s{", len(v.Type), v.Type)
 		for _, k := range keys {
 			fmt.Fprintf(sb, "%d:%s=", len(k), k)
 			v.Entries[k].writeKey(sb)

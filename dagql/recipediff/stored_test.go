@@ -164,6 +164,59 @@ func TestModuleObjectsHeldInFieldsAreComparedByWhatTheyHold(t *testing.T) {
 	require.Equal(t, []string{"Lint.run", "Query.lint <receiver>", `Query.source <field "source">`, `Query.directory <field "files">`}, calls(d))
 }
 
+// An object of the module's own that a field keeps is compared by its type and
+// its fields, as the content digest takes it, and not by the call that made it.
+func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
+	c := newCache()
+	dirA := c.add(field("Directory", "directory", nil, str("path", "a")), content)
+	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
+	wsA := c.add(field("Workspace", "asWorkspace", nil))
+	wsB := c.add(field("Workspace", "withChanges", ref(wsA)))
+	kept := func(typeName, name string) recipediff.StoredValue {
+		return recipediff.StoredValue{Kind: recipediff.StoredMap, Type: typeName, Entries: map[string]recipediff.StoredValue{"name": text(name)}}
+	}
+	check := func(a, b recipediff.StoredValue, dirs ...uint64) *recipediff.Diff {
+		mk := func(ws, dir uint64, v recipediff.StoredValue) uint64 {
+			o := c.add(field("Lint", "lint", nil, obj("ws", ws)), content, module, held(fields("inputs", ids(recipediff.StoredResult, dir), "kept", v)))
+			return c.add(field("Check", "run", ref(o)))
+		}
+		return compare(t, c, mk(wsA, dirs[0], a), mk(wsB, dirs[1], b))
+	}
+
+	// The check differs by what it reads. The object it keeps is the same by its
+	// fields, so it is no reason of its own, whatever calls made the two.
+	diff := check(kept("Thing", "x"), kept("Thing", "x"), dirA, dirB)
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind)
+	require.Equal(t, "Directory!", diff.Differences[0].Type)
+
+	// Another field is a difference of the field that keeps the object, and the
+	// field of the object it keeps is not named.
+	diff = check(kept("Thing", "x"), kept("Thing", "y"), dirA, dirA)
+	require.Len(t, diff.Differences, 1)
+	d := diff.Differences[0]
+	require.Equal(t, recipediff.Value, d.Kind)
+	require.Equal(t, "kept", d.Arg)
+	require.True(t, d.Field)
+
+	// Another type is one too, though the fields are the same.
+	diff = check(kept("Thing", "x"), kept("Other", "x"), dirA, dirA)
+	require.Len(t, diff.Differences, 1)
+	d = diff.Differences[0]
+	require.Equal(t, recipediff.Value, d.Kind)
+	require.Equal(t, "kept", d.Arg)
+	require.Equal(t, "object", d.KindA)
+	require.Equal(t, "object", d.KindB)
+
+	// Objects kept in a list are matched by type and fields too.
+	diff = check(list(kept("Thing", "x"), kept("Thing", "y")), list(kept("Thing", "y"), kept("Thing", "x")), dirA, dirA)
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, "list", diff.Differences[0].KindA, "the same objects in another order are a difference of the list")
+	diff = check(list(kept("Thing", "x"), kept("Other", "x")), list(kept("Thing", "x"), kept("Other", "x")), dirA, dirB)
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind, "the same objects in the same order are no difference")
+}
+
 func TestListsAreComparedByWhatIsNotInBoth(t *testing.T) {
 	c := newCache()
 	dir := func(p string) recipediff.StoredValue {

@@ -1073,6 +1073,78 @@ func (ChecksAffectedSuite) TestPickedBatch(ctx context.Context, t *testctx.T) {
 	require.NotContains(t, out, "notes-entry=c")
 }
 
+// ownedWorkspace is affectedWorkspace with a module whose collections nest, as
+// those of the Go module do. The collection of owners is made from the files of
+// owners/. Each owner has a collection of pages, made by a function that takes
+// the Workspace, and each page keeps its owner in a private field. The pages
+// are kept in a field of the collection, which the engine identifies by what it
+// holds, so the owner of a page is identified by its fields, and not by the
+// calls that made it, which have the collection of owners as their receiver.
+func ownedWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.site]
+source = "./site-module"
+`).
+		WithNewFile("site-module/dagger-module.toml", "name = \"site\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("site-module/main.dang", `type Site {
+  owners(ws: Workspace!): Owners! { Owners(names: ws.directory("owners", include: ["**"]).entries) }
+}
+type Owners @collection {
+  pub names: [String!]! @keys
+  owner(name: String!): Owner! @get { Owner(name: name) }
+}
+type Owner {
+  pub name: String!
+  pages(ws: Workspace!): Pages! {
+    Pages(
+      names: ["p"],
+      entries: [Entry(name: "p", page: Page(name: "p", owner: self, inputs: ws.directory("/", include: ["pages/*.md"])))],
+    )
+  }
+}
+type Pages @collection {
+  pub names: [String!]! @keys
+  pub entries: [Entry!]!
+  page(name: String!): Page! @get { entries.filter { entry => entry.name == name }[0]!.page }
+}
+type Entry {
+  pub name: String!
+  pub page: Page!
+}
+type Page {
+  pub name: String!
+  let owner: Owner!
+  pub inputs: Directory!
+  """Reads the page."""
+  pub verifyOwned: Void @check { inputs.file("pages/p.md").contents; null }
+}`).
+		WithNewFile("owners/north", "north").
+		WithNewFile("pages/p.md", "page").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "owned"})
+}
+
+// A module's object kept by another of its objects is identified by its fields,
+// and so is the reason a check is affected: the object is the same when only the
+// calls that made it differ, as the collection that made it differs when an
+// owner is added. A check that is affected by what it reads says that, and not
+// that the collection of the owner changed.
+func (ChecksAffectedSuite) TestOwnObjectsKeptByFields(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	changed := ownedWorkspace(t, c).
+		WithNewFile("owners/south", "south").
+		WithNewFile("pages/p.md", "edited")
+
+	out, _ := affectedList(ctx, t, changed, "--uncommitted")
+
+	require.Contains(t, rowOf(t, out, "site-owner=south"), "new check")
+	north := rowOf(t, out, "site-owner=north")
+	require.Contains(t, north, "depends on `pages/p.md`")
+	require.NotContains(t, north, "field", "the page of the owner that was there is the same page")
+	require.NotContains(t, north, ";", "the only reason is the page that is edited")
+}
+
 // The three flags each ask for a different change: asking for more than one is
 // a mistake.
 func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *testctx.T) {
