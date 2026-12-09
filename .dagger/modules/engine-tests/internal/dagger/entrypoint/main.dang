@@ -38,6 +38,12 @@ type Entrypoint implements ModuleEntrypoint {
             .withArg("cgo", typeDef.withKind(TypeDefKind.BOOLEAN_KIND).withOptional(true), description: "Enable cgo", sourceMap: sourceMap("main.go", 155, 2))
         )
         .withFunction(
+          function("MacosBuild", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
+            .withDescription("core/schema and engine/server compile for macOS (arm64, without cgo), so\nthat a program on macOS can import them. Linux-specific code in them, or in\na package that they import, goes in a _linux.go file, with a stub for other\nsystems. Test files are not compiled.")
+            .withSourceMap(sourceMap("macos.go", 20, 1))
+            .withCheck
+        )
+        .withFunction(
           function("Test", typeDef.withKind(TypeDefKind.VOID_KIND).withOptional(true))
             .withDescription("Run the tests of the engine's source in the test container, against the\ntest engine")
             .withCachePolicy(FunctionCachePolicy.PER_SESSION)

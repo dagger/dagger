@@ -148,6 +148,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*EngineTests).GoEnv(&parent, ctx, source, cgo)
+		case "MacosBuild":
+			var parent EngineTests
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return nil, (*EngineTests).MacosBuild(&parent, ctx)
 		case "Test":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
