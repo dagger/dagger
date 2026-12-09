@@ -308,6 +308,14 @@ type DB struct {
 
 	surfacedServices surfacedTreeMemo[ServiceNode]
 
+	// collectionTables memoizes DB.CollectionTable per collection group
+	// span for the mutation count collectionTablesAt.
+	collectionTables   map[SpanID]*CollectionTable
+	collectionTablesAt uint64
+	// addresses memoizes ParseAddress by name for collection tables; nil
+	// for a name that isn't an address.
+	addresses map[string]*Address
+
 	serviceDisplays     []*Span
 	serviceDisplaysAt   uint64
 	serviceDisplaysRoot SpanID
