@@ -123,7 +123,7 @@ type {{ $field | FieldOptionsStructName }} struct {
 	{{- range $arg := $field.Args }}
 	{{- if IsArgOptional $arg }}
 	// `{{ $arg.Name }}` optional argument
-	if !querybuilder.IsZeroValue(opts[i].{{ $arg.Name | FormatName }}) {
+	if {{ OptionalArgIsSet $arg }} {
 		q = q.Arg("{{ $arg.Name }}", opts[i].{{ $arg.Name | FormatName }})
 		{{- if and $refetchWhen (HasString $refetchWhen $arg.Name) }}
 		refetchID = true
