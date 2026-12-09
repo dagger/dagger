@@ -523,6 +523,15 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 		settings map[string]any
 	}
 	var targets []target
+	// A generated client's settings replace args when the module runs, so they
+	// only key its self calls, without changing the schema its client sees.
+	var clientSettings workspace.ModuleEntry
+	if mod.WorkspaceSettings != "" {
+		if err := json.Unmarshal([]byte(mod.WorkspaceSettings), &clientSettings); err != nil {
+			return err
+		}
+	}
+	clientObjects := clientSettings.FunctionSettings()
 	for i, objDef := range mod.ObjectDefs {
 		if !objDef.Self().AsObject.Valid {
 			continue
@@ -532,8 +541,13 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 			targets = append(targets, target{i, "__withConstructor", obj.Constructor.Value, mod.WorkspaceConfig})
 		}
 		for _, fn := range obj.Functions {
-			if settings := mod.workspaceFunctionSettings(obj, fn.Self()); settings != nil {
+			if settings := mod.workspaceFunctionSettings(mod.WorkspaceFunctionConfig, obj, fn.Self()); settings != nil {
 				targets = append(targets, target{i, "__withFunction", fn, settings})
+			}
+			clientFn := mod.workspaceFunctionSettings(clientObjects, obj, fn.Self())
+			for _, arg := range fn.Self().Args {
+				_, set := lookupConfigCaseInsensitive(clientFn, arg.Self().OriginalName, arg.Self().Name)
+				mod.WorkspaceObjectSettings = mod.WorkspaceObjectSettings || set && (arg.Self().TypeDef.Self().Kind == TypeDefKindObject || isObjectListTypeDef(arg.Self().TypeDef.Self()))
 			}
 		}
 	}
@@ -679,15 +693,15 @@ func (mod *Module) ApplyWorkspaceDefaultsToTypeDefs(ctx context.Context, dag *da
 	return nil
 }
 
-func (mod *Module) workspaceFunctionSettings(obj *ObjectTypeDef, fn *Function) map[string]any {
-	if len(mod.WorkspaceFunctionConfig) == 0 || obj == nil {
+func (mod *Module) workspaceFunctionSettings(objects map[string]workspace.ObjectEntry, obj *ObjectTypeDef, fn *Function) map[string]any {
+	if len(objects) == 0 || obj == nil {
 		return nil
 	}
 	names := []string{obj.OriginalName, obj.Name}
 	if main, ok := mod.MainObject(); ok && main.OriginalName == obj.OriginalName {
 		names = []string{""}
 	}
-	objEntry, _ := lookupConfigCaseInsensitive(mod.WorkspaceFunctionConfig, names...)
+	objEntry, _ := lookupConfigCaseInsensitive(objects, names...)
 	fnEntry, _ := lookupConfigCaseInsensitive(objEntry.Functions, fn.OriginalName, fn.Name)
 	return fnEntry.Settings
 }

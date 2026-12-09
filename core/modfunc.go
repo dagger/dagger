@@ -644,7 +644,7 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 	// PATH A: workspace settings win over .env defaults (PATH B)
 	settings := fn.mod.Self().WorkspaceConfig
 	if !isConstructor {
-		settings = fn.mod.Self().workspaceFunctionSettings(fn.objDef, fn.metadata)
+		settings = fn.mod.Self().workspaceFunctionSettings(fn.mod.Self().WorkspaceFunctionConfig, fn.objDef, fn.metadata)
 	}
 	if val, ok := lookupConfigCaseInsensitive(settings, arg.Self().OriginalName, arg.Self().Name); ok {
 		return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
@@ -924,16 +924,23 @@ func declaresGitClients(call *dagql.ResultCall) bool {
 }
 
 // settingsInputs returns the inputs that the module's workspace settings
-// give the constructor args a generated client passes (see serveModule), and
+// give the constructor or function args a generated client passes (see serveModule), and
 // the digest that keys the call on them, since its ID keeps the client's.
 // Objects that settings name resolve under the main client.
 func (fn *ModuleFunction) settingsInputs(ctx context.Context) ([]CallInput, string, error) {
-	if fn.mod.Self().WorkspaceSettings == "" || fn.metadata.Name != "" {
+	if fn.mod.Self().WorkspaceSettings == "" {
 		return nil, "", nil
 	}
-	var settings map[string]any
-	if err := json.Unmarshal([]byte(fn.mod.Self().WorkspaceSettings), &settings); err != nil {
+	var entry workspace.ModuleEntry
+	if err := json.Unmarshal([]byte(fn.mod.Self().WorkspaceSettings), &entry); err != nil {
 		return nil, "", err
+	}
+	settings := entry.Settings
+	if fn.metadata.Name != "" {
+		settings = fn.mod.Self().workspaceFunctionSettings(entry.FunctionSettings(), fn.objDef, fn.metadata)
+	}
+	if len(settings) == 0 {
+		return nil, "", nil
 	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -1076,12 +1083,20 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.
 	if cfg, err := workspace.ParseConfig([]byte(config)); err == nil {
 		perClient = false
 		for _, entry := range cfg.Modules {
-			for _, value := range entry.Settings {
-				switch value.(type) {
-				case bool, int64, float64:
-					continue
+			tables := []map[string]any{entry.Settings}
+			for _, obj := range entry.FunctionSettings() {
+				for _, fn := range obj.Functions {
+					tables = append(tables, fn.Settings)
 				}
-				perClient = perClient || workspace.IsLocalRef(entry.Source, entry.Pin)
+			}
+			for _, values := range tables {
+				for _, value := range values {
+					switch value.(type) {
+					case bool, int64, float64:
+						continue
+					}
+					perClient = perClient || workspace.IsLocalRef(entry.Source, entry.Pin)
+				}
 			}
 		}
 	}
