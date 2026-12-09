@@ -190,7 +190,7 @@ class Parameter:
             )
             raise BadUsageError(msg, extra=extra)
 
-        if self.default_path:
+        if self.default_path is not None:
             if self.has_default and not (
                 self.is_nullable and self.signature.default is None
             ):
