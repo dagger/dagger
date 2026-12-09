@@ -1,11 +1,14 @@
 package daggercmd
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
@@ -203,7 +206,8 @@ func recommendModules(ctx context.Context, ws *core.Workspace, mods []registryMo
 			continue
 		}
 		// Recommend the module if its function returns matches; report the
-		// lexicographically smallest matched path so output is stable.
+		// one nearest the workspace root, so a nested module's file doesn't
+		// stand for the project's own.
 		matches, err := m.Recommend(ctx, ws)
 		if err != nil {
 			return nil, fmt.Errorf("recommend %s: %w", m.Name, err)
@@ -211,12 +215,24 @@ func recommendModules(ctx context.Context, ws *core.Workspace, mods []registryMo
 		if len(matches) == 0 {
 			continue
 		}
-		sort.Strings(matches)
-		recs = append(recs, recommendation{Module: m, Match: matches[0]})
+		recs = append(recs, recommendation{Module: m, Match: nearestMatch(matches)})
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Module.Name < recs[j].Module.Name })
 
 	return recs, nil
+}
+
+// nearestMatch is the path nearest the workspace root: the fewest path
+// elements, then the lexicographically smallest, so output is stable. By name
+// alone, ".github/tests/x/go.mod" would come before the root's "go.mod".
+// matches is not empty.
+func nearestMatch(matches []string) string {
+	return slices.MinFunc(matches, func(a, b string) int {
+		if c := cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
 }
 
 // installedModuleNames returns the set of module names installed in the
