@@ -42,6 +42,10 @@ type frontendPlain struct {
 	data     map[dagui.SpanID]*spanData
 	testLogs map[dagui.SpanID]*Vterm
 
+	// silent is set for a frontend built by NewSilent, which prints nothing
+	// but the primary span's output: it keeps nothing per span to print.
+	silent bool
+
 	// idx is an incrementing counter to assign human-readable names to spans
 	idx uint
 
@@ -123,7 +127,10 @@ type logLine struct {
 }
 
 func NewPlain(w io.Writer) Frontend {
-	db := dagui.NewDB()
+	return newPlain(w, dagui.NewDB())
+}
+
+func newPlain(w io.Writer, db *dagui.DB) *frontendPlain {
 	return &frontendPlain{
 		db:       db,
 		data:     make(map[dagui.SpanID]*spanData),
@@ -203,6 +210,9 @@ func (fe *frontendPlain) addVirtualLog(span trace.Span, name string, fields ...s
 func (fe *frontendPlain) Run(ctx context.Context, opts dagui.FrontendOpts, run func(context.Context) (cleanups.CleanupF, error)) error {
 	if opts.TooFastThreshold == 0 {
 		opts.TooFastThreshold = 100 * time.Millisecond
+	}
+	if fe.silent {
+		opts.Silent = true
 	}
 	fe.FrontendOpts = opts
 
@@ -311,6 +321,15 @@ func (fe plainSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.Re
 	if err := fe.db.ExportSpans(ctx, spans); err != nil {
 		return err
 	}
+	if fe.silent {
+		// nothing is printed per span: the text parked for a digest that
+		// reached its creator is in the primary span's output already
+		// (DB.PrimaryLogs)
+		for _, span := range spans {
+			fe.db.DrainResolvedLogs(dagui.SpanID{SpanID: span.SpanContext().SpanID()})
+		}
+		return nil
+	}
 
 	if fe.Debug {
 		spanIDs := make([]string, len(spans))
@@ -356,6 +375,11 @@ func (fe plainLogExporter) Export(ctx context.Context, logs []sdklog.Record) err
 		return err
 	}
 	fe.changed = true
+
+	if fe.silent {
+		// nothing is printed per span: no record is rendered
+		return fe.db.LogExporter().Export(ctx, logs)
+	}
 
 	logs = fe.db.IngestLogs(logs)
 	for _, record := range logs {
