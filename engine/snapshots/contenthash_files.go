@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pkg/errors"
 )
@@ -50,12 +51,65 @@ type contentHashFiles struct {
 	// paths of snapshots that may get a tree again. See purge.
 	orphans map[string]struct{}
 	closed  bool
+	// bytes is the memory of ids, mem and orphans, kept by their helpers
+	// (memory.go) under mu, and read without it.
+	bytes atomic.Int64
 
 	// failWrite, set by tests, fails the writes it returns an error for.
 	failWrite func() error
 	// afterOpen, set by tests, runs after a lookup opened a tree's file and
 	// released mu, before the file is read.
 	afterOpen func()
+}
+
+// The helpers below make each write to ids, mem and orphans, and count it. Each
+// requires f.mu.
+
+func (f *contentHashFiles) addIDLocked(id string) {
+	if _, ok := f.ids[id]; !ok {
+		f.ids[id] = struct{}{}
+		f.bytes.Add(hashFileIDBytes)
+	}
+}
+
+func (f *contentHashFiles) removeIDLocked(id string) {
+	if _, ok := f.ids[id]; ok {
+		delete(f.ids, id)
+		f.bytes.Add(-hashFileIDBytes)
+	}
+}
+
+func (f *contentHashFiles) addOrphanLocked(id string) {
+	if _, ok := f.orphans[id]; !ok {
+		f.orphans[id] = struct{}{}
+		f.bytes.Add(hashFileIDBytes)
+	}
+}
+
+func (f *contentHashFiles) removeOrphanLocked(id string) {
+	if _, ok := f.orphans[id]; ok {
+		delete(f.orphans, id)
+		f.bytes.Add(-hashFileIDBytes)
+	}
+}
+
+func (f *contentHashFiles) setMemLocked(id string, dt []byte) {
+	f.removeMemLocked(id)
+	f.mem[id] = dt
+	f.bytes.Add(memTreeBytes(id, dt))
+}
+
+func (f *contentHashFiles) removeMemLocked(id string) {
+	if dt, ok := f.mem[id]; ok {
+		delete(f.mem, id)
+		f.bytes.Add(-memTreeBytes(id, dt))
+	}
+}
+
+// memTreeBytes is what a tree kept in memory takes: its entry in the map, its
+// ID and its bytes.
+func memTreeBytes(id string, dt []byte) int64 {
+	return mapEntryBytes(stringHeaderBytes, sliceHeaderBytes) + int64(len(id)) + int64(cap(dt))
 }
 
 func newContentHashFiles(root string) (*contentHashFiles, error) {
@@ -96,10 +150,10 @@ func (f *contentHashFiles) store(id string, dt []byte, gone func() bool) error {
 	if err == nil {
 		err = os.Rename(tmpPath, f.path(id))
 		if err == nil {
-			f.ids[id] = struct{}{}
-			delete(f.mem, id)
+			f.addIDLocked(id)
+			f.removeMemLocked(id)
 			// Replaced by the tree, if it was left to delete.
-			delete(f.orphans, id)
+			f.removeOrphanLocked(id)
 			return nil
 		}
 		os.Remove(tmpPath)
@@ -107,7 +161,7 @@ func (f *contentHashFiles) store(id string, dt []byte, gone func() bool) error {
 	}
 	// Kept in memory, and the older tree on disk, if any, deleted, so this
 	// one is read and checkpointed.
-	f.mem[id] = bytes.Clone(dt)
+	f.setMemLocked(id, bytes.Clone(dt))
 	return stderrors.Join(err, f.unlinkLocked(id))
 }
 
@@ -141,9 +195,9 @@ func (f *contentHashFiles) unlinkLocked(id string) error {
 	if _, ok := f.ids[id]; !ok {
 		return nil
 	}
-	delete(f.ids, id)
+	f.removeIDLocked(id)
 	if err := os.Remove(f.path(id)); err != nil && !os.IsNotExist(err) {
-		f.orphans[id] = struct{}{}
+		f.addOrphanLocked(id)
 		return errors.Wrap(err, "delete content hash file")
 	}
 	return nil
@@ -212,10 +266,10 @@ func (f *contentHashFiles) remove(id string, markGone func()) {
 	if markGone != nil {
 		markGone()
 	}
-	delete(f.mem, id)
+	f.removeMemLocked(id)
 	if _, ok := f.ids[id]; ok {
-		delete(f.ids, id)
-		f.orphans[id] = struct{}{}
+		f.removeIDLocked(id)
+		f.addOrphanLocked(id)
 	}
 }
 
@@ -240,7 +294,7 @@ func (f *contentHashFiles) purge(ids ...string) error {
 			if err := os.Remove(f.path(id)); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, errors.Wrap(err, "delete content hash file"))
 			} else {
-				delete(f.orphans, id)
+				f.removeOrphanLocked(id)
 			}
 		}
 		f.mu.Unlock()
