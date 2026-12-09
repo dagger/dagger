@@ -125,6 +125,10 @@ type SnapshotManager interface {
 	// Callers must not modify them after loading.
 	LoadPersistentMetadata(rows PersistentMetadataRows) error
 	PersistentMetadataRows() PersistentMetadataRows
+	// MemoryBytes returns the bytes the manager holds in memory for its
+	// snapshots: their records, metadata, indexes and content-hash trees held
+	// in memory. See memory.go.
+	MemoryBytes() int64
 	DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error
 	Close() error
 }
@@ -194,6 +198,10 @@ type snapshotManager struct {
 	// scratchAttached is set once the scratch lease is attached; guarded by
 	// scratchMu.
 	scratchAttached bool
+
+	// mem counts the memory of the maps above (memory.go). Written by the
+	// helpers of memory.go under mu, and read without it.
+	mem managerMemory
 }
 
 func NewSnapshotManager(opt SnapshotManagerOpt) (SnapshotManager, error) {
@@ -501,7 +509,7 @@ func (cm *snapshotManager) getRecord(ctx context.Context, id string, opts ...Ref
 		return nil, errors.Wrapf(err, "failed to append image ref metadata to ref %s", rec.ID())
 	}
 
-	cm.records[id] = rec
+	cm.setRecordLocked(id, rec)
 	return rec, nil
 }
 
@@ -544,7 +552,7 @@ func (cm *snapshotManager) New(ctx context.Context, s ImmutableRef, opts ...RefO
 		return nil, errors.Wrapf(err, "failed to append image ref metadata to ref %s", rec.ID())
 	}
 
-	cm.records[id] = rec // TODO: save to db
+	cm.setRecordLocked(id, rec) // TODO: save to db
 	rec.locked = true
 	ref := &mutableRef{
 		cm:              cm,
@@ -741,7 +749,7 @@ func (cm *snapshotManager) publishMergedSnapshot(snapshotID string, opts []RefOp
 		return nil, err
 	}
 
-	cm.records[snapshotID] = rec
+	cm.setRecordLocked(snapshotID, rec)
 	ref := &immutableRef{
 		cm:              cm,
 		refMetadata:     refMetadata{snapshotID: rec.md.getSnapshotID(), md: rec.md},
