@@ -1231,6 +1231,7 @@ func resolveServiceIP(ctx context.Context, t *testctx.T, c *dagger.Client, hostn
 
 func (ModuleSuite) TestContextDirectoryGit(ctx context.Context, t *testctx.T) {
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		for _, mod := range []string{"context-dir", "context-dir-user"} {
 			t.Run(mod, func(ctx context.Context, t *testctx.T) {
 				c := connect(ctx, t)
