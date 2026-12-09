@@ -597,7 +597,7 @@ func TestLocalCacheDiskPressureGCNeeded(t *testing.T) {
 func TestResolveDagqlCacheGCConfig(t *testing.T) {
 	t.Parallel()
 
-	enabled, maximum, target, err := resolveDagqlCacheGCConfig(config.GCConfig{}, bkconfig.GCConfig{})
+	enabled, maximum, target, err := resolveDagqlCacheGCConfig(config.GCConfig{}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	require.Equal(t, int64(4<<30), maximum)
@@ -608,20 +608,20 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 			MaxEstimatedBytes:    1000,
 			TargetEstimatedBytes: 700,
 		},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	require.Equal(t, int64(1000), maximum)
 	require.Equal(t, int64(700), target)
 
 	disabled := false
-	enabled, _, _, err = resolveDagqlCacheGCConfig(config.GCConfig{Enabled: &disabled}, bkconfig.GCConfig{})
+	enabled, _, _, err = resolveDagqlCacheGCConfig(config.GCConfig{Enabled: &disabled}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.False(t, enabled)
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: -1},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "maxEstimatedBytes must be positive")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=-1, targetEstimatedBytes=3221225472")
 	require.False(t, enabled)
@@ -630,7 +630,7 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: 100, TargetEstimatedBytes: 100},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "targetEstimatedBytes must be positive and lower")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=100, targetEstimatedBytes=100")
 	require.False(t, enabled)
@@ -639,7 +639,7 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: 2 << 30},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "targetEstimatedBytes must be positive and lower")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=2147483648, targetEstimatedBytes=3221225472")
 	require.False(t, enabled)

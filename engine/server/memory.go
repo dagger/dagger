@@ -1,0 +1,245 @@
+package server
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/dagger/dagger/engine/slog"
+)
+
+const (
+	// The ceiling of the dagql cache's memory estimate, and what a prune
+	// brings it down to, as percentages of the engine's memory.
+	dagqlCacheMaxMemoryPercent    = 25
+	dagqlCacheTargetMemoryPercent = 20
+
+	// goMemoryLimitPercent is the share of the engine's memory that the Go
+	// runtime's soft memory limit is set to when no operator has set one.
+	goMemoryLimitPercent = 90
+
+	defaultProcRoot   = "/proc"
+	defaultCgroupRoot = "/sys/fs/cgroup"
+)
+
+// engineMemory returns the memory available to the engine's container: the
+// lowest cgroup memory limit from the engine's own cgroup up to the root of
+// its cgroup namespace, capped at the host's MemTotal. With no cgroup limit,
+// it returns MemTotal. An engine nested in another one sees none of the outer
+// container's limit, so it gets MemTotal.
+func engineMemory() (bytes int64, source string, err error) {
+	return engineMemoryAt(defaultProcRoot, defaultCgroupRoot)
+}
+
+// engineMemoryAt is engineMemory with the roots of /proc and of the cgroup
+// mount given.
+func engineMemoryAt(procRoot, cgroupRoot string) (bytes int64, source string, err error) {
+	var errs error
+	total, totalErr := readMemTotal(filepath.Join(procRoot, "meminfo"))
+	if totalErr != nil {
+		errs = errors.Join(errs, totalErr)
+	}
+
+	limit, limitSource, limitErr := readCgroupMemoryLimit(procRoot, cgroupRoot)
+	if limitErr != nil {
+		errs = errors.Join(errs, limitErr)
+	}
+
+	switch {
+	case limit > 0 && (totalErr != nil || limit < total):
+		return limit, limitSource, nil //nolint:nilerr // a cgroup limit stands for the engine's memory when MemTotal can't be read
+	case totalErr == nil:
+		return total, "MemTotal", nil
+	}
+	return 0, "", fmt.Errorf("read engine memory: %w", errs)
+}
+
+// readMemTotal reads the host's MemTotal from a meminfo file, in bytes.
+func readMemTotal(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("read MemTotal: %w", err)
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		rest, ok := strings.CutPrefix(scanner.Text(), "MemTotal:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) != 2 || fields[1] != "kB" {
+			return 0, fmt.Errorf("read MemTotal: unexpected line %q", scanner.Text())
+		}
+		kb, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || kb <= 0 || kb > math.MaxInt64/1024 {
+			return 0, fmt.Errorf("read MemTotal: invalid value %q", fields[0])
+		}
+		return kb * 1024, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, fmt.Errorf("read MemTotal: %w", err)
+	}
+	return 0, errors.New("read MemTotal: no MemTotal line")
+}
+
+// readCgroupMemoryLimit returns the lowest memory limit set on the engine's
+// cgroup or one of its ancestors up to the root of the cgroup namespace, and
+// where it was set. It returns 0 when no level has a limit, and an error when
+// no level has a file to read. A cgroup v2 hierarchy is read first, and a v1
+// memory hierarchy when there is none.
+func readCgroupMemoryLimit(procRoot, cgroupRoot string) (int64, string, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, "self", "cgroup"))
+	if err != nil {
+		return 0, "", fmt.Errorf("read cgroup of the engine process: %w", err)
+	}
+	var v2Path, v1Path string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		switch {
+		case parts[0] == "0" && parts[1] == "":
+			v2Path = parts[2]
+		case slices.Contains(strings.Split(parts[1], ","), "memory"):
+			v1Path = parts[2]
+		}
+	}
+
+	var errs error
+	if v2Path != "" {
+		limit, source, err := lowestLimit(cgroupRoot, v2Path, "memory.max", "cgroup v2")
+		if err == nil {
+			return limit, source, nil
+		}
+		errs = errors.Join(errs, err)
+	}
+	if v1Path != "" {
+		limit, source, err := lowestLimit(filepath.Join(cgroupRoot, "memory"), v1Path, "memory.limit_in_bytes", "cgroup v1")
+		if err == nil {
+			return limit, source, nil
+		}
+		errs = errors.Join(errs, err)
+	}
+	if errs == nil {
+		errs = errors.New("no cgroup memory hierarchy found")
+	}
+	return 0, "", errs
+}
+
+// lowestLimit reads the file named file in the cgroup directory root+path and
+// in each ancestor up to root, and returns the lowest number any of them
+// holds, with where it is. A file that says "max" has no limit. A level with
+// no such file, as one whose memory controller its parent has not enabled
+// has, is passed over, since a limit above it still holds for the engine. It
+// fails when no level has the file, and when the path leaves the cgroup
+// namespace, which a process outside the namespace's root has.
+func lowestLimit(root, path, file, kind string) (int64, string, error) {
+	if slices.Contains(strings.Split(path, "/"), "..") {
+		return 0, "", fmt.Errorf("%s memory limit: cgroup %q is outside the engine's cgroup namespace", kind, path)
+	}
+	root = filepath.Clean(root)
+	dir := filepath.Join(root, filepath.Clean("/"+path))
+	var (
+		lowest       int64
+		lowestSource string
+		readable     bool
+		firstErr     error
+	)
+	for {
+		limit, err := readLimitFile(filepath.Join(dir, file))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			readable = true
+			if limit > 0 && (lowest == 0 || limit < lowest) {
+				lowest = limit
+				rel, relErr := filepath.Rel(root, dir)
+				if relErr != nil || rel == "." {
+					rel = "/"
+				} else {
+					rel = "/" + rel
+				}
+				lowestSource = fmt.Sprintf("%s %s of %s", kind, file, rel)
+			}
+		}
+		if dir == root || dir == filepath.Dir(dir) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	if !readable {
+		return 0, "", fmt.Errorf("%s memory limit: %w", kind, firstErr)
+	}
+	return lowest, lowestSource, nil
+}
+
+// readLimitFile reads a cgroup limit file: 0 for "max", the number otherwise.
+func readLimitFile(path string) (int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "max" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid limit %q in %s", text, path)
+	}
+	return n, nil
+}
+
+// configureEngineMemory reads the engine's memory M, logs it with where it
+// came from, and sets the Go runtime's soft memory limit from it unless an
+// operator has set one. It returns M, or 0 when it can't be read, in which
+// case the engine keeps its fixed cache limits and sets no Go limit. Nothing
+// here stops the engine from starting.
+func configureEngineMemory() int64 {
+	memory, source, err := engineMemory()
+	if err != nil {
+		slog.Warn("cannot read the engine's memory: keeping the fixed dagql cache limits and setting no Go memory limit", "error", err)
+		return 0
+	}
+	slog.Info("engine memory", "bytes", memory, "source", source)
+
+	limit, reason := goMemoryLimitFor(memory, os.Getenv("GOMEMLIMIT"), debug.SetMemoryLimit(-1))
+	if limit == 0 {
+		slog.Info("keeping the Go memory limit", "reason", reason)
+		return memory
+	}
+	debug.SetMemoryLimit(limit)
+	slog.Info("set the Go memory limit", "bytes", limit, "percentOfEngineMemory", goMemoryLimitPercent)
+	return memory
+}
+
+// goMemoryLimitFor returns the Go soft memory limit to set for an engine with
+// memory bytes, given the GOMEMLIMIT environment variable and the limit the
+// runtime has now, or 0 and why none is set.
+func goMemoryLimitFor(memory int64, env string, current int64) (limit int64, reason string) {
+	switch {
+	case env != "":
+		return 0, fmt.Sprintf("GOMEMLIMIT is set to %q", env)
+	case current != math.MaxInt64:
+		return 0, "a Go memory limit is already set"
+	case memory <= 0:
+		return 0, "the engine's memory is unknown"
+	}
+	return percentOf(memory, goMemoryLimitPercent), ""
+}
+
+// percentOf returns pct percent of n, rounded down, without overflowing.
+func percentOf(n, pct int64) int64 {
+	return n/100*pct + n%100*pct/100
+}
