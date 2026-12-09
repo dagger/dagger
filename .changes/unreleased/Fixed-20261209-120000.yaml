@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  Python SDK: `DefaultPath("")` is now rejected with a clear error when the module registers, instead of passing the empty path on to the engine.
+time: 2026-12-09T12:00:00Z
+custom:
+  Author: Abhishek-B-R
+  PR: "15440"
