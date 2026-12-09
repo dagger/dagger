@@ -32,7 +32,7 @@ func readTestWorkspaceTree(t *testing.T, root string) *WorkspaceTree {
 	records, _, _, err := indexWorkspaceHeaders(t.Context(), headers, outputs)
 	require.NoError(t, err)
 	require.NoError(t, headers.Close())
-	require.NoError(t, writeWorkspaceIndex(root, records))
+	require.NoError(t, writeWorkspaceIndex(root, "", records))
 	tree, err := OpenWorkspaceTree(root)
 	require.NoError(t, err)
 	return tree
@@ -59,6 +59,7 @@ func TestMacWorkspaceVerifiesDownloadedPayload(t *testing.T) {
 
 func TestMacWorkspaceTreeReadsOnlySelectedPayloads(t *testing.T) {
 	root := t.TempDir()
+	vmRoot := "/private/tmp/dagger-mac-container-abc123/container"
 	require.NoError(t, os.Mkdir(filepath.Join(root, workspaceBlobs), 0700))
 	var meta bytes.Buffer
 	w := tar.NewWriter(&meta)
@@ -72,6 +73,10 @@ func TestMacWorkspaceTreeReadsOnlySelectedPayloads(t *testing.T) {
 		{Name: "./subdir/", Typeflag: tar.TypeDir, Mode: 0750},
 		{Name: "./subdir/hardlink", Typeflag: tar.TypeLink, Linkname: "./original", Mode: 0751},
 		{Name: "./subdir/symlink", Typeflag: tar.TypeSymlink, Linkname: "hardlink"},
+		{Name: "./subdir/relative", Typeflag: tar.TypeSymlink, Linkname: "../original"},
+		{Name: "./subdir/absolute", Typeflag: tar.TypeSymlink, Linkname: "/original"},
+		{Name: "./subdir/vm-absolute", Typeflag: tar.TypeSymlink, Linkname: vmRoot + "/original"},
+		{Name: "./subdir/host-absolute", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
 		{Name: "./alias", Typeflag: tar.TypeSymlink, Linkname: "subdir"},
 		{Name: "./outside", Typeflag: tar.TypeSymlink, Linkname: "../original"},
 	}
@@ -88,7 +93,7 @@ func TestMacWorkspaceTreeReadsOnlySelectedPayloads(t *testing.T) {
 	}
 	records, _, _, err := indexWorkspaceHeaders(t.Context(), &meta, outputs)
 	require.NoError(t, err)
-	require.NoError(t, writeWorkspaceIndex(root, records))
+	require.NoError(t, writeWorkspaceIndex(root, vmRoot, records))
 	require.NoError(t, os.WriteFile(filepath.Join(root, workspaceBlobs, dg.Hash), payload, 0600))
 	tree, err := OpenWorkspaceTree(root)
 	require.NoError(t, err)
@@ -99,10 +104,18 @@ func TestMacWorkspaceTreeReadsOnlySelectedPayloads(t *testing.T) {
 	content, err := os.ReadFile(file)
 	require.NoError(t, err)
 	require.Equal(t, payload, content)
+	for _, link := range []string{"relative", "absolute", "vm-absolute"} {
+		dest := filepath.Join(dest, link)
+		require.NoError(t, tree.ExtractFile(t.Context(), "subdir/"+link, dest))
+		content, err := os.ReadFile(dest)
+		require.NoError(t, err)
+		require.Equal(t, payload, content)
+	}
 	info, err := os.Stat(file)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0751), info.Mode().Perm())
 	require.Error(t, tree.ExtractFile(t.Context(), "outside", filepath.Join(dest, "outside")))
+	require.Error(t, tree.ExtractFile(t.Context(), "subdir/host-absolute", filepath.Join(dest, "passwd")))
 	require.Error(t, tree.ExtractFile(t.Context(), "missing", filepath.Join(dest, "missing")))
 
 	subdir := t.TempDir()

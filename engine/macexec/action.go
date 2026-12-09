@@ -569,7 +569,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			return err
 		}
 	}
-	return downloadOutputs(ctx, c, ec, src, dest, out, hostBlobs, params)
+	return downloadOutputs(ctx, c, ec, src, a.Root, dest, out, hostBlobs, params)
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
@@ -584,10 +584,10 @@ func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.M
 	return err == nil && string(data) == want
 }
 
-func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
+func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs")
 	defer endMacSpan(span, &rerr)
-	if err := downloadWorkspaceTree(ctx, c, ec, src, dest, span, hostBlobs, params); err != nil {
+	if err := downloadWorkspaceTree(ctx, c, ec, src, vmRoot, dest, span, hostBlobs, params); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)

@@ -26,7 +26,7 @@ import (
 const (
 	workspaceHeaders = "workspace-headers"
 	workspaceBlobs   = "workspace-blobs"
-	workspaceIndex   = "workspace-index-v1"
+	workspaceIndex   = "workspace-index-v2"
 )
 
 type workspaceRecord struct {
@@ -63,7 +63,7 @@ func (r *omittedTarBodies) Seek(offset int64, whence int) (int64, error) {
 	return r.skipped, nil
 }
 
-func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, dest string, span trace.Span, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) error {
+func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest string, span trace.Span, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) error {
 	headerDigest, ok := ec.Metadata.OutputFileDigests[workspaceHeaders]
 	if !ok {
 		return errors.New("worker did not return Mac workspace headers")
@@ -127,7 +127,7 @@ func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context,
 			return err
 		}
 	}
-	return writeWorkspaceIndex(dest, records)
+	return writeWorkspaceIndex(dest, vmRoot, records)
 }
 
 func indexWorkspaceHeaders(ctx context.Context, headers io.Reader, outputs map[string]*rc.TreeOutput) ([]workspaceRecord, map[digest.Digest]*rc.TreeOutput, int64, error) {
@@ -213,12 +213,17 @@ func verifyWorkspacePayloads(ctx context.Context, dir string, blobs map[digest.D
 	return ctx.Err()
 }
 
-func writeWorkspaceIndex(root string, records []workspaceRecord) error {
+type workspaceIndexData struct {
+	VMRoot  string
+	Records []workspaceRecord
+}
+
+func writeWorkspaceIndex(root, vmRoot string, records []workspaceRecord) error {
 	f, err := os.Create(filepath.Join(root, workspaceIndex))
 	if err != nil {
 		return err
 	}
-	err = gob.NewEncoder(f).Encode(records)
+	err = gob.NewEncoder(f).Encode(workspaceIndexData{VMRoot: vmRoot, Records: records})
 	return errors.Join(err, f.Close())
 }
 
@@ -226,6 +231,7 @@ func writeWorkspaceIndex(root string, records []workspaceRecord) error {
 // File bodies stay in the result snapshot and are opened on demand.
 type WorkspaceTree struct {
 	root    string
+	vmRoot  string
 	records []workspaceRecord
 	entries map[string]*workspaceRecord
 }
@@ -238,10 +244,12 @@ func OpenWorkspaceTree(root string) (*WorkspaceTree, error) {
 	tree := &WorkspaceTree{
 		root: root, entries: make(map[string]*workspaceRecord),
 	}
-	err = gob.NewDecoder(f).Decode(&tree.records)
+	var index workspaceIndexData
+	err = gob.NewDecoder(f).Decode(&index)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
 	}
+	tree.records, tree.vmRoot = index.Records, index.VMRoot
 	for i := range tree.records {
 		record := &tree.records[i]
 		name := record.Header.Name
@@ -250,8 +258,8 @@ func OpenWorkspaceTree(root string) (*WorkspaceTree, error) {
 	return tree, nil
 }
 
-// resolve follows relative symlinks inside the workspace. Absolute paths in
-// symlinks refer to the VM filesystem and cannot escape the captured tree.
+// Resolve symlinks within the captured tree. Absolute targets use the
+// snapshot root, with the original VM workspace prefix removed if present.
 func (t *WorkspaceTree) resolve(name string) (*workspaceRecord, error) {
 	if err := LocalPath(name, true); err != nil {
 		return nil, err
@@ -280,8 +288,17 @@ func (t *WorkspaceTree) resolve(name string) (*workspaceRecord, error) {
 		if record.Header.Typeflag == tar.TypeSymlink {
 			followed++
 			link := record.Header.Linkname
-			if followed > 40 || path.IsAbs(link) || link == "" {
+			if followed > 40 || link == "" {
 				return nil, fmt.Errorf("cannot resolve Mac workspace symlink %q", current)
+			}
+			if path.IsAbs(link) {
+				parent = nil
+				switch {
+				case t.vmRoot != "" && link == t.vmRoot:
+					link = "."
+				case t.vmRoot != "" && strings.HasPrefix(link, t.vmRoot+"/"):
+					link = strings.TrimPrefix(link, t.vmRoot+"/")
+				}
 			}
 			pending = append(strings.Split(link, "/"), pending...)
 			continue
