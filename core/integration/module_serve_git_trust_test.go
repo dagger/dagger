@@ -300,6 +300,23 @@ func (ModuleLoadingSuite) TestServeModuleDeclaredGitClient(ctx context.Context, 
 		require.Equal(t, "hi from hello", out)
 	})
 
+	t.Run("a module loaded through the workspace serves a client its config declares", func(ctx context.Context, t *testctx.T) {
+		// The workspace installs no caller, so the module the session calls is
+		// the one Workspace.moduleSource loads, not one loaded as the CLI's.
+		config := strings.Replace(serveGitTrustWorkspaceConfig(hello), "[modules.caller]\nsource = \"modules/caller\"\n", "", 1)
+		script := `q() { curl -s -u "$DAGGER_SESSION_TOKEN:" -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"; echo; }
+q '{"query":"{currentWorkspace{moduleSource(path: \"/modules/caller\"){asModule{serve}}}}"}'
+q '{"query":"{caller{message(address: \"` + hello + `\")}}"}'
+`
+		out, err := hostCaller(hello).
+			WithNewFile("dagger.toml", config).
+			WithExec([]string{"apk", "add", "curl"}).
+			WithExec([]string{"dagger", "run", "sh", "-c", script}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"message":"hi from hello"`)
+	})
+
 	t.Run("module serving an undeclared client gets a hint", func(ctx context.Context, t *testctx.T) {
 		out, err := hostCaller(hello).
 			With(daggerCallAt("caller", "attempt", "--address="+repoURL+"/other")).

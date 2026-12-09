@@ -2398,6 +2398,18 @@ func (src *ModuleSource) LoadContextGit(
 type LocalModuleSource struct {
 	Foreign              bool `json:"foreign,omitempty"`
 	ContextDirectoryPath string
+
+	// GitClients is what reading the git clients declared for the source
+	// found when it was loaded (see LoadDeclaredGitClients), and is nil when
+	// they were never read. It isn't changed once set, so copies share it.
+	GitClients *LocalGitClients `json:"gitClients,omitempty"`
+}
+
+// LocalGitClients is the outcome of one read of a local source's declared git
+// clients: the declarations, which may be none, or why they could not be read.
+type LocalGitClients struct {
+	Declared  []string `json:"declared,omitempty"`
+	ReadError string   `json:"readError,omitempty"`
 }
 
 func (src LocalModuleSource) Clone() *LocalModuleSource {
@@ -3107,7 +3119,7 @@ func (fs ModuleSourceFS) ReadFile(ctx context.Context, path string) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		localSourceClientMetadata, err := query.NonModuleParentClientMetadata(ctx)
+		localSourceClientMetadata, err := localSourceLoadClientMetadata(ctx, query, fs.src)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get client metadata: %w", err)
 		}
