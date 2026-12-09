@@ -19,8 +19,10 @@ import (
 
 const (
 	// goSDKDefaultGoProxy is the GOPROXY of Go module downloads when the
-	// engine sets none (_DAGGER_ENGINE_SYSTEMENV_GOPROXY).
-	goSDKDefaultGoProxy = "https://proxy.golang.org|https://proxy.golang.org|direct"
+	// engine sets none (_DAGGER_ENGINE_SYSTEMENV_GOPROXY). It is spelled as
+	// dagger/go's retryingGoProxy spells it: a download's key holds it, so the
+	// engine image's downloads match only that spelling.
+	goSDKDefaultGoProxy = "https://proxy.golang.org|https://proxy.golang.org/|direct"
 
 	// goSDKLibVersion is the dagger.io/dagger version module codegen pins in
 	// generated code: v1.0.0-beta.12. The engine image's module cache is

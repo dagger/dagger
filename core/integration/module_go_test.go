@@ -690,7 +690,7 @@ func (GoSuite) TestStaleOTelLogReplaces(ctx context.Context, t *testctx.T) {
 // Go SDK module builds use a GOPROXY that retries proxy.golang.org and then
 // the origin, unless the engine (or the container itself) sets GOPROXY.
 func (GoSuite) TestGoProxyDefault(ctx context.Context, t *testctx.T) {
-	const fallback = "https://proxy.golang.org|https://proxy.golang.org|direct"
+	const fallback = "https://proxy.golang.org|https://proxy.golang.org/|direct"
 
 	t.Run("module build without an engine setting", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)

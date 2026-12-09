@@ -120,7 +120,7 @@ type TypescriptClientDev {
       .withExec(["yarn", "--cwd", sourcePath, "install"])
       .withFile("/usr/local/bin/codegen", codegen.binary)
       # Generating needs no engine: the introspection JSON is computed without one.
-      .withMountedFile("/schema.json", daggerEngine(ws: self.ws).introspectionJson)
+      .withMountedFile("/schema.json", engineSchema(ws: self.ws).introspectionJson)
       .withExec(["codegen", "generate-library", "--lang", "typescript", "--introspection-json-path", "/schema.json", "-o", "./sdk/typescript/src/api/"])
       .withExec(["sh", "-c", "yarn --cwd " + sourcePath + " eslint --max-warnings=0 --fix ./src/api/"])
       .directory(".")
@@ -186,7 +186,7 @@ type TypescriptClientDev {
     let engine = daggerEngine(ws: self.ws)
     let rendered = tsSdkCodegen.library(
       container: engine.installClient(nodejsBase(nodeVersionLts)),
-      introspectionJson: engine.introspectionJson,
+      introspectionJson: engineSchema(ws: self.ws).introspectionJson,
     )
 
     workspaceDir

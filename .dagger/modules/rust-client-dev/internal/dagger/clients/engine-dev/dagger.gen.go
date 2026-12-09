@@ -15,11 +15,11 @@ import (
 	"github.com/dagger/querybuilder"
 )
 
+type CacheVolume = core.CacheVolume
 type Changeset = core.Changeset
 type Check = core.Check
 type Container = core.Container
 type Directory = core.Directory
-type EnvFile = core.EnvFile
 type File = core.File
 type ID = core.ID
 type Node = core.Node

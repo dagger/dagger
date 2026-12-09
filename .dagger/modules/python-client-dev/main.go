@@ -13,6 +13,7 @@ import (
 	"dagger/python-client-dev/internal/dagger"
 	"dagger/python-client-dev/internal/dagger/clients/dockerd"
 	enginedev "dagger/python-client-dev/internal/dagger/clients/engine-dev"
+	engineschema "dagger/python-client-dev/internal/dagger/clients/engine-schema"
 	pythonsdk "dagger/python-client-dev/internal/dagger/clients/python-sdk"
 	"dagger/python-client-dev/internal/dagger/clients/wolfi"
 )
@@ -58,7 +59,7 @@ func New(
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
+	// Workspace forwarded to engine-dev and engine-schema. Auto-injected on a
 	// direct call; dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PythonClientDev {
@@ -203,7 +204,7 @@ func (t PythonClientDev) ClientLibrary(_ context.Context) (*dagger.Changeset, er
 	// FIXME: workaround for Directory.changes() bug
 	src = core.NewDirectory().WithDirectory("", src)
 	genFile := ctr.
-		WithMountedFile("/schema.json", enginedev.New(t.Ws).IntrospectionJSON()).
+		WithMountedFile("/schema.json", engineschema.New(t.Ws).IntrospectionJSON()).
 		WithWorkdir("codegen").
 		WithExec(uvRun(
 			"python", "-m", "codegen", "generate", "-i", "/schema.json", "-o", "gen.py",
@@ -307,7 +308,7 @@ func (t PythonClientDev) Libraries(
 	// The version for the distribution packages, without a leading "v"
 	version string,
 ) *dagger.Directory {
-	return pythonsdk.New().Libraries().Dist(version, enginedev.New(t.Ws).IntrospectionJSON())
+	return pythonsdk.New().Libraries().Dist(version, engineschema.New(t.Ws).IntrospectionJSON())
 }
 
 // Libraries' sdists need uv 0.13 or later to read them. The uv 0.10 of

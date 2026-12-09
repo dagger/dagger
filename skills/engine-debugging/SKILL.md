@@ -1,6 +1,6 @@
 ---
 name: engine-debugging
-description: Run Dagger repo tests and debug Dagger engine, core, dagql, filesync, cache, CI trace, panic, hang, leak, and performance issues. Use whenever an agent needs to run tests, choose a test command, or interpret test output in this repository, even before a failure is diagnosed; also use for engine-dev tests, Dagger Cloud trace inspection, debug endpoints or pprof, goroutine dumps, panics, hangs, leaks, performance issues, and /debug/dagql/cache snapshots.
+description: Run Dagger repo tests and debug Dagger engine, core, dagql, filesync, cache, CI trace, panic, hang, leak, and performance issues. Use whenever an agent needs to run tests, choose a test command, or interpret test output in this repository, even before a failure is diagnosed; also use for engine-tests runs, Dagger Cloud trace inspection, debug endpoints or pprof, goroutine dumps, panics, hangs, leaks, performance issues, and /debug/dagql/cache snapshots.
 ---
 
 # Engine Debugging
@@ -41,7 +41,7 @@ Use a tight test repro before adding logs.
 Recommended integration command format:
 
 ```bash
-dagger api call engine-dev test --pkg ./core/integration --run='<TestSuiteName>/<SubtestName>'
+dagger api call engine-tests test --pkg ./core/integration --run='<TestSuiteName>/<SubtestName>'
 ```
 
 This command rebuilds the dev engine, runs it as an ephemeral service, and then
@@ -55,7 +55,7 @@ runs tests against it. Output includes:
 Capture output to a file under `/tmp` to avoid overwhelming terminal context:
 
 ```bash
-dagger api call engine-dev test --pkg ./core/integration --run='<TestSuiteName>/<SubtestName>' > /tmp/engine-debug.log 2>&1
+dagger api call engine-tests test --pkg ./core/integration --run='<TestSuiteName>/<SubtestName>' > /tmp/engine-debug.log 2>&1
 rg -n "panic:|--- FAIL:|^FAIL\s" /tmp/engine-debug.log
 ```
 
@@ -102,7 +102,7 @@ stack traces, you are done and do not need to wait for the test hang to end.
 To compare behavior against an engine from another git ref:
 
 ```bash
-dagger api call engine-dev --source 'https://github.com/dagger/dagger#main' test --pkg ./core/integration --run='TestSomeSuite/TestSomeSubtestYouWant'
+dagger api call engine-tests --source 'https://github.com/dagger/dagger#main' test --pkg ./core/integration --run='TestSomeSuite/TestSomeSubtestYouWant'
 ```
 
 Do not run multiple suites in parallel unless necessary. Each suite is CPU-heavy
@@ -159,7 +159,7 @@ sed -n '<start>,<end>p' /tmp/ci-trace-<trace-id>.log
 
 Use the loaded trace to identify the exact failing call, subtest, generated
 command, or engine error. Once the failing surface is clear, decide whether to
-reproduce it locally with a tight `dagger api call engine-dev ...` command or
+reproduce it locally with a tight `dagger api call engine-tests ...` command or
 debug directly from the recorded CI trace.
 
 ## Performance Debugging With Persistent Dev Engine
@@ -167,7 +167,7 @@ debug directly from the recorded CI trace.
 For most testing/debugging flows, prefer ephemeral engines via:
 
 ```bash
-dagger api call engine-dev ...
+dagger api call engine-tests ...
 ```
 
 For performance debugging, such as pprof snapshots, repeated profiling loops, or

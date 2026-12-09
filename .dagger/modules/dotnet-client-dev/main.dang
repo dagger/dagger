@@ -74,7 +74,7 @@ type DotnetClientDev {
         .withExec(["dotnet", "csharpier", "--check", "."])
         .sync,
       tests: devContainer
-        .withFile("Dagger.SDK/introspection.json", engineDev(ws: self.ws).introspectionJson)
+        .withFile("Dagger.SDK/introspection.json", engineSchema(ws: self.ws).introspectionJson)
         .withExec(["dotnet", "restore"])
         .withExec(["dotnet", "build", "--no-restore"])
         .withExec(["dagger", "run", "dotnet", "test", "--no-build"])
@@ -104,7 +104,7 @@ type DotnetClientDev {
         sourcePath,
         directory.withFile(
           "Dagger.SDK/introspection.json",
-          engineDev(ws: self.ws).introspectionJson,
+          engineSchema(ws: self.ws).introspectionJson,
         ),
       )
 

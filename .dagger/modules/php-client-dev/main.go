@@ -9,6 +9,7 @@ import (
 
 	"dagger/php-client-dev/internal/dagger"
 	enginedev "dagger/php-client-dev/internal/dagger/clients/engine-dev"
+	engineschema "dagger/php-client-dev/internal/dagger/clients/engine-schema"
 	gitreleaser "dagger/php-client-dev/internal/dagger/clients/git-releaser"
 	phpsdk "dagger/php-client-dev/internal/dagger/clients/php-sdk"
 
@@ -43,7 +44,7 @@ func New(
 	// A docker config file with credentials to install on clients.
 	// +optional
 	clientDockerConfig *dagger.Secret,
-	// Workspace forwarded to engine-dev for VCS stamping. Auto-injected on a
+	// Workspace forwarded to engine-dev and engine-schema. Auto-injected on a
 	// direct call; dependencies don't inherit it, so callers must forward it.
 	ws *dagger.Workspace,
 ) *PhpClientDev {
@@ -189,7 +190,7 @@ func (t PhpClientDev) Libraries(
 	// +optional
 	requirement string,
 ) *dagger.Directory {
-	return phpsdk.New().Libraries().Dist(version, enginedev.New(t.Ws).IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
+	return phpsdk.New().Libraries().Dist(version, engineschema.New(t.Ws).IntrospectionJSON(), phpsdk.PhpSDKLibrariesDistOpts{
 		Requirement: requirement,
 	})
 }

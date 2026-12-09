@@ -12,7 +12,6 @@ import (
 	"dagger.io/dagger/core"
 	"golang.org/x/exp/maps"
 
-	"dagger/engine-dev/consts"
 	"dagger/engine-dev/internal/dagger"
 )
 
@@ -20,7 +19,6 @@ const (
 	engineTOMLPath       = "/etc/dagger/engine.toml"
 	engineJSONPath       = "/etc/dagger/engine.json"
 	engineEntrypointPath = "/usr/local/bin/dagger-entrypoint.sh"
-	cliPath              = consts.DaggerCLIPath
 )
 
 const engineEntrypointTmpl = `#!/bin/sh
@@ -105,16 +103,13 @@ const engineConfigTmpl = `
 
 func generateEntrypoint() (*dagger.File, error) {
 	type entrypointTmplParams struct {
-		Bridge            string
-		EngineBin         string
-		EngineConfig      string
-		EntrypointArgs    map[string]string
-		EntrypointArgKeys []string
+		EngineBin    string
+		EngineConfig string
 	}
 	tmpl := template.Must(template.New("entrypoint").Parse(engineEntrypointTmpl))
 	buf := new(bytes.Buffer)
 	err := tmpl.Execute(buf, entrypointTmplParams{
-		EngineBin:    consts.EngineServerPath,
+		EngineBin:    settings.EngineServerPath,
 		EngineConfig: engineTOMLPath,
 	})
 	if err != nil {
@@ -129,14 +124,12 @@ func generateEntrypoint() (*dagger.File, error) {
 	return entrypoint, nil
 }
 
-func generateConfig(logLevel string) (*dagger.File, error) {
+func generateConfig() (*dagger.File, error) {
 	cfg := struct {
-		LogLevel   string `json:"logLevel,omitempty"`
 		Registries map[string]struct {
 			Mirrors []string `json:"mirrors"`
 		} `json:"registries"`
 	}{
-		LogLevel: logLevel,
 		Registries: map[string]struct {
 			Mirrors []string `json:"mirrors"`
 		}{
@@ -171,7 +164,6 @@ func generateEngineTOML(kvs []string) (*dagger.File, error) {
 	sort.Strings(keys)
 
 	type configTmplParams struct {
-		Trace         bool
 		ConfigEntries map[string]string
 		ConfigKeys    []string
 	}

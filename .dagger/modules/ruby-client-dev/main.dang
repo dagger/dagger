@@ -17,7 +17,7 @@ type RubyClientDev {
     """
     version: String!,
   ): Directory! {
-    rubySdk.libraries.dist(version, daggerEngine(ws: self.ws).introspectionJson)
+    rubySdk.libraries.dist(version, engineSchema(ws: self.ws).introspectionJson)
   }
 
   """
