@@ -608,8 +608,8 @@ func (s *workspaceSchema) withoutEnvModule(
 		return dagql.ObjectResult[*core.Workspace]{}, fmt.Errorf("module %q is not installed in env %q", name, envName)
 	}
 	_, baseInstalled := staged.Config.Modules[name]
-	if len(entry.Settings) > 0 && baseInstalled {
-		env.Modules[name] = workspace.EnvModuleOverlay{Settings: entry.Settings}
+	if len(entry.Settings)+len(entry.Functions)+len(entry.Objects) > 0 && baseInstalled {
+		env.Modules[name] = workspace.EnvModuleOverlay{Settings: entry.Settings, Functions: entry.Functions, Objects: entry.Objects}
 	} else {
 		delete(env.Modules, name)
 		if len(env.Modules) == 0 {

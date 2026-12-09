@@ -641,16 +641,17 @@ func (fn *ModuleFunction) UserDefault(ctx context.Context, argName string) (*Use
 	// - Consider docker-compose's variable substitution spec as reference for syntax
 	// - For now, string values pass through as-is (no expansion)
 
-	// PATH A: Workspace config (constructor only, no EnvFile)
-	if fn.mod.Self().WorkspaceConfig != nil && isConstructor {
-		val, ok := lookupConfigCaseInsensitive(fn.mod.Self().WorkspaceConfig, arg.Self().OriginalName, arg.Self().Name)
-		if ok {
-			return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
-		}
-		// Not in workspace config — only fall through to .env if enabled
-		if !fn.mod.Self().DefaultsFromDotEnv {
-			return nil, false, nil
-		}
+	// PATH A: workspace settings win over .env defaults (PATH B)
+	settings := fn.mod.Self().WorkspaceConfig
+	if !isConstructor {
+		settings = fn.mod.Self().workspaceFunctionSettings(fn.objDef, fn.metadata)
+	}
+	if val, ok := lookupConfigCaseInsensitive(settings, arg.Self().OriginalName, arg.Self().Name); ok {
+		return fn.newUserDefault(arg.Self(), configValueToString(val)), true, nil
+	}
+	// Not in workspace config — only fall through to .env if enabled
+	if isConstructor && settings != nil && !fn.mod.Self().DefaultsFromDotEnv {
+		return nil, false, nil
 	}
 
 	// Discover whether this function has any defaults before acquiring the
@@ -885,6 +886,11 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	if mod := fn.mod.Self(); mod.WorkspaceObjectSettings && mod.GetSource() != nil && mod.GetSource().SelfCallsEnabled() {
+		if err := keyCallPerClient(ctx, req); err != nil {
+			return err
+		}
+	}
 	clientsDigest, err := fn.declaredClientsDigest(ctx, req)
 	if err != nil {
 		return err
@@ -1080,15 +1086,7 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.
 		}
 	}
 	if perClient {
-		query, err := CurrentQuery(ctx)
-		if err != nil {
-			return "", err
-		}
-		resolver, err := query.NonModuleParentClientMetadata(ctx)
-		if err != nil {
-			return "", err
-		}
-		if err := req.SetImplicitInput(ctx, declaredClientsResolverInput, dagql.NewString(resolver.SessionID+"/"+resolver.ClientID)); err != nil {
+		if err := keyCallPerClient(ctx, req); err != nil {
 			return "", err
 		}
 	}
@@ -1136,6 +1134,19 @@ func localModuleClients(ws *Workspace, src *ModuleSource) ([]string, error) {
 		}
 	}
 	return clients, nil
+}
+
+// keyCallPerClient keys the call on the client that settings resolve under.
+func keyCallPerClient(ctx context.Context, req *dagql.CallRequest) error {
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	resolver, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return err
+	}
+	return req.SetImplicitInput(ctx, declaredClientsResolverInput, dagql.NewString(resolver.SessionID+"/"+resolver.ClientID))
 }
 
 // runtimeLessSDK is implemented by SDKs that call a module without loading a
@@ -1868,15 +1879,16 @@ func jsonListElements(userInput string) ([]any, bool) {
 
 // lookupConfigCaseInsensitive performs a case-insensitive lookup in a workspace
 // config map, trying each of the provided names in order.
-func lookupConfigCaseInsensitive(m map[string]any, names ...string) (any, bool) {
+func lookupConfigCaseInsensitive[V any](m map[string]V, names ...string) (V, bool) {
 	for _, name := range names {
-		for k, v := range m {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
 			if strings.EqualFold(k, name) {
-				return v, true
+				return m[k], true
 			}
 		}
 	}
-	return nil, false
+	var zero V
+	return zero, false
 }
 
 // configValueToString converts a typed config value to its string representation.

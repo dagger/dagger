@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
@@ -340,4 +341,42 @@ func TestModuleFunctionReceiverConvertedPerArtifactView(t *testing.T) {
 		require.Equal(t, string(want), string(got), "each view must receive its own filtered receiver")
 		require.Equal(t, []any{key}, direct["Keys"])
 	}
+}
+
+// A function setting wins over the .env default of the same argument, which
+// the lookup does not reach.
+func TestUserDefaultFunctionSettingWinsOverDotEnv(t *testing.T) {
+	dag := newCoreDagqlServerForTest(t, &Query{})
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*Module]{Typed: &Module{}}))
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*ModuleSource]{Typed: &ModuleSource{}}))
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*FunctionArg]{Typed: &FunctionArg{}}))
+	src, err := dagql.NewObjectResultForCall(&ModuleSource{
+		UserDefaults: &EnvFile{Environ: []string{"go_build_platform=from-dotenv"}},
+	}, dag, testResultCall("moduleSource", &ModuleSource{}, nil))
+	require.NoError(t, err)
+	mod, err := dagql.NewObjectResultForCall(&Module{
+		NameField:    "prefs",
+		OriginalName: "prefs",
+		Source:       dagql.NonNull(src),
+		WorkspaceFunctionConfig: map[string]workspace.ObjectEntry{
+			"Go": {Functions: map[string]workspace.FunctionEntry{"build": {Settings: map[string]any{"platform": "from-settings"}}}},
+		},
+	}, dag, testResultCall("module", &Module{}, nil))
+	require.NoError(t, err)
+	arg, err := dagql.NewObjectResultForCall(&FunctionArg{Name: "platform", OriginalName: "platform"}, dag, testResultCall("functionArg", &FunctionArg{}, nil))
+	require.NoError(t, err)
+
+	fn := &ModuleFunction{
+		mod:      mod,
+		objDef:   &ObjectTypeDef{Name: "PrefsGo", OriginalName: "Go"},
+		metadata: &Function{Name: "build", OriginalName: "build", Args: []dagql.ObjectResult[*FunctionArg]{arg}},
+	}
+	dotEnv, err := fn.UserDefaults(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"platform=from-dotenv"}, dotEnv.Environ)
+
+	userDefault, ok, err := fn.UserDefault(t.Context(), "platform")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "from-settings", userDefault.UserInput)
 }

@@ -1316,7 +1316,7 @@ type Toolchain {
 		require.Contains(t, report, "# Migration Report")
 		require.Contains(t, report, "`toolchain` needs a manual check")
 		require.Contains(t, report, `constructor arg "src" has 'ignore' and 'defaultPath', which workspace settings do not support`)
-		require.Contains(t, report, `function setting "build.tag" is not supported in workspace config`)
+		require.Contains(t, report, `function customization "build.tag" is not migrated; a default value can be set as a function setting`)
 	})
 }
 

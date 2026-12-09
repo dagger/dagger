@@ -392,8 +392,8 @@ func TestHelpAliasesRespectHiddenAliases(t *testing.T) {
 
 func TestWorkspaceSettingConfigKeyQuotesDynamicSegments(t *testing.T) {
 	require.Equal(t,
-		`modules."my.module".settings."some.key"`,
-		workspaceSettingConfigKey("my.module", "some.key"),
+		`modules."my.module".settings.key`,
+		workspaceSettingConfigKey("my.module", "key"),
 	)
 }
 

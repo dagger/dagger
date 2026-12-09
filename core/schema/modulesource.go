@@ -4679,6 +4679,11 @@ type moduleSourceAsModuleArgs struct {
 	// also load .env defaults for args not found in WorkspaceConfig.
 	LegacyDefaultsFromDotEnv bool `internal:"true" default:"false"`
 
+	// WorkspaceFunctionConfigJSON is a JSON-encoded
+	// map[string]workspace.ObjectEntry carrying the workspace settings of
+	// the module's functions (see core.Module.WorkspaceFunctionConfig).
+	WorkspaceFunctionConfigJSON string `internal:"true" default:""`
+
 	WorkspaceSettingsJSON string `internal:"true" sensitive:"true" default:""`
 	// WorkspaceSettingsDigest keys the call on WorkspaceSettingsJSON,
 	// which call digests redact.
@@ -4856,6 +4861,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		fmt.Sprintf("%t", args.LegacyDefaultsFromDotEnv),
 		args.LegacyArgCustomizationsJSON,
 		args.WorkspaceSettingsDigest,
+		args.WorkspaceFunctionConfigJSON,
 	).String()
 
 	// Apply legacy settings that must be set before Install runs.
@@ -4874,6 +4880,9 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		mod.DefaultsFromDotEnv = args.LegacyDefaultsFromDotEnv
 	}
 	mod.WorkspaceSettings = args.WorkspaceSettingsJSON
+	if err := json.Unmarshal([]byte(cmp.Or(args.WorkspaceFunctionConfigJSON, "null")), &mod.WorkspaceFunctionConfig); err != nil {
+		return inst, fmt.Errorf("decoding workspace function config: %w", err)
+	}
 
 	// Initialize module based on SDK presence
 	if execSrc.Self().SDKImpl != nil {
@@ -4891,10 +4900,8 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 
 	// Apply legacy arg customizations and workspace defaults after type defs
 	// are populated (SDK codegen has run) but before the result is cached.
-	if args.LegacyWorkspaceConfigJSON != "" {
-		if err := mod.ApplyWorkspaceDefaultsToTypeDefs(ctx, dag); err != nil {
-			return inst, err
-		}
+	if err := mod.ApplyWorkspaceDefaultsToTypeDefs(ctx, dag); err != nil {
+		return inst, err
 	}
 	if args.LegacyArgCustomizationsJSON != "" {
 		var customizations []*modules.ModuleConfigArgument
@@ -5005,6 +5012,7 @@ func BuildLegacyAsModuleArgs(
 	configDefaults map[string]any,
 	defaultsFromDotEnv bool,
 	argCustomizations []*modules.ModuleConfigArgument,
+	functionDefaults map[string]workspace.ObjectEntry,
 ) ([]dagql.NamedInput, error) {
 	args := []dagql.NamedInput{}
 	if nameOverride != "" {
@@ -5048,6 +5056,15 @@ func BuildLegacyAsModuleArgs(
 		}
 		args = append(args, dagql.NamedInput{
 			Name: "legacyArgCustomizationsJson", Value: dagql.String(string(custJSON)),
+		})
+	}
+	if len(functionDefaults) > 0 {
+		fnJSON, err := json.Marshal(functionDefaults)
+		if err != nil {
+			return nil, fmt.Errorf("encoding workspace function config: %w", err)
+		}
+		args = append(args, dagql.NamedInput{
+			Name: "workspaceFunctionConfigJson", Value: dagql.String(string(fnJSON)),
 		})
 	}
 	return args, nil
@@ -5131,6 +5148,7 @@ func (s *moduleSourceSchema) loadDependencyModulesForEngineVersion(
 				configDefaults,
 				false, // DefaultsFromDotEnv is not set for related modules
 				argCustomizations,
+				nil,
 			)
 			if err != nil {
 				return fmt.Errorf("build toolchain asModule args: %w", err)

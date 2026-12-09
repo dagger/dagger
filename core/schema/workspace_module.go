@@ -296,6 +296,22 @@ func (s *workspaceSchema) moduleSettings(
 	parent dagql.ObjectResult[*core.WorkspaceModule],
 	_ struct{},
 ) ([]*core.WorkspaceModuleSetting, error) {
+	return s.listModuleSettings(ctx, parent, constructorHintsFromModule)
+}
+
+func (s *workspaceSchema) moduleFunctionSettings(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.WorkspaceModule],
+	_ struct{},
+) ([]*core.WorkspaceModuleSetting, error) {
+	return s.listModuleSettings(ctx, parent, functionHintsFromModule)
+}
+
+func (s *workspaceSchema) listModuleSettings(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.WorkspaceModule],
+	hintsFromModule func(*core.Module) []constructorArgHint,
+) ([]*core.WorkspaceModuleSetting, error) {
 	mod, effectiveCfg, err := s.loadWorkspaceModule(ctx, parent)
 	if err != nil {
 		return nil, err
@@ -303,13 +319,20 @@ func (s *workspaceSchema) moduleSettings(
 	if mod == nil {
 		return nil, nil
 	}
-	hints := constructorHintsFromModule(mod)
+	hints := hintsFromModule(mod)
 
 	settings := make([]*core.WorkspaceModuleSetting, 0, len(hints))
 	effectiveConfigBytes := workspace.SerializeConfig(effectiveCfg)
+	entry := effectiveCfg.Modules[parent.Self().Name]
+	functions := entry.FunctionSettings()
 	for _, hint := range hints {
+		key := workspace.SettingConfigPath(parent.Self().Name, hint.Name)
+		_, set := entry.Settings[hint.Name]
+		if object, function, arg, ok := workspace.FunctionSettingKey(key); ok {
+			_, set = functions[object].Functions[function].Settings[arg]
+		}
 		value := ""
-		if _, ok := effectiveCfg.Modules[parent.Self().Name].Settings[hint.Name]; ok {
+		if set {
 			value, err = workspace.ReadConfigValue(effectiveConfigBytes, workspaceSettingConfigKey(parent.Self().Name, hint.Name))
 			if err != nil {
 				return nil, err
@@ -368,5 +391,5 @@ func introspectWorkspaceModule(
 }
 
 func workspaceSettingConfigKey(moduleName, settingName string) string {
-	return workspace.JoinConfigPath("modules", moduleName, "settings", settingName)
+	return workspace.JoinConfigPath(workspace.SettingConfigPath(moduleName, settingName)...)
 }

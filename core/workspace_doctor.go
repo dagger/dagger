@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -12,30 +13,56 @@ import (
 )
 
 // ValidateWorkspaceModuleSettings checks explicitly configured constructor
-// settings without calling the module's constructor. Object settings use the
-// same address resolver as calls, including sibling workspace module wiring.
+// and function settings without calling the module's functions. Object
+// settings use the same address resolver as calls, including sibling
+// workspace module wiring.
 func ValidateWorkspaceModuleSettings(ctx context.Context, mod dagql.ObjectResult[*Module]) []error {
-	settings := mod.Self().WorkspaceConfig
-	if len(settings) == 0 {
-		return nil
-	}
 	obj, ok := mod.Self().MainObject()
+	if !ok {
+		obj = &ObjectTypeDef{}
+	}
 	var constructor *Function
-	if ok && obj.Constructor.Valid {
+	if obj.Constructor.Valid {
 		constructor = obj.Constructor.Value.Self()
 	}
-	// Only the metadata and module identity are needed by the default resolver.
-	fn := &ModuleFunction{mod: mod, objDef: obj, metadata: constructor}
-	keys := make([]string, 0, len(settings))
-	for key := range settings {
-		keys = append(keys, key)
+	errs := validateFunctionSettings(ctx, mod, obj, constructor, "", mod.Self().WorkspaceConfig)
+	objects := mod.Self().WorkspaceFunctionConfig
+	for _, objName := range slices.Sorted(maps.Keys(objects)) {
+		fnObj, prefix := obj, ""
+		if objName != "" {
+			fnObj, prefix = &ObjectTypeDef{}, objName+"."
+			for _, def := range mod.Self().ObjectDefs {
+				if candidate := def.Self().AsObject; candidate.Valid && (strings.EqualFold(objName, candidate.Value.Self().Name) || strings.EqualFold(objName, candidate.Value.Self().OriginalName)) {
+					fnObj = candidate.Value.Self()
+				}
+			}
+			if fnObj.OriginalName != "" && fnObj.OriginalName == obj.OriginalName {
+				errs = append(errs, fmt.Errorf("objects.%s: set the main object's functions under functions.<function>.settings", objName))
+				continue
+			}
+		}
+		for _, fnName := range slices.Sorted(maps.Keys(objects[objName].Functions)) {
+			var fn *Function
+			for _, candidate := range fnObj.Functions {
+				if strings.EqualFold(fnName, candidate.Self().Name) || strings.EqualFold(fnName, candidate.Self().OriginalName) {
+					fn = candidate.Self()
+				}
+			}
+			errs = append(errs, validateFunctionSettings(ctx, mod, fnObj, fn, prefix+fnName+".", objects[objName].Functions[fnName].Settings)...)
+		}
 	}
-	slices.Sort(keys)
+	return errs
+}
+
+// A nil metadata has no arguments, so each of its settings is unknown.
+func validateFunctionSettings(ctx context.Context, mod dagql.ObjectResult[*Module], obj *ObjectTypeDef, metadata *Function, prefix string, settings map[string]any) []error {
+	// Only the metadata and module identity are needed by the default resolver.
+	fn := &ModuleFunction{mod: mod, objDef: obj, metadata: metadata}
 	var errs []error
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(settings)) {
 		var arg *FunctionArg
-		if constructor != nil {
-			for _, candidate := range constructor.Args {
+		if metadata != nil {
+			for _, candidate := range metadata.Args {
 				a := candidate.Self()
 				if strings.EqualFold(key, a.Name) || strings.EqualFold(key, a.OriginalName) {
 					arg = a
@@ -44,11 +71,11 @@ func ValidateWorkspaceModuleSettings(ctx context.Context, mod dagql.ObjectResult
 			}
 		}
 		if arg == nil {
-			errs = append(errs, fmt.Errorf("unknown setting %q", key))
+			errs = append(errs, fmt.Errorf("unknown setting %q", prefix+key))
 			continue
 		}
 		if err := validateWorkspaceSetting(ctx, fn, arg, settings[key]); err != nil {
-			errs = append(errs, fmt.Errorf("setting %q: %w", key, err))
+			errs = append(errs, fmt.Errorf("setting %q: %w", prefix+key, err))
 		}
 	}
 	return errs

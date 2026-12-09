@@ -211,6 +211,7 @@ func (s *workspaceSchema) workspaceOverlayAsModule(
 		entry.Settings,
 		defaultsFromDotEnv,
 		nil,
+		entry.FunctionSettings(),
 	)
 	if err != nil {
 		return mod, fmt.Errorf("module %q: %w", name, err)

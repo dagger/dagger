@@ -82,6 +82,8 @@ packageManager = "yarn"
 | `source` | string | Module address — a workspace-relative path, or a Git ref such as `github.com/org/mod@version`. |
 | `pin` | string | Resolved version for `source`. |
 | `settings` | table | Module settings. Keys are defined by the module; set them with `dagger module settings`. |
+| `functions` | table | Settings of the main object's functions, keyed by function. See [Function settings](#function-settings). |
+| `objects` | table | Settings of the functions of the module's other objects, keyed by object, then by function. See [Function settings](#function-settings). |
 | `main` | bool | Marks this module as the workspace main. |
 | `legacy-default-path` | bool | Compatibility flag recorded by workspace migration. |
 | `check` | table | `skip = [...]` — check functions to exclude from `dagger check`. |
@@ -94,6 +96,37 @@ Dagger rewrites it to `main` the next time it edits the configuration.
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
 A [generated client](../client-libraries/index.mdx#generated-clients) that this file declares in `clients` gets `settings` too. When it serves a module that the workspace installs from a local path, each setting replaces the value the client passes for that constructor argument.
+
+### Function settings
+
+`settings` holds the default values of the constructor's arguments. A function of the module's main object has its own table, `functions.<function>.settings`. A function of another object of the module has `objects.<object>.functions.<function>.settings`. The main object's functions are set only under `functions`:
+
+```toml
+[modules.ci]
+source = "./ci"
+
+[modules.ci.functions.build.settings]
+platform = "linux/arm64"
+source = "./app"
+
+[modules.ci.objects.GoTest.functions.run.settings]
+race = true
+```
+
+An omitted argument takes its value from the table of its function. A `dagger call` flag keeps its value, and so does an argument in a query from a client that did not serve the module. A setting of another object applies to every call of that object's function, however the call reached the object. Function, object and argument names match in any case. Values follow the same rules as `settings`: a path names a workspace `Directory` or `File`, and an address such as `env://TOKEN` names a `Secret`.
+
+`dagger module settings` names a function setting `<function>.<argument>`, or `<object>.<function>.<argument>`:
+
+```shell
+dagger module settings ci build.platform linux/amd64
+dagger module settings ci GoTest.run.race false
+```
+
+A module that calls one of its own functions through the Dagger API, a self call, gets the function settings it was loaded with. A call that stays in the module's language, such as a Go method call, does not reach the engine, so no setting applies to it. When a module's SDK makes self calls, as the Go and Dang SDKs do, and one of its function settings resolves to an object, such as a `Secret` or a `Directory`, the engine reuses the results of the module's functions only within the client connection that made the call.
+
+`dagger module settings` lists each module's constructor settings and its function settings that have a value, and points at `dagger module settings <module>` for each module that has function arguments. `dagger module settings ci` lists every argument of `ci` that a setting can set, set or not: the constructor's, then the main object's functions', then the other objects'. A row names its argument in the `OBJECT`, `FUNCTION` and `KEY` columns. `OBJECT` is empty for the main object, and both are empty for the constructor: the row `ci  GoTest  run  race` is the setting `GoTest.run.race`, the row `ci  build  platform` is `build.platform`. On a terminal, an argument without a setting is shown faint. `dagger doctor` reports a function setting that names no function or argument of the module.
+
+An engine that predates function settings fails to load a `dagger.toml` that has them: it reports `functions` or `objects` as an unknown field.
 
 ## `[sdks.<name>]`
 
@@ -162,6 +195,7 @@ source = "github.com/acme/notify"
 | Key | Type | Description |
 | --- | --- | --- |
 | `modules.<name>.settings` | table | Settings that shadow the module's `[modules.<name>.settings]` key by key. |
+| `modules.<name>.functions`, `modules.<name>.objects` | table | [Function settings](#function-settings) that shadow the module's own key by key. |
 | `modules.<name>.source` | string | Installs a module only in this environment. |
 | `modules.<name>.pin` | string | Resolved version for `source`. |
 

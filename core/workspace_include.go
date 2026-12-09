@@ -339,7 +339,7 @@ func addressIncludedModules(address includedModuleAddresser, cfg, consumer *work
 			}
 			for _, envName := range envNames {
 				if cfg.Env[envName].Modules[name].Source != "" || consumerInstalls(envName, name) {
-					graftIncludedSettings(cfg, consumer, envName, name, entry.Settings)
+					graftIncludedSettings(cfg, consumer, envName, name, entry)
 				}
 			}
 			continue
@@ -401,7 +401,7 @@ func addressIncludedModules(address includedModuleAddresser, cfg, consumer *work
 // env overlay. It only fills keys nothing above the included base sets — the
 // included env itself, or the consumer's base, user-level or env settings — so a
 // grafted default never outranks a value someone wrote.
-func graftIncludedSettings(cfg, consumer *workspace.Config, envName, name string, settings map[string]any) {
+func graftIncludedSettings(cfg, consumer *workspace.Config, envName, name string, entry workspace.ModuleEntry) {
 	if cfg.Env == nil {
 		cfg.Env = map[string]workspace.EnvOverlay{}
 	}
@@ -410,7 +410,7 @@ func graftIncludedSettings(cfg, consumer *workspace.Config, envName, name string
 		env.Modules = map[string]workspace.EnvModuleOverlay{}
 	}
 	overlay := env.Modules[name]
-	for key, value := range settings {
+	for key, value := range entry.Settings {
 		if _, set := overlay.Settings[key]; set {
 			continue
 		}
@@ -426,6 +426,22 @@ func graftIncludedSettings(cfg, consumer *workspace.Config, envName, name string
 			overlay.Settings = map[string]any{}
 		}
 		overlay.Settings[key] = value
+	}
+	set := func(functions map[string]workspace.FunctionEntry, objects map[string]workspace.ObjectEntry, object, function, arg string) bool {
+		_, ok := workspace.ModuleEntry{Functions: functions, Objects: objects}.FunctionSettings()[object].Functions[function].Settings[arg]
+		return ok
+	}
+	for object, obj := range entry.FunctionSettings() {
+		for function, fn := range obj.Functions {
+			for arg, value := range fn.Settings {
+				if set(overlay.Functions, overlay.Objects, object, function, arg) ||
+					consumer != nil && (set(consumer.Modules[name].Functions, consumer.Modules[name].Objects, object, function, arg) ||
+						set(consumer.Env[envName].Modules[name].Functions, consumer.Env[envName].Modules[name].Objects, object, function, arg)) {
+					continue
+				}
+				overlay.Functions, overlay.Objects = workspace.SetFunctionSetting(overlay.Functions, overlay.Objects, object, function, arg, value)
+			}
+		}
 	}
 	env.Modules[name] = overlay
 	cfg.Env[envName] = env

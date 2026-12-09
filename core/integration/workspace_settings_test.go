@@ -139,11 +139,11 @@ secretKey = "op://vault/aws"
 		require.NoError(t, err)
 
 		output := string(out)
-		require.Regexp(t, `(?m)^MODULE\s+KEY\s+VALUE\s+DESCRIPTION\s*$`, output)
+		require.Regexp(t, `(?m)^MODULE\s+OBJECT\s+FUNCTION\s+KEY\s+VALUE\s+DESCRIPTION\s*$`, output)
 		require.Contains(t, output, "aws")
 		require.Contains(t, output, "region")
 		require.Contains(t, output, "us-west-2")
-		require.Contains(t, output, "Region used by this module.")
+		require.Regexp(t, `(?m)^aws\s+region\s+us-west-2\s+Region used by this\b`, output)
 		require.Contains(t, output, "secretKey")
 		require.Contains(t, output, "op://vault/aws")
 		require.NotContains(t, output, "source")
@@ -151,7 +151,7 @@ secretKey = "op://vault/aws"
 
 		// An unset setting shows its constructor default, marked so it is not
 		// mistaken for a configured value.
-		require.Regexp(t, `(?m)^aws\s+format\s+json \(default\)\s+Output format for commands\.`, output)
+		require.Regexp(t, `(?m)^aws\s+format\s+\(default\) json\s+Output format for\b`, output)
 	})
 
 	t.Run("settings MODULE skips args not configurable from workspace settings", func(ctx context.Context, t *testctx.T) {

@@ -460,7 +460,7 @@ func effectiveWorkspaceConfigBytes(ws *core.Workspace, cfg *workspace.Config, en
 	return effectiveConfigBytes(applied), nil
 }
 
-// envScopedConfigKey maps a modules.<name>.settings.* key into the selected
+// envScopedConfigKey maps a module setting key into the selected
 // env's overlay storage. Under workspaceConfigInitIfMissing a missing env is
 // created by the write (writing a setting is the gesture that creates an env);
 // under workspaceConfigMustExist a missing env is rejected, so unsets keep
@@ -477,11 +477,11 @@ func envScopedConfigKey(cfg *workspace.Config, envName, key string, policy works
 	if err != nil {
 		return "", err
 	}
-	if len(parts) < 4 || parts[0] != "modules" || parts[2] != "settings" {
-		return "", fmt.Errorf("key %q cannot be set in env %q; only modules.<name>.settings.* is supported", key, envName)
+	moduleName, _, ok := workspace.ModuleSettingName(parts)
+	if !ok {
+		return "", fmt.Errorf("key %q cannot be set in env %q; only modules.<name>.settings.*, modules.<name>.functions.* and modules.<name>.objects.* are supported", key, envName)
 	}
 
-	moduleName := parts[1]
 	if _, ok := cfg.Modules[moduleName]; !ok {
 		// The module may be one the env itself adds, which only exists in the
 		// overlay.
