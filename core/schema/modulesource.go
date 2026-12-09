@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4678,6 +4679,11 @@ type moduleSourceAsModuleArgs struct {
 	// also load .env defaults for args not found in WorkspaceConfig.
 	LegacyDefaultsFromDotEnv bool `internal:"true" default:"false"`
 
+	WorkspaceSettingsJSON string `internal:"true" sensitive:"true" default:""`
+	// WorkspaceSettingsDigest keys the call on WorkspaceSettingsJSON,
+	// which call digests redact.
+	WorkspaceSettingsDigest string `internal:"true" default:""`
+
 	// DefaultPathContextSourceRef, when set, loads implementation code from
 	// the receiver but resolves +defaultPath inputs from this source ref.
 	DefaultPathContextSourceRef string `internal:"true" default:""`
@@ -4692,6 +4698,23 @@ type moduleSourceAsModuleArgs struct {
 	// a frozen workspace's commits may exist nowhere a ref could fetch
 	// from.
 	DefaultPathContextSource dagql.Optional[core.ModuleSourceID] `internal:"true"`
+}
+
+// checkWorkspaceSettings refuses settings that their digest doesn't match,
+// such as the redacted value a replayed asModule recipe carries: the module
+// built from it would otherwise be cached under the real settings' key.
+func checkWorkspaceSettings(ctx context.Context, settingsJSON, settingsDigest string) error {
+	if settingsJSON == "" && settingsDigest == "" {
+		return nil
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	if !hmac.Equal([]byte(core.SettingsDigest(query.SecretSalt(), settingsJSON)), []byte(settingsDigest)) {
+		return fmt.Errorf("workspace settings do not match their digest")
+	}
+	return nil
 }
 
 func (s *moduleSourceSchema) moduleSourceAsModule(
@@ -4718,6 +4741,9 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 
 	if src.Self().ModuleName == "" {
 		return inst, fmt.Errorf("module name must be set")
+	}
+	if err := checkWorkspaceSettings(ctx, args.WorkspaceSettingsJSON, args.WorkspaceSettingsDigest); err != nil {
+		return inst, err
 	}
 
 	// Legacy workspace-only fields are ignored by generic module loading.
@@ -4829,6 +4855,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		args.LegacyWorkspaceConfigJSON,
 		fmt.Sprintf("%t", args.LegacyDefaultsFromDotEnv),
 		args.LegacyArgCustomizationsJSON,
+		args.WorkspaceSettingsDigest,
 	).String()
 
 	// Apply legacy settings that must be set before Install runs.
@@ -4846,6 +4873,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		mod.WorkspaceConfig = wsConfig
 		mod.DefaultsFromDotEnv = args.LegacyDefaultsFromDotEnv
 	}
+	mod.WorkspaceSettings = args.WorkspaceSettingsJSON
 
 	// Initialize module based on SDK presence
 	if execSrc.Self().SDKImpl != nil {

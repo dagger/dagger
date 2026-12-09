@@ -10,9 +10,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -595,4 +597,376 @@ func (m *Caller) Message(ctx context.Context, loader string) (string, error) {
 			require.Equal(t, second, tc.call(ctx, t, "v2"))
 		})
 	}
+}
+
+const serveSettingsPrefsSource = `type Prefs {
+  let greeting: String! = ""
+  let jobs: Int! = 0
+  let token: Secret = null
+  let dir: Directory = null
+
+  new(greeting: String!, jobs: Int! = 1, token: Secret, dir: Directory) {
+    self.greeting = greeting
+    self.jobs = jobs
+    self.token = token
+    self.dir = dir
+    self
+  }
+
+  pub hello: String! { greeting }
+
+  pub value: Int! { jobs }
+
+  pub tokenState: String! {
+    let t = token
+    if (t == null) { "null" } else { if (t.plaintext == "s3cr3t") { "ok" } else { "wrong" } }
+  }
+
+  pub data: String! {
+    let d = dir
+    if (d == null) { "null" } else { d.file("x").contents }
+  }
+}
+`
+
+const serveSettingsGoCaller = `package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Caller struct{}
+
+func (m *Caller) Lookup(
+	ctx context.Context,
+	path string,
+	// +optional
+	jobs int,
+	// +optional
+	ownToken bool,
+) (string, error) {
+	if err := dag.ServeModule(ctx, "/prefs"); err != nil {
+		return "", err
+	}
+	q := dag.QueryBuilder().Select("prefs").Arg("greeting", "code")
+	if jobs != 0 {
+		q = q.Arg("jobs", jobs)
+	}
+	if ownToken {
+		q = q.Arg("token", dag.SetSecret("mine", "caller-value"))
+	}
+	for _, field := range strings.Split(path, ".") {
+		q = q.Select(field)
+	}
+	var out any
+	if err := q.Bind(&out).Execute(ctx); err != nil {
+		return "", err
+	}
+	return fmt.Sprint(out), nil
+}
+
+// Stamped adds the time the call ran, which a cache hit repeats.
+func (m *Caller) Stamped(ctx context.Context, path string) (string, error) {
+	out, err := m.Lookup(ctx, path, 0, false)
+	return out + " at " + strconv.FormatInt(time.Now().UnixNano(), 10), err
+}
+`
+
+const serveSettingsTypeScriptCaller = `import { dag, object, func } from "@dagger.io/dagger"
+
+@object()
+export class Caller {
+  @func()
+  async lookup(path: string): Promise<string> {
+    await dag.serveModule("/prefs")
+    const data: any = await dag.getGQLClient().request("{ prefs(greeting: \"code\") { " + path + " } }")
+    return String(data.prefs[path])
+  }
+}
+`
+
+// serveSettingsProgramScript posts each payload file it is given to the
+// session of the dagger run that starts it, as a program's client does.
+const serveSettingsProgramScript = `auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+for payload in "$@"; do
+  wget -qO- --header "Authorization: Basic $auth" --header "Content-Type: application/json" \
+    --post-file "$payload" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
+  echo
+done
+`
+
+// The settings of a module that the workspace installs replace the
+// constructor args a generated client passes, when the same dagger.toml
+// declares that client. The CLI's own calls keep their flags.
+func (ModuleLoadingSuite) TestServeModuleWorkspaceSettings(ctx context.Context, t *testctx.T) {
+	const jobs8 = "\n[modules.prefs.settings]\njobs = 8\n"
+	const jobs9 = "\n[modules.prefs.settings]\njobs = 9\n"
+	const programScope = "\n[sdks.go.scopes.\".\"]\nclients = [\"./prefs\"]\n"
+	prefsManifest := strings.ReplaceAll(serveModuleHelloManifest, "hello", "prefs")
+	config := func(sdk, settings string) string {
+		return fmt.Sprintf(`[modules.caller]
+source = "caller"
+
+[modules.prefs]
+source = "prefs"
+%s
+[modules.%[2]s]
+source = "%[2]s"
+
+[sdks.%[2]s]
+module = "%[2]s"
+
+[sdks.%[2]s.scopes.caller]
+is-module = true
+clients = ["./prefs"]
+`, settings, sdk)
+	}
+	workdir := func(t *testctx.T, c *dagger.Client, sdk, settings string) *core.Container {
+		ctr := goGitBase(t, c).
+			WithNewFile("dagger.toml", config(sdk, settings)).
+			WithNewFile("prefs/dagger-module.toml", prefsManifest).
+			WithNewFile("prefs/main.dang", serveSettingsPrefsSource)
+		if sdk == "typescript" {
+			return ctr.
+				With(withModuleFixture(t, c, "caller", "typescript/base-minimal")).
+				WithNewFile("caller/dagger.json", `{"name":"caller","engineVersion":"latest","sdk":{"source":"typescript"}}`).
+				WithNewFile("caller/src/index.ts", serveSettingsTypeScriptCaller)
+		}
+		return ctr.
+			WithNewFile("caller/dagger.json", serveTreeCallerManifest).
+			WithNewFile("caller/main.go", serveSettingsGoCaller)
+	}
+	call := func(ctr *core.Container, args ...string) (string, error) {
+		return ctr.With(daggerCallAt("caller", append([]string{"lookup"}, args...)...)).Stdout(ctx)
+	}
+	program := func(t *testctx.T, ctr *core.Container, run string, flags []string, queries ...string) string {
+		args := append(append([]string{"run"}, flags...), "sh", "/program.sh")
+		for i, query := range queries {
+			payload, err := json.Marshal(map[string]string{"query": query})
+			require.NoError(t, err)
+			path := fmt.Sprintf("/query-%d.json", i)
+			ctr = ctr.WithNewFile(path, string(payload))
+			args = append(args, path)
+		}
+		out, err := ctr.
+			WithEnvVariable("SERVE_SETTINGS_RUN", run).
+			WithNewFile("/program.sh", serveSettingsProgramScript).
+			With(daggerExec(args...)).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+	const servePrefs = `{ serveModule(address: "./prefs") }`
+
+	for _, sdk := range []string{"go", "typescript"} {
+		t.Run(sdk+" client applies the settings", func(ctx context.Context, t *testctx.T) {
+			out, err := call(workdir(t, connect(ctx, t), sdk, jobs8), "--path", "value")
+			require.NoError(t, err)
+			require.Equal(t, "8", out)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, settings, want string
+		args                 []string
+	}{
+		{name: "setting wins over the explicit argument", settings: jobs8, args: []string{"--path", "value", "--jobs", "3"}, want: "8"},
+		{name: "setting replaces a required argument", settings: "\n[modules.prefs.settings]\ngreeting = \"toml\"\n", args: []string{"--path", "hello"}, want: "toml"},
+		{name: "required argument without a setting", settings: jobs8, args: []string{"--path", "hello"}, want: "code"},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			out, err := call(workdir(t, connect(ctx, t), "go", tc.settings), tc.args...)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, out)
+		})
+	}
+
+	t.Run("settings stay out of the calls the client sees", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", "\n[modules.prefs.settings]\ngreeting = \"toml-marker\"\njobs = 8\n")
+		out, err := ctr.With(daggerExec("--progress=plain", "--debug", "call", "-m", "caller", "lookup", "--path", "value")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "workspaceSettingsJson")
+		require.NotContains(t, out, "toml-marker")
+	})
+
+	t.Run("program in a nested scope that lists no client gets no settings", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", "").
+			WithNewFile("dagger.toml", config("go", jobs8)+programScope+"\n[sdks.go.scopes.a]\nclients = []\n").
+			WithNewFile("a/.keep", "").
+			WithWorkdir("/work/a")
+		require.Contains(t, program(t, ctr, "1", nil, `{ serveModule(address: "../prefs") }`, `{ prefs(greeting: "code", jobs: 3) { value } }`), `"value":3`)
+	})
+
+	t.Run("setting named after a Workspace argument is ignored", func(ctx context.Context, t *testctx.T) {
+		// A program's client, unlike a module's, gets the workspace injected.
+		ctr := workdir(t, connect(ctx, t), "go", "").
+			WithNewFile("dagger.toml", config("go", "\n[modules.prefs.settings]\nws = \".\"\njobs = 8\n")+programScope).
+			WithNewFile("prefs/main.dang", strings.Replace(serveSettingsPrefsSource, "dir: Directory) {", "dir: Directory, ws: Workspace) {", 1))
+		require.Contains(t, program(t, ctr, "1", nil, servePrefs, `{ prefs(greeting: "code") { value } }`), `"value":8`)
+	})
+
+	t.Run("caller whose scope lists no client gets no settings", func(ctx context.Context, t *testctx.T) {
+		undeclared := strings.Replace(config("go", jobs8), "clients = [\"./prefs\"]\n", "", 1)
+		out, err := call(workdir(t, connect(ctx, t), "go", jobs8).WithNewFile("dagger.toml", undeclared), "--path", "value", "--jobs", "3")
+		require.NoError(t, err)
+		require.Equal(t, "3", out)
+	})
+
+	t.Run("entries sharing a source apply no settings", func(ctx context.Context, t *testctx.T) {
+		shared := strings.Replace(config("go", ""), "[modules.prefs]\nsource = \"prefs\"\n",
+			"[modules.a]\nsource = \"prefs\"\n\n[modules.a.settings]\njobs = 8\n\n[modules.b]\nsource = \"prefs\"\n\n[modules.b.settings]\njobs = 9\n", 1)
+		out, err := call(workdir(t, connect(ctx, t), "go", "").WithNewFile("dagger.toml", shared), "--path", "value")
+		require.NoError(t, err)
+		require.Equal(t, "1", out)
+	})
+
+	t.Run("secret setting replaces the caller's own secret", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", "\n[modules.prefs.settings]\ntoken = \"env://PREFS_TOKEN\"\n").
+			WithEnvVariable("PREFS_TOKEN", "s3cr3t")
+		for _, args := range [][]string{{"--path", "tokenState"}, {"--path", "tokenState", "--own-token"}} {
+			out, err := call(ctr, args...)
+			require.NoError(t, err)
+			require.Equal(t, "ok", out)
+		}
+	})
+
+	t.Run("git caller gets no settings", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		// Not named caller: the workspace installs a module by that name.
+		gitDaemon, repoURL := gitService(ctx, t, c, core.NewQuery(c).Directory().
+			WithNewFile("caller/dagger.json", `{"name":"remote","engineVersion":"latest","sdk":{"source":"go"},"source":"."}`).
+			WithNewFile("caller/main.go", strings.ReplaceAll(serveSettingsGoCaller, "Caller", "Remote")).
+			WithNewFile("prefs/dagger-module.toml", prefsManifest).
+			WithNewFile("prefs/main.dang", serveSettingsPrefsSource))
+		gitHost, err := gitDaemon.Hostname(ctx)
+		require.NoError(t, err)
+
+		out, err := workdir(t, c, "go", jobs8).
+			WithServiceBinding(gitHost, gitDaemon).
+			With(daggerCallAt(repoURL+"#main:caller", "lookup", "--path", "value")).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "1", out)
+	})
+
+	t.Run("settings edit misses the cache", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", jobs8).
+			// A caller source of its own keeps earlier runs' cache entries out.
+			WithNewFile("caller/subtest.go", "package main\n\n// "+t.Name()+"\n")
+		stamped := func(ctr *core.Container, run string) string {
+			out, err := ctr.
+				WithEnvVariable("SERVE_SETTINGS_RUN", run).
+				With(daggerCallAt("caller", "stamped", "--path", "value")).
+				Stdout(ctx)
+			require.NoError(t, err)
+			return out
+		}
+		first := stamped(ctr, "1")
+		require.Regexp(t, `^8 at \d+$`, first)
+		require.Equal(t, first, stamped(ctr, "2"), "an unchanged config must hit the cache")
+		require.Regexp(t, `^9 at \d+$`, stamped(ctr.WithNewFile("dagger.toml", config("go", jobs9)), "3"))
+	})
+
+	t.Run("settings edit misses the cache of a module depending on the caller", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", "").
+			WithNewFile("x/dagger.json", `{"name":"x","engineVersion":"latest","sdk":{"source":"go"},"source":".","dependencies":[{"name":"caller","source":"../caller"}]}`).
+			WithNewFile("x/main.go", `package main
+
+import (
+	"context"
+	"strconv"
+	"time"
+)
+
+type X struct{}
+
+// Relay adds the time the call ran, which a cache hit repeats.
+func (m *X) Relay(ctx context.Context) (string, error) {
+	out, err := dag.Caller().Lookup(ctx, "value")
+	return out + " at " + strconv.FormatInt(time.Now().UnixNano(), 10), err
+}
+`).
+			// A module source of its own keeps earlier runs' cache entries out.
+			WithNewFile("x/subtest.go", "package main\n\n// "+t.Name()+"\n")
+		relay := func(settings, run string) string {
+			out, err := ctr.
+				WithNewFile("dagger.toml", "[modules.x]\nsource = \"x\"\n\n"+config("go", settings)).
+				WithEnvVariable("SERVE_SETTINGS_RUN", run).
+				With(daggerCallAt("x", "relay")).
+				Stdout(ctx)
+			require.NoError(t, err)
+			return out
+		}
+		first := relay(jobs8, "1")
+		require.Regexp(t, `^8 at \d+$`, first)
+		require.Equal(t, first, relay(jobs8, "2"), "an unchanged config must hit the cache")
+		require.Regexp(t, `^9 at \d+$`, relay(jobs9, "3"))
+	})
+
+	for _, tc := range []struct {
+		name, path, before, after string
+		change                    func(*core.Container) *core.Container
+	}{
+		{
+			name: "secret value change re-runs the caller", path: "tokenState", before: "ok", after: "wrong",
+			change: func(ctr *core.Container) *core.Container { return ctr.WithEnvVariable("PREFS_TOKEN", "changed") },
+		},
+		{
+			name: "directory content change re-runs the caller", path: "data", before: "first", after: "second",
+			change: func(ctr *core.Container) *core.Container { return ctr.WithNewFile("data/x", "second") },
+		},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			ctr := workdir(t, connect(ctx, t), "go", "\n[modules.prefs.settings]\ntoken = \"env://PREFS_TOKEN\"\ndir = \"./data\"\n").
+				// A caller source of its own keeps earlier runs' cache entries out.
+				WithNewFile("caller/subtest.go", "package main\n\n// "+t.Name()+"\n").
+				WithNewFile("data/x", "first").
+				WithEnvVariable("PREFS_TOKEN", "s3cr3t")
+			stamp := func(ctr *core.Container, run string) string {
+				query := `{ caller { stamped(path: "` + tc.path + `") } }`
+				calls := regexp.MustCompile(`"stamped":"[^"]*"`).FindAllString(program(t, ctr, run, nil, `{ serveModule(address: "./caller") }`, query, query), -1)
+				require.Len(t, calls, 2)
+				require.Equal(t, calls[0], calls[1], "a second call in the same session must hit the cache")
+				return calls[0]
+			}
+			require.Contains(t, stamp(ctr, "1"), `"stamped":"`+tc.before+` at `)
+			// Both runs are clients of this test's session, so only a key per
+			// client keeps the second from reusing the first's result.
+			require.Contains(t, stamp(tc.change(ctr), "2"), `"stamped":"`+tc.after+` at `)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, config, want string
+		flags              []string
+	}{
+		{name: "dagger run program in a declaring scope gets the settings", config: config("go", jobs8) + programScope, want: `"value":8`},
+		{name: "dagger run program outside a declaring scope keeps its values", config: config("go", jobs8), want: `"value":3`},
+		{name: "dagger run program gets the settings over loaded workspace modules", config: config("go", jobs8) + programScope, flags: []string{"--load-workspace-modules"}, want: `"value":8`},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			ctr := workdir(t, connect(ctx, t), "go", "").WithNewFile("dagger.toml", tc.config)
+			require.Contains(t, program(t, ctr, "1", tc.flags, servePrefs, `{ prefs(greeting: "code", jobs: 3) { value } }`), tc.want)
+		})
+	}
+
+	t.Run("served schema shows no setting", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", "").WithNewFile("dagger.toml", config("go", jobs8)+programScope)
+		out := program(t, ctr, "1", nil, servePrefs, `{ __type(name: "Query") { fields { name args { name defaultValue } } } }`)
+		require.Contains(t, out, `{"defaultValue":null,"name":"jobs"}`)
+		require.NotContains(t, out, `"defaultValue":"8"`)
+	})
+
+	t.Run("dagger call flag wins over the setting", func(ctx context.Context, t *testctx.T) {
+		ctr := workdir(t, connect(ctx, t), "go", jobs8)
+		for args, want := range map[string]string{"--jobs 3": "3", "": "8"} {
+			out, err := ctr.With(daggerCall(append(append([]string{"prefs", "--greeting", "cli"}, strings.Fields(args)...), "value")...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, want, strings.TrimSpace(out))
+		}
+	})
 }

@@ -1,0 +1,7 @@
+kind: Changed
+body: |
+  Workspace settings now apply to generated clients: each setting replaces the constructor argument the client passes, when the workspace's dagger.toml declares the client and the workspace installs the module from a local path.
+time: 2026-12-04T15:07:59Z
+custom:
+  Author: eunomie
+  PR: "15334"

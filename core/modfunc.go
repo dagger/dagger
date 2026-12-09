@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
@@ -40,6 +42,17 @@ const declaredClientsInput = "declaredClients"
 // its code may borrow the session's git credentials, and the config can sit
 // outside the module's source.
 const declaredGitClientsInput = "declaredGitClients"
+
+// declaredClientsResolverInput keys a call on the main client, which
+// resolves the objects its declared clients' settings name.
+const declaredClientsResolverInput = "declaredClientsResolver"
+
+// workspaceSettingsInput keys a constructor call on the settings replacing its args.
+const workspaceSettingsInput = "workspaceSettings"
+
+func init() {
+	dagql.SessionScopedInput(declaredClientsResolverInput)
+}
 
 type ModuleFunction struct {
 	mod    dagql.ObjectResult[*Module]
@@ -181,12 +194,19 @@ func cachePolicyNever(spec dagql.FieldSpec) bool {
 // Then the default values.
 // Finally the contextual arguments.
 func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]*FunctionCallArgValue, error) {
-	callInputs := make([]*FunctionCallArgValue, len(opts.Inputs))
+	settings, _, err := fn.settingsInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputs := append(slices.DeleteFunc(slices.Clone(opts.Inputs), func(input CallInput) bool {
+		return slices.ContainsFunc(settings, func(setting CallInput) bool { return setting.Name == input.Name })
+	}), settings...)
+	callInputs := make([]*FunctionCallArgValue, len(inputs))
 	hasArg := map[string]bool{}
 	// Core enum values are spelled as the module's own schema spells them.
 	ctx = fn.mod.Self().contextWithSDKView(ctx)
 
-	for i, input := range opts.Inputs {
+	for i, input := range inputs {
 		arg, ok := fn.lookupArg(input.Name)
 		if !ok {
 			return nil, fmt.Errorf("find arg %q", input.Name)
@@ -698,6 +718,16 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	var workspaceArgs []*FunctionArg
 	var userDefaults []*UserDefault
 
+	settings, settingsDigest, err := fn.settingsInputs(ctx)
+	if err != nil {
+		return err
+	}
+	if settingsDigest != "" {
+		if err := req.SetImplicitInput(ctx, workspaceSettingsInput, dagql.NewString(settingsDigest)); err != nil {
+			return err
+		}
+	}
+
 	// The decoded args map includes schema defaults, but the call ID only
 	// contains arguments the caller explicitly provided. Use the call ID so
 	// .env user defaults can still override schema defaults like Python "= None".
@@ -710,6 +740,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		argMetadata := argMetadataRes.Self()
 		if explicitArgs[argMetadata.Name] {
 			// was explicitly set by the user, skip
+			continue
+		}
+		if slices.ContainsFunc(settings, func(setting CallInput) bool { return setting.Name == argMetadata.Name }) {
 			continue
 		}
 		if argMetadata.TypeDef.Self().Kind != TypeDefKindObject &&
@@ -852,7 +885,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	clientsDigest, err := fn.declaredClientsDigest(ctx)
+	clientsDigest, err := fn.declaredClientsDigest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -882,6 +915,57 @@ func declaresGitClients(call *dagql.ResultCall) bool {
 		}
 	}
 	return false
+}
+
+// settingsInputs returns the inputs that the module's workspace settings
+// give the constructor args a generated client passes (see serveModule), and
+// the digest that keys the call on them, since its ID keeps the client's.
+// Objects that settings name resolve under the main client.
+func (fn *ModuleFunction) settingsInputs(ctx context.Context) ([]CallInput, string, error) {
+	if fn.mod.Self().WorkspaceSettings == "" || fn.metadata.Name != "" {
+		return nil, "", nil
+	}
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(fn.mod.Self().WorkspaceSettings), &settings); err != nil {
+		return nil, "", err
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	var inputs []CallInput
+	var parts []string
+	for _, argRes := range fn.metadata.Args {
+		arg := argRes.Self()
+		setting, ok := lookupConfigCaseInsensitive(settings, arg.OriginalName, arg.Name)
+		// The workspace is the client's context, not configuration.
+		if !ok || arg.IsWorkspace() {
+			continue
+		}
+		callInput, err := fn.newUserDefault(arg, configValueToString(setting)).CallInput(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		var value any
+		if err := json.Unmarshal(callInput.Value, &value); err != nil {
+			return nil, "", err
+		}
+		input, err := arg.TypeDef.Self().ToInput().Decoder().DecodeInput(value)
+		if err != nil {
+			return nil, "", fmt.Errorf("setting %q: %w", arg.Name, err)
+		}
+		inputs = append(inputs, CallInput{Name: arg.Name, Value: input})
+		parts = append(parts, arg.Name, string(callInput.Value))
+	}
+	return inputs, SettingsDigest(query.SecretSalt(), parts...), nil
+}
+
+// SettingsDigest digests workspace settings with the server's secret salt,
+// so that an ID or a span showing it cannot be checked against a guess.
+func SettingsDigest(salt []byte, parts ...string) string {
+	mac := hmac.New(digest.SHA256.Hash, salt)
+	mac.Write([]byte(strings.Join(parts, "\x00")))
+	return digest.NewDigestFromBytes(digest.SHA256, mac.Sum(nil)).String()
 }
 
 // declaredGitClientsDigest digests the git clients that the config governing
@@ -914,9 +998,9 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 }
 
 // declaredClientsDigest digests the local clients the current workspace
-// declares for the function's module, and theirs in turn. It is empty when
-// there are none.
-func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
+// declares for the function's module and its local dependencies, and theirs
+// in turn. It is empty when there are none.
+func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.CallRequest) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
@@ -945,13 +1029,11 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if ws.HostPath() == "" {
 		return "", nil
 	}
-	modulePath, err := filepath.Rel(ws.HostPath(), filepath.Join(src.Local.ContextDirectoryPath, src.SourceRootSubpath))
+	pending, err := localModuleClients(ws, src)
 	if err != nil {
 		return "", err
 	}
-
 	targets := map[string]bool{}
-	pending := slices.Clone(ws.ModuleClients(filepath.ToSlash(modulePath)))
 	for len(pending) > 0 {
 		target := pending[0]
 		pending = pending[1:]
@@ -973,7 +1055,43 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
-	inputs := []string{declaredClientsInput}
+	// Serving a declared client applies the workspace's settings, which its own
+	// digest doesn't cover. One that is not a number or a boolean may name a
+	// secret, directory or file, which resolves under the main client.
+	var config string
+	if err := dag.Select(ctx, wsRes, &config, dagql.Selector{
+		Field: "configRead",
+		Args:  []dagql.NamedInput{{Name: "effective", Value: dagql.Boolean(true)}},
+	}); err != nil {
+		config = "unresolved:" + StripErrorOrigins(err.Error())
+	}
+	inputs := []string{declaredClientsInput, config}
+	perClient := true
+	if cfg, err := workspace.ParseConfig([]byte(config)); err == nil {
+		perClient = false
+		for _, entry := range cfg.Modules {
+			for _, value := range entry.Settings {
+				switch value.(type) {
+				case bool, int64, float64:
+					continue
+				}
+				perClient = perClient || workspace.IsLocalRef(entry.Source, entry.Pin)
+			}
+		}
+	}
+	if perClient {
+		query, err := CurrentQuery(ctx)
+		if err != nil {
+			return "", err
+		}
+		resolver, err := query.NonModuleParentClientMetadata(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := req.SetImplicitInput(ctx, declaredClientsResolverInput, dagql.NewString(resolver.SessionID+"/"+resolver.ClientID)); err != nil {
+			return "", err
+		}
+	}
 	for _, target := range slices.Sorted(maps.Keys(targets)) {
 		var targetDigest string
 		if err := dag.Select(ctx, wsRes, &targetDigest,
@@ -991,6 +1109,33 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 		inputs = append(inputs, target, targetDigest)
 	}
 	return hashutil.HashStrings(inputs...).String(), nil
+}
+
+// localModuleClients returns the local clients that ws declares for the
+// module at src and for its local dependencies: the module's results embed
+// what those dependencies' clients returned. A path is visited once, so a
+// dependency cycle ends.
+func localModuleClients(ws *Workspace, src *ModuleSource) ([]string, error) {
+	var clients []string
+	visited := map[string]bool{}
+	for sources := []*ModuleSource{src}; len(sources) > 0; sources = sources[1:] {
+		if sources[0].Kind != ModuleSourceKindLocal {
+			continue
+		}
+		modulePath, err := filepath.Rel(ws.HostPath(), sources[0].AsString())
+		if err != nil {
+			return nil, err
+		}
+		if visited[modulePath] {
+			continue
+		}
+		visited[modulePath] = true
+		clients = append(clients, ws.ModuleClients(filepath.ToSlash(modulePath))...)
+		for _, dep := range sources[0].Dependencies {
+			sources = append(sources, dep.Self())
+		}
+	}
+	return clients, nil
 }
 
 // runtimeLessSDK is implemented by SDKs that call a module without loading a
