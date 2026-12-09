@@ -574,7 +574,8 @@ func TestCachePruneMetadataEstimateFreesEndedClassesBeforeEvicting(t *testing.T)
 	c.egraphMu.Unlock()
 
 	before := c.MetadataEstimate()
-	maximum := before.EstimatedBytes - 3*cacheMetadataClassSlotEstimatedBytes
+	// Freeing an ended class frees its slot and its digest's entries.
+	maximum := before.EstimatedBytes - 3*(cacheMetadataClassSlotEstimatedBytes+cacheMetadataDigestEstimatedBytes)
 	report, err := c.PruneMetadataEstimate(ctx, maximum, maximum-1)
 	assert.NilError(t, err)
 	assert.Equal(t, maximum, report.Before.EstimatedBytes)

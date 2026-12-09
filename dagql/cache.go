@@ -116,30 +116,49 @@ type CacheRetentionDrop struct {
 	DroppedAt time.Time
 }
 
-// The weights of the cache graph's cardinalities in the estimate. They stand for
-// the graph and its indexes only: a result's entry, its terms and its classes,
-// their digest postings, dependency lists and the state of its lazy evaluation
-// and snapshot links. The call frames, the values and the memory outside the
-// cache are counted by what they hold, so none of these weights covers them.
+// The weights of the cache graph's cardinalities in the estimate. Each is the
+// heap that a unit of the structure its term counts takes at rest, from the live
+// heap of engines that served cli/cli and a second, larger workload (internal-docs/cache_pruning.md,
+// "Weights And Counted Memory Against The Heap"). A result's is its entry, its
+// links to its terms and its place in the cache's other indexes. A term's is the
+// symbolic operation, with the indexes of its inputs, its output class and the
+// provenance of its inputs. A class slot's is a slot of the union-find of
+// equivalent digests. A digest's is its entries in the digest-to-class index and
+// in the digest postings. A dependency edge's is the number in its parent's list
+// of dependencies and the one in its dependency's list of parents, with the
+// lists' spare room.
 //
-// They are calibrated on the live heap of an engine that served cli/cli: across
-// its at-rest heap profiles the graph held 3,115 B for each result and 39 MiB
-// besides, about 3,470 B for each of the 100,800 results of the largest, which
-// had 132,338 terms and 119,336 class slots, and the weights give that at the
-// ratio of the first calibration (6 : 1 : 1.5).
+// Some of a structure's entries grow with something the term does not count. A
+// second result under a digest adds to the digest's posting list while the count
+// of digests stays, and a second term for a result adds to its associations, so
+// a digest's weight is an average over the postings that digests had in the
+// profiles, and a result's over their associations.
+//
+// The weights stand for these structures only. The call frames, the values and
+// the memory outside the cache are counted by what they hold, so no weight covers
+// them. The state of a result's lazy evaluation, part gates and snapshot links is
+// not a weight's either, nor are the engine's schema definitions: the report of
+// the estimate against the heap lists each of them as its own line. A
+// heap-reachability profile of an engine that served the second workload found 25.7 MiB of
+// syntax-tree definitions (ast.FieldDefinition, ast.Definition and
+// ast.ArgumentDefinition) held by caches of the server's own, whatever the
+// results hold: the description cache of the modules' schema (core.schemaASTs,
+// at most 128 module sets, so its size depends on the workload) and the core
+// schema's. A prune of results does not free those bytes. The profile prints one
+// path per object, so it does not show whether a result refers to them too (a
+// cached LLM's tools keep an *ast.Schema, for one), and the 9 MiB more that
+// allocation stacks put under schema building at that probe has no verified owner.
+//
+// They are fitted over the at-rest probes of both workloads, and each lies
+// between the two workloads' own: a result's structures took 830 to 950 bytes
+// at rest, a term 440 to 500, a class slot 25 to 47, a digest 200 to 250 and an
+// edge 9 to 20 (the more on cli/cli).
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 2304
-	cacheMetadataTermEstimatedBytes      int64 = 384
-	cacheMetadataClassSlotEstimatedBytes int64 = 576
-	// cacheMetadataDigestEstimatedBytes is the weight of a digest of the cache's
-	// digest index. The count is in the estimate and in every prune record, and
-	// its weight is 0 until the weights are fitted with it.
-	cacheMetadataDigestEstimatedBytes int64 = 0
-	// cacheMetadataEdgeEstimatedBytes is the weight of a dependency edge: the
-	// number in its parent's list of dependencies and the one in its
-	// dependency's list of parents. Like the digest's, its weight is 0 until
-	// the weights are fitted with it.
-	cacheMetadataEdgeEstimatedBytes int64 = 0
+	cacheMetadataResultEstimatedBytes    int64 = 925
+	cacheMetadataTermEstimatedBytes      int64 = 445
+	cacheMetadataClassSlotEstimatedBytes int64 = 40
+	cacheMetadataDigestEstimatedBytes    int64 = 205
+	cacheMetadataEdgeEstimatedBytes      int64 = 18
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -147,9 +166,9 @@ const (
 // term, and allocated eq-class cardinalities, plus the large byte payloads
 // whose lengths values report through CachePayloadSizer.
 type CacheMetadataEstimate struct {
-	ResultCount     int
-	TermCount       int
-	ClassSlotCount  int
+	ResultCount    int
+	TermCount      int
+	ClassSlotCount int
 	// DigestCount is the number of digests in the cache's digest index
 	// (egraphDigestToClass), which a result with more digests has more of.
 	DigestCount int
