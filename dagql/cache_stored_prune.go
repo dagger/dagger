@@ -145,7 +145,7 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 	if _, err := c.recomputeRequiredSessionResourcesLocked(res); err != nil {
 		rerr = errors.Join(rerr, err)
 	}
-	res.storeResultCall(nil)
+	c.storeResultCallLocked(res, nil)
 	res.payloadMu.Lock()
 	res.self = nil
 	res.isObject = false
@@ -203,10 +203,17 @@ func (c *Cache) storedPoolLocked() map[sharedResultID]*sharedResult {
 	return pool
 }
 
+// storedValueAllowanceBytes is what the memory stage counts for a value of a
+// blob-backed cache besides its stored record. It is its own number, which the
+// weights of the engine's cache graph (cacheMetadataResultEstimatedBytes and
+// the others) do not set: a refit of those weights to the engine's heap must not
+// move the threshold of the Cloud's pool.
+const storedValueAllowanceBytes int64 = 3072
+
 // storedValueBytes is what the memory stage counts for a value of a
 // blob-backed cache. Requires egraphMu.
 func (res *sharedResult) storedValueBytes() int64 {
-	return res.storedRecordBytes + cacheMetadataResultEstimatedBytes
+	return res.storedRecordBytes + storedValueAllowanceBytes
 }
 
 // poolEstimateLocked is the memory stage's measure of a blob-backed cache:

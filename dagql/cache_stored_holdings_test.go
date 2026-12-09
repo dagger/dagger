@@ -304,7 +304,7 @@ func TestStoredQueries(t *testing.T) {
 	recordBytes := func(number uint64) int64 { return cloud.resultsByID[sharedResultID(number)].storedRecordBytes }
 	want := BlobCacheUsage{
 		PoolValues:    2,
-		PoolBytes:     recordBytes(r) + recordBytes(p) + 2*cacheMetadataResultEstimatedBytes,
+		PoolBytes:     recordBytes(r) + recordBytes(p) + 2*storedValueAllowanceBytes,
 		PoolBlobs:     2,
 		PoolBlobBytes: 110,
 		Entries:       len(cloud.resultsByID),

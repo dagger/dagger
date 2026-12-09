@@ -677,7 +677,9 @@ func TestGitLogBoundedHistory(t *testing.T) {
 			var got []string
 			for _, meta := range commits {
 				got = append(got, meta.SHA)
-				raw := run("cat-file", "commit", meta.SHA)
+				// run trims the final newline that git prints, which the object the log
+				// parsed from has, and its metadata counts.
+				raw := run("cat-file", "commit", meta.SHA) + "\n"
 				expected, err := parseGitCommitMetadata(meta.SHA, raw)
 				require.NoError(t, err)
 				require.Equal(t, expected, meta, "shallow commits must retain their real parents")

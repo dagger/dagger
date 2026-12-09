@@ -175,6 +175,13 @@ func TestPartNativePendingContainerRequiresRecipe(t *testing.T) {
 // the result and its operation.
 func importTestContainer(t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, workdir string) (dagql.ObjectResult[*Container], *ContainerImportLazy) {
 	t.Helper()
+	return importTestContainerOn(t, ctx, cache, srv, workdir, NewContainer(Platform{OS: "linux", Architecture: "amd64"}))
+}
+
+// importTestContainerOn is importTestContainer on a parent container of the test's
+// own, such as one that has a configuration.
+func importTestContainerOn(t *testing.T, ctx context.Context, cache *dagql.Cache, srv *dagql.Server, workdir string, parentValue *Container) (dagql.ObjectResult[*Container], *ContainerImportLazy) {
+	t.Helper()
 	platform := Platform{OS: "linux", Architecture: "amd64"}
 	configJSON := []byte(`{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]},"config":{"WorkingDir":"` + workdir + `"}}`)
 	cfg := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageConfig, Digest: digest.FromBytes(configJSON), Size: int64(len(configJSON))}
@@ -207,7 +214,7 @@ func importTestContainer(t *testing.T, ctx context.Context, cache *dagql.Cache, 
 	}
 	sourceFile.SetPath("/image.tar")
 	source := attachTransferObject(t, ctx, cache, srv, "operation-execution", "blob", sourceFile)
-	parent := attachTransferObject(t, ctx, cache, srv, "operation-execution", "container", NewContainer(platform))
+	parent := attachTransferObject(t, ctx, cache, srv, "operation-execution", "container", parentValue)
 	op := &ContainerImportLazy{LazyState: NewLazyState(), Parent: parent, Source: source}
 	ctr := NewContainer(platform)
 	ctr.Lazy = op

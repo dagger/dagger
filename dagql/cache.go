@@ -116,10 +116,21 @@ type CacheRetentionDrop struct {
 	DroppedAt time.Time
 }
 
+// The weights of the cache graph's cardinalities in the estimate. They stand for
+// the graph and its indexes only: a result's entry, its terms and its classes,
+// their digest postings, dependency lists and the state of its lazy evaluation
+// and snapshot links. The call frames, the values and the memory outside the
+// cache are counted by what they hold, so none of these weights covers them.
+//
+// They are calibrated on the live heap of an engine that served cli/cli: across
+// its at-rest heap profiles the graph held 3,115 B for each result and 39 MiB
+// besides, about 3,470 B for each of the 100,800 results of the largest, which
+// had 132,338 terms and 119,336 class slots, and the weights give that at the
+// ratio of the first calibration (6 : 1 : 1.5).
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 3072
-	cacheMetadataTermEstimatedBytes      int64 = 512
-	cacheMetadataClassSlotEstimatedBytes int64 = 768
+	cacheMetadataResultEstimatedBytes    int64 = 2304
+	cacheMetadataTermEstimatedBytes      int64 = 384
+	cacheMetadataClassSlotEstimatedBytes int64 = 576
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -133,7 +144,14 @@ type CacheMetadataEstimate struct {
 	OfferOwnerCount int
 	OfferOwnerBytes int64
 	PayloadBytes    int64
-	EstimatedBytes  int64
+	// FrameBytes is what the results' call frames hold, each counted once
+	// (result_call_bytes.go).
+	FrameBytes int64
+	// ExternalBytes is what the engine holds in memory for the snapshots the
+	// results own, which the engine reports (WithExternalBytes). A prune's
+	// simulation shares it among the results that own snapshots.
+	ExternalBytes  int64
+	EstimatedBytes int64
 }
 
 // CachePayloadSizer is implemented by values that can retain a large
@@ -146,21 +164,88 @@ type CachePayloadSizer interface {
 }
 
 func cachePayloadBytes(val Typed) int64 {
+	n, _ := sizedCachePayloadBytes(val)
+	return n
+}
+
+// sizedCachePayloadBytes is cachePayloadBytes, and whether val reports a size
+// at all: a value that doesn't leaves whatever size its row had.
+func sizedCachePayloadBytes(val Typed) (int64, bool) {
 	if val == nil {
-		return 0
+		return 0, false
 	}
 	if nullable, ok := val.(Derefable); ok {
 		inner, valid := nullable.Deref()
 		if !valid {
-			return 0
+			return 0, false
 		}
 		val = inner
 	}
 	sizer, ok := UnwrapAs[CachePayloadSizer](val)
 	if !ok {
-		return 0
+		return 0, false
 	}
-	return max(sizer.CachePayloadBytes(), 0)
+	return max(sizer.CachePayloadBytes(), 0), true
+}
+
+// remeasurePayloadAfterLazy measures a result's value again once a group of its
+// lazy evaluation has completed: evaluation fills in what the recipe left out,
+// so the size taken at publication is a lower bound. It keeps the size the row
+// has when the value reports none, and when the row's payload changed after the
+// size was read, since that change measured it too. Callers hold no cache locks:
+// sizing may take the value's own lock.
+func (c *Cache) remeasurePayloadAfterLazy(shared *sharedResult, lz *resultLazy) {
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	// One remeasure of a result at a time. Two groups of a value update it in
+	// place, so a revision doesn't tell their sizes apart: the group that
+	// takes its size later publishes it later, and its size is the newer.
+	lz.sizeMu.Lock()
+	defer lz.sizeMu.Unlock()
+	shared.payloadMu.RLock()
+	self, revision := shared.self, shared.payloadRevision
+	shared.payloadMu.RUnlock()
+	n, sized := sizedCachePayloadBytes(self)
+	if !sized {
+		return
+	}
+	read := c.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	shared.payloadMu.RLock()
+	current := shared.payloadRevision == revision
+	shared.payloadMu.RUnlock()
+	if current {
+		c.setResultPayloadBytesLocked(shared, n)
+	}
+}
+
+// remeasurePayloadAfterPublication measures a result's value again once its
+// dependencies are attached and its lazy evaluation is registered: the hooks that
+// attach dependencies and the binding of the part host allocate what the value did
+// not hold when its size was first taken. Like remeasurePayloadAfterLazy it keeps
+// the size the row has when the value reports none, and when the row's payload
+// changed after the size was read. Callers hold no cache locks: sizing may take
+// the value's own lock.
+func (c *Cache) remeasurePayloadAfterPublication(shared *sharedResult) {
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	shared.payloadMu.RLock()
+	self, revision := shared.self, shared.payloadRevision
+	shared.payloadMu.RUnlock()
+	n, sized := sizedCachePayloadBytes(self)
+	if !sized {
+		return
+	}
+	read := c.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	shared.payloadMu.RLock()
+	current := shared.payloadRevision == revision
+	shared.payloadMu.RUnlock()
+	if current {
+		c.setResultPayloadBytesLocked(shared, n)
+	}
 }
 
 // CacheMetadataPruneReport summarizes an automatic structural pruning pass.
@@ -563,6 +648,7 @@ func NewCache(
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.countsFrames = !c.blobBacked
 
 	if dbPath == "" {
 		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
@@ -714,6 +800,14 @@ func (c *Cache) countBootRestored() {
 
 // CacheOption configures a Cache at construction.
 type CacheOption func(*Cache)
+
+// WithExternalBytes sets the function that reports what the engine holds in
+// memory for the snapshots the cache's results own, which the estimate counts
+// (CacheMetadataEstimate.ExternalBytes). It must be cheap, and must not take
+// the cache's locks: the cache calls it before it locks.
+func WithExternalBytes(bytes func() int64) CacheOption {
+	return func(c *Cache) { c.externalBytes = bytes }
+}
 
 // WithEngineInstanceID names the engine instance that owns the cache. The
 // debug snapshot reports it as engine_instance.
@@ -3164,6 +3258,20 @@ type Cache struct {
 	// change under egraphMu held for reading (setResultPayloadBytesLocked):
 	// registration changes only under egraphMu held for writing.
 	resultPayloadBytes atomic.Int64
+	// resultFrameBytes is the bytes of the frames that a result of resultsByID
+	// holds, each once however many hold it (ResultCall.holders): it changes
+	// by a frame's bytes when the frame gets its first holder and when it
+	// loses its last. A cache that doesn't count frames (countsFrames) keeps it
+	// at 0.
+	resultFrameBytes atomic.Int64
+	// externalBytes reports the memory the engine holds for the snapshots the
+	// results own (WithExternalBytes), or is nil.
+	externalBytes func() int64
+	// countsFrames is whether the cache counts its results' frames in its
+	// estimate: an engine's does. A blob-backed cache measures its pool
+	// instead, and the private cache a merge prepares in holds frames it
+	// shares with the cache the merge lands them in.
+	countsFrames bool
 
 	// map of eq class -> all terms that have it as an input, needed during repair to
 	// figure out all the terms that need repair after eq class union
@@ -3807,6 +3915,10 @@ func (res *sharedResult) snapshotLinksLocked() ([]PersistedSnapshotRefLink, *sna
 // reads nothing of the value answers as for that state, and makes none.
 type resultLazy struct {
 	generation uint64 // mu; zero is never issued
+
+	// sizeMu orders the remeasures of the entry's value after its groups
+	// complete (remeasurePayloadAfterLazy).
+	sizeMu sync.Mutex
 
 	// mu guards whole, partGroups, and evalComplete.
 	mu sync.Mutex
@@ -4622,7 +4734,13 @@ func newDetachedResult[T Typed](call *ResultCall, self T) Result[T] {
 // normalizePendingResultCallRefs resolves each ref in frame given by its call
 // to the result sessionID would be served for that call (resultIDForCall).
 func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID string, frame *ResultCall) error {
-	return c.normalizePendingResultCallRefsWithSeen(ctx, sessionID, frame, map[*ResultCall]struct{}{})
+	if err := c.normalizePendingResultCallRefsWithSeen(ctx, sessionID, frame, map[*ResultCall]struct{}{}); err != nil {
+		return err
+	}
+	// Resolving a ref drops the call it embedded, so the frame is measured
+	// again, once, before it is published.
+	frame.sealBytes()
+	return nil
 }
 
 // canonicalEquivalentSharedResultLocked picks the canonical equivalent of res
@@ -6623,6 +6741,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			}
 			lz.mu.Unlock()
 			retireStep.End(nil)
+			if err == nil {
+				c.remeasurePayloadAfterLazy(shared, lz)
+			}
 			logProducerRemovedOutcome(attemptCtx, "lazy evaluation", fmt.Sprintf("%d/%s", shared.id, group), err)
 
 			// End lazySpan after retiring the attempt but before closing done. The
@@ -6889,13 +7010,24 @@ func (c *Cache) MetadataEstimate() CacheMetadataEstimate {
 	if c == nil {
 		return CacheMetadataEstimate{}
 	}
+	external := c.readExternalBytes()
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
-	return c.cacheMetadataEstimateLocked()
+	return c.cacheMetadataEstimateLocked(external)
 }
 
-// cacheMetadataEstimateLocked requires egraphMu for reading or writing.
-func (c *Cache) cacheMetadataEstimateLocked() CacheMetadataEstimate {
+// readExternalBytes returns what the engine reports it holds for the cache's
+// snapshots, or 0. Callers hold none of the cache's locks.
+func (c *Cache) readExternalBytes() int64 {
+	if c.externalBytes == nil {
+		return 0
+	}
+	return c.externalBytes()
+}
+
+// cacheMetadataEstimateLocked is the estimate with external as its external
+// bytes. It requires egraphMu for reading or writing.
+func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimate {
 	classSlots := c.eqClassSlotsLocked()
 	estimate := CacheMetadataEstimate{
 		ResultCount:     len(c.resultsByID),
@@ -6903,11 +7035,13 @@ func (c *Cache) cacheMetadataEstimateLocked() CacheMetadataEstimate {
 		ClassSlotCount:  classSlots,
 		OfferOwnerCount: len(c.offerOwners),
 		PayloadBytes:    c.resultPayloadBytes.Load(),
+		FrameBytes:      c.resultFrameBytes.Load(),
+		ExternalBytes:   external,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes +
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
@@ -6926,8 +7060,10 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	}
 	if old != nil {
 		c.resultPayloadBytes.Add(-old.payloadBytes.Load())
+		c.releaseFrameLocked(old.loadResultCall())
 	}
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
+	c.chargeFrameLocked(res.loadResultCall())
 	c.resultsByID[res.id] = res
 	c.markEntryClassLocked(res.id, StampValue)
 }
@@ -6942,11 +7078,61 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
+	// A frame the entry still holds, as the last entry does, is one holder
+	// fewer.
+	c.releaseFrameLocked(res.loadResultCall())
 	delete(c.resultsByID, res.id)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
 	// there.
 	c.poolSettleLocked(res)
+}
+
+// storeResultCallLocked stores frame as the call of res, which is in the cache,
+// and moves res's hold from the frame it held to the new one. A frame that is
+// the one res holds adds no holder. A result not yet in the cache holds
+// nothing, and putResultLocked makes it hold its frame. Requires egraphMu.
+func (c *Cache) storeResultCallLocked(res *sharedResult, frame *ResultCall) {
+	old := res.loadResultCall()
+	res.storeResultCall(frame)
+	if old == frame || c.resultsByID[res.id] != res {
+		return
+	}
+	c.releaseFrameLocked(old)
+	c.chargeFrameLocked(frame)
+}
+
+// chargeFrameLocked counts a result as one more holder of frame, and the
+// frame's bytes in the cache's total if it is the first. Requires egraphMu.
+func (c *Cache) chargeFrameLocked(frame *ResultCall) {
+	if c.countsFrames {
+		c.resultFrameBytes.Add(frame.hold())
+	}
+}
+
+// releaseFrameLocked counts a result as one holder fewer of frame, and takes
+// the frame's bytes out of the cache's total if it was the last. Requires
+// egraphMu.
+func (c *Cache) releaseFrameLocked(frame *ResultCall) {
+	if c.countsFrames {
+		c.resultFrameBytes.Add(-frame.unhold())
+	}
+}
+
+// paidFrameBytes is the bytes a prune that removes res frees of its frame: the
+// frame's spine when no other result holds the frame, and the bytes of its
+// nodes too when no other held frame points at them. A frame or nodes that
+// others hold is credited to none of them, and stays counted when one goes.
+func (res *sharedResult) paidFrameBytes() int64 {
+	frame := res.loadResultCall()
+	if frame == nil || frame.holders.Load() != 1 {
+		return 0
+	}
+	n := frame.ownBytes.Load()
+	if nodes := frame.nodes; nodes != nil && nodes.holders.Load() == 1 {
+		n += nodes.bytes
+	}
+	return n
 }
 
 // setResultPayloadBytesLocked replaces res's payload size, keeping the
@@ -8920,6 +9106,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if !adoptedCurrent {
 		// An adopted entry already carries its own value's registration.
 		c.registerLazyEvaluation(oc.res, oc.val)
+	}
+	if !resWasCacheBacked {
+		// The attachment hooks and the binding of the part host gave the value
+		// memory that it did not hold when it was measured above (a container's
+		// attachment gives each mount of files a source and an array of its own),
+		// so the row's size is read again.
+		c.remeasurePayloadAfterPublication(oc.res)
 	}
 	finishAttachDeps(nil)
 

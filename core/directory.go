@@ -97,15 +97,18 @@ var _ dagql.HasLazyEvaluation = (*Directory)(nil)
 var _ dagql.CachePayloadSizer = (*Directory)(nil)
 
 // CachePayloadBytes reports the new-file contents and saved operation bytes
-// the directory keeps in memory. New-file contents stay after evaluation as
-// its recipe.
+// the directory keeps in memory, and the part state of its row. New-file
+// contents stay after evaluation as its recipe.
 func (dir *Directory) CachePayloadBytes() int64 {
 	if dir == nil {
 		return 0
 	}
+	// The part state is read first, because the gate's lock is taken in it and
+	// the sizer holds nothing when it takes it.
+	n := dir.partHost.Load().StateBytes()
 	dir.outputMu.RLock()
 	defer dir.outputMu.RUnlock()
-	n := int64(len(dir.lazyJSON))
+	n += int64(cap(dir.lazyJSON)) + filesystemOutputBytes(dir, dir.Platform, dir.Services, dir.lazyKind, dir.Lazy != nil)
 	if dir.transferPending != nil {
 		n += int64(len(dir.transferPending.LazyJSON))
 	}

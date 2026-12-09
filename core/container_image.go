@@ -172,7 +172,10 @@ func (lazy *ContainerFromImageRefLazy) EvaluateContainerGroup(ctx context.Contex
 			if err := materializeContainerMetadataFromParent(ctx, container, lazy.Parent); err != nil {
 				return err
 			}
+			// The image's configuration replaces the parent's, and its strings are
+			// the recipe's and this container's, not the parent's.
 			container.Config = CloneContainerImageConfig(lazy.Config)
+			container.configShared = false
 			container.ImageRef = lazy.ImageRef
 			container.Platform = lazy.Platform
 			return nil
@@ -328,6 +331,9 @@ func (container *Container) FromOCIStore(
 		container.Platform = rootPlatform
 	}
 	container.Config = loaded.Config.Config
+	// The imported image's configuration replaces the whole of the clone's, and its
+	// strings are this container's.
+	container.configShared = false
 	container.ImageRef = imageRef
 	// Holding an image, it is no longer the scratch container From may give a
 	// content digest: From keeps this config's environment.

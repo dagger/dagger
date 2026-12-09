@@ -47,7 +47,7 @@ func TestCacheMetadataEstimateCountsPayloadBytes(t *testing.T) {
 	c.putResultLocked(cacheTestSizedResult(1, 1000))
 	c.putResultLocked(cacheTestSizedResult(2, 24))
 
-	estimate := c.cacheMetadataEstimateLocked()
+	estimate := c.cacheMetadataEstimateLocked(0)
 	assert.Equal(t, int64(1024), estimate.PayloadBytes)
 	assert.Equal(t, 2*cacheMetadataResultEstimatedBytes+1024, estimate.EstimatedBytes)
 }
@@ -119,8 +119,12 @@ func TestCachePruneMetadataEstimateCreditsPayloadBytes(t *testing.T) {
 	assert.Equal(t, int64(size+1), before.PayloadBytes)
 	directBytes := metadataDirectResultBytes(before)
 	snapshot := c.snapshotPruneState(pruneSnapshotMetadata, directBytes)
-	assert.Equal(t, directBytes+size, snapshot.results[large.cacheSharedResult().id].directResultBytes)
-	assert.Equal(t, directBytes+1, snapshot.results[small.cacheSharedResult().id].directResultBytes)
+	// A result frees what it pays for in its frame, with its payload.
+	largeFrame := large.cacheSharedResult().paidFrameBytes()
+	smallFrame := small.cacheSharedResult().paidFrameBytes()
+	assert.Assert(t, largeFrame > 0 && smallFrame > 0)
+	assert.Equal(t, directBytes+size+largeFrame, snapshot.results[large.cacheSharedResult().id].directResultBytes)
+	assert.Equal(t, directBytes+1+smallFrame, snapshot.results[small.cacheSharedResult().id].directResultBytes)
 
 	// Removing the large root alone reaches a target below the structural
 	// share of both results.
@@ -128,7 +132,7 @@ func TestCachePruneMetadataEstimateCreditsPayloadBytes(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, report.Triggered)
 	assert.Equal(t, 1, report.PlannedRootCount)
-	assert.Equal(t, directBytes+size, report.SimulatedStructuralBytes)
+	assert.Equal(t, directBytes+size+largeFrame, report.SimulatedStructuralBytes)
 	assert.Equal(t, int64(1), report.AfterPrune.PayloadBytes)
 	assert.Equal(t, 1, report.AfterPrune.ResultCount)
 }

@@ -841,7 +841,11 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 
 	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB, srv.workerCache)
 	snapshotGC := srv.snapshotGarbage.Collect
-	cacheOpts := []dagql.CacheOption{dagql.WithEngineInstanceID(srv.engineInstanceID), dagql.WithPartPrefetchRoom(srv.partPrefetchRoom)}
+	cacheOpts := []dagql.CacheOption{
+		dagql.WithEngineInstanceID(srv.engineInstanceID),
+		dagql.WithPartPrefetchRoom(srv.partPrefetchRoom),
+		dagql.WithExternalBytes(snapshotMemoryBytes(srv.workerCache)),
+	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
 		cacheOpts = append(cacheOpts, dagql.WithPartReadReport(srv.emitReadEvent))
@@ -1497,4 +1501,14 @@ func (srv *Server) activeClientIDs() map[string]bool {
 	}
 
 	return keep
+}
+
+// snapshotMemoryBytes returns the function that reports what the engine holds in
+// memory for its snapshots, which the dagql cache counts in its estimate: the
+// metadata databases of containerd, which are in memory (internal/fastbolt),
+// and the maps of the snapshot manager.
+func snapshotMemoryBytes(manager bkcache.SnapshotManager) func() int64 {
+	return func() int64 {
+		return bolt.TotalMemoryBytes() + manager.MemoryBytes()
+	}
 }
