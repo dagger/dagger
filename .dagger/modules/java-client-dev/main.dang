@@ -11,26 +11,12 @@ type JavaClientDev {
   """
   Workspace with all the files needed to develop the SDK.
   """
-  workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!sdk/java/dagger-codegen-maven-plugin/",
-    "!sdk/java/dagger-java-annotation-processor/",
-    "!sdk/java/dagger-java-sdk/",
-    "!sdk/java/dagger-java-samples/pom.xml",
-    "!sdk/java/runtime/template/",
-    "!sdk/java/runtime/images/",
-    "!sdk/java/LICENSE",
-    "!sdk/java/README.md",
-    "!sdk/java/pom.xml",
-    "sdk/java/**/src/test",
-    "!sdk/java/dagger-codegen-maven-plugin/src/test/",
-    "sdk/java/**/target",
-  ])
+  workspaceDir: Directory!
 
   """
   The path of the SDK in the workspace
   """
-  sourcePath: String! = "sdk/java"
+  sourcePath: String!
 
   """
   Workspace path in the dev container
@@ -41,6 +27,33 @@ type JavaClientDev {
   Workspace
   """
   let ws: Workspace!
+
+  new(
+    """
+    The path of the SDK in the workspace
+    """
+    sourcePath: String! = "sdk/java",
+    ws: Workspace!,
+  ) {
+    self.sourcePath = sourcePath
+    self.ws = ws
+    self.workspaceDir = ws.directory("/", exclude: [
+      "*",
+      "!sdk/java/dagger-codegen-maven-plugin/",
+      "!sdk/java/dagger-java-annotation-processor/",
+      "!sdk/java/dagger-java-sdk/",
+      "!sdk/java/dagger-java-samples/pom.xml",
+      "!sdk/java/runtime/template/",
+      "!sdk/java/runtime/images/",
+      "!sdk/java/LICENSE",
+      "!sdk/java/README.md",
+      "!sdk/java/pom.xml",
+      "sdk/java/**/src/test",
+      "!sdk/java/dagger-codegen-maven-plugin/src/test/",
+      "sdk/java/**/target",
+    ])
+    self
+  }
 
   """
   Build a container to run the java toolchain

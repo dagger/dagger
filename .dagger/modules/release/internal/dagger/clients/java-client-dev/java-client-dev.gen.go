@@ -232,10 +232,6 @@ func (r *JavaClientDev) AsNode() Node {
 // JavaClientDevOpts contains options for Query.JavaClientDev
 type JavaClientDevOpts struct {
 	//
-	// Workspace with all the files needed to develop the SDK.
-	//
-	WorkspaceDir *Directory // java-client-dev (../../:0:0)
-	//
 	// The path of the SDK in the workspace
 	//
 	SourcePath string // java-client-dev (../../:0:0)
@@ -245,10 +241,6 @@ func (r *Query) JavaClientDev(ws *Workspace, opts ...JavaClientDevOpts) *JavaCli
 	assertNotNil("ws", ws)
 	q := r.query.Select("javaClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
-		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
 			q = q.Arg("sourcePath", opts[i].SourcePath)
