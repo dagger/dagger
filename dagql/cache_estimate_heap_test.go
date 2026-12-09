@@ -68,12 +68,8 @@ func TestMetadataEstimateTracksTheHeapOfMixedCalls(t *testing.T) {
 	t.Logf("%d results, %d terms, %d class slots: estimated %d bytes (%d of them frames), the heap holds %d, ratio %.2f (%d bytes a result estimated, %d held)",
 		estimate.ResultCount, estimate.TermCount, estimate.ClassSlotCount, estimate.EstimatedBytes, estimate.FrameBytes,
 		heap, ratio, estimate.EstimatedBytes/int64(n), heap/n)
-	// The calls are leaner than the engine's results, which also hold the
-	// state of snapshots and of lazy evaluation that the cache graph's weights
-	// stand for: this graph holds about half of what the engine's does for a
-	// result, so the estimate sits above the heap here and below 1.4 where the
-	// engine's own heap is the measure.
-	require.InDelta(t, 1.2, ratio, 0.4, "estimated bytes against live heap")
+	// The band is the one the whole-cache test of core holds each population to.
+	require.InDelta(t, 1.1, ratio, 0.3, "estimated bytes against live heap")
 }
 
 // The bytes the frames count for themselves follow the heap they take: each
