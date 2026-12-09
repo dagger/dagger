@@ -38,8 +38,6 @@ type GoClientDevCompareCodegenOpts struct {
 	// Git repository of the release candidate
 	//
 	SourceRepo *GitRepository // go-client-dev (../../:0:0)
-
-	Script *File // go-client-dev (../../:0:0)
 }
 
 // Check that dagger-go-sdk-codegen generates the same core bindings as the
@@ -55,10 +53,6 @@ func (r *GoClientDev) CompareCodegen(ctx context.Context, sourceTag string, expe
 		// `sourceRepo` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourceRepo) {
 			q = q.Arg("sourceRepo", opts[i].SourceRepo)
-		}
-		// `script` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Script) {
-			q = q.Arg("script", opts[i].Script)
 		}
 	}
 	q = q.Arg("sourceTag", sourceTag)
@@ -244,8 +238,6 @@ type GoClientDevSchemaCaptureOpts struct {
 	// Git repository of the commit
 	//
 	SourceRepo *GitRepository // go-client-dev (../../:0:0)
-
-	Script *File // go-client-dev (../../:0:0)
 }
 
 // Introspect the dev engine, and record the engine image that answered: the
@@ -258,10 +250,6 @@ func (r *GoClientDev) SchemaCapture(commit string, opts ...GoClientDevSchemaCapt
 		// `sourceRepo` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourceRepo) {
 			q = q.Arg("sourceRepo", opts[i].SourceRepo)
-		}
-		// `script` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Script) {
-			q = q.Arg("script", opts[i].Script)
 		}
 	}
 	q = q.Arg("commit", commit)
@@ -320,10 +308,6 @@ func (r *GoClientDev) AsNode() Node {
 // GoClientDevOpts contains options for Query.GoClientDev
 type GoClientDevOpts struct {
 	//
-	// Workspace with all the files needed to develop the SDK
-	//
-	WorkspaceDir *Directory // go-client-dev (../../:0:0)
-	//
 	// Path of the Go SDK source within the workspace
 	//
 	SourcePath string // go-client-dev (../../:0:0)
@@ -333,10 +317,6 @@ func (r *Query) GoClientDev(ws *Workspace, opts ...GoClientDevOpts) *GoClientDev
 	assertNotNil("ws", ws)
 	q := r.query.Select("goClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `workspaceDir` optional argument
-		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
-			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
-		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
 			q = q.Arg("sourcePath", opts[i].SourcePath)

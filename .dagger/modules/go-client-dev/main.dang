@@ -87,28 +87,55 @@ type GoClientDev {
   """
   Workspace with all the files needed to develop the SDK
   """
-  pub workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!sdk/go",
-    "!go.mod",
-    "!go.sum",
-    "!cmd/codegen",
-    "!engine/slog",
-    "!engine/distconsts",
-    "!engine/naming",
-    "!internal/fsutil",
-    "!util/patternmatcher",
-  ])
+  pub workspaceDir: Directory!
 
   """
   Path of the Go SDK source within the workspace
   """
-  pub sourcePath: String! = "sdk/go"
+  pub sourcePath: String!
 
   """
   Workspace
   """
   let ws: Workspace!
+
+  new(
+    """
+    Path of the Go SDK source within the workspace
+    """
+    sourcePath: String! = "sdk/go",
+    ws: Workspace!,
+  ) {
+    self.sourcePath = sourcePath
+    self.ws = ws
+    self.workspaceDir = ws.directory("/", exclude: [
+      "*",
+      "!sdk/go",
+      "!go.mod",
+      "!go.sum",
+      "!cmd/codegen",
+      "!engine/slog",
+      "!engine/distconsts",
+      "!engine/naming",
+      "!internal/fsutil",
+      "!util/patternmatcher",
+    ])
+    self
+  }
+
+  """
+  The repository of the workspace, with HEAD at the workspace's commit
+  """
+  let workspaceRepo: GitRepository! {
+    ws.git.head.asRepository
+  }
+
+  """
+  The git-filter-repo callback that a release applies
+  """
+  let releaseCallback: File! {
+    ws.file("/.dagger/modules/go-client-dev/git-filter-callback.py")
+  }
 
   """
   Build a container to run the go toolchain
@@ -177,15 +204,13 @@ type GoClientDev {
     """
     Git repository of the commit
     """
-    sourceRepo: GitRepository! @defaultPath(path: "/"),
-    # Rooted at the context directory: dagger.toml loads go-client with
-    # legacy-default-path, which resolves a relative default from the
-    # workspace root, not from this module.
-    script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/capture-schema.sh"),
+    sourceRepo: GitRepository,
   ): Directory! {
+    let repo = sourceRepo ?? workspaceRepo
+    let script = ws.file("/.dagger/modules/go-client-dev/capture-schema.sh")
     let dev = engineDev(ws: self.ws)
     let manifest = sourceManifest(dev.source)
-    let source = sourceDiff(manifest, sourceRepo.commit(commit).tree)
+    let source = sourceDiff(manifest, repo.commit(commit).tree)
     if (source.exitCode != 0) {
       raise "the dev engine builds from a source that differs from " + commit + ":\n" + source.stdout + source.stderr
     }
@@ -279,7 +304,7 @@ type GoClientDev {
     """
     Git repository to fake-release
     """
-    sourceRepo: GitRepository! @defaultPath(path: "/"),
+    sourceRepo: GitRepository,
     """
     Git tag to fake-release
     """
@@ -288,16 +313,16 @@ type GoClientDev {
     Git remote to fake-release to
     """
     destRemote: String! = "https://github.com/dagger/dagger-go-sdk.git",
-    callback: File! @defaultPath(path: "./git-filter-callback.py"),
+    callback: File,
   ): Void {
     let version = sourceTag.trimPrefix(sourcePath)
     gitReleaser.dryRun(
-      sourceRepo: sourceRepo,
+      sourceRepo: sourceRepo ?? workspaceRepo,
       sourceTag: sourceTag,
       destRemote: destRemote,
       destTag: version,
       sourcePath: sourcePath,
-      callback: callback,
+      callback: callback ?? releaseCallback,
     )
   }
 
@@ -310,7 +335,7 @@ type GoClientDev {
     """
     Git repository of the release candidate
     """
-    sourceRepo: GitRepository! @defaultPath(path: "/"),
+    sourceRepo: GitRepository,
     """
     Git ref of the release candidate
     """
@@ -323,16 +348,16 @@ type GoClientDev {
     schemaCapture of an engine built from the release candidate
     """
     schemaCapture: Directory!,
-    # Rooted at the context directory, as in schemaCapture.
-    script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/compare-codegen.sh"),
   ): String! {
-    let commit = sourceRepo.ref(sourceTag).commit
+    let repo = sourceRepo ?? workspaceRepo
+    let script = ws.file("/.dagger/modules/go-client-dev/compare-codegen.sh")
+    let commit = repo.ref(sourceTag).commit
     if (commit != expectedCommit) {
       raise sourceTag + " resolves to " + commit + ", not " + expectedCommit
     }
-    let candidate = sourceRepo.commit(commit).tree
+    let candidate = repo.commit(commit).tree
     let engineCommit = schemaCapture.file("engine-commit").contents.trimSpace
-    let engineTree = sourceRepo.commit(engineCommit).tree
+    let engineTree = repo.commit(engineCommit).tree
     let provenance = sourceDiff(schemaCapture.file("engine-source.sha256sum"), engineTree)
     if (provenance.exitCode != 0) {
       raise "the schema capture's engine source differs from " + engineCommit + ":\n" + provenance.stdout + provenance.stderr
@@ -391,7 +416,7 @@ type GoClientDev {
     """
     Source git repository to release
     """
-    sourceRepo: GitRepository! @defaultPath(path: "/"),
+    sourceRepo: GitRepository,
     """
     Source git tag to release
     """
@@ -401,16 +426,16 @@ type GoClientDev {
     """
     destRemote: String! = "https://github.com/dagger/dagger-go-sdk.git",
     githubToken: Secret,
-    callback: File! @defaultPath(path: "./git-filter-callback.py"),
+    callback: File,
   ): Void {
     let version = sourceTag.trimPrefix(sourcePath)
     gitReleaser.release(
-      sourceRepo: sourceRepo,
+      sourceRepo: sourceRepo ?? workspaceRepo,
       sourceTag: sourceTag,
       destRemote: destRemote,
       destTag: version,
       sourcePath: sourcePath,
-      callback: callback,
+      callback: callback ?? releaseCallback,
       githubToken: githubToken,
     )
   }
