@@ -42,7 +42,7 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // missing or empty, and marks the file in use until Close.
 func Open(path string, mode os.FileMode, options *Options) (*DB, error) {
 	db := &DB{path: path, mode: mode}
-	root := &bucketData{}
+	root := &bucketData{bytes: bucketDataBytes}
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil && len(data) > 0:
@@ -68,6 +68,7 @@ func Open(path string, mode os.FileMode, options *Options) (*DB, error) {
 		return nil, err
 	}
 	db.root.Store(root)
+	db.register()
 	return db, nil
 }
 
@@ -80,6 +81,7 @@ func (db *DB) Close() error {
 	if db.closed.Swap(true) {
 		return nil
 	}
+	db.unregister()
 	if db.path == "" {
 		return nil
 	}
@@ -218,7 +220,7 @@ func (d *decoder) bytes() []byte {
 // gen 0, owned by no transaction. Keys and values are copied out of the file's
 // buffer so it can be freed.
 func (d *decoder) bucket() *bucketData {
-	b := &bucketData{seq: d.uvarint()}
+	b := &bucketData{seq: d.uvarint(), bytes: bucketDataBytes}
 	n := d.uvarint()
 	var prev []byte
 	for i := uint64(0); i < n && d.err == nil; i++ {
@@ -234,6 +236,7 @@ func (d *decoder) bucket() *bucketData {
 			copy(kv, k)
 			copy(kv[len(k):], v)
 			b.root = upsert(b.root, k, kv, uint32(len(k)), nil, prio(k), 0)
+			b.bytes += nodeBytes + heapBytes(len(kv))
 			prev = kv[:len(k)]
 		case 1:
 			kc := append([]byte(nil), k...)
@@ -242,6 +245,7 @@ func (d *decoder) bucket() *bucketData {
 			child := d.bucket()
 			child.id = id
 			b.root = upsert(b.root, kc, kc, uint32(len(kc)), child, prio(kc), 0)
+			b.bytes += nodeBytes + heapBytes(len(kc)) + child.bytes
 			prev = kc
 		default:
 			d.err = errors.ErrInvalid
