@@ -338,6 +338,7 @@ func (c *Cache) traceMetadataPruneFinished(ctx context.Context, report CacheMeta
 		"before_estimated_bytes", report.Before.EstimatedBytes,
 		"after_prune_estimated_bytes", report.AfterPrune.EstimatedBytes,
 		"candidate_count", report.CandidateCount,
+		"removable_bytes", report.RemovableBytes,
 		"planned_root_count", report.PlannedRootCount,
 		"simulated_collected_result_count", report.SimulatedCollectedResultCount,
 		"simulated_structural_bytes", report.SimulatedStructuralBytes,

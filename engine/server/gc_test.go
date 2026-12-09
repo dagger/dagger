@@ -1123,3 +1123,263 @@ func mustParseDiskSpace(t *testing.T, value string, dstat disk.DiskStat) int64 {
 	require.NoError(t, parsed.UnmarshalText([]byte(value)))
 	return parsed.AsBytes(dstat)
 }
+
+// countMemoryReturns makes srv count its returns of freed memory to the
+// operating system instead of making them.
+func countMemoryReturns(srv *Server) *atomic.Int32 {
+	var returns atomic.Int32
+	srv.memoryReturner.free = func() { returns.Add(1) }
+	return &returns
+}
+
+// newMetadataPressureServer is a server over a cache with coldRoots released
+// persisted roots and, if hold, one root a running session holds. The server's
+// maximum is a byte under the cache's estimate, so a pass is triggered, and
+// its target is 1.
+func newMetadataPressureServer(t *testing.T, coldRoots int, hold bool) (*Server, *dagql.Cache) {
+	t.Helper()
+	cache := newGCTestCache(t)
+	if hold {
+		heldCtx := addGCTestPersistable(t, cache, "pressure-held", "pressureHeld", dagql.NewInt(0))
+		t.Cleanup(func() { require.NoError(t, cache.ReleaseSession(heldCtx, "pressure-held")) })
+	}
+	for i := range coldRoots {
+		session := fmt.Sprintf("pressure-cold-%d", i)
+		ctx := addGCTestPersistable(t, cache, session, fmt.Sprintf("pressureCold%d", i), dagql.NewInt(i+1))
+		require.NoError(t, cache.ReleaseSession(ctx, session))
+	}
+	return &Server{
+		rootDir:                        t.TempDir(),
+		engineCache:                    cache,
+		localCacheGCEnabled:            true,
+		dagqlCacheMaxEstimatedBytes:    cache.MetadataEstimate().EstimatedBytes - 1,
+		dagqlCacheTargetEstimatedBytes: 1,
+	}, cache
+}
+
+// What a running session holds is in the estimate but can't be removed. When
+// the roots a pass could remove are under the maximum, the pass removes none
+// of them, returns no memory, and blocks the monitor until a session ends.
+func TestAutomaticMetadataPruneLeavesColdRootsThatFitUnderTheMaximum(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 4, true)
+	returns := countMemoryReturns(srv)
+
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCMonitor))
+	require.Equal(t, 5, cache.EntryStats().RetainedCalls, "the cold roots fit under the maximum, and must stay")
+	require.True(t, srv.metadataPruneMonitorBlocked.Load())
+	require.Zero(t, returns.Load())
+
+	// The post-session pass runs the same rule, and finds the same.
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+	require.Equal(t, 5, cache.EntryStats().RetainedCalls)
+	require.Zero(t, returns.Load())
+}
+
+// The same server with its maximum under what the cold roots alone weigh
+// prunes them, down to the target, and leaves the root a session holds.
+func TestAutomaticMetadataPruneRemovesColdRootsOverTheMaximumAndReturnsMemory(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 4, true)
+	returns := countMemoryReturns(srv)
+	// Under what the cold roots weigh, and over the target of 1.
+	srv.dagqlCacheMaxEstimatedBytes = 2
+
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCMonitor))
+	require.Equal(t, 1, cache.EntryStats().RetainedCalls, "only the root a session holds remains")
+	require.False(t, srv.metadataPruneMonitorBlocked.Load())
+	require.Equal(t, int32(1), returns.Load())
+}
+
+func TestAutomaticMetadataPruneReturnsMemoryOnlyAfterRemovingRoots(t *testing.T) {
+	t.Parallel()
+
+	t.Run("under the maximum", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		srv.dagqlCacheMaxEstimatedBytes = cache.MetadataEstimate().EstimatedBytes
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+		require.Equal(t, 2, cache.EntryStats().RetainedCalls)
+		require.Zero(t, returns.Load())
+	})
+
+	t.Run("over the maximum", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+		require.Zero(t, cache.EntryStats().RetainedCalls)
+		require.Equal(t, int32(1), returns.Load())
+	})
+
+	// The engine is about to exit.
+	t.Run("at graceful shutdown", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCGracefulShutdown))
+		require.Zero(t, cache.EntryStats().RetainedCalls)
+		require.Zero(t, returns.Load())
+	})
+}
+
+// An explicit prune's caller doesn't wait for the return of memory, which
+// still happens. The prune runs on its own goroutine, so that a regression
+// that makes it wait fails the test at the timeout instead of hanging it: the
+// hook is released only by the test's own goroutine.
+func TestExplicitMetadataPruneDoesNotWaitForTheMemoryReturn(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 2, false)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	srv.memoryReturner.free = func() {
+		close(started)
+		<-release
+		close(done)
+	}
+
+	maximum, target := int64(2), int64(1)
+	pruned := make(chan error, 1)
+	go func() {
+		_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+			MaxEstimatedBytes:    &maximum,
+			TargetEstimatedBytes: &target,
+		})
+		pruned <- err
+	}()
+	select {
+	case err := <-pruned:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the prune waited for the memory return")
+	}
+	require.Zero(t, cache.EntryStats().RetainedCalls)
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never started")
+	}
+	select {
+	case <-done:
+		t.Fatal("the memory return finished before it was released")
+	default:
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never finished")
+	}
+}
+
+// The memory return starts once the call is over, which includes the cleanup
+// of the snapshots the prune released, and also when the call ends in an error
+// after it removed roots: here the cleanup is what fails.
+func TestExplicitMetadataPruneReturnsMemoryAfterAPartialFailure(t *testing.T) {
+	t.Parallel()
+
+	var cleanups atomic.Int32
+	cache, err := dagql.NewCache(t.Context(), "", nil, func(context.Context) error {
+		cleanups.Add(1)
+		return errors.New("snapshot cleanup failed")
+	})
+	require.NoError(t, err)
+	for i := range 2 {
+		session := fmt.Sprintf("partial-%d", i)
+		ctx := addGCTestPersistable(t, cache, session, fmt.Sprintf("partial%d", i), dagql.NewInt(i))
+		require.NoError(t, cache.ReleaseSession(ctx, session))
+	}
+	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+	returned := make(chan struct{})
+	srv.memoryReturner.free = func() { close(returned) }
+
+	maximum, target := int64(2), int64(1)
+	_, err = srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+		MaxEstimatedBytes:    &maximum,
+		TargetEstimatedBytes: &target,
+	})
+	require.ErrorContains(t, err, "snapshot cleanup failed")
+	require.Greater(t, cleanups.Load(), int32(0), "the prune removed roots and ran the cleanup that failed")
+	require.Zero(t, cache.EntryStats().RetainedCalls)
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never ran after the failed call")
+	}
+}
+
+func TestExplicitMetadataPruneThatRemovesNothingReturnsNoMemory(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newMetadataPressureServer(t, 2, false)
+	returns := countMemoryReturns(srv)
+
+	maximum, target := int64(1<<40), int64(1<<30)
+	_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+		MaxEstimatedBytes:    &maximum,
+		TargetEstimatedBytes: &target,
+	})
+	require.NoError(t, err)
+	require.Zero(t, returns.Load())
+}
+
+func TestMemoryReturnerCoalescesRequestsMadeWhileItRuns(t *testing.T) {
+	t.Parallel()
+
+	var (
+		runs    atomic.Int32
+		started = make(chan struct{}, 8)
+		release = make(chan struct{}, 8)
+		idle    = make(chan struct{})
+	)
+	returner := &memoryReturner{free: func() {
+		runs.Add(1)
+		started <- struct{}{}
+		<-release
+	}}
+
+	returner.returnLater()
+	<-started // the first run is in progress
+	for range 5 {
+		returner.returnLater()
+	}
+	require.Equal(t, int32(1), runs.Load(), "requests made while a run is in progress don't start another")
+
+	release <- struct{}{} // the first run ends, and the five requests are answered by one more
+	<-started
+	require.Equal(t, int32(2), runs.Load())
+	release <- struct{}{}
+
+	go func() {
+		// Wait for the runner to become idle: a fresh request then starts a
+		// third run, which means the second left it not running.
+		for {
+			returner.mu.Lock()
+			running := returner.running
+			returner.mu.Unlock()
+			if !running {
+				close(idle)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	select {
+	case <-idle:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory returner never went idle")
+	}
+	require.Equal(t, int32(2), runs.Load(), "five requests are one run")
+
+	returner.returnLater()
+	<-started
+	require.Equal(t, int32(3), runs.Load())
+	release <- struct{}{}
+}
