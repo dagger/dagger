@@ -46,11 +46,24 @@ type moduleObjects func(holder *core.ModuleObject, id *call.ID, ownOnly bool) (r
 //
 // An object stored inline in a field the module declares as an object has the
 // type of the declaration, as the object that a handle names has, so that the
-// two are the same where their fields are. The module of an object is not
-// carried: the content digest takes it, and the calls scope the holder's module,
-// which includes the modules the holder depends on, so that a change to the
-// code of the module of an object kept in a field is a reason of the holder's
-// module already.
+// two are the same where their fields are.
+//
+// The content digest takes a module object by its module as well, and the walk
+// does not carry the module of an object it reads by its fields. It is not
+// needed where an object of another module can be kept in a field:
+//   - A field the module declares cannot be of a type of a dependency (the
+//     engine refuses such a module), so another module's object is kept in a
+//     field declared as an interface of the holder's module, or in a private
+//     field, which is read by its call.
+//   - Behind an interface, the module of the object is one the holder depends
+//     on, and the holder's module, which includes its dependencies and which
+//     the walk compares first, names the dependency's change. Carrying the
+//     object's module as well only adds a second, vaguer reason (see
+//     TestObjectsOfOtherModulesKeptInFields).
+//
+// One case is not covered: an object of a module that is not one of the
+// holder's dependencies, such as one handed to the holder as an argument. Its
+// change would be a reason only if the holder's own fields or calls differ.
 func storedOf(obj *core.ModuleObject, objects moduleObjects) *recipediff.Stored {
 	if obj == nil || obj.TypeDef == nil {
 		return nil

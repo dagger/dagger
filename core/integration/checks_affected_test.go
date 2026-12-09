@@ -1145,6 +1145,65 @@ func (ChecksAffectedSuite) TestOwnObjectsKeptByFields(ctx context.Context, t *te
 	require.NotContains(t, north, ";", "the only reason is the page that is edited")
 }
 
+// toolsWorkspace is affectedWorkspace with a module that keeps an object of a
+// module it depends on in a declared field. A module cannot declare a field of a
+// dependency's type, so the field is of an interface the module declares, which
+// the dependency's object implements. The dependency's functions can change
+// where the fields of its object do not.
+func toolsWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.site]
+source = "./site-module"
+`).
+		WithNewFile("tools-module/dagger-module.toml", "name = \"tools\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("tools-module/main.dang", `type Tools {
+  pub name: String! = "tools"
+  pub version: String! { "one" }
+}`).
+		WithNewFile("site-module/dagger-module.toml", "name = \"site\"\nengineVersion = \"v1.0.0\"\n[runtime]\nsource = \"dang\"\n[[dependencies]]\nname = \"tools\"\nsource = \"../tools-module\"\n").
+		WithNewFile("site-module/main.dang", `interface Named {
+  name: String!
+}
+type Site {
+  pub kit: Named!
+  pub inputs: Directory!
+  new(ws: Workspace!) {
+    self.kit = tools()
+    self.inputs = ws.directory("pages", include: ["*.md"])
+    self
+  }
+  """Reads the page."""
+  pub verifySite: Void @check { inputs.file("p.md").contents; null }
+}`).
+		WithNewFile("pages/p.md", "page").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "tools"})
+}
+
+// The content digest of a module object a field keeps is made of the module of
+// the object, besides its type and its fields. When the code of a dependency
+// changes and the fields of its object do not, the holder's module, which
+// includes the dependency, says so, and the walk adds no second reason for the
+// module of the object. Another change that the check reads is a reason beside
+// it.
+func (ChecksAffectedSuite) TestObjectsOfOtherModulesKeptInFields(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	changed := toolsWorkspace(t, c).
+		WithNewFile("tools-module/main.dang", `type Tools {
+  pub name: String! = "tools"
+  pub version: String! { "two" }
+}`).
+		WithNewFile("pages/p.md", "edited")
+
+	out, _ := affectedList(ctx, t, changed, "--uncommitted")
+
+	row := rowOf(t, out, "Reads the page.")
+	require.Contains(t, row, "depends on `pages/p.md`")
+	require.Contains(t, row, "module `site` changed in `tools-module/main.dang`")
+	require.NotContains(t, row, "ModuleSource", "the module of the object is no reason of its own")
+}
+
 // The three flags each ask for a different change: asking for more than one is
 // a mistake.
 func (ChecksAffectedSuite) TestFlagsExcludeEachOther(ctx context.Context, t *testctx.T) {
