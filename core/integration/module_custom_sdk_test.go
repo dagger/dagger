@@ -107,6 +107,7 @@ func (ModuleSuite) TestCustomSDK(ctx context.Context, t *testctx.T) {
 	})
 
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("git", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)

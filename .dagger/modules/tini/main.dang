@@ -1,0 +1,81 @@
+"""
+The tini of the engine image: the binary of a release, downloaded from
+github.com. Nothing is built.
+"""
+type Tini {
+  """
+  tini release to download.
+  """
+  version: String! = "v0.19.0"
+
+  """
+  Checksum of the release's file tini-amd64. It must start with "sha256:".
+  """
+  checksumAmd64: String! = "sha256:93dcc18adc78c65a028a84799ecf8ad40c936fdfc5f2a57b1acda5a8117fa82c"
+
+  """
+  Checksum of the release's file tini-arm64. It must start with "sha256:".
+  """
+  checksumArm64: String! = "sha256:07952557df20bfd2a95f9bef198b445e006171969499a1d361bd9e6f8e5e0e81"
+
+  """
+  The tini binary, executable: the release's file tini-<arch>, checked
+  against its checksum.
+
+  The file is dynamically linked: it needs glibc where it runs.
+  """
+  binary(
+    """
+    Platform the binary runs on. Default: the engine's platform. The OS
+    must be linux, and the architecture amd64 or arm64.
+    """
+    platform: Platform = null,
+  ): File! {
+    let binaryPlatform = platform ?? defaultPlatform
+    if (osOf(binaryPlatform) != "linux") {
+      raise "tini is released for linux only, not for " + osOf(binaryPlatform)
+    }
+    let arch = archOf(binaryPlatform)
+    if (arch != "amd64" and arch != "arm64") {
+      raise "no checksum for tini-" + arch + ": this module has one for amd64 and one for arm64"
+    }
+    let checksum = if (arch == "amd64") { checksumAmd64 } else { checksumArm64 }
+    if (!checksum.hasPrefix("sha256:")) {
+      raise "the checksum for " + arch + " must start with sha256: but is \"" + checksum + "\""
+    }
+    # The download is an exec, not http(): http() asks the server again in
+    # every session, and GitHub limits how often a client may ask. An exec's
+    # result stays cached, so an engine that has it does not contact GitHub.
+    container
+      .from("alpine:3.22.1")
+      .withExec([
+        "sh", "-ec", '''sh
+          wget -q -O /tini "$1"
+          echo "${2#sha256:}  /tini" | sha256sum -c -
+          chmod 755 /tini
+          ''',
+        "sh",
+        "https://github.com/krallin/tini/releases/download/" + version + "/tini-" + arch,
+        checksum,
+      ])
+      .file("/tini")
+  }
+
+  """
+  The OS of a platform, for example "linux" for "linux/arm64/v8".
+  """
+  let osOf(platform: String!): String! {
+    platform.split("/")[0]!
+  }
+
+  """
+  The architecture of a platform, for example "arm64" for "linux/arm64/v8".
+  """
+  let archOf(platform: String!): String! {
+    let parts = platform.split("/")
+    if (parts.length < 2) {
+      raise "no architecture in platform " + platform
+    }
+    parts[1]!
+  }
+}

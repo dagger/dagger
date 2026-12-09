@@ -1,0 +1,6 @@
+kind: Security
+body: Update Moby archive to v0.3.0 to address CVE-2026-17106.
+time: 2026-12-07T18:20:54.448Z
+custom:
+    Author: matipan
+    PR: "15389"

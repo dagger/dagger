@@ -191,9 +191,9 @@ type DocsDevReferencesOpts struct {
 	//
 	Version string // docs-dev (../../main.go:238:2)
 	//
-	// Workspace forwarded to engine-dev for VCS stamping (References is the
-	// only docs-dev method that builds). Auto-injected on a direct call;
-	// dependencies don't inherit it.
+	// Workspace that engine-schema reads the engine source from (References
+	// is the only docs-dev method that reads it). Auto-injected on a direct
+	// call; dependencies don't inherit it.
 	//
 	Ws *Workspace // docs-dev (../../main.go:244:2)
 }

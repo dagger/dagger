@@ -46,6 +46,7 @@
     "@dagger.io/dagger": "^0.3.2"
   },
   "overrides": {
-    "body-parser": "1.20.9"
+    "body-parser": "1.20.9",
+    "websocket-driver": "0.8.3"
   }
 }

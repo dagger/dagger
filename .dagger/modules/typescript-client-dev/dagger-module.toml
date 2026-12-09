@@ -13,5 +13,9 @@ engineVersion = "v0.21.9"
   source = "../engine-dev"
 
 [[dependencies]]
+  name = "engine-schema"
+  source = "../engine-schema"
+
+[[dependencies]]
   name = "ts-sdk-codegen"
   source = "github.com/dagger/typescript-sdk/helpers/codegen@v1.3.0"

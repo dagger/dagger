@@ -793,9 +793,9 @@ type MemoryCake {
     let sha = resolveRef(ref)
     let src = repo.commit(sha).tree
     # The ref's engine, built with engine-dev from this checkout; the same
-    # service engine-lab's start runs (fresh state, incremented subnet for
-    # nesting), plus the debug server.
-    let dev = engineDev(ws: src.asWorkspace).incrementSubnet
+    # service engine-lab's start runs (fresh state, engine-dev's network
+    # range), plus the debug server.
+    let dev = engineDev(ws: src.asWorkspace)
     let svc = dev.container
       .withExposedPort(1234)
       .withMountedCache("/var/lib/dagger", cacheVolume("memory-cake-state-" + Random.string))

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "files": {
+    "cni-plugins.gen.go": "a043c35a52edcef8318a722cac661d924052c621932eefafeca4a96f597cc4cc",
+    "dagger.gen.go": "07e5faca38e897168804c54adbcfaa0f80e98c3ed7bf631d436b57de54a5de29"
+  }
+}

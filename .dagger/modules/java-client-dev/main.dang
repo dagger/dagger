@@ -102,7 +102,7 @@ type JavaClientDev {
     """
     version: String!,
   ): Directory! {
-    javaSdk.libraries.dist(version, daggerEngine(ws: self.ws).introspectionJson)
+    javaSdk.libraries.dist(version, engineSchema(ws: self.ws).introspectionJson)
   }
 
   """

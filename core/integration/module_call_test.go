@@ -652,6 +652,7 @@ ENV PLATFORM=${OS}/${ARCH}
 	})
 
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("module args", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -1201,6 +1202,7 @@ func (CallSuite) TestByName(ctx context.Context, t *testctx.T) {
 	})
 
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("git", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)
@@ -1233,6 +1235,7 @@ func (CallSuite) TestByName(ctx context.Context, t *testctx.T) {
 
 func (CallSuite) TestGitMod(ctx context.Context, t *testctx.T) {
 	testOnMultipleVCS(t, func(ctx context.Context, t *testctx.T, tc vcsTestCase) {
+		skipBitbucketWorkspaceDeactivated(t, tc.gitTestRepoRef)
 		t.Run("go", func(ctx context.Context, t *testctx.T) {
 			c := connect(ctx, t)
 			privateSetup, cleanup := privateRepoSetup(c, t, tc)

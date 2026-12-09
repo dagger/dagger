@@ -3739,8 +3739,27 @@ func (fe FrontendMetricExporter) Export(ctx context.Context, resourceMetrics *me
 	fe.dispatch(func() {
 		fe.db.MetricExporter().Export(ctx, metricsCopy)
 		fe.Update()
+		// The status line reads its token totals from the metrics at render
+		// time, but renders only when updated: a turn's last request reports
+		// its usage after the turn's final render.
+		if fe.statusLine != nil && hasLLMTokenMetrics(metricsCopy) {
+			fe.statusLine.Update()
+		}
 	})
 	return nil
+}
+
+// hasLLMTokenMetrics reports whether rm carries any of the metrics the status
+// line's token totals sum.
+func hasLLMTokenMetrics(rm *metricdata.ResourceMetrics) bool {
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if slices.Contains(dagui.LLMTokenMetricNames, m.Name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cloneResourceMetrics returns a shallow-enough copy of rm so that the

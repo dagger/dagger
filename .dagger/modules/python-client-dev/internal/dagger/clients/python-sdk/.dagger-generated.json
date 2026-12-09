@@ -1,7 +1,7 @@
 {
   "version": 1,
   "files": {
-    "dagger.gen.go": "ff398b56a33b17ac7585c5215f44f8fc7f3dafe9bfa336fa8ad98e5237e58355",
-    "python-sdk.gen.go": "08bdaf359bfb52cbe937cf9b77fb0b02e8bd0ebc5f77385029b4e58a7151b1b5"
+    "dagger.gen.go": "d28eff14b32f11731aabdca4fba4104d333ef108d508d203b5559a9e7ccd81a1",
+    "python-sdk.gen.go": "d36850191e071c3166cc4e1c108e83f226bf6f1d8556545097f3ae6a71fdf4cc"
   }
 }
