@@ -31,6 +31,9 @@ const (
 	// publishCheckEngineCLIPath is where an engine image keeps the dagger CLI
 	// of its own version.
 	publishCheckEngineCLIPath = "/usr/local/bin/dagger"
+
+	publishCheckPythonImage = "python:3.12-alpine@sha256:f78d4aeebc7903c6a445e7480e2d765dc0f67e6d235564e66f1f556172e60612"
+	publishCheckCraneImage  = "gcr.io/go-containerregistry/crane:debug@sha256:e78770b31258a3846f878036d9c1f63fbe4c871f9f56990bf77fd95c013e3c1b"
 )
 
 type publishCheckEnv struct {
@@ -443,7 +446,7 @@ git push origin HEAD:main
 	// read when each engine tag was pushed.
 	env.registryStorage = core.NewCacheVolume("release-registry-storage-" + randomID())
 	env.registrySvc = core.NewContainer().
-		From("registry:3").
+		From("registry:3@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469").
 		WithMountedCache("/var/lib/registry", env.registryStorage).
 		WithNewFile("/auth/htpasswd", publishCheckRegistryUser+":$2y$05$/iP8ud0Fs8o3NLlElyfVVOp6LesJl3oRLYoc3neArZKWX10OhynSC").
 		WithEnvVariable("REGISTRY_AUTH", "htpasswd").
@@ -453,18 +456,18 @@ git push origin HEAD:main
 		AsService()
 
 	env.motoSvc = core.NewContainer().
-		From("motoserver/moto:latest").
+		From("motoserver/moto:latest@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219").
 		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
 	env.verdaccio = core.NewContainer().
-		From("verdaccio/verdaccio:5").
+		From("verdaccio/verdaccio:5@sha256:9d622d256378c6e7ae09f384774ee2f0f8ac67a66c066db55921a0b7218abc4c").
 		WithNewFile("/verdaccio/conf/config.yaml", verdaccioConfig).
 		WithExposedPort(4873, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
 	keys := core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithExec([]string{"apk", "add", "--no-cache", "gnupg"}).
 		WithExec([]string{"sh", "-ec", `
 export GNUPGHOME="$(mktemp -d)"
@@ -483,7 +486,7 @@ gpg --armor --export > /public.asc
 	githubCert, githubKey := env.certs.newServerCerts("github.test")
 	env.mockRecords = core.NewCacheVolume("release-mock-records-" + randomID())
 	env.mockSvc = core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithMountedFile("/certs/github.test.crt", githubCert).
 		WithMountedFile("/certs/github.test.key", githubKey).
 		WithMountedCache("/records", env.mockRecords).
@@ -1447,7 +1450,7 @@ PY
 
 func (env *publishCheckEnv) assertComponentGitHubReleases(ctx context.Context) error {
 	_, err := core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithMountedCache("/records", env.mockRecords).
 		WithEnvVariable("RELEASE_TAG", env.releaseTag).
 		WithEnvVariable("RELEASE_COMMIT", env.commit).
@@ -1760,7 +1763,7 @@ func (env *publishCheckEnv) assertPackageRegistryRequests(
 		prerelease = "1"
 	}
 	_, err := core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithMountedCache("/records", env.mockRecords).
 		WithEnvVariable("RELEASE_VERSION", env.releaseVersion).
 		WithEnvVariable("IS_PRERELEASE", prerelease).
@@ -1922,7 +1925,7 @@ for name in files:
 // version main leads to, with the Central Portal token.
 func (env *publishCheckEnv) assertMavenSnapshots(ctx context.Context) error {
 	_, err := core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithMountedCache("/records", env.mockRecords).
 		WithEnvVariable("VERSION", env.releaseVersion).
 		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
@@ -1962,7 +1965,7 @@ need(files == want, f"the snapshot uploads are {files}, expected {want}")
 
 func (env *publishCheckEnv) mockEvents(ctx context.Context) (string, error) {
 	events, err := core.NewContainer().
-		From("alpine:latest").
+		From("alpine:latest@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc").
 		WithMountedCache("/records", env.mockRecords).
 		WithEnvVariable("MOCK_EVENTS_CACHE_BUSTER", randomID()).
 		WithExec([]string{"sh", "-ec", "cat /records/events.jsonl 2>/dev/null || true"}).
@@ -2004,7 +2007,7 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 		}
 	}
 	craneCtr := core.NewContainer(dagger.ContainerOpts{Platform: env.platform}).
-		From("gcr.io/go-containerregistry/crane:debug").
+		From(publishCheckCraneImage).
 		WithServiceBinding("registry", env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-manifest-password-"+randomID(), publishCheckRegistryPass)).
@@ -2078,7 +2081,7 @@ set -eu
 	`}).
 		Directory("/tmp/engine-binaries")
 	_, err = core.NewContainer().
-		From("python:3.12-alpine").
+		From(publishCheckPythonImage).
 		WithDirectory("/engine-binaries", engineBinaries).
 		WithExec([]string{"python", "-c", `
 import os
@@ -2117,7 +2120,7 @@ check_elf("gpu-linux-amd64", 62)
 
 func (env *publishCheckEnv) assertEngineVersion(ctx context.Context) error {
 	version, err := core.NewContainer(dagger.ContainerOpts{Platform: env.platform}).
-		From("gcr.io/go-containerregistry/crane:debug").
+		From(publishCheckCraneImage).
 		WithServiceBinding("registry", env.registrySvc).
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-crane-password-"+randomID(), publishCheckRegistryPass)).
@@ -2165,7 +2168,7 @@ func (env *publishCheckEnv) assertNpmVersion(
 		distTag = strings.SplitN(distTag, ".", 2)[0]
 	}
 	_, err := core.NewContainer().
-		From("node:20-alpine").
+		From("node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293").
 		WithServiceBinding("verdaccio", env.verdaccio).
 		WithEnvVariable("RELEASE_VERSION", env.releaseVersion).
 		WithEnvVariable("NPM_DIST_TAG", distTag).
@@ -2373,7 +2376,7 @@ server {
 	})
 
 	return core.NewContainer().
-		From("nginx").
+		From("nginx:latest@sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3").
 		WithExec([]string{"sh", "-lc", `
 set -eux
 apt-get update
