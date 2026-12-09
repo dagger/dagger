@@ -287,9 +287,17 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 	}
 	out, err = base.With(daggerExec("list", "alpha-packages", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	group := strings.Fields(out)
-	require.Len(t, group, 1)
-	out, err = base.With(daggerExec("list", "-a", "-f=link", group[0])).Stdout(ctx)
+	matrix := strings.TrimSpace(out)
+	require.Equal(t, "dag://#File", matrix)
+	out, err = base.With(daggerExec("list", "-a", "-f=link", matrix)).Stdout(ctx)
+	require.NoError(t, err)
+	var allLinks []string
+	for _, item := range all.Items {
+		allLinks = append(allLinks, item.URI)
+	}
+	require.ElementsMatch(t, allLinks, strings.Fields(out))
+
+	out, err = base.With(daggerExec("list", "alpha-packages", "-a", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{module.Items[0].URI, module.Items[1].URI}, strings.Fields(out))
 
