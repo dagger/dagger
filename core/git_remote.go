@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	ctdmount "github.com/containerd/containerd/v2/core/mount"
@@ -25,7 +24,6 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/executor/oci"
 	"github.com/dagger/dagger/util/cleanups"
 	"github.com/dagger/dagger/util/gitutil"
-	"github.com/moby/sys/mount"
 	"golang.org/x/sys/unix"
 
 	"github.com/dagger/dagger/dagql"
@@ -1479,42 +1477,6 @@ func runWithStandardUmaskAndNetOverride(ctx context.Context, cmd *exec.Cmd, host
 	return <-errCh
 }
 
-// unshareAndRun needs to be called in a locked thread.
-func unshareAndRun(ctx context.Context, cmd *exec.Cmd, hosts, resolv string, cleanMntNS *os.File) error {
-	// avoid leaking mounts from the engine by using an isolated clean mount namespace (see container start code,
-	// currently in engine/engineutil/executor_spec.go, for more details)
-	if err := unix.Unshare(unix.CLONE_FS); err != nil {
-		return fmt.Errorf("unshare fs attrs: %w", err)
-	}
-	if err := unix.Setns(int(cleanMntNS.Fd()), unix.CLONE_NEWNS); err != nil {
-		return fmt.Errorf("setns clean mount namespace: %w", err)
-	}
-	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
-		return fmt.Errorf("unshare new mount namespace: %w", err)
-	}
-
-	syscall.Umask(0022)
-	if err := overrideNetworkConfig(hosts, resolv); err != nil {
-		return fmt.Errorf("failed to override network config: %w", err)
-	}
-	return runProcessGroup(ctx, cmd)
-}
-
-func overrideNetworkConfig(hostsOverride, resolvOverride string) error {
-	if hostsOverride != "" {
-		if err := mount.Mount(hostsOverride, "/etc/hosts", "", "bind"); err != nil {
-			return fmt.Errorf("mount hosts override %s: %w", hostsOverride, err)
-		}
-	}
-	if resolvOverride != "" {
-		if err := mount.Mount(resolvOverride, "/etc/resolv.conf", "", "bind"); err != nil {
-			return fmt.Errorf("mount resolv override %s: %w", resolvOverride, err)
-		}
-	}
-
-	return nil
-}
-
 // runProcessGroup runs cmd in its own process group so a cancelled context
 // tears down every helper it spawned, and asks the kernel to SIGTERM it if the
 // engine dies. Pdeathsig fires when the OS thread that forked the child exits,
@@ -1522,12 +1484,13 @@ func overrideNetworkConfig(hostsOverride, resolvOverride string) error {
 // locked one exits. Pin this goroutine to its thread for the child's lifetime:
 // a locked thread only goes away with its goroutine, after Wait has returned,
 // so the child never sees a spurious SIGTERM from an unrelated thread's exit.
+// The parent death signal is set on Linux only.
 func runProcessGroup(ctx context.Context, cmd *exec.Cmd) error {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &unix.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
-	cmd.SysProcAttr.Pdeathsig = unix.SIGTERM
+	setPdeathsig(cmd.SysProcAttr)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {

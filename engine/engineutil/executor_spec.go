@@ -649,44 +649,6 @@ func removeMountTempDir(path string) error {
 	return os.Remove(path)
 }
 
-// unmountFromRootfs undoes a mount the executor made into a container rootfs.
-// A recursive bind is first detached with MNT_DETACH, which takes its whole
-// subtree in one syscall, as moby's mount.RecursiveUnmount does.
-// UnmountRecursive is only the fallback: it parses the entire mount table,
-// which is large when many containers are running, and every read of the
-// table holds the kernel's mount lock.
-func unmountFromRootfs(ops rootfsUnmountOps, dstPath string, recursive bool) error {
-	if !recursive {
-		return ops.unmount(dstPath, 0)
-	}
-	if err := ops.unmountSyscall(dstPath, unix.MNT_DETACH); err == nil {
-		return nil
-	}
-	return ops.unmountRecursive(dstPath, 0)
-}
-
-// unmountRootfs unmounts an exec's rootfs once the exec is done, detaching it
-// instead if it is still busy after containerd's EBUSY retries (#14744). The
-// exec's processes only ever see a clone of this mount, so whatever holds it
-// is outside the exec and won't be waited out; failing the exec over it would
-// also leak the mount for the engine's lifetime. A detached mount is gone from
-// the engine's namespace at once, and the kernel frees it when the holder lets
-// go.
-func unmountRootfs(ctx context.Context, ops rootfsUnmountOps, execID, rootfsPath string) error {
-	err := ops.unmount(rootfsPath, 0)
-	if !errors.Is(err, unix.EBUSY) {
-		return err
-	}
-	if detachErr := ops.unmountSyscall(rootfsPath, unix.MNT_DETACH); detachErr != nil {
-		return errors.Join(err, detachErr)
-	}
-	bklog.G(ctx).WithError(err).
-		WithField("id", execID).
-		WithField("rootfs", rootfsPath).
-		Warn("rootfs still busy after unmount retries, detached it")
-	return nil
-}
-
 //nolint:gocyclo
 func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 	var err error
@@ -870,9 +832,7 @@ func (c *Client) setupRootfs(ctx context.Context, state *execState) error {
 		})
 
 		if recursiveReadOnly {
-			if err := unix.MountSetattr(unix.AT_FDCWD, dstPath, unix.AT_RECURSIVE, &unix.MountAttr{
-				Attr_set: unix.MOUNT_ATTR_RDONLY,
-			}); err != nil {
+			if err := setMountRecursiveReadOnly(dstPath); err != nil {
 				return fmt.Errorf("make mount %s recursively read-only: %w", mnt.Target, err)
 			}
 		}
@@ -2062,7 +2022,7 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 			again to guarantee the namespace for the runc process is fully isolated. OpenTree+MoveMount are then used to
 			bind the mounts actually needed by the container into that isolated namespace so that runc can see them.
 		*/
-		rootfsFD, err := unix.OpenTree(unix.AT_FDCWD, state.rootfsPath, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE)
+		rootfsFD, err := openTreeClone(state.rootfsPath, true)
 		var isOldKernel bool
 		switch {
 		case errors.Is(err, unix.ENOSYS):
@@ -2096,7 +2056,7 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 				}
 			}
 			if nsPath != "" {
-				nsPathFD, err := unix.OpenTree(unix.AT_FDCWD, nsPath, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+				nsPathFD, err := openTreeClone(nsPath, false)
 				if err != nil {
 					return fmt.Errorf("open network namespace path %s: %w", nsPath, err)
 				}
@@ -2111,22 +2071,22 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 				runtime.LockOSThread()
 
 				// gotta CLONE_FS first to avoid EINVAL when setns'ing to another mount namespace
-				if err := unix.Unshare(unix.CLONE_FS); err != nil {
+				if err := unshareFSAttrs(); err != nil {
 					return fmt.Errorf("unshare fs attrs: %w", err)
 				}
 				// switch to the clean mount namespace free of leaks from other unrelated engine mounts
-				if err := unix.Setns(int(c.CleanMntNS.Fd()), unix.CLONE_NEWNS); err != nil {
+				if err := setnsMount(int(c.CleanMntNS.Fd())); err != nil {
 					return fmt.Errorf("setns clean mount namespace: %w", err)
 				}
 				// do a final unshare, forking from the clean mount namespace to get a final fully isolated mount namespace for runc
-				if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+				if err := unshareMountNS(); err != nil {
 					return fmt.Errorf("unshare new mount namespace: %w", err)
 				}
 
 				defer func() {
 					// best effort try to setns back to the host mount namespace so the go runtime can re-use this thread rather than
 					// burning it off
-					err := unix.Setns(int(c.HostMntNS.Fd()), unix.CLONE_NEWNS)
+					err := setnsMount(int(c.HostMntNS.Fd()))
 					if err != nil {
 						slog.Error("failed to setns host mount namespace after container run", "err", err)
 					} else {
@@ -2134,13 +2094,13 @@ func (c *Client) runContainer(ctx context.Context, state *execState) (rerr error
 					}
 				}()
 
-				if err := unix.MoveMount(int(rootfsFile.Fd()), "", unix.AT_FDCWD, state.rootfsPath, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+				if err := moveMountTo(int(rootfsFile.Fd()), state.rootfsPath); err != nil {
 					return fmt.Errorf("move mount rootfs %s: %w", state.rootfsPath, err)
 				}
 				rootfsFile.Close()
 
 				if nsPathFile != nil {
-					if err := unix.MoveMount(int(nsPathFile.Fd()), "", unix.AT_FDCWD, nsPath, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+					if err := moveMountTo(int(nsPathFile.Fd()), nsPath); err != nil {
 						return fmt.Errorf("move mount network namespace %s: %w", nsPath, err)
 					}
 					nsPathFile.Close()
