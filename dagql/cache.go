@@ -179,6 +179,9 @@ type CacheMetadataPruneReport struct {
 	SimulatedStructuralBytes      int64
 	RemovedPersistedRootCount     int
 	CandidatesExhausted           bool
+	// RemovableBytes is what removing every candidate would free, set by a
+	// prune that counts only what it can remove (WithRemovableOnly).
+	RemovableBytes int64
 	// DroppedEdges are the retention edges the pass dropped, in order.
 	DroppedEdges []CacheRetentionDrop
 	// DroppedValues counts the values a blob-backed cache's pass dropped:

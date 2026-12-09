@@ -64,6 +64,9 @@ type pruneSnapshot struct {
 type prunePlanEntry struct {
 	candidate    pruneCandidate
 	reclaimBytes int64
+	// collected counts the results the simulation collected once this entry
+	// was removed.
+	collected int
 }
 
 // prunePlanLabels returns the call label of each entry the plan removes,
@@ -152,6 +155,7 @@ type MetadataPruneOption func(*metadataPruneOptions)
 
 type metadataPruneOptions struct {
 	overshootAllowance int64
+	removableOnly      bool
 }
 
 // WithOvershootAllowance gives a metadata prune the allowance that
@@ -160,6 +164,18 @@ type metadataPruneOptions struct {
 // allowance, unless that leaves the estimate over its maximum.
 func WithOvershootAllowance(allowance int64) MetadataPruneOption {
 	return func(o *metadataPruneOptions) { o.overshootAllowance = allowance }
+}
+
+// WithRemovableOnly makes a metadata prune count only what it can remove. A
+// result a session holds, and what it keeps alive, can't be removed, yet the
+// estimate counts it: against the estimate, a prune would remove
+// everything else for bytes it can't free. With this option the prune
+// simulates removing every candidate, oldest first, and takes the bytes that
+// frees as the removable bytes. It removes nothing unless they are over the
+// maximum, and then plans the shortest run of candidates that brings them to
+// the target. The overshoot allowance doesn't apply to such a plan.
+func WithRemovableOnly() MetadataPruneOption {
+	return func(o *metadataPruneOptions) { o.removableOnly = true }
 }
 
 // PruneMetadataEstimate removes cold persisted roots when the coarse DAGQL
@@ -251,9 +267,29 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 
 	reclaimTarget := report.Before.EstimatedBytes - targetBytes
 	required := report.Before.EstimatedBytes - maximumBytes
-	plan, simulatedReclaimed, simulatedCollected, err := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
-	if err != nil {
-		return report, err
+	var (
+		plan               []prunePlanEntry
+		simulatedReclaimed int64
+		simulatedCollected int
+	)
+	if options.removableOnly {
+		var everything []prunePlanEntry
+		everything, report.RemovableBytes, _, err = buildPrunePlanCancelable(snapshot, candidates, math.MaxInt64, checker)
+		if err != nil {
+			return report, err
+		}
+		if report.RemovableBytes <= maximumBytes {
+			// What sessions hold keeps the estimate over its maximum, and
+			// no removal lowers that.
+			return report, nil
+		}
+		reclaimTarget = report.RemovableBytes - targetBytes
+		plan, simulatedReclaimed, simulatedCollected = prunePlanPrefix(everything, reclaimTarget)
+	} else {
+		plan, simulatedReclaimed, simulatedCollected, err = buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
+		if err != nil {
+			return report, err
+		}
 	}
 	report.PlannedRootCount = len(plan)
 	report.SimulatedStructuralBytes = simulatedReclaimed
@@ -314,6 +350,7 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"afterPruneTerms", report.AfterPrune.TermCount,
 		"afterPruneClassSlots", report.AfterPrune.ClassSlotCount,
 		"candidateCount", report.CandidateCount,
+		"removableBytes", report.RemovableBytes,
 		"plannedRootCount", report.PlannedRootCount,
 		"simulatedCollectedResultCount", report.SimulatedCollectedResultCount,
 		"simulatedStructuralBytes", report.SimulatedStructuralBytes,
@@ -1059,6 +1096,22 @@ func buildPrunePlan(snapshot pruneSnapshot, candidates []pruneCandidate, targetB
 	return plan, reclaimed, collected
 }
 
+// prunePlanPrefix returns the shortest run of a plan's first entries that
+// frees needBytes, with what it frees and the results it collects, or the
+// whole plan when that is not enough.
+func prunePlanPrefix(plan []prunePlanEntry, needBytes int64) ([]prunePlanEntry, int64, int) {
+	var reclaimed int64
+	var collected int
+	for i, entry := range plan {
+		if reclaimed >= needBytes {
+			return plan[:i], reclaimed, collected
+		}
+		reclaimed += entry.reclaimBytes
+		collected += entry.collected
+	}
+	return plan, reclaimed, collected
+}
+
 // buildPrunePlanWithAllowanceCancelable plans like buildPrunePlanCancelable,
 // oldest first until needBytes are freed, but passes over a candidate whose
 // removal would take what the plan has freed past needBytes plus allowance,
@@ -1102,7 +1155,7 @@ func buildPrunePlanWithAllowanceCancelable(
 			undo.rollback()
 			continue
 		}
-		plan = append(plan, prunePlanEntry{candidate: candidate, reclaimBytes: immediateReclaim})
+		plan = append(plan, prunePlanEntry{candidate: candidate, reclaimBytes: immediateReclaim, collected: immediateCollected})
 		reclaimed += immediateReclaim
 		collected += immediateCollected
 	}
@@ -1147,6 +1200,7 @@ func buildPrunePlanCancelable(
 		plan = append(plan, prunePlanEntry{
 			candidate:    candidate,
 			reclaimBytes: immediateReclaim,
+			collected:    immediateCollected,
 		})
 		reclaimed += immediateReclaim
 		collected += immediateCollected

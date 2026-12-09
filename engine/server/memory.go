@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -242,4 +244,56 @@ func goMemoryLimitFor(memory int64, env string, current int64) (limit int64, rea
 // percentOf returns pct percent of n, rounded down, without overflowing.
 func percentOf(n, pct int64) int64 {
 	return n/100*pct + n%100*pct/100
+}
+
+// memoryReturner hands the heap pages a prune freed back to the operating
+// system, since the Go runtime keeps them until its scavenger returns them.
+// The zero value is ready to use. free is debug.FreeOSMemory unless a test
+// sets it.
+type memoryReturner struct {
+	free func()
+
+	mu      sync.Mutex
+	running bool
+	again   bool
+}
+
+// returnNow returns the memory on the calling goroutine.
+func (r *memoryReturner) returnNow() {
+	free := r.free
+	if free == nil {
+		free = debug.FreeOSMemory
+	}
+	started := time.Now()
+	free()
+	slog.Info("returned freed memory to the operating system", "duration", time.Since(started))
+}
+
+// returnLater returns the memory on another goroutine, and never makes its
+// caller wait. A request that comes while a return runs is answered by one
+// more run after it, since the running one may have started before the prune
+// that asked. However many such requests come, that is one run.
+func (r *memoryReturner) returnLater() {
+	r.mu.Lock()
+	if r.running {
+		r.again = true
+		r.mu.Unlock()
+		return
+	}
+	r.running = true
+	r.mu.Unlock()
+
+	go func() {
+		for {
+			r.returnNow()
+			r.mu.Lock()
+			if !r.again {
+				r.running = false
+				r.mu.Unlock()
+				return
+			}
+			r.again = false
+			r.mu.Unlock()
+		}
+	}()
 }

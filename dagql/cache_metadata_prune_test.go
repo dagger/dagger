@@ -382,6 +382,132 @@ func TestCachePruneMetadataEstimateProtectsActiveAndUnpruneableResults(t *testin
 	assert.NilError(t, c.ReleaseSession(activeCtx, "metadata-prune-active"))
 }
 
+// removableOnlyFixture is a cache with one persisted root held by a running
+// session and coldRoots released ones, which a prune can remove. Every root is
+// the same size, so the bytes freed are the same per root.
+func removableOnlyFixture(t *testing.T, coldRoots int) (c *Cache, coldIDs []sharedResultID) {
+	t.Helper()
+	baseCtx := t.Context()
+	c, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	newRoot := func(session, name string) (context.Context, AnyResult) {
+		ctx := engine.ContextWithClientMetadata(baseCtx, &engine.ClientMetadata{ClientID: session, SessionID: session})
+		call := cacheTestIntCall(name)
+		res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: call, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return cacheTestIntResult(call, 1), nil
+		})
+		assert.NilError(t, err)
+		return ctx, res
+	}
+	activeCtx, _ := newRoot("removable-active", "removable-active")
+	t.Cleanup(func() { assert.NilError(t, c.ReleaseSession(activeCtx, "removable-active")) })
+	for i := range coldRoots {
+		session := fmt.Sprintf("removable-cold-%d", i)
+		ctx, res := newRoot(session, session)
+		assert.NilError(t, c.ReleaseSession(ctx, session))
+		coldIDs = append(coldIDs, res.cacheSharedResult().id)
+	}
+	return c, coldIDs
+}
+
+func retainedResultCount(c *Cache, ids []sharedResultID) int {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	var n int
+	for _, id := range ids {
+		if _, ok := c.resultsByID[id]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// A running session's results are in the estimate and can't be removed. A
+// prune that counts only what it can remove ignores them: with every cold root
+// under the maximum, it removes nothing, where one that counts the estimate
+// removes every cold root for bytes a session holds.
+func TestCachePruneMetadataEstimateRemovableOnlyLeavesColdRootsUnderTheMaximum(t *testing.T) {
+	t.Parallel()
+
+	const coldRoots = 8
+	c, coldIDs := removableOnlyFixture(t, coldRoots)
+	before := c.MetadataEstimate()
+	maximum := before.EstimatedBytes - 1
+
+	report, err := c.PruneMetadataEstimate(t.Context(), maximum, 1, WithRemovableOnly())
+	assert.NilError(t, err)
+	assert.Assert(t, report.Triggered)
+	assert.Equal(t, coldRoots, report.CandidateCount)
+	assert.Assert(t, report.RemovableBytes > 0)
+	assert.Assert(t, report.RemovableBytes <= maximum, "the cold roots (%d bytes) must be under the maximum (%d)", report.RemovableBytes, maximum)
+	assert.Equal(t, 0, report.PlannedRootCount)
+	assert.Equal(t, 0, report.RemovedPersistedRootCount)
+	assert.Equal(t, coldRoots, retainedResultCount(c, coldIDs))
+	assert.Equal(t, before, report.AfterPrune)
+
+	report, err = c.PruneMetadataEstimate(t.Context(), maximum, 1)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(0), report.RemovableBytes, "a prune that counts the estimate does not simulate the removable bytes")
+	assert.Equal(t, coldRoots, report.RemovedPersistedRootCount)
+	assert.Equal(t, 0, retainedResultCount(c, coldIDs))
+}
+
+// Over the maximum, a removable-only prune plans the shortest run of cold roots
+// that brings the removable bytes to the target, and leaves the rest, whatever
+// a running session holds on top of them.
+func TestCachePruneMetadataEstimateRemovableOnlyPrunesTheRemovableBytesToTheTarget(t *testing.T) {
+	t.Parallel()
+
+	const coldRoots = 8
+	c, coldIDs := removableOnlyFixture(t, coldRoots)
+
+	probe, err := c.PruneMetadataEstimate(t.Context(), c.MetadataEstimate().EstimatedBytes-1, 1, WithRemovableOnly())
+	assert.NilError(t, err)
+	removable := probe.RemovableBytes
+	assert.Assert(t, removable > 0)
+
+	report, err := c.PruneMetadataEstimate(t.Context(), removable-1, removable/2, WithRemovableOnly())
+	assert.NilError(t, err)
+	assert.Equal(t, removable, report.RemovableBytes)
+	assert.Equal(t, coldRoots/2, report.PlannedRootCount)
+	assert.Equal(t, coldRoots/2, report.RemovedPersistedRootCount)
+	assert.Equal(t, coldRoots/2, report.SimulatedCollectedResultCount)
+	assert.Assert(t, report.SimulatedStructuralBytes >= removable-removable/2)
+	assert.Equal(t, coldRoots/2, retainedResultCount(c, coldIDs))
+	assert.Assert(t, report.AfterPrune.ResultCount == 1+coldRoots/2, "the running session's root and the cold roots left: %d", report.AfterPrune.ResultCount)
+}
+
+func TestPrunePlanPrefix(t *testing.T) {
+	t.Parallel()
+
+	plan := []prunePlanEntry{
+		{reclaimBytes: 10, collected: 1},
+		{reclaimBytes: 30, collected: 2},
+		{reclaimBytes: 20, collected: 3},
+	}
+	for _, tc := range []struct {
+		name      string
+		need      int64
+		entries   int
+		reclaimed int64
+		collected int
+	}{
+		{"nothing needed", 0, 0, 0, 0},
+		{"the first entry is enough", 10, 1, 10, 1},
+		{"one byte past an entry takes the next", 11, 2, 40, 3},
+		{"exactly the sum of a run", 40, 2, 40, 3},
+		{"all of it", 60, 3, 60, 6},
+		{"more than the plan frees takes the plan", 61, 3, 60, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reclaimed, collected := prunePlanPrefix(plan, tc.need)
+			assert.Equal(t, tc.entries, len(got))
+			assert.Equal(t, tc.reclaimed, reclaimed)
+			assert.Equal(t, tc.collected, collected)
+		})
+	}
+}
+
 // Classes that ended since the last collection hold no entry, and a metadata
 // prune frees them before its estimate counts them: freeing them alone can
 // bring the estimate to the maximum, and then nothing is evicted.
