@@ -752,7 +752,40 @@ dagger sdk scope list --sdk=dang --is-module
 
 ## Engine version
 
-Each module declares its required engine version with `engineVersion` in `dagger-module.toml`. The Dang SDK writes this field during generation. A manual edit can be replaced by the next generation. The value must be a concrete version (for example <code>v{daggerVersion}</code>).
+A module with a `[runtime]` table declares its required engine version with `engineVersion` in `dagger-module.toml`. The Dang SDK writes this field during generation. A manual edit can be replaced by the next generation. The value must be a concrete version (for example <code>v{daggerVersion}</code>).
+
+## Native manifest
+
+Dang runs inside the engine, so a Dang module can name the `native` entrypoint kind in `dagger-module.toml` instead of a runtime:
+
+```toml title=".dagger/modules/my-ci/dagger-module.toml"
+name = "my-ci"
+
+[entrypoint]
+kind = "native"
+```
+
+The `native` kind requires Dagger v1.0.0-beta.33 or later. Older engines refuse it as an unsupported entrypoint kind.
+
+Dagger runs such a module as it runs a module with `runtime.source = "dang"`. The module's `dang.toml`, next to `dagger-module.toml`, declares its engine version and its dependencies:
+
+```toml title=".dagger/modules/my-ci/dang.toml" template
+[imports.Dagger]
+dagger = "v{{ version }}"
+
+[imports.Dagger.modules.hello]
+source = "github.com/shykes/daggerverse/hello@v0.3.0"
+
+[imports.Dagger.modules.local]
+source = "./path/to/module"
+```
+
+- `dang.toml` is required, and its Dagger import must declare a concrete version. Dagger refuses the module otherwise.
+- Each `modules` table is one dependency, named by its key. It takes the `source` and optional `pin` of a `[[dependencies]]` entry. Code calls a dependency by its name, as shown in [Module dependencies](#module-dependencies).
+- The `modules` tables belong under the import that declares the Dagger version.
+- The manifest takes no `[[dependencies]]` and no `entrypoint.source`.
+- Engine commands never write `dang.toml`. Change the Dagger version and the dependencies in the file itself.
+- `dagger module client add` needs a Dang SDK release that supports the `native` kind.
 
 ## Workspace inputs
 
