@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  `dagger check` no longer shows a check as running after the check has finished. A passed or failed check could read as `RUNNING`, count as not done and keep its timer going, when the end of some work under it, such as a service or a deferred step, never reached the CLI.
+time: 2026-12-10T21:30:00Z
+custom:
+  Author: sipsma
+  PR: "0"

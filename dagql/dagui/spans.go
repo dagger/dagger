@@ -2,6 +2,7 @@ package dagui
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strconv"
@@ -1495,11 +1496,67 @@ func (span *Span) EffectSpans(f func(*Span) bool) {
 	}
 }
 
+// IsRunningOrEffectsRunning reports whether the span's row is running: the
+// span itself, or the work that continues it. A check's row is not, once the
+// check's own span has ended (see CheckEnded).
 func (span *Span) IsRunningOrEffectsRunning() bool {
+	return !span.CheckEnded() && span.WorkRunning()
+}
+
+// WorkRunning reports whether the span, or any work attributed to it, is
+// running, whether or not that work can still change what the span reports.
+func (span *Span) WorkRunning() bool {
 	return span.IsRunning() ||
 		// leverage the work that goes into span.Activity, rather than having two
 		// sources of truth
 		span.Activity.IsRunning()
+}
+
+// CheckEnded reports whether the span is a check whose own span has ended. Its
+// verdict is then in. A deferred evaluation or a service beneath it may still
+// run, or only look like it does because its end never arrived, but neither
+// keeps the check running.
+func (span *Span) CheckEnded() bool {
+	return span.CheckName != "" && span.Received && !span.IsRunning()
+}
+
+// ActiveDuration is the time the span's row has been active as of now: its own
+// work and the work attributed to it.
+func (span *Span) ActiveDuration(now time.Time) time.Duration {
+	var dur time.Duration
+	for ival := range span.activeIntervals(now) {
+		dur += ival.End.Sub(ival.Start)
+	}
+	return dur
+}
+
+// activeIntervals is Activity.Intervals, up to the check's end for an ended
+// check (see untilCheckEnd).
+func (span *Span) activeIntervals(now time.Time) iter.Seq[Interval] {
+	if !span.CheckEnded() {
+		return span.Activity.Intervals(now)
+	}
+	return slices.Values(span.untilCheckEnd(slices.Collect(span.Activity.Intervals(span.EndTime))))
+}
+
+// untilCheckEnd drops from ivals, in place, the time after an ended check's
+// own end: no work then is part of the check, so its duration neither grows
+// while leftover work runs nor takes in where the trace's end cut that work
+// off.
+func (span *Span) untilCheckEnd(ivals []Interval) []Interval {
+	if !span.CheckEnded() {
+		return ivals
+	}
+	kept := ivals[:0]
+	for _, ival := range ivals {
+		if ival.End.After(span.EndTime) {
+			ival.End = span.EndTime
+		}
+		if ival.End.After(ival.Start) {
+			kept = append(kept, ival)
+		}
+	}
+	return kept
 }
 
 func (span *Span) IsPending() bool {
