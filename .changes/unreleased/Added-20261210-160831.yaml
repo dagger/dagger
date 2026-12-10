@@ -1,0 +1,6 @@
+kind: Added
+body: 'A Dang module can declare `[entrypoint] kind = "native"` in `dagger-module.toml` instead of a runtime, with its Dagger version and its dependencies in `dang.toml`.'
+time: 2026-12-10T16:08:31Z
+custom:
+  Author: eunomie
+  PR: ""
