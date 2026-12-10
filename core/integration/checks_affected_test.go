@@ -208,9 +208,8 @@ source = "./extra"
 	})
 
 	t.Run("a check by the name of another, added by the change", func(ctx context.Context, t *testctx.T) {
-		// The shortest address of verifyApp is its name while no other check has
-		// it, and a longer one after the change adds a check by that name. It is
-		// the same check, and its address is no part of what says so.
+		// A second module can use the same check field name. Only its new
+		// check is affected.
 		toml, source := affectedModule("Other", "verifyApp", "src", "b.txt")
 		out, info := affectedList(ctx, t, base.
 			WithNewFile("dagger.toml", `[modules.app]
@@ -232,8 +231,8 @@ source = "./other"
 	})
 
 	t.Run("a check that moves to another module under the same short name", func(ctx context.Context, t *testctx.T) {
-		// verifyApp is in app before the change and in docs after it. Its short
-		// address is the same on both sides, and it is not the same check.
+		// A check added in docs is distinct from the removed app check with
+		// the same field name.
 		appToml, appSource := affectedModule("App", "verifyAppRenamed", "src", "a.txt", "  pub greeting: String! = \"hello\"\n")
 		_, docsSource := affectedModule("Docs", "verifyApp", "docs", "readme.md")
 		out, info := affectedList(ctx, t, base.
@@ -940,7 +939,7 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 			CombinedOutput(ctx)
 		require.NoError(t, err)
 		t.Logf("dagger check --uncommitted\n%s", run)
-		require.Regexp(t, `verify-page.*OK`, run)
+		require.Regexp(t, `site-page=a.*OK`, run)
 		require.Regexp(t, `verifyReader.*OK`, run)
 		require.NotContains(t, run, "verifyApp")
 	})
