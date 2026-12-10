@@ -1021,9 +1021,8 @@ func (ChecksAffectedSuite) TestPickedByKey(ctx context.Context, t *testctx.T) {
 	})
 }
 
-// batchWorkspace is affectedWorkspace with a module older than the per-item
-// checks of collections: it runs the checks of its collection as one batch.
-func batchWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+// olderCollectionWorkspace contains checks on a collection and its items.
+func olderCollectionWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 	t.Helper()
 	return affectedWorkspace(t, c).
 		WithNewFile("dagger.toml", `[modules.notes]
@@ -1058,14 +1057,13 @@ type Entry {
 		WithExec([]string{"git", "commit", "-m", "notes"})
 }
 
-// Checks picked by key that run as one batch are listed each by itself, with
-// the batch's reason.
-func (ChecksAffectedSuite) TestPickedBatch(ctx context.Context, t *testctx.T) {
+// Checks picked by key retain their own rows even in an older module.
+func (ChecksAffectedSuite) TestPickedItemsInOlderModule(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	edited := batchWorkspace(t, c).WithNewFile("notes/a.md", "edited")
+	edited := olderCollectionWorkspace(t, c).WithNewFile("notes/a.md", "edited")
 
 	out, info := affectedList(ctx, t, edited, "--uncommitted", "--notes-entry=a", "--notes-entry=b")
-	require.Contains(t, info, "1 of 1 check is affected by 1 changed file")
+	require.Contains(t, info, "2 of 2 checks are affected by 1 changed file")
 	require.Contains(t, rowOf(t, out, "notes-entry=a"), "depends on `notes/a.md`")
 	require.Contains(t, rowOf(t, out, "notes-entry=b"), "depends on `notes/a.md`")
 	require.NotContains(t, out, "notes-entry=c")
