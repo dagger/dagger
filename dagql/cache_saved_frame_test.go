@@ -84,6 +84,57 @@ func TestInlineCallBytesCountsEveryPath(t *testing.T) {
 	require.Zero(t, (*ResultCall)(nil).inlineCallBytes(limit))
 }
 
+// The save of the retained results made while the engine runs leaves such a
+// result out as a stop's save does: a start after the process died restores
+// the retained results beside it, and runs its call again.
+func TestRetainedSaveLeavesOutFrameWithManyPathsToItsInlineCalls(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := retainedStoreTestCache(t, path, "boot-1")
+
+	depths := map[string]int{"retained-frame-small": 3, "retained-frame-large": 12}
+	ran := map[string]int{}
+	call := func(ctx context.Context, c *Cache, srv *Server, session, field string) AnyResult {
+		t.Helper()
+		frame := savedFrameTestHolder(field, savedFrameTestSharedCall(depths[field], 1<<10))
+		res, err := c.GetOrInitCall(ctx, session, srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
+			ran[field]++
+			return NewResultForCall(String(field), frame)
+		})
+		require.NoError(t, err)
+		return res
+	}
+	s := currentEntryTestSession(ctx, c, "source")
+	small := call(s, c, srv, "source", "retained-frame-small")
+	large := call(s, c, srv, "source", "retained-frame-large")
+	smallID, largeID := small.cacheSharedResult().id, large.cacheSharedResult().id
+	for _, res := range []AnyResult{small, large} {
+		_, err := c.RetainResult(s, res)
+		require.NoError(t, err)
+	}
+	require.NoError(t, c.saveRetained(ctx))
+	rows, err := c.retained.pdb.ListMirrorResults(ctx)
+	require.NoError(t, err)
+	var saved []sharedResultID
+	for _, row := range rows {
+		saved = append(saved, sharedResultID(row.ID))
+	}
+	require.Equal(t, []sharedResultID{smallID}, saved)
+	require.Equal(t, []sharedResultID{largeID}, c.retained.leftOut)
+	// A second save reads the same and writes nothing new.
+	require.NoError(t, c.saveRetained(ctx))
+	killTestCache(t, c)
+
+	ctx, c, srv = retainedStoreTestCache(t, path, "boot-1")
+	require.Equal(t, CachePersistenceResetNone, c.PersistenceResetReason())
+	require.True(t, c.RecoveredRetained())
+	clear(ran)
+	s = currentEntryTestSession(ctx, c, "resumed")
+	require.True(t, call(s, c, srv, "resumed", "retained-frame-small").HitCache())
+	call(s, c, srv, "resumed", "retained-frame-large")
+	require.Equal(t, map[string]int{"retained-frame-large": 1}, ran)
+}
+
 // A result's frame names an argument given as a recipe by its call, when the
 // field takes it by lazy reference: loading a recipe carries such an
 // argument through as it is, and doesn't evaluate it. The call's frames are
