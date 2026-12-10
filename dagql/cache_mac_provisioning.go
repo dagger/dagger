@@ -73,7 +73,7 @@ func (c *Cache) observeMacProvisioningCallError(ctx context.Context, req *CallRe
 }
 
 func (c *Cache) observeMacProvisioningRow(ctx context.Context, row *sharedResult) error {
-	if row == nil || !row.macProvisioningScoped.Load() {
+	if row == nil || row.flags.Load()&entryMacProvisioningScoped == 0 {
 		return nil
 	}
 	c.egraphMu.RLock()
@@ -111,10 +111,10 @@ func (row *sharedResult) updateMacProvisioningResourceFlag() {
 	if row.requiredSessionResources != nil {
 		for handle := range row.requiredSessionResources.Items() {
 			if strings.HasPrefix(string(handle), macProvisioningResourcePrefix) {
-				row.macProvisioningScoped.Store(true)
+				row.flags.Or(entryMacProvisioningScoped)
 				return
 			}
 		}
 	}
-	row.macProvisioningScoped.Store(false)
+	row.flags.And(^entryMacProvisioningScoped)
 }

@@ -3473,6 +3473,14 @@ type cacheUsageMayChange interface {
 	CacheUsageMayChange() bool
 }
 
+const (
+	// entryRecipeRunLogged marks a record from another engine with no offer
+	// that has already been logged as running its recipe again.
+	entryRecipeRunLogged uint32 = 1 << iota
+	// entryMacProvisioningScoped marks requirements tied to a Mac provisioning authority.
+	entryMacProvisioningScoped
+)
+
 // sharedResult holds cache-entry state and shared payload published to per-call Result values.
 type sharedResult struct {
 	inlineBorrow *PartHost
@@ -3603,12 +3611,8 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
-	// macProvisioningScoped flags requirements tied to a provisioning authority.
-	macProvisioningScoped atomic.Bool
+	// flags share one atomic word to keep the entry in its heap size class.
+	flags atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value

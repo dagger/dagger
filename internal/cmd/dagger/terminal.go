@@ -81,11 +81,12 @@ func runTerminalCommand(cmd *cobra.Command, args []string) error {
 		params,
 		func(ctx context.Context, engineClient *client.Client) error {
 			dag := engineClient.Dagger()
-			all, err := commandArtifactsWithFlags(ctx, dag, core.NewQuery(dag).CurrentWorkspace(), cmd, args, true)
+			ws := core.NewQuery(dag).CurrentWorkspace()
+			all, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, args, true)
 			if err != nil {
 				return err
 			}
-			terminals, err := commandArtifactTargets(ctx, dag, cmd, all)
+			terminals, err := commandArtifactTargets(ctx, dag, ws, cmd, all)
 			if err != nil {
 				return err
 			}

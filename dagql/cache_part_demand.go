@@ -747,13 +747,13 @@ func (c *Cache) logPartWithoutSource(ctx context.Context, row *sharedResult, add
 // The entry, its field and its recipe say what ran again; origin and
 // merged_at are as logPartWithoutSource gives them.
 func (c *Cache) logRecordRunForWantOfOffers(ctx context.Context, row *sharedResult) {
-	if !row.imported || row.recipeRunLogged.Load() {
+	if !row.imported || row.flags.Load()&entryRecipeRunLogged != 0 {
 		return
 	}
 	read := c.readGraph(ctx, workPart)
 	offers, mergedAt := row.hasPartOffersLocked(), row.merged.mergedAt()
 	read.Unlock()
-	if offers || !row.recipeRunLogged.CompareAndSwap(false, true) {
+	if offers || row.flags.Or(entryRecipeRunLogged)&entryRecipeRunLogged != 0 {
 		return
 	}
 	origin := "restored"
