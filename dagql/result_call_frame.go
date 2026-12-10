@@ -177,6 +177,17 @@ type ResultCallLiteral struct {
 	ResultRef    *ResultCallRef       `json:"resultRef,omitempty"`
 	ListItems    []*ResultCallLiteral `json:"listItems,omitempty"`
 	ObjectFields []*ResultCallArg     `json:"objectFields,omitempty"`
+
+	// CallID is, in a frame as an engine's save writes it
+	// (ResultCall.savedForm), a call the literal names inline, as its
+	// encoded recipe ID (call.ID.Encode), in place of ResultRef.Call. The
+	// ID holds each of the call's frames once, where the JSON of the call
+	// writes one for every path to it. ResultRef then names a row no store
+	// holds (savedCallIDRow), so that an engine that does not read the ID
+	// refuses the record. Nothing else holds one: the frame a start reads
+	// back names the call by ResultRef again (ResultCall.loadCallIDs). A
+	// pointer, so that it fits in what a literal took without it.
+	CallID *string `json:"callID,omitempty"`
 }
 
 func (lit *ResultCallLiteral) cloneWith(memo resultCallCloneMemo) *ResultCallLiteral {
@@ -194,6 +205,7 @@ func (lit *ResultCallLiteral) cloneWith(memo resultCallCloneMemo) *ResultCallLit
 		DigestedStringValue:  lit.DigestedStringValue,
 		DigestedStringDigest: lit.DigestedStringDigest,
 		ResultRef:            lit.ResultRef.cloneWith(memo),
+		CallID:               lit.CallID,
 	}
 	if len(lit.ListItems) > 0 {
 		cp.ListItems = make([]*ResultCallLiteral, 0, len(lit.ListItems))
@@ -1423,42 +1435,8 @@ func (frame *ResultCall) inlineCallBytes(limit int64) int64 {
 	if frame == nil {
 		return 0
 	}
-	var (
-		total int64
-		memo  map[*ResultCall]int64
-	)
-	frame.inputRefs(func(ref *ResultCallRef) bool {
-		if ref.Call == nil {
-			return true
-		}
-		if memo == nil {
-			memo = map[*ResultCall]int64{}
-		}
-		total += ref.Call.writtenBytes(limit, memo)
-		return total <= limit
-	})
-	return total
-}
-
-// writtenBytes estimates the length of frame's JSON, with the calls it names
-// inline written out wherever they are named; limit+1 once it is past limit.
-func (frame *ResultCall) writtenBytes(limit int64, memo map[*ResultCall]int64) int64 {
-	if n, done := memo[frame]; done {
-		return n
-	}
-	// A frame doesn't name itself. Were one to, it counts once.
-	memo[frame] = 0
-	n := frame.ownWrittenBytes()
-	frame.inputRefs(func(ref *ResultCallRef) bool {
-		if ref.Call != nil {
-			n += ref.Call.writtenBytes(limit, memo)
-		}
-		return n <= limit
-	})
-	// Each sum is of two counts that are at most limit+1.
-	n = min(n, limit+1)
-	memo[frame] = n
-	return n
+	count := inlineCallCounter{limit: limit}
+	return count.inputs(frame)
 }
 
 // ownWrittenBytes estimates the length of frame's JSON without the calls it
@@ -1505,44 +1483,44 @@ func (frame *ResultCall) ownWrittenBytes() int64 {
 	return int64(n)
 }
 
-// inputRefs calls visit with each reference frame itself holds, to a result
-// or to a call it names inline: its receiver, its module, and those in its
-// arguments and implicit inputs. It stops, and returns false, once visit
+// inlineCalls calls visit with each call frame itself names inline: its
+// receiver's and its module's, and, with the literal naming it, each one in
+// its arguments and implicit inputs. It stops, and returns false, once visit
 // does.
-func (frame *ResultCall) inputRefs(visit func(*ResultCallRef) bool) bool {
-	if frame.Receiver != nil && !visit(frame.Receiver) {
+func (frame *ResultCall) inlineCalls(visit func(call *ResultCall, arg *ResultCallLiteral) bool) bool {
+	if ref := frame.Receiver; ref != nil && ref.Call != nil && !visit(ref.Call, nil) {
 		return false
 	}
-	if frame.Module != nil && frame.Module.ResultRef != nil && !visit(frame.Module.ResultRef) {
+	if mod := frame.Module; mod != nil && mod.ResultRef != nil && mod.ResultRef.Call != nil && !visit(mod.ResultRef.Call, nil) {
 		return false
 	}
 	for _, arg := range frame.Args {
-		if arg != nil && !arg.Value.inputRefs(visit) {
+		if arg != nil && !arg.Value.inlineCalls(visit) {
 			return false
 		}
 	}
 	for _, input := range frame.ImplicitInputs {
-		if input != nil && !input.Value.inputRefs(visit) {
+		if input != nil && !input.Value.inlineCalls(visit) {
 			return false
 		}
 	}
 	return true
 }
 
-func (lit *ResultCallLiteral) inputRefs(visit func(*ResultCallRef) bool) bool {
+func (lit *ResultCallLiteral) inlineCalls(visit func(call *ResultCall, arg *ResultCallLiteral) bool) bool {
 	if lit == nil {
 		return true
 	}
-	if lit.ResultRef != nil && !visit(lit.ResultRef) {
+	if ref := lit.ResultRef; ref != nil && ref.Call != nil && !visit(ref.Call, lit) {
 		return false
 	}
 	for _, item := range lit.ListItems {
-		if !item.inputRefs(visit) {
+		if !item.inlineCalls(visit) {
 			return false
 		}
 	}
 	for _, field := range lit.ObjectFields {
-		if field != nil && !field.Value.inputRefs(visit) {
+		if field != nil && !field.Value.inlineCalls(visit) {
 			return false
 		}
 	}

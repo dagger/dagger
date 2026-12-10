@@ -838,6 +838,11 @@ func (row *importedResultRow) decode(layers *storedLayers, seed maphash.Seed) {
 	if row.CallFrameJSON != "" {
 		row.frame = &ResultCall{}
 		row.frameErr = json.Unmarshal([]byte(row.CallFrameJSON), row.frame)
+		if row.frameErr == nil {
+			// The calls an engine's save wrote as IDs
+			// (ResultCall.savedForm).
+			row.frameErr = row.frame.loadCallIDs()
+		}
 	}
 	switch {
 	case len(row.SelfPayload) == 0:

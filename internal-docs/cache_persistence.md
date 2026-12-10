@@ -264,11 +264,30 @@ persisted root's full dependency closure and saves the complete clean closures
 plus the metadata needed to reconstruct them. A root is omitted if any result in
 its closure is still attaching, finished attachment with an error, or is missing.
 It is also omitted if a result in its closure has a record the save cannot
-encode, or a call frame that names calls inline (an argument taken by lazy
-reference and given as a recipe) that would take more than
-`maxSavedInlineCallBytes` to write: JSON writes such a call once for every path
-to it, however few distinct calls the recipe has. An export leaves the same
-roots out.
+encode, or a call frame that would write more than `maxSavedInlineCallBytes`
+of the calls it names inline as nested JSON: JSON writes such a call once for
+every path to it, however few distinct calls the recipe has.
+
+A call frame names a call inline when an argument its field takes by lazy
+reference is given as a recipe (`LLM.withTools` on a replayed conversation).
+An engine's save writes such a call as its encoded recipe ID instead of nested
+JSON (`ResultCall.savedForm`): the argument's literal carries
+`"callID": "<encoded ID>"`, and its `resultRef` names a row no store holds
+(`savedCallIDRow`), so that an engine that does not read `callID` refuses the
+store at import rather than reading an argument that names nothing. The ID
+holds each call once, whatever the recipe shares, and the import reads the call
+back from it with its frames shared again (`ResultCall.loadCallIDs`). The save
+writes nested, and counts against `maxSavedInlineCallBytes`, only what no ID
+stands for: a call that names a result by its number, a call known only by its
+recipe digest or a synthetic one, a call with a sensitive argument, a call
+whose frames carry `ProfileSkip` or `FollowsFromInputs`, a call named as a
+receiver or a module, and a call whose ID does not decode to the same frames.
+An ID longer than `maxSavedCallIDBytes` is not written: the save leaves its
+entry out as one it cannot encode.
+
+An export, a debug snapshot and a blob-backed cache's records write no IDs:
+they write every inline call nested, and an export leaves out the roots whose
+frames would take more than `maxSavedInlineCallBytes` that way.
 
 In other words, persistence is trying to serialize the current cache state, not
 just enough information to reconstruct everything later.

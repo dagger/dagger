@@ -261,6 +261,12 @@ type persistedEdge struct {
 // (result_records), apart from its results row, which holds its change stamp
 // too; a save writes only the rows that changed (persistKept). Older stores
 // keep the record in the results row, so they are wiped on import.
+//
+// A saved call frame that names an argument's call by its encoded recipe ID
+// (ResultCallLiteral.CallID) did not raise this version: only a call whose
+// field takes an argument by lazy reference, given as a recipe, has one, and
+// an engine that does not read the ID refuses the record when it imports it
+// (savedCallIDRow), and starts cold, as it would for another version.
 const cachePersistenceSchemaVersion = "27"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
