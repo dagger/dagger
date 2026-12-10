@@ -43,6 +43,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.Address":                persistedAddressPayload{},
 	"core.WorkspaceSDK":           persistedWorkspaceSDK{},
 	"core.ModuleObject":           persistedModuleObjectPayload{},
+	"core.LLM":                    persistedLLMPayload{},
 	"core.Function":               persistedFunction{},
 	"core.FunctionArg":            persistedFunctionArg{},
 	"core.TypeDef":                persistedTypeDef{},

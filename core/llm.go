@@ -1379,7 +1379,9 @@ func (llm *LLM) AttachDependencyResults(
 		deps = append(deps, attached)
 	}
 	// A conversation dials its MCP servers' services whenever it lists or
-	// calls their tools, long after the withMcpServer call that named them.
+	// calls their tools, long after the withMcpServer call that named them,
+	// which is otherwise all that holds them. The value embeds them, so the
+	// value owns them: its saved form names each service's row.
 	for _, name := range slices.Sorted(maps.Keys(llm.mcp.mcpServers)) {
 		server := llm.mcp.mcpServers[name]
 		if server == nil || server.Service.Self() == nil {
@@ -1387,14 +1389,14 @@ func (llm *LLM) AttachDependencyResults(
 		}
 		attached, err := attach(server.Service)
 		if err != nil {
-			return nil, fmt.Errorf("attach llm mcp server: %w", err)
+			return nil, fmt.Errorf("attach llm mcp server %q: %w", name, err)
 		}
 		svc, ok := attached.(dagql.ObjectResult[*Service])
 		if !ok {
-			return nil, fmt.Errorf("attach llm mcp server: unexpected result %T", attached)
+			return nil, fmt.Errorf("attach llm mcp server %q: unexpected result %T", name, attached)
 		}
-		// The configuration is shared with the conversations this one was
-		// made from.
+		// The configs are shared with the conversations this one was cloned
+		// from: replace this one's rather than change theirs.
 		llm.mcp.mcpServers[name] = &MCPServerConfig{Name: server.Name, Service: svc}
 		deps = append(deps, attached)
 	}
