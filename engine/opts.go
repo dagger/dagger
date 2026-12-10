@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -53,6 +54,32 @@ const (
 	// observer re-reading ever-growing state emits volume quadratic in that
 	// state's size, bloating the engine-side telemetry stores.
 	SuppressTelemetryHeader = "X-Dagger-Suppress-Telemetry"
+
+	// ResultScopeHeader names, for a single /query request, who holds the
+	// results the request obtains from the engine's cache: a scope of the
+	// client's own naming instead of its session, which keeps every result
+	// a client obtains until the session ends. The client lets go of a
+	// scope's results with ReleaseResultScopeHeader. Intended for reads a
+	// long-lived client repeats and whose results it soon has no use for
+	// (e.g. the CLI repainting its status line from an agent's conversation
+	// at every step).
+	//
+	// The IDs such a request returns name those results: once the scope is
+	// released, an ID of a result that nothing else holds can no longer be
+	// loaded. A client releases a scope only when it has dropped every ID
+	// it obtained under it. A scope never released lasts as long as the
+	// session, as if the header had not been sent.
+	//
+	// A client that runs a module function call already holds what it
+	// obtains under a scope of its own, and the headers do nothing for it.
+	ResultScopeHeader = "X-Dagger-Result-Scope"
+
+	// ReleaseResultScopeHeader names a scope of the client's, as given in
+	// ResultScopeHeader by its earlier requests, to release once this
+	// request is served, and once every request still running under that
+	// scope is. It may be repeated. A name the client never used, or
+	// already released, is ignored.
+	ReleaseResultScopeHeader = "X-Dagger-Release-Result-Scope"
 )
 
 // ExtraModule specifies a module to load at connect time in addition to
@@ -345,6 +372,43 @@ func ContextWithTelemetrySuppression(ctx context.Context) context.Context {
 func TelemetrySuppressedFromContext(ctx context.Context) bool {
 	val, _ := ctx.Value(suppressTelemetryCtxKey{}).(bool)
 	return val
+}
+
+type resultScopeCtxKey struct{}
+
+// RequestResultScope is what a request says of the scope that holds its
+// results: see ResultScopeHeader and ReleaseResultScopeHeader.
+type RequestResultScope struct {
+	// Claim names the scope that holds what the request obtains; empty
+	// leaves it to the session.
+	Claim string
+	// Release names the scopes to release once the request is served.
+	Release []string
+}
+
+// ContextWithResultScope marks the context so that HTTP requests made with
+// it carry ResultScopeHeader: what they obtain is held by the client's scope
+// of that name, until the client releases it.
+func ContextWithResultScope(ctx context.Context, name string) context.Context {
+	scope := RequestResultScopeFromContext(ctx)
+	scope.Claim = name
+	return context.WithValue(ctx, resultScopeCtxKey{}, scope)
+}
+
+// ContextWithResultScopeRelease marks the context so that HTTP requests made
+// with it carry ReleaseResultScopeHeader for each name: every request made
+// with it asks again, which is harmless.
+func ContextWithResultScopeRelease(ctx context.Context, names ...string) context.Context {
+	scope := RequestResultScopeFromContext(ctx)
+	scope.Release = append(slices.Clone(scope.Release), names...)
+	return context.WithValue(ctx, resultScopeCtxKey{}, scope)
+}
+
+// RequestResultScopeFromContext returns what the context was marked with by
+// ContextWithResultScope and ContextWithResultScopeRelease.
+func RequestResultScopeFromContext(ctx context.Context) RequestResultScope {
+	scope, _ := ctx.Value(resultScopeCtxKey{}).(RequestResultScope)
+	return scope
 }
 
 type clientMetadataCtxKey struct{}

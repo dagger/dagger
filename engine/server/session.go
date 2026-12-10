@@ -94,6 +94,12 @@ type daggerSession struct {
 	// clientRuntime.resultOwnerScope). Nil in sessions built without a cache.
 	releaseResultOwnerScope func(scope string)
 
+	// requestResultScopes are the owner scopes that requests of the
+	// session's clients named for their results and that no request has
+	// released since (see withRequestResultScope).
+	requestResultScopesMu sync.Mutex
+	requestResultScopes   map[string]struct{}
+
 	// wcprofEnabled means this session opted into wall-clock profiling
 	// (ClientMetadata.Profile); work for all its clients (including nested
 	// module/SDK clients) is recorded even when engine-global recording is
@@ -3097,6 +3103,60 @@ func withRequestTelemetrySuppression(ctx context.Context, r *http.Request) (cont
 	return dagql.WithTelemetrySuppressed(ctx), true
 }
 
+// withRequestResultScope applies what a request says of who holds its
+// results (engine.ResultScopeHeader): the returned context claims what the
+// request obtains from the cache under an owner scope of the client's naming
+// rather than the session's own, and the returned function, called once the
+// request is served, releases the scopes the request asks to
+// (engine.ReleaseResultScopeHeader).
+//
+// A session keeps what its clients obtain until it ends, since a client may
+// pass a result's ID on by means the engine never sees. Only the client
+// knows which of its reads it has no further use for: one that repeats a
+// read for as long as it lives, as a CLI does to repaint what it shows of
+// an agent at each step, would otherwise leave the session holding every
+// state it ever read.
+//
+// The scope cannot be released from under a request running under it: the
+// request pins it, and a release asked for meanwhile happens when the last
+// such request is served. A scope the client never releases is released
+// with the session. Names are the client's own: they are scoped to its ID,
+// and one it never used, or already released, releases nothing.
+func (srv *Server) withRequestResultScope(ctx context.Context, client *clientRuntime, r *http.Request) (context.Context, func()) {
+	sess := client.daggerSession
+	claim := r.Header.Get(engine.ResultScopeHeader)
+	release := r.Header.Values(engine.ReleaseResultScopeHeader)
+	if (claim == "" && len(release) == 0) || srv.engineCache == nil || sess.releaseResultOwnerScope == nil || !core.ScopedResultRelease() {
+		return ctx, func() {}
+	}
+	scopeOf := func(name string) string { return "request/" + client.clientID + "/" + name }
+	unpin := func() {}
+	if claim != "" {
+		scope := scopeOf(claim)
+		sess.requestResultScopesMu.Lock()
+		if sess.requestResultScopes == nil {
+			sess.requestResultScopes = map[string]struct{}{}
+		}
+		sess.requestResultScopes[scope] = struct{}{}
+		sess.requestResultScopesMu.Unlock()
+		ctx = dagql.WithOwnerScope(ctx, scope)
+		unpin = srv.engineCache.PinOwnerScope(ctx, sess.sessionID)
+	}
+	return ctx, func() {
+		unpin()
+		for _, name := range release {
+			scope := scopeOf(name)
+			sess.requestResultScopesMu.Lock()
+			_, claimed := sess.requestResultScopes[scope]
+			delete(sess.requestResultScopes, scope)
+			sess.requestResultScopesMu.Unlock()
+			if claimed {
+				sess.releaseResultOwnerScope(scope)
+			}
+		}
+	}
+}
+
 func recoverQueryPanic(ctx context.Context, result *error) {
 	if v := recover(); v != nil {
 		bklog.G(ctx).Errorf("panic serving schema: %v %s", v, string(debug.Stack()))
@@ -3250,9 +3310,15 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 
 	// make query available via context to all APIs
 	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
-	// What the client's requests obtain from the cache, the client holds.
+	// What the client's requests obtain from the cache, the client holds:
+	// under a scope of its own when its results go with it, and otherwise
+	// under the scope the request names, or the session.
 	if client.resultOwnerScope != "" {
 		ctx = dagql.WithOwnerScope(ctx, client.resultOwnerScope)
+	} else {
+		var served func()
+		ctx, served = srv.withRequestResultScope(ctx, client, r)
+		defer served()
 	}
 	if client.fnCall != nil && client.fnCall.ResultScope != nil {
 		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)

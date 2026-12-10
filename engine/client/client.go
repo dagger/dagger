@@ -2395,6 +2395,13 @@ func (c *httpClient) Do(req *http.Request) (*http.Response, error) {
 	if engine.TelemetrySuppressedFromContext(req.Context()) {
 		req.Header.Set(engine.SuppressTelemetryHeader, "true")
 	}
+	scope := engine.RequestResultScopeFromContext(req.Context())
+	if scope.Claim != "" {
+		req.Header.Set(engine.ResultScopeHeader, scope.Claim)
+	}
+	if len(scope.Release) > 0 {
+		req.Header[http.CanonicalHeaderKey(engine.ReleaseResultScopeHeader)] = slices.Clone(scope.Release)
+	}
 	req.SetBasicAuth(c.secretToken, "")
 
 	// We're making a request to the engine HTTP/2 server, but these headers are not
