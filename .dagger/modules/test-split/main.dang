@@ -437,7 +437,7 @@ type TestSplit {
 
   """
   Compare this tree's API with the newest release below internal/version/VERSION.
-  For beta.31, allow the approved Artifacts changes.
+  For beta.32, allow the Artifacts and Generator changes in the release notes.
   """
   pub testReleasedSchema: Void @check {
     let repo = git("https://github.com/dagger/dagger")
@@ -453,9 +453,9 @@ type TestSplit {
       .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
       .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
       .withExec(run)
-    let expected = if (version == "v1.0.0-beta.31") {
+    let expected = if (version == "v1.0.0-beta.32") {
       released
-        .withFile("/tmp/artifacts.patch", self.ws.file(".dagger/modules/test-split/beta.31-artifacts.patch"))
+        .withFile("/tmp/artifacts.patch", self.ws.file(".dagger/modules/test-split/beta.32-artifacts.patch"))
         .withExec(["git", "-C", "/tmp", "apply", "/tmp/artifacts.patch"])
     } else { released }
     branch
