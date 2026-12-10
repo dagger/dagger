@@ -10,6 +10,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/engine"
 	telemetry "github.com/dagger/otel-go"
 )
 
@@ -134,6 +135,9 @@ func (a *sessionAgent) editAtBoundary(ctx context.Context, operation string, edi
 	var editor agentBoundaryEditor
 	var token string
 	committed := false
+	// editCtx is what the edit itself reads and builds through, releaseCtx
+	// what ends it.
+	editCtx, releaseCtx := ctx, func(ctx context.Context) context.Context { return ctx }
 	if rt := a.runtime(); rt != nil {
 		var ok bool
 		editor, ok = rt.(agentBoundaryEditor)
@@ -141,6 +145,18 @@ func (a *sessionAgent) editAtBoundary(ctx context.Context, operation string, edi
 			return errors.New("this engine does not support edits at agent step boundaries")
 		}
 		token = rand.Text()
+		// What the edit obtains on the way to the conversation it commits,
+		// a summarization's whole loop for one, the engine holds under a
+		// result scope of the edit's own (engine.ResultScopeHeader) rather
+		// than for the rest of the session, and lets go of with the request
+		// that ends the edit. The runtime holds the conversation committed.
+		// The snapshot the edit starts from is read outside the scope: the
+		// conversation adopted below is built on it, and stays loadable.
+		scope := fmt.Sprintf("agent-edit/%s", token)
+		editCtx = engine.ContextWithResultScope(ctx, scope)
+		releaseCtx = func(ctx context.Context) context.Context {
+			return engine.ContextWithResultScopeRelease(ctx, scope)
+		}
 		// Begin may have acquired the barrier even if its response was canceled.
 		// Always release using the caller-generated token on every failure path.
 		defer func() {
@@ -149,7 +165,7 @@ func (a *sessionAgent) editAtBoundary(ctx context.Context, operation string, edi
 			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			if err := editor.AbortEdit(cleanupCtx, token); err != nil {
+			if err := editor.AbortEdit(releaseCtx(cleanupCtx), token); err != nil {
 				rerr = errors.Join(rerr, fmt.Errorf("release pending agent edit: %w", err))
 			}
 		}()
@@ -169,11 +185,11 @@ func (a *sessionAgent) editAtBoundary(ctx context.Context, operation string, edi
 	if base == nil {
 		return errors.New("agent has no conversation to edit")
 	}
-	next, err := edit(ctx, base)
+	next, err := edit(editCtx, base)
 	if err != nil {
 		return err
 	}
-	model, err := resolveCommandModel(ctx, next)
+	model, err := resolveCommandModel(editCtx, next)
 	if err != nil {
 		return err
 	}
@@ -181,7 +197,7 @@ func (a *sessionAgent) editAtBoundary(ctx context.Context, operation string, edi
 		return context.Cause(ctx)
 	}
 	if editor != nil {
-		if err := editor.CommitEdit(ctx, token, next); err != nil {
+		if err := editor.CommitEdit(releaseCtx(editCtx), token, next); err != nil {
 			return err
 		}
 		committed = true
