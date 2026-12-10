@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dagger.io/dagger/core"
@@ -14,6 +15,7 @@ import (
 	"dagger.io/dagger"
 	"github.com/dagger/dagger/core/modelcatalog"
 	"github.com/dagger/dagger/dagql/idtui"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 )
@@ -204,6 +206,10 @@ type sessionAgent struct {
 	refreshInFlight bool
 	refreshQueued   bool
 	refreshL        sync.Mutex
+
+	// refreshScopes are the engine-side scopes holding what refresh passes
+	// obtained (see refreshUIFromRuntime). Guarded by refreshL.
+	refreshScopes uiRefreshScopes
 
 	// stepWG tracks asynchronous presentation callbacks. Rewind drains the old
 	// turn's callbacks before publishing its edited state.
@@ -1132,10 +1138,15 @@ func (a *sessionAgent) reportContextUsage(ctx context.Context, llm *core.LLM) {
 // one the prompt is pointed at: a status line following a background agent
 // would be a status line lying about what the user is typing into.
 func (a *sessionAgent) updateStatusLine(llm *core.LLM) error {
+	return a.updateStatusLineIn(a.session.plumbingCtx, llm)
+}
+
+// updateStatusLineIn is updateStatusLine reading through plumbing, which a
+// refresh pass marks with the scope that holds what it reads.
+func (a *sessionAgent) updateStatusLineIn(plumbing context.Context, llm *core.LLM) error {
 	if !a.uiActive() {
 		return nil
 	}
-	plumbing := a.session.plumbingCtx
 	contextTokens, err := llm.ContextTokens(plumbing)
 	if err != nil {
 		return err
@@ -1183,7 +1194,7 @@ func (a *sessionAgent) updateStatusLine(llm *core.LLM) error {
 
 	// Best-effort: refresh the "Changes" preview from the workspace overlay diff.
 	// Never fail a turn on a preview error (e.g. an unbound/rootless workspace).
-	if err := a.updateChangesPreview(llm); err != nil {
+	if err := a.updateChangesPreviewIn(plumbing, llm); err != nil {
 		slog.Debug("could not refresh changes preview", "error", err)
 	}
 
@@ -1197,6 +1208,14 @@ func (a *sessionAgent) updateStatusLine(llm *core.LLM) error {
 // work. Pressing ctrl+s exports edits and commits to the local Git workspace
 // (see ExportChanges). When neither remains, the bubble is cleared.
 func (a *sessionAgent) updateChangesPreview(llm *core.LLM) error {
+	return a.updateChangesPreviewIn(a.session.plumbingCtx, llm)
+}
+
+// updateChangesPreviewIn is updateChangesPreview reading through plumbing,
+// which a refresh pass marks with the scope that holds what it reads. The
+// bubble's diffs load through it too, when the viewer shows them: what they
+// name is held for as long as the bubble shows them (see uiRefreshScopes).
+func (a *sessionAgent) updateChangesPreviewIn(plumbing context.Context, llm *core.LLM) error {
 	if !a.uiActive() || llm == nil {
 		return nil
 	}
@@ -1206,15 +1225,15 @@ func (a *sessionAgent) updateChangesPreview(llm *core.LLM) error {
 	// skip the query rather than issuing one guaranteed to fail.
 	baseline := a.lastSynced()
 	if baseline == nil {
-		a.setChangesSection(idtui.SidebarSection{Title: "Changes"})
+		a.setChangesSection(plumbing, idtui.SidebarSection{Title: "Changes"})
 		return nil
 	}
-	preview, err := previewWorkspaceChanges(a.session.plumbingCtx, a.session.dag, workspace, baseline)
+	preview, err := previewWorkspaceChanges(plumbing, a.session.dag, workspace, baseline)
 	if err != nil {
 		// Replace the bubble rather than leaving the previous preview up: it
 		// described an earlier workspace and may advertise a save that no
 		// longer applies. A switched workspace is a state, not a failure.
-		a.setChangesSection(changesPreviewFailure(err))
+		a.setChangesSection(plumbing, changesPreviewFailure(err))
 		var switched *workspaceSwitchedError
 		if errors.As(err, &switched) {
 			return nil
@@ -1222,26 +1241,96 @@ func (a *sessionAgent) updateChangesPreview(llm *core.LLM) error {
 		return err
 	}
 	if preview.empty() {
-		a.setChangesSection(idtui.SidebarSection{Title: "Changes"})
+		a.setChangesSection(plumbing, idtui.SidebarSection{Title: "Changes"})
 		return nil
 	}
-	a.setChangesSection(idtui.SidebarSection{
+	a.setChangesSection(plumbing, idtui.SidebarSection{
 		Title:       "Changes",
 		ContentFunc: preview.render,
 		KeyMap:      []key.Binding{changesSaveBinding, changesReloadBinding},
-		Diffs:       preview.diffEntries(a.session.plumbingCtx, a.session.dag),
+		Diffs:       preview.diffEntries(plumbing, a.session.dag),
 	})
 	return nil
 }
 
 // setChangesSection paints the Changes bubble, naming this conversation's
 // runtime as the agent it describes, so the diff viewer can tell this agent's
-// changes from those of the agent focus just left.
-func (a *sessionAgent) setChangesSection(section idtui.SidebarSection) {
+// changes from those of the agent focus just left. The bubble replaces the
+// one before it: what that one named is no longer shown, and what this one
+// names was read through plumbing.
+func (a *sessionAgent) setChangesSection(plumbing context.Context, section idtui.SidebarSection) {
 	a.agentL.Lock()
 	section.Agent = a.agentHandle
 	a.agentL.Unlock()
 	a.session.frontend.SetSidebarContent(section)
+	a.refreshL.Lock()
+	a.refreshScopes.changes.publish(plumbing)
+	a.refreshL.Unlock()
+}
+
+// uiRefreshScopes are the engine-side scopes that hold what an agent's UI
+// refresh passes obtained (engine.ResultScopeHeader), and which of them the
+// UI still needs.
+//
+// A pass reads the agent's conversation and what the status line and the
+// Changes bubble show of it, and a session would hold every result of every
+// pass until it ends: a conversation per step, each with its own list of
+// every message so far. So each pass reads under a scope of its own, and
+// the next pass releases the scopes the UI has stopped using.
+//
+// The UI keeps two things a pass obtained, both naming results by ID: the
+// Changes bubble's diffs, which load when the viewer shows them, and the
+// shell's $agent. An ID the engine hands this client names a result in its
+// cache and cannot be loaded once the result is gone, so the scope of the
+// pass that published each stays until another pass has replaced it, and
+// for one pass more, for a use that began just before the replacement.
+type uiRefreshScopes struct {
+	// changes and agentVar are the scopes behind the Changes bubble and
+	// behind $agent.
+	changes, agentVar publishedUIScope
+	// held are the scopes of the passes made and not yet released, oldest
+	// first.
+	held []string
+}
+
+// publishedUIScope is the scope holding what something the UI shows names,
+// and the one that held what it showed before.
+type publishedUIScope struct {
+	current, previous string
+}
+
+// publish records that what is shown now was read through plumbing.
+func (p *publishedUIScope) publish(plumbing context.Context) {
+	scope := engine.RequestResultScopeFromContext(plumbing).Claim
+	if scope != p.current {
+		p.previous, p.current = p.current, scope
+	}
+}
+
+// uiRefreshPasses numbers the refresh passes of this process, to name their
+// scopes.
+var uiRefreshPasses atomic.Int64
+
+// begin returns plumbing marked for a new pass: with a scope of its own for
+// what it reads, and releasing the scopes of earlier passes that the UI no
+// longer uses.
+func (s *uiRefreshScopes) begin(plumbing context.Context) context.Context {
+	var release, held []string
+	for _, scope := range s.held {
+		switch scope {
+		case s.changes.current, s.changes.previous, s.agentVar.current, s.agentVar.previous:
+			held = append(held, scope)
+		default:
+			release = append(release, scope)
+		}
+	}
+	scope := fmt.Sprintf("ui-refresh/%d", uiRefreshPasses.Add(1))
+	s.held = append(held, scope)
+	plumbing = engine.ContextWithResultScope(plumbing, scope)
+	if len(release) > 0 {
+		plumbing = engine.ContextWithResultScopeRelease(plumbing, release...)
+	}
+	return plumbing
 }
 
 // refreshUI re-renders the conversation-scoped surfaces for a conversation
@@ -1305,9 +1394,15 @@ func (a *sessionAgent) refreshUIFromRuntime() {
 	if !a.uiActive() {
 		return
 	}
+	// What the pass reads, the engine holds under a scope of the pass's own
+	// rather than for the rest of the session, and lets go of once the UI
+	// has stopped using it (see uiRefreshScopes).
+	a.refreshL.Lock()
+	plumbing := a.refreshScopes.begin(a.session.plumbingCtx)
+	a.refreshL.Unlock()
 	llm := a.llm
 	if rt := a.runtime(); rt != nil {
-		snapID, err := rt.SnapshotID(a.session.plumbingCtx)
+		snapID, err := rt.SnapshotID(plumbing)
 		if err != nil {
 			slog.Debug("could not read agent snapshot for UI refresh", "error", err)
 		} else {
@@ -1317,22 +1412,28 @@ func (a *sessionAgent) refreshUIFromRuntime() {
 	if llm == nil {
 		return
 	}
-	if err := a.updateStatusLine(llm); err != nil {
+	if err := a.updateStatusLineIn(plumbing, llm); err != nil {
 		slog.Debug("could not refresh status line", "error", err)
 	}
 	// $agent is a session-local reference, not a persistence recipe. Keep it
 	// pointed at the focused conversation.
 	if a.session.shell != nil {
-		id, err := llm.ID(a.session.plumbingCtx)
+		id, err := llm.ID(plumbing)
 		if err != nil {
 			slog.Debug("could not refresh $agent", "error", err)
 			return
 		}
 		a.session.mu.Lock()
-		if a.session.target == a {
+		assigned := a.session.target == a
+		if assigned {
 			a.session.shell.assignAgent(id)
 		}
 		a.session.mu.Unlock()
+		if assigned {
+			a.refreshL.Lock()
+			a.refreshScopes.agentVar.publish(plumbing)
+			a.refreshL.Unlock()
+		}
 	}
 }
 
