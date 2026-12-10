@@ -990,12 +990,19 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 			reqs = reqs.Union(detached).(*set.TreeSet[SessionResourceHandle])
 		}
 	}
+	held := c.heldDeps[res.id]
 	for _, depID := range res.deps {
 		dep := c.resultsByID[depID]
 		if dep == nil {
 			return false, fmt.Errorf("recompute required session resources: missing dep result %d", depID)
 		}
 		if dep.requiredSessionResources == nil {
+			continue
+		}
+		if held != nil && held.has(depID) {
+			// Kept alive, not required: whoever reaches the dep through
+			// the entry checks its own session against it
+			// (SessionMayUse).
 			continue
 		}
 		if reqs == nil {
@@ -2190,6 +2197,53 @@ func (c *Cache) RetainResult(ctx context.Context, res AnyResult) (created bool, 
 	return true, nil
 }
 
+// holdDepLocked records that the entry numbered parentID only holds its
+// dependency numbered depID (Cache.heldDeps). Requires egraphMu for writing.
+func (c *Cache) holdDepLocked(parentID, depID sharedResultID) {
+	if c.heldDeps == nil {
+		c.heldDeps = make(map[sharedResultID]resultIDSet)
+	}
+	held := c.heldDeps[parentID]
+	held.add(depID)
+	c.heldDeps[parentID] = held
+}
+
+// unholdDepLocked makes the dependency numbered depID an ordinary one of the
+// entry numbered parentID, and reports whether the entry only held it.
+// Requires egraphMu for writing.
+func (c *Cache) unholdDepLocked(parentID, depID sharedResultID) bool {
+	held, any := c.heldDeps[parentID]
+	if !any || !held.remove(depID) {
+		return false
+	}
+	if len(held) == 0 {
+		delete(c.heldDeps, parentID)
+	} else {
+		c.heldDeps[parentID] = held
+	}
+	return true
+}
+
+// SessionMayUse reports whether the session may be served res: whether it has
+// bound every session resource res requires. A lookup checks this for the
+// result it returns, but not for what that result only holds
+// (DependencyResult.Held): code that reaches a held result through its
+// holder asks here before using it, and loads the result by its recipe when
+// the answer is no, so that the session's own load binds what it needs, or
+// is refused it.
+func (c *Cache) SessionMayUse(ctx context.Context, sessionID string, res AnyResult) bool {
+	if c == nil || res == nil {
+		return true
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return true
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	return c.sessionSatisfiesResourceRequirementsLocked(sessionID, shared)
+}
+
 // ReleaseRetention drops the retention edge of res, as a prune would: what
 // only that edge kept is collected, and what a session or another edge still
 // holds stays. It reports whether there was an edge to drop. A caller lets
@@ -2392,6 +2446,7 @@ func (c *Cache) collectUnownedResultsIntoLocked(ctx context.Context, queue []*sh
 			onReleases = append(onReleases, res.onRelease)
 		}
 		res.deps = nil
+		delete(c.heldDeps, res.id)
 		res.depParents = nil
 
 		for _, depID := range depIDs {
@@ -3170,6 +3225,14 @@ type Cache struct {
 	// checkpointMu or in Close after quiescence.
 	persistKept persistKept
 	persistSeed maphash.Seed
+	// heldDeps are, for the few entries that have any, the dependencies an
+	// entry only keeps alive: it owns them as it owns any dependency, and
+	// they are saved with it, but what they require of a session is not
+	// required to be served the entry (DependencyResult.Held). A dependency
+	// is held only while every edge to it is: one that is also an ordinary
+	// dependency is not here. Kept beside the entries rather than on them,
+	// whose size every entry pays. Guarded by egraphMu.
+	heldDeps map[sharedResultID]resultIDSet
 	// persistRefused are, during an engine's save, the entries whose record
 	// an earlier attempt of that save could not encode: the save reads them
 	// as invalid, which leaves out the stored roots that own them, as it
@@ -5033,6 +5096,12 @@ func (c *Cache) addExplicitDependency(ctx context.Context, parent AnyResult, dep
 // one egraphMu critical section, recomputing the required sets once for all
 // of them rather than once per edge.
 func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, deps []AnyResult, reason string) error {
+	return c.addExplicitDependenciesHeld(ctx, parent, deps, false, reason)
+}
+
+// addExplicitDependenciesHeld is addExplicitDependencies for deps the parent
+// only keeps alive when held is set (sharedResult.heldDeps).
+func (c *Cache) addExplicitDependenciesHeld(ctx context.Context, parent AnyResult, deps []AnyResult, held bool, reason string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -5071,7 +5140,7 @@ func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, d
 			return fmt.Errorf("add explicit dependency: dep result %d was already collected", depShared.id)
 		}
 	}
-	return c.addExplicitDependenciesLocked(ctx, parentShared, depShareds, reason)
+	return c.addDependenciesLocked(ctx, parentShared, depShareds, held, reason)
 }
 
 func (c *Cache) addExplicitDependencyLocked(
@@ -5089,6 +5158,20 @@ func (c *Cache) addExplicitDependenciesLocked(
 	deps []*sharedResult,
 	reason string,
 ) error {
+	return c.addDependenciesLocked(ctx, parentRes, deps, false, reason)
+}
+
+// addDependenciesLocked is addExplicitDependenciesLocked for deps the parent
+// only keeps alive when held is set (sharedResult.heldDeps). An ordinary edge
+// to a dep the parent so far only held makes it an ordinary dep: what it
+// requires becomes the parent's requirement.
+func (c *Cache) addDependenciesLocked(
+	ctx context.Context,
+	parentRes *sharedResult,
+	deps []*sharedResult,
+	held bool,
+	reason string,
+) error {
 	if parentRes == nil {
 		return nil
 	}
@@ -5099,7 +5182,13 @@ func (c *Cache) addExplicitDependenciesLocked(
 			continue
 		}
 		if !parentRes.deps.add(depRes.id) {
+			if !held && c.unholdDepLocked(parentRes.id, depRes.id) {
+				added = true
+			}
 			continue
+		}
+		if held {
+			c.holdDepLocked(parentRes.id, depRes.id)
 		}
 		parentRes.dependencyOwnershipRevision++
 		c.rememberDependencyEdgeLocked(parentRes, depRes)
@@ -8403,6 +8492,7 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	}
 	c.removeResultFromEgraphLocked(ctx, res)
 	res.deps = nil
+	delete(c.heldDeps, res.id)
 	res.depParents = nil
 
 	var (
@@ -8586,6 +8676,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	type resultCallDep struct {
 		resultID sharedResultID
 		path     string
+		// held says every reference to the result is in a lazy-reference
+		// argument: the row keeps it without requiring what it requires
+		// (sharedResult.heldDeps).
+		held bool
 	}
 	var resultCallDeps []resultCallDep
 	if !resWasCacheBacked {
@@ -8599,8 +8693,12 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			resultCall = req.ResultCall
 		}
 		if resultCall != nil {
-			seenResults := map[sharedResultID]struct{}{}
+			// The index of each result's dependency in resultCallDeps.
+			seenResults := map[sharedResultID]int{}
 			seenCalls := map[*ResultCall]struct{}{}
+			// lazyDepth counts the lazy-reference arguments the walk is
+			// inside.
+			lazyDepth := 0
 
 			var joinPath func(string, string) string
 			var walkFrame func(string, *ResultCall) error
@@ -8632,13 +8730,18 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				if resultID == oc.res.id {
 					return nil
 				}
-				if _, seen := seenResults[resultID]; seen {
+				if i, seen := seenResults[resultID]; seen {
+					if lazyDepth == 0 {
+						// An ordinary reference to it too.
+						resultCallDeps[i].held = false
+					}
 					return nil
 				}
-				seenResults[resultID] = struct{}{}
+				seenResults[resultID] = len(resultCallDeps)
 				resultCallDeps = append(resultCallDeps, resultCallDep{
 					resultID: resultID,
 					path:     path,
+					held:     lazyDepth > 0,
 				})
 				return nil
 			}
@@ -8690,7 +8793,14 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 					if arg == nil {
 						continue
 					}
-					if err := walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value); err != nil {
+					if arg.lazyRef {
+						lazyDepth++
+					}
+					err := walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value)
+					if arg.lazyRef {
+						lazyDepth--
+					}
+					if err != nil {
 						return fmt.Errorf("arg %q: %w", arg.Name, err)
 					}
 				}
@@ -8957,7 +9067,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			return failPartialPublication(fmt.Errorf("retain result call ref %d: missing cached result", depID))
 		}
 		if !oc.res.deps.add(depID) {
+			if !dep.held {
+				c.unholdDepLocked(oc.res.id, depID)
+			}
 			continue
+		}
+		if dep.held {
+			c.holdDepLocked(oc.res.id, depID)
 		}
 		oc.res.dependencyOwnershipRevision++
 		c.rememberDependencyEdgeLocked(oc.res, depRes)
@@ -9166,7 +9282,7 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 
 	seen := make(map[sharedResultID]bool, len(deps))
 	edges := make([]AnyResult, 0, len(deps))
-	var owned []AnyResult
+	var owned, held []AnyResult
 	for _, dep := range deps {
 		if dep.Result == nil {
 			continue
@@ -9176,6 +9292,15 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 			return fmt.Errorf("attach dependency result %T: unexpected detached result", dep.Result)
 		}
 		if attachedDepRes.id == parent.id {
+			continue
+		}
+		if dep.Held {
+			// Added after the ordinary edges, so one of those to the same
+			// dep wins whatever the order they were returned in.
+			held = append(held, dep.Result)
+			if dep.Owned {
+				owned = append(owned, dep.Result)
+			}
 			continue
 		}
 		if alreadyOwned, ok := seen[attachedDepRes.id]; ok {
@@ -9194,6 +9319,9 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		}
 	}
 	if err := c.addExplicitDependencies(ctx, attachedSelf, edges, "attached_dependency_result"); err != nil {
+		return err
+	}
+	if err := c.addExplicitDependenciesHeld(ctx, attachedSelf, held, true, "held_dependency_result"); err != nil {
 		return err
 	}
 	// Owned deps inherit the parent's install span — failures in their

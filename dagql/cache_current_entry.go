@@ -150,6 +150,8 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 		old.deps = append(old.deps, depID)
 	}
 	cur.deps = nil
+	// The new value's dependencies say for themselves which it only holds.
+	delete(c.heldDeps, cur.id)
 	cur.dependencyOwnershipRevision++
 	cur.transferRevision++
 	if !cur.noValueLocked() {

@@ -403,7 +403,8 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	}
 	next.row = resultRowPrint(seed, row)
 	run := savedRunLocked(res)
-	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, run, res.runRan, offers); err != nil {
+	heldDeps := c.heldDeps[id]
+	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, run, res.runRan, offers, heldDeps); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
@@ -469,6 +470,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.recordDeps = make([]sharedResultID, 0, len(deps))
 			for _, depID := range res.deps {
 				result.recordDeps = append(result.recordDeps, depID)
+			}
+			for _, depID := range heldDeps {
+				result.heldDeps = append(result.heldDeps, uint64(depID))
 			}
 			result.imported = res.imported
 			result.persistDeclined = res.persistDeclined

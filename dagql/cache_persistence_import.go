@@ -209,6 +209,12 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 			// decline mark. An engine's saves name none.
 			run, runRan := env.Run, runRanBy(env.RunRan)
 			env.Run, env.RunRan = nil, 0
+			// So do the dependencies the entry only holds, before the
+			// entries' requirements are worked out from their dependencies.
+			for _, depID := range env.HeldDeps {
+				c.holdDepLocked(resultID, sharedResultID(depID))
+			}
+			env.HeldDeps = nil
 			res := &sharedResult{
 				id:                    resultID,
 				imported:              env.Imported,
@@ -828,7 +834,7 @@ func (row *importedResultRow) decode(layers *storedLayers, seed maphash.Seed) {
 		// The fields as the saved envelope carries them, before the import
 		// moves any onto the entry. Offers that can't be fingerprinted keep
 		// 0, so the save compares the record.
-		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.Run, runRanBy(row.env.RunRan), row.env.PendingOffers)
+		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.Run, runRanBy(row.env.RunRan), row.env.PendingOffers, row.env.HeldDeps)
 		if layers != nil {
 			row.holdStoredParts(layers)
 		}

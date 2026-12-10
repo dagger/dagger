@@ -122,6 +122,14 @@ type ResultCallArg struct {
 	Name        string             `json:"name,omitempty"`
 	IsSensitive bool               `json:"isSensitive,omitempty"`
 	Value       *ResultCallLiteral `json:"value,omitempty"`
+
+	// lazyRef says the argument is one its field takes by lazy reference
+	// (InputSpec.LazyRef): the call does not need the value it names to be
+	// what it is. A result the argument names is then a dependency the
+	// call's result only holds (sharedResult.heldDeps). It is known where
+	// the call is made, and not saved: a saved entry names its held
+	// dependencies itself (PersistedResultEnvelope.HeldDeps).
+	lazyRef bool
 }
 
 func (arg *ResultCallArg) cloneWith(memo resultCallCloneMemo) *ResultCallArg {
@@ -132,6 +140,7 @@ func (arg *ResultCallArg) cloneWith(memo resultCallCloneMemo) *ResultCallArg {
 		Name:        arg.Name,
 		IsSensitive: arg.IsSensitive,
 		Value:       arg.Value.cloneWith(memo),
+		lazyRef:     arg.lazyRef,
 	}
 }
 
