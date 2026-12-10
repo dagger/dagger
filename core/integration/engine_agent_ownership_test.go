@@ -22,6 +22,9 @@ type engineHoldings struct {
 	// Results is how many results the session holds, InstallSpans and
 	// LazySpans how many of its records of them.
 	Results      int
+	// CacheResults is how many results the engine's cache holds in all,
+	// whoever holds them: the session's, and those kept as cache entries.
+	CacheResults int
 	OwnerScopes  int
 	InstallSpans int
 	LazySpans    int
@@ -56,6 +59,7 @@ func (e *clientEngine) debugGet(ctx context.Context, t *testctx.T, outer *dagger
 func (e *clientEngine) holdings(ctx context.Context, t *testctx.T, outer *dagger.Client, scopes int, heap bool) engineHoldings {
 	t.Helper()
 	var ownership struct {
+		Results  int `json:"results"`
 		Sessions []struct {
 			Results      int `json:"results"`
 			OwnerScopes  int `json:"owner_scopes"`
@@ -74,6 +78,7 @@ func (e *clientEngine) holdings(ctx context.Context, t *testctx.T, outer *dagger
 	}
 	require.True(t, settled, "work still holds results of its own: %+v", ownership)
 	out := engineHoldings{
+		CacheResults: ownership.Results,
 		Results:      ownership.Sessions[0].Results,
 		OwnerScopes:  ownership.Sessions[0].OwnerScopes,
 		InstallSpans: ownership.Sessions[0].InstallSpans,
