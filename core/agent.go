@@ -1420,6 +1420,7 @@ func (rt *AgentRuntime) publishStateLocked() {
 // a state that no longer matches the conversation it is reading.
 func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[*LLM]) {
 	rt.last = next
+	rt.retain(ctx, next)
 	rt.lastRevision++
 	// Whatever input the new commit holds is the loop's own to step; only
 	// Reseed holds it back, and it marks that after committing.
@@ -1428,6 +1429,30 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
+}
+
+// retain has the session itself hold a value the entry keeps: its identity,
+// its seed, each committed conversation. The entry outlives the client that
+// produced the value: a loop runs under whichever client last started it, a
+// tool call's as often as not, and the tombstone it leaves stays addressable
+// and resumable for the rest of the session. Results that only that client
+// held go when it does (dagql.Cache.ReleaseOwnerScope), and the entry holds
+// its values as bare references, which keep nothing.
+func (rt *AgentRuntime) retain(ctx context.Context, res dagql.AnyResult) {
+	if res == nil {
+		return
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return
+	}
+	if err := cache.HoldSessionResult(dagql.WithSessionOwnerScope(ctx), md.SessionID, res); err != nil && !errors.Is(err, dagql.ErrCacheSessionReleased) {
+		slog.Warn("agent runtime: cannot retain value for the session", "agent", rt.name, "error", err)
+	}
 }
 
 // State projects the entry's lifecycle state from its facts.
@@ -1498,6 +1523,7 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 	}
 	rt.self = self
 	rt.seed = seed
+	rt.retain(ctx, self)
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
 		// is that input pending on the conversation is stepped when the loop
@@ -1937,6 +1963,8 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 // control projection, not a synthetic loop span, publishes every fresh or
 // restored dormant agent. No model loop is started by creation.
 func (rt *AgentRuntime) create(ctx context.Context, state AgentState, loopErr string) {
+	rt.retain(ctx, rt.self)
+	rt.retain(ctx, rt.seed)
 	rt.spanCtx = agentTelemetryContext(ctx)
 	rt.associateConversationLocked(ctx)
 	switch state {

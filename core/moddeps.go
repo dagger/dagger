@@ -621,10 +621,13 @@ func (b *SchemaBuilder) Schema(ctx context.Context) (*dagql.Server, error) {
 		session := currentSessionSchemaBuilderMemo(ctx)
 		if shared := session.sharedBuilder(b); shared != nil {
 			owner = shared
+			ctx = sessionMemoContext(ctx)
 		} else if owner = session.Get(b); !owner.clientOwned {
 			// No session can hold this module set's server: build it for
 			// this call alone rather than keep it on b.
 			owner = b.Clone()
+		} else {
+			ctx = sessionMemoContext(ctx)
 		}
 	}
 	srv, err := owner.lazilyLoadSchema(ctx)
@@ -715,7 +718,7 @@ func (b *SchemaBuilder) lazilyLoadSchema(ctx context.Context) (loadedSchema *dag
 		// this one waited on; the memo replaces a failed shared builder, so
 		// keep none of it here and ask the memo again next time.
 		if shared := currentSessionSchemaBuilderMemo(ctx).sharedBuilder(b); shared != nil {
-			srv, err := shared.lazilyLoadSchema(ctx)
+			srv, err := shared.lazilyLoadSchema(sessionMemoContext(ctx))
 			if err != nil {
 				return nil, err
 			}

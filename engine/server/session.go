@@ -89,6 +89,11 @@ type daggerSession struct {
 	// is cleared once the session's client scopes have drained.
 	schemaBuilderMemo atomic.Pointer[core.SchemaBuilderMemo]
 
+	// releaseResultOwnerScope releases what one of the session's clients
+	// held in the dagql cache under its own owner scope (see
+	// clientRuntime.resultOwnerScope). Nil in sessions built without a cache.
+	releaseResultOwnerScope func(scope string)
+
 	// wcprofEnabled means this session opted into wall-clock profiling
 	// (ClientMetadata.Profile); work for all its clients (including nested
 	// module/SDK clients) is recorded even when engine-global recording is
@@ -463,6 +468,13 @@ type clientRuntime struct {
 	// If the client is itself from a function call in a user module, this is set with the
 	// metadata of that ongoing function call
 	fnCall *core.FunctionCall
+
+	// resultOwnerScope is the dagql owner scope the client's requests claim
+	// results under (dagql.WithOwnerScope), released when the runtime is
+	// reclaimed (releaseClientResults). It is the client's ID for a client
+	// that runs a module function call, and empty, the session's own scope,
+	// for every other: see clientResultOwnerScope. Set at initialization.
+	resultOwnerScope string
 
 	// gitIdentityDecisions remembers the owner's answers to Git identity
 	// requests by the call that asked (see gitIdentityMemoKey).
@@ -1606,6 +1618,13 @@ func (srv *Server) getOrCreateSessionLocked(sessionID, clientID string) (*dagger
 		interrupt:          newSessionInterrupt(),
 	}
 	sess.schemaBuilderMemo.Store(core.NewSchemaBuilderMemo())
+	if cache := srv.engineCache; cache != nil {
+		sess.releaseResultOwnerScope = func(scope string) {
+			if err := cache.ReleaseOwnerScope(context.Background(), sessionID, scope); err != nil {
+				slog.Warn("error releasing a reclaimed client's cache results", "session", sessionID, "client", scope, "error", err)
+			}
+		}
+	}
 	sess.lifecycleMu.Lock()
 	srv.daggerSessions[sessionID] = sess
 	return sess, true, nil
@@ -1804,6 +1823,7 @@ func (srv *Server) initializeClientRuntime(
 	}
 
 	client.fnCall = opts.FunctionCall
+	client.resultOwnerScope = clientResultOwnerScope(client)
 
 	// setup the graphql server + module/function state for the client
 	client.dagqlRoot = core.NewRoot(srv)
@@ -3230,6 +3250,10 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 
 	// make query available via context to all APIs
 	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
+	// What the client's requests obtain from the cache, the client holds.
+	if client.resultOwnerScope != "" {
+		ctx = dagql.WithOwnerScope(ctx, client.resultOwnerScope)
+	}
 	if client.fnCall != nil && client.fnCall.ResultScope != nil {
 		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
 	}

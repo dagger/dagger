@@ -40,7 +40,7 @@ func memoizedModType(ctx context.Context, mod *userMod, def *TypeDef, checkDirec
 	if entry.loaded {
 		return entry.typ, entry.ok, nil
 	}
-	typ, ok, err := mod.modTypeFor(ctx, def, checkDirectDeps)
+	typ, ok, err := mod.modTypeFor(sessionMemoContext(ctx), def, checkDirectDeps)
 	if err == nil {
 		entry.typ, entry.ok, entry.loaded = typ, ok, true
 	}
@@ -58,7 +58,9 @@ type canonicalArgType struct {
 // serves no purpose. Keep this metadata in the session, alongside its schema
 // memo, while leaving clients, fields and query roots independent.
 func canonicalFunctionArgType(ctx context.Context, mod Mod, authored dagql.ObjectResult[*TypeDef]) (*TypeDef, error) {
+	resolveCtx := ctx
 	resolve := func() (*TypeDef, error) {
+		ctx := resolveCtx
 		typ, ok, err := mod.ModTypeFor(ctx, authored.Self(), true)
 		if err != nil {
 			return nil, err
@@ -88,7 +90,18 @@ func canonicalFunctionArgType(ctx context.Context, mod Mod, authored dagql.Objec
 	// Module identity includes its exact dependency graph; authored type
 	// identity includes optionality and any defaults merged before installation.
 	key := fmt.Sprintf("%d:%d:%s", moduleID.EngineResultID(), typeID.EngineResultID(), dag.View)
+	resolveCtx = sessionMemoContext(ctx)
 	return memo.canonicalArgType(key, resolve)
+}
+
+// sessionMemoContext is the context to compute a value for the session's
+// memo under (currentSessionSchemaBuilderMemo). The session keeps the value
+// for all of its clients, and the value may refer to results its computation
+// obtained, so the session holds those: not only the client that happens to
+// compute it first, a function call's as often as not, whose results are
+// released when it is gone (dagql.Cache.ReleaseOwnerScope).
+func sessionMemoContext(ctx context.Context) context.Context {
+	return dagql.WithSessionOwnerScope(ctx)
 }
 
 func (m *SchemaBuilderMemo) canonicalArgType(key string, resolve func() (*TypeDef, error)) (*TypeDef, error) {

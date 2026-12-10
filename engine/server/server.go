@@ -1425,6 +1425,22 @@ func (srv *Server) DagqlDebugSnapshot() *dagql.EGraphDebugSnapshot {
 	return srv.engineCache.DebugEGraphSnapshot()
 }
 
+// DagqlOwnershipDebugSnapshot counts what each live session holds in the
+// dagql cache, and says whether function call clients release what they
+// held when they are reclaimed (see clientResultOwnerScope).
+type DagqlOwnershipDebugSnapshot struct {
+	ScopedResultRelease bool `json:"scoped_result_release"`
+	dagql.CacheDebugOwnership
+}
+
+func (srv *Server) DagqlOwnershipDebugSnapshot() DagqlOwnershipDebugSnapshot {
+	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease()}
+	if srv.engineCache != nil {
+		out.CacheDebugOwnership = srv.engineCache.DebugOwnership()
+	}
+	return out
+}
+
 func (srv *Server) WriteDagqlCacheDebugSnapshot(w io.Writer) error {
 	if srv.engineCache == nil {
 		return fmt.Errorf("dagql cache not available")

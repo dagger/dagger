@@ -2880,6 +2880,14 @@ type functionCallReturnState struct {
 	mu     sync.Mutex
 	set    bool
 	result functionCallReturn
+
+	// handsOff says that the call's caller takes hold of what the call
+	// returns and says when it has (see FunctionCall.AfterCallerHolds).
+	// callerHolds is set once it has, and afterCallerHolds is what waits
+	// for that.
+	handsOff         bool
+	callerHolds      bool
+	afterCallerHolds []func()
 }
 
 type functionCallReturn struct {
@@ -3041,6 +3049,74 @@ func (fnCall *FunctionCall) returnResult() (functionCallReturn, bool, error) {
 	defer fnCall.returnState.mu.Unlock()
 
 	return fnCall.returnState.result, fnCall.returnState.set, nil
+}
+
+// trackReturnHandoff has the call say when its caller holds what it returned
+// (callerHoldsReturn). A module function's call does (ModuleFunction.Call):
+// the function's clients name what they return by handle, and those results
+// must outlive the clients until the caller holds them itself.
+func (fnCall *FunctionCall) trackReturnHandoff() {
+	fnCall.returnState.mu.Lock()
+	defer fnCall.returnState.mu.Unlock()
+	fnCall.returnState.handsOff = true
+}
+
+// HandsOffReturn reports whether the call's caller takes hold of what the
+// call returns and says when it has (see AfterCallerHolds).
+func (fnCall *FunctionCall) HandsOffReturn() bool {
+	if fnCall == nil || fnCall.returnState == nil {
+		return false
+	}
+	fnCall.returnState.mu.Lock()
+	defer fnCall.returnState.mu.Unlock()
+	return fnCall.returnState.handsOff
+}
+
+// AfterCallerHolds runs f once the call's caller holds what the call
+// returned, or has given up on it: at once when that has already happened.
+// Until then, whatever the clients running the function hold must stay,
+// since the call's return names results by handle and nothing else holds
+// them. It reports false, and never runs f, for a call that doesn't hand off
+// its return (HandsOffReturn).
+func (fnCall *FunctionCall) AfterCallerHolds(f func()) bool {
+	if fnCall == nil || fnCall.returnState == nil {
+		return false
+	}
+	fnCall.returnState.mu.Lock()
+	if !fnCall.returnState.handsOff {
+		fnCall.returnState.mu.Unlock()
+		return false
+	}
+	if !fnCall.returnState.callerHolds {
+		fnCall.returnState.afterCallerHolds = append(fnCall.returnState.afterCallerHolds, f)
+		fnCall.returnState.mu.Unlock()
+		return true
+	}
+	fnCall.returnState.mu.Unlock()
+	f()
+	return true
+}
+
+// NewHandoffFunctionCallForTest returns a call that hands off its return as
+// a module function's call does, and the function its caller says it holds
+// the return with: for tests, outside this package, of what waits on that.
+func NewHandoffFunctionCallForTest(name string) (*FunctionCall, func()) {
+	fnCall := newFunctionCall(FunctionCall{Name: name})
+	fnCall.trackReturnHandoff()
+	return fnCall, fnCall.callerHoldsReturn
+}
+
+// callerHoldsReturn says that the call's caller holds what the call returned,
+// or has given up on it, and runs what waited for that (AfterCallerHolds).
+func (fnCall *FunctionCall) callerHoldsReturn() {
+	fnCall.returnState.mu.Lock()
+	waiting := fnCall.returnState.afterCallerHolds
+	fnCall.returnState.afterCallerHolds = nil
+	fnCall.returnState.callerHolds = true
+	fnCall.returnState.mu.Unlock()
+	for _, f := range waiting {
+		f()
+	}
 }
 
 type FunctionCallArgValue struct {

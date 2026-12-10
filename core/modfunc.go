@@ -1150,6 +1150,12 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		Parent:    parentJSON,
 		InputArgs: callInputs,
 	})
+	// The clients that run the function name what it returns by handle, and
+	// they are gone before the return is read here. Whatever they hold stays
+	// until this call holds what was returned (holdReturnedResults), or has
+	// no more use for it.
+	fnCall.trackReturnHandoff()
+	defer fnCall.callerHoldsReturn()
 	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
 	fnCall.composingAgentHandle = composingAgentHandle(ctx)
 	fnCall.inheritedAgentHandle = inheritedAgentHandle(ctx)
@@ -1208,6 +1214,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if returnStateErr != nil {
 		return nil, returnStateErr
 	}
+	if returnedSet {
+		holdReturnedResults(ctx, returned)
+	}
 	if err != nil {
 		if returnedSet && returned.HasError {
 			return nil, functionCallReturnError(ctx, returned, err)
@@ -1255,6 +1264,64 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
 	return returnValue, nil
+}
+
+// holdReturnedResults has the caller of a function, whose context ctx is,
+// hold every result that the function's return names by handle. The clients
+// that ran the function held those results and are gone, or soon will be,
+// and what they alone held goes with them: the return is plain JSON, so
+// nothing holds what it names until it is converted, and the references
+// inside a returned object are not read before the call's result is
+// published. The value isn't typed yet, so every string in it that is a
+// handle-form ID counts, as it does for an object's untyped fields
+// (attachModuleObjectValue).
+//
+// Holding is all this does: a handle that names nothing held anymore, or
+// isn't a result's at all, is left for the conversion to report.
+func holdReturnedResults(ctx context.Context, returned functionCallReturn) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || clientMetadata.SessionID == "" {
+		return
+	}
+	hold := func(id *call.ID) {
+		if !id.IsHandle() {
+			return
+		}
+		if _, err := cache.HoldSessionResultID(ctx, clientMetadata.SessionID, id.EngineResultID()); err != nil {
+			slog.Debug("hold result returned by function call", "resultID", id.EngineResultID(), "error", err)
+		}
+	}
+	if returned.HasError {
+		if id, err := returned.ErrorID.ID(); err == nil {
+			hold(id)
+		}
+	}
+	var walk func(value any)
+	walk = func(value any) {
+		switch value := value.(type) {
+		case string:
+			if value == "" {
+				return
+			}
+			var id call.ID
+			if err := id.Decode(value); err == nil {
+				hold(&id)
+			}
+		case []any:
+			for _, item := range value {
+				walk(item)
+			}
+		case map[string]any:
+			for _, field := range value {
+				walk(field)
+			}
+		}
+	}
+	walk(returned.Value)
 }
 
 // functionCallReturnError is the error a function call fails with when its
@@ -1379,7 +1446,13 @@ func moduleFunctionReceiverJSON(ctx context.Context, opts *CallOpts) ([]byte, er
 	if !ok {
 		return nil, fmt.Errorf("invalid converted receivers %T", res.Value())
 	}
-	return receivers.get(ctx, convertedReceiverKey{resultID: id.EngineResultID(), scope: scopeKey}, convert)
+	// The session keeps the converted receiver for its later calls, whoever
+	// makes them, and the conversion names by handle the inline objects it
+	// attaches: the session holds those, not only the client converting
+	// first, whose results may be released before the session's are.
+	return receivers.get(ctx, convertedReceiverKey{resultID: id.EngineResultID(), scope: scopeKey}, func(ctx context.Context) ([]byte, error) {
+		return convert(dagql.WithSessionOwnerScope(ctx))
+	})
 }
 
 // Serialize receivers through the same scoped conversion as object arguments.
