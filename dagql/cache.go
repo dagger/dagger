@@ -404,6 +404,11 @@ type persistedEdge struct {
 	createdAtUnixNano int64
 	expiresAtUnix     int64
 	unpruneable       bool
+	// retained says a caller asked for the edge (RetainResult): an engine
+	// opened with crash recovery saves the edge's result while it runs
+	// (SaveRetained). It is saved with the store's metadata, not the edge's
+	// row.
+	retained bool
 }
 
 // 19: self payload envelopes are version 3: attached absent values keep
@@ -823,12 +828,21 @@ func NewCache(
 		return nil, fmt.Errorf("read clean_shutdown metadata: %w", err)
 	}
 	if c.uncleanStore(found, cleanShutdownVal) {
-		c.persistenceResetReason = CachePersistenceResetUncleanShutdown
-		c.tracePersistStoreWipedUncleanShutdown(ctx, cleanShutdownVal)
-		slog.Warn("dagql persistence store marked unclean; wiping and cold-starting", "cleanShutdown", cleanShutdownVal)
 		c.readWipedCacheID(ctx)
-		if err := c.reopenWiped(ctx, dbPath, "close db before wipe", "wipe unclean persistence db"); err != nil {
-			return nil, err
+		if c.recoverRetainedStore(ctx, dbPath) {
+			// The store is now the one the previous process saved its
+			// retained results to while it ran (see the retained store):
+			// it is restored below as any store is, and a restore that
+			// fails discards everything, as it always did.
+			c.recoveredRetained = true
+			slog.Warn("dagql persistence store marked unclean; restoring only the retained results saved while the engine ran", "cleanShutdown", cleanShutdownVal)
+		} else {
+			c.persistenceResetReason = CachePersistenceResetUncleanShutdown
+			c.tracePersistStoreWipedUncleanShutdown(ctx, cleanShutdownVal)
+			slog.Warn("dagql persistence store marked unclean; wiping and cold-starting", "cleanShutdown", cleanShutdownVal)
+			if err := c.reopenWiped(ctx, dbPath, "close db before wipe", "wipe unclean persistence db"); err != nil {
+				return nil, err
+			}
 		}
 		db = c.sqlDB
 	}
@@ -855,7 +869,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, persistSeed: c.persistSeed}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -893,6 +907,8 @@ func NewCache(
 		c.startStoredBodyWorker()
 		c.queueRestoredTaughtContent()
 	}
+	c.persistDBPath = dbPath
+	c.openRetainedStore(ctx, dbPath)
 	return c, nil
 }
 
@@ -2428,11 +2444,15 @@ func (c *Cache) RetainResult(ctx context.Context, res AnyResult) (created bool, 
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, fmt.Errorf("retain result: result %d was already collected", shared.id)
 	}
-	if _, found := c.persistedEdgesByResult[shared.id]; found {
-		return false, nil
+	_, found := c.persistedEdgesByResult[shared.id]
+	if !found {
+		c.upsertPersistedEdgeLocked(ctx, shared, 0, false)
 	}
-	c.upsertPersistedEdgeLocked(ctx, shared, 0, false)
-	return true, nil
+	if edge, ok := c.persistedEdgesByResult[shared.id]; ok && !edge.retained {
+		edge.retained = true
+		c.persistedEdgesByResult[shared.id] = edge
+	}
+	return !found, nil
 }
 
 // holdDepLocked records that the entry numbered parentID only holds its
@@ -2581,6 +2601,10 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 	c.unlockGraphAs(step)
 	if c.testAfterRetentionDrop != nil {
 		c.testAfterRetentionDrop(resultID)
+	}
+	if edge.retained {
+		// The retained store still holds it, and what only it owned.
+		c.SaveRetained()
 	}
 
 	// The entry is gone, so what it held is released even if the prune is
@@ -3516,6 +3540,16 @@ type Cache struct {
 	// does those of an entry still being attached (persistCurrentState).
 	// Only the saver writes it, between two reads of the store.
 	persistRefused map[sharedResultID]struct{}
+	// recoveryToken is the token an engine's cache was opened with
+	// (WithCrashRecovery), retained the store it then saves its retained
+	// results to while it runs, and recoveredRetained whether this start
+	// restored such a store in place of an unclean one (see the retained
+	// store, cache_retained_store.go). persistDBPath is where the cache's
+	// own store is.
+	recoveryToken     string
+	retained          *retainedStore
+	recoveredRetained bool
+	persistDBPath     string
 	// testPersistPrints are, in tests that note always, what the last save
 	// read (persistPrints). Only the saver uses them.
 	testPersistPrints *persistPrints
@@ -7375,6 +7409,7 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 		c.closePartPrefetch()
 		c.closeStoredBodies()
 		c.partReads.flush()
+		c.stopRetainedSaves()
 		if err := c.waitForQuiescence(ctx); err != nil {
 			slog.Error("dagql cache close failed waiting for quiescence; persistence will remain dirty", "err", err)
 			c.closeErr = errors.Join(c.closeErr, fmt.Errorf("wait for dagql cache quiescence: %w", err))
@@ -7389,6 +7424,9 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 				c.closeErr = errors.Join(c.closeErr, err)
 			}
 		}
+		// A stop that is not clean leaves the retained store for the next
+		// start; after a clean one the store below holds everything.
+		c.closeRetainedStore(c.persistDBPath, c.closeErr == nil)
 		if c.closeErr != nil {
 			if closeErr := closeCacheDBs(c.sqlDB, c.pdb); closeErr != nil {
 				slog.Error("failed to close dagql persistence databases after cache close error", "err", closeErr)
@@ -7427,6 +7465,7 @@ func (c *Cache) CloseDiscardingPersistence() error {
 		c.closeStoredBodies()
 		// Nothing is reported for a cache whose state is discarded.
 		c.stopOwedPartReports()
+		c.closeRetainedStore(c.persistDBPath, true)
 		slog.Info(
 			"discarding dagql cache without persistence",
 			"hasSQLDB", c.sqlDB != nil,

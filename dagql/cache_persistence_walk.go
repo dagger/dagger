@@ -157,6 +157,12 @@ type persistRead struct {
 	// prints are, in tests that note always, each unit's fingerprint of
 	// what changes under egraphMu held for writing (checkPersistNotes).
 	prints *persistPrints
+	// onlyRetained says the read is of the retained roots' closure alone,
+	// for a save of those while the engine runs (SaveRetained): only they
+	// start the closure. refused are then the entries an earlier attempt of
+	// that save could not write, as Cache.persistRefused are a stop's.
+	onlyRetained bool
+	refused      map[sharedResultID]struct{}
 }
 
 // persistEntryRead is what a save read of one entry.
@@ -166,8 +172,9 @@ type persistEntryRead struct {
 	// is read of one it didn't.
 	present bool
 	// valid says the entry is attached cleanly with its payload prepared,
-	// root that it is a stored root.
-	valid, root bool
+	// root that it is a stored root, and retained that a caller asked for
+	// that root (RetainResult).
+	valid, root, retained bool
 	// edges and classes are where its ownership edges and its output
 	// classes are, in the read's edges and ids.
 	edgeAt, edgeN   int32
@@ -294,7 +301,11 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	// Cloud's numbers: one refused at its preparation
 	// (prepareMergedPayloadsForSave) is left out, with all that owns it.
 	e.valid = res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
-	if _, refused := c.persistRefused[id]; refused {
+	refused := c.persistRefused
+	if rd.onlyRetained {
+		refused = rd.refused
+	}
+	if _, refused := refused[id]; refused {
 		// Its record could not be encoded in this save's earlier attempt:
 		// it is left out too, with all that owns it.
 		e.valid = false
@@ -361,7 +372,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	var edge *persistdb.MirrorPersistedEdge
 	var edgePrint rowsPrint
 	if pe, root := c.persistedEdgesByResult[id]; root {
-		e.root = true
+		e.root, e.retained = true, pe.retained
 		edge = &persistdb.MirrorPersistedEdge{
 			ResultID:          int64(id),
 			CreatedAtUnixNano: pe.createdAtUnixNano,
@@ -975,8 +986,19 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 	selected := make([]bool, len(entries))
 	var stack []int32
 	for i := range entries {
-		if entries[i].root && !invalid[i] {
-			stack = append(stack, int32(i))
+		e := &entries[i]
+		if !e.root || (rd.onlyRetained && !e.retained) {
+			continue
+		}
+		if invalid[i] {
+			if e.retained {
+				snapshot.retainedLeftOut = append(snapshot.retainedLeftOut, e.id)
+			}
+			continue
+		}
+		stack = append(stack, int32(i))
+		if e.retained {
+			snapshot.retainedRoots = append(snapshot.retainedRoots, uint64(e.id))
 		}
 	}
 	kept := 0

@@ -268,7 +268,7 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 		return err
 	}
 	if !c.blobBacked {
-		if err := checkSavedRecord(resultSnapshot, &encoding); err != nil {
+		if err := checkSavedRecord(resultSnapshot, &encoding, runningSave(ctx)); err != nil {
 			return fmt.Errorf("persist result %d: %w", resultSnapshot.resultID, err)
 		}
 	}
@@ -285,7 +285,12 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 // (persistCurrentState): those roots are values no persistable field
 // returned, kept by a caller (RetainResult), whose dependencies were never
 // saved before.
-func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEncoding) error {
+//
+// A save made while the engine runs (immutableOnly) also refuses a record
+// that owns local mutable storage, a cache volume's or a mirror's: such a
+// save is what a start after a crash keeps, and what was being written when
+// the engine died is not to be kept.
+func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEncoding, immutableOnly bool) error {
 	env := encoding.Envelope
 	for _, offer := range env.PendingOffers {
 		if err := validateOfferReferences(offer); err != nil {
@@ -311,6 +316,10 @@ func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEn
 		case PersistedRefChild, PersistedRefCall:
 			if !slices.Contains(result.recordDeps, sharedResultID(ref.ResultID)) {
 				return fmt.Errorf("reference %s to %d is not a direct dependency", ref.Path, ref.ResultID)
+			}
+		case PersistedRefLocalBacking:
+			if immutableOnly {
+				return fmt.Errorf("%w: storage role %q at %s", errMutableStorage, ref.Role, ref.Path)
 			}
 		}
 		return nil
@@ -359,6 +368,14 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	if c.blobBacked {
 		if err := q.UpsertMeta(ctx, persistdb.MetaKeyBundleWrites, strconv.FormatUint(snapshot.writes, 10)); err != nil {
 			return fmt.Errorf("save write count: %w", err)
+		}
+	} else {
+		retained, err := json.Marshal(snapshot.retainedRoots)
+		if err != nil {
+			return fmt.Errorf("save retained roots: %w", err)
+		}
+		if err := q.UpsertMeta(ctx, persistdb.MetaKeyRetainedRoots, string(retained)); err != nil {
+			return fmt.Errorf("save retained roots: %w", err)
 		}
 	}
 
@@ -679,8 +696,11 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 	}
 	// Shutdown has drained cache operations, but diagnostic readers can still
 	// briefly hold object latches. This permission belongs only to the persister,
-	// never to live capture through the same codec.
-	ctx = context.WithValue(ctx, quiescentPersistKey{}, true)
+	// never to live capture through the same codec, nor to a save made while
+	// the engine runs (SaveRetained), which leaves out what is in use.
+	if !runningSave(ctx) {
+		ctx = context.WithValue(ctx, quiescentPersistKey{}, true)
+	}
 	if !snapshot.hasValue || snapshot.self == nil {
 		// A row without a value is an attached absent value: it keeps its
 		// identity and recorded call so restart restores the same row. The

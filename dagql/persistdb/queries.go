@@ -22,6 +22,15 @@ const (
 	// change stamp: a restored cache counts on from it, so a stored
 	// bundle's position taken before a restart compares after it.
 	MetaKeyBundleWrites = "bundle_writes"
+	// MetaKeyRetainedRoots is the numbers, as a JSON list, of the stored
+	// roots a caller asked the cache to keep for their own sake
+	// (Cache.RetainResult), which an engine also saves while it runs.
+	MetaKeyRetainedRoots = "retained_roots"
+	// MetaKeyRecoveryToken is, in the store an engine saves its retained
+	// roots to while it runs, the token the engine was opened with
+	// (WithCrashRecovery): the state of what the store's rows refer to
+	// outside the store.
+	MetaKeyRecoveryToken = "recovery_token"
 )
 
 const selectMeta = `SELECT key, value FROM meta WHERE key = ?`
