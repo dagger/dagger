@@ -1,0 +1,21 @@
+kind: Changed
+body: |
+  A Dang module's functions now read the module's own objects in the engine
+  instead of each receiving a copy of their fields, so many calls at once on a
+  large object share one. A call of a public function on an object the engine
+  handed the function or returned to it, other than on `self` or by bare name,
+  now goes through the engine like any caller's: it is cached by the function's
+  `@cache` policy, shows in traces, and a collection's `@get` refuses a key
+  outside the current selection. A `@generate` function still returns its
+  changeset. Private functions, functions that take a block, functions whose
+  result holds an interface or union, and calls given a value the module built
+  or changed still run in place, as do calls that leave out a `Workspace`
+  argument. An error raised in a
+  call that goes through the engine comes back as an engine error: `rescue` of
+  `Error` still catches it, but a `rescue` that matches the module's own error
+  type no longer does, and its message ends with the engine's
+  `[traceparent:…]` reference, as other engine calls' errors do.
+time: 2026-12-08T09:00:00Z
+custom:
+  Author: sipsma
+  PR: ""

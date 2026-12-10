@@ -87,6 +87,13 @@ func (sdk *dangSDK) AlwaysEnablesSelfCalls() bool {
 	return true
 }
 
+// ReceivesModuleObjectIDs reports that a Dang module's functions are called
+// with the IDs of the module's own objects: the interpreter runs in the engine
+// and reads them there, once for the calls that share them.
+func (sdk *dangSDK) ReceivesModuleObjectIDs() bool {
+	return true
+}
+
 func (sdk *dangSDK) RequiredClientGenerationFiles(_ context.Context) (dagql.Array[dagql.String], error) {
 	return dagql.NewStringArray(), nil
 }

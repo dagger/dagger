@@ -194,7 +194,15 @@ func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]
 
 		name := arg.metadata.OriginalName
 
-		converted, err := arg.modType.ConvertToSDKInput(ctx, input.Value)
+		var (
+			converted any
+			err       error
+		)
+		if fn.mod.Self().receivesObjectIDs() {
+			converted, err = sdkInputWithObjectIDs(ctx, fn.mod, arg.modType, input.Value)
+		} else {
+			converted, err = arg.modType.ConvertToSDKInput(ctx, input.Value)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("convert arg %q: %w", input.Name, err)
 		}
@@ -1085,7 +1093,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}()
 
-	parentJSON, err := moduleFunctionReceiverJSON(ctx, opts)
+	parentJSON, err := moduleFunctionReceiver(ctx, fn.mod, fn.objDef, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1217,6 +1225,23 @@ func functionCallReturnError(ctx context.Context, returned functionCallReturn, r
 		return err
 	}
 	return dagErr
+}
+
+// moduleFunctionReceiver is the receiver a function of mod is called with: its
+// fields as JSON or, for an SDK that reads objects in the engine, its ID.
+func moduleFunctionReceiver(ctx context.Context, mod dagql.ObjectResult[*Module], def *ObjectTypeDef, opts *CallOpts) ([]byte, error) {
+	if def != nil && mod.Self().receivesObjectIDs() {
+		if _, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); ok {
+			id, named, err := ownModuleObjectID(ctx, mod, def, opts.ParentTyped)
+			if err != nil {
+				return nil, fmt.Errorf("convert receiver: %w", err)
+			}
+			if named {
+				return json.Marshal(id)
+			}
+		}
+	}
+	return moduleFunctionReceiverJSON(ctx, opts)
 }
 
 // A receiver's SDK form depends on the receiver result and the active result

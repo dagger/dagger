@@ -549,6 +549,7 @@ type persistedModuleSourceSDKCapabilities struct {
 	ModuleInitializer bool `json:"moduleInitializer,omitempty"`
 	ClientInitializer bool `json:"clientInitializer,omitempty"`
 	RuntimeTarget     bool `json:"runtimeTarget,omitempty"`
+	ModuleObjectIDs   bool `json:"moduleObjectIDs,omitempty"`
 }
 
 type persistedModuleSourcePayload struct {
@@ -601,6 +602,7 @@ type persistedModuleSourceLazySDK struct {
 
 var _ SDK = (*persistedModuleSourceLazySDK)(nil)
 var _ selfCallsAlwaysEnabler = (*persistedModuleSourceLazySDK)(nil)
+var _ moduleObjectIDSDK = (*persistedModuleSourceLazySDK)(nil)
 
 func (sdk *persistedModuleSourceLazySDK) CloneForModuleSource(src *ModuleSource) SDK {
 	if sdk == nil {
@@ -616,6 +618,10 @@ func (sdk *persistedModuleSourceLazySDK) CloneForModuleSource(src *ModuleSource)
 
 func (sdk *persistedModuleSourceLazySDK) AlwaysEnablesSelfCalls() bool {
 	return sdk != nil && sdk.capabilities.SelfCallsAlways
+}
+
+func (sdk *persistedModuleSourceLazySDK) ReceivesModuleObjectIDs() bool {
+	return sdk != nil && sdk.capabilities.ModuleObjectIDs
 }
 
 func (sdk *persistedModuleSourceLazySDK) load(ctx context.Context) (SDK, error) {
@@ -962,6 +968,10 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		_, hasModuleInitializer := src.SDKImpl.AsModuleInitializer()
 		_, hasClientInitializer := src.SDKImpl.AsClientInitializer()
 		_, hasRuntimeTarget := src.SDKImpl.AsRuntimeTarget()
+		objectIDs := false
+		if ids, ok := src.SDKImpl.(moduleObjectIDSDK); ok && ids.ReceivesModuleObjectIDs() {
+			objectIDs = true
+		}
 		payload.SDKCapabilities = &persistedModuleSourceSDKCapabilities{
 			Runtime:           hasRuntime,
 			ModuleTypes:       hasModuleTypes,
@@ -971,6 +981,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			ModuleInitializer: hasModuleInitializer,
 			ClientInitializer: hasClientInitializer,
 			RuntimeTarget:     hasRuntimeTarget,
+			ModuleObjectIDs:   objectIDs,
 		}
 	}
 	if src.ContextDirectory.Self() != nil {

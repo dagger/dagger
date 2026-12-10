@@ -756,7 +756,7 @@ func callEntrypointMethod(
 		name:         moduleContext.Self().Name(),
 		originalName: moduleContext.Self().OriginalName,
 		namer:        moduleContext.Self().Namer(),
-	})
+	}, nil)
 }
 
 func entrypointJSONResult(value dang.Value) ([]byte, error) {

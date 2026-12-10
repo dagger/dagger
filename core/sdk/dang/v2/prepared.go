@@ -29,9 +29,16 @@ import (
 // An edited module is a new identity, so a long session can see many
 // identities for one module. Only the maxPreparedDangPrograms most recently
 // used of them are kept per module; see preparedDangPrograms.
-func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVersion string, schema dagql.Result[*core.File], module dagql.ObjectResult[*core.Module]) (dang.ValueScope, error) {
+//
+// A module whose top level only declares is also evaluated once for the
+// session's calls, which then share the objects built in that evaluation, also
+// returned; any other module is evaluated for each call.
+func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVersion string, schema dagql.Result[*core.File], module dagql.ObjectResult[*core.Module]) (dang.ValueScope, *builtObjects, error) {
 	dir := staged.dir
-	run := func() (dang.ValueScope, error) { return dang.RunDir(ctx, dir, false) }
+	run := func() (dang.ValueScope, *builtObjects, error) {
+		env, err := dang.RunDir(ctx, dir, false)
+		return env, nil, err
+	}
 	_, cacheErr := dagql.EngineCache(ctx)
 	metadata, metadataErr := engine.ClientMetadataFromContext(ctx)
 	if cacheErr != nil || metadataErr != nil {
@@ -43,7 +50,7 @@ func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVers
 	}
 	schemaKey, err := schemaID.Encode()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	self := module.Self()
 	if self == nil {
@@ -51,7 +58,7 @@ func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVers
 	}
 	modKey := preparedDangKey(metadata.SessionID, self.Name(), self.OriginalName)
 	key := preparedDangCompilationKey(staged, engineVersion, schemaKey)
-	program, err := cachedPreparedDangDir(ctx, modKey, key, func(ctx context.Context) (*dang.PreparedDirectory, error) {
+	build, err := cachedPreparedDangBuild(ctx, modKey, key, func(ctx context.Context) (*dang.PreparedDirectory, error) {
 		program, err := dang.PrepareDir(ctx, dir)
 		if errors.Is(err, dang.ErrUnpreparableDirectory) {
 			return nil, nil
@@ -59,13 +66,52 @@ func runPreparedDangDir(ctx context.Context, staged stagedDangSource, engineVers
 		return program, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if program == nil {
+	if build.program == nil {
 		return run()
 	}
+	if env, built, shared, err := build.share(ctx, dir); shared || err != nil {
+		return env, built, err
+	}
 	// Evaluation failures must not fall back and repeat initializers/effects.
-	return program.Evaluate(ctx)
+	env, err := build.program.Evaluate(ctx)
+	return env, nil, err
+}
+
+// dangSharedEvaluation is the one evaluation of a compiled module that its
+// calls share, if its top level only declares.
+type dangSharedEvaluation struct {
+	mu           sync.Mutex
+	decided      bool
+	declarations bool
+	env          dang.ValueScope
+	built        *builtObjects
+}
+
+// share returns the compiled module's shared evaluation, evaluating it on first
+// use. It reports false for a module whose calls each need their own. A failed
+// evaluation is not kept.
+func (b *preparedDangBuild) share(ctx context.Context, dir string) (dang.ValueScope, *builtObjects, bool, error) {
+	s := &b.shared
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.decided {
+		s.declarations = dangDeclarationsOnly(ctx, dir)
+		s.decided = true
+	}
+	if !s.declarations {
+		return nil, nil, false, nil
+	}
+	if s.env == nil {
+		env, err := b.program.Evaluate(ctx)
+		if err != nil {
+			return nil, nil, true, err
+		}
+		s.env = env
+		s.built = newBuiltObjects()
+	}
+	return s.env, s.built, true, nil
 }
 
 // preparedDangCompilationKey identifies the compilation of the staged source
@@ -91,10 +137,24 @@ func preparedDangKey(parts ...string) string {
 // include the session. The session owns one preparedDangPrograms per module,
 // released with it.
 func cachedPreparedDangDir(ctx context.Context, modKey, key string, prepare func(context.Context) (*dang.PreparedDirectory, error)) (*dang.PreparedDirectory, error) {
+	build, err := cachedPreparedDangBuild(ctx, modKey, key, prepare)
+	if err != nil {
+		return nil, err
+	}
+	return build.program, nil
+}
+
+// cachedPreparedDangBuild is cachedPreparedDangDir, with what the session keeps
+// with the program.
+func cachedPreparedDangBuild(ctx context.Context, modKey, key string, prepare func(context.Context) (*dang.PreparedDirectory, error)) (*preparedDangBuild, error) {
 	cache, cacheErr := dagql.EngineCache(ctx)
 	metadata, metadataErr := engine.ClientMetadataFromContext(ctx)
 	if cacheErr != nil || metadataErr != nil {
-		return prepare(ctx)
+		program, err := prepare(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &preparedDangBuild{program: program}, nil
 	}
 	result, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, "native-dang-prepared-module:"+modKey, func(context.Context) (any, error) {
 		return &preparedDangPrograms{}, nil
@@ -137,13 +197,18 @@ type preparedDangBuild struct {
 	// joined counts the calls that found the compilation kept; guarded by
 	// preparedDangPrograms.mu.
 	joined int
+
+	shared dangSharedEvaluation
 }
 
-func (p *preparedDangPrograms) get(ctx context.Context, key string, prepare func(context.Context) (*dang.PreparedDirectory, error)) (*dang.PreparedDirectory, error) {
+func (p *preparedDangPrograms) get(ctx context.Context, key string, prepare func(context.Context) (*dang.PreparedDirectory, error)) (*preparedDangBuild, error) {
 	for {
 		build, owner := p.acquire(key)
 		if owner {
-			return p.prepare(ctx, build, prepare)
+			if _, err := p.prepare(ctx, build, prepare); err != nil {
+				return nil, err
+			}
+			return build, nil
 		}
 		select {
 		case <-build.done:
@@ -151,7 +216,7 @@ func (p *preparedDangPrograms) get(ctx context.Context, key string, prepare func
 			return nil, context.Cause(ctx)
 		}
 		if build.err == nil {
-			return build.program, nil
+			return build, nil
 		}
 		// A preparation that failed once its own caller was canceled, with
 		// whatever cause, says nothing about this one, which prepares again.

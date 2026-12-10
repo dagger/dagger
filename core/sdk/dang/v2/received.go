@@ -347,19 +347,21 @@ func receivedValuesEqual(a, b any) bool {
 	}
 }
 
-// decodeReceivedParent decodes a function call's parent, a JSON object, into
-// its fields.
-func decodeReceivedParent(ctx context.Context, data []byte) (map[string]any, error) {
+// decodeReceivedParent decodes a function call's parent: the ID of the engine
+// object it is, or a JSON object's fields.
+func decodeReceivedParent(ctx context.Context, data []byte) (id string, fields map[string]any, _ error) {
 	val, err := decodeReceived(ctx, data)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	switch v := val.(type) {
+	case string:
+		return v, nil, nil
 	case *receivedObject:
-		return v.fields, nil
+		return "", v.fields, nil
 	case nil:
-		return nil, nil
+		return "", nil, nil
 	default:
-		return nil, fmt.Errorf("expected an object, got %T", val)
+		return "", nil, fmt.Errorf("expected an object, got %T", val)
 	}
 }
