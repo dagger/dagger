@@ -135,6 +135,7 @@ func TestModuleSourceVersionProvenancePersistence(t *testing.T) {
 			EngineVersionOverride:               "v1.0.0-beta.26",
 			DangVersion:                         "2.0",
 			DangVersionDeclared:                 true,
+			NativeManifest:                      true,
 			ConfigDisableDefaultFunctionCaching: explicit,
 			ManifestDependencies:                []*modules.ModuleConfigDependency{{Name: "go", Source: "github.com/acme/go@v1", Pin: "1234567890abcdef"}},
 		}
@@ -157,6 +158,7 @@ func TestModuleSourceVersionProvenancePersistence(t *testing.T) {
 		require.Equal(t, src.DangVersion, got.DangVersion)
 		require.True(t, got.DangVersionDeclared)
 		require.Equal(t, src.ManifestDependencies, got.ManifestDependencies)
+		require.True(t, got.NativeManifest)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
+	dangv2 "github.com/dagger/dagger/core/sdk/dang/v2"
 	"github.com/dagger/dagger/core/sdk/sdkmeta"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
@@ -588,6 +589,17 @@ func (p *moduleMigrationPlanner) module(dir string, explicit, followDependencies
 	}
 	if err != nil {
 		return fmt.Errorf("read %s: %w", readPath, err)
+	}
+	if cfg.NativeManifest {
+		dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
+		dangConfig, err := p.readFile(dangConfigPath)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", dangConfigPath, err)
+		}
+		cfg.Dependencies, _, err = dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
+		if err != nil {
+			return err
+		}
 	}
 	if err := p.checkModulePaths(dir, cfg.Source); err != nil {
 		return err

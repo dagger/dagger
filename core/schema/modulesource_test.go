@@ -496,6 +496,26 @@ func TestDangSDKVersionMutations(t *testing.T) {
 	}
 }
 
+// A native module is written back as a version 2 manifest with a native
+// entrypoint, and stops being native when its SDK changes away from Dang.
+func TestNativeManifestModuleSource(t *testing.T) {
+	ctx, s, src := versionMutationSource(t, nil)
+	src.NativeManifest = true
+
+	got, err := s.moduleSourceWithSDK(ctx, src, struct{ Source string }{"dang"})
+	require.NoError(t, err)
+	require.True(t, got.NativeManifest)
+	cfg, err := s.buildModuleConfig(got)
+	require.NoError(t, err)
+	out, err := modules.MarshalModuleConfigForFilename(cfg, modules.Filename)
+	require.NoError(t, err)
+	require.Equal(t, "name = \"tiny\"\n\n[entrypoint]\n  kind = \"native\"\n", string(out))
+
+	got, err = s.moduleSourceWithSDK(ctx, src, struct{ Source string }{""})
+	require.NoError(t, err)
+	require.False(t, got.NativeManifest)
+}
+
 func TestDangVersionOverrideScopedMutation(t *testing.T) {
 	ctx, s, original := versionMutationSource(t, nil)
 	dag, err := core.CurrentDagqlServer(ctx)

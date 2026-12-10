@@ -7,10 +7,12 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/vito/dang/v2/pkg/dang"
 
+	"github.com/dagger/dagger/core/modules"
 	"github.com/dagger/dagger/engine"
 )
 
@@ -241,6 +243,60 @@ func resolveVersions(
 	versions.Dang = dang.VersionForConfig(ctx, &cfg)
 	versions.DangDeclared = !cfg.Dang.IsZero()
 	return versions, nil
+}
+
+// NativeModuleDependencies reads a native module's dang.toml, data, at
+// configPath (used in errors): the modules tables of the import that declares
+// its Dagger version, as dependencies, and that version, which the dang.toml
+// must declare since the manifest declares none.
+func NativeModuleDependencies(configPath string, data []byte) ([]*modules.ModuleConfigDependency, string, error) {
+	versions, err := ResolveModuleVersions(context.Background(), configPath, data, "")
+	if err != nil {
+		return nil, "", err
+	}
+	if versions.DeclaredEngine == "" {
+		return nil, "", fmt.Errorf("%s: a native module must declare its Dagger version, such as dagger = \"vX.Y.Z\" under [imports.Dagger]", configPath)
+	}
+	var raw struct {
+		Imports map[string]struct {
+			Dagger  dang.DaggerSource `toml:"dagger"`
+			Modules map[string]struct {
+				Source string `toml:"source"`
+				Pin    string `toml:"pin"`
+			} `toml:"modules"`
+		} `toml:"imports"`
+	}
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return nil, "", fmt.Errorf("parse %s: %w", configPath, err)
+	}
+
+	var declaredBy string
+	var deps []*modules.ModuleConfigDependency
+	for _, name := range slices.Sorted(maps.Keys(raw.Imports)) {
+		imp := raw.Imports[name]
+		if len(imp.Modules) == 0 {
+			continue
+		}
+		if declaredBy != "" {
+			return nil, "", fmt.Errorf("%s: imports %q and %q both declare modules; declare them under one import", configPath, declaredBy, name)
+		}
+		if imp.Dagger.VersionString() == "" {
+			return nil, "", fmt.Errorf("%s: import %q declares modules but no Dagger version", configPath, name)
+		}
+		declaredBy = name
+		for _, modName := range slices.Sorted(maps.Keys(imp.Modules)) {
+			mod := imp.Modules[modName]
+			if strings.TrimSpace(mod.Source) == "" {
+				return nil, "", fmt.Errorf("%s: module %q declares no source", configPath, modName)
+			}
+			deps = append(deps, &modules.ModuleConfigDependency{
+				Name:   modName,
+				Source: mod.Source,
+				Pin:    mod.Pin,
+			})
+		}
+	}
+	return deps, versions.DeclaredEngine, nil
 }
 
 // dangMajorMinor matches the major.minor of a version as dang.toml writes it.
