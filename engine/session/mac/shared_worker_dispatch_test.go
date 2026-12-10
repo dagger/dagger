@@ -16,9 +16,10 @@ func TestSharedWorkerBind(t *testing.T) {
 	const id = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	const workspaceParent = "/private/tmp/dagger-mac-container-0123456789abcdef0123456789abcdef"
 	lease := &sharedWorkerLease{
-		gate: &sharedWorkerGate{root: t.TempDir()},
-		id:   id,
-		slot: "1",
+		gate:      &sharedWorkerGate{root: t.TempDir()},
+		workspace: workspaceParent + "/container",
+		id:        id,
+		slot:      "1",
 	}
 	argv := []string{
 		"/usr/bin/sandbox-exec",

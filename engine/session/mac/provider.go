@@ -800,7 +800,8 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 			return err
 		}
 		defer func() {
-			workerCleanup := g.sharedContainer != nil && (g.sharedContainer.workerReady || g.sharedContainer.workerBusy)
+			workerCleanup := g.sharedContainer != nil && !g.sharedContainer.retire &&
+				(g.sharedContainer.workerReady || g.sharedContainer.workerBusy)
 			clean := rerr == nil && ctx.Err() == nil
 			if !clean && !workerCleanup {
 				rerr = errors.Join(rerr, ref.fence(ctx))
@@ -859,7 +860,13 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		return err
 	}
 	if services != nil {
-		defer func() { rerr = errors.Join(rerr, services.stop()) }()
+		defer func() {
+			cleanup := services.stop()
+			if cleanup != nil && g.sharedContainer != nil {
+				g.sharedContainer.retire = true
+			}
+			rerr = errors.Join(rerr, cleanup)
+		}()
 		if err := stream.SetHeader(metadata.Pairs(ServiceBindingHeader, "1")); err != nil {
 			return err
 		}
@@ -875,7 +882,11 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 		}
 		defer func() {
 			if !released {
-				rerr = errors.Join(rerr, g.stopNestedSession(ctx, r.Root))
+				cleanup := g.stopNestedSession(ctx, r.Root)
+				if cleanup != nil && g.sharedContainer != nil {
+					g.sharedContainer.retire = true
+				}
+				rerr = errors.Join(rerr, cleanup)
 			}
 		}()
 	}
@@ -1079,6 +1090,10 @@ func argv(args []string) string {
 }
 
 func (g *guest) sshOptions() ([]string, error) {
+	return g.sshOptionsAt(g.endpoint)
+}
+
+func (g *guest) sshOptionsAt(endpoint string) ([]string, error) {
 	opts := []string{"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"}
 	m := g.config
 	if m.RegistrationPin != "" {
@@ -1087,7 +1102,9 @@ func (g *guest) sshOptions() ([]string, error) {
 		}
 		opts = append([]string{"-F", "none", "-o", "IdentityAgent=none", "-o", "GlobalKnownHostsFile=none", "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no"}, opts...)
 	}
-	if m.IdentityFile != "" {
+	if g.sharedContainer != nil && g.sharedContainer.identityDir != "" && endpoint != g.providerEndpoint() {
+		opts = append(opts, "-o", "IdentityFile="+filepath.Join(g.sharedContainer.identityDir, "key"), "-o", "IdentitiesOnly=yes")
+	} else if m.IdentityFile != "" {
 		if m.RegistrationPin != "" {
 			opts = append(opts, "-o", "IdentityFile="+bootstrapSSHPath(m.IdentityFile))
 		} else {
@@ -1114,7 +1131,7 @@ func (g *guest) run(ctx context.Context, cmd string, stdin io.Reader) (string, e
 func (g *guest) runAt(ctx context.Context, endpoint, cmd string, stdin io.Reader) (string, error) {
 	// Client locales such as C.UTF-8 need not exist on macOS. Set the locale
 	// before running VM tools, including the worker integrity checks.
-	opts, err := g.sshOptions()
+	opts, err := g.sshOptionsAt(endpoint)
 	if err != nil {
 		return "", err
 	}
@@ -1325,7 +1342,7 @@ func (g *guest) openTunnelAt(ctx context.Context, endpoint, target string) error
 	}
 }
 func (g *guest) startTunnel(endpoint, forward string) error {
-	opts, err := g.sshOptions()
+	opts, err := g.sshOptionsAt(endpoint)
 	if err != nil {
 		return err
 	}
@@ -1357,6 +1374,9 @@ func (g *guest) release(ctx context.Context) (rerr error) {
 		err = os.RemoveAll(g.localDir)
 	}
 	if g.sharedContainer != nil {
+		if err != nil {
+			g.sharedContainer.retire = true
+		}
 		err = errors.Join(err, g.cleanupSharedContainer(ctx))
 	}
 	if g.parent != nil {

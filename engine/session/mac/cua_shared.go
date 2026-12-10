@@ -112,7 +112,7 @@ func (p *Provider) acquireSharedCua(ctx context.Context, m machine, environment,
 		// Keep them apart from legacy workers and other provider sessions.
 		version := "public-container-v2"
 		if m.sharedWorker {
-			version = "public-container-shared-worker-v1"
+			version = "public-container-shared-worker-v2"
 		}
 		key = fmt.Sprintf("%x", sha256.Sum256([]byte(version+"\x00"+p.session+"\x00"+environment+"\x00"+state)))
 	}

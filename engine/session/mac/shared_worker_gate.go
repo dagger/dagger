@@ -34,11 +34,17 @@ type sharedWorkerGate struct {
 	scheduler   *grpc.ClientConn
 	mu          sync.Mutex
 	slots       [sharedWorkerSlots]*sharedWorkerLease
+	accounts    [sharedWorkerSlots]sharedWorkerAccountInfo
+	revoked     map[string]struct{}
+	failed      bool
 }
 
 type sharedWorkerLease struct {
 	gate                         *sharedWorkerGate
 	id, user, dir, slot, backend string
+	leaseDir, workspace, keyPath string
+	homeLink                     string
+	ownedDirs                    [2]string
 	uid, gid                     int
 	ctx                          context.Context
 	cancel                       context.CancelFunc
@@ -47,6 +53,7 @@ type sharedWorkerLease struct {
 	runner     *exec.Cmd
 	runnerDone chan struct{}
 	released   bool
+	drained    bool
 
 	mu            sync.Mutex
 	closing       bool
@@ -150,8 +157,8 @@ func (l *sharedWorkerLease) start() error {
 	cmd := exec.Command(filepath.Join(sharedContainerWorkerDir, "bb_runner"), cfg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(l.uid), Gid: uint32(l.gid), Groups: []uint32{uint32(l.gid)}}}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
-	cmd.Dir = "/private/tmp/dagger-mac-" + l.id + "/home"
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + cmd.Dir}
+	cmd.Dir = filepath.Join(l.leaseDir, "home")
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + cmd.Dir, "TMPDIR=" + filepath.Join(l.leaseDir, "tmp")}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -245,7 +252,19 @@ func RunSharedMacWorkerGate(ctx context.Context, root, state string) error {
 		return err
 	}
 	defer backend.Close()
-	g := &sharedWorkerGate{root: root, state: state, scheduler: backend}
+	g := &sharedWorkerGate{root: root, state: state, scheduler: backend, revoked: make(map[string]struct{})}
+	uids := make(map[int]struct{}, len(g.accounts))
+	for i := range g.accounts {
+		account, err := lookupSharedWorkerAccount(ctx, strconv.Itoa(i))
+		if err != nil {
+			return err
+		}
+		if _, duplicate := uids[account.uid]; duplicate {
+			return errors.New("duplicate shared Mac runner account UID")
+		}
+		uids[account.uid] = struct{}{}
+		g.accounts[i] = account
+	}
 	for i := range g.slots {
 		lis, err := net.Listen("unix", filepath.Join(g.slotDir(strconv.Itoa(i)), "ctl", "gate"))
 		if err != nil {
@@ -312,7 +331,7 @@ func InvokeSharedMacWorkerGate(ctx context.Context, root, raw string, out io.Wri
 		return errors.New(r.Error)
 	}
 	if r.Slot != "" {
-		_, err = fmt.Fprintln(out, r.Slot)
+		_, err = fmt.Fprintln(out, sharedWorkerSlotResult+r.Slot)
 	}
 	return err
 }
