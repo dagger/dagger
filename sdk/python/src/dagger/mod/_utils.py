@@ -58,7 +58,7 @@ def to_camel_case(s: str) -> str:
 
 def normalize_name(name: str) -> str:
     """Remove the last underscore, used to avoid conflicts with reserved words."""
-    if name.endswith("_") and name[-2] != "_" and not name.startswith("_"):
+    if name.endswith("_") and not name.startswith("_") and name[-2] != "_":
         return name.removesuffix("_")
     return name
 
