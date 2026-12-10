@@ -214,6 +214,22 @@ type TypescriptClientDev {
       # quietly resolve a different typescript or session than the one the
       # package was built and tested against.
       .withExec(["npm", "ci", "--no-audit", "--no-fund"])
+
+    if (isSemver(sourceTag)) {
+      # Stamped before the build, not after: `files` ships only dist/ and there
+      # is no prepack step, so a constant written later never reaches the
+      # tarball. The committed placeholder cannot carry it either — only the tag
+      # being published knows which engine these bindings describe, and a client
+      # resolving them has to be served that release's view rather than whatever
+      # @dagger.io/session was built against.
+      build = build.withNewFile(
+        "engineVersion.ts",
+        "export const ENGINE_VERSION = \"v" + versionFlag + "\"\n",
+      )
+      null
+    }
+
+    build = build
       .withExec(["npm", "run", "build"])
       # --allow-same-version so a re-run is not fatal: the committed manifest
       # records the last release, so it already holds this version whenever a
