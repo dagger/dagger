@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -232,20 +233,29 @@ func (c *Cache) debugSessionResultsSnapshot() []CacheDebugSessionResults {
 	}
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
-	if len(c.sessionResultIDsBySession) == 0 {
+	// A session holds what any of its owner scopes does.
+	bySession := map[string]map[sharedResultID]struct{}{}
+	c.eachSessionResultEdgesLocked(func(sessionID, _ string, resultIDs map[sharedResultID]struct{}) bool {
+		if len(resultIDs) == 0 {
+			return true
+		}
+		held := bySession[sessionID]
+		if held == nil {
+			held = make(map[sharedResultID]struct{}, len(resultIDs))
+			bySession[sessionID] = held
+		}
+		for resultID := range resultIDs {
+			held[resultID] = struct{}{}
+		}
+		return true
+	})
+	if len(bySession) == 0 {
 		return nil
 	}
-	sessionIDs := make([]string, 0, len(c.sessionResultIDsBySession))
-	for sessionID := range c.sessionResultIDsBySession {
-		sessionIDs = append(sessionIDs, sessionID)
-	}
-	slices.Sort(sessionIDs)
+	sessionIDs := slices.Sorted(maps.Keys(bySession))
 	out := make([]CacheDebugSessionResults, 0, len(sessionIDs))
 	for _, sessionID := range sessionIDs {
-		resultIDs := c.sessionResultIDsBySession[sessionID]
-		if len(resultIDs) == 0 {
-			continue
-		}
+		resultIDs := bySession[sessionID]
 		sharedResultIDs := make([]uint64, 0, len(resultIDs))
 		for resultID := range resultIDs {
 			sharedResultIDs = append(sharedResultIDs, uint64(resultID))
@@ -255,6 +265,100 @@ func (c *Cache) debugSessionResultsSnapshot() []CacheDebugSessionResults {
 			SessionID:       sessionID,
 			SharedResultIDs: sharedResultIDs,
 		})
+	}
+	return out
+}
+
+// CacheDebugSessionOwnership counts what one session holds in the cache: a
+// cheap summary of the tables that grow with a session's work.
+type CacheDebugSessionOwnership struct {
+	SessionID string `json:"session_id"`
+	// Results is how many distinct results the session holds, through its
+	// own scope or any owner scope.
+	Results int `json:"results"`
+	// SessionEdges is how many of them the session's own scope holds, and
+	// ScopedEdges how many edges its OwnerScopes other scopes hold.
+	SessionEdges int `json:"session_edges"`
+	OwnerScopes  int `json:"owner_scopes"`
+	ScopedEdges  int `json:"scoped_edges"`
+	// InstallSpanResults is how many (scope, result) pairs have recorded
+	// install spans, and InstallSpans how many spans they record in all.
+	InstallSpanResults int `json:"install_span_results"`
+	InstallSpans       int `json:"install_spans"`
+	LazySpans          int `json:"lazy_spans"`
+	LazyAnchors        int `json:"lazy_anchors"`
+}
+
+// CacheDebugOwnership is the /debug/dagql/ownership snapshot.
+type CacheDebugOwnership struct {
+	// Results is how many results the cache holds in all, whoever holds
+	// them.
+	Results  int                          `json:"results"`
+	Sessions []CacheDebugSessionOwnership `json:"sessions"`
+}
+
+// DebugOwnership counts what each live session holds.
+func (c *Cache) DebugOwnership() CacheDebugOwnership {
+	if c == nil {
+		return CacheDebugOwnership{}
+	}
+	read := c.readGraphAs(workOther)
+	total := len(c.resultsByID)
+	read.Unlock()
+
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	bySession := map[string]*CacheDebugSessionOwnership{}
+	session := func(sessionID string) *CacheDebugSessionOwnership {
+		s := bySession[sessionID]
+		if s == nil {
+			s = &CacheDebugSessionOwnership{SessionID: sessionID}
+			bySession[sessionID] = s
+		}
+		return s
+	}
+	distinct := map[string]map[sharedResultID]struct{}{}
+	c.eachSessionResultEdgesLocked(func(sessionID, scope string, resultIDs map[sharedResultID]struct{}) bool {
+		s := session(sessionID)
+		if scope == "" {
+			s.SessionEdges += len(resultIDs)
+		} else {
+			s.OwnerScopes++
+			s.ScopedEdges += len(resultIDs)
+		}
+		held := distinct[sessionID]
+		if held == nil {
+			held = make(map[sharedResultID]struct{}, len(resultIDs))
+			distinct[sessionID] = held
+		}
+		for resultID := range resultIDs {
+			held[resultID] = struct{}{}
+		}
+		return true
+	})
+	for sessionID, held := range distinct {
+		session(sessionID).Results = len(held)
+	}
+	for sessionID, byScope := range c.sessionResultInstallSpans {
+		s := session(sessionID)
+		for _, byResult := range byScope {
+			s.InstallSpanResults += len(byResult)
+			for _, installs := range byResult {
+				for range installs.all {
+					s.InstallSpans++
+				}
+			}
+		}
+	}
+	for sessionID, spans := range c.sessionLazySpansBySession {
+		session(sessionID).LazySpans = len(spans)
+	}
+	for sessionID, anchors := range c.sessionLazyAnchors {
+		session(sessionID).LazyAnchors = len(anchors)
+	}
+	out := CacheDebugOwnership{Results: total, Sessions: make([]CacheDebugSessionOwnership, 0, len(bySession))}
+	for _, sessionID := range slices.Sorted(maps.Keys(bySession)) {
+		out.Sessions = append(out.Sessions, *bySession[sessionID])
 	}
 	return out
 }
