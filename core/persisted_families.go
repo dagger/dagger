@@ -75,6 +75,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	{Name: "core.FunctionCall", Typed: (*FunctionCall)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.FunctionCallArgValue", Typed: (*FunctionCallArgValue)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.SourceMap", Typed: (*SourceMap)(nil), Visitor: dagql.PersistedNoReferences{}},
+	{Name: "core.LLM", Typed: (*LLM)(nil), Visitor: persistedLLMVisitor},
 	{Name: "core.LLMTokenUsage", Typed: (*LLMTokenUsage)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.LLMContent", Typed: (*LLMContent)(nil), Visitor: dagql.PersistedNoReferences{}},
 	{Name: "core.LLMVariable", Typed: (*LLMVariable)(nil), Visitor: dagql.PersistedNoReferences{}},
