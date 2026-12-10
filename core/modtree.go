@@ -157,6 +157,9 @@ func dagqlServerForModule(ctx context.Context, mod dagql.ObjectResult[*Module]) 
 	if session := currentSessionSchemaBuilderMemo(ctx); session != nil {
 		if key, facade, ok := session.sharedKey(set); ok {
 			root := session.neutralRoot(facade)
+			// The session keeps the server: it holds what building it
+			// obtains (sessionMemoContext).
+			ctx = sessionMemoContext(ctx)
 			return session.moduleServer(key, func() (*dagql.Server, error) { return build(root) })
 		}
 	}

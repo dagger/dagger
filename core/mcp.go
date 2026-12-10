@@ -561,7 +561,28 @@ func installedWorkspaceModules(ctx context.Context, served *SchemaBuilder, ws da
 	if err != nil {
 		return load()
 	}
-	return currentSessionSchemaBuilderMemo(ctx).WorkspaceModules(key.String(), load)
+	// The session keeps the modules this loads, for every client that asks
+	// for the same workspace later, so the session holds them: not only the
+	// client that happens to load them first, which may be gone by then,
+	// and what it alone held with it (dagql.Cache.ReleaseOwnerScope).
+	sessionLoad := func() (*InstalledWorkspaceModules, error) {
+		installed, err := load()
+		if err != nil || installed == nil {
+			return installed, err
+		}
+		cache, cacheErr := dagql.EngineCache(ctx)
+		md, mdErr := engine.ClientMetadataFromContext(ctx)
+		if cacheErr != nil || mdErr != nil {
+			return installed, nil
+		}
+		for _, mod := range installed.Loaded {
+			if err := cache.HoldSessionResult(dagql.WithSessionOwnerScope(ctx), md.SessionID, mod); err != nil {
+				return nil, fmt.Errorf("hold workspace module %q for the session: %w", mod.Self().Name(), err)
+			}
+		}
+		return installed, nil
+	}
+	return currentSessionSchemaBuilderMemo(ctx).WorkspaceModules(key.String(), sessionLoad)
 }
 
 func (m *MCP) WithMCPServer(srv *MCPServerConfig) *MCP {
