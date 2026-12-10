@@ -2170,7 +2170,7 @@ type Broken {
 	out, err = fixture.With(daggerExecFail("--progress=report", "check")).CombinedOutput(ctx)
 	require.NoError(t, err)
 	require.Contains(t, out, "receiver is broken")
-	require.Regexp(t, `fine/stale.*OK`, out)
+	require.Regexp(t, `fine\.stale.*OK`, out)
 
 	out, err = fixture.With(daggerExecFail("--progress=report", "generate", "broken/generate", "-y")).CombinedOutput(ctx)
 	require.NoError(t, err)

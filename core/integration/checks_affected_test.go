@@ -384,9 +384,9 @@ source = "/outside"
 			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `verify-outside.*OK`, run)
-		require.Regexp(t, `verify-app.*OK`, run)
-		require.NotContains(t, run, "verify-docs")
+		require.Regexp(t, `verifyOutside.*OK`, run)
+		require.Regexp(t, `verifyApp.*OK`, run)
+		require.NotContains(t, run, "verifyDocs")
 	})
 
 	t.Run("a module the base cannot load", func(ctx context.Context, t *testctx.T) {
@@ -444,8 +444,8 @@ source = "./docs-module"
 			With(daggerNonNestedExec("--progress=report", "check", "--uncommitted")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `verify-app.*OK`, out)
-		require.NotContains(t, out, "verify-docs")
+		require.Regexp(t, `verifyApp.*OK`, out)
+		require.NotContains(t, out, "verifyDocs")
 		require.Contains(t, out, "1 of 2 checks are affected by 1 changed file")
 	})
 
@@ -798,8 +798,8 @@ source = "./whole"
 			With(daggerNonNestedExec("--progress=report", "check", "--changed", "docs")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `verify-docs.*OK`, out)
-		require.NotContains(t, out, "verify-app")
+		require.Regexp(t, `verifyDocs.*OK`, out)
+		require.NotContains(t, out, "verifyApp")
 	})
 }
 
@@ -943,8 +943,8 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		t.Logf("dagger check --uncommitted\n%s", run)
 		require.Regexp(t, `verify-page.*OK`, run)
-		require.Regexp(t, `verify-reader.*OK`, run)
-		require.NotContains(t, run, "verify-app")
+		require.Regexp(t, `verifyReader.*OK`, run)
+		require.NotContains(t, run, "verifyApp")
 	})
 }
 
