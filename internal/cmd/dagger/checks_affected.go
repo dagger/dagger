@@ -16,6 +16,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
@@ -200,9 +201,9 @@ func runAffectedChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspa
 				if err != nil {
 					return err
 				}
-				return listAffected(ctx, dag, cmd, ws, selection, affected, preface)
+				return listAffected(ctx, dag, cmd, selection, affected, preface)
 			}
-			return listAffected(ctx, dag, cmd, change.after, after.selection, affected, preface)
+			return listAffected(ctx, dag, cmd, after.selection, affected, preface)
 		})
 	}
 	if len(affected) == 0 {
@@ -235,7 +236,7 @@ func listLiveChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	if err != nil {
 		return nil, nil, err
 	}
-	items, err := readKeyedEvaluationItems(ctx, dag, checks)
+	items, err := readEvaluationItems(ctx, dag, checks, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -261,7 +262,7 @@ func reportFromLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace,
 	verdicts := allAffected(liveChecks(items), reason)
 	preface := affectedPreface(change, len(verdicts), len(verdicts), notes)
 	if checksListMode {
-		return listAffected(ctx, dag, cmd, ws, checks, verdicts, preface)
+		return listAffected(ctx, dag, cmd, checks, verdicts, preface)
 	}
 	finishArtifactPreparation(ctx, nil)
 	return runSelectedChecks(ctx, dag, items, preface)
@@ -518,7 +519,7 @@ func (s sideChecks) toBuild(item keyedCheck) keyedCheck {
 func (s sideChecks) checks() []liveCheck {
 	items := make([]artifactExecutionItem, len(s.items))
 	for i, item := range s.items {
-		items[i] = artifactExecutionItem{ID: core.ID(item.ID), ModuleName: item.ModuleName, Path: item.Path, Coordinates: item.Coordinates, LoadError: item.LoadError, StartRank: item.StartRank}
+		items[i] = artifactExecutionItem{ID: core.ID(item.ID), URI: item.URI, ModuleName: item.ModuleName, Path: item.Path, Coordinates: item.Coordinates, LoadError: item.LoadError, StartRank: item.StartRank}
 	}
 	return liveChecks(items)
 }
@@ -533,8 +534,8 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 	if err != nil {
 		return sideChecks{}, err
 	}
-	// A side's plan asks for no address: the shortest address of a check is made
-	// against the other checks of its side, and says nothing of which check it is.
+	// Compare checks by their module, path and coordinates. The matrix address
+	// supplies the field suffix for scheduling and the link for the report.
 	items, err := readCheckKeys(ctx, dag, selection)
 	if err != nil {
 		return sideChecks{}, err
@@ -554,7 +555,7 @@ func listSide(ctx context.Context, dag *dagger.Client, side *core.Workspace, cmd
 		paths[i] = strings.Join(item.Path, "/")
 	}
 	slices.Sort(paths)
-	whole, err := commandArtifactsAt(ctx, dag, side, cmd, nil, slices.Compact(paths), false)
+	whole, err := commandArtifactsAt(ctx, dag, side, nil, slices.Compact(paths), false)
 	if err != nil {
 		return sideChecks{}, err
 	}
@@ -645,12 +646,16 @@ func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 	if err != nil {
 		return nil, err
 	}
-	for _, filter := range collectionKeys(group) {
-		selection = selection.FilterDimensionKeys(filter.Dimension, filter.Keys)
+	if matrix := checkMatrix(group[0].Item.URI); matrix != "" {
+		address := dagaddress.Address{Matrix: matrix}
+		for _, filter := range collectionKeys(group) {
+			for _, key := range filter.Keys {
+				address.Query = append(address.Query, dagaddress.Pair{Dimension: filter.Dimension, Key: key, HasKey: true})
+			}
+		}
+		selection = selection.FilterURI(address.String())
 	}
-	// The live items are not asked for their addresses: the engine makes an
-	// address against every check of the workspace.
-	items, err := readEvaluationItemsWith(ctx, dag, selection, keyFields)
+	items, err := readArtifactItems(ctx, dag, selection, "typeName directives workspace { id } "+artifactOrderFields)
 	if err != nil {
 		return nil, err
 	}
@@ -671,15 +676,8 @@ func readGroupLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, 
 // workspace, where they run: only the paths and collection keys they are at are
 // listed there. Each runs under the address the changed side has for it.
 func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, args []string, selected []verdict) ([]artifactExecutionItem, error) {
-	var addresses []string
-	var addressErr error
-	var reading sync.WaitGroup
-	reading.Go(func() {
-		addresses, addressErr = readAddresses(artifactPreparationContext(ctx), dag, checkIDs(selected))
-	})
 	live, err := readSelectedLive(ctx, dag, ws, cmd, args, selected)
-	reading.Wait()
-	if err := errors.Join(err, addressErr); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	items, err := matchLive(live, selected)
@@ -687,7 +685,7 @@ func findInLive(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd
 		return nil, err
 	}
 	for i := range items {
-		items[i].URI = addresses[i]
+		items[i].URI = selected[i].Item.URI
 	}
 	return items, nil
 }
@@ -725,75 +723,17 @@ func matchLive(live []liveCheck, selected []verdict) ([]artifactExecutionItem, e
 	return items, nil
 }
 
-// checkIDs are the checks of the verdicts.
-func checkIDs(verdicts []verdict) []core.ID {
-	ids := make([]core.ID, len(verdicts))
-	for i, v := range verdicts {
-		ids[i] = v.Item.ID
-	}
-	return ids
-}
-
-// readAddresses reads the address of each of the artifacts, in one query.
-func readAddresses(ctx context.Context, dag *dagger.Client, ids []core.ID) ([]string, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	variables := make(map[string]any, len(ids))
-	declarations := make([]string, len(ids))
-	var fields strings.Builder
-	for i, id := range ids {
-		variables[fmt.Sprintf("id%d", i)] = id
-		declarations[i] = fmt.Sprintf("$id%d: ID!", i)
-		fmt.Fprintf(&fields, "a%d: node(id: $id%d) { ... on Artifact { uri(dimensionKeys: true) } }\n", i, i)
-	}
-	var response map[string]struct{ URI string }
-	if err := dag.Do(ctx, &dagger.Request{
-		Query:     "query(" + strings.Join(declarations, ", ") + ") {" + fields.String() + "}",
-		Variables: variables,
-	}, &dagger.Response{Data: &response}); err != nil {
-		return nil, fmt.Errorf("read the addresses of the selected checks: %w", err)
-	}
-	addresses := make([]string, len(ids))
-	for i := range ids {
-		addresses[i] = response[fmt.Sprintf("a%d", i)].URI
-	}
-	return addresses, nil
-}
-
 // readCheckKeys lists the checks of a selection by what makes their keys.
 func readCheckKeys(ctx context.Context, dag *dagger.Client, checks *core.Artifacts) ([]keyedCheck, error) {
-	ctx = artifactPreparationContext(ctx)
-	id, err := checks.ID(ctx)
+	rows, err := readArtifactItems(ctx, dag, checks, "uri "+artifactOrderFields)
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Selection struct {
-			Items []keyedCheck
-			Order []int
-		}
-	}
-	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-  items: __evaluationItems { id moduleName path coordinates: dimensionKeys(all: true) { dimension key } loadError }
-  order: __evaluationOrder
-} } }`
-	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if slices.Equal(missingQueryFields(err), []string{"Artifacts.__evaluationOrder"}) {
-		// Older engines give no start order: checks start in list order.
-		query = strings.Replace(query, "order: __evaluationOrder", "", 1)
-		err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	}
-	if err != nil {
-		return nil, err
-	}
-	items := response.Selection.Items
-	ranks, err := startRanks(response.Selection.Order, len(items))
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		items[i].StartRank = ranks[i]
+	rankArtifactItems(rows)
+	items := make([]keyedCheck, len(rows))
+	for i, row := range rows {
+		items[i] = keyedCheck{ID: string(row.ID), URI: row.URI, ModuleName: row.ModuleName, Path: row.Path,
+			Coordinates: row.Coordinates, LoadError: row.LoadError, StartRank: row.StartRank}
 	}
 	return items, nil
 }
@@ -819,7 +759,7 @@ func checkAddress(ctx context.Context, dag *dagger.Client, item, key string) str
 		Node struct{ URI string }
 	}
 	err := dag.Do(ctx, &dagger.Request{
-		Query:     `query($id: ID!) { node(id: $id) { ... on Artifact { uri(dimensionKeys: true) } } }`,
+		Query:     `query($id: ID!) { node(id: $id) { ... on Artifact { uri } } }`,
 		Variables: map[string]any{"id": item},
 	}, &dagger.Response{Data: &response})
 	if err == nil && response.Node.URI != "" {
@@ -1464,9 +1404,8 @@ func runSelectedChecks(ctx context.Context, dag *dagger.Client, items []artifact
 }
 
 // listAffected lists the checks that are affected, each with why, in the
-// formats any listing has. checks is the selection of ws their rows are read
-// from.
-func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, ws *core.Workspace, checks *core.Artifacts, affected []verdict, preface []string) (rerr error) {
+// formats any listing has. Checks supplies the rows of the chosen workspace.
+func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, checks *core.Artifacts, affected []verdict, preface []string) (rerr error) {
 	ctx = artifactPreparationContext(ctx)
 	defer func() { finishArtifactPreparation(ctx, rerr) }()
 	for _, line := range preface {
@@ -1478,7 +1417,7 @@ func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, w
 		return nil
 	}
 	absolute, _ := cmd.Flags().GetBool("absolute")
-	listed, err := readListedArtifacts(ctx, dag, checks, artifactListOptions{absolute: absolute})
+	listed, err := readListedArtifacts(ctx, dag, checks, artifactListOptions{absolute: absolute, checkIdentity: true})
 	if err != nil {
 		return err
 	}
@@ -1486,5 +1425,25 @@ func listAffected(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, w
 	if err != nil {
 		return err
 	}
-	return reportListedArtifacts(ctx, dag, ws, cmd, rows)
+	var names map[string]string
+	if format, _ := cmd.Flags().GetString("format"); format == "table" {
+		definitions, err := artifactDimensions(ctx, dag, checks)
+		if err != nil {
+			return err
+		}
+		names = artifactTableNames(cmd, definitions)
+		for i := range rows {
+			if rows[i].Matrix != nil {
+				rows[i].Coordinates = append(rows[i].Coordinates, coordinate{Dimension: artifact.NameDimension, Key: rows[i].Matrix.Matrix})
+			}
+		}
+	}
+	finishArtifactPreparation(ctx, nil)
+	ctx, span := Tracer().Start(artifactExecutionContext(ctx), "list artifacts", telemetry.Reveal())
+	defer func() { telemetry.EndWithCause(span, &rerr) }()
+	if err := writeArtifactList(cmd, rows, names); err != nil {
+		return err
+	}
+	traceArtifactMatrices(ctx, listMatrices(rows, false), true)
+	return nil
 }

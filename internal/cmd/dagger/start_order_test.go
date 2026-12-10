@@ -36,7 +36,7 @@ func (c *startOrderConn) Do(req *http.Request) (*http.Response, error) {
 	}
 	var body string
 	switch {
-	case c.selection != "" && strings.Contains(query.Query, "items: __evaluationItems"):
+	case c.selection != "" && strings.Contains(query.Query, "items { id path"):
 		body = c.selection
 	case strings.Contains(query.Query, "on Artifacts{id}"):
 		// A Ref's ID, materialized once.
@@ -104,25 +104,13 @@ func TestMatchLiveCarriesTheChangedSidesRank(t *testing.T) {
 	require.Equal(t, 2, items[1].StartRank)
 }
 
-func TestStartRanks(t *testing.T) {
-	ranks, err := startRanks([]int{2, 0, 1}, 3)
-	require.NoError(t, err)
-	require.Equal(t, []int{1, 2, 0}, ranks)
-	// An engine without the field: list order.
-	ranks, err = startRanks(nil, 3)
-	require.NoError(t, err)
-	require.Equal(t, []int{0, 1, 2}, ranks)
-	_, err = startRanks([]int{0, 0, 1}, 3)
-	require.Error(t, err)
-}
-
 func TestReadCheckKeysReadsStartRanks(t *testing.T) {
 	// The changed side's one list gives the ranks a --since run starts by.
 	conn := &startOrderConn{selection: `{"data":{"selection":{"items":[
-		{"id":"a","moduleName":"m","path":["a"],"coordinates":[],"loadError":""},
-		{"id":"b","moduleName":"m","path":["b"],"coordinates":[],"loadError":""},
-		{"id":"c","moduleName":"m","path":["c"],"coordinates":[],"loadError":""}
-	],"order":[2,0,1]}}}`}
+		{"id":"a","uri":"dag://#Case.check&case=a","moduleName":"m","path":["cases","check"],"coordinates":[{"dimension":"Cases","key":"a"}]},
+		{"id":"b","uri":"dag://#Case.check&case=b","moduleName":"m","path":["cases","check"],"coordinates":[{"dimension":"Cases","key":"b"}]},
+		{"id":"c","uri":"dag://#M.lint","moduleName":"m","path":["lint"],"coordinates":[]}
+	]}}}`}
 	dag, err := dagger.Connect(t.Context(), dagger.WithConn(conn))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dag.Close()) })
@@ -133,5 +121,5 @@ func TestReadCheckKeysReadsStartRanks(t *testing.T) {
 	for _, item := range items {
 		ranks = append(ranks, item.StartRank)
 	}
-	require.Equal(t, []int{1, 2, 0}, ranks)
+	require.Equal(t, []int{0, 2, 1}, ranks)
 }

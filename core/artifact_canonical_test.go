@@ -145,10 +145,31 @@ func TestArtifactNameEntriesRejectsUnresolvedColumnName(t *testing.T) {
 	require.ErrorContains(t, all.NameEntries(), "conflicting dimension names")
 }
 
-// An item's canonical coordinates are computed for every row of every template
-// an address plan reads, so their cost is paid by the thousand.
+func benchmarkCollectionArtifact(module, test string, fields ...string) *Artifact {
+	root := &ModTreeNode{Name: "go", Parent: &ModTreeNode{}}
+	modules := &ModTreeNode{Name: "modules", Parent: root}
+	item := &ModTreeNode{Name: "get", Parent: modules, CollectionKey: &module,
+		CollectionDimension: &ArtifactDimension{Identifier: "GoModules", CollectionType: "GoModules", ItemType: "GoModule"}}
+	tests := &ModTreeNode{Name: "tests", Parent: item}
+	node := &ModTreeNode{Name: "get", Parent: tests, CollectionKey: &test,
+		CollectionDimension: &ArtifactDimension{Identifier: "GoTests", CollectionType: "GoTests", ItemType: "GoTest"}}
+	for _, field := range fields {
+		node = &ModTreeNode{Name: field, Parent: node}
+	}
+	return &Artifact{
+		ModuleName: "go", TypeName: "Check", Node: node,
+		Path: append([]string{"go", "modules", "tests"}, fields...),
+		DimensionKeys: []*ArtifactDimensionKey{
+			{Dimension: "GoModules", Key: module},
+			{Dimension: "GoTests", Key: test},
+		},
+		DimensionNames: map[string]string{"GoModules": "go-module", "GoTests": "go-test"},
+	}
+}
+
+// Benchmark canonical coordinates for an item in two collections.
 func BenchmarkArtifactCanonicalCoordinates(b *testing.B) {
-	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	item := benchmarkCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = item.CanonicalCoordinates()
@@ -156,7 +177,7 @@ func BenchmarkArtifactCanonicalCoordinates(b *testing.B) {
 }
 
 func BenchmarkModTreeNodePath(b *testing.B) {
-	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	item := benchmarkCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = item.Node.Path()

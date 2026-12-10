@@ -128,9 +128,9 @@ dagger check -l --changed src/a.txt --changed docs/readme.md
 ```text
 2 of 2 checks are affected by 2 named paths
 
-NAME                          REASON                       LINK
-verifyApp, app.verify-app     depends on `src/a.txt`       dag://?name=verifyApp
-verifyDocs, docs.verify-docs  depends on `docs/readme.md`  dag://?name=verifyDocs
+NAME             REASON                       LINK
+App.verifyApp    depends on `src/a.txt`        dag://#App.verifyApp
+Docs.verifyDocs  depends on `docs/readme.md`   dag://#Docs.verifyDocs
 ```
 
 The first line says how many of the selected checks are affected. When a single check is listed, the table has no `NAME` column, because there is nothing to tell apart:
@@ -144,7 +144,7 @@ dagger check -l --since=main
 Edits to files Git ignores are not changes here.
 
 REASON                       LINK
-depends on `docs/readme.md`  dag://?name=verifyDocs
+depends on `docs/readme.md`  dag://#Docs.verifyDocs
 ```
 
 Without `-l`, the same checks run, and nothing else does. When nothing is affected, the command says so and exits successfully.

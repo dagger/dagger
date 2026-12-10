@@ -291,9 +291,7 @@ settings.greeting = "hi"
 `).
 			WithWorkdir("/work/sub")
 		out, _ := affectedList(ctx, t, edited, "--uncommitted")
-		// The only check of this workspace is listed without its name: the link
-		// of a check that nothing else is called like is `dag+check://`. Its
-		// description is the one of verifyApp.
+		require.Contains(t, out, "dag://#App.verifyApp")
 		require.Contains(t, out, "Checks the files of src.")
 		require.NotContains(t, out, "Checks the files of docs.")
 		require.Contains(t, out, "sub/dagger.toml")

@@ -512,9 +512,10 @@ func (item listedArtifact) fullPath() string {
 }
 
 type artifactListOptions struct {
-	descriptions bool
-	absolute     bool
-	linksOnly    bool
+	descriptions  bool
+	absolute      bool
+	linksOnly     bool
+	checkIdentity bool
 }
 
 func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, opts artifactListOptions) ([]listedArtifact, error) {
@@ -532,13 +533,15 @@ func readListedArtifacts(ctx context.Context, dag *dagger.Client, selection *cor
 		return dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id, "absolute": opts.absolute}}, &dagger.Response{Data: &response})
 	}
 	fields := ""
-	if opts.descriptions {
+	if opts.checkIdentity {
+		fields = "moduleName path loadError description coordinates: dimensionKeys { dimension key }"
+	} else if opts.descriptions {
 		fields = "description"
 	}
 	if err := read(fields); err != nil {
 		return nil, err
 	}
-	if !opts.linksOnly && slices.ContainsFunc(response.Node.Items, func(item listedArtifact) bool { return !strings.Contains(item.URI, "#") }) {
+	if !opts.checkIdentity && !opts.linksOnly && slices.ContainsFunc(response.Node.Items, func(item listedArtifact) bool { return !strings.Contains(item.URI, "#") }) {
 		if err := read("moduleName loadError description"); err != nil {
 			return nil, err
 		}

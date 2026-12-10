@@ -899,8 +899,7 @@ func (s *workspaceSchema) sessionArtifacts(ctx context.Context, parent dagql.Obj
 		client = clientMD.ClientID
 	}
 	// The arbitrary cache's keys are not scoped by session, so the key is.
-	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%t:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(),
-		core.Supports(ctx, artifactDimensionViewVersion), include, discovery)
+	key := fmt.Sprintf("workspace-artifacts:%s:%s:%d:%#v:%s", clientMD.SessionID, client, wsID.EngineResultID(), include, discovery)
 	res, err := cache.GetOrInitArbitrary(ctx, clientMD.SessionID, key, func(ctx context.Context) (any, error) {
 		return list(ctx)
 	})

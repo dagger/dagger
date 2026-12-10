@@ -455,7 +455,7 @@ type TestSplit {
       .withExec(run)
     let expected = if (version == "v1.0.0-beta.32") {
       released
-        .withFile("/tmp/artifacts.patch", self.ws.file(".dagger/modules/test-split/beta.32-artifacts.patch"))
+        .withFile("/tmp/artifacts.patch", currentModule.source.file("beta.32-artifacts.patch"))
         .withExec(["git", "-C", "/tmp", "apply", "/tmp/artifacts.patch"])
     } else { released }
     branch

@@ -1155,7 +1155,7 @@ settings.input = "dag://provider:marker"
 } }`)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{
-  "before":{"filterUri":{"items":[{"uri":"dag://?module=consumer&name=base"}]}},
+  "before":{"filterUri":{"items":[{"uri":"dag://#Consumer.base"}]}},
   "withoutModule":{"removed":{"filterUri":{"items":[]}}}
 }}`, out)
 	_, err = base.With(daggerQuery(`{ currentWorkspace {
