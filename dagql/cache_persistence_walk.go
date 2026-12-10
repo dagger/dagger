@@ -163,7 +163,19 @@ type persistRead struct {
 	// that save could not write, as Cache.persistRefused are a stop's.
 	onlyRetained bool
 	refused      map[sharedResultID]struct{}
+	// framesTooLarge are the entries read whose frames name more calls
+	// inline than a save writes (maxSavedInlineCallBytes).
+	framesTooLarge []sharedResultID
 }
+
+// maxSavedInlineCallBytes is how many bytes of a saved frame's JSON can be
+// the calls it names inline (ResultCall.inlineCallBytes). A megabyte is far
+// more than a recipe written as a tree takes while it is one a start should
+// read back, parse and hold for as long as the entry lives; a recipe that
+// shares its calls many times over is past it by orders of magnitude,
+// whatever the figure: the tool object of one agent session, 318 calls and
+// half a megabyte as a recipe, is 251 million calls written as a tree.
+const maxSavedInlineCallBytes = 1 << 20
 
 // persistEntryRead is what a save read of one entry.
 type persistEntryRead struct {
@@ -309,6 +321,17 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		// Its record could not be encoded in this save's earlier attempt:
 		// it is left out too, with all that owns it.
 		e.valid = false
+	}
+	// A frame's JSON writes a call the frame names inline once for every
+	// path to it (ResultCall.inlineCallBytes). An entry whose frame would
+	// write more than maxSavedInlineCallBytes of them is left out as well,
+	// with all that owns it, and its frame is not read: the stored roots
+	// that own it are not there after a restart, and their calls run again,
+	// as they did before anything kept them.
+	frameTooLarge := !c.blobBacked && res.loadResultCall().inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+	if frameTooLarge {
+		e.valid = false
+		rd.framesTooLarge = append(rd.framesTooLarge, id)
 	}
 	e.edgeAt = int32(len(rd.edges))
 	for depID := range c.ownedResultIDsLocked(res) {
@@ -492,7 +515,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.runRan = res.runRan
 			result.pendingOffers = offers
 			result.storedParts = res.storedPartsLocked()
-			result.frame = res.loadResultCall().clone()
+			if !frameTooLarge {
+				result.frame = res.loadResultCall().clone()
+			}
 			result.self = payload.self
 			result.isObject = payload.isObject
 			result.hasValue = payload.hasValue
@@ -983,6 +1008,8 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 			}
 		}
 	}
+	slices.Sort(rd.framesTooLarge)
+	snapshot.framesTooLarge = slices.Compact(rd.framesTooLarge)
 	selected := make([]bool, len(entries))
 	var stack []int32
 	for i := range entries {

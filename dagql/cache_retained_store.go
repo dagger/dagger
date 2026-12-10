@@ -346,6 +346,9 @@ func (c *Cache) saveRetained(ctx context.Context) error {
 		}
 	}
 	rs.kept = snapshot.next
+	if err := snapshot.framesTooLargeErr(); err != nil {
+		reasons = append(reasons, err)
+	}
 	if !slices.Equal(rs.leftOut, snapshot.retainedLeftOut) {
 		rs.leftOut = snapshot.retainedLeftOut
 		if len(rs.leftOut) > 0 {

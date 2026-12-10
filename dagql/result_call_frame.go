@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -1401,6 +1402,151 @@ func (ref *ResultCallRef) Validate() error {
 	default:
 		return nil
 	}
+}
+
+// inlineCallBytes estimates how many bytes of frame's JSON are the calls it
+// names inline (ResultCallRef.Call), and returns more than limit once they
+// are more than limit.
+//
+// A frame names by its call an input that has no result: an argument its
+// field takes by lazy reference, given as a recipe, is carried through as it
+// is and never evaluated (recipeLoadState.loadedResultCallFromRecipeID). The
+// call's frames are shared wherever its recipe shares them (recipeCallMemo),
+// and every walk of them visits each once. Their JSON has no way to say that
+// a call was already written: it writes a call once for every path to it,
+// which is as many times as the recipe's shape allows, not as many as it has
+// calls. So the estimate counts a call for every path too, by visiting each
+// once and adding what it counted for it wherever it is named again.
+//
+// It only reads the frame, and nothing of the cache.
+func (frame *ResultCall) inlineCallBytes(limit int64) int64 {
+	if frame == nil {
+		return 0
+	}
+	var (
+		total int64
+		memo  map[*ResultCall]int64
+	)
+	frame.inputRefs(func(ref *ResultCallRef) bool {
+		if ref.Call == nil {
+			return true
+		}
+		if memo == nil {
+			memo = map[*ResultCall]int64{}
+		}
+		total += ref.Call.writtenBytes(limit, memo)
+		return total <= limit
+	})
+	return total
+}
+
+// writtenBytes estimates the length of frame's JSON, with the calls it names
+// inline written out wherever they are named; limit+1 once it is past limit.
+func (frame *ResultCall) writtenBytes(limit int64, memo map[*ResultCall]int64) int64 {
+	if n, done := memo[frame]; done {
+		return n
+	}
+	// A frame doesn't name itself. Were one to, it counts once.
+	memo[frame] = 0
+	n := frame.ownWrittenBytes()
+	frame.inputRefs(func(ref *ResultCallRef) bool {
+		if ref.Call != nil {
+			n += ref.Call.writtenBytes(limit, memo)
+		}
+		return n <= limit
+	})
+	// Each sum is of two counts that are at most limit+1.
+	n = min(n, limit+1)
+	memo[frame] = n
+	return n
+}
+
+// ownWrittenBytes estimates the length of frame's JSON without the calls it
+// names inline: its names and literal values, and some bytes for each field
+// the encoding names.
+func (frame *ResultCall) ownWrittenBytes() int64 {
+	const perField = 16
+	n := 4*perField + len(frame.Kind) + len(frame.Field) + len(frame.SyntheticOp) + len(frame.View) + len(frame.Recipe)
+	for typ := frame.Type; typ != nil; typ = typ.Elem {
+		n += perField + len(typ.NamedType)
+	}
+	for _, effect := range frame.EffectIDs {
+		n += perField + len(effect)
+	}
+	for _, extra := range frame.ExtraDigests {
+		n += 2*perField + len(extra.Digest) + len(extra.Label)
+	}
+	if mod := frame.Module; mod != nil {
+		n += 4*perField + len(mod.Name) + len(mod.Ref) + len(mod.Pin)
+	}
+	var literal func(lit *ResultCallLiteral)
+	args := func(args []*ResultCallArg) {
+		for _, arg := range args {
+			if arg != nil {
+				n += 2*perField + len(arg.Name)
+				literal(arg.Value)
+			}
+		}
+	}
+	literal = func(lit *ResultCallLiteral) {
+		if lit == nil {
+			return
+		}
+		n += 2*perField + len(lit.Kind) + len(lit.StringValue) + len(lit.EnumValue) +
+			len(lit.DigestedStringValue) + len(lit.DigestedStringDigest) +
+			base64.StdEncoding.EncodedLen(len(lit.BytesValue))
+		for _, item := range lit.ListItems {
+			literal(item)
+		}
+		args(lit.ObjectFields)
+	}
+	args(frame.Args)
+	args(frame.ImplicitInputs)
+	return int64(n)
+}
+
+// inputRefs calls visit with each reference frame itself holds, to a result
+// or to a call it names inline: its receiver, its module, and those in its
+// arguments and implicit inputs. It stops, and returns false, once visit
+// does.
+func (frame *ResultCall) inputRefs(visit func(*ResultCallRef) bool) bool {
+	if frame.Receiver != nil && !visit(frame.Receiver) {
+		return false
+	}
+	if frame.Module != nil && frame.Module.ResultRef != nil && !visit(frame.Module.ResultRef) {
+		return false
+	}
+	for _, arg := range frame.Args {
+		if arg != nil && !arg.Value.inputRefs(visit) {
+			return false
+		}
+	}
+	for _, input := range frame.ImplicitInputs {
+		if input != nil && !input.Value.inputRefs(visit) {
+			return false
+		}
+	}
+	return true
+}
+
+func (lit *ResultCallLiteral) inputRefs(visit func(*ResultCallRef) bool) bool {
+	if lit == nil {
+		return true
+	}
+	if lit.ResultRef != nil && !visit(lit.ResultRef) {
+		return false
+	}
+	for _, item := range lit.ListItems {
+		if !item.inputRefs(visit) {
+			return false
+		}
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil && !field.Value.inputRefs(visit) {
+			return false
+		}
+	}
+	return true
 }
 
 func resultCallIdentityField(frame *ResultCall) (string, error) {
