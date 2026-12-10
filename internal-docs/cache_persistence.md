@@ -263,6 +263,12 @@ That is important: the store does not save only the root rows. It validates each
 persisted root's full dependency closure and saves the complete clean closures
 plus the metadata needed to reconstruct them. A root is omitted if any result in
 its closure is still attaching, finished attachment with an error, or is missing.
+It is also omitted if a result in its closure has a record the save cannot
+encode, or a call frame that names calls inline (an argument taken by lazy
+reference and given as a recipe) that would take more than
+`maxSavedInlineCallBytes` to write: JSON writes such a call once for every path
+to it, however few distinct calls the recipe has. An export leaves the same
+roots out.
 
 In other words, persistence is trying to serialize the current cache state, not
 just enough information to reconstruct everything later.

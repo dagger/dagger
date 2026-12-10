@@ -75,10 +75,12 @@ type retainedStore struct {
 
 	// mu serializes saves. kept is what the store holds, as persistKept is
 	// what the cache's own store holds, and leftOut the roots the last save
-	// left out for good, for its log line.
-	mu      sync.Mutex
-	kept    persistKept
-	leftOut []sharedResultID
+	// left out for good, for its log line. framesTooLarge are the entries
+	// it left out for their frames (maxSavedInlineCallBytes), for theirs.
+	mu             sync.Mutex
+	kept           persistKept
+	leftOut        []sharedResultID
+	framesTooLarge []sharedResultID
 
 	wake      chan struct{}
 	quit      chan struct{}
@@ -346,12 +348,20 @@ func (c *Cache) saveRetained(ctx context.Context) error {
 		}
 	}
 	rs.kept = snapshot.next
-	if err := snapshot.framesTooLargeErr(); err != nil {
-		reasons = append(reasons, err)
+	if !slices.Equal(rs.framesTooLarge, snapshot.framesTooLarge) {
+		rs.framesTooLarge = snapshot.framesTooLarge
+		if err := snapshot.framesTooLargeErr(); err != nil {
+			// Neither this save nor a stop's writes them.
+			slog.Warn("dagql retained store leaves out results no save can write, and the retained results that own them: their calls run again after a restart",
+				"roots", snapshot.retainedLeftOut, "err", err)
+		}
 	}
 	if !slices.Equal(rs.leftOut, snapshot.retainedLeftOut) {
 		rs.leftOut = snapshot.retainedLeftOut
-		if len(rs.leftOut) > 0 {
+		// Roots left out with no record refused, while some frames are
+		// too large to write, are left out for those: the line above
+		// said so, and a clean stop doesn't keep them either.
+		if len(rs.leftOut) > 0 && (len(reasons) > 0 || len(snapshot.framesTooLarge) == 0) {
 			slog.Warn("dagql retained store leaves out retained results it cannot save while the engine runs: a stop that is not clean loses them",
 				"roots", rs.leftOut, "err", errors.Join(reasons...))
 		}
