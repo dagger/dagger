@@ -125,6 +125,82 @@ func TestAgentCommitLetsGoOfTheConversationItReplaces(t *testing.T) {
 	require.True(t, env.inCache(resultID(current)))
 }
 
+// The engine cache keeps an agent's latest committed conversation past its
+// session (agentLeafRetainer), and a committed conversation lets go of the
+// ones it came from. A commit does both, in that order: the conversation is
+// retained as it stands once detached, by an edge of its own that is there
+// before the owner scope of the conversation it replaces is released, so
+// what the cache keeps for the agent is that one conversation and nothing of
+// its history.
+func TestAgentCommitRetainsTheConversationOnItsOwn(t *testing.T) {
+	env := newOwnerScopeTestEnv(t)
+	ctx, cache := env.ctx, env.cache
+	env.srv.InstallObject(dagql.NewClass[*LLM](env.srv))
+
+	resultID := func(res dagql.AnyResult) uint64 {
+		id, err := res.ID()
+		require.NoError(t, err)
+		return id.EngineResultID()
+	}
+	on := func(scope string, receiver dagql.AnyResult, field string) dagql.ObjectResult[*LLM] {
+		t.Helper()
+		frame := testResultCall(field, &LLM{}, nil)
+		if receiver != nil {
+			frame.Receiver = &dagql.ResultCallRef{ResultID: resultID(receiver)}
+		}
+		res, err := cache.GetOrInitCall(dagql.WithOwnerScope(ctx, scope), env.session, env.srv, &dagql.CallRequest{ResultCall: frame}, func(context.Context) (dagql.AnyResult, error) {
+			return dagql.NewObjectResultForCall(&LLM{}, env.srv, frame)
+		})
+		require.NoError(t, err)
+		return res.(dagql.ObjectResult[*LLM])
+	}
+	retained := func(res dagql.AnyResult) bool {
+		t.Helper()
+		// A second edge is not a new one.
+		created, err := cache.RetainResult(ctx, res)
+		require.NoError(t, err)
+		return !created
+	}
+
+	rt := &AgentRuntime{name: "agent", key: "agent-key", retainer: newAgentLeafRetainer(ctx)}
+	t.Cleanup(func() { require.NoError(t, rt.retainer.close(context.WithoutCancel(ctx))) })
+	step := func(scope string) (response, committed dagql.ObjectResult[*LLM]) {
+		t.Helper()
+		response = on(scope, rt.last, "withResponse")
+		committed = on(scope, response, "withToolResult")
+		rt.last = committed
+		rt.holdCommitted(ctx, committed)
+		rt.lastRevision++
+		require.NoError(t, cache.ReleaseOwnerScope(ctx, env.session, scope))
+		return response, committed
+	}
+
+	seed := on("composer", nil, "llm")
+	rt.seed, rt.last = seed, seed
+	rt.retain(ctx, seed)
+	rt.holdCommitted(ctx, seed)
+	rt.lastRevision++
+	require.NoError(t, cache.ReleaseOwnerScope(ctx, env.session, "composer"))
+
+	_, first := step("step-1")
+	require.True(t, retained(first), "a commit retains the conversation")
+	frame, err := first.ResultCall()
+	require.NoError(t, err)
+	require.Equal(t, dagql.ResultCallKindRecipe, frame.Receiver.Call.Kind, "as it stands once detached")
+
+	response2, second := step("step-2")
+	require.True(t, retained(second))
+	require.False(t, env.inCache(resultID(first)), "the edge moved: the conversation replaced is gone")
+	require.False(t, env.inCache(resultID(response2)))
+
+	// The edge alone keeps it: nothing else that holds it has to.
+	require.NoError(t, cache.ReleaseOwnerScope(ctx, env.session, rt.lastScope))
+	require.True(t, env.inCache(resultID(second)), "the cache keeps the conversation whatever scope lets go of it")
+	frame, err = second.ResultCall()
+	require.NoError(t, err)
+	require.Equal(t, dagql.ResultCallKindRecipe, frame.Receiver.Call.Kind, "and it keeps nothing of its history")
+}
+
 // A committed conversation's chain of calls is not in the cache to walk, so
 // a reseed to a conversation holding fewer of the same messages is taken for
 // a rewind, and any other replacement is not.

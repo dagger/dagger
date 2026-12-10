@@ -26,12 +26,20 @@ import (
 // superseded conversation is not pinned on its own; it stays while the leaf
 // that descends from it does.
 //
-// It is write-behind, like the control publisher: commitLast only notes the
-// commit, under the runtime's mutex, and a goroutine moves the edge and then
-// finishes what the value refers to lazily (the workspace's tree, the skill
-// directories), so that a later hit needs nothing evaluated that this session
-// could still evaluate. Only the newest pending commit is handled. Session
-// teardown drains it (close) before the session's cache ownership is released.
+// The edge moves as part of the commit (retain, called by commitLast): the
+// new conversation has its edge before the commit lets go of anything that
+// held the one it replaces, the owner scope of that conversation and then the
+// step's own (AgentRuntime.holdCommitted, workScope). So the edge never
+// stands on a scope's hold, and at any moment the cache retains exactly one
+// conversation of the agent: one a committed conversation detached from its
+// history (dagql.Cache.DetachReceiver) keeps on its own.
+//
+// What follows is write-behind, like the control publisher: commitLast notes
+// the commit (enqueue), and a goroutine finishes what the value refers to
+// lazily (the workspace's tree, the skill directories), so that a later hit
+// needs nothing evaluated that this session could still evaluate, and asks
+// for a save. Only the newest pending commit is handled. Session teardown
+// stops it (close) before the session's cache ownership is released.
 type agentLeafRetainer struct {
 	ctx context.Context
 
@@ -40,16 +48,16 @@ type agentLeafRetainer struct {
 
 	wake chan struct{}
 	// quit is closed once to stop the worker; cancel ends an evaluation in
-	// flight then, so teardown waits only for the edge.
+	// flight then, so teardown waits for nothing of it.
 	quit     chan struct{}
 	quitOnce sync.Once
 	cancel   context.CancelFunc
 	done     chan struct{}
 
-	// Worker state: the result the edge is on, and whether this retainer
-	// created that edge. An edge that was already there belongs to whoever
-	// made it (the session a resumed conversation came from, say) and is
-	// left alone.
+	// The result the edge is on, and whether this retainer created that
+	// edge. An edge that was already there belongs to whoever made it (the
+	// session a resumed conversation came from, say) and is left alone.
+	// Guarded by mu.
 	held      dagql.ObjectResult[*LLM]
 	heldID    uint64
 	heldOwned bool
@@ -70,8 +78,8 @@ func newAgentLeafRetainer(ctx context.Context) *agentLeafRetainer {
 	return r
 }
 
-// enqueue notes the latest committed conversation. It never blocks: it is
-// called with the runtime's mutex held.
+// enqueue notes the latest committed conversation for the worker to finish.
+// It never blocks: it is called with the runtime's mutex held.
 func (r *agentLeafRetainer) enqueue(leaf dagql.ObjectResult[*LLM]) {
 	if r == nil || leaf.Self() == nil {
 		return
@@ -103,16 +111,13 @@ func (r *agentLeafRetainer) run() {
 				if !ok {
 					break
 				}
-				r.retain(leaf)
 				r.materialize(leaf)
 				r.save()
 			}
 		case <-r.quit:
-			// The final commit's edge must be in place before the session
-			// lets go of the value; what it refers to lazily is left as it
-			// is, since nothing may hold teardown up.
-			if leaf, ok := r.take(); ok {
-				r.retain(leaf)
+			// The final commit has its edge already; what it refers to
+			// lazily is left as it is, since nothing may hold teardown up.
+			if _, ok := r.take(); ok {
 				r.save()
 			}
 			return
@@ -120,14 +125,23 @@ func (r *agentLeafRetainer) run() {
 	}
 }
 
-// retain moves the edge to leaf. Failures only cost the later hit.
+// retain moves the edge to leaf, the conversation being committed: the cache
+// keeps it from here on, whatever else lets go of it. It is one short hold
+// of the cache's graph lock, or two when it also drops the edge of the
+// conversation replaced, like the holds a commit already takes
+// (AgentRuntime.holdCommitted). Failures only cost the later hit.
 func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
+	if r == nil || leaf.Self() == nil {
+		return
+	}
 	// The edge outlives cancellation of whatever is being evaluated.
 	ctx := context.WithoutCancel(r.ctx)
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	release := func() {
 		if r.held.Self() != nil && r.heldOwned {
 			if _, err := cache.ReleaseRetention(ctx, r.held); err != nil {
@@ -161,7 +175,10 @@ func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
 // this call, and again later if something the conversation refers to is
 // still being evaluated.
 func (r *agentLeafRetainer) save() {
-	if r.held.Self() == nil {
+	r.mu.Lock()
+	held := r.held.Self() != nil
+	r.mu.Unlock()
+	if !held {
 		return
 	}
 	if cache, err := dagql.EngineCache(r.ctx); err == nil {
@@ -192,7 +209,10 @@ func conversationOutlivesItsClient(llm *LLM) bool {
 // session has.
 func (r *agentLeafRetainer) materialize(leaf dagql.ObjectResult[*LLM]) {
 	llm := leaf.Self()
-	if llm == nil || llm.mcp == nil || r.held.Self() == nil {
+	r.mu.Lock()
+	held := r.held.Self() != nil
+	r.mu.Unlock()
+	if llm == nil || llm.mcp == nil || !held {
 		// Nothing was kept: there is no later hit to prepare.
 		return
 	}
@@ -229,15 +249,14 @@ func (r *agentLeafRetainer) materialize(leaf dagql.ObjectResult[*LLM]) {
 	}
 }
 
-// agentRetainCloseGrace is how long close waits for the edge once its own
-// context is done. Moving the edge is one short hold of the cache's graph
-// lock, and whatever was being evaluated is cancelled, so a teardown that has
-// already run out of time still leaves the conversation in the cache.
+// agentRetainCloseGrace is how long close waits for the worker once its own
+// context is done. Whatever it was evaluating is cancelled, and the last
+// commit has its edge already, so a teardown that has already run out of time
+// still leaves the conversation in the cache.
 const agentRetainCloseGrace = 2 * time.Second
 
-// close stops the worker after it has moved the edge to the last commit, and
-// waits for that, bounded by ctx and then a short grace. Safe to call more
-// than once.
+// close stops the worker and waits for it, bounded by ctx and then a short
+// grace. Safe to call more than once.
 func (r *agentLeafRetainer) close(ctx context.Context) error {
 	if r == nil {
 		return nil
