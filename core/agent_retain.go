@@ -105,6 +105,7 @@ func (r *agentLeafRetainer) run() {
 				}
 				r.retain(leaf)
 				r.materialize(leaf)
+				r.save()
 			}
 		case <-r.quit:
 			// The final commit's edge must be in place before the session
@@ -112,6 +113,7 @@ func (r *agentLeafRetainer) run() {
 			// is, since nothing may hold teardown up.
 			if leaf, ok := r.take(); ok {
 				r.retain(leaf)
+				r.save()
 			}
 			return
 		}
@@ -151,6 +153,20 @@ func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
 	}
 	release()
 	r.held, r.heldID, r.heldOwned = leaf, id, created
+}
+
+// save asks the cache to save what it retains while the engine runs, where
+// the engine does that (dagql.Cache.SaveRetained): a conversation kept that
+// way is still found after the engine process dies. The cache saves behind
+// this call, and again later if something the conversation refers to is
+// still being evaluated.
+func (r *agentLeafRetainer) save() {
+	if r.held.Self() == nil {
+		return
+	}
+	if cache, err := dagql.EngineCache(r.ctx); err == nil {
+		cache.SaveRetained()
+	}
 }
 
 // conversationOutlivesItsClient reports whether a later session can use the
