@@ -310,9 +310,13 @@ type cacheSessionLifecycle struct {
 }
 
 type cacheSessionReleasePlan struct {
-	ctx               context.Context
-	sessionID         string
-	resultIDs         map[sharedResultID]struct{}
+	ctx       context.Context
+	sessionID string
+	resultIDs map[sharedResultID]struct{}
+	// scopedResultIDs are the edges of the session's owner scopes that were
+	// not released before it (ReleaseOwnerScope), one set per scope: each
+	// edge is an ownership unit of its own.
+	scopedResultIDs   []map[sharedResultID]struct{}
 	arbitraryCallKeys map[string]struct{}
 }
 
@@ -922,21 +926,18 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
-	if c.sessionResultIDsBySession == nil {
-		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
+	// The edge belongs to the owner scope the claim is made under: the
+	// session's own unless the context names another (WithOwnerScope).
+	edges := c.sessionResultEdgesLocked(sessionID, ownerScope(ctx))
+	if _, found := edges[shared.id]; found {
+		return true, len(edges), nil
 	}
-	if c.sessionResultIDsBySession[sessionID] == nil {
-		c.sessionResultIDsBySession[sessionID] = make(map[sharedResultID]struct{})
-	}
-	if _, found := c.sessionResultIDsBySession[sessionID][shared.id]; found {
-		return true, len(c.sessionResultIDsBySession[sessionID]), nil
-	}
-	c.sessionResultIDsBySession[sessionID][shared.id] = struct{}{}
+	edges[shared.id] = struct{}{}
 	if c.testAfterSessionResultRecord != nil {
 		c.testAfterSessionResultRecord()
 	}
 	c.incrementIncomingOwnershipLocked(ctx, shared)
-	return false, len(c.sessionResultIDsBySession[sessionID]), nil
+	return false, len(edges), nil
 }
 
 func (c *Cache) trackSessionResult(ctx context.Context, sessionID string, res AnyResult, hitCache bool) error {
@@ -1484,17 +1485,23 @@ func (c *Cache) recordSessionResultInstallSpanLocked(ctx context.Context, sessio
 		return
 	}
 	if c.sessionResultInstallSpans == nil {
-		c.sessionResultInstallSpans = make(map[string]map[sharedResultID]*sessionResultInstalls)
+		c.sessionResultInstallSpans = make(map[string]map[string]map[sharedResultID]*sessionResultInstalls)
 	}
 	bySession := c.sessionResultInstallSpans[sessionID]
 	if bySession == nil {
-		bySession = make(map[sharedResultID]*sessionResultInstalls)
+		bySession = make(map[string]map[sharedResultID]*sessionResultInstalls)
 		c.sessionResultInstallSpans[sessionID] = bySession
 	}
-	installs := bySession[resultID]
+	scope := ownerScope(ctx)
+	byResult := bySession[scope]
+	if byResult == nil {
+		byResult = make(map[sharedResultID]*sessionResultInstalls)
+		bySession[scope] = byResult
+	}
+	installs := byResult[resultID]
 	if installs == nil {
 		installs = &sessionResultInstalls{}
-		bySession[resultID] = installs
+		byResult[resultID] = installs
 	}
 	installs.record(spanCtx, ownsClosure)
 }
@@ -1598,30 +1605,33 @@ func (c *Cache) sessionResultInstallSpanContexts(ctx context.Context, sessionID 
 
 	wcprof.Lock(ctx, &c.sessionMu, sessionsLockIdent)
 	defer c.sessionMu.Unlock()
-	byResult := c.sessionResultInstallSpans[sessionID]
-	if byResult == nil {
+	byScope := c.sessionResultInstallSpans[sessionID]
+	if len(byScope) == 0 {
 		return nil
 	}
 	seen := make(map[spanKey]struct{})
 	var out []trace.SpanContext
+	// Every live owner scope of the session contributes its installs.
 	appendInstalls := func(id sharedResultID, closureOwnersOnly bool) {
-		installs := byResult[id]
-		if installs == nil || closureOwnersOnly && !installs.ownsClosure {
-			return
-		}
-		for install := range installs.all {
-			if closureOwnersOnly && !install.ownsClosure {
+		for _, byResult := range byScope {
+			installs := byResult[id]
+			if installs == nil || closureOwnersOnly && !installs.ownsClosure {
 				continue
 			}
-			if !install.spanCtx.IsValid() {
-				continue
+			for install := range installs.all {
+				if closureOwnersOnly && !install.ownsClosure {
+					continue
+				}
+				if !install.spanCtx.IsValid() {
+					continue
+				}
+				key := spanKeyOf(install.spanCtx)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				out = append(out, install.spanCtx)
 			}
-			key := spanKeyOf(install.spanCtx)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, install.spanCtx)
 		}
 	}
 	appendInstalls(resultID, false)
@@ -1793,12 +1803,17 @@ func (c *Cache) ReleaseSession(ctx context.Context, sessionID string) error {
 
 	c.sessionMu.Lock()
 	resultIDs := maps.Clone(c.sessionResultIDsBySession[sessionID])
+	var scopedResultIDs []map[sharedResultID]struct{}
+	for _, scoped := range c.sessionScopedResultIDs[sessionID] {
+		scopedResultIDs = append(scopedResultIDs, maps.Clone(scoped))
+	}
 	arbitraryCallKeys := maps.Clone(c.sessionArbitraryCallKeysBySession[sessionID])
 	c.sessionMu.Unlock()
 	state.releasePlan = &cacheSessionReleasePlan{
 		ctx:               context.WithoutCancel(ctx),
 		sessionID:         sessionID,
 		resultIDs:         resultIDs,
+		scopedResultIDs:   scopedResultIDs,
 		arbitraryCallKeys: arbitraryCallKeys,
 	}
 	state.releaseMu.Unlock()
@@ -1894,6 +1909,13 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 		queue, err = c.removeSessionResultLocked(ctx, plan.sessionID, resultID, len(plan.resultIDs), queue)
 		rerr = errors.Join(rerr, err)
 	}
+	for _, scoped := range plan.scopedResultIDs {
+		for resultID := range scoped {
+			var err error
+			queue, err = c.removeSessionResultLocked(ctx, plan.sessionID, resultID, len(scoped), queue)
+			rerr = errors.Join(rerr, err)
+		}
+	}
 	collectReleases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
 	onReleases = append(onReleases, collectReleases...)
 	rerr = errors.Join(rerr, collectErr)
@@ -1930,6 +1952,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 
 	c.sessionMu.Lock()
 	delete(c.sessionResultIDsBySession, plan.sessionID)
+	delete(c.sessionScopedResultIDs, plan.sessionID)
 	delete(c.sessionArbitraryCallKeysBySession, plan.sessionID)
 	delete(c.sessionLazySpansBySession, plan.sessionID)
 	delete(c.sessionLazySpansProvisional, plan.sessionID)
@@ -1972,19 +1995,24 @@ func (c *Cache) snapshotSessionResultIDsCancelable(checker *pruneCancellationChe
 	if err := checker.checkNow(); err != nil {
 		return nil, err
 	}
-	if len(c.sessionResultIDsBySession) == 0 {
+	if len(c.sessionResultIDsBySession) == 0 && len(c.sessionScopedResultIDs) == 0 {
 		return nil, nil
 	}
 	roots := make(map[sharedResultID]struct{})
-	for _, resultIDs := range c.sessionResultIDsBySession {
+	var rerr error
+	c.eachSessionResultEdgesLocked(func(_, _ string, resultIDs map[sharedResultID]struct{}) bool {
 		for resultID := range resultIDs {
 			if checker != nil {
-				if err := checker.check(); err != nil {
-					return nil, err
+				if rerr = checker.check(); rerr != nil {
+					return false
 				}
 			}
 			roots[resultID] = struct{}{}
 		}
+		return true
+	})
+	if rerr != nil {
+		return nil, rerr
 	}
 	return roots, nil
 }
@@ -2248,6 +2276,12 @@ func (c *Cache) decrementIncomingOwnershipLocked(ctx context.Context, res *share
 // any other a union joined away or an operation made and never used.
 // Requires egraphMu for writing.
 func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*sharedResult) ([]OnReleaseFunc, error) {
+	return c.collectUnownedResultsIntoLocked(ctx, queue, nil)
+}
+
+// collectUnownedResultsIntoLocked is collectUnownedResultsLocked that also
+// appends the number of each result it removes to collected, when given.
+func (c *Cache) collectUnownedResultsIntoLocked(ctx context.Context, queue []*sharedResult, collected *[]sharedResultID) ([]OnReleaseFunc, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -2280,6 +2314,9 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 		}
 
 		c.removeResultFromEgraphLocked(ctx, res)
+		if collected != nil {
+			*collected = append(*collected, res.id)
+		}
 		if res.onRelease != nil {
 			onReleases = append(onReleases, res.onRelease)
 		}
@@ -3209,7 +3246,12 @@ type Cache struct {
 	// arbitrary entries; guarded by callsMu.
 	nextArbitraryResultID uint64
 
-	sessionResultIDsBySession         map[string]map[sharedResultID]struct{}
+	sessionResultIDsBySession map[string]map[sharedResultID]struct{}
+	// sessionScopedResultIDs holds, per session and owner scope, the session
+	// edges claimed under that scope (WithOwnerScope) rather than under the
+	// session itself. Each edge is an ownership unit of its own, so a result
+	// two scopes hold outlives the release of either (ReleaseOwnerScope).
+	sessionScopedResultIDs            map[string]map[string]map[sharedResultID]struct{}
 	sessionArbitraryCallKeysBySession map[string]map[string]struct{}
 	sessionLazySpansBySession         map[string]map[sharedResultID]trace.SpanContext
 	// sessionLazySpansProvisional marks the sessionLazySpansBySession entries
@@ -3224,7 +3266,11 @@ type Cache struct {
 	// module API call returns are recorded once on the returned result with
 	// ownsClosure set, and lookups resolve closure ownership on demand by
 	// walking dep edges upward via depParents.
-	sessionResultInstallSpans map[string]map[sharedResultID]*sessionResultInstalls
+	//
+	// Installs are kept per owner scope (the session's own is ""), like the
+	// session edges they are recorded beside: a released scope's installs
+	// go with it.
+	sessionResultInstallSpans map[string]map[string]map[sharedResultID]*sessionResultInstalls
 	// sessionLazyAnchors holds, per session and result, the evaluation that
 	// carries the result's cause links; see beginOTelLazyOp.
 	sessionLazyAnchors           map[string]map[sharedResultID]sessionLazyAnchor
