@@ -117,6 +117,9 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 				"resultID", id, "err", refused.errs[i])
 		}
 	}
+	if err := snapshot.framesTooLargeErr(); err != nil {
+		slog.Warn("dagql save leaves out results it cannot write, and the stored roots that own them", "err", err)
+	}
 	// The database holds what this save wrote: the next save compares with
 	// it.
 	c.persistKept = snapshot.next

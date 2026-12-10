@@ -109,6 +109,16 @@ type persistClassSnapshot struct {
 	held    bool
 }
 
+// framesTooLargeErr says which entries the save left out for their frames
+// (framesTooLarge), if it left any.
+func (snapshot *persistStateSnapshot) framesTooLargeErr() error {
+	if len(snapshot.framesTooLarge) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d result(s) whose call frames name calls inline that take more than %d bytes to write, the first result %d",
+		len(snapshot.framesTooLarge), maxSavedInlineCallBytes, snapshot.framesTooLarge[0])
+}
+
 // persistStateSnapshot is what a save writes: the units that changed or are
 // new, the numbers of those the store no longer holds, and the fingerprints
 // of everything the store holds, which the database holds once the save
@@ -132,6 +142,10 @@ type persistStateSnapshot struct {
 	// entry they own cannot be saved now.
 	retainedRoots   []uint64
 	retainedLeftOut []sharedResultID
+	// framesTooLarge are the entries the save leaves out, with what owns
+	// them, because their frames name more calls inline than a save writes
+	// (maxSavedInlineCallBytes).
+	framesTooLarge []sharedResultID
 	// walk is how the save's read of the store went (readStore).
 	walk persistWalk
 	// writes is, on a blob-backed cache, its write count (Cache.writes),
