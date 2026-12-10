@@ -126,9 +126,19 @@ func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
 	if err != nil {
 		return
 	}
+	release := func() {
+		if r.held.Self() != nil && r.heldOwned {
+			if _, err := cache.ReleaseRetention(ctx, r.held); err != nil {
+				slog.Debug("agent: cannot release the superseded conversation", "error", err)
+			}
+		}
+		r.held, r.heldID, r.heldOwned = dagql.ObjectResult[*LLM]{}, 0, false
+	}
 	id, err := cache.PersistedResultID(leaf)
-	if err != nil || id == 0 {
-		// Not a cache-backed result: there is nothing to keep.
+	if err != nil || id == 0 || !conversationOutlivesItsClient(leaf.Self()) {
+		// Not a cache-backed result, or one that is of no use to a later
+		// session: there is nothing to keep, and resuming replays.
+		release()
 		return
 	}
 	if r.held.Self() != nil && r.heldID == id {
@@ -139,12 +149,24 @@ func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
 		slog.Debug("agent: cannot retain the committed conversation", "error", err)
 		return
 	}
-	if r.held.Self() != nil && r.heldOwned {
-		if _, err := cache.ReleaseRetention(ctx, r.held); err != nil {
-			slog.Debug("agent: cannot release the superseded conversation", "error", err)
-		}
-	}
+	release()
 	r.held, r.heldID, r.heldOwned = leaf, id, created
+}
+
+// conversationOutlivesItsClient reports whether a later session can use the
+// conversation as it is. One bound to a workspace that reads its content from
+// the host of the client that loaded it cannot: the value names that client,
+// which is gone with its session, while replaying the conversation's recipe
+// in another session resolves that session's own workspace. Such a
+// conversation is not kept, so resuming it replays, as it always did. A
+// workspace that holds its own content, a Git ref or an in-engine directory
+// with whatever was edited on top, is what a session's snapshot binds.
+func conversationOutlivesItsClient(llm *LLM) bool {
+	if llm == nil || llm.mcp == nil {
+		return true
+	}
+	ws := llm.mcp.workspace.Self()
+	return ws == nil || contentIdentifiableSource(ws.Source())
 }
 
 // materialize evaluates what the committed conversation refers to that this
@@ -154,16 +176,14 @@ func (r *agentLeafRetainer) retain(leaf dagql.ObjectResult[*LLM]) {
 // session has.
 func (r *agentLeafRetainer) materialize(leaf dagql.ObjectResult[*LLM]) {
 	llm := leaf.Self()
-	if llm == nil || llm.mcp == nil {
+	if llm == nil || llm.mcp == nil || r.held.Self() == nil {
+		// Nothing was kept: there is no later hit to prepare.
 		return
 	}
 	var lazy []dagql.AnyResult
 	if ws := llm.mcp.workspace.Self(); ws != nil {
 		if root, ok := ws.SourceDirectory(); ok && root.Self() != nil {
 			lazy = append(lazy, root)
-		} else if delta, ok := ws.OverlayDeltaRoot(); ok && delta.Self() != nil {
-			// A host-backed workspace holds only its edits.
-			lazy = append(lazy, delta)
 		}
 		if mounts, ok := ws.MountsDir(); ok && mounts.Self() != nil {
 			lazy = append(lazy, mounts)
