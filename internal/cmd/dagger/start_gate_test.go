@@ -139,19 +139,26 @@ func TestStartGateFailFast(t *testing.T) {
 }
 
 func TestArtifactStartOrder(t *testing.T) {
-	order, err := artifactStartOrder(nil, 3)
-	require.NoError(t, err)
-	require.Equal(t, []int{0, 1, 2}, order)
-	order, err = artifactStartOrder([]int{2, 0, 1}, 3)
-	require.NoError(t, err)
-	require.Equal(t, []int{2, 0, 1}, order)
-	order, err = artifactStartOrder([]int{}, 0)
-	require.NoError(t, err)
-	require.Empty(t, order)
-	for _, bad := range [][]int{{0, 1}, {0, 1, 1}, {0, 1, 3}, {-1, 0, 1}, {0, 1, 2, 0}} {
-		_, err := artifactStartOrder(bad, 3)
-		require.Error(t, err, "%v", bad)
+	check := func(module, uri string, path []string, keys ...string) artifactExecutionItem {
+		item := artifactExecutionItem{ModuleName: module, URI: uri, Path: path}
+		for i, key := range keys {
+			dimension := []string{"Packages", "Tests"}[i]
+			item.Coordinates = append(item.Coordinates, struct{ Dimension, Key string }{dimension, key})
+		}
+		return item
 	}
+	tests := []string{"packages", "tests", "check"}
+	items := []artifactExecutionItem{
+		check("app", "dag://#Test.check&package=a&test=1", tests, "a", "1"),
+		check("app", "dag://#Test.check&package=a&test=2", tests, "a", "2"),
+		check("app", "dag://#Test.check&package=b&test=1", tests, "b", "1"),
+		check("app", "dag://#Test.check&package=b&test=2", tests, "b", "2"),
+		check("app", "dag://#App.lint", []string{"lint"}),
+		check("dep", "dag://#Dependency.lint", []string{"dep", "lint"}),
+		check("broken", "dag://broken&check=/broken", []string{"broken"}),
+	}
+	require.Equal(t, []int{0, 5, 6, 4, 2, 1, 3}, artifactStartOrder(items))
+	require.Empty(t, artifactStartOrder(nil))
 }
 
 func TestArtifactStartRanks(t *testing.T) {

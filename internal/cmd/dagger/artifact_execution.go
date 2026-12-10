@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"dagger.io/dagger"
@@ -48,9 +49,7 @@ type artifactExecutionItem struct {
 	// apart across two workspaces: see readKeyedEvaluationItems.
 	ModuleName  string
 	Coordinates []struct{ Dimension, Key string }
-	// StartRank is the item's place in the engine's start order for the list
-	// it was read in (see Artifacts.__evaluationOrder): items take the
-	// limit's slots lowest rank first.
+	// StartRank is the item's place in its source list's start order.
 	StartRank int `json:"-"`
 	matrix    string
 }
@@ -64,7 +63,7 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 	if maxConcurrency < 0 {
 		return nil, fmt.Errorf("maxConcurrency must not be negative: %d", maxConcurrency)
 	}
-	items, err := readEvaluationItems(ctx, dag, artifacts)
+	items, err := readEvaluationItems(ctx, dag, artifacts, maxConcurrency > 0)
 	finishArtifactPreparation(ctx, err)
 	if err != nil {
 		return nil, err
@@ -72,54 +71,35 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 	return runArtifactItems(ctx, dag, items, failFast, maxConcurrency)
 }
 
-// readEvaluationItems lists the items of a selection that evaluating it runs,
-// one for each check, generator or collection item.
-func readEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactExecutionItem, error) {
-	return readEvaluationItemsWith(ctx, dag, artifacts, addressFields)
+// readEvaluationItems lists the public artifact rows used for execution.
+func readEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, ordered bool) ([]artifactExecutionItem, error) {
+	fields := "uri typeName directives workspace { id }"
+	if ordered {
+		fields += " " + artifactOrderFields
+	}
+	items, err := readArtifactItems(ctx, dag, artifacts, fields)
+	if err == nil && ordered {
+		rankArtifactItems(items)
+	}
+	return items, err
 }
 
-// readKeyedEvaluationItems reads the items with what makes the key of each
-// check, in the same query.
-func readKeyedEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactExecutionItem, error) {
-	return readEvaluationItemsWith(ctx, dag, artifacts, addressFields+" "+keyFields)
-}
+const artifactOrderFields = "moduleName coordinates: dimensionKeys { dimension key }"
 
-const (
-	// addressFields reads the address of each item.
-	addressFields = "uri"
-	// keyFields reads what makes the key of each check.
-	keyFields = "moduleName coordinates: dimensionKeys(all: true) { dimension key }"
-)
-
-// readEvaluationItemsWith reads the items with the fields every run needs, and
-// with extraFields.
-func readEvaluationItemsWith(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, extraFields string) ([]artifactExecutionItem, error) {
-	preparationCtx := artifactPreparationContext(ctx)
-	id, err := artifacts.ID(preparationCtx)
+func readArtifactItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, fields string) ([]artifactExecutionItem, error) {
+	ctx = artifactPreparationContext(ctx)
+	id, err := artifacts.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var response struct {
-		Selection struct {
-			Items []artifactExecutionItem
-		}
+		Selection struct{ Items []artifactExecutionItem }
 	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		items { id typeName path directives loadError workspace { id } ` + extraFields + ` }
+		items { id path loadError ` + fields + ` }
 	} } }`
-	err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
-	}
-	items := response.Selection.Items
-	ranks, err := startRanks(nil, len(items))
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		items[i].StartRank = ranks[i]
-	}
-	return items, nil
+	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	return response.Selection.Items, err
 }
 
 // runArtifactItems evaluates items, as many at once as maxConcurrency says
@@ -134,12 +114,10 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 	jobs := parallel.New().WithFailFast(failFast)
 	jobs.Jobs = make([]parallel.Job, 0, len(items))
 	isRemote := func(item artifactExecutionItem) bool {
-		isCheck := item.TypeName == "Check"
-		return checksScaleOut && isCheck && item.LoadError == "" && item.Workspace != nil
+		return checksScaleOut && item.TypeName == "Check" && item.LoadError == "" && item.Workspace != nil
 	}
-	// Local items take the limit's slots in the engine's start order, lowest
-	// StartRank first, whether they are all of a list's items or some of
-	// them. Remote ones never take a slot, so they have no rank.
+	// Local items take slots in rank order, even when a selection runs
+	// a subset of a list. Remote items do not take local slots.
 	var gate *startGate
 	var ranks []int
 	if maxConcurrency > 0 {
@@ -214,42 +192,40 @@ func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactE
 	return results, nil
 }
 
-// artifactStartOrder checks the engine's start order for n items (see
-// Artifacts.__evaluationOrder): indexes into the items, each named once. An
-// engine without the field gives none, and items start in list order.
-func artifactStartOrder(order []int, n int) ([]int, error) {
-	if order == nil {
-		order = make([]int, n)
-		for i := range order {
-			order[i] = i
+// artifactStartOrder uses the public row metadata to build a tree of
+// modules, fields and collection keys. The matrix name gives the field
+// suffix after the nearest collection. The ordered keys go between the
+// collection path and that suffix, since the public path omits accessors.
+func artifactStartOrder(items []artifactExecutionItem) []int {
+	return artifact.TreeOrder(len(items), func(i int) []artifact.OrderSegment {
+		item := items[i]
+		collectionPathLen := len(item.Path)
+		addr, err := dagaddress.Parse(item.URI)
+		if err == nil && addr.Matrix != "" {
+			collectionPathLen = max(0, collectionPathLen-strings.Count(addr.Matrix, "."))
 		}
-		return order, nil
-	}
-	if len(order) != n {
-		return nil, fmt.Errorf("start order names %d items of %d", len(order), n)
-	}
-	seen := make([]bool, n)
-	for _, i := range order {
-		if i < 0 || i >= n || seen[i] {
-			return nil, fmt.Errorf("start order is not a permutation of %d items", n)
+		path := make([]artifact.OrderSegment, 0, 1+len(item.Path)+len(item.Coordinates))
+		path = append(path, artifact.OrderSegment{Name: item.ModuleName})
+		for _, field := range item.Path[:collectionPathLen] {
+			path = append(path, artifact.OrderSegment{Name: field})
 		}
-		seen[i] = true
-	}
-	return order, nil
+		for _, key := range item.Coordinates {
+			if key.Dimension != artifact.ModuleDimension {
+				path = append(path, artifact.OrderSegment{Name: key.Key, Key: true})
+			}
+		}
+		for _, field := range item.Path[collectionPathLen:] {
+			path = append(path, artifact.OrderSegment{Name: field})
+		}
+		return path
+	})
 }
 
-// startRanks gives each of n items its place in the engine's start order
-// for their list (see artifactStartOrder), by item.
-func startRanks(order []int, n int) ([]int, error) {
-	order, err := artifactStartOrder(order, n)
-	if err != nil {
-		return nil, err
+// rankArtifactItems records each item's place in its source list's start order.
+func rankArtifactItems(items []artifactExecutionItem) {
+	for rank, i := range artifactStartOrder(items) {
+		items[i].StartRank = rank
 	}
-	ranks := make([]int, n)
-	for rank, i := range order {
-		ranks[i] = rank
-	}
-	return ranks, nil
 }
 
 // artifactStartRanks gives each item that takes a local slot its rank in

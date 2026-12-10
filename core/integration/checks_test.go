@@ -947,32 +947,32 @@ type Case {
 		require.NoError(t, err, out)
 	})
 
-	t.Run("the start order indexes the items the CLI runs", func(ctx context.Context, t *testctx.T) {
-		// The CLI starts __evaluationItems in __evaluationOrder: the sibling
-		// is second, after the collection's first item.
+	t.Run("items keep collection order", func(ctx context.Context, t *testctx.T) {
 		out, err := fixture().
-			With(daggerQuery(`{ currentWorkspace { artifacts { filterTypes(types: ["Check"]) { __evaluationItems { path } __evaluationOrder } } } }`)).
+			With(daggerQuery(`{ currentWorkspace { artifacts { filterTypes(types: ["Check"]) { items { path dimensionKeys { key } } } } } }`)).
 			Stdout(ctx)
 		require.NoError(t, err, out)
 		var res struct {
 			CurrentWorkspace struct {
 				Artifacts struct {
 					FilterTypes struct {
-						EvaluationItems []struct{ Path []string } `json:"__evaluationItems"`
-						EvaluationOrder []int                     `json:"__evaluationOrder"`
+						Items []struct {
+							Path          []string
+							DimensionKeys []struct{ Key string }
+						}
 					}
 				}
 			}
 		}
 		require.NoError(t, json.Unmarshal([]byte(out), &res), out)
-		selection := res.CurrentWorkspace.Artifacts.FilterTypes
-		require.Len(t, selection.EvaluationItems, 121)
-		require.Len(t, selection.EvaluationOrder, 121)
-		require.Equal(t, []string{"cases", "check"}, selection.EvaluationItems[selection.EvaluationOrder[0]].Path)
-		require.Equal(t, []string{"sibling"}, selection.EvaluationItems[selection.EvaluationOrder[1]].Path)
-		for _, i := range selection.EvaluationOrder[2:] {
-			require.Equal(t, []string{"cases", "check"}, selection.EvaluationItems[i].Path)
+		items := res.CurrentWorkspace.Artifacts.FilterTypes.Items
+		require.Len(t, items, 121)
+		for i, item := range items[:120] {
+			require.Equal(t, []string{"cases", "check"}, item.Path)
+			require.Len(t, item.DimensionKeys, 1)
+			require.Equal(t, fmt.Sprintf("case%03d", i), item.DimensionKeys[0].Key)
 		}
+		require.Equal(t, []string{"sibling"}, items[120].Path)
 	})
 }
 
