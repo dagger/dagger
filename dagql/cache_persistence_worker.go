@@ -251,7 +251,15 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 	}
 	switch {
 	case resultSnapshot.frame != nil:
-		callFrameJSON, err := json.Marshal(resultSnapshot.frame)
+		written := resultSnapshot.frame
+		if !c.blobBacked {
+			// A call an argument names inline is written as its ID. A
+			// blob-backed cache's frames are a bundle's, which write none.
+			if written, err = written.savedForm(ctx); err != nil {
+				return fmt.Errorf("persist result %d call frame: %w", resultSnapshot.resultID, err)
+			}
+		}
+		callFrameJSON, err := json.Marshal(written)
 		if err != nil {
 			return fmt.Errorf("persist result %d call frame JSON: %w", resultSnapshot.resultID, err)
 		}

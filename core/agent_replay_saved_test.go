@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -86,15 +87,20 @@ func replaySavedTestServer(t *testing.T, session string, cache *dagql.Cache) (co
 // object's whole recipe. Resuming it on an engine that does not hold it
 // replays that recipe: withTools is then given a recipe, binds it without
 // loading it, and its frame names the object's calls inline, however the
-// trace was recorded. When that recipe shares its calls too many times over
-// to be written (dagql's maxSavedInlineCallBytes), the engine's save leaves
-// the replayed conversation out, and it replays again after a restart.
+// trace was recorded. The engine's save writes those calls as the object's
+// recipe ID, each call once, however many times the recipe shares them: the
+// replayed conversation is saved, and is a hit after a restart, with its
+// tool object still bound by its recipe.
 //
 // The agent's next commit is detached from the conversation it came from and
-// retained on its own: it is saved, and found after a restart, as long as
-// nothing it holds reaches such a frame. A tool object it holds loaded does,
-// when the object's own recipe binds tools that way, as an agent kept in a
-// tool object's state does: the binding was loaded by replaying that recipe.
+// retained on its own: it is saved and found after a restart too, and so is
+// one that holds a tool object loaded, whose own recipe binds tools that
+// way, as an agent kept in a tool object's state does: the binding was
+// loaded by replaying that recipe.
+//
+// Only a recipe larger than a save writes as an ID (dagql's
+// maxSavedCallIDBytes) is still left out: that conversation replays again
+// after a restart.
 func TestReplayedConversationIsSavedOnceItCommitsAStep(t *testing.T) {
 	prompt := func(text string) dagql.Selector {
 		return dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString(text)}}}
@@ -112,15 +118,15 @@ func TestReplayedConversationIsSavedOnceItCommitsAStep(t *testing.T) {
 
 	// record is the session that is recorded: a chief whose tool object is
 	// a member agent, itself composed with a tool object whose recipe has
-	// 2^joins paths to its first call. It returns the recipes of the chief
-	// and of the member.
-	record := func(t *testing.T, joins int) (chiefRecipe, memberRecipe *call.ID) {
+	// 2^joins paths to its first call, whose model is model. It returns the
+	// recipes of the chief and of the member.
+	record := func(t *testing.T, joins int, model string) (chiefRecipe, memberRecipe *call.ID) {
 		t.Helper()
 		recording, err := dagql.NewCache(t.Context(), "", nil, nil)
 		require.NoError(t, err)
 		ctx, srv, _ := replaySavedTestServer(t, "recorded", recording)
 		var shared dagql.ObjectResult[*LLM]
-		require.NoError(t, srv.Select(ctx, srv.Root(), &shared, llm("shared")))
+		require.NoError(t, srv.Select(ctx, srv.Root(), &shared, llm(model)))
 		for range joins {
 			id, err := shared.ID()
 			require.NoError(t, err)
@@ -144,30 +150,42 @@ func TestReplayedConversationIsSavedOnceItCommitsAStep(t *testing.T) {
 		return chiefRecipe, memberRecipe
 	}
 	const (
-		// Few enough paths to write, and too many.
+		// Few enough paths to write as a tree, and far too many: 2^200.
 		fewJoins  = 3
-		manyJoins = 14
+		manyJoins = 200
 	)
+	// A recipe with a literal value larger than a save writes in an ID.
+	tooLarge := strings.Repeat("m", 9<<20)
 	newStep := &dagql.Selector{Field: "withPrompt", Args: prompt("a new step").Args}
 	loadTools := &dagql.Selector{Field: "withToolsLoaded"}
 	for _, tc := range []struct {
 		name  string
 		joins int
+		// model is the model of the tool object's first call, "shared"
+		// when unset.
+		model string
 		// step is the call the agent commits after the replay, if any.
 		step     *dagql.Selector
 		saved    bool
 		messages []string
 	}{
-		{name: "replayed alone", joins: manyJoins},
+		{name: "replayed alone", joins: manyJoins, saved: true, messages: []string{"chief composed"}},
 		{name: "one more step", joins: manyJoins, step: newStep, saved: true, messages: []string{"chief composed", "a new step"}},
-		{name: "a step that leaves the tool object loaded", joins: manyJoins, step: loadTools},
-		// The same with a recipe that is few to write: all are saved.
+		{name: "a step that leaves the tool object loaded", joins: manyJoins, step: loadTools, saved: true, messages: []string{"chief composed"}},
+		// The same with a recipe that is few to write as a tree.
 		{name: "few paths, replayed alone", joins: fewJoins, saved: true, messages: []string{"chief composed"}},
 		{name: "few paths, one more step", joins: fewJoins, step: newStep, saved: true, messages: []string{"chief composed", "a new step"}},
 		{name: "few paths, tool object loaded", joins: fewJoins, step: loadTools, saved: true, messages: []string{"chief composed"}},
+		// The bound on what a save writes as an ID still leaves a
+		// conversation out.
+		{name: "a recipe too large to write, replayed alone", joins: fewJoins, model: tooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			chiefRecipe, memberRecipe := record(t, tc.joins)
+			model := tc.model
+			if model == "" {
+				model = "shared"
+			}
+			chiefRecipe, memberRecipe := record(t, tc.joins, model)
 			path := filepath.Join(t.TempDir(), "cache.db")
 			cache, err := dagql.NewCache(t.Context(), path, nil, nil)
 			require.NoError(t, err)
