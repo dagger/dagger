@@ -1198,6 +1198,10 @@ type Builder {
 		WithToolResult("call_1", "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: buildReply}}).
 		WithPrompt(nextPrompt).
+		WithResponse([]core.LLMContentBlockInput{{
+			Kind: core.LLMContentBlockKindToolCall, CallID: "call_2", ToolName: "build",
+		}}).
+		WithToolResult("call_2", "", false).
 		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: nextReply}}))
 	expertise, err := ws.Artifacts().FilterTypes([]string{"Expertise"}).AsExpertise(sourceCtx)
 	require.NoError(t, err)
@@ -1244,10 +1248,14 @@ type Builder {
 		require.Contains(t, transcript, buildReply, phase)
 		require.Equal(t, "ELF\x00\x01", workspaceFile(targetCtx, restored, "main.bin"), phase)
 		got := workspaceFile(targetCtx, restored, "nonce.txt")
-		// Whichever way it came back, the conversation goes on.
+		// Whichever way it came back, the conversation goes on, and so do
+		// its tools: the next turn builds again, on the restored binding.
 		_, reply, err := restored.sendAndWait(targetCtx, t, nextPrompt)
 		require.NoError(t, err, phase)
 		require.Equal(t, nextReply, reply, phase)
+		rebuilt := workspaceFile(targetCtx, restored, "nonce.txt")
+		require.Len(t, rebuilt, 32, "%s: the restored agent's tool did not build", phase)
+		require.NotEqual(t, got, rebuilt, "%s: the restored agent's tool did not run", phase)
 		return target, restored, got
 	}
 
