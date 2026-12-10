@@ -53,6 +53,9 @@ type persistResultSnapshot struct {
 	partFacts             *partFacts
 	snapshotOwnerLinks    []PersistedSnapshotRefLink
 	row                   persistdb.MirrorResult
+	// recordDeps are the entry's dependencies, for a record the save
+	// checks as a start reads it (checkSavedRecord).
+	recordDeps            []sharedResultID
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
 	calls                 []persistdb.MirrorResultCall
