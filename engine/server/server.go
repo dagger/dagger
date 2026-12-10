@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -842,7 +843,11 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 
 	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB, srv.workerCache)
 	snapshotGC := srv.snapshotGarbage.Collect
-	cacheOpts := []dagql.CacheOption{dagql.WithEngineInstanceID(srv.engineInstanceID), dagql.WithPartPrefetchRoom(srv.partPrefetchRoom)}
+	cacheOpts := []dagql.CacheOption{
+		dagql.WithEngineInstanceID(srv.engineInstanceID),
+		dagql.WithPartPrefetchRoom(srv.partPrefetchRoom),
+		dagql.WithCrashRecovery(crashRecoveryToken()),
+	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
 		cacheOpts = append(cacheOpts, dagql.WithPartReadReport(srv.emitReadEvent))
@@ -853,6 +858,13 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	}
 	if resetReason := srv.engineCache.PersistenceResetReason(); resetReason != dagql.CachePersistenceResetNone {
 		return localCacheStateResetReason("dagql_" + string(resetReason)), nil
+	}
+	if srv.engineCache.RecoveredRetained() {
+		// The previous process died. The cache restored what it had saved
+		// of its retained results while it ran, took back the snapshots
+		// they own and let go of every other one: the worker state stays,
+		// and garbage collection removes what nothing owns any more.
+		slog.Warn("the previous engine process did not stop cleanly; kept the retained results it saved while running and released the rest of the local cache")
 	}
 	// NewCache has restored durable snapshot owners. Previous process transfer
 	// refs no longer exist, and this server has not admitted any new work yet.
@@ -867,6 +879,35 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 	}
 
 	return localCacheStateResetNone, nil
+}
+
+// crashRecoveryTokenEnvName overrides the engine's crash recovery token; set
+// to nothing, it turns crash recovery off.
+const crashRecoveryTokenEnvName = "_EXPERIMENTAL_DAGGER_CRASH_RECOVERY_TOKEN"
+
+// crashRecoveryToken names the state of the engine's local cache files as the
+// operating system holds them: the identity of the machine's boot.
+//
+// A process that dies, however it dies, loses nothing it had finished
+// writing: the kernel holds those writes, synced or not, and the next process
+// reads them. So while the machine has not restarted, the snapshots, their
+// metadata and what the dagql cache saved while it ran are all as the dead
+// process left them, and a start can keep the part of them it saved for that
+// (dagql.WithCrashRecovery). Once the machine has restarted, writes that were
+// never synced may be missing from any of those files, and nothing says
+// which: the boot's identity differs, and the start discards everything, as
+// every start after an unclean stop did.
+//
+// Without the identity (no procfs) there is no token and no crash recovery.
+func crashRecoveryToken() string {
+	if token, ok := os.LookupEnv(crashRecoveryTokenEnvName); ok {
+		return token
+	}
+	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(bootID))
 }
 
 func (srv *Server) closeLocalCacheStateForReset() error {
@@ -955,8 +996,15 @@ func (srv *Server) initBoltDBs() (err error) {
 		}
 	}()
 
+	// Both stores keep a journal under the crash recovery token, so that a
+	// start after the engine process died finds them as that process left
+	// them, not as its last clean stop did (see crashRecoveryToken). What a
+	// start then keeps of the local cache is for the dagql cache to say; a
+	// journal that cannot be trusted is the unclean database it always was.
+	journal := crashRecoveryToken()
 	srv.snapshotterMDStore, err = storage.NewMetaStore(srv.snapshotterDBPath,
 		func(opts *bolt.Options) error {
+			opts.Journal = journal
 			opts.NoSync = true
 			opts.NoFreelistSync = true
 			opts.FreelistType = bolt.FreelistMapType
@@ -990,6 +1038,7 @@ func (srv *Server) initBoltDBs() (err error) {
 	}
 
 	srv.containerdMetaBoltDB, err = bolt.Open(srv.containerdMetaDBPath, 0644, &bolt.Options{
+		Journal:        journal,
 		NoSync:         true,
 		NoFreelistSync: true,
 		FreelistType:   bolt.FreelistMapType,
