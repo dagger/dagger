@@ -678,11 +678,12 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	// Lease acquisition may enter the client lifecycle registry. Never hold the
 	// agent registry mutex across it: lifecycle callbacks can inspect agents.
-	_, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
+	detached, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
 	if err != nil {
 		return nil, fmt.Errorf("retain agent client scope: %w", err)
 	}
 	rt := newAgentRuntime(ars, key, agent)
+	rt.retainCtx = detached
 	rt.composing = composing
 	rt.clientScopeLease = lease
 	rt.restored = restored
@@ -727,6 +728,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 		}
 	}
 	rt.control = newAgentControlPublisher(ctx)
+	rt.retainer = newAgentLeafRetainer(rt.retainCtx)
 	ars.entries[key] = rt
 	// Creation and initial publication are complete before exposing the entry.
 	rt.mu.Lock()
@@ -1257,6 +1259,13 @@ type AgentRuntime struct {
 	// Session teardown stops loops before releasing these tombstone leases.
 	clientScopeLease *engine.ClientLifecycleLease
 
+	// retainer keeps the latest committed conversation in the engine cache
+	// past this session (see agentLeafRetainer). retainCtx is the context its
+	// work runs under: the creating request's, detached under the tombstone
+	// lease above.
+	retainer  *agentLeafRetainer
+	retainCtx context.Context
+
 	key  string
 	name string
 
@@ -1435,6 +1444,10 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
+	// The digest just published names this value: keep the value itself in
+	// the engine cache past the session, so resuming from that digest finds
+	// it rather than replaying its recipe.
+	rt.retainer.enqueue(next)
 }
 
 // retain has the session itself hold a value the entry keeps: its identity,
