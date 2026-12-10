@@ -141,14 +141,12 @@ func (s *metadataStore) getOrCreate(id string) *cacheMetadata {
 		indexes:  make(map[string]string),
 		external: make(map[string][]byte),
 	}
-	s.bytes.Add(metadataBaseBytes(id))
 	if data, ok := s.pendingContentHashes[id]; ok {
-		s.pendingBytes -= pendingHashBytes(id, data)
-		s.bytes.Add(-pendingHashBytes(id, data))
+		s.deletePendingLocked(id)
 		md.setExternalLocked(ContentHashMetadataKey, data)
-		delete(s.pendingContentHashes, id)
 	}
 	s.refs[id] = md
+	s.bytes.Add(metadataBaseBytes(id) + pointerMapLayout.Step(len(s.refs)))
 	return md
 }
 
@@ -177,11 +175,7 @@ func (s *metadataStore) purgeContentHashes(ids ...string) {
 func (s *metadataStore) forget(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if data, ok := s.pendingContentHashes[id]; ok {
-		s.pendingBytes -= pendingHashBytes(id, data)
-		s.bytes.Add(-pendingHashBytes(id, data))
-	}
-	delete(s.pendingContentHashes, id)
+	s.deletePendingLocked(id)
 	md, ok := s.refs[id]
 	if s.hashFiles != nil {
 		s.hashFiles.remove(id, func() {
@@ -197,20 +191,9 @@ func (s *metadataStore) forget(id string) {
 		if idx == "" {
 			continue
 		}
-		set, ok := s.index[idx]
-		if !ok {
-			continue
-		}
-		if _, member := set[id]; member {
-			s.bytes.Add(-indexMemberBytes(id))
-		}
-		delete(set, id)
-		if len(set) == 0 {
-			s.bytes.Add(-indexSetBytes(idx))
-			delete(s.index, idx)
-		}
+		s.indexRemoveLocked(idx, id)
 	}
-	s.bytes.Add(-(md.bytes + metadataBaseBytes(id)))
+	s.bytes.Add(-(md.bytes + metadataBaseBytes(id) + pointerMapLayout.Step(len(s.refs))))
 	delete(s.refs, id)
 }
 
@@ -442,24 +425,19 @@ func (md *cacheMetadata) commitMetadata() error {
 
 // callers must hold metadataStore.mu lock
 func (md *cacheMetadata) setValueLocked(key string, v *Value) {
-	oldIdx := md.indexes[key]
-	if oldIdx != "" {
-		if set, ok := md.store.index[oldIdx]; ok {
-			if _, member := set[md.id]; member {
-				md.store.bytes.Add(-indexMemberBytes(md.id))
-			}
-			delete(set, md.id)
-			if len(set) == 0 {
-				md.store.bytes.Add(-indexSetBytes(oldIdx))
-				delete(md.store.index, oldIdx)
-			}
-		}
+	if oldIdx := md.indexes[key]; oldIdx != "" {
+		md.store.indexRemoveLocked(oldIdx, md.id)
 	}
-	if old, ok := md.values[key]; ok {
+	old, had := md.values[key]
+	if had {
 		md.addBytesLocked(-valueBytes(old))
 	}
 
 	if v == nil {
+		if had {
+			// values and indexes hold the same keys.
+			md.addBytesLocked(-valueEntryBytes(len(md.values)))
+		}
 		delete(md.values, key)
 		delete(md.indexes, key)
 		return
@@ -467,18 +445,12 @@ func (md *cacheMetadata) setValueLocked(key string, v *Value) {
 
 	md.values[key] = v
 	md.indexes[key] = v.Index
+	if !had {
+		md.addBytesLocked(valueEntryBytes(len(md.values)))
+	}
 	md.addBytesLocked(valueBytes(v))
 	if v.Index != "" {
-		set, ok := md.store.index[v.Index]
-		if !ok {
-			set = make(map[string]struct{})
-			md.store.index[v.Index] = set
-			md.store.bytes.Add(indexSetBytes(v.Index))
-		}
-		if _, member := set[md.id]; !member {
-			md.store.bytes.Add(indexMemberBytes(md.id))
-		}
-		set[md.id] = struct{}{}
+		md.store.indexAddLocked(v.Index, md.id)
 	}
 }
 
@@ -492,10 +464,14 @@ func (md *cacheMetadata) addBytesLocked(n int64) {
 // setExternalLocked sets the metadata's in-memory external value for key to dt,
 // which it keeps, and counts the change. Callers hold store.mu.
 func (md *cacheMetadata) setExternalLocked(key string, dt []byte) {
-	if old, ok := md.external[key]; ok {
+	old, had := md.external[key]
+	if had {
 		md.addBytesLocked(-externalBytes(old))
 	}
 	md.external[key] = dt
+	if !had {
+		md.addBytesLocked(bytesMapLayout.Step(len(md.external)))
+	}
 	md.addBytesLocked(externalBytes(dt))
 }
 
@@ -772,17 +748,7 @@ func (md *cacheMetadata) ClearValueAndIndex(key string, index string) error {
 	}
 	md.setValueLocked(key, nil)
 	if currentVal != "" {
-		idx := index + currentVal
-		if set, ok := md.store.index[idx]; ok {
-			if _, member := set[md.ID()]; member {
-				md.store.bytes.Add(-indexMemberBytes(md.ID()))
-			}
-			delete(set, md.ID())
-			if len(set) == 0 {
-				md.store.bytes.Add(-indexSetBytes(idx))
-				delete(md.store.index, idx)
-			}
-		}
+		md.store.indexRemoveLocked(index+currentVal, md.ID())
 	}
 	return nil
 }

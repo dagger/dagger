@@ -13,6 +13,8 @@ import (
 	ctdsnapshots "github.com/containerd/containerd/v2/core/snapshots"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/util/heapmodel"
 )
 
 // recountMetadataBytes counts what the store holds from its contents, as the
@@ -22,9 +24,13 @@ func recountMetadataBytes(t *testing.T, s *metadataStore) int64 {
 	t.Helper()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var total int64
+	// Each map is counted by the entries it holds: what its layout takes of
+	// the heap for them, less the header that the base of its owner counts.
+	total := pointerMapLayout.Bytes(len(s.refs)) - mapHeaderBytes
 	for id, md := range s.refs {
-		var own int64
+		own := pointerMapLayout.Bytes(len(md.values)) + stringMapLayout.Bytes(len(md.indexes)) +
+			bytesMapLayout.Bytes(len(md.external)) - 3*mapHeaderBytes
+		require.Equal(t, len(md.values), len(md.indexes), "the values and the indexes of %q hold the same keys", id)
 		for _, v := range md.values {
 			own += valueBytes(v)
 		}
@@ -34,14 +40,12 @@ func recountMetadataBytes(t *testing.T, s *metadataStore) int64 {
 		require.Equal(t, own, md.bytes, "the bytes %q's metadata holds", id)
 		total += metadataBaseBytes(id) + own
 	}
+	total += pointerMapLayout.Bytes(len(s.index)) - mapHeaderBytes
 	for idx, set := range s.index {
 		require.NotEmpty(t, set, "an empty set of index %q is kept", idx)
-		total += indexSetBytes(idx)
-		for id := range set {
-			total += indexMemberBytes(id)
-		}
+		total += stringBytes(len(idx)) + setMapLayout.Bytes(len(set))
 	}
-	var pending int64
+	pending := bytesMapLayout.Bytes(len(s.pendingContentHashes)) - mapHeaderBytes
 	for id, dt := range s.pendingContentHashes {
 		pending += pendingHashBytes(id, dt)
 	}
@@ -138,12 +142,20 @@ func TestMetadataStoreBytesGrowWithValuesAndExternalData(t *testing.T) {
 // groupBytes is the bytes of each group of the manager's maps (managerMemory).
 type groupBytes struct{ records, imported, content, owned, leases int64 }
 
-func setsBytes[M comparable](sets map[string]map[M]struct{}, memberBytes int64) int64 {
-	var n int64
+// setsBytes is what a map of sets takes by its layout: the entries of the map,
+// and for each set its key and its members, whose extra bytes are memberExtra.
+func setsBytes[M comparable](sets map[string]map[M]struct{}, memberExtra int64) int64 {
+	n := pointerMapLayout.Bytes(len(sets)) - mapHeaderBytes
 	for _, set := range sets {
-		n += setBytes + int64(len(set))*memberBytes
+		n += snapshotIDBytes + setMapLayout.Bytes(len(set)) + int64(len(set))*memberExtra
 	}
 	return n
+}
+
+// mapBytes is what a map of n entries takes by its layout, less its header, with
+// the bytes the entries take besides their slots.
+func mapBytes(layout heapmodel.MapLayout, n int, extra int64) int64 {
+	return layout.Bytes(n) - mapHeaderBytes + int64(n)*extra
 }
 
 // recountManagerMaps counts what the manager's maps hold from their contents, as
@@ -152,10 +164,11 @@ func recountManagerMaps(cm *snapshotManager) groupBytes {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	return groupBytes{
-		records:  int64(len(cm.records)) * recordBytes,
-		imported: int64(len(cm.importedLayerByBlob)+len(cm.importedLayerByDiff)) * importedLayerBytes,
-		content:  setsBytes(cm.snapshotContentDigests, blobMemberBytes),
-		owned:    setsBytes(cm.snapshotContentOwned, blobMemberBytes),
+		records: mapBytes(pointerMapLayout, len(cm.records), recordBytes),
+		imported: mapBytes(importedMapLayout, len(cm.importedLayerByBlob), importedLayerBytes) +
+			mapBytes(importedMapLayout, len(cm.importedLayerByDiff), importedLayerBytes),
+		content: setsBytes(cm.snapshotContentDigests, blobMemberBytes),
+		owned:   setsBytes(cm.snapshotContentOwned, blobMemberBytes),
 		leases: setsBytes(cm.snapshotOwnerLeases, idMemberBytes) +
 			setsBytes(cm.leaseOwnedSnapshots, idMemberBytes),
 	}
@@ -274,7 +287,9 @@ func TestContentHashFilesBytesFollowTheirContentsThroughRandomWrites(t *testing.
 	recount := func() int64 {
 		files.mu.Lock()
 		defer files.mu.Unlock()
-		n := int64(len(files.ids)+len(files.orphans)) * hashFileIDBytes
+		n := mapBytes(setMapLayout, len(files.ids), hashFileIDBytes) +
+			mapBytes(setMapLayout, len(files.orphans), hashFileIDBytes) +
+			mapBytes(bytesMapLayout, len(files.mem), 0)
 		for id, dt := range files.mem {
 			n += memTreeBytes(id, dt)
 		}
@@ -340,7 +355,10 @@ func TestMemoryBytesSumsTheManagersMapsAndWaitsForNoLock(t *testing.T) {
 	}
 	cm.mu.Unlock()
 	withMaps := cm.MemoryBytes()
-	require.Equal(t, 100*recordBytes+100*(setBytes+4*blobMemberBytes), withMaps-empty)
+	require.Equal(t,
+		mapBytes(pointerMapLayout, 100, recordBytes)+
+			mapBytes(pointerMapLayout, 100, snapshotIDBytes+setMapLayout.Bytes(4)+4*blobMemberBytes),
+		withMaps-empty)
 
 	// A tree in memory counts, and so does a snapshot's metadata.
 	files.mu.Lock()
@@ -427,16 +445,18 @@ func TestMemoryPartsAddUpToMemoryBytes(t *testing.T) {
 	for _, name := range []string{"records", "imported", "content", "owned", "leases", "metadata", "hash_files"} {
 		require.Greater(t, after[name], empty[name], "%s grows with its writes", name)
 	}
-	require.Equal(t, recordBytes, after["records"]-empty["records"])
-	require.Equal(t, 2*(setBytes+idMemberBytes), after["leases"]-empty["leases"], "an owner is a member of two sets")
+	require.Equal(t, pointerMapLayout.Step(1)+recordBytes, after["records"]-empty["records"])
+	require.Equal(t, 2*(setEntryBytes(1)+setMapLayout.Step(1)+idMemberBytes), after["leases"]-empty["leases"], "an owner is a member of two sets")
 }
 
 // A manager that holds many snapshots counts about the heap they take. Each
 // snapshot has the metadata of a layer, a record, an imported layer, the blob it
 // was made from, and the leases that own it; the counted bytes are compared with
 // the heap a collection finds live, which is what the engine's memory limit
-// meets. The count is meant to sit within a band of the heap, not to be equal:
-// the allocator rounds, and a map's slack moves with its size.
+// meets. The count is a model of the runtime's layout and not the heap, so it is
+// meant to sit within a band of the heap and not to be equal: it takes a map
+// at the length it holds, and the allocator's classes for each object, and it
+// does not know what a string shares with another.
 func TestMemoryBytesTracksTheHeapOfALoadedManager(t *testing.T) {
 	// Not parallel: it reads the whole process's heap.
 	const (
@@ -479,13 +499,18 @@ func TestMemoryBytesTracksTheHeapOfALoadedManager(t *testing.T) {
 		} {
 			require.NoError(t, md.SetString(set.key, set.value, set.index))
 		}
+		// Each map gets strings of its own, as a manager that was loaded from its
+		// database has them: the count takes each string it holds at its size
+		// class, so strings that the maps shared would be counted again.
+		own := strings.Clone
+		ownDigest := func(d digest.Digest) digest.Digest { return digest.Digest(strings.Clone(string(d))) }
 		cm.mu.Lock()
 		cm.setRecordLocked(id, &cacheRecord{md: md})
-		cm.setImportedByBlobLocked(ImportedLayerBlobKey{ParentSnapshotID: parent, BlobDigest: blob}, id)
-		cm.setImportedByDiffLocked(ImportedLayerDiffKey{ParentSnapshotID: parent, DiffID: diff}, id)
-		cm.recordContentLocked(id, blob)
+		cm.setImportedByBlobLocked(ImportedLayerBlobKey{ParentSnapshotID: own(parent), BlobDigest: ownDigest(blob)}, own(id))
+		cm.setImportedByDiffLocked(ImportedLayerDiffKey{ParentSnapshotID: own(parent), DiffID: ownDigest(diff)}, own(id))
+		cm.recordContentLocked(own(id), ownDigest(blob))
 		if i%2 == 0 {
-			cm.markContentOwnedLocked(id, blob)
+			cm.markContentOwnedLocked(own(id), ownDigest(blob))
 		}
 		// AttachLease passes a new string for each snapshot of a chain it walks.
 		cm.addOwnerLocked(strings.Clone(id), leaseIDs[i%owners])
@@ -499,7 +524,112 @@ func TestMemoryBytesTracksTheHeapOfALoadedManager(t *testing.T) {
 	ratio := float64(counted) / float64(heap)
 	t.Logf("%d snapshots: counted %d bytes, the heap holds %d, ratio %.2f (%d bytes a snapshot counted, %d held)",
 		snapshots, counted, heap, ratio, counted/snapshots, heap/snapshots)
-	require.InDelta(t, 1.1, ratio, 0.3, "counted bytes against live heap")
+	require.InDelta(t, 1.0, ratio, 0.15, "counted bytes against live heap")
+}
+
+// restoredHeap loads rows into a manager that has metadata for snapshots
+// snapshots, and returns it with the bytes that the load added to its count and to
+// the live heap. The rows are made after the heap is read, as a load of rows
+// from the database makes them, each with strings of its own.
+func restoredHeap(t *testing.T, snapshots int, rows func(ids []string) PersistentMetadataRows) (cm *snapshotManager, counted, heap int64) {
+	t.Helper()
+	cm = &snapshotManager{
+		metadataStore:       newMetadataStore(),
+		records:             map[string]*cacheRecord{},
+		snapshotOwnerLeases: map[string]map[string]struct{}{},
+		leaseOwnedSnapshots: map[string]map[string]struct{}{},
+	}
+	ids := make([]string, snapshots)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%025d", i)
+		cm.metadataStore.getOrCreate(ids[i])
+	}
+	base := liveHeapBytes()
+	before := cm.MemoryBytes()
+
+	require.NoError(t, cm.LoadPersistentMetadata(rows(ids)))
+
+	heap = int64(liveHeapBytes() - base)
+	counted = cm.MemoryBytes() - before
+	// The array of the ids is part of the base, so it is live at both readings.
+	runtime.KeepAlive(ids)
+	runtime.KeepAlive(cm)
+	return cm, counted, heap
+}
+
+// A restore loads rows that are not one to one with the entries of the maps they
+// make: a snapshot has a row for each of its blobs, so the map of its blobs has an
+// entry for every few rows. The bytes counted for a restore are compared with the
+// heap it leaves. A map made at the size of its rows would keep the tables of all
+// of them, though the count follows its entries.
+func TestLoadPersistentMetadataCountsTheBlobsItRetains(t *testing.T) {
+	// Not parallel: it reads the whole process's heap.
+	const (
+		snapshots = 4000
+		blobs     = 5
+	)
+	_, counted, heap := restoredHeap(t, snapshots, func(ids []string) PersistentMetadataRows {
+		var rows PersistentMetadataRows
+		for i, id := range ids {
+			for j := range blobs {
+				rows.SnapshotContent = append(rows.SnapshotContent, SnapshotContentRow{
+					SnapshotID: strings.Clone(id),
+					Digest:     digest.FromString(fmt.Sprintf("blob-%d-%d", i, j)),
+				})
+			}
+		}
+		return rows
+	})
+	ratio := float64(counted) / float64(heap)
+	t.Logf("a restore of %d snapshots with %d blobs each: counted %d bytes, the heap holds %d, ratio %.2f", snapshots, blobs, counted, heap, ratio)
+	require.InDelta(t, 1.0, ratio, 0.1, "counted bytes against live heap")
+}
+
+// The hash of a snapshot whose metadata exists is kept by that metadata, and the
+// map of hashes that wait for metadata stays empty: the database keeps one hash
+// for each snapshot, so a restore's rows are as many as the snapshots, and all of
+// them are for metadata that exists. A map made at the size of its rows would keep
+// the tables of every row, though the count of the map is none.
+func TestLoadPersistentMetadataCountsTheHashesOfExistingMetadata(t *testing.T) {
+	// Not parallel: it reads the whole process's heap.
+	const snapshots = 4000
+	cm, counted, heap := restoredHeap(t, snapshots, func(ids []string) PersistentMetadataRows {
+		var rows PersistentMetadataRows
+		for _, id := range ids {
+			rows.ContentHashes = append(rows.ContentHashes, SnapshotContentHashRow{
+				SnapshotID: strings.Clone(id),
+				Data:       make([]byte, 8),
+			})
+		}
+		return rows
+	})
+	require.Empty(t, cm.metadataStore.pendingContentHashes, "every hash is of metadata that exists")
+	ratio := float64(counted) / float64(heap)
+	t.Logf("a restore of the hashes of %d snapshots with metadata: counted %d bytes, the heap holds %d, ratio %.2f", snapshots, counted, heap, ratio)
+	require.InDelta(t, 1.0, ratio, 0.1, "counted bytes against live heap")
+}
+
+// A set of a few members takes a whole group of its map, whose slots are padded to
+// a word as the runtime lays them out (heapmodel's set layout), and each of the sets
+// is a header, a key and an entry of the map of the sets. The count of sets of
+// three members, made by the manager's own helper, is compared with their heap.
+func TestSetsOfAFewMembersAreCountedAtTheHeapTheyTake(t *testing.T) {
+	// Not parallel: it reads the whole process's heap.
+	const sets = 20000
+	base := liveHeapBytes()
+	byID := map[string]map[digest.Digest]struct{}{}
+	var counted int64
+	for i := range sets {
+		id := fmt.Sprintf("%025d", i)
+		for j := range 3 {
+			counted += addToSet(byID, id, digest.Digest(fmt.Sprintf("sha256:%064d", i*3+j)), blobMemberBytes)
+		}
+	}
+	heap := liveHeapBytes() - base
+	runtime.KeepAlive(byID)
+	ratio := float64(counted) / float64(heap)
+	t.Logf("%d sets of 3 members: counted %d bytes, the heap holds %d, ratio %.2f", sets, counted, heap, ratio)
+	require.InDelta(t, 1.0, ratio, 0.1, "counted bytes against live heap")
 }
 
 // The sets of owners hold the string of the snapshot's metadata for its ID, and
