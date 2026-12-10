@@ -20,16 +20,29 @@ const watchOutputScript = `
 use strict;
 use warnings;
 use IO::Select;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+use Time::HiRes qw(gettimeofday);
 
 my ($dir, $channel, $shared) = @ARGV;
 my $control = IO::Select->new(\*STDIN);
 my $output;
+my $pending = '';
+my $cpu = $channel eq 'cpu';
+if ($cpu) {
+    my ($seconds, $microseconds) = gettimeofday();
+    printf "{\"clock_unix_nano\":%d}\n", $seconds * 1_000_000_000 + $microseconds * 1000;
+    STDOUT->flush();
+}
 while (1) {
     if (!$output) {
-        my @files = $shared ? ("$dir/live/$channel") : glob "$dir/build/*/$channel";
+        my @files = $cpu ? ("$dir/command-cpu") : $shared ? ("$dir/live/$channel") : glob "$dir/build/*/$channel";
         for my $file (@files) {
             next unless -f $file && !-l $file;
-            last if open $output, '<', $file;
+            if ($cpu) {
+                last if sysopen($output, $file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) && -f $output;
+            } else {
+                last if open $output, '<', $file;
+            }
             undef $output;
         }
     }
@@ -38,6 +51,16 @@ while (1) {
         my $size = sysread($output, my $bytes, 16384);
         die "read Buildbarn output: $!" unless defined $size;
         $wait = 0 if $size != 0;
+        if ($cpu) {
+            $pending .= $bytes;
+            $bytes = '';
+            while ($pending =~ s/\A([^\n]*)\n//) {
+                my $line = $1;
+                last unless $line =~ /\A\{"time_unix_nano":[0-9]{1,19},"user_us":[0-9]{1,19},"system_us":[0-9]{1,19}\}\z/;
+                $bytes .= "$line\n";
+            }
+            last if length($pending) > 128;
+        }
         while (length $bytes) {
             my $wrote = syswrite(STDOUT, $bytes);
             die "send Buildbarn output: $!" unless defined $wrote;
@@ -57,7 +80,7 @@ func (g *guest) watchOutput(parent context.Context, channel string, stream Machi
 		return err
 	}
 	dir, shared := g.dir, ""
-	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
+	if channel != "cpu" && g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
 		dir = path.Join(sharedGuestWorkerRoot, "clients", g.id)
 		shared = "1"
 	}

@@ -358,7 +358,7 @@ Historical measurements from cache entries must not count as fresh work. Measure
 
 Associate command logs and resource measurements with the public `MacContainer.withExec` call. For a private command, stream stdout and stderr as the command writes them. A command with secret variables buffers both streams until Dagger can redact the complete output. Retain the final stdout for `stdout()`. Use the Engine trace clock for display and the worker clock for elapsed time.
 
-Buildbarn reports CPU time and peak resident memory when a command ends. Dagger exports the CPU counter at the start and end of the command so Cloud can show average CPU use over that interval. Peak memory appears in the resource summary. Buildbarn does not sample memory use over time.
+During a Mac command, Dagger samples CPU time every five seconds. The Cloud CPU chart shows the average number of cores used between readings. Dagger samples only the command’s process tree, including when commands share a VM. A subprocess that detaches between readings can escape the live count. Commands with secret variables and providers without live sampling report only a final total. Buildbarn supplies final CPU time and peak resident memory. The memory summary shows that peak. There are no periodic memory readings.
 
 The prototype must validate REAPI output capture, container file metadata, worker isolation, cancellation and resource attribution on macOS.
 

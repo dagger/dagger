@@ -5,7 +5,7 @@ use Errno qw(EEXIST EINTR ENOENT ENOTEMPTY);
 use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
 use File::Path qw(remove_tree);
 use POSIX qw(WNOHANG _exit setpgid);
-use Time::HiRes qw(sleep time);
+use Time::HiRes qw(gettimeofday sleep time);
 
 # Reserve each input name on the actual VM filesystem. Exclusive creation
 # detects aliases from its case and Unicode rules before tar could overwrite
@@ -42,6 +42,81 @@ sub exec_command {
     die "Start Mac command: $!\n";
 }
 
+sub open_command_cpu {
+    my ($control, $uid, $gid) = @_;
+    return unless $^O eq 'darwin';
+    my $lease;
+    if ($control =~ m{^(/private/tmp/dagger-mac-[A-Z2-7]{26,64})/build/[0-9]+/root$}) {
+        $lease = $1;
+    } elsif ($control =~ m{^/private/var/db/dagger-mac-worker-v1/shared/[0-9]+/build/[0-9]+/root$}) {
+        # The shared runner gate validates this ID before dispatch.
+        my $id = $ENV{_DAGGER_MAC_RUNNER_LEASE} // '';
+        $lease = "/private/tmp/dagger-mac-$id" if $id =~ /^[A-Z2-7]{26,64}$/;
+    }
+    return unless $lease;
+    open my $sysctl, '-|', '/usr/sbin/sysctl', '-n', 'hw.tbfrequency' or return;
+    my $frequency = <$sysctl>;
+    close $sysctl or return;
+    return unless defined $frequency && $frequency =~ /^[1-9][0-9]*\n$/;
+    sysopen(my $file, "$lease/command-cpu", O_WRONLY | O_CREAT | O_EXCL, 0600) or return;
+    return if $> == 0 && chown($uid, $gid, $file) != 1;
+    return [$file, 1_000_000 / $frequency];
+}
+
+sub command_cpu_times {
+    my ($pid) = @_;
+    # Darwin proc_pid_rusage(pid, RUSAGE_INFO_V1, &usage).
+    my $usage = "\0" x 144;
+    return unless syscall(336, 9, 0 + $pid, 1, 0, $usage, 0) == 0;
+    return unpack('x16QQx64QQ', $usage);
+}
+
+sub command_cpu_children {
+    my ($parent) = @_;
+    # Darwin proc_listpids(PROC_PPID_ONLY, parent, buffer, size).
+    my $capacity = 1024;
+    while ($capacity <= 1024 * 1024) {
+        my $pids = "\0" x $capacity;
+        my $size = syscall(336, 1, 6, 0 + $parent, 0, $pids, $capacity);
+        return if $size <= 0;
+        return unpack('i*', substr($pids, 0, $size)) if $size < $capacity;
+        $capacity *= 2;
+    }
+    return;
+}
+
+sub write_command_cpu {
+    my ($cpu, $user, $system) = @_;
+    my ($file, $scale) = @$cpu;
+    my ($seconds, $microseconds) = gettimeofday();
+    my $timestamp = $seconds * 1_000_000_000 + $microseconds * 1000;
+    my $line = sprintf("{\"time_unix_nano\":%d,\"user_us\":%d,\"system_us\":%d}\n",
+        $timestamp, $user * $scale, $system * $scale);
+    syswrite($file, $line);
+}
+
+sub sample_command_cpu {
+    my ($cpu, $command) = @_;
+    my (undef, undef, $user, $system) = command_cpu_times($$);
+    return unless defined $system;
+    my @pending = $command ? ([$command, $$]) : ();
+    while (my $process = pop @pending) {
+        my ($pid, $parent) = @$process;
+        my ($own_user, $own_system, $child_user, $child_system) = command_cpu_times($pid);
+        next unless defined $child_system;
+        # Verify that the PID still belongs to this parent.
+        my $info = "\0" x 136;
+        next unless syscall(336, 2, $pid, 3, 0, $info, length($info)) == length($info);
+        next unless unpack('x16I', $info) == $parent;
+        $user += $own_user + $child_user;
+        $system += $own_system + $child_system;
+        # Read parent usage first. A child reaped between the reads can
+        # be absent from this sample, but its CPU cannot be counted twice.
+        push @pending, map { [$_, $pid] } command_cpu_children($pid);
+    }
+    write_command_cpu($cpu, $user, $system);
+}
+
 sub shared_group_is_live {
     my ($leader) = @_;
     # Darwin's ps is setuid and cannot run inside a sandbox. pgrep excludes
@@ -66,7 +141,7 @@ sub shared_group_is_live {
 }
 
 sub run_shared_command {
-    my ($sampler, $sample_dest, @args) = @_;
+    my ($sampler, $sample_dest, $cpu, @args) = @_;
     my $launcher = $$;
     pipe(my $status_pipe, my $result) or die "Create Mac action status pipe: $!\n";
     my $leader = fork();
@@ -74,10 +149,13 @@ sub run_shared_command {
     if ($leader == 0) {
         close $status_pipe;
         defined setpgid(0, 0) or die "Set Mac action process group: $!\n";
+        write_command_cpu($cpu, 0, 0) if $cpu;
+        my $cpu_next = time() + 5;
         my $command = fork();
         defined $command or die "Start shared Mac action: $!\n";
         if ($command == 0) {
             close $result;
+            close $cpu->[0] if $cpu;
             exec_command(@args);
         }
         $SIG{PIPE} = 'IGNORE';
@@ -87,6 +165,10 @@ sub run_shared_command {
                 my $ready = waitpid($command, WNOHANG);
                 my $status = $?;
                 last if $ready == -1 && $! != EINTR;
+                if ($cpu && $ready == 0 && time() >= $cpu_next) {
+                    sample_command_cpu($cpu, $command);
+                    $cpu_next = time() + 5;
+                }
                 if ($sampler && ($ready == $command || time() >= $sample_at)) {
                     DaggerMacSimulator::update($sampler, DaggerMacSimulator::sample_processes(), $command);
                     $sample_at = time() + 0.25;
@@ -124,6 +206,8 @@ return 1 if caller;
 my $control = getcwd();
 my $workspace = "$control/workspace";
 my ($worker_uid, $worker_gid) = (stat($control))[4, 5];
+my $sample_cpu = @ARGV && $ARGV[0] eq "--sample-cpu";
+shift @ARGV if $sample_cpu;
 my ($container_root, $container_dir);
 if (@ARGV >= 2 && $ARGV[0] eq "--container-root") {
     shift @ARGV;
@@ -196,7 +280,8 @@ if ($mode eq "1" || $mode eq "private") {
 }
 my $status;
 if ($mode eq "shared" || $mode eq "private") {
-    $status = run_shared_command($sampler, $sample_dest, $secret_file, @ARGV);
+    my $cpu = $sample_cpu ? open_command_cpu($control, $worker_uid, $worker_gid) : undef;
+    $status = run_shared_command($sampler, $sample_dest, $cpu, $secret_file, @ARGV);
 } else {
     # The watcher kills the command group if Buildbarn kills this launcher.
     my $launcher = $$;

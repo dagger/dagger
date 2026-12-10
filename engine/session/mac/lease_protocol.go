@@ -43,7 +43,9 @@ const (
 	DebugLeaseHeader = "dagger-mac-debug-lease"
 	// LiveOutputHeader confirms that a per-lease worker can stream command logs.
 	LiveOutputHeader = "dagger-mac-live-output"
-	// OutputChannelHeader selects stdout or stderr on a lease Connect stream.
+	// LiveCPUHeader confirms that the provider can stream per-command CPU samples.
+	LiveCPUHeader = "dagger-mac-live-cpu"
+	// OutputChannelHeader selects stdout, stderr or cpu on a lease Connect stream.
 	OutputChannelHeader = "dagger-mac-output-channel"
 	// ServiceBindingHeader confirms service binding support. For a terminal, the
 	// subsequent ready message reports when its listeners are ready.

@@ -2,6 +2,7 @@ package macexec
 
 import (
 	"context"
+	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
 	"github.com/dagger/dagger/engine/slog"
@@ -47,7 +48,14 @@ func endMacSpan(span trace.Span, err *error) {
 	span.End()
 }
 
-func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage) {
+func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage, cpu *macLiveCPU) {
+	if cpu != nil && cpu.run != nil {
+		defer func() {
+			if cpu.run != nil {
+				cpu.run.End(trace.WithTimestamp(cpu.last))
+			}
+		}()
+	}
 	span := trace.SpanFromContext(ctx)
 	if !span.IsRecording() {
 		return
@@ -73,6 +81,9 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 		return
 	}
 	if result.Status == command.RemoteErrorResultStatus {
+		if cpu != nil && cpu.run != nil {
+			cpu.run.SetStatus(codes.Error, "Mac command failed")
+		}
 		return
 	}
 	worker := placeWorkerPhases(request, workerPhases{
@@ -83,7 +94,7 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 	})
 	emitMacPhase(ctx, "Queue Mac command", worker.queue)
 	emitMacPhase(ctx, "Fetch Mac worker inputs", worker.fetch)
-	recordRemoteCommand(ctx, worker.exec, md, result)
+	recordRemoteCommand(ctx, worker.exec, md, result, cpu)
 	if simulator != nil && worker.exec != nil {
 		recordSimulatorUsage(ctx, simulator, worker.exec)
 	}
@@ -102,14 +113,38 @@ func validInterval(interval *command.TimeInterval) bool {
 	return interval != nil && !interval.From.IsZero() && !interval.To.IsZero() && !interval.To.Before(interval.From)
 }
 
-func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md *command.Metadata, result *command.Result) {
-	if !validInterval(interval) {
-		return
-	}
-	ctx, run := startMacSpan(ctx, "exec.run",
-		telemetry.Passthrough(), trace.WithTimestamp(interval.From),
+func startRemoteCommand(ctx context.Context, at time.Time) (context.Context, trace.Span) {
+	return startMacSpan(ctx, "exec.run",
+		telemetry.Passthrough(), trace.WithTimestamp(at),
 		trace.WithAttributes(attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExec.String())),
 	)
+}
+
+func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md *command.Metadata, result *command.Result, cpu *macLiveCPU) {
+	var run trace.Span
+	var baseline time.Time
+	if cpu != nil && cpu.run != nil {
+		ctx, run = cpu.runCtx, cpu.run
+		cpu.run = nil
+		// Use the same worker clock offset for the final total and live
+		// readings. The reported execution time also includes wrapper setup.
+		var end time.Time
+		if actual := md.EventTimes[command.EventServerWorkerExecution]; validInterval(actual) {
+			end = actual.To.Add(cpu.shift)
+		}
+		if !end.After(cpu.last) {
+			end = time.Now()
+		}
+		interval = &command.TimeInterval{From: cpu.start, To: end}
+	} else {
+		if !validInterval(interval) {
+			return
+		}
+		ctx, run = startRemoteCommand(ctx, interval.From)
+		if interval.From.Before(interval.To) {
+			baseline = interval.From
+		}
+	}
 	_, commandSpan := startMacSpan(ctx, "Run Mac command", telemetry.Reveal(), trace.WithTimestamp(interval.From),
 		trace.WithAttributes(
 			attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExecPhase.String()),
@@ -122,13 +157,13 @@ func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md
 		commandSpan.SetStatus(codes.Error, "Mac command failed")
 	}
 	if usage, ok := buildbarnResourceUsage(md.AuxiliaryMetadata); ok {
-		recordResourceUsage(ctx, run, usage, interval)
+		recordResources(ctx, run, usage, interval.To, baseline, "final")
 	}
 	commandSpan.End(trace.WithTimestamp(interval.To))
 	run.End(trace.WithTimestamp(interval.To))
 }
 
-func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsage, interval *command.TimeInterval) {
+func recordResources(ctx context.Context, span trace.Span, usage processUsage, at, baseline time.Time, phase string) {
 	sc := span.SpanContext()
 	attrs := []attribute.KeyValue{
 		attribute.String(telemetry.MetricsSpanIDAttr, sc.SpanID().String()),
@@ -139,8 +174,8 @@ func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsag
 	}
 	set := attribute.NewSet(attrs...)
 	ctx = enginetel.WithWorkloadReadingAttributes(ctx, set)
-	ctx = enginetel.WithWorkloadReadingTime(ctx, interval.To)
-	ctx = enginetel.WithSamplePhase(ctx, "final")
+	ctx = enginetel.WithWorkloadReadingTime(ctx, at)
+	ctx = enginetel.WithSamplePhase(ctx, phase)
 	export := enginetel.TimedMetricExporter(ctx)
 	var meter metric.Meter
 	if export == nil {
@@ -163,10 +198,10 @@ func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsag
 			var points []metricdata.DataPoint[int64]
 			// The total CPU counter starts at zero. A reader needs both times
 			// to calculate the command's average CPU use.
-			if name == telemetry.CPUStatUsage && interval.From.Before(interval.To) {
-				points = append(points, metricdata.DataPoint[int64]{Time: interval.From, Attributes: set})
+			if name == telemetry.CPUStatUsage && !baseline.IsZero() {
+				points = append(points, metricdata.DataPoint[int64]{Time: baseline, Attributes: set})
 			}
-			points = append(points, metricdata.DataPoint[int64]{Time: interval.To, Value: value, Attributes: set})
+			points = append(points, metricdata.DataPoint[int64]{Time: at, Value: value, Attributes: set})
 			metrics = append(metrics, metricdata.Metrics{
 				Name: name, Unit: unit, Description: desc,
 				Data: metricdata.Gauge[int64]{DataPoints: points},
@@ -176,11 +211,15 @@ func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsag
 	const usagePrefix = telemetryattrs.WcprofUsageAttrPrefix + "mac_process."
 	if usage.hasUser {
 		record(telemetry.CPUStatUser, telemetry.MicrosecondUnitName, "Mac command user CPU time", usage.userUS)
-		span.SetAttributes(attribute.Int64(usagePrefix+"cpu_user_us", usage.userUS))
+		if phase == "final" {
+			span.SetAttributes(attribute.Int64(usagePrefix+"cpu_user_us", usage.userUS))
+		}
 	}
 	if usage.hasSystem {
 		record(telemetry.CPUStatSystem, telemetry.MicrosecondUnitName, "Mac command system CPU time", usage.systemUS)
-		span.SetAttributes(attribute.Int64(usagePrefix+"cpu_system_us", usage.systemUS))
+		if phase == "final" {
+			span.SetAttributes(attribute.Int64(usagePrefix+"cpu_system_us", usage.systemUS))
+		}
 	}
 	if usage.hasUser && usage.hasSystem {
 		record(telemetry.CPUStatUsage, telemetry.MicrosecondUnitName, "Mac command total CPU time", usage.userUS+usage.systemUS)
