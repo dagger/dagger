@@ -135,6 +135,10 @@ func setupMetricsServer(ctx context.Context, srv *server.Server, addr string) er
 type dagqlCacheMetadataCollector struct {
 	read  func() dagql.CacheMetadataEstimate
 	descs []*prometheus.Desc
+	// structureDesc, refreshDesc and sinceRefreshDesc report the estimate's state
+	// term by structure, when the pass that found those completed, and the part
+	// of the term that the results that joined or left since it hold.
+	structureDesc, refreshDesc, sinceRefreshDesc *prometheus.Desc
 }
 
 // The metrics of the collector, in the order it emits them.
@@ -148,6 +152,9 @@ var dagqlCacheMetadataMetrics = []struct{ name, help string }{
 	{"dagger_dagql_cache_metadata_offer_owner_bytes", "Bytes the dagql cache's offer owners hold, a term of its memory estimate"},
 	{"dagger_dagql_cache_metadata_payload_bytes", "Bytes the values of the dagql cache's results hold, a term of its memory estimate"},
 	{"dagger_dagql_cache_metadata_frame_bytes", "Bytes the call frames of the dagql cache's results hold, a term of its memory estimate"},
+	{"dagger_dagql_cache_metadata_state_bytes", "Bytes the dagql cache charges for its results' snapshot, lazy evaluation and complete-part state, a term of its memory estimate. A result is charged for a structure it makes after it joins the cache when the next metadata prune snapshot or usage measurement reaches it, so the term can be short of what the results hold until then"},
+	{"dagger_dagql_cache_metadata_usage_bytes", "Bytes the dagql cache charges for the usage maps of its results (the sizes and record types published for the identities each owns), a term of its memory estimate"},
+	{"dagger_dagql_cache_metadata_usage_chain_bytes", "Bytes the dagql cache's memo of snapshot chains takes, kept from one usage pass to the next and not freed by removing results, a term of its memory estimate"},
 	{"dagger_dagql_cache_metadata_external_bytes", "Bytes the engine holds in memory for the snapshots the dagql cache's results own, a term of its memory estimate"},
 }
 
@@ -156,6 +163,12 @@ func newDagqlCacheMetadataCollector(read func() dagql.CacheMetadataEstimate) *da
 	for _, m := range dagqlCacheMetadataMetrics {
 		c.descs = append(c.descs, prometheus.NewDesc(m.name, m.help, nil, nil))
 	}
+	c.structureDesc = prometheus.NewDesc("dagger_dagql_cache_metadata_state_structure_bytes",
+		"Bytes of the state term for a structure, as the last pass that visited every result of the dagql cache (a metadata prune snapshot or a usage measurement) found them", []string{"structure"}, nil)
+	c.refreshDesc = prometheus.NewDesc("dagger_dagql_cache_metadata_state_refresh_unix_seconds",
+		"When the last pass that visited every result of the dagql cache and charged it for its state completed, in Unix seconds; 0 before the first. The state term does not follow structures that results make after this until the next such pass", nil, nil)
+	c.sinceRefreshDesc = prometheus.NewDesc("dagger_dagql_cache_metadata_state_bytes_since_refresh",
+		"Bytes of the state term that the results that joined or left the dagql cache since the last such pass hold, and what passes that stopped charged: the term less the sum of its structures", nil, nil)
 	return c
 }
 
@@ -163,6 +176,9 @@ func (c *dagqlCacheMetadataCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, desc := range c.descs {
 		ch <- desc
 	}
+	ch <- c.structureDesc
+	ch <- c.refreshDesc
+	ch <- c.sinceRefreshDesc
 }
 
 func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
@@ -178,10 +194,20 @@ func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
 		float64(estimate.OfferOwnerBytes),
 		float64(estimate.PayloadBytes),
 		float64(estimate.FrameBytes),
+		float64(estimate.StateBytes),
+		float64(estimate.UsageBytes),
+		float64(estimate.UsageChainBytes),
 		float64(estimate.ExternalBytes),
 	} {
 		ch <- prometheus.MustNewConstMetric(c.descs[i], prometheus.GaugeValue, value)
 	}
+	byStructure := int64(0)
+	for i, bytes := range estimate.StateByStructure {
+		byStructure += bytes
+		ch <- prometheus.MustNewConstMetric(c.structureDesc, prometheus.GaugeValue, float64(bytes), dagql.StateStructureName(i))
+	}
+	ch <- prometheus.MustNewConstMetric(c.refreshDesc, prometheus.GaugeValue, float64(estimate.StateRefreshedUnixNano)/1e9)
+	ch <- prometheus.MustNewConstMetric(c.sinceRefreshDesc, prometheus.GaugeValue, float64(estimate.StateBytes-byStructure))
 }
 
 // externalMemoryCollector reports the two sources of the external bytes of the

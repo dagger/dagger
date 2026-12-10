@@ -34,6 +34,13 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			FrameBytes:      100*n + 7,
 			ExternalBytes:   100*n + 8,
 			EstimatedBytes:  100*n + 9,
+			StateBytes:      100*n + 11,
+			UsageBytes:      100*n + 12,
+			UsageChainBytes: 100*n + 13,
+			// The structures of the last pass add up to less than the term by
+			// what the results that joined since hold.
+			StateByStructure:       [dagql.StateStructureCount]int64{100*n + 20, 100*n + 30, 100*n + 40},
+			StateRefreshedUnixNano: (1000 + n) * 1e9,
 		}
 	})
 	registry := prometheus.NewPedanticRegistry()
@@ -44,6 +51,14 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 		require.NoError(t, err)
 		got := map[string]float64{}
 		for _, family := range families {
+			if family.GetName() == "dagger_dagql_cache_metadata_state_structure_bytes" {
+				// One metric for each structure, by its label.
+				for _, metric := range family.GetMetric() {
+					require.Len(t, metric.GetLabel(), 1)
+					got[family.GetName()+"/"+metric.GetLabel()[0].GetValue()] = metric.GetGauge().GetValue()
+				}
+				continue
+			}
 			require.Len(t, family.GetMetric(), 1, family.GetName())
 			got[family.GetName()] = family.GetMetric()[0].GetGauge().GetValue()
 		}
@@ -61,6 +76,16 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			"dagger_dagql_cache_metadata_payload_bytes":     100*n + 6,
 			"dagger_dagql_cache_metadata_frame_bytes":       100*n + 7,
 			"dagger_dagql_cache_metadata_external_bytes":    100*n + 8,
+			"dagger_dagql_cache_metadata_state_bytes":       100*n + 11,
+			"dagger_dagql_cache_metadata_usage_bytes":       100*n + 12,
+			"dagger_dagql_cache_metadata_usage_chain_bytes": 100*n + 13,
+
+			"dagger_dagql_cache_metadata_state_structure_bytes/result_snapshots":   100*n + 20,
+			"dagger_dagql_cache_metadata_state_structure_bytes/result_lazy":        100*n + 30,
+			"dagger_dagql_cache_metadata_state_structure_bytes/row_complete_parts": 100*n + 40,
+			"dagger_dagql_cache_metadata_state_refresh_unix_seconds":               1000 + n,
+			// The term less its structures: 100n+11 less 300n+90.
+			"dagger_dagql_cache_metadata_state_bytes_since_refresh": (100*n + 11) - (300*n + 90),
 		}
 	}
 

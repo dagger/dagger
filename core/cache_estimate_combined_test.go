@@ -245,11 +245,11 @@ func TestMetadataEstimateTracksTheHeapOfAWholeCacheBeforeAndAfterAPrune(t *testi
 			ratio := float64(counted) / float64(heap)
 			// Every count and byte term of the sample, with the empty cache's, so
 			// that the estimate under other weights can be worked out from the log.
-			t.Logf("empty cache: %d results, %d terms, %d class slots, %d digests, %d edges, offers %d, estimate %d", base.ResultCount, base.TermCount, base.ClassSlotCount, base.DigestCount, base.EdgeCount, base.OfferOwnerBytes, base.EstimatedBytes)
-			t.Logf("%d results, %d terms, %d class slots, %d digests, %d edges: estimate %d bytes (graph %d, frames %d, payloads %d, offers %d, external %d), heap %d, ratio %.2f",
+			t.Logf("empty cache: %d results, %d terms, %d class slots, %d digests, %d edges, offers %d, state %d, usage %d, chains %d, estimate %d", base.ResultCount, base.TermCount, base.ClassSlotCount, base.DigestCount, base.EdgeCount, base.OfferOwnerBytes, base.StateBytes, base.UsageBytes, base.UsageChainBytes, base.EstimatedBytes)
+			t.Logf("%d results, %d terms, %d class slots, %d digests, %d edges: estimate %d bytes (graph %d, frames %d, payloads %d, offers %d, state %d, usage %d, chains %d, external %d), heap %d, ratio %.2f",
 				before.ResultCount, before.TermCount, before.ClassSlotCount, before.DigestCount, before.EdgeCount, counted,
-				counted-before.FrameBytes-before.PayloadBytes-before.OfferOwnerBytes-(before.ExternalBytes-base.ExternalBytes),
-				before.FrameBytes, before.PayloadBytes, before.OfferOwnerBytes, before.ExternalBytes-base.ExternalBytes, heap, ratio)
+				counted-before.FrameBytes-before.PayloadBytes-before.OfferOwnerBytes-(before.StateBytes-base.StateBytes)-(before.UsageBytes-base.UsageBytes)-(before.UsageChainBytes-base.UsageChainBytes)-(before.ExternalBytes-base.ExternalBytes),
+				before.FrameBytes, before.PayloadBytes, before.OfferOwnerBytes, before.StateBytes-base.StateBytes, before.UsageBytes-base.UsageBytes, before.UsageChainBytes-base.UsageChainBytes, before.ExternalBytes-base.ExternalBytes, heap, ratio)
 			require.GreaterOrEqual(t, ratio, 0.8, "the estimate does not fall short of the live heap")
 			require.LessOrEqual(t, ratio, 1.4, "the estimate does not run over the live heap")
 			if pop.snapshots > 0 {
@@ -265,9 +265,9 @@ func TestMetadataEstimateTracksTheHeapOfAWholeCacheBeforeAndAfterAPrune(t *testi
 			after := w.cache.MetadataEstimate()
 			heapAfter := int64(liveHeapBytes()) - baseHeap
 			ratioAfter := float64(after.EstimatedBytes-base.EstimatedBytes) / float64(heapAfter)
-			t.Logf("after the prune: %d of %d results left, %d terms, %d class slots, %d digests, %d edges, estimate %d (frames %d, payloads %d, offers %d, external %d), heap %d, ratio %.2f",
+			t.Logf("after the prune: %d of %d results left, %d terms, %d class slots, %d digests, %d edges, estimate %d (frames %d, payloads %d, offers %d, state %d, usage %d, chains %d, external %d), heap %d, ratio %.2f",
 				after.ResultCount, before.ResultCount, after.TermCount, after.ClassSlotCount, after.DigestCount, after.EdgeCount, after.EstimatedBytes-base.EstimatedBytes,
-				after.FrameBytes, after.PayloadBytes, after.OfferOwnerBytes, after.ExternalBytes-base.ExternalBytes, heapAfter, ratioAfter)
+				after.FrameBytes, after.PayloadBytes, after.OfferOwnerBytes, after.StateBytes-base.StateBytes, after.UsageBytes-base.UsageBytes, after.UsageChainBytes-base.UsageChainBytes, after.ExternalBytes-base.ExternalBytes, heapAfter, ratioAfter)
 			require.Less(t, after.ResultCount, before.ResultCount)
 			require.Less(t, after.EstimatedBytes, before.EstimatedBytes*7/10, "the estimate fell")
 			require.Less(t, heapAfter, heap*8/10, "the heap fell with it")

@@ -186,8 +186,33 @@ type CacheMetadataEstimate struct {
 	// ExternalBytes is what the engine holds in memory for the snapshots the
 	// results own, which the engine reports (WithExternalBytes). A prune's
 	// simulation shares it among the results that own snapshots.
-	ExternalBytes  int64
-	EstimatedBytes int64
+	ExternalBytes int64
+	// StateBytes is what the results' snapshot, lazy evaluation and
+	// complete-part state is charged: the weight of each structure a result
+	// has, and of each optional part of one that it holds
+	// (cache_state_charge.go). It is the total of the charges recorded now, and
+	// reading it makes no pass over the results: a result is charged for a
+	// structure it makes after it joins when the next metadata prune snapshot or
+	// usage publication reaches it, so StateBytes can be short of what the
+	// results hold, by at most the weights of all the structures and optional
+	// parts of all the results less StateBytes. StateByStructure is StateBytes by
+	// structure as the last pass that visited every result and completed found
+	// them, and StateRefreshedUnixNano when that pass completed (0 before the
+	// first). StateBytes less the sum of StateByStructure is what the results
+	// that joined or left, and the passes that stopped, changed since.
+	StateBytes             int64
+	StateByStructure       [StateStructureCount]int64
+	StateRefreshedUnixNano int64
+	// UsageBytes is what the results' usage maps are charged (usageMapsBytes):
+	// the sizes and record types that the usage measurement published for the
+	// identities each result owns. A result that owns none has no map. It is
+	// exact at every moment, because the maps change only together with it.
+	UsageBytes int64
+	// UsageChainBytes is what the memo of snapshot chains that usage passes carry
+	// from one to the next takes (snapshotChainBytes). It is counted as it stands
+	// and not credited to any result: removing results does not free it.
+	UsageChainBytes int64
+	EstimatedBytes  int64
 }
 
 // CachePayloadSizer is implemented by values that can retain a large
@@ -3301,6 +3326,27 @@ type Cache struct {
 	// loses its last. A cache that doesn't count frames (countsFrames) keeps it
 	// at 0.
 	resultFrameBytes atomic.Int64
+	// chargeMu guards every change to an entry's charge (sharedResult.charged),
+	// to the total of the charges and to what the last full pass found (state):
+	// the join, replacement and removal of an entry, a reset, the charging of an
+	// entry and a reading. It is a leaf: taken after egraphMu, held for reading
+	// or writing, and nothing else is taken under it.
+	chargeMu sync.Mutex
+	state    stateLedger
+	// chargeSnapMu lets one metadata prune snapshot at a time charge the entries
+	// it visits. Such a snapshot holds egraphMu for reading, so two can overlap,
+	// and each reads what the other has charged. It is taken before egraphMu.
+	// A pass that holds egraphMu for writing needs no other lock to charge.
+	chargeSnapMu sync.Mutex
+	// snapshotChargeStep, when set, runs in a metadata prune's snapshot after it
+	// charges an entry, with the entry and how many it has charged, and may
+	// return an error that ends the snapshot. Tests set it to stop or hold a
+	// snapshot where they want.
+	snapshotChargeStep func(res *sharedResult, visited int) error
+	// pruneBeforeSnapshot, when set, runs in a metadata prune between its first
+	// reading of the estimate and its snapshot, where the graph lock is
+	// released. Tests set it to change the cache there.
+	pruneBeforeSnapshot func()
 	// dependencyEdges is the number of dependency edges of the results of
 	// resultsByID, as the lists of parents of the results hold them
 	// (depParents): it changes where a result's edge to a dependency is made
@@ -3421,6 +3467,11 @@ type Cache struct {
 	// resolved into the next one; see snapshotChains.
 	usageSnapshotChainsMu sync.Mutex
 	usageSnapshotChains   snapshotChainMemo
+	// usageChainBytes is what the memo above takes (snapshotChainBytes), as of the
+	// last pass that kept one. The estimate counts it as it stands: removing
+	// results does not free it, and the next usage pass keeps only the chains it
+	// visits.
+	usageChainBytes atomic.Int64
 
 	// Test hooks are nil in production. Tests use them to pause inside or
 	// between lifecycle critical sections without timing-based coordination.
@@ -3792,6 +3843,14 @@ type sharedResult struct {
 	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
 	// bytes and doesn't fit. See registeredFrameReplacements.
 	registered bool
+	// charged is what the entry was last charged for in the estimate's state
+	// term (stateCode): which of its snapshot, lazy and complete-part structures
+	// it had, and which of their optional parts. It sits in the byte that the small fields leave of the entry's
+	// last word, which a size class of 576 bytes has no other room for
+	// (TestAnEntryFitsGosSizeClassOf576Bytes). Guarded by Cache.chargeMu, which is
+	// taken with egraphMu held for reading or writing, and changes only with the
+	// ledger's total.
+	charged stateCode
 
 	onRelease OnReleaseFunc
 	// deps tracks exact materialized child-result dependencies used for
@@ -3857,8 +3916,12 @@ type sharedResult struct {
 	unavailableParts map[string]struct{}
 
 	// Prune-accounting metadata. Sizes are unknown until explicitly measured.
-	createdAtUnixNano        int64
-	lastUsedAtUnixNano       int64
+	createdAtUnixNano  int64
+	lastUsedAtUnixNano int64
+	// cacheUsageSizeByIdentity and cacheUsageRecordTypeByID are nil for an entry
+	// that owns no identity. Once registered they change only through
+	// setUsageMapsLocked, under egraphMu held for writing, which keeps the
+	// cache's charge for them (Cache.state.usage) exact.
 	cacheUsageSizeByIdentity map[string]int64
 	cacheUsageRecordTypeByID map[string]string
 	// description and recordType name the entry for prune accounting and
@@ -3979,6 +4042,12 @@ type resultLazy struct {
 	// deferred anywhere on this result is settled. It is the fast path;
 	// correctness derives from the group state.
 	evalComplete bool
+	// groupsMade is whether partGroups is made. It is set where the map is made
+	// and cleared where it is dropped, under mu, and read without it by the
+	// charge of the entry's state (stateCode), which must not wait for mu: see
+	// there. It sits in the bytes that evalComplete leaves of the last word, so
+	// the structure keeps its size (TestStateStructuresAreTheSizeClassesTheirWeightsAre).
+	groupsMade atomic.Bool
 }
 
 // lazyState returns res's lazy evaluation state, making it if res has
@@ -4022,6 +4091,7 @@ func (lz *resultLazy) groupStateLocked(group LazyGroupKey) *lazyGroupState {
 	if st == nil {
 		if lz.partGroups == nil {
 			lz.partGroups = make(map[LazyGroupKey]*lazyGroupState)
+			lz.groupsMade.Store(true)
 		}
 		st = &lazyGroupState{}
 		lz.partGroups[group] = st
@@ -7096,7 +7166,17 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes +
+	state := c.readState()
+	estimate.StateBytes = state.bytes
+	estimate.UsageBytes = state.usageBytes
+	if c.countsState() {
+		estimate.UsageChainBytes = c.usageChainBytes.Load()
+	}
+	estimate.StateByStructure = state.refreshBytes
+	if !state.refreshedAt.IsZero() {
+		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
+	}
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
@@ -7122,6 +7202,7 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
 	c.chargeFrameLocked(res.loadResultCall())
 	c.resultsByID[res.id] = res
+	c.chargeJoinedLocked(res, old)
 	c.markEntryClassLocked(res.id, StampValue)
 }
 
@@ -7139,6 +7220,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	// fewer.
 	c.releaseFrameLocked(res.loadResultCall())
 	delete(c.resultsByID, res.id)
+	c.chargeLeftLocked(res)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
 	// there.
@@ -7523,9 +7605,19 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 			}
 		}
 	}
+	// The write lock keeps every other pass out, so each entry is charged for the
+	// structures it has now as this loop reaches it, and the pass is complete when
+	// the loop is.
+	var refresh stateRefresh
+	var population usageMapPopulation
 	for id, res := range c.resultsByID {
-		sizes := make(map[string]int64)
-		recordTypes := make(map[string]string)
+		if c.countsState() {
+			refresh.add(c.chargeRow(res))
+		}
+		// An entry that owns no identity has no map, as one with no record type
+		// has no record type map.
+		var sizes map[string]int64
+		var recordTypes map[string]string
 		for _, identity := range identities[id] {
 			if owners[identity] != id {
 				continue
@@ -7534,18 +7626,65 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 			if !ok {
 				continue
 			}
+			if sizes == nil {
+				sizes = make(map[string]int64)
+			}
 			sizes[identity] = measurement.sizeBytes
 			if measurement.recordType != "" {
+				if recordTypes == nil {
+					recordTypes = make(map[string]string)
+				}
 				recordTypes[identity] = measurement.recordType
 			}
 		}
-		res.cacheUsageSizeByIdentity = sizes
-		res.cacheUsageRecordTypeByID = recordTypes
+		c.setUsageMapsLocked(res, sizes, recordTypes)
+		if sizes != nil {
+			population.sizeMaps++
+			population.sizeEntries += len(sizes)
+			population.largest = largerOf(population.largest, len(sizes))
+		}
+		if recordTypes != nil {
+			population.recordTypeMaps++
+			population.recordTypeEntries += len(recordTypes)
+			population.largest = largerOf(population.largest, len(recordTypes))
+		}
 		if types := cacheUsageRecordTypesFromMap(recordTypes); len(types) > 0 {
 			res.recordType = internString(cacheUsagePrimaryRecordType(types, ""))
 			c.noteSavedEntryLocked(res.id)
 		}
 	}
+	if c.countsState() {
+		c.publishRefresh(&refresh)
+	}
+	population.log(len(c.resultsByID), c.readState().usageBytes)
+}
+
+// usageMapPopulation counts the usage maps that a publication made, so that the
+// weights of the usage term can be read from a log and not projected from a
+// profile.
+type usageMapPopulation struct {
+	sizeMaps, recordTypeMaps       int
+	sizeEntries, recordTypeEntries int
+	largest                        int
+}
+
+func largerOf(a, b int) int {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+func (p usageMapPopulation) log(results int, usageBytes int64) {
+	slog.Debug("published usage maps",
+		"results", results,
+		"sizeMaps", p.sizeMaps,
+		"sizeEntries", p.sizeEntries,
+		"recordTypeMaps", p.recordTypeMaps,
+		"recordTypeEntries", p.recordTypeEntries,
+		"largestMap", p.largest,
+		"usageBytes", usageBytes,
+	)
 }
 
 // Core cache lookup/insert flow is intentionally centralized here.

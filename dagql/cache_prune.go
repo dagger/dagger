@@ -62,6 +62,21 @@ type pruneSnapshot struct {
 	results         map[sharedResultID]pruneSnapshotResult
 	usageIdentities map[string]pruneUsageIdentityState
 	usedBytes       int64
+	// stateBytes is the sum of the state charges the snapshot made as it visited
+	// the entries, which each entry's directResultBytes holds its own of. A
+	// metadata snapshot's alone.
+	stateBytes int64
+	// usageBytes is what the entries' usage maps are charged as the snapshot
+	// read it, under the same hold of the graph lock as the entries' credits, which
+	// hold each its own maps' bytes. A pass plans from it and not from the first
+	// reading's, because a publication of the usage measurements can change the
+	// maps between the two holds of the lock.
+	usageBytes int64
+	// chainBytes is what the memo of snapshot chains takes, as the snapshot read it.
+	// A usage pass keeps a memo outside the graph lock, so it can change between the
+	// first reading and the snapshot, and the plan uses this one. No entry is
+	// credited with it.
+	chainBytes int64
 }
 
 type prunePlanEntry struct {
@@ -230,7 +245,14 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	c.freeEndedEqClassesLocked()
 	report.Before = c.metadataPruneEstimateLocked(external)
 	report.AfterPrune = report.Before
-	if report.Before.EstimatedBytes <= maximumBytes {
+	// The estimate's state term is the total of the charges recorded, which a
+	// structure that an entry made after it joined is not in until a pass that
+	// visits every entry charges it. A pass that is asked for explicitly does not
+	// stop at that reading unless the entries could not make up the difference:
+	// with every entry holding every structure the estimate would still be
+	// within its maximum. Otherwise the snapshot charges the entries, and the
+	// pass decides from what it charged.
+	if report.Before.EstimatedBytes-report.Before.StateBytes+c.stateUpperBoundLocked() <= maximumBytes {
 		c.unlockGraphAs(step)
 		return report, nil
 	}
@@ -242,6 +264,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		return report, err
 	}
 
+	if c.pruneBeforeSnapshot != nil {
+		c.pruneBeforeSnapshot()
+	}
 	pruneCtx := withMetadataPruneContext(ctx)
 	checker := newPruneCancellationChecker(pruneCtx)
 	activeRoots, err := c.snapshotSessionResultIDsCancelable(checker)
@@ -272,8 +297,20 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	}
 	report.CandidateCount = len(candidates)
 
-	reclaimTarget := report.Before.EstimatedBytes - targetBytes
-	required := report.Before.EstimatedBytes - maximumBytes
+	// A pass that plans from the estimate's total plans from it with the state
+	// term as the snapshot charged it: the entries' credits hold the charges the
+	// snapshot made as it visited them, and the total the pass measured against
+	// held the charges recorded before, which the snapshot has since brought up to
+	// date, and an entry that joined or left may have moved between the two holds
+	// of the graph lock. The usage maps' term is replaced the same way, by what
+	// the snapshot read under its own hold, because a publication between the two
+	// holds can change the maps, and so is the memo of snapshot chains, which a
+	// usage pass keeps outside the lock. The estimate stays the report's reading
+	// of what triggered the pass.
+	plannedBytes := report.Before.EstimatedBytes - report.Before.StateBytes - report.Before.UsageBytes - report.Before.UsageChainBytes +
+		snapshot.stateBytes + snapshot.usageBytes + snapshot.chainBytes
+	reclaimTarget := plannedBytes - targetBytes
+	required := plannedBytes - maximumBytes
 	var (
 		plan               []prunePlanEntry
 		simulatedReclaimed int64
@@ -285,14 +322,27 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		if err != nil {
 			return report, err
 		}
-		if report.RemovableBytes <= maximumBytes {
-			// What sessions hold keeps the estimate over its maximum, and
-			// no removal lowers that.
+		if plannedBytes <= maximumBytes || report.RemovableBytes <= maximumBytes {
+			// Either the estimate, with the state charges as the snapshot made
+			// them, is not over its maximum (the removable bytes can run over it by
+			// the rounding of each result's share of the graph), or what sessions
+			// hold keeps it over its maximum and no removal lowers that. Nothing is
+			// removed, and the report keeps the removable bytes it measured and ends
+			// with the estimate as it is now, which a charge may have moved since the
+			// first reading.
+			report.AfterPrune = c.measurePrunedEstimate(ctx)
 			return report, nil
 		}
 		reclaimTarget = report.RemovableBytes - targetBytes
 		plan, simulatedReclaimed, simulatedCollected = prunePlanPrefix(everything, reclaimTarget)
 	} else {
+		if plannedBytes <= maximumBytes {
+			// The state charges, as the snapshot made them, put the estimate
+			// under its maximum: nothing is owed, and the report ends with the
+			// estimate as it is now.
+			report.AfterPrune = c.measurePrunedEstimate(ctx)
+			return report, nil
+		}
 		plan, simulatedReclaimed, simulatedCollected, err = buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
 		if err != nil {
 			return report, err
@@ -412,6 +462,9 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"beforeOfferOwnerBytes", report.Before.OfferOwnerBytes,
 		"beforePayloadBytes", report.Before.PayloadBytes,
 		"beforeFrameBytes", report.Before.FrameBytes,
+		"beforeStateBytes", report.Before.StateBytes,
+		"beforeUsageBytes", report.Before.UsageBytes,
+		"beforeUsageChainBytes", report.Before.UsageChainBytes,
 		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
@@ -422,6 +475,9 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"afterPruneOfferOwnerBytes", report.AfterPrune.OfferOwnerBytes,
 		"afterPrunePayloadBytes", report.AfterPrune.PayloadBytes,
 		"afterPruneFrameBytes", report.AfterPrune.FrameBytes,
+		"afterPruneStateBytes", report.AfterPrune.StateBytes,
+		"afterPruneUsageBytes", report.AfterPrune.UsageBytes,
+		"afterPruneUsageChainBytes", report.AfterPrune.UsageChainBytes,
 		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"candidateCount", report.CandidateCount,
 		"removableBytes", report.RemovableBytes,
@@ -669,6 +725,13 @@ func (c *Cache) snapshotPruneStateCancelable(
 			}
 		}()
 	}
+	if mode == pruneSnapshotMetadata && c.countsState() {
+		// This snapshot charges the entries as it visits them, and holds the graph
+		// only for reading, where another could do the same at once and each would
+		// read what the other had charged. One at a time, taken before the graph.
+		c.chargeSnapMu.Lock()
+		defer c.chargeSnapMu.Unlock()
+	}
 	if usage != nil {
 		step := c.lockGraphAs(ctx, "dagql.prune.snapshot")
 		defer c.unlockGraphAs(step)
@@ -722,6 +785,12 @@ func (c *Cache) snapshotPruneStateLocked(
 		owners:          make(map[offerOwnerID]pruneSnapshotOwner, len(c.offerOwners)),
 		usageIdentities: make(map[string]pruneUsageIdentityState),
 	}
+	// The maps' charge is exact and changes only under the graph write lock, which
+	// this snapshot excludes: it is the credits' sum of the maps' bytes.
+	snapshot.usageBytes = c.readState().usageBytes
+	if c.countsState() {
+		snapshot.chainBytes = c.usageChainBytes.Load()
+	}
 	if err := checker.checkNow(); err != nil {
 		return pruneSnapshot{}, err
 	}
@@ -747,6 +816,19 @@ func (c *Cache) snapshotPruneStateLocked(
 		}
 	}
 
+	// A metadata pass charges each entry for the structures it has as the loop
+	// reaches it, every entry and not only the ones it can remove, and credits an
+	// entry with that charge: the structures an entry makes outside the graph lock
+	// cannot be credited that the total does not hold, because the charge and the
+	// credit are one reading of the entry's pointers, and the total changes with
+	// the charge. Another pass cannot charge in between (chargeSnapMu, and the
+	// graph's write lock for the others), and no entry joins or leaves, so the
+	// charges add up to the total when the loop ends. The sums are published only
+	// when it has visited every entry.
+	charging := mode == pruneSnapshotMetadata && c.countsState()
+	var refresh stateRefresh
+	visited := 0
+
 	for resID, res := range c.resultsByID {
 		if checker != nil {
 			if err := checker.check(); err != nil {
@@ -755,6 +837,18 @@ func (c *Cache) snapshotPruneStateLocked(
 		}
 		if res == nil {
 			continue
+		}
+		var charge int64
+		if charging {
+			code := c.chargeRow(res)
+			refresh.add(code)
+			charge = code.bytes()
+			visited++
+			if c.snapshotChargeStep != nil {
+				if err := c.snapshotChargeStep(res, visited); err != nil {
+					return pruneSnapshot{}, err
+				}
+			}
 		}
 		state := res.loadPayloadState()
 		incoming, prunable := c.pruneIncomingLocked(res, state)
@@ -804,7 +898,12 @@ func (c *Cache) snapshotPruneStateLocked(
 			ownsSnapshots:            len(state.snapshotOwnerLinks) > 0,
 		}
 		if mode == pruneSnapshotMetadata {
-			direct := c.pruneDirectBytesLocked(res, directResultBytes)
+			// The usage maps' bytes are exact, so the entry's credit holds them
+			// whether or not this snapshot charged it.
+			if c.countsState() {
+				charge += res.usageMapsBytes()
+			}
+			direct := c.pruneDirectBytesLocked(res, directResultBytes, charge)
 			snapshotResult.directResultBytes = direct
 			snapshotResult.entry.SizeBytes = direct
 		} else {
@@ -848,6 +947,10 @@ func (c *Cache) snapshotPruneStateLocked(
 	if err := checker.checkNow(); err != nil {
 		return pruneSnapshot{}, err
 	}
+	if charging {
+		snapshot.stateBytes = refresh.bytes
+		c.publishRefresh(&refresh)
+	}
 	return snapshot, nil
 }
 
@@ -878,13 +981,14 @@ func (c *Cache) pruneIncomingLocked(res *sharedResult, state sharedResultPayload
 }
 
 // pruneDirectBytesLocked is what the memory stage frees with res: an
-// engine's uniform share, its payload and the frame it pays for, or a
-// blob-backed cache's value's own bytes. Requires egraphMu.
-func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform int64) int64 {
+// engine's uniform share, the state it is charged (state, as the snapshot
+// copied it), its payload and the frame it pays for, or a blob-backed cache's
+// value's own bytes. Requires egraphMu.
+func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform, state int64) int64 {
 	if c.blobBacked {
 		return res.storedValueBytes()
 	}
-	return uniform + res.payloadBytes.Load() + res.paidFrameBytes()
+	return uniform + state + res.payloadBytes.Load() + res.paidFrameBytes()
 }
 
 // measuredSizes returns the disk stage's sizes of res's usage identities: its

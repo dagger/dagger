@@ -111,7 +111,7 @@ func TestCachePruneMetadataEstimateLogsOnlyAfterTrigger(t *testing.T) {
 	// The record carries every term of the estimate, before the prune and after
 	// it, so that the estimate under any weights can be worked out from it.
 	for _, when := range []string{"before", "afterPrune"} {
-		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "ExternalBytes", "EstimatedBytes"} {
+		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "StateBytes", "UsageBytes", "UsageChainBytes", "ExternalBytes", "EstimatedBytes"} {
 			assert.Assert(t, strings.Contains(logs.String(), " "+when+term+"="), "the prune record has no %s%s", when, term)
 		}
 	}
@@ -144,7 +144,7 @@ func TestCacheMetadataEstimateCountsTheDigestsOfTheDigestIndex(t *testing.T) {
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount)+
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)+
 		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount)+
-		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
+		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.StateBytes+estimate.UsageBytes+estimate.UsageChainBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
 }
 
 func TestCacheMetadataPruneCandidateOrder(t *testing.T) {
@@ -307,9 +307,9 @@ func TestCachePruneMetadataEstimateSkipsPhysicalMeasurementAndUsesColdOrder(t *t
 	directBytes := metadataDirectResultBytes(before)
 	snapshot := c.snapshotPruneState(pruneSnapshotMetadata, directBytes)
 	for id, res := range snapshot.results {
-		// Each result's share, and the frame it pays for.
+		// Each result's share, the state it is charged, and the frame it pays for.
 		frame := c.resultsByID[id].paidFrameBytes()
-		assert.Equal(t, directBytes+frame, res.directResultBytes)
+		assert.Equal(t, directBytes+c.resultsByID[id].charged.bytes()+frame, res.directResultBytes)
 		assert.Equal(t, "", res.entry.ID)
 		assert.Equal(t, "", res.entry.Description)
 		assert.Equal(t, "", res.entry.DagqlCall)
@@ -482,7 +482,10 @@ func TestCachePruneMetadataEstimateRemovableOnlyLeavesColdRootsUnderTheMaximum(t
 	assert.Equal(t, 0, report.PlannedRootCount)
 	assert.Equal(t, 0, report.RemovedPersistedRootCount)
 	assert.Equal(t, coldRoots, retainedResultCount(c, coldIDs))
-	assert.Equal(t, before, report.AfterPrune)
+	// The report ends with the estimate as the snapshot left it, which charged
+	// the state term and recorded the pass.
+	assert.Equal(t, withoutRefreshTime(before), withoutRefreshTime(report.AfterPrune))
+	assert.Assert(t, report.AfterPrune.StateRefreshedUnixNano > 0)
 
 	report, err = c.PruneMetadataEstimate(t.Context(), maximum, 1)
 	assert.NilError(t, err)
@@ -574,11 +577,17 @@ func TestCachePruneMetadataEstimateFreesEndedClassesBeforeEvicting(t *testing.T)
 	c.egraphMu.Unlock()
 
 	before := c.MetadataEstimate()
-	// Freeing an ended class frees its slot and its digest's entries.
-	maximum := before.EstimatedBytes - 3*(cacheMetadataClassSlotEstimatedBytes+cacheMetadataDigestEstimatedBytes)
+	// Freeing an ended class frees its slot and its digest's entries. The pass
+	// stops at the estimate only when the structures that the results could still
+	// make would not put it over the maximum, so the maximum has their room.
+	c.egraphMu.RLock()
+	stateRoom := c.stateUpperBoundLocked()
+	c.egraphMu.RUnlock()
+	freed := before.EstimatedBytes - 3*(cacheMetadataClassSlotEstimatedBytes+cacheMetadataDigestEstimatedBytes)
+	maximum := freed + stateRoom
 	report, err := c.PruneMetadataEstimate(ctx, maximum, maximum-1)
 	assert.NilError(t, err)
-	assert.Equal(t, maximum, report.Before.EstimatedBytes)
+	assert.Equal(t, freed, report.Before.EstimatedBytes)
 	assert.Assert(t, !report.Triggered)
 	assert.Equal(t, 0, report.CandidateCount)
 	assert.Equal(t, 0, report.PlannedRootCount)

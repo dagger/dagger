@@ -2383,6 +2383,7 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.resultsByID = nil
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
+	c.resetChargesLocked()
 	c.entriesByRecipe = nil
 	c.remoteCaches = nil
 	c.freeEqClassIDs = nil
