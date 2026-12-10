@@ -46,14 +46,17 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 	}
 	c.egraphParents = make([]eqClassID, 6)
 
-	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), CacheMetadataEstimate{
+	want := CacheMetadataEstimate{
 		ResultCount:    2,
 		TermCount:      3,
 		ClassSlotCount: 5,
 		EstimatedBytes: 2*cacheMetadataResultEstimatedBytes +
 			3*cacheMetadataTermEstimatedBytes +
 			5*cacheMetadataClassSlotEstimatedBytes,
-	})
+	}
+	want.GraphMapEntries[graphMapIndexForTest(t, "resultsByID")] = 2
+	want.GraphMapEntries[graphMapIndexForTest(t, "egraphTerms")] = 3
+	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), want)
 
 	base := CacheMetadataEstimate{ResultCount: 2, TermCount: 3, ClassSlotCount: 5}
 	baseBytes := cacheMetadataResultEstimatedBytes*2 + cacheMetadataTermEstimatedBytes*3 + cacheMetadataClassSlotEstimatedBytes*5
@@ -371,7 +374,11 @@ func TestCachePruneMetadataEstimateCreditsCollectedDependencyClosure(t *testing.
 	assert.Equal(t, 1, report.PlannedRootCount)
 	assert.Equal(t, 2, report.SimulatedCollectedResultCount)
 	assert.Equal(t, 1, report.RemovedPersistedRootCount)
-	assert.DeepEqual(t, report.AfterPrune, CacheMetadataEstimate{})
+	// Nothing is left but what the reset keeps: the count of the keys deleted from
+	// persistedEdgesByResult, whose map it leaves allocated.
+	var empty CacheMetadataEstimate
+	empty.GraphMapRemoved[graphMapIndexForTest(t, "persistedEdgesByResult")] = 1
+	assert.DeepEqual(t, report.AfterPrune, empty)
 }
 
 func TestCachePruneMetadataEstimateProtectsActiveAndUnpruneableResults(t *testing.T) {

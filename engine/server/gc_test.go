@@ -683,6 +683,17 @@ func TestGCLockedPrunesMetadataWithoutWorkerDiskPolicies(t *testing.T) {
 	require.Zero(t, cache.EntryStats().RetainedCalls)
 }
 
+// withoutGraphMapLengths is the estimate without the length of each map of the
+// graph and the keys deleted from it, which the estimate reports and does not
+// charge. A cache that was restored holds them differently from the one it was
+// saved from: its maps are not the same lengths, though it holds the same
+// results and is charged the same bytes.
+func withoutGraphMapLengths(e dagql.CacheMetadataEstimate) dagql.CacheMetadataEstimate {
+	e.GraphMapEntries = [dagql.GraphMapCount]int64{}
+	e.GraphMapRemoved = [dagql.GraphMapCount]int64{}
+	return e
+}
+
 func TestScheduledGCTrimsImportedMetadataWithoutPersistenceReset(t *testing.T) {
 	t.Parallel()
 
@@ -709,7 +720,7 @@ func TestScheduledGCTrimsImportedMetadataWithoutPersistenceReset(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cacheAfterRestart.Close(context.Background())) })
 	require.Equal(t, dagql.CachePersistenceResetNone, cacheAfterRestart.PersistenceResetReason())
-	require.Equal(t, beforeRestart, cacheAfterRestart.MetadataEstimate())
+	require.Equal(t, withoutGraphMapLengths(beforeRestart), withoutGraphMapLengths(cacheAfterRestart.MetadataEstimate()))
 	require.Equal(t, 4, cacheAfterRestart.EntryStats().RetainedCalls)
 
 	// NewServer schedules this exact callback one second after startup. Calling

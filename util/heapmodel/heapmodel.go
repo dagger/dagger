@@ -87,18 +87,31 @@ func (l MapLayout) Bytes(entries int) int64 {
 	if entries <= mapGroupSlots {
 		return MapHeaderBytes + AllocBytes(groupBytes, true)
 	}
-	slots, tables := int64(2*mapGroupSlots), int64(1)
-	if entries <= mapTableMaxSlots/mapGroupSlots*7 {
+	slots, tables := int64(2*mapGroupSlots), MapTables(entries)
+	if tables == 1 {
 		for slots/mapGroupSlots*7 < int64(entries) {
 			slots *= 2
 		}
 	} else {
 		slots = mapTableMaxSlots
-		for tables*mapSplitTableLoad < int64(entries) {
-			tables *= 2
-		}
 	}
 	return MapHeaderBytes + tables*(mapTableBytes+AllocBytes(slots/mapGroupSlots*groupBytes, true))
+}
+
+// MapTables is the number of tables of a map of the given number of entries, in
+// the model of Bytes: one up to the entries a table of 1,024 slots holds at
+// seven eighths, and from there the smallest power of two of them that holds
+// the entries at that load. It is also what the runtime sizes the directory of
+// a map made with that number as its size to (internal/runtime/maps NewMap),
+// which a map copied into one made at its length starts with. The tables split
+// one at a time as the map fills, so near each power of two a map can take more
+// tables than this.
+func MapTables(entries int) int64 {
+	tables := int64(1)
+	for tables*mapSplitTableLoad < int64(entries) {
+		tables *= 2
+	}
+	return tables
 }
 
 // Step is what the insert that takes a map of this layout to the given number

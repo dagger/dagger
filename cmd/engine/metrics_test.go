@@ -23,7 +23,7 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 		n := reads.Add(1)
 		// Each reading has its own values, so a response that mixed two readings
 		// would show terms that no single reading has.
-		return dagql.CacheMetadataEstimate{
+		estimate := dagql.CacheMetadataEstimate{
 			ResultCount:     int(100*n + 1),
 			TermCount:       int(100*n + 2),
 			ClassSlotCount:  int(100*n + 3),
@@ -42,6 +42,11 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			StateByStructure:       [dagql.StateStructureCount]int64{100*n + 20, 100*n + 30, 100*n + 40},
 			StateRefreshedUnixNano: (1000 + n) * 1e9,
 		}
+		for i := range dagql.GraphMapCount {
+			estimate.GraphMapEntries[i] = 1000*n + int64(i)
+			estimate.GraphMapRemoved[i] = 2000*n + int64(i)
+		}
+		return estimate
 	})
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(collector)
@@ -51,8 +56,9 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 		require.NoError(t, err)
 		got := map[string]float64{}
 		for _, family := range families {
-			if family.GetName() == "dagger_dagql_cache_metadata_state_structure_bytes" {
-				// One metric for each structure, by its label.
+			if name := family.GetName(); name == "dagger_dagql_cache_metadata_state_structure_bytes" ||
+				name == "dagger_dagql_cache_graph_map_entries" || name == "dagger_dagql_cache_graph_map_removed" {
+				// One metric for each structure or map, by its label.
 				for _, metric := range family.GetMetric() {
 					require.Len(t, metric.GetLabel(), 1)
 					got[family.GetName()+"/"+metric.GetLabel()[0].GetValue()] = metric.GetGauge().GetValue()
@@ -65,7 +71,7 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 		return got
 	}
 	want := func(n float64) map[string]float64 {
-		return map[string]float64{
+		maps := map[string]float64{
 			"dagger_dagql_cache_metadata_estimated_bytes":   100*n + 9,
 			"dagger_dagql_cache_metadata_results":           100*n + 1,
 			"dagger_dagql_cache_metadata_terms":             100*n + 2,
@@ -87,6 +93,13 @@ func TestDagqlCacheMetadataCollectorShowsTheTermsOfOneReading(t *testing.T) {
 			// The term less its structures: 100n+11 less 300n+90.
 			"dagger_dagql_cache_metadata_state_bytes_since_refresh": (100*n + 11) - (300*n + 90),
 		}
+		// Each map of the graph shows its length and its count of deleted keys.
+		for i := range dagql.GraphMapCount {
+			name := dagql.GraphMapName(i)
+			maps["dagger_dagql_cache_graph_map_entries/"+name] = 1000*n + float64(i)
+			maps["dagger_dagql_cache_graph_map_removed/"+name] = 2000*n + float64(i)
+		}
+		return maps
 	}
 
 	// Registering the collector reads nothing; each gather reads once.
