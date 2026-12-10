@@ -188,6 +188,21 @@ func (l *partReadLog) forgetSessionResults(session string, ids []sharedResultID)
 	}
 }
 
+// forgetResults drops what any live session read of entries the cache no
+// longer holds.
+func (l *partReadLog) forgetResults(ids []sharedResultID) {
+	if l == nil || len(ids) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, entries := range l.sessions {
+		for _, id := range ids {
+			delete(entries, id)
+		}
+	}
+}
+
 // forget drops what was read of an entry the cache no longer holds.
 // Requires nothing; safe under the cache's locks.
 func (l *partReadLog) forget(id sharedResultID) {

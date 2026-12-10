@@ -983,6 +983,13 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		}
 		reqs.Insert(handle)
 	}
+	if detached := c.detachedSessionResources[res.id]; detached != nil {
+		if reqs == nil {
+			reqs = detached.Copy()
+		} else {
+			reqs = reqs.Union(detached).(*set.TreeSet[SessionResourceHandle])
+		}
+	}
 	for _, depID := range res.deps {
 		dep := c.resultsByID[depID]
 		if dep == nil {
@@ -3237,6 +3244,12 @@ type Cache struct {
 
 	// Explicit retained-root edges for persisted results.
 	persistedEdgesByResult map[sharedResultID]persistedEdge
+
+	// detachedSessionResources holds, per result, the requirements of the
+	// inputs it no longer depends on (DetachReceiver): it requires them as
+	// it did while it depended on them. Kept beside the entry, since few
+	// entries have any.
+	detachedSessionResources map[sharedResultID]*set.TreeSet[SessionResourceHandle]
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
@@ -7002,6 +7015,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.unindexKeptCallsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	delete(c.resultsByID, res.id)
+	delete(c.detachedSessionResources, res.id)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
 	// there.

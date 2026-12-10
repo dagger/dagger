@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -20,7 +21,20 @@ type ResultCallKind string
 const (
 	ResultCallKindField     ResultCallKind = "field"
 	ResultCallKindSynthetic ResultCallKind = "synthetic"
+	// ResultCallKindRecipe is a call known only by its recipe digest
+	// (ResultCall.Recipe) and type: what a frame names as an input once
+	// its result no longer depends on that input (Cache.DetachReceiver).
+	// It has that identity wherever a digest of the input is asked for,
+	// and names no result. The call itself, its field, arguments and own
+	// inputs, is not known: a recipe ID cannot be rebuilt through it
+	// (ErrDetachedInput), and it has no payload of its own.
+	ResultCallKindRecipe ResultCallKind = "recipe"
 )
+
+// ErrDetachedInput reports that a call's recipe cannot be rebuilt in full
+// because it runs through an input known only by its recipe digest
+// (ResultCallKindRecipe).
+var ErrDetachedInput = errors.New("input is known only by its recipe digest")
 
 type ResultCallType struct {
 	NamedType string          `json:"namedType,omitempty"`
@@ -244,6 +258,10 @@ type ResultCall struct {
 	// It enters no digest.
 	ContentPreferred *ResultCallContentPreferred `json:"contentPreferred,omitempty"`
 
+	// Recipe is the recipe digest of a call known only by it
+	// (ResultCallKindRecipe), and unset otherwise.
+	Recipe digest.Digest `json:"recipe,omitempty"`
+
 	// recipeDigest is memoized once the frame has reached its finalized
 	// semantic shape. Do not mutate the frame after calling RecipeDigest.
 	recipeDigestOnce sync.Once
@@ -320,6 +338,7 @@ func (frame *ResultCall) cloneWith(memo resultCallCloneMemo) *ResultCall {
 		FollowsFromInputs: frame.FollowsFromInputs,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
+		Recipe:           frame.Recipe,
 	}
 	// Register before recursing so a shared (or, defensively, cyclic) sub-DAG
 	// resolves to this same clone instead of being re-expanded into a tree.
@@ -542,6 +561,9 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 	if frame == nil {
 		return nil, fmt.Errorf("nil result call")
 	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil, fmt.Errorf("call %s: %w", frame.Recipe, ErrDetachedInput)
+	}
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return nil, err
@@ -619,7 +641,10 @@ func (frame *ResultCall) callPB(c *Cache) (*callpbv1.Call, error) {
 // asked about every digest but the root's; a skipped digest is left out, and
 // so is whatever part of the DAG is reachable only through it. Skipped
 // subtrees are never visited, so a walk that skips what an earlier walk
-// covered costs only the frames that are new.
+// covered costs only the frames that are new. An input known only by its
+// recipe digest (ResultCallKindRecipe) has no call to return, and the walk
+// ends there: the calls below it were returned by the walks made while the
+// result still depended on them.
 //
 // Each call is encoded by callPB, so one shape differs from ToProto: a
 // sensitive field inside an object literal is redacted here, where the
@@ -661,6 +686,9 @@ type recipeCallsWalk struct {
 func (walk *recipeCallsWalk) visit(frame *ResultCall) error {
 	if frame == nil {
 		return fmt.Errorf("rebuild recipe calls: nil frame")
+	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil
 	}
 	dgst, err := frame.deriveRecipeDigest(walk.c)
 	if err != nil {
@@ -966,6 +994,13 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 
 // Share the byte encoding so content-free graphs have exactly recipe identity.
 func (frame *ResultCall) digestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	if frame.Kind == ResultCallKindRecipe {
+		// The one digest known of it stands for every digest of it.
+		if frame.Recipe == "" {
+			return "", fmt.Errorf("recipe result call frame missing recipe digest")
+		}
+		return frame.Recipe, nil
+	}
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1065,6 +1100,12 @@ func (frame *ResultCall) contentPreferredDigestWithVisiting(c *Cache, visiting m
 		if carried := frame.ContentPreferred; carried != nil && recipeErr == nil && carried.Recipe == recipe {
 			frame.contentPreferredDigest = carried.Digest
 			frame.contentPreferredComputed.Store(carried)
+			return
+		}
+		if frame.Kind == ResultCallKindRecipe {
+			// It carries the value computed for the call it stands for
+			// when that was known; its recipe digest otherwise.
+			frame.contentPreferredDigest, frame.contentPreferredDigestErr = recipe, recipeErr
 			return
 		}
 
@@ -1793,6 +1834,9 @@ func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, vis
 		if cached, ok := memo.byFrame[frame]; ok {
 			return cached, nil
 		}
+	}
+	if frame.Kind == ResultCallKindRecipe {
+		return nil, fmt.Errorf("rebuild recipe ID of %s: %w", frame.Recipe, ErrDetachedInput)
 	}
 	field := frame.Field
 	if frame.Kind == ResultCallKindSynthetic {
