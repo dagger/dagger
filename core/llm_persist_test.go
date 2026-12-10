@@ -30,6 +30,14 @@ func llmPersistTestServer(t *testing.T, session string, cache *dagql.Cache) (con
 			*ran++
 			return llm.WithPrompt(args.Prompt), nil
 		}),
+		dagql.Func("withTool", func(ctx context.Context, llm *LLM, args struct{ Object dagql.ID[*LLM] }) (*LLM, error) {
+			*ran++
+			obj, err := args.Object.Load(ctx, srv)
+			if err != nil {
+				return nil, err
+			}
+			return llm.WithToolsOwner(obj, srv.Schema(), []string{"hidden"}, "owner", 3), nil
+		}),
 		dagql.Func("withoutHistory", func(_ context.Context, llm *LLM, _ struct{}) (*LLM, error) {
 			*ran++
 			llm = llm.Clone()
@@ -80,7 +88,29 @@ func TestLLMPersistsAcrossRestartAsDifferences(t *testing.T) {
 	clearedRecipe, err := cleared.RecipeID(ctx)
 	require.NoError(t, err)
 
-	for _, res := range []dagql.AnyResult{leaf, cleared} {
+	// A conversation with a tool bound, and steps after it that leave the
+	// binding as it is: those name the receiver's bindings.
+	var toolObject dagql.ObjectResult[*LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &toolObject,
+		dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("tool-model")}}}))
+	toolObjectID, err := toolObject.ID()
+	require.NoError(t, err)
+	toolObjectDigest, err := toolObject.RecipeDigest(ctx)
+	require.NoError(t, err)
+	var withTool dagql.ObjectResult[*LLM]
+	require.NoError(t, srv.Select(ctx, leaf, &withTool,
+		dagql.Selector{Field: "withTool", Args: []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*LLM](toolObjectID)}}},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("fourth prompt")}}},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("fifth prompt")}}},
+	))
+	toolRecipe, err := withTool.RecipeID(ctx)
+	require.NoError(t, err)
+	encoding, err = dagql.DefaultPersistedSelfCodec.EncodeResult(ctx, cache, withTool)
+	require.NoError(t, err)
+	require.Contains(t, string(encoding.Envelope.ObjectJSON), `"baseTools":true`)
+	require.NotContains(t, string(encoding.Envelope.ObjectJSON), `"tools"`)
+
+	for _, res := range []dagql.AnyResult{leaf, cleared, withTool} {
 		created, err := cache.RetainResult(ctx, res)
 		require.NoError(t, err)
 		require.True(t, created)
@@ -109,6 +139,26 @@ func TestLLMPersistsAcrossRestartAsDifferences(t *testing.T) {
 	require.Equal(t, prompts, got, "the history is rebuilt from the rows it was spread over")
 	require.NotNil(t, restored.mcp)
 	require.NotNil(t, restored.endpointMtx)
+
+	// A bound tool object comes back by reference: its recipe and type, to
+	// be loaded by whoever first calls a tool on it.
+	loaded, err = srv.Load(ctx, toolRecipe)
+	require.NoError(t, err)
+	require.Zero(t, *ran)
+	restored, ok = dagql.UnwrapAs[*LLM](loaded)
+	require.True(t, ok)
+	require.Len(t, restored.Messages, 5)
+	require.Len(t, restored.mcp.boundTools, 1)
+	bound := restored.mcp.boundTools[0]
+	require.Nil(t, bound.object, "the bound object is not loaded to load the conversation")
+	require.NotNil(t, bound.id)
+	require.False(t, bound.id.IsHandle())
+	require.Equal(t, toolObjectDigest, bound.id.Digest(), "the binding names the object it was made with")
+	require.Equal(t, "LLM", bound.typeName())
+	require.NotNil(t, bound.definingSchema)
+	require.Equal(t, []string{"hidden"}, bound.Except)
+	require.Equal(t, "owner", bound.Owner)
+	require.Equal(t, 3, bound.Version)
 
 	loaded, err = srv.Load(ctx, clearedRecipe)
 	require.NoError(t, err)
