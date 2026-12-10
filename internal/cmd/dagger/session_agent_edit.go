@@ -24,14 +24,20 @@ type agentBoundaryEditor interface {
 }
 
 func (l liveAgent) privateEdit(ctx context.Context, field, token string, conversation *core.LLM) (core.ID, error) {
-	agentID, err := l.agent.ID(ctx)
+	// Only the request that makes the edit may end what the edit holds
+	// (editAtBoundary): one that reads an ID for it would otherwise release
+	// the scope holding the very result that ID names.
+	idCtx := engine.ContextWithRequestResultScope(ctx, engine.RequestResultScope{
+		Claim: engine.RequestResultScopeFromContext(ctx).Claim,
+	})
+	agentID, err := l.agent.ID(idCtx)
 	if err != nil {
 		return "", err
 	}
 	variables := map[string]any{"id": agentID, "token": token}
 	var extraVariable, extraArgument string
 	if conversation != nil {
-		id, err := conversation.ID(ctx)
+		id, err := conversation.ID(idCtx)
 		if err != nil {
 			return "", err
 		}

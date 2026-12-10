@@ -396,11 +396,19 @@ func ContextWithResultScope(ctx context.Context, name string) context.Context {
 }
 
 // ContextWithResultScopeRelease marks the context so that HTTP requests made
-// with it carry ReleaseResultScopeHeader for each name: every request made
-// with it asks again, which is harmless.
+// with it carry ReleaseResultScopeHeader for each name. Every request made
+// with it asks, and the first one served releases: mark only requests that
+// come after the last use of an ID obtained under those scopes, not a request
+// that reads such an ID for a later one to use.
 func ContextWithResultScopeRelease(ctx context.Context, names ...string) context.Context {
 	scope := RequestResultScopeFromContext(ctx)
 	scope.Release = append(slices.Clone(scope.Release), names...)
+	return context.WithValue(ctx, resultScopeCtxKey{}, scope)
+}
+
+// ContextWithRequestResultScope marks the context with scope as a whole, in
+// place of what it was marked with.
+func ContextWithRequestResultScope(ctx context.Context, scope RequestResultScope) context.Context {
 	return context.WithValue(ctx, resultScopeCtxKey{}, scope)
 }
 

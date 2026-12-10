@@ -214,6 +214,17 @@ func TestRequestResultScope(t *testing.T) {
 	served()
 	require.Len(t, released, 1)
 
+	// A request that releases the scope it claims under lets go of what it
+	// obtained as soon as it is served: an ID it returned names nothing
+	// then. Only the last request of a use may release its scope.
+	endCtx, served := request("edit", "edit")
+	ended := call(endCtx, "ended")
+	require.True(t, inCache(ended))
+	served()
+	require.Len(t, released, 2)
+	require.False(t, inCache(ended))
+	released = released[:1]
+
 	// With scoped release off, a request's scope is the session's.
 	require.True(t, SetScopedResultRelease(false))
 	t.Cleanup(func() { SetScopedResultRelease(true) })
