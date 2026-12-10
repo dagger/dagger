@@ -641,6 +641,10 @@ func (db *DB) importSnapshots(snapshots []SpanSnapshot) {
 	spans := make([]*Span, len(snapshots))
 	for i, snapshot := range snapshots {
 		span := db.findOrAllocSpan(snapshot.ID)
+		if snapshot.EndTime.Before(snapshot.StartTime) && span.hasOwnEnd() {
+			spans[i] = span
+			continue
+		}
 		if !span.Received && span.HasLogs {
 			// logs arrived before the span did (see noteHasLogs)
 			snapshot.HasLogs = true
@@ -1331,6 +1335,9 @@ func (db *DB) recordOTelSpan(span sdktrace.ReadOnlySpan) *Span {
 
 	// create or update the span itself
 	spanData := db.findOrAllocSpan(spanID)
+	if span.EndTime().Before(span.StartTime()) && spanData.hasOwnEnd() {
+		return spanData
+	}
 	spanData.Received = true
 	spanData.TraceID = TraceID{span.SpanContext().TraceID()}
 	spanData.ParentID.SpanID = span.Parent().SpanID()

@@ -1512,6 +1512,15 @@ func (span *Span) WorkRunning() bool {
 		span.Activity.IsRunning()
 }
 
+// hasOwnEnd reports whether the DB holds the span's own end, as opposed to
+// none, or one it assumed (see LeftRunning). A running snapshot of such a span
+// was taken before its end, even one that arrives after it, such as one a
+// nested client posts late: it says nothing newer, and must not make the span
+// run again.
+func (span *Span) hasOwnEnd() bool {
+	return span.Received && !span.IsRunning() && !span.LeftRunning
+}
+
 // CheckEnded reports whether the span is a check whose own span has ended. Its
 // verdict is then in. A deferred evaluation or a service beneath it may still
 // run, or only look like it does because its end never arrived, but neither
