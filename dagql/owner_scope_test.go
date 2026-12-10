@@ -272,6 +272,8 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 	returned := s.call(spanned("tool", 3), session, "tool", "returned", false)
 	base := s.call(spanned("", 4), session, "", "base", false)
 	persisted := s.call(spanned("tool", 6), session, "tool", "persisted", true)
+	persistedDep := s.call(spanned("tool", 7), session, "tool", "persisted-dep", false)
+	assert.NilError(t, s.c.AddExplicitDependency(WithOwnerScope(ctx, "tool"), persisted, persistedDep, "test"))
 	for id := byte(10); id < 30; id++ {
 		s.call(spanned("tool", id), session, "tool", "base", false)
 	}
@@ -289,8 +291,9 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 		assert.Assert(t, anchor(res))
 	}
 	assert.Assert(t, lazySpan(persisted))
+	assert.Assert(t, lazySpan(persistedDep))
 	before := s.c.DebugOwnership().Sessions[0]
-	assert.Equal(t, before.InstallSpans, 25)
+	assert.Equal(t, before.InstallSpans, 26)
 
 	assert.NilError(t, s.c.ReleaseOwnerScope(ctx, session, "tool"))
 
@@ -312,10 +315,13 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 	// the session still holds, or reaches through one it holds, stay.
 	assert.Assert(t, !lazySpan(exhaust))
 	assert.Assert(t, !anchor(exhaust))
-	// So are those of a result that outlives the scope without the session:
-	// the session reaches it again only by a claim that records them anew.
+	// So are those of the results that outlive the scope out of the
+	// session's reach, a persisted result and what it depends on: the
+	// session reaches them again only by a claim that records them anew.
 	assert.Assert(t, s.registered(persisted))
+	assert.Assert(t, s.registered(persistedDep))
 	assert.Assert(t, !lazySpan(persisted))
+	assert.Assert(t, !lazySpan(persistedDep))
 	for _, res := range []AnyResult{dep, returned, base} {
 		assert.Assert(t, lazySpan(res))
 		assert.Assert(t, anchor(res))

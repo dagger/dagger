@@ -1304,7 +1304,7 @@ func holdReturnedResults(ctx context.Context, returned functionCallReturn) {
 	walk = func(value any) {
 		switch value := value.(type) {
 		case string:
-			if value == "" {
+			if !maybeEncodedID(value) {
 				return
 			}
 			var id call.ID
@@ -1322,6 +1322,24 @@ func holdReturnedResults(ctx context.Context, returned functionCallReturn) {
 		}
 	}
 	walk(returned.Value)
+}
+
+// maybeEncodedID reports whether s could be an encoded ID, which is padded
+// base64, judging by its length and its start: enough to pass over a
+// returned text, a tool's output or a file's contents, without decoding it.
+func maybeEncodedID(s string) bool {
+	if len(s) == 0 || len(s)%4 != 0 {
+		return false
+	}
+	for i := 0; i < len(s) && i < 64; i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '/', c == '=':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // functionCallReturnError is the error a function call fails with when its

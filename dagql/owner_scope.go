@@ -112,6 +112,68 @@ func (c *Cache) sessionHoldsResultLocked(sessionID string, resultID sharedResult
 	return false
 }
 
+// maxSessionReachVisits bounds the results one scope release visits to tell
+// which of the scope's results the session still reaches. A result low in a
+// large graph has thousands of dependents; past the bound a result counts as
+// reached, which only keeps its records longer.
+const maxSessionReachVisits = 4096
+
+// sessionReach answers, for the results of a scope being released, whether
+// the session still reaches each: holds it, or holds a result that depends
+// on it, however indirectly. It remembers the results it found out of reach,
+// so the releases of a chain's results walk the chain once.
+type sessionReach struct {
+	cache     *Cache
+	sessionID string
+	budget    int
+	// unreached are results the session doesn't reach.
+	unreached map[sharedResultID]struct{}
+	queue     []sharedResultID
+}
+
+// reachesLocked reports whether the session reaches the result. The caller
+// holds egraphMu and sessionMu.
+func (r *sessionReach) reachesLocked(resultID sharedResultID) bool {
+	if _, known := r.unreached[resultID]; known {
+		return false
+	}
+	// Walk up from the result through its dependents, nearest first. Each
+	// one visited that the session doesn't hold is out of reach too if the
+	// walk ends without finding one it holds: its dependents are among the
+	// result's.
+	visited := map[sharedResultID]struct{}{resultID: {}}
+	r.queue = append(r.queue[:0], resultID)
+	for i := 0; i < len(r.queue); i++ {
+		id := r.queue[i]
+		if r.cache.sessionHoldsResultLocked(r.sessionID, id) {
+			return true
+		}
+		if r.budget--; r.budget < 0 {
+			return true
+		}
+		res := r.cache.resultsByID[id]
+		if res == nil {
+			continue
+		}
+		for _, parentID := range res.depParents {
+			if _, known := r.unreached[parentID]; known {
+				continue
+			}
+			if _, seen := visited[parentID]; !seen {
+				visited[parentID] = struct{}{}
+				r.queue = append(r.queue, parentID)
+			}
+		}
+	}
+	if r.unreached == nil {
+		r.unreached = make(map[sharedResultID]struct{}, len(visited))
+	}
+	for id := range visited {
+		r.unreached[id] = struct{}{}
+	}
+	return false
+}
+
 // HoldSessionResult records that the owner scope ctx names, within the
 // session, holds res: the edge a cache hit, a load by ID or an attachment
 // records for whoever obtains a result through the cache. It is for a holder
@@ -228,12 +290,12 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 	rerr = errors.Join(rerr, collectErr)
 
 	// Drop the session's lazy evaluation records of the results it can no
-	// longer evaluate: the collected ones, and those of the scope that
-	// nothing in the session holds and no result depends on, which the
-	// session can reach again only by a new claim that records them anew.
-	// A result that lives on as a dependency keeps its records: evaluating a
-	// dependent the session holds evaluates it, under the span that
-	// returned it.
+	// longer evaluate: the collected ones, and those of the scope's that
+	// live on, under a persisted edge say, out of the session's reach. The
+	// session reaches such a result again only by a new claim, which
+	// records them anew. A result that a result the session holds depends
+	// on keeps its records: evaluating the dependent evaluates it, under the
+	// span that returned it.
 	c.sessionMu.Lock()
 	forget := func(resultID sharedResultID) {
 		delete(c.sessionLazySpansBySession[sessionID], resultID)
@@ -243,12 +305,11 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 	for _, resultID := range collected {
 		forget(resultID)
 	}
+	reach := sessionReach{cache: c, sessionID: sessionID, budget: maxSessionReachVisits}
 	for resultID := range resultIDs {
-		res := c.resultsByID[resultID]
-		if res == nil || len(res.depParents) != 0 || c.sessionHoldsResultLocked(sessionID, resultID) {
-			continue
+		if c.resultsByID[resultID] != nil && !reach.reachesLocked(resultID) {
+			forget(resultID)
 		}
-		forget(resultID)
 	}
 	c.sessionMu.Unlock()
 	c.partReads.forgetSessionResults(sessionID, collected)
