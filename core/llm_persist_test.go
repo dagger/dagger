@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -174,4 +175,102 @@ func TestLLMPersistsAcrossRestartAsDifferences(t *testing.T) {
 		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("and on")}}}))
 	require.Equal(t, 1, *ran)
 	require.Len(t, next.Self().Messages, 2)
+}
+
+// A conversation detached from the one it was made from, as an agent's
+// committed conversation is (dagql.Cache.DetachReceiver), has no receiver's
+// row to be a difference from: it is saved whole, every message and every
+// tool binding in its own row, and that row with what the value refers to is
+// all the store keeps for it, however long the conversation. Without the
+// detach the store keeps a row for every step. Either way it is a hit after a
+// restart, from its own recipe, and nothing of the recipe runs.
+func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
+	const steps = 200
+	for _, detach := range []bool{false, true} {
+		name := "attached"
+		if detach {
+			name = "detached"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cache.db")
+			cache, err := dagql.NewCache(t.Context(), path, nil, nil)
+			require.NoError(t, err)
+			ctx, srv, ran := llmPersistTestServer(t, "source", cache)
+
+			var toolObject dagql.ObjectResult[*LLM]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &toolObject,
+				dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("tool-model")}}}))
+			toolObjectID, err := toolObject.ID()
+			require.NoError(t, err)
+			sels := []dagql.Selector{
+				{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("test-model")}}},
+				{Field: "withTool", Args: []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*LLM](toolObjectID)}}},
+			}
+			for i := range steps {
+				sels = append(sels, dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString(fmt.Sprintf("prompt %d", i))}}})
+			}
+			var leaf dagql.ObjectResult[*LLM]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &leaf, sels...))
+			recipe, err := leaf.RecipeID(ctx)
+			require.NoError(t, err)
+
+			if detach {
+				detached, err := cache.DetachReceiver(ctx, leaf)
+				require.NoError(t, err)
+				require.True(t, detached)
+			}
+			encoding, err := dagql.DefaultPersistedSelfCodec.EncodeResult(ctx, cache, leaf)
+			require.NoError(t, err)
+			saved := string(encoding.Envelope.ObjectJSON)
+			if detach {
+				require.NotContains(t, saved, `"baseResultID"`, "there is no receiver's row to name")
+				require.NotContains(t, saved, `"baseTools"`)
+				require.Contains(t, saved, `"tools"`)
+				require.Contains(t, saved, `"prompt 0"`)
+			} else {
+				require.Contains(t, saved, `"baseResultID"`)
+				require.NotContains(t, saved, `"prompt 0"`)
+			}
+			require.Contains(t, saved, fmt.Sprintf(`"prompt %d"`, steps-1))
+
+			_, err = cache.RetainResult(ctx, leaf)
+			require.NoError(t, err)
+			require.NoError(t, cache.ReleaseSession(ctx, "source"))
+			require.NoError(t, cache.WaitSessionRelease(ctx, "source"))
+			kept := cache.Size()
+			t.Logf("%s: the cache keeps %d results for a conversation of %d steps", name, kept, steps)
+			if detach {
+				require.Equal(t, 2, kept, "the conversation and the tool object it holds")
+			} else {
+				require.GreaterOrEqual(t, kept, steps, "every step it was made from")
+			}
+			require.NoError(t, cache.Close(ctx))
+
+			cache, err = dagql.NewCache(t.Context(), path, nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+			require.Equal(t, dagql.CachePersistenceResetNone, cache.PersistenceResetReason())
+			require.Equal(t, kept, cache.Size(), "what the store restores is what was kept")
+			ctx, srv, ran = llmPersistTestServer(t, "resumed", cache)
+
+			loaded, err := srv.Load(ctx, recipe)
+			require.NoError(t, err)
+			require.Zero(t, *ran, "the conversation is a hit after the restart: nothing of its recipe runs")
+			restored, ok := dagql.UnwrapAs[*LLM](loaded)
+			require.True(t, ok)
+			require.Len(t, restored.Messages, steps)
+			require.Equal(t, "prompt 0", restored.Messages[0].TextContent())
+			require.Equal(t, fmt.Sprintf("prompt %d", steps-1), restored.Messages[steps-1].TextContent())
+			require.Len(t, restored.mcp.boundTools, 1)
+			require.Nil(t, restored.mcp.boundTools[0].object, "the bound object is not loaded to load the conversation")
+			require.Equal(t, kept, cache.Size(), "nothing of the recipe is loaded either")
+
+			// It goes on as one made here does.
+			var next dagql.ObjectResult[*LLM]
+			require.NoError(t, srv.Select(ctx, loaded, &next,
+				dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("and on")}}}))
+			require.Equal(t, 1, *ran)
+			require.Len(t, next.Self().Messages, steps+1)
+		})
+	}
 }
