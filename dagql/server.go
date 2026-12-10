@@ -1673,9 +1673,12 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	callCtx := state.ctx
 	if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
 		return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
-	} else if ok {
+	} else if ok && !hasDetachedReceiver(hit) {
 		return hit, nil
 	}
+	// A result detached from its receiver (Cache.DetachReceiver) stands for
+	// its own call only. The rest of the recipe is loaded as if the result
+	// were gone, and the call then finds it again, with its receiver.
 
 	if nth := int(id.Nth()); nth != 0 {
 		receiver := id.Receiver()
@@ -1760,6 +1763,11 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
 		return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
 	} else if ok {
+		if id.Receiver() != nil {
+			if err := state.cache.reattachReceiver(callCtx, hit, base); err != nil {
+				return nil, fmt.Errorf("load %s: %w", idInputDebugString(id), err)
+			}
+		}
 		return hit, nil
 	}
 	return baseObj.Select(callCtx, srv, sel)

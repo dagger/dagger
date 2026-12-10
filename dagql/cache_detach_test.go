@@ -140,6 +140,22 @@ func TestDetachReceiverCollectsTheChainAndKeepsIdentity(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, !detached)
 
+	// A loader that has the receiver again gives it back to the result:
+	// the result depends on it, and its recipe can be rebuilt.
+	assert.NilError(t, s.c.reattachReceiver(ctx, leaf, root), "another call than its receiver is not taken")
+	assert.Assert(t, hasDetachedReceiver(leaf))
+	assert.NilError(t, s.c.reattachReceiver(ctx, leaf, b))
+	assert.Assert(t, !hasDetachedReceiver(leaf))
+	assert.DeepEqual(t, []sharedResultID(leaf.cacheSharedResult().deps), []sharedResultID{s.id(b)})
+	assert.Equal(t, s.recipe(leaf), leafRecipe)
+	assert.Equal(t, s.contentPreferred(leaf), leafContentPreferred)
+	id, err := leaf.cacheSharedResult().loadResultCall().recipeID(ctx, s.c)
+	assert.NilError(t, err)
+	assert.Equal(t, id.Digest(), leafRecipe)
+	assert.NilError(t, s.c.ReleaseOwnerScope(ctx, s.session, "replay"))
+	assert.Assert(t, s.registered(b), "the result keeps its receiver")
+	assertCacheOwnershipExact(t, s.c)
+
 	assert.NilError(t, s.c.ReleaseSession(ctx, s.session))
 	assert.Equal(t, s.c.Size(), 0)
 }
