@@ -40,34 +40,75 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // Open loads the database at path, or starts an empty one if the file is
 // missing or empty, and marks the file in use until Close.
+//
+// With Options.Journal set, the database also keeps a journal beside its file
+// until Close (see journal.go), and a file still marked in use is not
+// refused when its journal can be trusted: the journal's transactions are
+// applied to it again, which gives the database as its last process left it.
 func Open(path string, mode os.FileMode, options *Options) (*DB, error) {
 	db := &DB{path: path, mode: mode}
+	token := ""
+	if options != nil {
+		token = options.Journal
+	}
 	root := &bucketData{}
+	var (
+		base     baseFile
+		replayed bool
+	)
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil && len(data) > 0:
-		if root, db.ids, err = decodeFile(data); err != nil {
+		var inUse bool
+		if root, db.ids, inUse, err = decodeFile(data); err != nil {
 			return nil, fmt.Errorf("open %s: %w", path, err)
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			return nil, err
+		base = baseFileOf(data)
+		db.root.Store(root)
+		if inUse {
+			if token == "" {
+				return nil, fmt.Errorf("open %s: %w", path, ErrUncleanShutdown)
+			}
+			// Whatever is wrong with the journal, the database is one its
+			// last user never closed, as it is without a journal.
+			if err := db.replayJournal(base, token); err != nil {
+				return nil, fmt.Errorf("open %s: %w: %w", path, ErrUncleanShutdown, err)
+			}
+			replayed = true
 		}
-		_, err = f.WriteAt([]byte{stateInUse}, stateOff)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return nil, err
+		if !replayed {
+			f, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				return nil, err
+			}
+			_, err = f.WriteAt([]byte{stateInUse}, stateOff)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	case err == nil || os.IsNotExist(err):
-		if err := writeFile(path, mode, stateInUse, root); err != nil {
+		db.root.Store(root)
+		if base, err = writeFile(path, mode, stateInUse, root); err != nil {
 			return nil, err
 		}
 	default:
 		return nil, err
 	}
-	db.root.Store(root)
+	if replayed {
+		// The file becomes the database as replayed, so the journal starts
+		// empty again.
+		if base, err = writeFile(path, mode, stateInUse, db.root.Load()); err != nil {
+			return nil, err
+		}
+	}
+	if token != "" {
+		if db.journal, err = createJournal(path, base, token); err != nil {
+			return nil, err
+		}
+	}
 	return db, nil
 }
 
@@ -83,14 +124,31 @@ func (db *DB) Close() error {
 	if db.path == "" {
 		return nil
 	}
-	return writeFile(db.path, db.mode, stateClean, db.root.Load())
+	if _, err := writeFile(db.path, db.mode, stateClean, db.root.Load()); err != nil {
+		return err
+	}
+	// The clean file holds everything the journal does.
+	db.journal.remove()
+	db.journal = nil
+	return nil
 }
 
-func writeFile(path string, mode os.FileMode, state byte, root *bucketData) (err error) {
+// baseFile identifies a database file's contents: the checksum and the
+// length it was written with. A journal names the file it continues by them.
+type baseFile struct {
+	crc  uint32
+	size int64
+}
+
+func baseFileOf(data []byte) baseFile {
+	return baseFile{crc: binary.LittleEndian.Uint32(data[len(data)-4:]), size: int64(len(data))}
+}
+
+func writeFile(path string, mode os.FileMode, state byte, root *bucketData) (base baseFile, err error) {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
-		return err
+		return base, err
 	}
 	defer func() {
 		if err != nil {
@@ -102,19 +160,32 @@ func writeFile(path string, mode os.FileMode, state byte, root *bucketData) (err
 	w.Write(magic[:])
 	w.WriteByte(state)
 	h := crc32.New(castagnoli)
-	e := encoder{w: io.MultiWriter(w, h)}
+	count := &countingWriter{w: io.MultiWriter(w, h)}
+	e := encoder{w: count}
 	e.bucket(root)
 	if e.err != nil {
-		return e.err
+		return base, e.err
 	}
 	w.Write(binary.LittleEndian.AppendUint32(nil, h.Sum32()))
 	if err := w.Flush(); err != nil {
-		return err
+		return base, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return base, err
 	}
-	return os.Rename(tmp, path)
+	base = baseFile{crc: h.Sum32(), size: stateOff + 1 + count.n + 4}
+	return base, os.Rename(tmp, path)
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 type encoder struct {
@@ -154,21 +225,26 @@ func (e *encoder) bucket(d *bucketData) {
 	})
 }
 
-// decodeFile returns the root bucket and the last bucket id it gave out.
-func decodeFile(data []byte) (*bucketData, uint64, error) {
+// decodeFile returns the root bucket, the last bucket id it gave out, and
+// whether the file is marked in use: its contents are then the database as
+// of its last Close, or of the last time its journal started again.
+func decodeFile(data []byte) (_ *bucketData, _ uint64, inUse bool, _ error) {
 	if len(data) < len(magic)+1+4 || [8]byte(data[:8]) != magic {
-		return nil, 0, errors.ErrInvalid
+		return nil, 0, false, errors.ErrInvalid
 	}
 	switch data[stateOff] {
 	case stateClean:
 	case stateInUse:
-		return nil, 0, ErrUncleanShutdown
+		inUse = true
 	default:
-		return nil, 0, errors.ErrInvalid
+		return nil, 0, false, errors.ErrInvalid
 	}
 	body := data[stateOff+1 : len(data)-4]
 	if crc32.Checksum(body, castagnoli) != binary.LittleEndian.Uint32(data[len(data)-4:]) {
-		return nil, 0, errors.ErrChecksum
+		if inUse {
+			return nil, 0, true, ErrUncleanShutdown
+		}
+		return nil, 0, false, errors.ErrChecksum
 	}
 	d := decoder{b: body}
 	root := d.bucket()
@@ -176,9 +252,12 @@ func decodeFile(data []byte) (*bucketData, uint64, error) {
 		d.err = errors.ErrInvalid
 	}
 	if d.err != nil {
-		return nil, 0, d.err
+		if inUse {
+			return nil, 0, true, ErrUncleanShutdown
+		}
+		return nil, 0, false, d.err
 	}
-	return root, d.ids, nil
+	return root, d.ids, inUse, nil
 }
 
 type decoder struct {
