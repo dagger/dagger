@@ -297,8 +297,8 @@ func (EngineSuite) TestAgentStepHeapGrowth(ctx context.Context, t *testctx.T) {
 					require.NoError(t, err)
 					require.Equal(t, scripted.reply(turn), got)
 					holdings := e.holdings(ctx, t, outer, mode.scopes, true)
-					t.Logf("%s: after %d steps: %.2f MiB live heap, %d results held, %d install spans, %d lazy spans, %d client records, %s goroutines",
-						mode.name, (turn+1)*stepsPerTurn, float64(holdings.HeapBytes)/(1<<20), holdings.Results, holdings.InstallSpans, holdings.LazySpans, holdings.ClientRecords, e.heapGoroutines(ctx, t, outer))
+					t.Logf("%s: after %d steps: %.2f MiB live heap, %d results in the cache, %d of them held by the session, %d install spans, %d lazy spans, %d client records, %s goroutines",
+						mode.name, (turn+1)*stepsPerTurn, float64(holdings.HeapBytes)/(1<<20), holdings.CacheResults, holdings.Results, holdings.InstallSpans, holdings.LazySpans, holdings.ClientRecords, e.heapGoroutines(ctx, t, outer))
 					switch turn {
 					case 0:
 						first = e.heapProfile(ctx, t, outer)
