@@ -84,9 +84,10 @@ func TestCacheLateMacProvisioningAuthority(t *testing.T) {
 				waitLazyRetrySignal(t, started, "Mac-dependent lazy body")
 				go func() { foreignDone <- evaluate(foreign, foreignResult) }()
 				waitForCondition(t, func() bool {
-					row.lazyMu.Lock()
-					defer row.lazyMu.Unlock()
-					attempt := row.lazyGroupStateLocked(group).attempt
+					lazy := row.lazyState()
+					lazy.mu.Lock()
+					defer lazy.mu.Unlock()
+					attempt := lazy.groupStateLocked(group).attempt
 					return attempt != nil && attempt.waiters == 2
 				}, "foreign caller to join the lazy body")
 				release()

@@ -38,12 +38,12 @@ func TestArtifactPreviewMacShells(t *testing.T) {
 		return strings.TrimSpace(links.String())
 	}
 	links := strings.Split(preview(), "\n")
-	require.ElementsMatch(t, []string{"dag+mac-container://app/machine", "dag+mac-container://app/workspace"}, links)
+	require.ElementsMatch(t, []string{"dag+mac-container://?name=machine", "dag+mac-container://?name=workspace"}, links)
 	for _, link := range links {
 		require.Equal(t, link, preview(link))
 	}
-	require.Equal(t, "dag+mac-container://app/machine", preview("--mac-container=app/machine"))
-	require.Equal(t, "dag+mac-container://app/workspace", preview("--mac-container=app/workspace"))
+	require.Equal(t, "dag+mac-container://?name=machine", preview("--mac-container=app/machine"))
+	require.Equal(t, "dag+mac-container://?name=workspace", preview("--mac-container=app/workspace"))
 }
 
 func TestArtifactPreviewCanonicalTable(t *testing.T) {

@@ -804,7 +804,7 @@ func (c *Cache) resultResourcesSatisfiedLocked(scope resultResourceScope, res *s
 	c.sessionMu.Lock()
 	available := c.sessionHandlesBySession[scope.sessionID]
 	c.sessionMu.Unlock()
-	if !res.macProvisioningScoped.Load() {
+	if res.flags.Load()&entryMacProvisioningScoped == 0 {
 		return available != nil && available.Subset(res.requiredSessionResources)
 	}
 	for handle := range res.requiredSessionResources.Items() {
