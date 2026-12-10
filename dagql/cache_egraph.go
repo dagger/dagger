@@ -855,6 +855,71 @@ func (c *Cache) selectLookupCandidateForSessionLocked(sessionID string, candidat
 	return first
 }
 
+// unmetSessionResourcesLocked returns, for candidates none of which the
+// session may use, the session resources it would have to bind to use one:
+// the required handles it has not bound, of the candidate that wants the
+// fewest. It returns nothing when no candidate is kept from the session by
+// resources alone: one that is not servable, or is bound to another session
+// (BindToSession), which no later session can ever use. Requires egraphMu.
+func (c *Cache) unmetSessionResourcesLocked(sessionID string, candidates *set.TreeSet[*sharedResult]) []SessionResourceHandle {
+	if candidates == nil {
+		return nil
+	}
+	c.sessionMu.Lock()
+	available := c.sessionHandlesBySession[sessionID]
+	c.sessionMu.Unlock()
+	var fewest []SessionResourceHandle
+	for res := range candidates.Items() {
+		if res.boundSession != "" || !servableLocked(res) || res.requiredSessionResources == nil {
+			continue
+		}
+		var unmet []SessionResourceHandle
+		bound := false
+		for handle := range res.requiredSessionResources.Items() {
+			if available != nil && available.Contains(handle) {
+				continue
+			}
+			if isBoundSessionHandle(handle) {
+				// It depends on a value bound to another session.
+				bound = true
+				break
+			}
+			unmet = append(unmet, handle)
+		}
+		if bound || len(unmet) == 0 {
+			continue
+		}
+		if fewest == nil || len(unmet) < len(fewest) {
+			fewest = unmet
+		}
+	}
+	return fewest
+}
+
+// sessionResourceHandlesOfDigests returns the session resource handles the
+// results the cache holds for the digests carry themselves, as a Secret or a
+// Socket does: not what they require through their dependencies. A recipe
+// vertex with such a result is one whose call binds that handle for the
+// session making it.
+func (c *Cache) sessionResourceHandlesOfDigests(ctx context.Context, recipeDigest digest.Digest, extraDigests []call.ExtraDigest) []SessionResourceHandle {
+	if c == nil || recipeDigest == "" {
+		return nil
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	match := c.lookupMatchForDigestsLocked(recipeDigest, extraDigests, time.Now().Unix())
+	if match.candidates == nil {
+		return nil
+	}
+	var handles []SessionResourceHandle
+	for res := range match.candidates.Items() {
+		if handle := res.sessionResourceHandle; handle != "" && !slices.Contains(handles, handle) {
+			handles = append(handles, handle)
+		}
+	}
+	return handles
+}
+
 // servableLocked reports whether a lookup may return res: not while a part of
 // its value that a demand found no source for is still incomplete. A local
 // entry always has its parts or the operation that makes them; this one has
