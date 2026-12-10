@@ -2146,6 +2146,57 @@ func (c *Cache) MakeResultUnpruneable(ctx context.Context, res AnyResult) error 
 	return nil
 }
 
+// RetainResult gives res a retention edge of its own, the edge the result of
+// a persistable field gets: res, and everything it depends on, then outlives
+// the sessions that hold it, and is saved with the store. The edge is an
+// ordinary one: it never expires on its own, and any prune may drop it under
+// the policies that apply to every other edge. It reports whether the edge is
+// new; a result that already had one keeps it as it was.
+//
+// This is how a caller keeps a result that no persistable field returned,
+// such as the latest value of a chain whose earlier values it has no use
+// for: it retains the newest and lets go of the one before (ReleaseRetention).
+func (c *Cache) RetainResult(ctx context.Context, res AnyResult) (created bool, _ error) {
+	if c == nil {
+		return false, fmt.Errorf("retain result: nil cache")
+	}
+	if res == nil {
+		return false, fmt.Errorf("retain result: nil result")
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return false, fmt.Errorf("retain result: result is not cache-backed")
+	}
+
+	c.lockGraphFor(ctx, workDependency)
+	defer c.egraphMu.Unlock()
+	if _, found := c.resultsByID[shared.id]; !found {
+		return false, fmt.Errorf("retain result: result %d was already collected", shared.id)
+	}
+	if _, found := c.persistedEdgesByResult[shared.id]; found {
+		return false, nil
+	}
+	c.upsertPersistedEdgeLocked(ctx, shared, 0, false)
+	return true, nil
+}
+
+// ReleaseRetention drops the retention edge of res, as a prune would: what
+// only that edge kept is collected, and what a session or another edge still
+// holds stays. It reports whether there was an edge to drop. A caller lets
+// go only of an edge RetainResult reported as new to it; an unpruneable
+// result's edge is never dropped.
+func (c *Cache) ReleaseRetention(ctx context.Context, res AnyResult) (bool, error) {
+	if c == nil || res == nil {
+		return false, nil
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return false, nil
+	}
+	_, removed, err := c.removePersistedEdge(ctx, shared.id)
+	return removed, err
+}
+
 // removePersistedEdge drops the result's retention edge, the only place a
 // prune deletes an edge, and collects what that leaves unowned. It reports
 // whether it dropped an edge, and when: the engine's clock under the graph
@@ -3109,6 +3160,12 @@ type Cache struct {
 	// checkpointMu or in Close after quiescence.
 	persistKept persistKept
 	persistSeed maphash.Seed
+	// persistRefused are, during an engine's save, the entries whose record
+	// an earlier attempt of that save could not encode: the save reads them
+	// as invalid, which leaves out the stored roots that own them, as it
+	// does those of an entry still being attached (persistCurrentState).
+	// Only the saver writes it, between two reads of the store.
+	persistRefused map[sharedResultID]struct{}
 	// testPersistPrints are, in tests that note always, what the last save
 	// read (persistPrints). Only the saver uses them.
 	testPersistPrints *persistPrints
