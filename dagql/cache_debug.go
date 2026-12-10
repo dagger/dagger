@@ -90,6 +90,7 @@ type CacheDebugResult struct {
 	EGraphDebugResult
 	ValueState                            any              `json:"value_state,omitempty"`
 	ResultCall                            *ResultCall      `json:"result_call,omitempty"`
+	ResultCallTooLarge                    bool             `json:"result_call_too_large,omitempty"`
 	ResultCallRecipeDigest                string           `json:"result_call_recipe_digest,omitempty"`
 	ResultCallRecipeDigestError           string           `json:"result_call_recipe_digest_error,omitempty"`
 	ResultCallContentPreferredDigest      string           `json:"result_call_content_preferred_digest,omitempty"`
@@ -1514,6 +1515,15 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 
 			frame := res.loadResultCall()
 			observed, found := callDigests[frame]
+			// Written as JSON, a call the frame names inline is written
+			// once for every path to it (ResultCall.inlineCallBytes): a
+			// frame a save would leave out for that is left out here too
+			// (ResultCallTooLarge), and its digests still say what it is.
+			writtenFrame := frame
+			frameTooLarge := frame.inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+			if frameTooLarge {
+				writtenFrame = nil
+			}
 			if frame != nil && !found {
 				// Do not reconstruct a new frame while holding egraphMu.
 				const unavailable = "result call added or replaced during debug snapshot preparation"
@@ -1562,7 +1572,8 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 					SnapshotLinks:              links,
 					FromImage:                  fromImageLocked(res),
 				},
-				ResultCall:                            frame,
+				ResultCall:                            writtenFrame,
+				ResultCallTooLarge:                    frameTooLarge,
 				ResultCallRecipeDigest:                observed.recipeDigest,
 				ResultCallRecipeDigestError:           observed.recipeDigestErr,
 				ResultCallContentPreferredDigest:      observed.contentPreferredDigest,
