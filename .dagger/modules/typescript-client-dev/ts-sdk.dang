@@ -161,6 +161,31 @@ type TypescriptClientDev {
   }
 
   """
+  Pin what a published core version announces as its engine release.
+
+  The dry run above takes a non-semver tag, so it rehearses everything *but*
+  the stamp, and a wrong stamp is invisible until a client is served a view
+  that does not match its bindings — or asks the CLI for a release that was
+  never cut. A failing exec stands in for an assertion; this module has no
+  asserts dependency and adding one for three strings is not worth it.
+  """
+  pub engineReleaseStamp: Void @check {
+    nodejsBase(nodeVersionLts)
+      .withExec([
+        "test",
+        [
+          engineReleaseFromVersion("v1.0.0"),
+          engineReleaseFromVersion("v1.0.0-beta.32"),
+          engineReleaseFromVersion("v1.0.0-beta.32.1"),
+        ].join(" "),
+        "=",
+        "v1.0.0 v1.0.0-beta.32 v1.0.0-beta.32",
+      ])
+      .sync
+    null
+  }
+
+  """
   Publish @dagger.io/core.
 
   Its version is the **engine** release, not the SDK's, so the tag is taken as
@@ -224,7 +249,9 @@ type TypescriptClientDev {
       # @dagger.io/session was built against.
       build = build.withNewFile(
         "engineVersion.ts",
-        "export const ENGINE_VERSION = \"v" + versionFlag + "\"\n",
+        "export const ENGINE_VERSION = \"" +
+          engineReleaseFromVersion(sourceTag) +
+          "\"\n",
       )
       null
     }
@@ -323,6 +350,26 @@ type TypescriptClientDev {
     let pattern: Regexp! =
       `^v${number}(\.${number}(\.${number}${prerelease}${build})?)?$`
     version.containsMatch(pattern)
+  }
+
+  """
+  The engine release a @dagger.io/core version names.
+
+  Almost always the version itself. A package-only republish carries a fourth
+  prerelease segment, though — 1.0.0-beta.25.2 shipped with no engine tag of its
+  own — and that is neither a release anyone can download nor a view the engine
+  knows, so what the bindings announce is the release it patches.
+  """
+  let engineReleaseFromVersion(version: String!): String! {
+    let release = version.match(
+      `^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+\.[0-9]+)?)`,
+    )
+    if (release == null) {
+      version
+    } else {
+      let engine = release.captures[0]
+      if (engine == null) { version } else { engine }
+    }
   }
 
   let prereleaseFromVersion(version: String!): String! {
