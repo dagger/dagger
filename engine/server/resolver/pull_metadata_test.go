@@ -74,9 +74,8 @@ func TestPullReusesPinnedMetadataOnlyWhenEligible(t *testing.T) {
 	}
 }
 
-// A pinned image's digest already names its root, so resolving it asks the
-// registry for each manifest once, with a GET and no HEAD first. A tag still
-// starts with a HEAD to learn its digest.
+// Resolution asks the registry for the root descriptor with a HEAD request.
+// Each manifest body is fetched once for both tag and digest references.
 func TestResolveImageConfigRequestsEachManifestOnce(t *testing.T) {
 	for _, indexed := range []bool{false, true} {
 		for _, pinned := range []bool{false, true} {
@@ -94,14 +93,11 @@ func TestResolveImageConfigRequestsEachManifestOnce(t *testing.T) {
 				require.Equal(t, image.root.Digest, resolvedDigest)
 				require.JSONEq(t, string(image.configBytes), string(configBytes))
 
-				wantHEADs, wantGETs := int32(1), int32(1)
-				if pinned {
-					wantHEADs = 0
-				}
+				wantGETs := int32(1)
 				if indexed {
 					wantGETs = 2
 				}
-				require.Equal(t, wantHEADs, registry.manifestHEADs.Load())
+				require.Equal(t, int32(1), registry.manifestHEADs.Load())
 				require.Equal(t, wantGETs, registry.manifestGETs.Load())
 			})
 		}
@@ -109,8 +105,7 @@ func TestResolveImageConfigRequestsEachManifestOnce(t *testing.T) {
 }
 
 // An OCI index may leave out its own media type. A pinned image with such a
-// root, fetched without the HEAD that would have named its type, still
-// resolves and pulls.
+// root still resolves and pulls.
 func TestPinnedImageWhoseRootOmitsItsType(t *testing.T) {
 	ctx := t.Context()
 	platform := ocispecs.Platform{OS: "linux", Architecture: "amd64"}

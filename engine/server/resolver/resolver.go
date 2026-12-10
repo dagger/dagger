@@ -536,14 +536,12 @@ func (r *Resolver) remoteHosts(network NetworkConfig, registryTransport Registry
 // resolveRemoteRootDescriptor resolves ref's root descriptor on the registry and returns
 // a fetcher for the image's content.
 //
-// A tag is resolved with a HEAD, which is all a later resolve needs when the
-// tag still names content the engine has. A ref pinned by digest needs no
-// such check: its root is the first thing fetched either way. So it is
-// fetched straight away, checked against the digest, and served from memory
-// when the fetcher is asked for it, saving a registry round trip.
+// Resolve the root's size and media type with a HEAD before fetching it.
+// For a ref pinned by digest, check the root's content against that digest
+// and serve it from memory when the fetcher is asked for it.
 //
-// A pull's fetcher records each download when work under ctx is profiled
-// (profFetcher), the pinned root's included; a resolve's records none.
+// A pull records each download when work under ctx is profiled, including
+// the pinned root. A resolve records none.
 func (r *Resolver) resolveRemoteRootDescriptor(ctx context.Context, ref string, network NetworkConfig, registryTransport RegistryTransport, recorder *enginetelemetry.NetworkAccumulator, pull bool) (string, ocispecs.Descriptor, remotes.Fetcher, error) {
 	hosts := r.remoteHosts(network, registryTransport, recorder)
 	if parsed, err := reference.ParseNormalizedNamed(ref); err == nil {
@@ -593,28 +591,33 @@ func retryResolve(ctx context.Context, ref string, resolve func(context.Context)
 	return err
 }
 
-func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string, dgst digest.Digest, pull bool) (string, ocispecs.Descriptor, remotes.Fetcher, error) {
-	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: acceptEveryManifestType(hosts)})
+func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string, dgst digest.Digest, pull bool) (_ string, _ ocispecs.Descriptor, _ remotes.Fetcher, rerr error) {
+	var downloaded int64
+	if pull {
+		// Include descriptor resolution in the root download's profile operation.
+		fetchCtx, op := beginRegistryOp(ctx, "image.fetch", dgst.String())
+		ctx = fetchCtx
+		defer func() {
+			op.SetBytes(downloaded)
+			op.EndErr(rerr)
+		}()
+	}
+	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: hosts})
+	_, desc, err := resolver.Resolve(ctx, ref)
+	if err != nil {
+		return "", ocispecs.Descriptor{}, nil, err
+	}
 	fetcher, err := resolver.Fetcher(ctx, ref)
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
-	if pull {
-		fetcher = profFetcher(ctx, fetcher)
-	}
-	// Any manifest media type sends the request to the manifests endpoint.
-	// The fetcher doesn't return the response's type, so it's read from the
-	// content, as for a root already in the content store.
-	rc, err := fetcher.Fetch(ctx, ocispecs.Descriptor{
-		MediaType: ocispecs.MediaTypeImageIndex,
-		Digest:    dgst,
-		Size:      -1,
-	})
+	rc, err := fetcher.Fetch(ctx, desc)
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(io.LimitReader(rc, docker.MaxManifestSize+1))
+	downloaded = int64(len(data))
 	if err != nil {
 		return "", ocispecs.Descriptor{}, nil, err
 	}
@@ -629,53 +632,10 @@ func fetchPinnedRoot(ctx context.Context, hosts docker.RegistryHosts, ref string
 		return "", ocispecs.Descriptor{}, nil, fmt.Errorf("manifest for %s: %w", ref, err)
 	}
 	root := ocispecs.Descriptor{MediaType: mediaType, Digest: dgst, Size: int64(len(data))}
+	if pull {
+		fetcher = profFetcher(ctx, fetcher)
+	}
 	return ref, root, fetchedRootFetcher{Fetcher: fetcher, root: root, data: data}, nil
-}
-
-// manifestAccept asks for every manifest and index type the engine reads,
-// as containerd's resolver does when it resolves a ref.
-var manifestAccept = strings.Join([]string{
-	images.MediaTypeDockerSchema2Manifest,
-	images.MediaTypeDockerSchema2ManifestList,
-	ocispecs.MediaTypeImageManifest,
-	ocispecs.MediaTypeImageIndex,
-	"*/*",
-}, ", ")
-
-// acceptEveryManifestType makes manifest downloads ask for every manifest
-// type. A pinned root is downloaded before its type is known, but
-// containerd's fetcher asks only for the type it's given, and registries
-// such as Distribution refuse an OCI manifest or index whose own type isn't
-// asked for, wildcard or not.
-func acceptEveryManifestType(hosts docker.RegistryHosts) docker.RegistryHosts {
-	return func(domain string) ([]docker.RegistryHost, error) {
-		resolved, err := hosts(domain)
-		if err != nil {
-			return nil, err
-		}
-		for i := range resolved {
-			client := cloneHTTPClient(resolved[i].Client)
-			transport := client.Transport
-			if transport == nil {
-				transport = http.DefaultTransport
-			}
-			client.Transport = manifestAcceptTransport{RoundTripper: transport}
-			resolved[i].Client = client
-		}
-		return resolved, nil
-	}
-}
-
-type manifestAcceptTransport struct {
-	http.RoundTripper
-}
-
-func (t manifestAcceptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/manifests/") {
-		req = req.Clone(req.Context())
-		req.Header.Set("Accept", manifestAccept)
-	}
-	return t.RoundTripper.RoundTrip(req)
 }
 
 // fetchedRootFetcher serves a root already read from the registry, and
