@@ -265,6 +265,79 @@ type Edits {
 }
 `
 
+// scriptedAgent is an agent on a recorded model, and what the recording has
+// the model say.
+type scriptedAgent struct {
+	agent *agentHandle
+	// prompt is what starts a turn, reply what the model ends it with, and
+	// tag the argument its tool calls are given in a step.
+	prompt, reply func(turn int) string
+	tag           func(turn, step int) string
+}
+
+// spawnScriptedAgent spawns an agent whose model, recorded, calls each of its
+// tools once per step for stepsPerTurn steps of each turn, then says the turn
+// is done. Its tool makes and reads a few results, or with edits its tools
+// change its workspace and their own state.
+func spawnScriptedAgent(ctx context.Context, t *testctx.T, client *dagger.Client, name string, turns, stepsPerTurn int, edits bool) scriptedAgent {
+	t.Helper()
+	opts := spawnOpts{name: name}
+	tools := []string{"churn"}
+	if edits {
+		// The agent's tools change its workspace and their own state.
+		mod := core.NewQuery(client).Directory().
+			WithNewFile("dagger.json", `{"name":"edits","engineVersion":"latest","sdk":{"source":"dang"}}`).
+			WithNewFile("main.dang", editsModule)
+		require.NoError(t, mod.AsModule().Serve(ctx))
+		wsID, err := core.NewQuery(client).Directory().WithNewFile("README", name).AsWorkspace().ID(ctx)
+		require.NoError(t, err)
+		opts.wsID = wsID
+		opts.toolIDs = []core.ID{queryID(ctx, t, client, `{ edits { id } }`, "edits.id")}
+		tools = []string{"edit", "bump"}
+	} else {
+		mod := core.NewQuery(client).Directory().
+			WithNewFile("dagger.json", `{"name":"exhaust","engineVersion":"latest","sdk":{"source":"dang"}}`).
+			WithNewFile("main.dang", exhaustModule)
+		require.NoError(t, mod.AsModule().Serve(ctx))
+		opts.toolIDs = []core.ID{queryID(ctx, t, client, `{ exhaust { id } }`, "exhaust.id")}
+	}
+
+	// The model's side of the conversation, recorded: in each turn it
+	// calls the tools once per step, then says the turn is done.
+	out := scriptedAgent{
+		prompt: func(turn int) string { return fmt.Sprintf("%s turn %d", name, turn) },
+		reply:  func(turn int) string { return fmt.Sprintf("%s turn %d done", name, turn) },
+		tag:    func(turn, step int) string { return fmt.Sprintf("%s-%d-%d", name, turn, step) },
+	}
+	script := core.NewQuery(client).LLM()
+	var err error
+	for turn := range turns {
+		script = script.WithPrompt(out.prompt(turn))
+		for step := range stepsPerTurn {
+			args, err := json.Marshal(map[string]string{"tag": out.tag(turn, step)})
+			require.NoError(t, err)
+			var calls []core.LLMContentBlockInput
+			for _, tool := range tools {
+				calls = append(calls, core.LLMContentBlockInput{Kind: core.LLMContentBlockKindToolCall, CallID: "call_" + tool + "_" + out.tag(turn, step), ToolName: tool, Arguments: core.JSON(args)})
+			}
+			script = script.WithResponse(calls)
+			for _, call := range calls {
+				script = script.WithToolResult(call.CallID, "", false)
+			}
+			if step%10 == 9 {
+				// Keep each query's chain short.
+				script, err = script.Sync(ctx)
+				require.NoError(t, err)
+			}
+		}
+		script, err = script.WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: out.reply(turn)}}).Sync(ctx)
+		require.NoError(t, err)
+	}
+	opts.model = cannedRecordingModel(ctx, t, client, script)
+	out.agent = spawnAgent(ctx, t, client, opts)
+	return out
+}
+
 // An agent's step holds what it obtains from the cache only until its
 // conversation is committed: its tool calls' results, the values it passes
 // them, what it selects on the way. And a committed conversation lets go of
@@ -290,58 +363,8 @@ func (EngineSuite) TestAgentStepResultsAreReleased(ctx context.Context, t *testc
 		t.Helper()
 		client := e.connect(ctx, t, t.TempDir())
 		defer func() { require.NoError(t, client.Close()) }()
-		opts := spawnOpts{name: name}
-		tools := []string{"churn"}
-		if edits {
-			// The agent's tools change its workspace and their own state.
-			mod := core.NewQuery(client).Directory().
-				WithNewFile("dagger.json", `{"name":"edits","engineVersion":"latest","sdk":{"source":"dang"}}`).
-				WithNewFile("main.dang", editsModule)
-			require.NoError(t, mod.AsModule().Serve(ctx))
-			wsID, err := core.NewQuery(client).Directory().WithNewFile("README", name).AsWorkspace().ID(ctx)
-			require.NoError(t, err)
-			opts.wsID = wsID
-			opts.toolIDs = []core.ID{queryID(ctx, t, client, `{ edits { id } }`, "edits.id")}
-			tools = []string{"edit", "bump"}
-		} else {
-			mod := core.NewQuery(client).Directory().
-				WithNewFile("dagger.json", `{"name":"exhaust","engineVersion":"latest","sdk":{"source":"dang"}}`).
-				WithNewFile("main.dang", exhaustModule)
-			require.NoError(t, mod.AsModule().Serve(ctx))
-			opts.toolIDs = []core.ID{queryID(ctx, t, client, `{ exhaust { id } }`, "exhaust.id")}
-		}
-
-		// The model's side of the conversation, recorded: in each turn it
-		// calls the tools once per step, then says the turn is done.
-		prompt := func(turn int) string { return fmt.Sprintf("%s turn %d", name, turn) }
-		reply := func(turn int) string { return fmt.Sprintf("%s turn %d done", name, turn) }
-		tag := func(turn, step int) string { return fmt.Sprintf("%s-%d-%d", name, turn, step) }
-		script := core.NewQuery(client).LLM()
-		var err error
-		for turn := range turns {
-			script = script.WithPrompt(prompt(turn))
-			for step := range stepsPerTurn {
-				args, err := json.Marshal(map[string]string{"tag": tag(turn, step)})
-				require.NoError(t, err)
-				var calls []core.LLMContentBlockInput
-				for _, tool := range tools {
-					calls = append(calls, core.LLMContentBlockInput{Kind: core.LLMContentBlockKindToolCall, CallID: "call_" + tool + "_" + tag(turn, step), ToolName: tool, Arguments: core.JSON(args)})
-				}
-				script = script.WithResponse(calls)
-				for _, call := range calls {
-					script = script.WithToolResult(call.CallID, "", false)
-				}
-				if step%10 == 9 {
-					// Keep each query's chain short.
-					script, err = script.Sync(ctx)
-					require.NoError(t, err)
-				}
-			}
-			script, err = script.WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: reply(turn)}}).Sync(ctx)
-			require.NoError(t, err)
-		}
-		opts.model = cannedRecordingModel(ctx, t, client, script)
-		agent := spawnAgent(ctx, t, client, opts)
+		scripted := spawnScriptedAgent(ctx, t, client, name, turns, stepsPerTurn, edits)
+		agent, prompt, reply, tag := scripted.agent, scripted.prompt, scripted.reply, scripted.tag
 
 		sample := func() engineHoldings {
 			holdings := e.holdings(ctx, t, outer, scopes, true)
