@@ -14,6 +14,7 @@ import (
 // it. The edge is an ordinary one: releasing it, as a prune does, collects
 // what only it kept.
 func TestCacheRetainResultOutlivesItsSession(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, c, srv := persistedListTestCache(t, path)
 	call := func(ctx context.Context, c *Cache, srv *Server, session, field string, ran *int) AnyResult {

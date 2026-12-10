@@ -62,6 +62,7 @@ func init() {
 // would fail, with the stored roots that own it, so the store it leaves is
 // one the next start takes.
 func TestCachePersistenceSaveLeavesOutRecordAStartWouldRefuse(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, cache, srv := persistedListTestCache(t, path)
 	srv.InstallObject(NewClass(srv, ClassOpts[*savedCheckTestObj]{}))

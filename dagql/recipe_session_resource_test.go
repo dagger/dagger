@@ -153,10 +153,10 @@ func TestLoadRecipeSessionResourceRefusedIsAMiss(t *testing.T) {
 	assert.Equal(t, 1, f.derivedCalls)
 }
 
-// A lazy reference is not loaded to load what holds it, so a resource reached
-// only through one is not asked for either: the holder is made again without
-// it, and the reference stays for whoever uses it to load, and to be asked
-// then.
+// A lazy reference is not loaded to load what holds it, and what it names is
+// only held by the holder: a resource reached only through one neither keeps
+// the holder from a session without it nor is asked for. The holder is a hit,
+// and the reference stays for whoever uses it to load, and to be asked then.
 func TestLoadRecipeLeavesLazyReferencesSessionResourcesAlone(t *testing.T) {
 	f := newRecipeResourceFixture(t)
 	src := f.session("source")
@@ -178,6 +178,7 @@ func TestLoadRecipeLeavesLazyReferencesSessionResourcesAlone(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, 1, f.tokenCalls, "the token behind the lazy reference is not asked for")
 	assert.Equal(t, 1, f.derivedCalls)
+	assert.Equal(t, 1, f.bindCalls, "what holds the lazy reference is served as it is")
 
 	// Whoever uses the reference loads it, which asks then and hits.
 	_, err = f.srv.Load(ctx, derivedRecipe)

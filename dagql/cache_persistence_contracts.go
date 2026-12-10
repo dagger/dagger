@@ -56,6 +56,9 @@ type persistResultSnapshot struct {
 	// recordDeps are the entry's dependencies, for a record the save
 	// checks as a start reads it (checkSavedRecord).
 	recordDeps            []sharedResultID
+	// heldDeps are those of the entry's dependencies it only holds, which
+	// its saved envelope names (PersistedResultEnvelope.HeldDeps).
+	heldDeps              []uint64
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
 	calls                 []persistdb.MirrorResultCall

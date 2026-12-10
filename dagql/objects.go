@@ -652,6 +652,9 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 			if err != nil {
 				return nil, nil, err
 			}
+			if frameArg != nil {
+				frameArg.lazyRef = argSpec.LazyRef
+			}
 			frameArgs = append(frameArgs, frameArg)
 
 		case argSpec.Default != nil:
