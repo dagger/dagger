@@ -44,12 +44,19 @@ func TestFunctionCallReturnHandoff(t *testing.T) {
 	})
 }
 
-// A function's client names what it returns by handle, and is reclaimed
-// before its caller reads the return. The caller holds every result the
-// return names before the client's own hold on them is released, so they are
-// still there when the return is converted and published, and what the
-// client held that the return does not name is gone.
-func TestModuleFunctionCallerHoldsReturnedResults(t *testing.T) {
+// ownerScopeTestEnv is a cache and a session's context to claim results in
+// under owner scopes, as an engine's clients do.
+type ownerScopeTestEnv struct {
+	t       *testing.T
+	ctx     context.Context
+	cache   *dagql.Cache
+	srv     *dagql.Server
+	session string
+	holder  *ObjectTypeDef
+}
+
+func newOwnerScopeTestEnv(t *testing.T) *ownerScopeTestEnv {
+	t.Helper()
 	ctx := t.Context()
 	cache, err := dagql.NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
@@ -60,27 +67,82 @@ func TestModuleFunctionCallerHoldsReturnedResults(t *testing.T) {
 	server.dag = srv
 	installModuleObjectTestModuleClass(srv)
 	installTypeDefTestClasses(srv)
-	const session = "return-handoff-session"
+	const session = "owner-scope-session"
 	ctx = engine.ContextWithClientMetadata(ContextWithQuery(dagql.ContextWithCache(ctx, cache), root), &engine.ClientMetadata{ClientID: "caller", SessionID: session})
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(ctx)
 		require.NoError(t, cache.ReleaseSession(ctx, session))
 		require.NoError(t, cache.Close(ctx))
 	})
-	holderType := newTypeDefAttachedResult(t, ctx, cache, srv, "return-handoff-type", NewObjectTypeDef("Holder", "", nil)).Self()
-	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: &ModuleObject{TypeDef: holderType}}))
+	holder := newTypeDefAttachedResult(t, ctx, cache, srv, "owner-scope-type", NewObjectTypeDef("Holder", "", nil)).Self()
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: &ModuleObject{TypeDef: holder}}))
+	return &ownerScopeTestEnv{t: t, ctx: ctx, cache: cache, srv: srv, session: session, holder: holder}
+}
+
+// make attaches a new object, claimed under ctx's owner scope.
+func (env *ownerScopeTestEnv) make(ctx context.Context, name string) dagql.AnyResult {
+	env.t.Helper()
+	holder := &ModuleObject{TypeDef: env.holder, Fields: map[string]any{"name": name}}
+	detached, err := dagql.NewObjectResultForCall(holder, env.srv, moduleObjectTestSyntheticCall("owner-scope-"+name, holder))
+	require.NoError(env.t, err)
+	attached, err := env.cache.AttachResult(ctx, env.session, env.srv, detached)
+	require.NoError(env.t, err)
+	return attached
+}
+
+// inCache reports whether the cache still has the result: it probes under a
+// scope of its own, which holds nothing afterwards.
+func (env *ownerScopeTestEnv) inCache(resultID uint64) bool {
+	env.t.Helper()
+	scope := fmt.Sprintf("probe-%d", resultID)
+	held, err := env.cache.HoldSessionResultID(dagql.WithOwnerScope(env.ctx, scope), env.session, resultID)
+	require.NoError(env.t, err)
+	require.NoError(env.t, env.cache.ReleaseOwnerScope(env.ctx, env.session, scope))
+	return held
+}
+
+// An agent's runtime entry keeps its identity and conversation for the rest
+// of the session, while the loop that commits them runs under whichever
+// client last started it. The session holds what the entry keeps, so it
+// outlives that client's results.
+func TestAgentRuntimeValuesOutliveTheirClient(t *testing.T) {
+	env := newOwnerScopeTestEnv(t)
+	const loopClient = "loop-client"
+	loopCtx := dagql.WithOwnerScope(env.ctx, loopClient)
+	resultID := func(res dagql.AnyResult) uint64 {
+		id, err := res.ID()
+		require.NoError(t, err)
+		return id.EngineResultID()
+	}
+	committed := env.make(loopCtx, "committed")
+	scratch := env.make(loopCtx, "scratch")
+
+	rt := &AgentRuntime{name: "agent"}
+	rt.retain(loopCtx, committed)
+	// Values the entry doesn't have yet are nothing to hold.
+	rt.retain(loopCtx, dagql.ObjectResult[*LLM]{})
+	rt.retain(loopCtx, nil)
+
+	require.NoError(t, env.cache.ReleaseOwnerScope(env.ctx, env.session, loopClient))
+	require.True(t, env.inCache(resultID(committed)), "the session holds what the entry keeps")
+	require.False(t, env.inCache(resultID(scratch)), "what only the loop's client held is gone")
+}
+
+// A function's client names what it returns by handle, and is reclaimed
+// before its caller reads the return. The caller holds every result the
+// return names before the client's own hold on them is released, so they are
+// still there when the return is converted and published, and what the
+// client held that the return does not name is gone.
+func TestModuleFunctionCallerHoldsReturnedResults(t *testing.T) {
+	env := newOwnerScopeTestEnv(t)
+	ctx, cache, srv, session := env.ctx, env.cache, env.srv, env.session
 
 	// The function's client makes three objects, and returns two of them: one
 	// as a field of the returned object, one deeper inside it.
 	const functionClient = "function-client"
 	functionCtx := dagql.WithOwnerScope(ctx, functionClient)
 	made := func(name string) (resultID uint64, encodedID string) {
-		holder := &ModuleObject{TypeDef: holderType, Fields: map[string]any{"name": name}}
-		detached, err := dagql.NewObjectResultForCall(holder, srv, moduleObjectTestSyntheticCall("return-handoff-"+name, holder))
-		require.NoError(t, err)
-		attached, err := cache.AttachResult(functionCtx, session, srv, detached)
-		require.NoError(t, err)
-		id, err := attached.ID()
+		id, err := env.make(functionCtx, name).ID()
 		require.NoError(t, err)
 		require.True(t, id.IsHandle())
 		encodedID, err = id.Encode()
@@ -90,14 +152,7 @@ func TestModuleFunctionCallerHoldsReturnedResults(t *testing.T) {
 	field, fieldID := made("field")
 	nested, nestedID := made("nested")
 	exhaust, _ := made("exhaust")
-	inCache := func(resultID uint64) bool {
-		// A probe under a scope of its own, which holds nothing afterwards.
-		probe := dagql.WithOwnerScope(ctx, fmt.Sprintf("probe-%d", resultID))
-		held, err := cache.HoldSessionResultID(probe, session, resultID)
-		require.NoError(t, err)
-		require.NoError(t, cache.ReleaseOwnerScope(ctx, session, fmt.Sprintf("probe-%d", resultID)))
-		return held
-	}
+	inCache := env.inCache
 
 	fnCall := newFunctionCall(FunctionCall{Name: "fn"})
 	fnCall.trackReturnHandoff()
