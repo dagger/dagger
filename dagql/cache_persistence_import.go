@@ -98,6 +98,22 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 		}
 	}
 
+	// The stored roots a caller asked for (RetainResult) are named by the
+	// store's metadata. A store saved before they were has none, and a list
+	// that can't be read only costs their being saved while the engine runs.
+	retainedRoots := map[sharedResultID]struct{}{}
+	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyRetainedRoots); err != nil {
+		return fmt.Errorf("read the retained roots: %w", err)
+	} else if found {
+		var ids []uint64
+		if err := json.Unmarshal([]byte(val), &ids); err != nil {
+			slog.Warn("dagql persistence: the saved retained roots can't be read", "err", err)
+		}
+		for _, id := range ids {
+			retainedRoots[sharedResultID(id)] = struct{}{}
+		}
+	}
+
 	var eagerDecodeResultIDs []sharedResultID
 	indexed := make(map[sharedResultID]struct{})
 
@@ -353,6 +369,7 @@ func (c *Cache) importPersistedState(ctx context.Context) error {
 				expiresAtUnix:     row.ExpiresAtUnix,
 				unpruneable:       row.Unpruneable,
 			}
+			_, edge.retained = retainedRoots[resultID]
 			if edge.unpruneable {
 				edge.expiresAtUnix = 0
 				res.expiresAtUnix = 0

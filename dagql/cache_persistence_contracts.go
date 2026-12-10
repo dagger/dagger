@@ -126,6 +126,12 @@ type persistStateSnapshot struct {
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex
 	importedLayerByDiff   []persistdb.MirrorImportedLayerDiffIndex
 	next                  persistKept
+	// retainedRoots are the stored roots the save keeps that a caller asked
+	// for (RetainResult), saved with the store's metadata, and
+	// retainedLeftOut those it leaves out, with what they own, because an
+	// entry they own cannot be saved now.
+	retainedRoots   []uint64
+	retainedLeftOut []sharedResultID
 	// walk is how the save's read of the store went (readStore).
 	walk persistWalk
 	// writes is, on a blob-backed cache, its write count (Cache.writes),
