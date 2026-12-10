@@ -82,7 +82,7 @@ func TestRecordMacWorkerPhasesUsesEngineTime(t *testing.T) {
 			traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 			defer traces.Shutdown(t.Context())
 			ctx, parent := traces.Tracer("test").Start(t.Context(), "Mac action", trace.WithTimestamp(base))
-			recordActionMetadata(ctx, md, tc.result, false, &simulatorUsage{cpuUS: 1, peakRSS: 1024, samples: 1})
+			recordActionMetadata(ctx, md, tc.result, false, &simulatorUsage{cpuUS: 1, peakRSS: 1024, samples: 1}, nil)
 			parent.End(trace.WithTimestamp(base.Add(11 * time.Second)))
 			spans := recorder.Ended()
 			if tc.result.Status == command.CacheHitResultStatus {

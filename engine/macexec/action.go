@@ -259,9 +259,15 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if wantsShell && !canHold {
 		shellUnavailable = errors.New("the Mac provider did not offer a failure shell for this workspace")
 	}
-	var liveOutput macLiveOutput
-	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 && slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
-		liveOutput = macLiveOutput{client: client, lease: ready.GetId()}
+	var liveOutput, liveCPU macLiveOutput
+	if lease.GetPrivateMachine() && len(lease.GetSecrets()) == 0 {
+		stream := macLiveOutput{client: client, lease: ready.GetId()}
+		if slices.Contains(header.Get(mac.LiveOutputHeader), "1") {
+			liveOutput = stream
+		}
+		if slices.Contains(header.Get(mac.LiveCPUHeader), "1") {
+			liveCPU = stream
+		}
 	}
 	sharedLeaseID, workerSlot := "", ""
 	if isolated {
@@ -284,7 +290,7 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	if isolated && hostBlobInputsVerified(ctx) && slices.Equal(header.Get(mac.HostBlobsHeader), []string{"1"}) {
 		hostBlobs = &macHostBlobs{client: client, lease: ready.GetId(), retainOutputs: !nested && len(bindings) == 0}
 	}
-	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, sharedLeaseID, workerSlot, hostBlobs); err != nil {
+	if err := executeAction(ctx, conn, action, state, lease.Secrets, secretFile, lease.GetNestedSessionToken(), src, dest, mode, lease.GetRoot(), canHold, liveOutput, liveCPU, sharedLeaseID, workerSlot, hostBlobs); err != nil {
 		var failed *macCommandFailure
 		if shell != nil && ctx.Err() == nil && errors.As(err, &failed) {
 			switch {
@@ -396,10 +402,10 @@ const (
 )
 
 func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile string, src *WorkspaceInput, dest string, mode actionMode) error {
-	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, "", "", nil)
+	return executeAction(ctx, conn, a, state, secrets, secretFile, "", src, dest, mode, false, false, macLiveOutput{}, macLiveOutput{}, "", "", nil)
 }
 
-func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live macLiveOutput, sharedLeaseID, workerSlot string, hostBlobs *macHostBlobs) (rerr error) {
+func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live, liveCPU macLiveOutput, sharedLeaseID, workerSlot string, hostBlobs *macHostBlobs) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Run on Mac worker")
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
@@ -432,6 +438,9 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		a.SkipCache = true
 	}
 	args := []string{"/usr/bin/perl", "workspace.pl"}
+	if liveCPU.client != nil {
+		args = append(args, "--sample-cpu")
+	}
 	if a.Root != "" {
 		args = append(args, "--container-root", a.Root)
 	}
@@ -494,6 +503,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	stdout := macOutputStream{name: "stdout", dst: outWriter}
 	stderr := macOutputStream{name: "stderr", dst: errWriter}
 	var inputMisses []hostBlobChunk
+	var cpu macLiveCPU
 	ec.GetCachedResult()
 	if ec.Result == nil {
 		if hostBlobs != nil {
@@ -517,14 +527,16 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			}
 		}
 		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
+		stopCPU := cpu.follow(ctx, liveCPU)
 		ec.ExecuteRemotely()
+		stopCPU()
 		stopOutput()
 	}
 	var simulator *simulatorUsage
 	if measureSimulator && ec.Result.Status != command.CacheHitResultStatus {
 		simulator = readSimulatorUsage(ctx, c, ec.Metadata)
 	}
-	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator)
+	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator, &cpu)
 	scrub := func(b []byte) string {
 		s := string(b)
 		if nestedToken != "" {

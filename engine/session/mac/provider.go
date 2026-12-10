@@ -1018,7 +1018,7 @@ func (p *Provider) Connect(stream Machines_ConnectServer) error {
 		return socket.hostBlobs.transfer(ctx, md, stream)
 	}
 	if len(channels) != 0 {
-		if len(channels) != 1 || channels[0] != "stdout" && channels[0] != "stderr" {
+		if len(channels) != 1 || !slices.Contains([]string{"cpu", "stdout", "stderr"}, channels[0]) {
 			return status.Error(codes.InvalidArgument, "invalid Mac command output channel")
 		}
 		if socket.output == nil {

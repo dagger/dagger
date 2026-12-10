@@ -131,6 +131,8 @@ func TestDesktopConnectUsesOnlyTheActiveDesktopLease(t *testing.T) {
 	}
 	checkRejected(metadata.Pairs(LeaseHeader, "command", DesktopStreamHeader, "1"), codes.FailedPrecondition)
 	checkRejected(metadata.Pairs(LeaseHeader, "desktop"), codes.FailedPrecondition)
+	checkRejected(metadata.Pairs(LeaseHeader, "command", OutputChannelHeader, "cpu"), codes.FailedPrecondition)
+	checkRejected(metadata.Pairs(LeaseHeader, "desktop", OutputChannelHeader, "cpu"), codes.FailedPrecondition)
 	checkRejected(metadata.Pairs(LeaseHeader, "desktop", DesktopStreamHeader, "1", OutputChannelHeader, "stdout"), codes.InvalidArgument)
 	checkRejected(metadata.Pairs(LeaseHeader, "desktop", DesktopStreamHeader, "1", DesktopStreamHeader, "1"), codes.InvalidArgument)
 

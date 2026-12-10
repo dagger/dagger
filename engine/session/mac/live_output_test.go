@@ -76,3 +76,48 @@ func TestLiveOutputDoesNotOpenForSecretOrSharedLeases(t *testing.T) {
 	require.False(t, allowsLiveOutput(&LeaseRequest{PrivateMachine: true, Secrets: map[string]string{"TOKEN": "secret"}}))
 	require.False(t, allowsLiveOutput(&LeaseRequest{}))
 }
+
+func TestWatchMacCPURejectsNonSampleData(t *testing.T) {
+	perl, err := exec.LookPath("perl")
+	if err != nil {
+		t.Skip("requires Perl")
+	}
+	dir := t.TempDir()
+	const sample = `{"time_unix_nano":1000000,"user_us":20,"system_us":10}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "command-cpu"), []byte(sample+"\nunrelated data\n"), 0600))
+	cmd := exec.CommandContext(t.Context(), perl, "-e", watchOutputScript, "--", dir, "cpu", "")
+	control, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	defer control.Close()
+	output, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() {
+		_ = control.Close()
+		_ = cmd.Wait()
+	}()
+	lines := make(chan string, 4)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(output)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+	select {
+	case line := <-lines:
+		require.Regexp(t, `^\{"clock_unix_nano":[1-9][0-9]+\}$`, line)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Mac VM clock was not delivered")
+	}
+	select {
+	case line := <-lines:
+		require.Equal(t, sample, line)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Mac CPU sample was not delivered")
+	}
+	require.NoError(t, control.Close())
+	for line := range lines {
+		t.Errorf("unexpected line from CPU stream %q", line)
+	}
+}

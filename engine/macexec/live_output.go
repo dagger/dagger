@@ -38,13 +38,21 @@ type macOutputStream struct {
 	prefix []byte
 }
 
-func (s *macOutputStream) follow(ctx context.Context, live macLiveOutput) {
-	ctx = metadata.AppendToOutgoingContext(ctx, "dagger-mac-lease", live.lease, mac.OutputChannelHeader, s.name)
+func (live macLiveOutput) connect(ctx context.Context, channel string) (mac.Machines_ConnectClient, error) {
+	ctx = metadata.AppendToOutgoingContext(ctx, mac.LeaseHeader, live.lease, mac.OutputChannelHeader, channel)
 	stream, err := live.client.Connect(ctx)
 	if err != nil {
-		return
+		return nil, err
 	}
 	if err := stream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (s *macOutputStream) follow(ctx context.Context, live macLiveOutput) {
+	stream, err := live.connect(ctx, s.name)
+	if err != nil {
 		return
 	}
 	for {
