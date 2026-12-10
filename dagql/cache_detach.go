@@ -114,65 +114,6 @@ func (c *Cache) DetachReceiver(ctx context.Context, res AnyResult) (bool, error)
 	return false, nil
 }
 
-// hasDetachedReceiver reports whether res names its receiver by recipe
-// digest alone (DetachReceiver).
-func hasDetachedReceiver(res AnyResult) bool {
-	if res == nil {
-		return false
-	}
-	frame := res.cacheSharedResult().loadResultCall()
-	return frame != nil && frame.Receiver != nil && frame.Receiver.Call != nil && frame.Receiver.Call.Kind == ResultCallKindRecipe
-}
-
-// reattachReceiver undoes DetachReceiver for a result whose receiver is in
-// the cache again: res depends on receiver as it did, its frame names
-// receiver's result, and its recipe can be rebuilt. A loader of res's recipe
-// does this once it has loaded the receiver, which evaluated what the cache
-// no longer held of it: the loader's client is then told res's whole recipe,
-// like any recipe it loads, and not only the part res still knew. It does
-// nothing unless receiver is the call res's frame names.
-func (c *Cache) reattachReceiver(ctx context.Context, res, receiver AnyResult) error {
-	if c == nil || !hasDetachedReceiver(res) || receiver == nil {
-		return nil
-	}
-	shared, receiverShared := res.cacheSharedResult(), receiver.cacheSharedResult()
-	if receiverShared == nil || receiverShared.id == 0 || receiverShared.id == shared.id {
-		return nil
-	}
-	frame := shared.loadResultCall()
-	receiverFrame := receiverShared.loadResultCall()
-	if frame == nil || receiverFrame == nil {
-		return nil
-	}
-	receiverRecipe, err := receiverFrame.deriveRecipeDigest(c)
-	if err != nil {
-		return fmt.Errorf("reattach receiver: receiver recipe digest: %w", err)
-	}
-	if !hasDetachedReceiver(res) || frame.Receiver.Call.Recipe != receiverRecipe {
-		return nil
-	}
-	recipe, err := frame.deriveRecipeDigest(c)
-	if err != nil {
-		return fmt.Errorf("reattach receiver: recipe digest: %w", err)
-	}
-	_, _ = frame.deriveContentPreferredDigest(c)
-	attached := frame.clone()
-	attached.Receiver = &ResultCallRef{ResultID: uint64(receiverShared.id), shared: receiverShared}
-	attached.knowRecipeDigest(recipe)
-
-	step := c.lockGraphAs(ctx, "dagql.reattachReceiver")
-	defer c.unlockGraphAs(step)
-	if c.resultsByID[shared.id] != shared || c.resultsByID[receiverShared.id] != receiverShared || shared.loadResultCall() != frame {
-		return nil
-	}
-	if err := c.addExplicitDependencyLocked(ctx, shared, receiverShared, "receiver_reattached"); err != nil {
-		return err
-	}
-	shared.storeResultCall(attached)
-	c.traceResultCallFrameUpdated(ctx, shared, "receiver_reattached", nil, attached)
-	return nil
-}
-
 // detachDependencyLocked drops res's dependency on dep and stores frame,
 // which no longer names dep, as res's frame. It returns the results the
 // drop left unowned, which it collected, and what they release. Requires

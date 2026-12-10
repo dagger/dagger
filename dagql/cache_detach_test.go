@@ -19,6 +19,16 @@ type detachTest struct {
 	ran map[string]int
 }
 
+// hasDetachedReceiver reports whether res names its receiver by recipe
+// digest alone (DetachReceiver).
+func hasDetachedReceiver(res AnyResult) bool {
+	if res == nil {
+		return false
+	}
+	frame := res.cacheSharedResult().loadResultCall()
+	return frame != nil && frame.Receiver != nil && frame.Receiver.Call != nil && frame.Receiver.Call.Kind == ResultCallKindRecipe
+}
+
 func newDetachTest(t *testing.T) *detachTest {
 	return &detachTest{ownerScopeTest: newOwnerScopeTest(t), session: "detach", ran: map[string]int{}}
 }
@@ -140,20 +150,12 @@ func TestDetachReceiverCollectsTheChainAndKeepsIdentity(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, !detached)
 
-	// A loader that has the receiver again gives it back to the result:
-	// the result depends on it, and its recipe can be rebuilt.
-	assert.NilError(t, s.c.reattachReceiver(ctx, leaf, root), "another call than its receiver is not taken")
+	// Finding it again gives it nothing back: it stays on its own, and the
+	// replayed chain goes with whoever replayed it.
 	assert.Assert(t, hasDetachedReceiver(leaf))
-	assert.NilError(t, s.c.reattachReceiver(ctx, leaf, b))
-	assert.Assert(t, !hasDetachedReceiver(leaf))
-	assert.DeepEqual(t, []sharedResultID(leaf.cacheSharedResult().deps), []sharedResultID{s.id(b)})
-	assert.Equal(t, s.recipe(leaf), leafRecipe)
-	assert.Equal(t, s.contentPreferred(leaf), leafContentPreferred)
-	id, err := leaf.cacheSharedResult().loadResultCall().recipeID(ctx, s.c)
-	assert.NilError(t, err)
-	assert.Equal(t, id.Digest(), leafRecipe)
 	assert.NilError(t, s.c.ReleaseOwnerScope(ctx, s.session, "replay"))
-	assert.Assert(t, s.registered(b), "the result keeps its receiver")
+	assert.Assert(t, !s.registered(b), "the result does not take its receiver back")
+	assert.Assert(t, s.registered(leaf))
 	assertCacheOwnershipExact(t, s.c)
 
 	assert.NilError(t, s.c.ReleaseSession(ctx, s.session))
