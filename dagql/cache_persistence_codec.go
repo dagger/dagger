@@ -75,6 +75,28 @@ func (enc *PersistEncodeContext) Cache() PersistedObjectCache {
 	return enc.cache
 }
 
+// ReceiverValue returns the value of the result the row's recorded call was
+// made on and that result's row, or a nil value and zero when the call has no
+// receiver or the cache holds no decoded value for it. A codec whose value is
+// derived from its receiver's, as each step of a chain is from the one
+// before, uses it to encode only what differs and name the receiver's row for
+// the rest: the receiver is a dependency of the row, so the row already owns
+// it. Nothing is loaded or decoded.
+func (enc *PersistEncodeContext) ReceiverValue() (Typed, uint64) {
+	if enc == nil || enc.call == nil || enc.call.Receiver == nil {
+		return nil, 0
+	}
+	ref := enc.call.Receiver
+	if ref.ResultID == 0 || ref.shared == nil || uint64(ref.shared.id) != ref.ResultID {
+		return nil, 0
+	}
+	self := ref.shared.loadSelf()
+	if self == nil {
+		return nil, 0
+	}
+	return self, ref.ResultID
+}
+
 // ResultRef returns the attached local row ID of res. A result that is not
 // cache-backed cannot be referenced and is an error: codecs record references
 // only to rows that attachment already owns.
@@ -229,6 +251,29 @@ func (dec *PersistDecodeContext) ResultRef(ctx context.Context, resultID uint64)
 	}
 	return cache.loadResultByResultID(ctx, "", dec.server, resultID)
 }
+
+// ResultCall returns the recorded call of the exact local row named by
+// resultID, without decoding the row's value: a decoder that needs only what
+// a referenced row's call says, such as its type and the module that defines
+// it, leaves the value for whoever uses it to load.
+func (dec *PersistDecodeContext) ResultCall(ctx context.Context, resultID uint64) (*ResultCall, error) {
+	if resultID == 0 {
+		return nil, fmt.Errorf("persist decode result call: zero result ID")
+	}
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("persist decode result call %d: %w", resultID, err)
+	}
+	return cache.loadResultCallByResultID(ctx, "", resultID)
+}
+
+// ErrPersistedDecodeMiss marks, wrapped in a decoder's error, a saved value
+// that can no longer be rebuilt and whose loss costs only its reuse: what it
+// refers to is gone or changed, or it was written by a build that encoded it
+// differently. A lookup that chose the entry then misses instead of failing,
+// takes the entry back so that no later lookup chooses it, and the call runs
+// again, as it would have had the value never been saved.
+var ErrPersistedDecodeMiss = errors.New("saved value cannot be rebuilt")
 
 // CallID restores a typed call ID from its tagged form. The empty string is
 // explicit absence.

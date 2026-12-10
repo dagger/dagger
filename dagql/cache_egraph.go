@@ -745,6 +745,11 @@ func (c *Cache) servableCandidateLocked(resID sharedResultID, nowUnix int64, exp
 	if res.noValueLocked() {
 		return nil
 	}
+	// Nor has one whose saved value was refused: it stays only until
+	// whatever still owns it lets go (takeBackRefusedMerged).
+	if res.payloadRefused {
+		return nil
+	}
 	if c.resultExpiredAtLocked(res, nowUnix) {
 		if expired != nil {
 			expired.any = true
@@ -1466,6 +1471,13 @@ func (c *Cache) lookupCacheForRequest(
 			// (takeBackRefused), and the call runs instead, as it would
 			// have had the record never arrived.
 			c.takeBackRefused(ctx, hitShared, err)
+			return nil, false, nil
+		}
+		if errors.Is(err, ErrPersistedDecodeMiss) {
+			// The hit's saved value can no longer be rebuilt, or one it
+			// is built on can't: the entry is taken back, and the call
+			// runs instead.
+			c.takeBackRefusedMerged(ctx, hitShared)
 			return nil, false, nil
 		}
 		return nil, false, err

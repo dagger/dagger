@@ -8113,6 +8113,13 @@ func (c *Cache) lookupCacheForDigestsUnmet(
 			c.takeBackRefused(ctx, hitShared, err)
 			return nil, false, nil
 		}
+		if errors.Is(err, ErrPersistedDecodeMiss) {
+			// The hit's saved value can no longer be rebuilt (see
+			// lookupCacheForRequest): it is taken back, and the recipe is
+			// loaded as on any miss.
+			c.takeBackRefusedMerged(ctx, hitShared)
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if c.testBeforeServeRequirementRecheck != nil {
