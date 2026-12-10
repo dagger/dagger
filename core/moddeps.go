@@ -216,6 +216,11 @@ type SchemaBuilderMemo struct {
 	// workspaceModules holds the modules installed in a value workspace, by
 	// its recipe digest (see MCP.loadBase).
 	workspaceModules *lru.Cache[string, *InstalledWorkspaceModules]
+	// droppedWorkspaceScopes are the owner scopes that held the modules of
+	// the workspaces workspaceModules has dropped, for the next caller with
+	// a session at hand to release (takeDroppedWorkspaceScopes).
+	droppedWorkspaceScopesMu sync.Mutex
+	droppedWorkspaceScopes   []string
 	// neutralRoots holds the root the memo's shared builders build on, one
 	// per engine Server facade (see sharedBuilder).
 	neutralRoots map[Server]*Query
@@ -251,15 +256,48 @@ const (
 )
 
 func NewSchemaBuilderMemo() *SchemaBuilderMemo {
-	return &SchemaBuilderMemo{
+	m := &SchemaBuilderMemo{
 		builders:          newMemoTable[string, *SchemaBuilder](maxMemoizedSchemaBuilders),
 		canonicalArgTypes: newMemoTable[string, *canonicalArgType](maxMemoizedTypes),
 		modTypes:          newMemoTable[modTypeMemoKey, *modTypeMemoEntry](maxMemoizedTypes),
 		gitClients:        newMemoTable[declaredGitClientsKey, *declaredEntry[[]string]](maxMemoizedGitClients),
 		localClients:      newMemoTable[declaredLocalClientsKey, *declaredEntry[map[string][]string]](maxMemoizedLocalClients),
 		moduleServers:     newMemoTable[string, *moduleServerEntry](maxMemoizedModuleServers),
-		workspaceModules:  newMemoTable[string, *InstalledWorkspaceModules](maxMemoizedWorkspaces),
 	}
+	// A workspace's modules are held in the cache on the memo's account,
+	// which ends when the memo drops them.
+	workspaceModules, err := lru.NewWithEvict(maxMemoizedWorkspaces, func(_ string, dropped *InstalledWorkspaceModules) {
+		m.dropWorkspaceScope(dropped)
+	})
+	if err != nil {
+		panic(err) // only for a size that is not positive
+	}
+	m.workspaceModules = workspaceModules
+	return m
+}
+
+// dropWorkspaceScope notes that the memo no longer keeps dropped, for the
+// scope that holds its modules to be released.
+func (m *SchemaBuilderMemo) dropWorkspaceScope(dropped *InstalledWorkspaceModules) {
+	if dropped == nil || dropped.heldBy == "" {
+		return
+	}
+	m.droppedWorkspaceScopesMu.Lock()
+	m.droppedWorkspaceScopes = append(m.droppedWorkspaceScopes, dropped.heldBy)
+	m.droppedWorkspaceScopesMu.Unlock()
+}
+
+// takeDroppedWorkspaceScopes returns the owner scopes that held the modules
+// of the workspaces the memo has dropped since it was last asked.
+func (m *SchemaBuilderMemo) takeDroppedWorkspaceScopes() []string {
+	if m == nil {
+		return nil
+	}
+	m.droppedWorkspaceScopesMu.Lock()
+	defer m.droppedWorkspaceScopesMu.Unlock()
+	scopes := m.droppedWorkspaceScopes
+	m.droppedWorkspaceScopes = nil
+	return scopes
 }
 
 func newMemoTable[K comparable, V any](size int) *lru.Cache[K, V] {
@@ -286,8 +324,8 @@ func memoEntry[K comparable, E any](m *SchemaBuilderMemo, table *lru.Cache[K, *E
 
 // WorkspaceModules returns the modules installed in the workspace key names,
 // loading them with load the first time. A failed load is not kept. Two
-// callers may load the same key at once; the last load is kept. A nil memo
-// loads every time.
+// callers may load the same key at once; the first load to finish is kept,
+// and returned to both. A nil memo loads every time.
 func (m *SchemaBuilderMemo) WorkspaceModules(key string, load func() (*InstalledWorkspaceModules, error)) (*InstalledWorkspaceModules, error) {
 	if m == nil {
 		return load()
@@ -300,7 +338,10 @@ func (m *SchemaBuilderMemo) WorkspaceModules(key string, load func() (*Installed
 	if err != nil {
 		return nil, err
 	}
-	m.workspaceModules.Add(key, loaded)
+	if kept, ok, _ := m.workspaceModules.PeekOrAdd(key, loaded); ok {
+		m.dropWorkspaceScope(loaded)
+		return kept, nil
+	}
 	return loaded, nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -561,29 +562,65 @@ func installedWorkspaceModules(ctx context.Context, served *SchemaBuilder, ws da
 	if err != nil {
 		return load()
 	}
+	memo := currentSessionSchemaBuilderMemo(ctx)
+	cache, cacheErr := dagql.EngineCache(ctx)
+	md, mdErr := engine.ClientMetadataFromContext(ctx)
+	if cacheErr != nil || mdErr != nil {
+		return memo.WorkspaceModules(key.String(), load)
+	}
+	hold := func(ctx context.Context, installed *InstalledWorkspaceModules) error {
+		for _, mod := range installed.Loaded {
+			if err := cache.HoldSessionResult(ctx, md.SessionID, mod); err != nil {
+				return fmt.Errorf("hold workspace module %q: %w", mod.Self().Name(), err)
+			}
+		}
+		return nil
+	}
 	// The session keeps the modules this loads, for every client that asks
-	// for the same workspace later, so the session holds them: not only the
-	// client that happens to load them first, which may be gone by then,
-	// and what it alone held with it (dagql.Cache.ReleaseOwnerScope).
+	// for the same workspace later, so they are held on its memo's account:
+	// not only by the client that happens to load them first, which may be
+	// gone by then, and what it alone held with it
+	// (dagql.Cache.ReleaseOwnerScope). The memo keeps the workspaces used
+	// most recently, and an agent's workspace is a new one at every edit:
+	// the hold is an owner scope of this load's own, released when the memo
+	// drops the workspace, so that the session holds the modules of the
+	// workspaces its memo keeps, not of every workspace its agents ever
+	// had.
 	sessionLoad := func() (*InstalledWorkspaceModules, error) {
 		installed, err := load()
 		if err != nil || installed == nil {
 			return installed, err
 		}
-		cache, cacheErr := dagql.EngineCache(ctx)
-		md, mdErr := engine.ClientMetadataFromContext(ctx)
-		if cacheErr != nil || mdErr != nil {
-			return installed, nil
+		memoCtx := dagql.WithSessionOwnerScope(ctx)
+		if memo != nil && len(installed.Loaded) > 0 && ScopedResultRelease() {
+			installed.heldBy = fmt.Sprintf("workspace-modules/%s/%d", key, workspaceModuleLoads.Add(1))
+			memoCtx = dagql.WithOwnerScope(ctx, installed.heldBy)
 		}
-		for _, mod := range installed.Loaded {
-			if err := cache.HoldSessionResult(dagql.WithSessionOwnerScope(ctx), md.SessionID, mod); err != nil {
-				return nil, fmt.Errorf("hold workspace module %q for the session: %w", mod.Self().Name(), err)
-			}
+		if err := hold(memoCtx, installed); err != nil {
+			return nil, err
 		}
 		return installed, nil
 	}
-	return currentSessionSchemaBuilderMemo(ctx).WorkspaceModules(key.String(), sessionLoad)
+	installed, err := memo.WorkspaceModules(key.String(), sessionLoad)
+	// Whoever uses the modules holds them too, as it holds whatever it
+	// obtains from the cache, a step for as long as it lasts: the memo may
+	// drop the workspace under it. Held before the dropped are released,
+	// which the modules of this workspace may be among.
+	if err == nil && installed != nil && installed.heldBy != "" {
+		err = hold(ctx, installed)
+	}
+	for _, scope := range memo.takeDroppedWorkspaceScopes() {
+		releaseOwnerScope(ctx, scope)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return installed, nil
 }
+
+// workspaceModuleLoads numbers the loads of workspace modules that a session
+// memo keeps, to name the owner scope of each.
+var workspaceModuleLoads atomic.Int64
 
 func (m *MCP) WithMCPServer(srv *MCPServerConfig) *MCP {
 	m = m.Clone()
