@@ -1785,7 +1785,8 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	var unmet []SessionResourceHandle
 	if hit, ok, err := state.cache.lookupCacheForDigestsUnmet(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests(), &unmet); err != nil {
 		return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
-	} else if ok && !hasDetachedReceiver(hit) {
+	} else if ok {
+		state.reportLoaded(id, hit)
 		return hit, nil
 	}
 	// The cache holds this vertex's result, and only session resources the
@@ -1795,13 +1796,11 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	if len(unmet) > 0 && state.bindRecipeSessionResources(id, unmet) {
 		if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
 			return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
-		} else if ok && !hasDetachedReceiver(hit) {
+		} else if ok {
+			state.reportLoaded(id, hit)
 			return hit, nil
 		}
 	}
-	// A result detached from its receiver (Cache.DetachReceiver) stands for
-	// its own call only. The rest of the recipe is loaded as if the result
-	// were gone, and the call then finds it again, with its receiver.
 
 	if nth := int(id.Nth()); nth != 0 {
 		receiver := id.Receiver()
@@ -1886,14 +1885,39 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
 		return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
 	} else if ok {
-		if id.Receiver() != nil {
-			if err := state.cache.reattachReceiver(callCtx, hit, base); err != nil {
-				return nil, fmt.Errorf("load %s: %w", idInputDebugString(id), err)
-			}
-		}
+		state.reportLoaded(id, hit)
 		return hit, nil
 	}
 	return baseObj.Select(callCtx, srv, sel)
+}
+
+// reportLoaded tells telemetry the recipe of a vertex the load found in the
+// cache, as the loader was given it.
+//
+// A client is told the calls of a recipe as they are made, and by the walks
+// telemetry makes from a call's frame through the frames of its inputs in
+// the cache. A vertex found in the cache makes no call, and what the cache
+// records of it may no longer reach the calls beneath: a result detached from
+// its receiver (Cache.DetachReceiver) knows that call by digest alone. The
+// client that sent the recipe has it, but the trace of its session, which is
+// all that a later session resuming from that trace is given, would not. The
+// ID is the whole recipe, so the load reports it from there: nothing is
+// loaded or run for it, and the result stays as it is.
+func (state *recipeLoadState) reportLoaded(id *call.ID, hit AnyResult) {
+	around := state.srv.telemetry
+	if around == nil || id == nil || id.IsHandle() {
+		return
+	}
+	frame, err := resultCallFromRecipeIDInput(state.ctx, id, recipeCallMemo{})
+	if err != nil || frame == nil {
+		return
+	}
+	frame.knowRecipeDigest(id.Digest())
+	_, done := around(state.ctx, &CallRequest{ResultCall: frame, Loaded: true})
+	if done != nil {
+		var noErr error
+		done(hit, true, &noErr)
+	}
 }
 
 func (state *recipeLoadState) directRecipeInputIDs(id *call.ID, lazyRefs map[string]bool) []*call.ID {

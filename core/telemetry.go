@@ -93,6 +93,10 @@ func aroundFuncTelemetry(
 	if req == nil || req.ResultCall == nil {
 		return ctx, dagql.NoopDone
 	}
+	if req.Loaded {
+		recordLoadedCallPayloads(ctx, req)
+		return ctx, dagql.NoopDone
+	}
 	// Static, debug-independent profiling-skip classification, SEPARATE from the
 	// callChainInfo UI decision below. Stamp it onto the call frame BEFORE the
 	// IsSkipped early return so inherited-skip descendants (under a typedef-loading

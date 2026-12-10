@@ -7,6 +7,7 @@ import (
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagger/dagger/dagql"
@@ -79,6 +80,42 @@ func recordCallPayloads(
 		return
 	}
 	recordClaimedCallPayloads(ctx, store, callDigest, frame, false)
+}
+
+// recordLoadedCallPayloads publishes the frames of a recipe whose load found
+// its result in the cache (dagql.CallRequest.Loaded), from the recipe as the
+// loader was given it: the request's frame holds every call inline, so the
+// walk reads nothing of the cache and nothing is loaded for it.
+//
+// No call was made, so there is no span, and the walks other calls make
+// through the cache's frames cannot stand in: the result found may know its
+// receiver by digest alone (dagql.Cache.DetachReceiver), as an agent's
+// committed conversation does. Without this, a session that resumes such a
+// conversation publishes its digest into a trace that holds none of its
+// frames, and nothing can resume from that trace in turn.
+//
+// It claims like any walk, so a client that already has the frames, the one
+// that made the calls, costs one claim of the root.
+func recordLoadedCallPayloads(ctx context.Context, req *dagql.CallRequest) {
+	if !trace.SpanContextFromContext(ctx).IsValid() || dagql.IsTelemetrySuppressed(ctx) {
+		// As for a call made here: nothing reads what an untraced load
+		// would log, and it must not claim for the route (AroundFunc).
+		return
+	}
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return
+	}
+	store, err := q.CallPayloadSeenKeyStore(ctx)
+	if err != nil {
+		return
+	}
+	callDigest, err := req.RecipeDigest(ctx)
+	if err != nil {
+		slog.DebugContext(ctx, "failed to derive loaded recipe digest", "err", err)
+		return
+	}
+	recordCallPayloads(ctx, store, callDigest.String(), req.ResultCall)
 }
 
 // repairCallPayloads walks the closure of a call whose payload someone else

@@ -153,6 +153,70 @@ func TestLoadRecipeSessionResourceRefusedIsAMiss(t *testing.T) {
 	assert.Equal(t, 1, f.derivedCalls)
 }
 
+// A result detached from its receiver (Cache.DetachReceiver) is found by a
+// load of its recipe like any other, and left as it is: the calls it came
+// by, which the cache let go of, are not made again to give them back to it.
+// The loader's client still has to be told the recipe it loaded, which the
+// cache's frames no longer reach, so the load hands telemetry the recipe as
+// it was given it, every call inline.
+func TestLoadRecipeFindsADetachedResultAndReportsItsRecipe(t *testing.T) {
+	f := newRecipeResourceFixture(t)
+	ctx := f.session("source")
+
+	// A step's work, of which the session keeps the last value.
+	var leaf dagql.ObjectResult[*points.Point]
+	assert.NilError(t, f.srv.Select(dagql.WithOwnerScope(ctx, "work"), f.srv.Root(), &leaf,
+		dagql.Selector{Field: "token", Args: []dagql.NamedInput{{Name: "name", Value: dagql.NewString("a")}}},
+		dagql.Selector{Field: "derived"},
+		dagql.Selector{Field: "derived"},
+	))
+	recipe, err := leaf.RecipeID(ctx)
+	assert.NilError(t, err)
+	assert.NilError(t, f.cache.HoldSessionResult(ctx, "source", leaf))
+	detached, err := f.cache.DetachReceiver(ctx, leaf)
+	assert.NilError(t, err)
+	assert.Assert(t, detached)
+	assert.NilError(t, f.cache.ReleaseOwnerScope(ctx, "source", "work"))
+	assert.Equal(t, 1, f.cache.Size(), "the detached result is all the cache keeps of the chain")
+	_, err = leaf.RecipeID(ctx)
+	assert.Assert(t, errors.Is(err, dagql.ErrDetachedInput), "got %v", err)
+
+	var reported []*dagql.CallRequest
+	f.srv.Around(func(ctx context.Context, req *dagql.CallRequest) (context.Context, func(dagql.AnyResult, bool, *error)) {
+		if req.Loaded {
+			reported = append(reported, req)
+		}
+		return ctx, dagql.NoopDone
+	})
+
+	loaded, err := f.srv.Load(ctx, recipe)
+	assert.NilError(t, err)
+	var y int
+	assert.NilError(t, f.srv.Select(ctx, loaded, &y, dagql.Selector{Field: "y"}))
+	assert.Equal(t, 2, y, "the result is the one the session made")
+	assert.Equal(t, 1, f.tokenCalls, "nothing of the recipe runs again")
+	assert.Equal(t, 2, f.derivedCalls)
+	assert.Equal(t, 1, f.cache.Size(), "and nothing of it is loaded")
+	_, err = leaf.RecipeID(ctx)
+	assert.Assert(t, errors.Is(err, dagql.ErrDetachedInput), "the result stays detached: %v", err)
+
+	// The report is the recipe as the loader was given it. Its calls are
+	// read from the request alone: the cache has none of them but the last.
+	assert.Equal(t, 1, len(reported))
+	pb, err := recipe.ToProto()
+	assert.NilError(t, err)
+	dag := pb.GetRecipe()
+	calls, err := reported[0].ResultCall.RecipeCalls(dagql.ContextWithCache(ctx, nil), nil)
+	assert.NilError(t, err)
+	assert.Equal(t, 3, len(calls))
+	assert.Equal(t, len(dag.CallsByDigest), len(calls))
+	assert.Equal(t, dag.RootDigest, calls[0].Digest)
+	for _, loadedCall := range calls {
+		_, known := dag.CallsByDigest[loadedCall.Digest]
+		assert.Assert(t, known, "call %s (%s) is not one of the recipe's", loadedCall.Digest, loadedCall.Field)
+	}
+}
+
 // A lazy reference is not loaded to load what holds it, and what it names is
 // only held by the holder: a resource reached only through one neither keeps
 // the holder from a session without it nor is asked for. The holder is a hit,
