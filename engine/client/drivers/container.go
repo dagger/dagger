@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"go.opentelemetry.io/otel"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/client/imageload"
 	"github.com/dagger/dagger/engine/config"
 	"github.com/dagger/dagger/engine/distconsts"
@@ -142,7 +143,7 @@ func (d *imageDriver) Provision(ctx context.Context, target *url.URL, opts *Driv
 
 	port, _ := strconv.Atoi(target.Query().Get("port"))
 	target, err := d.create(ctx, containerCreateOpts{
-		imageRef:      target.Host + target.Path,
+		imageRef:      defaultImageRef(target.Host + target.Path),
 		containerName: target.Query().Get("container"),
 		volumeName:    target.Query().Get("volume"),
 		cleanup:       cleanup,
@@ -663,6 +664,26 @@ func (d *imageDriver) collectLeftoverEngines(ctx context.Context, additionalName
 		}
 	}
 	return filteredEngines, nil
+}
+
+// defaultImageRef turns an empty imageRef, as in image:// or
+// image+kubectl://?namespace=ci, into the Dagger engine image whose tag
+// matches the CLI, with the -gpu variant when GPU support is enabled, the
+// same image that the CLI runs when no engine is selected. Naive dev builds
+// have no tag, so they get the bare repository (which resolves to latest). A
+// ref that is given is left as is.
+func defaultImageRef(imageRef string) string {
+	if imageRef != "" {
+		return imageRef
+	}
+	if engine.Tag == "" {
+		return engine.EngineImageRepo
+	}
+	tag := engine.Tag
+	if os.Getenv(EnvGPUSupport) != "" {
+		tag += "-gpu"
+	}
+	return engine.EngineImageRepo + ":" + tag
 }
 
 func resolveImageID(imageRef string) (string, error) {

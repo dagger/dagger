@@ -59,7 +59,7 @@ type imageTarget struct {
 func parseImageTarget(u *url.URL) (*imageTarget, error) {
 	q := u.Query()
 	t := &imageTarget{
-		Ref:     u.Host + u.Path,
+		Ref:     defaultImageRef(u.Host + u.Path),
 		Name:    q.Get("pod"),
 		Cleanup: cleanupOldEngines(q),
 		Env:     q["env"],
