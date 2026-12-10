@@ -82,6 +82,12 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 		if err != nil {
 			return nil, err
 		}
+		// A check's address only labels it, and the shortest one depends on the
+		// other checks of its workspace. What runs is the check without it (see
+		// checkSchema.sync), so that is what is compared.
+		if check, ok := dagql.UnwrapAs[*core.Check](res); ok && check.Unaddressed.Self() != nil {
+			res = check.Unaddressed
+		}
 		loaded, err := res.ID()
 		if err != nil {
 			return nil, err
