@@ -2,9 +2,9 @@ package macexec
 
 import (
 	"context"
-	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/dagger/dagger/engine/slog"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	"github.com/dagger/dagger/engine/wcprof"
@@ -12,6 +12,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+	sdkinstrumentation "go.opentelemetry.io/otel/sdk/instrumentation"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -119,13 +122,13 @@ func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md
 		commandSpan.SetStatus(codes.Error, "Mac command failed")
 	}
 	if usage, ok := buildbarnResourceUsage(md.AuxiliaryMetadata); ok {
-		recordResourceUsage(ctx, run, usage, interval.To)
+		recordResourceUsage(ctx, run, usage, interval)
 	}
 	commandSpan.End(trace.WithTimestamp(interval.To))
 	run.End(trace.WithTimestamp(interval.To))
 }
 
-func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsage, at time.Time) {
+func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsage, interval *command.TimeInterval) {
 	sc := span.SpanContext()
 	attrs := []attribute.KeyValue{
 		attribute.String(telemetry.MetricsSpanIDAttr, sc.SpanID().String()),
@@ -136,13 +139,38 @@ func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsag
 	}
 	set := attribute.NewSet(attrs...)
 	ctx = enginetel.WithWorkloadReadingAttributes(ctx, set)
-	ctx = enginetel.WithWorkloadReadingTime(ctx, at)
+	ctx = enginetel.WithWorkloadReadingTime(ctx, interval.To)
 	ctx = enginetel.WithSamplePhase(ctx, "final")
-	meter := enginetel.WorkloadReadingMeter(ctx, telemetry.Meter(ctx, instrumentation), instrumentation)
+	export := enginetel.TimedMetricExporter(ctx)
+	var meter metric.Meter
+	if export == nil {
+		meter = telemetry.Meter(ctx, instrumentation)
+	} else if enginetel.HasWorkloadReadings(ctx) {
+		meter = noop.NewMeterProvider().Meter(instrumentation)
+	}
+	if meter != nil {
+		meter = enginetel.WorkloadReadingMeter(ctx, meter, instrumentation)
+	}
+	var metrics []metricdata.Metrics
 	record := func(name, unit, desc string, value int64) {
-		gauge, err := meter.Int64Gauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
-		if err == nil {
-			gauge.Record(ctx, value, metric.WithAttributeSet(set))
+		if meter != nil {
+			gauge, err := meter.Int64Gauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
+			if err == nil {
+				gauge.Record(ctx, value, metric.WithAttributeSet(set))
+			}
+		}
+		if export != nil {
+			var points []metricdata.DataPoint[int64]
+			// The total CPU counter starts at zero. A reader needs both times
+			// to calculate the command's average CPU use.
+			if name == telemetry.CPUStatUsage && interval.From.Before(interval.To) {
+				points = append(points, metricdata.DataPoint[int64]{Time: interval.From, Attributes: set})
+			}
+			points = append(points, metricdata.DataPoint[int64]{Time: interval.To, Value: value, Attributes: set})
+			metrics = append(metrics, metricdata.Metrics{
+				Name: name, Unit: unit, Description: desc,
+				Data: metricdata.Gauge[int64]{DataPoints: points},
+			})
 		}
 	}
 	const usagePrefix = telemetryattrs.WcprofUsageAttrPrefix + "mac_process."
@@ -160,6 +188,18 @@ func recordResourceUsage(ctx context.Context, span trace.Span, usage processUsag
 	if usage.maxRSS > 0 {
 		record(telemetry.MemoryPeakBytes, "bytes", "Mac command maximum resident set size", usage.maxRSS)
 		span.SetAttributes(attribute.Int64(usagePrefix+"mem_peak_bytes", usage.maxRSS))
+	}
+	if len(metrics) > 0 {
+		err := export(ctx, &metricdata.ResourceMetrics{
+			Resource: telemetry.Resource,
+			ScopeMetrics: []metricdata.ScopeMetrics{{
+				Scope:   sdkinstrumentation.Scope{Name: instrumentation},
+				Metrics: metrics,
+			}},
+		})
+		if err != nil {
+			slog.WarnContext(ctx, "export Mac command resource metrics", "error", err)
+		}
 	}
 }
 

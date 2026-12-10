@@ -577,6 +577,16 @@ func (exp clientMetricExporter) Export(ctx context.Context, metrics *metricdata.
 	return eg.Wait()
 }
 
+// Worker measurements already have timestamps. Route them like incoming OTLP
+// so a periodic reader cannot replace their timestamps with the collection time.
+func (exp clientMetricExporter) exportTimed(ctx context.Context, metrics *metricdata.ResourceMetrics) error {
+	var err error
+	for _, target := range exp.record.daggerSession.postedMetricExporters(exp) {
+		err = errors.Join(err, target.Export(ctx, metrics))
+	}
+	return err
+}
+
 func (clientMetricExporter) ForceFlush(context.Context) error { return nil }
 func (clientMetricExporter) Shutdown(context.Context) error   { return nil }
 
