@@ -1444,9 +1444,10 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
-	// The digest just published names this value: keep the value itself in
-	// the engine cache past the session, so resuming from that digest finds
-	// it rather than replaying its recipe.
+	// The digest just published names this value, which the engine cache
+	// keeps past the session (holdCommitted), so resuming from that digest
+	// finds it rather than replaying its recipe. What the value refers to
+	// lazily is finished behind the commit, and the cache asked to save it.
 	rt.retainer.enqueue(next)
 }
 
@@ -1497,18 +1498,39 @@ func (rt *AgentRuntime) retain(ctx context.Context, res dagql.AnyResult) {
 //
 // The seed keeps its calls, which are how the agent was composed, and the
 // session holds it (retain).
+//
+// The conversation is also the one the engine cache keeps past the session
+// (agentLeafRetainer), as it stands once detached: on its own, so what is
+// kept and saved for an agent is its current conversation's state, however
+// long its history. It has that retention edge before anything that held the
+// conversation it replaces lets go, that one's owner scope here and the
+// step's after the commit: the edge never stands on a scope's hold.
 func (rt *AgentRuntime) holdCommitted(ctx context.Context, next dagql.ObjectResult[*LLM]) {
+	replaced := rt.holdDetached(ctx, next)
+	// Retained once it is detached: a result with a retention edge keeps
+	// the receiver its saved record names (DetachReceiver leaves it alone).
+	rt.retainer.retain(next)
+	if replaced != "" {
+		releaseOwnerScope(ctx, replaced)
+	}
+}
+
+// holdDetached has an owner scope of its own hold next, detached from its
+// receiver, and returns the scope that held the conversation it replaces,
+// if one did, for the caller to release. With the detach off, or where it
+// cannot be done, the session holds next as it is.
+func (rt *AgentRuntime) holdDetached(ctx context.Context, next dagql.ObjectResult[*LLM]) (replaced string) {
 	if !ScopedResultRelease() || !ConversationDetach() || next.Self() == nil {
 		rt.retain(ctx, next)
-		return
+		return ""
 	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
-		return
+		return ""
 	}
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil || md.SessionID == "" {
-		return
+		return ""
 	}
 	// Held before the scope of the one it replaces is released: they may be
 	// the same result, or depend on the same ones.
@@ -1517,9 +1539,9 @@ func (rt *AgentRuntime) holdCommitted(ctx context.Context, next dagql.ObjectResu
 		if !errors.Is(err, dagql.ErrCacheSessionReleased) {
 			slog.Warn("agent runtime: cannot hold committed conversation", "agent", rt.name, "error", err)
 		}
-		return
+		return ""
 	}
-	replaced := rt.lastScope
+	replaced = rt.lastScope
 	rt.lastScope = scope
 	if !sameResult(next, rt.seed) {
 		if _, err := cache.DetachReceiver(ctx, next); err != nil {
@@ -1527,9 +1549,7 @@ func (rt *AgentRuntime) holdCommitted(ctx context.Context, next dagql.ObjectResu
 			slog.Warn("agent runtime: committed conversation keeps its history in the cache", "agent", rt.name, "error", err)
 		}
 	}
-	if replaced != "" {
-		releaseOwnerScope(ctx, replaced)
-	}
+	return replaced
 }
 
 // sameResult reports whether a and b are the same result in the cache.
