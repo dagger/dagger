@@ -34,7 +34,11 @@ import (
 //   - the restoring session's own trace can be resumed from in turn;
 //   - the agent goes on, and its restored tool builds again;
 //   - the same after the engine stops gracefully and another process starts
-//     over its state.
+//     over its state;
+//   - and there, going back to an earlier turn by its recipe makes that
+//     turn's calls again, as it must, but not the build: the last
+//     conversation's workspace was made from the build's changes and keeps
+//     them, so the call that made them finds them.
 func (AgentRestoreSuite) TestArchiveResumeKeepsEarlierUnreproducibleWork(ctx context.Context, t *testctx.T) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -133,12 +137,37 @@ type Builder {
 	require.Equal(t, buildReply, reply)
 	nonce := workspaceFile(sourceCtx, original, "nonce.txt")
 	require.Len(t, nonce, 32, "the build did not leave its nonce in the agent's workspace")
+	// committedAfter returns the recipe of the conversation the agent has
+	// committed, once that is no longer previous: what a client that goes
+	// back to this point of the conversation has of it.
+	committedAfter := func(previous core.ID) core.ID {
+		t.Helper()
+		var recipe core.ID
+		require.Eventually(t, func() bool {
+			node := sourceSink.awaitRestorableCapture(sourceCtx, t, 1, map[string]string{"builder": "IDLE"}).nodes["builder"]
+			if node == nil || node.Control == nil {
+				return false
+			}
+			committed, err := sourceSink.committedRecipe(sourceCtx, node.Control.Handle)
+			if err != nil || committed == previous {
+				return false
+			}
+			recipe = committed
+			return true
+		}, time.Minute, 100*time.Millisecond)
+		return recipe
+	}
+	afterBuildTurn := committedAfter("")
 	// The turns after it: each commits the conversation again, and again
 	// lets go of the one before.
+	var afterLaterTurn core.ID
 	for i := range laterTurns {
 		_, reply, err := original.sendAndWait(sourceCtx, t, laterPrompt(i))
 		require.NoError(t, err)
 		require.Equal(t, laterReply(i), reply)
+		if i == 0 {
+			afterLaterTurn = committedAfter(afterBuildTurn)
+		}
 	}
 	require.Equal(t, nonce, workspaceFile(sourceCtx, original, "nonce.txt"))
 
@@ -206,6 +235,33 @@ type Builder {
 	restoreAlone(endpoint, restoredTrace, "restore from the restored session's trace")
 	resume(endpoint, traceID, "resume on the same engine")
 
+	// branch starts an agent from an earlier point of the conversation, by
+	// that point's recipe, as going back to it does. The engine kept only
+	// the last conversation, so the calls up to that point are made again:
+	// that is the price of going back. The build among them is not run
+	// again, though: the workspace the last conversation is bound to was
+	// made from the build's changes, which it keeps and which are saved
+	// with it, so the call that made them finds them.
+	branch := func(endpoint string, from core.ID, phase, has, hasNot string) {
+		t.Helper()
+		phaseCtx := session(phase)
+		target, targetSink := connectWithTrace(phaseCtx, t, engineconn.Config{RunnerHost: endpoint})
+		branched, err := rehydrateAgent(phaseCtx, t, target, string(from), rand.Text(), "branched", "IDLE", "")
+		require.NoError(t, err, phase)
+		transcript, _ := branched.snapshot(phaseCtx, t)
+		require.Contains(t, transcript, has, phase)
+		require.NotContains(t, transcript, hasNot, phase)
+		got := workspaceFile(phaseCtx, branched, "nonce.txt")
+		require.NoError(t, target.Close(), phase)
+		traces, _ := targetSink.capture()
+		t.Logf("%s: %d calls of the conversation made again, %d builds, original nonce: %v",
+			phase, countSpans(traces, conversationCall), countSpans(traces, buildCall), got == nonce)
+		require.Positive(t, countSpans(traces, conversationCall),
+			"%s: the earlier turn was found in the cache: this phase did not exercise going back by its recipe", phase)
+		require.Zero(t, countSpans(traces, buildCall), "%s: going back ran the build again", phase)
+		require.Equal(t, nonce, got, "%s: the workspace of the earlier turn is not the one the build left", phase)
+	}
+
 	// After a graceful stop and a new process over the same state.
 	_, err = tunnel.Stop(ctx)
 	require.NoError(t, err)
@@ -213,5 +269,8 @@ type Builder {
 	require.NoError(t, err)
 	_, _, endpoint = startArchiveEngine(ctx, t, host, engine.WithEnvVariable("RETAIN_RESTART", rand.Text()))
 	restoreAlone(endpoint, traceID, "restore alone after an engine restart")
+	// No session went back before the restart: nothing but the saved last
+	// conversation, and what it keeps, is there for the calls to find.
+	branch(endpoint, afterLaterTurn, "branch from a later turn after an engine restart", laterReply(0), laterReply(1))
 	resume(endpoint, traceID, "resume after an engine restart")
 }
