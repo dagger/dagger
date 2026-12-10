@@ -179,6 +179,70 @@ func TestModuleSourceIdentityHoldsAcrossWorkspaceVersions(t *testing.T) {
 	})
 }
 
+// A module loaded once for several versions of a workspace holds the version
+// that loaded it first. What a call reads of the workspace through it, a
+// function's contextual directory or file, it reads from the workspace the
+// call acts in: the one bound to the call, as an agent binds its own to its
+// tool calls, or the one the function call it runs in carries, for a call a
+// module's code makes. So a call made after a write reads what was written,
+// from the module the write didn't load again.
+func TestSharedModuleReadsTheWorkspaceItsCallActsIn(t *testing.T) {
+	t.Parallel()
+	e := newTransferTestEngine(t, transferTestSalt(t))
+	w := workspaceVersionsTest{t: t, e: e, ctx: e.session(t, "agent")}
+
+	first := w.edit(w.base(workspaceVersionsTestFiles), "scratch/notes.txt", "first")
+	second := w.edit(first, "scratch/notes.txt", "second")
+	w.module(w.source(first, "/mod", true))
+	mod := w.module(w.source(second, "/mod", true))
+	require.True(t, mod.HitCache(), "the second version's module is the first's")
+	src := mod.Self().ContextSource.Value.Self()
+
+	contents := func(ctx context.Context, file dagql.AnyObjectResult) string {
+		t.Helper()
+		var got dagql.String
+		require.NoError(t, e.dag.Select(ctx, file, &got, dagql.Selector{Field: "contents"}))
+		return string(got)
+	}
+	directory := func(ctx context.Context) string {
+		t.Helper()
+		dir, err := src.LoadContextDir(ctx, e.dag, "/scratch", core.CopyFilter{})
+		require.NoError(t, err)
+		var file dagql.ObjectResult[*core.File]
+		require.NoError(t, e.dag.Select(ctx, dir, &file, dagql.Selector{Field: "file", Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.NewString("notes.txt")},
+		}}))
+		return contents(ctx, file)
+	}
+	file := func(ctx context.Context) string {
+		t.Helper()
+		f, err := src.LoadContextualFile(ctx, e.dag, "/scratch/notes.txt")
+		require.NoError(t, err)
+		return contents(ctx, f)
+	}
+
+	for _, tc := range []struct {
+		name string
+		read func(context.Context) string
+	}{
+		{"a contextual directory", directory},
+		{"a contextual file", file},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, "second", tc.read(core.WorkspaceToContext(w.ctx, second)), "a call bound to the second version reads what it wrote")
+			require.Equal(t, "first", tc.read(core.WorkspaceToContext(w.ctx, first)), "a call bound to the first version reads that version")
+
+			// A call a module's code makes has no workspace bound to it:
+			// the function call it runs in carries the one it acts in.
+			caller := &core.FunctionCall{}
+			caller.SetCallWorkspace(second)
+			e.srv.enclosingFunctionCall = caller
+			defer func() { e.srv.enclosingFunctionCall = nil }()
+			require.Equal(t, "second", tc.read(w.ctx), "a call made by a function that acts in the second version reads it")
+		})
+	}
+}
+
 // The modules a value workspace installs are loaded with the settings its
 // config gives them. A write to the config that changes a module's settings
 // loads that module again, and leaves the others as they were; a write to
