@@ -1518,6 +1518,51 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Turn the container into a stdio server: a socket that starts a new process for each connection.
+     *
+     * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+     *
+     * When the process exits with an error, the connection is aborted with that error.
+     */
+    public function asStdioServer(
+        ?array $args = [],
+        ?bool $useEntrypoint = false,
+        ?bool $disableDaggerInDagger = false,
+        ?bool $experimentalPrivilegedNesting = false,
+        ?bool $daggerInDaggerNewSession = false,
+        ?bool $insecureRootCapabilities = false,
+        ?bool $expand = false,
+        ?bool $noInit = false,
+    ): Socket {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asStdioServer');
+        if (null !== $args) {
+        $innerQueryBuilder->setArgument('args', $args);
+        }
+        if (null !== $useEntrypoint) {
+        $innerQueryBuilder->setArgument('useEntrypoint', $useEntrypoint);
+        }
+        if (null !== $disableDaggerInDagger) {
+        $innerQueryBuilder->setArgument('disableDaggerInDagger', $disableDaggerInDagger);
+        }
+        if (null !== $experimentalPrivilegedNesting) {
+        $innerQueryBuilder->setArgument('experimentalPrivilegedNesting', $experimentalPrivilegedNesting);
+        }
+        if (null !== $daggerInDaggerNewSession) {
+        $innerQueryBuilder->setArgument('daggerInDaggerNewSession', $daggerInDaggerNewSession);
+        }
+        if (null !== $insecureRootCapabilities) {
+        $innerQueryBuilder->setArgument('insecureRootCapabilities', $insecureRootCapabilities);
+        }
+        if (null !== $expand) {
+        $innerQueryBuilder->setArgument('expand', $expand);
+        }
+        if (null !== $noInit) {
+        $innerQueryBuilder->setArgument('noInit', $noInit);
+        }
+        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
      *
      * Be sure to set any exposed ports before calling this api.

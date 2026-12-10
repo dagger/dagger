@@ -22,20 +22,25 @@ func FromSessionEnv() (EngineConn, bool, error) {
 		return nil, false, fmt.Errorf("DAGGER_SESSION_TOKEN must be set when using DAGGER_SESSION_PORT")
 	}
 
-	httpClient := defaultHTTPClient(&ConnectParams{
+	params := &ConnectParams{
 		Port:         port,
 		SessionToken: sessionToken,
-	})
-
+	}
 	return &sessionEnvConn{
-		Client: httpClient,
-		host:   fmt.Sprintf("127.0.0.1:%d", port),
+		Client:  defaultHTTPClient(params),
+		streams: streamHTTPClient(params),
+		host:    fmt.Sprintf("127.0.0.1:%d", port),
 	}, true, nil
 }
 
 type sessionEnvConn struct {
 	*http.Client
-	host string
+	streams *http.Client
+	host    string
+}
+
+func (c *sessionEnvConn) DoStream(req *http.Request) (*http.Response, error) {
+	return c.streams.Do(req)
 }
 
 func (c *sessionEnvConn) Host() string {

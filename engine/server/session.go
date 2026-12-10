@@ -2586,7 +2586,9 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the client handshake uses, and every other request is a root client, so each
 // client that connects starts its own session.
 func (srv *Server) ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request) {
-	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") &&
+		// A client's streams are calls of its session, as its queries are.
+		!strings.HasPrefix(r.URL.Path, engine.StreamPathPrefix) {
 		srv.newSessionGRPCOnce.Do(func() {
 			srv.newSessionGRPC = grpc.NewServer()
 			srv.Register(srv.newSessionGRPC)
@@ -2897,6 +2899,9 @@ func (srv *Server) serveClientEndpoints(w http.ResponseWriter, r *http.Request, 
 	mixedIn := len(sess.endpoints) > 0
 	sess.endpointMu.RUnlock()
 	switch path := r.URL.Path; {
+	case strings.HasPrefix(path, engine.StreamPathPrefix):
+		httpHandlerFunc(srv.serveStream, client).ServeHTTP(w, r)
+		return
 	case mixedIn:
 	case path == engine.QueryEndpoint:
 		httpHandlerFunc(srv.serveQuery, client).ServeHTTP(w, r)

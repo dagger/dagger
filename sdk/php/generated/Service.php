@@ -83,6 +83,32 @@ class Service extends Client\AbstractObject implements Client\IdAble, Node, Sync
     }
 
     /**
+     * Returns a socket that connects to a TCP port of the service.
+     *
+     * The service starts at the first connection, and stays up while a connection is open.
+     */
+    public function tcpSocket(int $port): Socket
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('tcpSocket');
+        $innerQueryBuilder->setArgument('port', $port);
+        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Returns a socket that connects to a unix socket in the container of the service.
+     *
+     * The service starts at the first connection, and stays up while a connection is open.
+     *
+     * The service must not use noInit: the injected init connects to the socket in the container.
+     */
+    public function unixSocket(string $path): Socket
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('unixSocket');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Start the service and wait for its health checks to succeed.
      *
      * Services bound to a Container do not need to be manually started.

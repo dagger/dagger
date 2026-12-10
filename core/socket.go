@@ -15,6 +15,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/slog"
 	enginetelemetry "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
 	"github.com/dagger/dagger/util/hashutil"
@@ -31,6 +32,14 @@ const (
 	SocketKindSSHHandle  SocketKind = "ssh_handle"
 	SocketKindUnixOpaque SocketKind = "unix_opaque"
 	SocketKindHostIP     SocketKind = "host_ip"
+
+	// SocketKindServiceTCP is a TCP port of a service.
+	SocketKindServiceTCP SocketKind = "service_tcp"
+	// SocketKindServiceUnix is a unix socket in the container of a service.
+	SocketKindServiceUnix SocketKind = "service_unix"
+	// SocketKindStdioServer starts a process for each connection. The
+	// connection is the stdin and the stdout of the process.
+	SocketKindStdioServer SocketKind = "stdio_server"
 )
 
 type Socket struct {
@@ -39,6 +48,14 @@ type Socket struct {
 	URLVal         string
 	PortForwardVal PortForward
 	SourceClientID string
+
+	// Service runs the server of a service_tcp, service_unix or stdio_server
+	// socket.
+	Service dagql.ObjectResult[*Service]
+	// Port is the port of a service_tcp socket.
+	Port int
+	// Path is the path of a service_unix socket, in the service's container.
+	Path string
 }
 
 func (*Socket) Type() *ast.Type {
@@ -49,7 +66,7 @@ func (*Socket) Type() *ast.Type {
 }
 
 func (*Socket) TypeDescription() string {
-	return "A Unix or TCP/IP socket that can be mounted into a container."
+	return "A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to."
 }
 
 func HostUnixSocketHandle(ctx context.Context, query *Query, path string) (dagql.SessionResourceHandle, error) {
@@ -64,6 +81,10 @@ type persistedSocketPayload struct {
 	Kind        SocketKind                  `json:"kind,omitempty"`
 	Handle      dagql.SessionResourceHandle `json:"handle,omitempty"`
 	PortForward PortForward                 `json:"portForward,omitempty"`
+
+	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
+	Port            int    `json:"port,omitempty"`
+	Path            string `json:"path,omitempty"`
 }
 
 func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -74,6 +95,15 @@ func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.Pers
 		if socket.Kind == SocketKindHostIP {
 			payload.PortForward = socket.PortForwardVal
 		}
+		if socket.Service.Self() != nil {
+			var err error
+			payload.ServiceResultID, err = encodePersistedObjectRef(enc, socket.Service, "socket service")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+		}
+		payload.Port = socket.Port
+		payload.Path = socket.Path
 	}
 	return encodePersistedObjectPayload(payload)
 }
@@ -85,11 +115,34 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 			return nil, fmt.Errorf("decode persisted socket payload: %w", err)
 		}
 	}
+	svc, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.ServiceResultID, "socket service")
+	if err != nil {
+		return nil, err
+	}
 	return &Socket{
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
+		Service:        svc,
+		Port:           persisted.Port,
+		Path:           persisted.Path,
 	}, nil
+}
+
+func (socket *Socket) AttachDependencyResults(
+	_ context.Context,
+	_ dagql.AnyResult,
+	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+) ([]dagql.AnyResult, error) {
+	if socket == nil || socket.Service.Self() == nil {
+		return nil, nil
+	}
+	svc, err := attachServiceResult(attach, socket.Service, "attach socket service")
+	if err != nil {
+		return nil, err
+	}
+	socket.Service = svc
+	return []dagql.AnyResult{svc}, nil
 }
 
 //nolint:dupl // symmetric with resolveSessionSecret; sharing hides Socket vs Secret semantics
@@ -313,6 +366,20 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 					return nil
 				}
 				return fmt.Errorf("failed to accept connection: %w", err)
+			}
+			if socket.Service.Self() != nil {
+				// A socket of a service: each connection starts its own
+				// connection to the socket, as for a client.
+				go func() {
+					remote, err := socket.Connect(egCtx)
+					if err != nil {
+						slog.WarnContext(egCtx, "failed to connect to socket", "kind", socket.Kind, "err", err)
+						_ = conn.Close()
+						return
+					}
+					PipeSocketConn(conn, remote)
+				}()
+				continue
 			}
 			stream, err := socket.ForwardAgentClient(egCtx)
 			if err != nil {

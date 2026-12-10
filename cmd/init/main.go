@@ -25,6 +25,13 @@ func main() {
 	if os.Args[0] != "/.init" {
 		return
 	}
+	if path := os.Getenv(distconsts.InitDialUnixEnv); path != "" {
+		if err := dialUnix(path); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := mainInit(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
