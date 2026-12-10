@@ -163,6 +163,15 @@ func TestSaveLeavesOutFrameWithManyPathsToItsInlineCalls(t *testing.T) {
 	c.egraphMu.RUnlock()
 	require.True(t, live, "the engine still holds what its save leaves out")
 
+	// The debug snapshot writes frames as JSON too.
+	entry := debugSnapshotEntry(t, c, uint64(smallID))
+	require.NotNil(t, entry.ResultCall)
+	require.False(t, entry.ResultCallTooLarge)
+	entry = debugSnapshotEntry(t, c, uint64(largeID))
+	require.Nil(t, entry.ResultCall)
+	require.True(t, entry.ResultCallTooLarge)
+	require.NotEmpty(t, entry.ResultCallRecipeDigest)
+
 	require.NoError(t, c.Close(ctx))
 	ctx, c, srv = persistedListTestCache(t, path)
 	require.Equal(t, CachePersistenceResetNone, c.PersistenceResetReason())
