@@ -3,6 +3,8 @@
 package main
 
 import (
+	enginedev "dagger/engine-tests/internal/dagger/clients/engine-dev"
+
 	core "dagger.io/dagger/core"
 
 	"context"
@@ -46,15 +48,15 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 
 func (r EngineTests) MarshalJSON() ([]byte, error) {
 	var concrete struct {
-		Ws                 *dagger.Workspace
-		SubnetNumber       int
-		ClientDockerConfig *dagger.Secret
-		ImageEntries       bool
-		EngineConfig       []engineConfigTable
+		Dev           *enginedev.EngineDev
+		GolangVersion string
+		AlpineVersion string
+		ImageEntries  bool
+		EngineConfig  []engineConfigTable
 	}
-	concrete.Ws = r.Ws
-	concrete.SubnetNumber = r.SubnetNumber
-	concrete.ClientDockerConfig = r.ClientDockerConfig
+	concrete.Dev = r.Dev
+	concrete.GolangVersion = r.GolangVersion
+	concrete.AlpineVersion = r.AlpineVersion
 	concrete.ImageEntries = r.ImageEntries
 	concrete.EngineConfig = r.EngineConfig
 	return json.Marshal(&concrete)
@@ -62,19 +64,19 @@ func (r EngineTests) MarshalJSON() ([]byte, error) {
 
 func (r *EngineTests) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
-		Ws                 *dagger.Workspace
-		SubnetNumber       int
-		ClientDockerConfig *dagger.Secret
-		ImageEntries       bool
-		EngineConfig       []engineConfigTable
+		Dev           *enginedev.EngineDev
+		GolangVersion string
+		AlpineVersion string
+		ImageEntries  bool
+		EngineConfig  []engineConfigTable
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
 		return err
 	}
-	r.Ws = concrete.Ws
-	r.SubnetNumber = concrete.SubnetNumber
-	r.ClientDockerConfig = concrete.ClientDockerConfig
+	r.Dev = concrete.Dev
+	r.GolangVersion = concrete.GolangVersion
+	r.AlpineVersion = concrete.AlpineVersion
 	r.ImageEntries = concrete.ImageEntries
 	r.EngineConfig = concrete.EngineConfig
 	return nil
@@ -147,7 +149,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg cgo", err))
 				}
 			}
-			return (*EngineTests).GoEnv(&parent, ctx, source, cgo)
+			return (*EngineTests).GoEnv(&parent, source, cgo), nil
 		case "Test":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -252,7 +254,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dumpAfter", err))
 				}
 			}
-			return nil, (*EngineTests).Test(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, update, ebpfProgs, ebpf, dumpAfter)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return nil, (*EngineTests).Test(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, update, ebpfProgs, ebpf, dumpAfter, testSource)
 		case "TestModule":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -392,7 +401,28 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
 				}
 			}
-			return (*EngineTests).TestProfile(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).TestProfile(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs, testSource)
+		case "TestSource":
+			var parent EngineTests
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var ws *core.Workspace
+			if inputArgs["ws"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["ws"]), &ws)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ws", err))
+				}
+			}
+			return (*EngineTests).TestSource(&parent, ws), nil
 		case "TestTelemetry":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -476,14 +506,28 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
 				}
 			}
-			return (*EngineTests).TestTelemetry(&parent, ctx, run, skip, update, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).TestTelemetry(&parent, ctx, run, skip, update, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs, testSource)
 		case "Tests":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*EngineTests).Tests(&parent, ctx)
+			var testSource *core.Directory
+			if inputArgs["testSource"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["testSource"]), &testSource)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testSource", err))
+				}
+			}
+			return (*EngineTests).Tests(&parent, ctx, testSource)
 		case "WithEngineConfig":
 			var parent EngineTests
 			err = json.Unmarshal(parentJSON, &parent)
@@ -539,7 +583,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientDockerConfig", err))
 				}
 			}
-			return New(ws, subnetNumber, clientDockerConfig), nil
+			return New(ctx, ws, subnetNumber, clientDockerConfig)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

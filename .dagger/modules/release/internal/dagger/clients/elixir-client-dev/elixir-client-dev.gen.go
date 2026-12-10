@@ -36,24 +36,39 @@ func (r *ElixirClientDev) BaseImage(ctx context.Context) (string, error) { // el
 	return response, q.Execute(ctx)
 }
 
-// Regenerate the Elixir SDK API
-func (r *ElixirClientDev) ClientLibrary() *Changeset { // elixir-client-dev (../../:0:0)
-	q := r.query.Select("clientLibrary")
+// The code generator, on an object of its own that holds only its project, so
+// that a change to the rest of the SDK isn't a different check of it.
+func (r *ElixirClientDev) Codegen(ws *Workspace) *ElixirClientDevCodegen { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("codegen")
+	q = q.Arg("ws", ws)
 
-	return new(Changeset).WithGraphQLQuery(q)
+	return &ElixirClientDevCodegen{
+		query: q,
+	}
 }
 
-// Run dagger_codegen tests
-func (r *ElixirClientDev) CodegenTest() *Check { // elixir-client-dev (../../:0:0)
-	q := r.query.Select("codegenTest")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
-func (r *ElixirClientDev) DevContainer() *Container { // elixir-client-dev (../../:0:0)
+// The SDK's dev container, with a client of a dev engine built from the
+// workspace
+func (r *ElixirClientDev) DevContainer(ws *Workspace) *Container { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("devContainer")
+	q = q.Arg("ws", ws)
 
 	return new(Container).WithGraphQLQuery(q)
+}
+
+// The checks and generators that run a dev engine built from the workspace.
+// They are on an object of their own, so that only they are different checks
+// after the engine changes.
+func (r *ElixirClientDev) Engine(ws *Workspace) *ElixirClientDevEngineChecks { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("engine")
+	q = q.Arg("ws", ws)
+
+	return &ElixirClientDevEngineChecks{
+		query: q,
+	}
 }
 
 // A unique identifier for this ElixirClientDev.
@@ -160,13 +175,6 @@ func (r *ElixirClientDev) ReleaseDryRun() *Check { // elixir-client-dev (../../:
 	return new(Check).WithGraphQLQuery(q)
 }
 
-// Run the SDK tests
-func (r *ElixirClientDev) SDKTest() *Check { // elixir-client-dev (../../:0:0)
-	q := r.query.Select("sdkTest")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 func (r *ElixirClientDev) Source() *Directory { // elixir-client-dev (../../:0:0)
 	q := r.query.Select("source")
 
@@ -186,15 +194,19 @@ func (r *ElixirClientDev) SourcePath(ctx context.Context) (string, error) { // e
 }
 
 // Sync Elixir image to keep both dev and runtime modules consistent
-func (r *ElixirClientDev) SyncImage() *File { // elixir-client-dev (../../:0:0)
+func (r *ElixirClientDev) SyncImage(ws *Workspace) *File { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("syncImage")
+	q = q.Arg("ws", ws)
 
 	return new(File).WithGraphQLQuery(q)
 }
 
 // Update codegen test snapshots (auto-accept Mneme changes)
-func (r *ElixirClientDev) UpdateCodegenTests() *Changeset { // elixir-client-dev (../../:0:0)
+func (r *ElixirClientDev) UpdateCodegenTests(ws *Workspace) *Changeset { // elixir-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
 	q := r.query.Select("updateCodegenTests")
+	q = q.Arg("ws", ws)
 
 	return new(Changeset).WithGraphQLQuery(q)
 }
@@ -211,33 +223,188 @@ func (r *ElixirClientDev) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// The Elixir SDK's code generator, dagger_codegen
+type ElixirClientDevCodegen struct { // elixir-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *ElixirClientDevCodegen) WithGraphQLQuery(q *querybuilder.Selection) *ElixirClientDevCodegen {
+	return &ElixirClientDevCodegen{
+		query: q,
+	}
+}
+
+// A unique identifier for this ElixirClientDevCodegen.
+func (r *ElixirClientDevCodegen) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ElixirClientDevCodegen) XXX_GraphQLType() string {
+	return "ElixirClientDevCodegen"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ElixirClientDevCodegen) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ElixirClientDevCodegen) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ElixirClientDevCodegen) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *ElixirClientDevCodegen) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = ElixirClientDevCodegen{query: selectNode(Connect().QueryBuilder(), id, "ElixirClientDevCodegen")}
+	return nil
+}
+
+// Run dagger_codegen tests
+func (r *ElixirClientDevCodegen) Test() *Check { // elixir-client-dev (../../:0:0)
+	q := r.query.Select("test")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this ElixirClientDevCodegen as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ElixirClientDevCodegen) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The Elixir SDK's checks and generators that run a dev engine
+type ElixirClientDevEngineChecks struct { // elixir-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *ElixirClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *ElixirClientDevEngineChecks {
+	return &ElixirClientDevEngineChecks{
+		query: q,
+	}
+}
+
+// Regenerate the Elixir SDK API
+func (r *ElixirClientDevEngineChecks) ClientLibrary() *Changeset { // elixir-client-dev (../../:0:0)
+	q := r.query.Select("clientLibrary")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// A unique identifier for this ElixirClientDevEngineChecks.
+func (r *ElixirClientDevEngineChecks) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ElixirClientDevEngineChecks) XXX_GraphQLType() string {
+	return "ElixirClientDevEngineChecks"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ElixirClientDevEngineChecks) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ElixirClientDevEngineChecks) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ElixirClientDevEngineChecks) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *ElixirClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = ElixirClientDevEngineChecks{query: selectNode(Connect().QueryBuilder(), id, "ElixirClientDevEngineChecks")}
+	return nil
+}
+
+// Run the SDK tests
+func (r *ElixirClientDevEngineChecks) SDKTest() *Check { // elixir-client-dev (../../:0:0)
+	q := r.query.Select("sdkTest")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this ElixirClientDevEngineChecks as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ElixirClientDevEngineChecks) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // ElixirClientDevOpts contains options for Query.ElixirClientDev
 type ElixirClientDevOpts struct {
-	BaseImage string // elixir-client-dev (../../:0:0)
-
 	WorkspaceDir *Directory // elixir-client-dev (../../:0:0)
+
+	BaseImage string // elixir-client-dev (../../:0:0)
 
 	SourcePath string // elixir-client-dev (../../:0:0)
 }
 
-func (r *Query) ElixirClientDev(ws *Workspace, opts ...ElixirClientDevOpts) *ElixirClientDev { // elixir-client-dev (../../:0:0)
-	assertNotNil("ws", ws)
+func (r *Query) ElixirClientDev(opts ...ElixirClientDevOpts) *ElixirClientDev { // elixir-client-dev (../../:0:0)
 	q := r.query.Select("elixirClientDev")
 	for i := len(opts) - 1; i >= 0; i-- {
-		// `baseImage` optional argument
-		if !querybuilder.IsZeroValue(opts[i].BaseImage) {
-			q = q.Arg("baseImage", opts[i].BaseImage)
-		}
 		// `workspaceDir` optional argument
 		if !querybuilder.IsZeroValue(opts[i].WorkspaceDir) {
 			q = q.Arg("workspaceDir", opts[i].WorkspaceDir)
+		}
+		// `baseImage` optional argument
+		if !querybuilder.IsZeroValue(opts[i].BaseImage) {
+			q = q.Arg("baseImage", opts[i].BaseImage)
 		}
 		// `sourcePath` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SourcePath) {
 			q = q.Arg("sourcePath", opts[i].SourcePath)
 		}
 	}
-	q = q.Arg("ws", ws)
 
 	return &ElixirClientDev{
 		query: q,
@@ -246,6 +413,6 @@ func (r *Query) ElixirClientDev(ws *Workspace, opts ...ElixirClientDevOpts) *Eli
 
 // New calls ElixirClientDev on the default connection.
 // Use Connect(connection).ElixirClientDev to call it on an explicit connection.
-func New(ws *Workspace, opts ...ElixirClientDevOpts) *ElixirClientDev {
-	return Connect().ElixirClientDev(ws, opts...)
+func New(opts ...ElixirClientDevOpts) *ElixirClientDev {
+	return Connect().ElixirClientDev(opts...)
 }

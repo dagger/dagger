@@ -127,6 +127,6 @@ func (dev *EngineDev) EngineConstants() (*dagger.Changeset, error) {
 	if err != nil {
 		return nil, err
 	}
-	before := dev.Ws.Directory("/", dagger.WorkspaceDirectoryOpts{Include: []string{engineConstantsPath}})
+	before := dev.Source.Filter(dagger.DirectoryFilterOpts{Include: []string{engineConstantsPath}})
 	return before.WithNewFile(engineConstantsPath, contents).Changes(before), nil
 }

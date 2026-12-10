@@ -99,3 +99,51 @@ func TestModuleObjectIDs(t *testing.T) {
 	require.ErrorContains(t, err, `is not a Second of module "mine"`)
 	require.NotErrorIs(t, err, ErrNotOwnObject)
 }
+
+// IsModuleObjectOfAsLoaded tells a module's own object by how the modules were
+// loaded, reading no source. It never says an object is a module's own where
+// isModuleObjectOf, which reads the sources of modules that were loaded two
+// ways, does not.
+func TestModuleObjectOfAsLoaded(t *testing.T) {
+	f := newModuleOwnershipTest(t)
+	f.dag.InstallObject(dagql.NewClass(f.dag, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
+	dagql.Fields[*Directory]{
+		dagql.Func("digest", func(_ context.Context, dir *Directory, _ struct{}) (dagql.String, error) {
+			return dagql.String(dir.filesDigest), nil
+		}),
+	}.Install(f.dag)
+	ctx := f.session("reader")
+	mine := f.module(ctx, "mine", moduleOwnershipModuleOpts{variant: "mine", revision: "one", explicitConstructor: true})
+	other := f.module(ctx, "other", moduleOwnershipModuleOpts{variant: "other", explicitConstructor: true})
+	f.install(ctx, f.dag, mine)
+	f.install(ctx, f.dag, other)
+
+	var own, foreign dagql.ObjectResult[*ModuleObject]
+	require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &own, dagql.Selector{Field: "mine"}))
+	require.NoError(t, f.dag.Select(ctx, f.dag.Root(), &foreign, dagql.Selector{Field: "other"}))
+
+	require.True(t, IsModuleObjectOfAsLoaded(own.Self(), mine), "the module the object was made by")
+	require.False(t, IsModuleObjectOfAsLoaded(foreign.Self(), mine), "another module's object")
+	require.False(t, IsModuleObjectOfAsLoaded(nil, mine))
+	require.False(t, IsModuleObjectOfAsLoaded(own.Self(), dagql.ObjectResult[*Module]{}))
+
+	for name, opts := range map[string]moduleOwnershipModuleOpts{
+		// The same module loaded another way.
+		"again": {variant: "again", revision: "one", explicitConstructor: true},
+		// One source installed under another name.
+		"alias": {variant: "alias", installedAs: "msrv", revision: "one", explicitConstructor: true},
+		// The module at a changed revision of its source.
+		"changed": {variant: "changed", revision: "two", explicitConstructor: true},
+	} {
+		loaded := f.module(ctx, "mine", opts)
+		full, err := isModuleObjectOf(ctx, own.Self(), loaded)
+		require.NoError(t, err, name)
+		if IsModuleObjectOfAsLoaded(own.Self(), loaded) {
+			require.True(t, full, "%s: an object that is not the module's own by its source is not by its load", name)
+		}
+		if name != "again" {
+			require.False(t, full, name)
+			require.False(t, IsModuleObjectOfAsLoaded(own.Self(), loaded), name)
+		}
+	}
+}

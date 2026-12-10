@@ -200,7 +200,8 @@ type SchemaBuilderMemo struct {
 	// of nested clients. It never shares their query roots or installed fields.
 	canonicalArgTypes *lru.Cache[string, *canonicalArgType]
 	modTypes          *lru.Cache[modTypeMemoKey, *modTypeMemoEntry]
-	gitClients        *lru.Cache[declaredGitClientsKey, *declaredGitClientsEntry]
+	gitClients        *lru.Cache[declaredGitClientsKey, *declaredEntry[[]string]]
+	localClients      *lru.Cache[declaredLocalClientsKey, *declaredEntry[map[string][]string]]
 	// moduleServers holds the standalone server for each module whose
 	// artifacts a client discovers, evaluates or checks
 	// (dagqlServerForModule): in a session memo, shared by its clients; in
@@ -237,6 +238,9 @@ const (
 	// maxMemoizedGitClients bounds the git clients read per module tree: a
 	// short list each.
 	maxMemoizedGitClients = 1024
+	// maxMemoizedLocalClients bounds the local clients read per module tree: a
+	// config's module scopes each.
+	maxMemoizedLocalClients = 1024
 	// maxMemoizedWorkspaces bounds the modules loaded per value workspace:
 	// each keeps every Module result the workspace installs, and an agent's
 	// workspace is a new value at every edit. Every agent of a session asks
@@ -251,7 +255,8 @@ func NewSchemaBuilderMemo() *SchemaBuilderMemo {
 		builders:          newMemoTable[string, *SchemaBuilder](maxMemoizedSchemaBuilders),
 		canonicalArgTypes: newMemoTable[string, *canonicalArgType](maxMemoizedTypes),
 		modTypes:          newMemoTable[modTypeMemoKey, *modTypeMemoEntry](maxMemoizedTypes),
-		gitClients:        newMemoTable[declaredGitClientsKey, *declaredGitClientsEntry](maxMemoizedGitClients),
+		gitClients:        newMemoTable[declaredGitClientsKey, *declaredEntry[[]string]](maxMemoizedGitClients),
+		localClients:      newMemoTable[declaredLocalClientsKey, *declaredEntry[map[string][]string]](maxMemoizedLocalClients),
 		moduleServers:     newMemoTable[string, *moduleServerEntry](maxMemoizedModuleServers),
 		workspaceModules:  newMemoTable[string, *InstalledWorkspaceModules](maxMemoizedWorkspaces),
 	}

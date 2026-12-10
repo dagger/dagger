@@ -219,6 +219,7 @@ func (*Viztest) Changeset() *dagger.Changeset {
 // it is forced during `dagger generate`'s merge. It exercises exec-error
 // surfacing: the reported error must name the failed command and its stderr, not
 // a bare "exit code: N". See dagger/dagger#13606.
+// +cache="session"
 // +generate
 func (*Viztest) GenerateFail() *dagger.Changeset {
 	failed := dag.Container().

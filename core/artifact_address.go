@@ -118,15 +118,16 @@ func (a *Artifact) HasCompleteAddressSchema() bool {
 // way; a plan that needs no collection costs no collection call.
 //
 // A planner is safe for concurrent use: callers planning many artifacts of
-// one selection share it, and each expansion's rows join its index once.
+// one selection share it, and each template's rows are converted once,
+// whoever asks first, and joined to its index once.
 type ArtifactAddressPlanner struct {
-	source    dagql.ObjectResult[*Artifacts]
 	selection *Artifacts
 	typed     bool
 	names     map[string]string
 	index     *artifact.AddressIndex
-	// discoveries holds each template's rows once a caller has read them.
-	discoveries sync.Map
+	// list returns the artifacts of one template, as a listing of the whole
+	// selection would expand them.
+	list func(context.Context, artifactTemplate) ([]*Artifact, error)
 }
 
 // NewArtifactAddressPlanner plans the typed or untyped addresses of selection,
@@ -137,9 +138,15 @@ func NewArtifactAddressPlanner(source dagql.ObjectResult[*Artifacts], typed bool
 	if err != nil {
 		return nil, err
 	}
-	planner := &ArtifactAddressPlanner{source: source, selection: bound, typed: typed}
+	return newArtifactAddressPlanner(bound, typed, func(ctx context.Context, template artifactTemplate) ([]*Artifact, error) {
+		return listArtifactTemplate(ctx, source, template)
+	}), nil
+}
+
+func newArtifactAddressPlanner(bound *Artifacts, typed bool, list func(context.Context, artifactTemplate) ([]*Artifact, error)) *ArtifactAddressPlanner {
+	planner := &ArtifactAddressPlanner{selection: bound, typed: typed, list: list}
 	if !bound.CompleteSchema || bound.Selector.Paths != nil || len(bound.Selector.Dimensions) != 0 || len(bound.Selector.DimensionAlternatives) != 0 || len(bound.Selector.ExcludedURIs) != 0 || len(bound.Selector.CollectionPaths) != 0 || !typed && bound.Selector.Types != nil {
-		return planner, nil
+		return planner
 	}
 	planner.names = bound.displayNames()
 	// The collection dimensions of every entry at each path: entries can
@@ -173,21 +180,41 @@ func NewArtifactAddressPlanner(source dagql.ObjectResult[*Artifacts], typed bool
 		slices.Sort(template.excluded)
 		templates = append(templates, &artifact.AddressTemplate{
 			Type: row.Type, Coordinates: row.Coordinates, Dimensions: dimensions,
-			Discover: func(ctx context.Context) ([]artifact.AddressRow, error) {
-				key := template.key()
-				if rows, ok := planner.discoveries.Load(key); ok {
-					return rows.([]artifact.AddressRow), nil
-				}
-				rows, err := planner.discover(ctx, template)
-				if err == nil {
-					planner.discoveries.Store(key, rows)
-				}
-				return rows, err
-			},
+			Discover: planner.discoverer(template),
 		})
 	}
 	planner.index = artifact.NewLazyAddressIndex(rows, templates)
-	return planner, nil
+	return planner
+}
+
+// discoverer returns the Discover function of a template. Each caller lists
+// the template in its own context, a DagQL call that concurrent callers share
+// and later callers hit; the conversion of that listing to rows is pure
+// computation and is done once, by whichever caller gets there first. The rest
+// take its rows. An error is its caller's own and is not remembered: the next
+// caller lists again.
+func (p *ArtifactAddressPlanner) discoverer(template artifactTemplate) func(context.Context) ([]artifact.AddressRow, error) {
+	var mu sync.Mutex
+	var rows []artifact.AddressRow
+	var converted bool
+	return func(ctx context.Context) ([]artifact.AddressRow, error) {
+		mu.Lock()
+		have, found := rows, converted
+		mu.Unlock()
+		if found {
+			return have, nil
+		}
+		items, err := p.list(ctx, template)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !converted {
+			rows, converted = p.convert(items, template), true
+		}
+		return rows, nil
+	}
 }
 
 // unexpandedCollections are the collection dimensions whose keys an
@@ -211,15 +238,11 @@ type artifactTemplate struct {
 	excluded   []string
 }
 
-func (t artifactTemplate) key() string {
-	return strings.Join(t.path, "/") + "?" + strings.Join(t.dimensions, "&")
-}
-
-// discover lists the template's artifacts, as a listing of the whole
-// selection would expand them. The listing is a DagQL call of the caller's
-// own, so the cache decides when concurrent and later callers share it, as it
-// did for the whole selection's listing.
-func (p *ArtifactAddressPlanner) discover(ctx context.Context, template artifactTemplate) ([]artifact.AddressRow, error) {
+// listArtifactTemplate lists the template's artifacts, as a listing of the
+// whole selection would expand them. The listing is a DagQL call of the
+// caller's own, so the cache decides when concurrent and later callers share
+// it, as it did for the whole selection's listing.
+func listArtifactTemplate(ctx context.Context, source dagql.ObjectResult[*Artifacts], template artifactTemplate) ([]*Artifact, error) {
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return nil, err
@@ -245,7 +268,7 @@ func (p *ArtifactAddressPlanner) discover(ctx context.Context, template artifact
 	}
 	selectors = append(selectors, dagql.Selector{Field: "items", View: srv.View})
 	var list dagql.AnyResult
-	if err := srv.Select(ctx, p.source, &list, selectors...); err != nil {
+	if err := srv.Select(ctx, source, &list, selectors...); err != nil {
 		return nil, err
 	}
 	// Read the items from the list's payload, without attaching each one.
@@ -253,7 +276,7 @@ func (p *ArtifactAddressPlanner) discover(ctx context.Context, template artifact
 	if !ok {
 		return nil, fmt.Errorf("artifact items: unexpected %T", list.Unwrap())
 	}
-	var rows []artifact.AddressRow
+	artifacts := make([]*Artifact, 0, items.Len())
 	for nth := 1; nth <= items.Len(); nth++ {
 		value, err := items.Nth(nth)
 		if err != nil {
@@ -263,13 +286,22 @@ func (p *ArtifactAddressPlanner) discover(ctx context.Context, template artifact
 		if !ok {
 			return nil, fmt.Errorf("artifact items: unexpected %T", value)
 		}
+		artifacts = append(artifacts, item)
+	}
+	return artifacts, nil
+}
+
+// convert makes the address rows of the template's artifacts.
+func (p *ArtifactAddressPlanner) convert(items []*Artifact, template artifactTemplate) []artifact.AddressRow {
+	var rows []artifact.AddressRow
+	for _, item := range items {
 		// Keep only this template's rows: entries sharing its path differ in
 		// their collection dimensions.
 		if slices.Equal(item.Path, template.path) && slices.Equal(item.collectionDimensions(), template.dimensions) {
 			rows = append(rows, item.addressRow(p.typed))
 		}
 	}
-	return rows, nil
+	return rows
 }
 
 // collectionDimensions are the sorted collection dimensions of the

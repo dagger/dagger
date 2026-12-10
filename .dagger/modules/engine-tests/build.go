@@ -4,9 +4,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"slices"
-	"strconv"
-	"strings"
 
 	"dagger.io/dagger/core"
 	"golang.org/x/mod/modfile"
@@ -23,9 +20,6 @@ type testBuild struct {
 	source *dagger.Directory
 	// The Go version to build with: the engine's build's
 	goVersion string
-	// The build flags that stamp VCS info into a test binary
-	// (vcsBuildFlags), or none
-	vcsFlags []string
 }
 
 // tests are the test function names of each package of the source's root Go
@@ -58,16 +52,14 @@ func (build testBuild) tests(ctx context.Context) (map[string][]string, error) {
 }
 
 // binary is the test binary of the package in dir, a directory of the
-// source's root Go module, built as go test -c builds it, with the build's
-// VCS info stamped in, by dagger/go's per-package build. It is planned with
-// the other packages of run, the package directories whose test binaries one
-// test run builds, which include dir: they share one plan of what they
-// compile, and no package outside run is compiled for it.
+// source's root Go module, built as go test -c builds it, by dagger/go's
+// per-package build. It carries no VCS info, as the test engine and its CLI
+// carry none: the tests are the same binaries from one commit to the next. It
+// is planned with the other packages of run, the package directories whose
+// test binaries one test run builds, which include dir: they share one plan of
+// what they compile, and no package outside run is compiled for it.
 func (build testBuild) binary(dir string, run []string, race bool) *dagger.File {
-	opts := golang.GoOpts{
-		Version:    build.goVersion,
-		BuildFlags: slices.Clone(build.vcsFlags),
-	}
+	opts := golang.GoOpts{Version: build.goVersion}
 	if race {
 		opts = build.withRace(opts)
 	}
@@ -87,31 +79,6 @@ func (build testBuild) withRace(opts golang.GoOpts) golang.GoOpts {
 		WithEnvVariable("CGO_ENABLED", "1")
 	opts.BuildFlags = append(opts.BuildFlags, "-race")
 	return opts
-}
-
-// vcsBuildFlags are the build flags that stamp the workspace's git commit,
-// and whether its tree has uncommitted changes, into a test binary of the
-// engine's source: the definitions that engine-dev stamps into the engine
-// (its vcsValues) and cli-dev into the CLI, so that the tests, the test
-// engine and its CLI report one version. Change the three together. Without
-// a commit there are none. An error is not fatal: the test binaries then
-// carry what was read, possibly nothing.
-func vcsBuildFlags(ctx context.Context, ws *dagger.Workspace) []string {
-	git := ws.Git()
-	commit, err := git.Head().CommitSHA(ctx)
-	if err != nil || commit == "" {
-		return nil
-	}
-	dirty := false
-	if clean, err := git.Uncommitted().IsEmpty(ctx); err == nil {
-		dirty = !clean
-	}
-	const buildinfo = "github.com/dagger/dagger/internal/version/buildinfo."
-	return []string{"-ldflags=" + strings.Join([]string{
-		"-X '" + buildinfo + "InjectedVCS=git'",
-		"-X '" + buildinfo + "InjectedVCSRevision=" + commit + "'",
-		"-X '" + buildinfo + "InjectedVCSModified=" + strconv.FormatBool(dirty) + "'",
-	}, " ")}
 }
 
 // otelgotest is the runner the test binaries run under, built from otel-go's

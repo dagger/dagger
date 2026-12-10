@@ -55,6 +55,9 @@ var (
 	ErrNoCurrentModule       = fmt.Errorf("no current module")
 	ErrNoCurrentFunctionCall = fmt.Errorf("no current function call")
 	ErrNoCurrentWorkspace    = fmt.Errorf("no current workspace")
+	// ErrClientRecordNotFound is returned for a client the session has no
+	// record of.
+	ErrClientRecordNotFound = fmt.Errorf("not found")
 	// ErrSharedRootClientState is returned for client state read from a
 	// root that no client owns, such as the receiver of a schema server a
 	// session shares among its clients. A client's state is read from its

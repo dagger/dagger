@@ -163,29 +163,53 @@ func isModuleObjectOf(ctx context.Context, obj *ModuleObject, mod dagql.ObjectRe
 	return sameInstalledModule(ctx, obj.Module.Self(), mod.Self())
 }
 
+// IsModuleObjectOfAsLoaded reports whether obj is an object of mod's own as far
+// as the way the two modules were loaded says: they are one module result, or
+// they have one name and one module source result. It reads no source, so it
+// can say false for an object that isModuleObjectOf says is mod's own, which
+// takes a module that was loaded two ways to be one by what its source holds. It
+// never says true for one that isModuleObjectOf does not.
+func IsModuleObjectOfAsLoaded(obj *ModuleObject, mod dagql.ObjectResult[*Module]) bool {
+	if obj == nil || obj.TypeDef == nil || obj.Module.Self() == nil || mod.Self() == nil {
+		return false
+	}
+	if sameAttachedResult(obj.Module, mod) {
+		return true
+	}
+	same, _ := sameInstalledModuleAsLoaded(obj.Module.Self(), mod.Self())
+	return same
+}
+
 // sameInstalledModule reports whether left and right are one module: the same
 // name and the same source. A module loaded two ways, such as installed in a
 // workspace and loaded from its directory there, is two module results that
 // differ only in how they were loaded. One source installed under two names is
 // two modules, each with its own settings.
 func sameInstalledModule(ctx context.Context, left, right *Module) (bool, error) {
-	if left.NameField != right.NameField || left.OriginalName != right.OriginalName ||
-		!left.Source.Valid || !right.Source.Valid {
-		return false, nil
+	if same, named := sameInstalledModuleAsLoaded(left, right); same || !named {
+		return same, nil
 	}
-	leftSource, rightSource := left.Source.Value, right.Source.Value
-	if sameAttachedResult(leftSource, rightSource) {
-		return true, nil
-	}
-	leftDigest, err := leftSource.Self().SourceImplementationDigest(ctx)
+	leftDigest, err := left.Source.Value.Self().SourceImplementationDigest(ctx)
 	if err != nil {
 		return false, err
 	}
-	rightDigest, err := rightSource.Self().SourceImplementationDigest(ctx)
+	rightDigest, err := right.Source.Value.Self().SourceImplementationDigest(ctx)
 	if err != nil {
 		return false, err
 	}
 	return leftDigest == rightDigest, nil
+}
+
+// sameInstalledModuleAsLoaded compares two modules by how they were loaded. It
+// reports whether they are one module because their sources are one result, and
+// whether they have one name and a source each, so that the sources, if they are
+// not one result, are left to compare by what they hold.
+func sameInstalledModuleAsLoaded(left, right *Module) (same, named bool) {
+	if left.NameField != right.NameField || left.OriginalName != right.OriginalName ||
+		!left.Source.Valid || !right.Source.Valid {
+		return false, false
+	}
+	return sameAttachedResult(left.Source.Value, right.Source.Value), true
 }
 
 // ErrNotOwnObject says an ID names an object that is not the module's own.

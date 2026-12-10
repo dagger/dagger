@@ -36,7 +36,7 @@ func (g *Generator) Changeset(ctx context.Context) (dagql.ObjectResult[*Changese
 	}
 	var out dagql.ObjectResult[*Changeset]
 	ctx = dagql.WithResultScope(ctx, g.ResultScope())
-	ctx, err := withWorkspaceForEvaluation(ctx, g.Workspace)
+	ctx, err := withPlanningWorkspace(ctx, g.Workspace)
 	if err != nil {
 		return out, err
 	}

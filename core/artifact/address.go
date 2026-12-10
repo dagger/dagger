@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"maps"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
-	"golang.org/x/sync/errgroup"
 )
 
 type AddressRow struct {
@@ -171,7 +171,23 @@ func (index *AddressIndex) absorb(templates []*addressTemplate, rows [][]Address
 
 // PlanSelectors is Selectors for an index with templates: it discovers the
 // templates whose rows could change target's plan, and only those.
+//
+// A candidate selector is accepted only when no template could hold a row it
+// also selects, so every such template is needed to accept it. One discovered
+// row is enough to reject it, though, so a candidate's templates come in
+// batches of one, two, four and so on, each batch in parallel, and the search
+// runs again between batches: a candidate that a sibling's row rejects expands
+// that sibling, not every template of its shape. The plans are the same.
+//
+// A template that fails to discover leaves the rest of its batch to finish,
+// and the plan fails only once it depends on templates that failed: which
+// templates share a batch depends on what other callers have discovered, and
+// must not decide a plan.
 func (index *AddressIndex) PlanSelectors(ctx context.Context, target AddressRow) ([]dagaddress.Pair, bool, error) {
+	batch := 1
+	var later []*addressTemplate
+	// failed holds the templates this plan could not discover.
+	failed := map[*addressTemplate]error{}
 	for {
 		index.mu.Lock()
 		selectors, ok, need := index.selectors(target)
@@ -179,20 +195,48 @@ func (index *AddressIndex) PlanSelectors(ctx context.Context, target AddressRow)
 		if len(need) == 0 {
 			return selectors, ok, nil
 		}
+		// Another template of the same candidate may still reject it.
+		var failure error
+		need = slices.DeleteFunc(need, func(t *addressTemplate) bool {
+			failure = cmp.Or(failure, failed[t])
+			return failed[t] != nil
+		})
+		if len(need) == 0 {
+			return nil, false, failure
+		}
+		// Templates left over from the last round belong to the same
+		// candidate; anything else starts again with one.
+		if !slices.ContainsFunc(need, func(t *addressTemplate) bool { return !slices.Contains(later, t) }) {
+			batch *= 2
+		} else {
+			batch = 1
+		}
+		n := min(batch, len(need))
+		need, later = need[:n], need[n:]
 		rows := make([][]AddressRow, len(need))
-		group, gctx := errgroup.WithContext(ctx)
+		errs := make([]error, len(need))
+		var group sync.WaitGroup
 		for i, template := range need {
-			group.Go(func() error {
-				discovered, err := template.Discover(gctx)
-				rows[i] = discovered
-				return err
+			group.Go(func() {
+				rows[i], errs[i] = template.Discover(ctx)
 			})
 		}
-		if err := group.Wait(); err != nil {
+		group.Wait()
+		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
+		var discovered []*addressTemplate
+		var discoveredRows [][]AddressRow
+		for i, template := range need {
+			if errs[i] != nil {
+				failed[template] = errs[i]
+				continue
+			}
+			discovered = append(discovered, template)
+			discoveredRows = append(discoveredRows, rows[i])
+		}
 		index.mu.Lock()
-		index.absorb(need, rows)
+		index.absorb(discovered, discoveredRows)
 		index.mu.Unlock()
 	}
 }

@@ -2030,7 +2030,7 @@ func (srv *Server) clientRecordFromIDs(sessID, clientID string) (*clientRecord, 
 	record, ok := sess.clientRecords[clientID]
 	sess.clientMu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("client record %q not found", clientID)
+		return nil, fmt.Errorf("client record %q %w", clientID, core.ErrClientRecordNotFound)
 	}
 	if sess.state.Load() == sessionStateRemoved {
 		return nil, flightcontrol.RetryableError{Err: fmt.Errorf("session %q %w", sessID, errSessionNotFound)}

@@ -196,7 +196,31 @@ func mergeSDKScopes(first, second SDKScope) (SDKScope, []string) {
 
 // ParseConfigAt resolves and reconciles SDK scope paths once the workspace
 // config directory is known. This only changes the in-memory configuration.
+//
+// Each call returns a copy of its own, but the same bytes in the same directory
+// are parsed only once: a plan reads the config hundreds of times.
 func ParseConfigAt(ctx context.Context, data []byte, configDir string) (*Config, error) {
+	parsed, err := parsedConfigs.get(data, configDir, func() (*parsedConfig, error) {
+		return parseConfigAt(data, configDir)
+	})
+	if parsed != nil {
+		for _, warning := range parsed.warnings {
+			slog.GlobalLogger(ctx, "dagger/workspace").Warn(warning)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, message := range parsed.messages {
+		slog.GlobalLogger(ctx, "dagger/workspace").Warn(message)
+	}
+	return copyConfig(parsed.cfg), nil
+}
+
+// parseConfigAt parses and reconciles a config, returning what to report along
+// with it. When reconciling fails, the warnings found before it come back with
+// the error.
+func parseConfigAt(data []byte, configDir string) (*parsedConfig, error) {
 	cfg, err := ParseConfig(data)
 	if err != nil {
 		return nil, err
@@ -205,13 +229,13 @@ func ParseConfigAt(ctx context.Context, data []byte, configDir string) (*Config,
 	if err != nil {
 		return nil, err
 	}
-	for _, warning := range warnings {
-		slog.GlobalLogger(ctx, "dagger/workspace").Warn(warning)
+	parsed := &parsedConfig{cfg: cfg, warnings: warnings}
+	messages, err := ReconcileSDKScopes(cfg, configDir)
+	if err != nil {
+		return parsed, err
 	}
-	if err := reconcileSDKScopes(ctx, cfg, configDir); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	parsed.messages = messages
+	return parsed, nil
 }
 
 // UpdateConfigBytesAt checks scope uniqueness at the configuration write

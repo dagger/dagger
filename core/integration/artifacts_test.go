@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -1145,6 +1147,26 @@ settings.input = "dag://provider:marker"
 } } }`)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{"withNewFile":{"artifacts":{"items":[]}}}}`, out)
+	// A module removed in the session that has listed the workspace's
+	// artifacts is not in what is listed and resolved after.
+	out, err = base.With(daggerQuery(`{ currentWorkspace {
+  before: artifacts { filterUri(uri: "dag://consumer/base") { items { uri } } }
+  withoutModule(name: "consumer") {
+    removed: artifacts { filterUri(uri: "dag://consumer/base") { items { uri } } }
+  }
+} }`)).Stdout(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"currentWorkspace":{
+  "before":{"filterUri":{"items":[{"uri":"dag://?module=consumer&name=base"}]}},
+  "withoutModule":{"removed":{"filterUri":{"items":[]}}}
+}}`, out)
+	_, err = base.With(daggerQuery(`{ currentWorkspace {
+  before: resolve(value: "dag://provider/base") { container { file(path: "/marker") { contents } } }
+  withoutModule(name: "provider") {
+    after: resolve(value: "dag://provider/base") { container { id } }
+  }
+} }`)).Stdout(ctx)
+	requireErrOut(t, err, "no artifact matches")
 	_, err = base.With(daggerQuery(`{ address(value: "provider/marker") { file { contents } } }`)).Stdout(ctx)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "artifact")
@@ -1556,28 +1578,129 @@ func composeArtifactAgents(ctx context.Context, c *dagger.Client, ws *core.Works
 	return core.Ref[*core.LLM](core.NewQuery(c), id), nil
 }
 
-func (ArtifactsSuite) TestProjectedArtifactsKeepBoundWorkspace(ctx context.Context, t *testctx.T) {
+// What a check reads is part of its identity: two overlays of one checkout
+// that differ in a file the check reads through its +defaultPath argument have
+// two checks, each with its own result.
+func (ArtifactsSuite) TestChecksOfOverlaysReadTheirOwnFiles(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	for path, contents := range map[string]string{
+		"dagger.toml":             "[modules.tool]\nsource = \"./tool\"\n",
+		"tool/dagger-module.toml": "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n",
+		"tool/main.dang": `type Tool {
+  verify(src: Directory! @defaultPath(path: "/src")): Void @check {
+    if (src.file("a.txt").contents != "ok") { raise "a.txt does not say ok" }
+    null
+  }
+}`,
+		"src/a.txt": "ok",
+	} {
+		file := filepath.Join(dir, path)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte(contents), 0o600))
+	}
+	// A directory outside a git checkout is a workspace with no modules.
+	initGitRepo(ctx, t, dir)
+	c := connect(ctx, t, dagger.WithWorkdir(dir))
+	checkout := core.NewQuery(c).CurrentWorkspace()
+	check := func(contents string) (core.ID, bool) {
+		overlay := checkout.WithNewFile("src/a.txt", contents)
+		check := artifactValue[*core.Check](ctx, t, c, overlay.Artifacts().FilterURI("dag://tool/verify").One())
+		id, err := check.ID(ctx)
+		require.NoError(t, err)
+		pass, err := check.Pass(ctx)
+		require.NoError(t, err)
+		return id, pass
+	}
+	passingID, passing := check("ok")
+	failingID, failing := check("not ok")
+	require.NotEqual(t, passingID, failingID)
+	require.True(t, passing)
+	require.False(t, failing)
+}
+
+// Two sessions, each with a checkout of its own bound to the same tool, plan
+// one and the same check and generator. The session that runs one must not need
+// the session that planned it.
+func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *testctx.T) {
+	type planned struct {
+		check     *core.Check
+		generator *core.Generator
+		ids       []core.ID
+	}
+	plan := func() planned {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("a checkout"), 0o600))
+		c := connect(ctx, t, dagger.WithWorkdir(dir))
+		dag := core.NewQuery(c)
+		source := dag.Directory().
+			WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
+			WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("tool/main.dang", `type Tool {
+  tools: LLM! { llm.withTools(currentNode) }
+  verify: Void @check { null }
+  generate: Changeset! @generate { directory.withNewFile("out.txt", "out").changes(directory) }
+}`)
+		tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
+		bound := tools.WithWorkspace(dag.CurrentWorkspace()).Artifacts()
+		p := planned{
+			check:     artifactValue[*core.Check](ctx, t, c, bound.FilterURI("dag://tool/verify").One()),
+			generator: artifactValue[*core.Generator](ctx, t, c, bound.FilterURI("dag://tool/generate").One()),
+		}
+		checkID, err := p.check.ID(ctx)
+		require.NoError(t, err)
+		generatorID, err := p.generator.ID(ctx)
+		require.NoError(t, err)
+		p.ids = []core.ID{checkID, generatorID}
+		return p
+	}
+	first := plan()
+	second := plan()
+	require.Equal(t, first.ids, second.ids, "the two sessions share the check and the generator")
+
+	requireCheckPasses(ctx, t, second.check)
+	empty, err := second.generator.Changeset().IsEmpty(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+}
+
+// A check's run sees what its planning saw: an optional Git argument that the
+// bound workspace has no checkout for stays absent when the check runs, though
+// the module's own source has one.
+func (ArtifactsSuite) TestCheckKeepsAnAbsentGitArgument(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	dag := core.NewQuery(c)
-	source := dag.Directory().
+	source := dag.Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithWorkdir("/src").
 		WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
 		WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("tool/main.dang", `type Tool {
   tools: LLM! { llm.withTools(currentNode) }
-  verify: Void @check { null }
-  generate: Changeset! @generate { directory.changes(directory) }
-}`)
+  verify(repo: GitRepository @defaultPath(path: ".")): Void @check {
+    if (repo != null) { raise "the git argument was filled in" }
+    null
+  }
+}`).
+		WithExec([]string{"sh", "-c", "git init -q && git add . && git -c user.name=test -c user.email=test@example.com commit -q -m source"}).
+		Directory("/src")
 	tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
-	bound := func(marker string) *core.Artifacts {
-		return tools.WithWorkspace(dag.Directory().WithNewFile("marker", marker).AsWorkspace()).Artifacts()
-	}
-	first, second := bound("a"), bound("b")
-	for _, uri := range []string{"dag://tool/verify", "dag://tool/generate"} {
-		a, err := first.FilterURI(uri).One().Value().ID(ctx)
+	bound := dag.Directory().WithNewFile("README.md", "no checkout").AsWorkspace()
+	planned := artifactValue[*core.Check](ctx, t, c, tools.WithWorkspace(bound).Artifacts().FilterURI("dag://tool/verify").One())
+	id, err := planned.ID(ctx)
+	require.NoError(t, err)
+	requireCheckPasses(ctx, t, core.Ref[*core.Check](dag, id))
+}
+
+func requireCheckPasses(ctx context.Context, t *testctx.T, check *core.Check) {
+	t.Helper()
+	pass, err := check.Pass(ctx)
+	require.NoError(t, err)
+	if !pass {
+		checkErr, err := check.Error(ctx)
 		require.NoError(t, err)
-		b, err := second.FilterURI(uri).One().Value().ID(ctx)
+		message, err := checkErr.Message(ctx)
 		require.NoError(t, err)
-		require.NotEqual(t, a, b, uri)
+		require.Fail(t, "the check failed", message)
 	}
 }
 

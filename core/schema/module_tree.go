@@ -9,6 +9,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/engineutil"
 )
 
 // moduleTreePath resolves a local address against a module's own tree: an
@@ -31,8 +32,9 @@ func moduleTreePath(moduleDir, address string) (string, error) {
 }
 
 // callerTreeModuleSource loads the module at a local address inside the tree
-// the calling module was loaded from: its git repository at the pinned commit,
-// the directory it was built from, or its context directory on the host.
+// the calling module was loaded from: the workspace it was loaded through, or
+// else its git repository at the pinned commit, the directory it was built
+// from, or its context directory on the host.
 func callerTreeModuleSource(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -47,19 +49,24 @@ func callerTreeModuleSource(
 	if err != nil {
 		return inst, err
 	}
+	if src.Kind == core.ModuleSourceKindLocal {
+		if err := checkHostTreePath(ctx, src, target); err != nil {
+			return inst, err
+		}
+	}
+	if src.Workspace.Self() != nil {
+		// Resolved through the workspace, as a local dependency is: the
+		// module's source then holds its own files, and an edit elsewhere in
+		// the tree leaves it the same module.
+		err := dag.Select(ctx, src.Workspace, &inst, dagql.Selector{
+			Field: "moduleSource",
+			Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String(path.Join("/", target))}},
+		})
+		return inst, err
+	}
 	switch src.Kind {
 	case core.ModuleSourceKindGit:
-		var git treeGit
-		if src.Workspace.Self() != nil {
-			// The tree of a git workspace carries no .git: the module loaded
-			// from it resolves contextual git to the calling module's own.
-			repo, err := src.LoadContextGit(ctx, dag)
-			if err != nil {
-				return inst, err
-			}
-			git.repo = repo
-		}
-		return directoryTreeModuleSource(ctx, dag, src.Git.UnfilteredContextDir, target, &src.Git.CloneRef, git)
+		return directoryTreeModuleSource(ctx, dag, src.Git.UnfilteredContextDir, target, &src.Git.CloneRef, treeGit{})
 	case core.ModuleSourceKindDir:
 		return directoryTreeModuleSource(ctx, dag, src.DirSrc.OriginalContextDir, target, src.DirSrc.OriginRoot, treeGit{hostPath: src.DirSrc.OriginHostPath, repo: src.DirSrc.OriginGit})
 	case core.ModuleSourceKindLocal:
@@ -105,41 +112,61 @@ func directoryTreeModuleSource(
 	return inst, err
 }
 
+// hostTree is the context directory of a local module source on its host, and
+// the context that reaches that host.
+func hostTree(ctx context.Context, src *core.ModuleSource) (context.Context, *engineutil.Client, string, error) {
+	root, err := src.LocalContextDirectoryPath()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	// The module's files are on the host of the client that loaded it, not of
+	// the process calling serveModule.
+	hostMetadata, err := core.LocalSourceHostClientMetadata(ctx, query, src)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	hostCtx := engine.ContextWithClientMetadata(ctx, hostMetadata)
+	bk, err := query.Engine(hostCtx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return hostCtx, bk, root, nil
+}
+
+// checkHostTreePath refuses a target that a symlink takes out of the tree of a
+// local module source.
+func checkHostTreePath(ctx context.Context, src *core.ModuleSource, target string) error {
+	hostCtx, bk, root, err := hostTree(ctx, src)
+	if err != nil {
+		return err
+	}
+	realRoot, err := bk.RealCallerHostPath(hostCtx, root)
+	if err != nil {
+		return err
+	}
+	realTarget, err := bk.RealCallerHostPath(hostCtx, filepath.Join(root, target))
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(realRoot, realTarget); err != nil || (!filepath.IsLocal(rel) && rel != ".") {
+		return fmt.Errorf("%q leaves the module's own tree through a symlink", target)
+	}
+	return nil
+}
+
 func hostTreeModuleSource(
 	ctx context.Context,
 	dag *dagql.Server,
 	src *core.ModuleSource,
 	target string,
 ) (inst dagql.ObjectResult[*core.ModuleSource], _ error) {
-	root, err := src.LocalContextDirectoryPath()
+	hostCtx, _, root, err := hostTree(ctx, src)
 	if err != nil {
 		return inst, err
-	}
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return inst, err
-	}
-	// The module's files are on the host of the client that loaded it, not of
-	// the process calling serveModule.
-	hostMetadata, err := core.LocalSourceHostClientMetadata(ctx, query, src)
-	if err != nil {
-		return inst, err
-	}
-	hostCtx := engine.ContextWithClientMetadata(ctx, hostMetadata)
-	bk, err := query.Engine(hostCtx)
-	if err != nil {
-		return inst, err
-	}
-	realRoot, err := bk.RealCallerHostPath(hostCtx, root)
-	if err != nil {
-		return inst, err
-	}
-	realTarget, err := bk.RealCallerHostPath(hostCtx, filepath.Join(root, target))
-	if err != nil {
-		return inst, err
-	}
-	if rel, err := filepath.Rel(realRoot, realTarget); err != nil || (!filepath.IsLocal(rel) && rel != ".") {
-		return inst, fmt.Errorf("%q leaves the module's own tree through a symlink", target)
 	}
 	// Loaded as a directory, like a git tree: a local module source reads its
 	// files through the calling process, whose container does not hold them.
