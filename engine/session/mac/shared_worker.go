@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	dagtel "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -59,6 +61,9 @@ test "$(/usr/bin/shasum -a 256 "$worker/dagger" | /usr/bin/awk '{print $1}')" = 
 }
 
 func (g *guest) startSharedWorkerServices(ctx context.Context, state string) error {
+	if err := g.provisionSharedWorkerAccounts(ctx); err != nil {
+		return err
+	}
 	casMiB := g.config.CASSizeMiB
 	if casMiB == 0 {
 		casMiB = 4096
@@ -73,19 +78,41 @@ func (g *guest) startSharedWorkerServices(ctx context.Context, state string) err
 	return nil
 }
 
-func (g *guest) startPersistentWorker(ctx context.Context) error {
+func (g *guest) provisionSharedWorkerAccounts(ctx context.Context) (rerr error) {
+	ctx, span := startSpan(ctx, "Create shared Mac slot accounts", dagtel.Internal())
+	defer endSpan(span, &rerr)
+	span.SetAttributes(attribute.Int("dagger.mac.worker.slots", sharedWorkerSlots))
+	_, err := g.runSharedContainerSetup(ctx, []string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",
+		createSharedWorkerAccounts, "mac-worker-accounts", strconv.Itoa(sharedWorkerSlots), sharedGuestWorkerRoot})
+	if err != nil {
+		return fmt.Errorf("create shared Mac slot accounts: %w", err)
+	}
+	return nil
+}
+
+func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
+	ctx, span := startSpan(ctx, "Acquire shared Mac runner slot", dagtel.Internal())
+	defer endSpan(span, &rerr)
 	// An interrupted open can create a lease even if its response is lost.
 	// Cleanup must contact the gate from this point onward.
 	g.sharedContainer.workerOpened = true
 	for {
 		g.sharedContainer.workerBusy = false
-		slot, err := g.sharedWorkerControl(ctx, "open")
+		response, err := g.sharedWorkerControl(ctx, "open")
 		if err == nil {
-			idx, err := strconv.Atoi(slot)
-			if err != nil || idx < 0 || idx >= sharedWorkerSlots || strconv.Itoa(idx) != slot {
-				return errors.New("invalid shared Mac runner slot")
+			slot, err := parseSharedWorkerSlot(response)
+			if err != nil {
+				return err
 			}
 			g.sharedContainer.workerSlot = slot
+			g.sharedContainer.name = sharedWorkerAccount(slot)
+			span.SetAttributes(attribute.String("dagger.mac.worker.slot", slot),
+				attribute.String("dagger.mac.worker.account", g.sharedContainer.name))
+			_, address, ok := strings.Cut(g.providerEndpoint(), "@")
+			if !ok || address == "" {
+				return errors.New("invalid shared Mac VM SSH endpoint")
+			}
+			g.endpoint = "ssh://" + g.sharedContainer.name + "@" + address
 			api := path.Join(sharedGuestWorkerRoot, "admin", "api")
 			return g.openTunnelAt(ctx, g.providerEndpoint(), api)
 		}
@@ -104,25 +131,37 @@ func (g *guest) startPersistentWorker(ctx context.Context) error {
 	}
 }
 
+func parseSharedWorkerSlot(response string) (string, error) {
+	// SSH can print a multiplexing diagnostic alongside a valid response.
+	slot := ""
+	for line := range strings.SplitSeq(response, "\n") {
+		value, found := strings.CutPrefix(line, sharedWorkerSlotResult)
+		if !found {
+			continue
+		}
+		idx, err := strconv.Atoi(value)
+		if slot != "" || err != nil || idx < 0 || idx >= sharedWorkerSlots || strconv.Itoa(idx) != value {
+			return "", errors.New("invalid shared Mac runner slot")
+		}
+		slot = value
+	}
+	if slot == "" {
+		return "", errors.New("missing shared Mac runner slot")
+	}
+	return slot, nil
+}
+
 func (g *guest) sharedWorkerControl(ctx context.Context, action string) (string, error) {
-	request, err := json.Marshal(sharedWorkerControl{Action: action, ID: g.id})
+	request := sharedWorkerControl{Action: action, ID: g.id, Retire: action == "drain" && g.sharedContainer.retire}
+	if action == "open" {
+		request.Workspace = g.sharedContainer.root
+		request.PublicKey = g.sharedContainer.publicKey
+	}
+	data, err := json.Marshal(request)
 	if err != nil {
 		return "", err
 	}
 	command := []string{path.Join(sharedContainerWorkerDir, "dagger"), "internal-mac-worker-control",
-		sharedGuestWorkerRoot, string(request)}
-	key := "/private/var/db/dagger-mac-ssh/" + g.sharedContainer.name
-	switch action {
-	case "open":
-		// An open that arrives after revocation must leave the slot untouched.
-		command = append([]string{"/usr/bin/lockf", "-k", sharedContainerUsersLock, "/bin/sh", "-c",
-			`test -f "$1" || exit 75; shift; exec "$@"`, "mac-worker", key}, command...)
-	case "drain":
-		// Revoke access under the account lock, then let the gate drain while
-		// unrelated leases create and remove their own accounts.
-		command = append([]string{"/bin/sh", "-c",
-			`/usr/bin/lockf -k "$1" /bin/rm -f -- "$2" || exit; shift 2; exec "$@"`,
-			"mac-worker", sharedContainerUsersLock, key}, command...)
-	}
+		sharedGuestWorkerRoot, string(data)}
 	return g.runSharedContainerSetup(ctx, command)
 }

@@ -29,7 +29,7 @@ func (g *guest) startServiceDNS(ctx context.Context, rootAuthorized bool) (stop 
 		args = []string{"/usr/bin/sudo", "-S", "-k", "-p", "", "--"}
 	}
 	args = append(args, "/usr/bin/perl", "-e", serviceDNSScript, "--")
-	opts, err := g.sshOptions()
+	opts, err := g.sshOptionsAt(g.providerEndpoint())
 	if err != nil {
 		return nil, err
 	}

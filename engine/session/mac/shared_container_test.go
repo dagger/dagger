@@ -153,3 +153,13 @@ func TestSharedContainerRelaysUseDifferentGuestPorts(t *testing.T) {
 		first.endpoints[0].FrontendPorts[0]: {}, second.endpoints[0].FrontendPorts[0]: {},
 	}, 4)
 }
+
+func TestParseSharedWorkerSlotWithSSHDiagnostic(t *testing.T) {
+	response := "ControlSocket mux already exists, disabling multiplexing\n" + sharedWorkerSlotResult + "2"
+	slot, err := parseSharedWorkerSlot(response)
+	require.NoError(t, err)
+	require.Equal(t, "2", slot)
+
+	_, err = parseSharedWorkerSlot(sharedWorkerSlotResult + "0\n" + sharedWorkerSlotResult + "2")
+	require.Error(t, err)
+}

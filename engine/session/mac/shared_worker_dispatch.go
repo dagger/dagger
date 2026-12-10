@@ -30,7 +30,7 @@ func (l *sharedWorkerLease) bind(b []byte) ([]byte, string, error) {
 		return nil, "", status.Error(codes.PermissionDenied, "shared Mac runner requires the lease sandbox")
 	}
 	workspace, ok := strings.CutPrefix(args[2], "WORKSPACE=")
-	if !ok || !ValidContainerRoot(workspace) || args[4] != "PARENT="+filepath.Dir(workspace) {
+	if !ok || !ValidContainerRoot(workspace) || workspace != l.workspace || args[4] != "PARENT="+filepath.Dir(workspace) {
 		return nil, "", status.Error(codes.PermissionDenied, "invalid shared Mac workspace sandbox")
 	}
 	entries, err := sharedBytesField(b, 2)
