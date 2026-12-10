@@ -60,9 +60,10 @@ func (s *workspaceSchema) workspacePrimaryModules(
 // through artifact agent functions. This resolves the affected entries from
 // workspaceOverlayRootfs, which is host + the overlay's changeset, so the
 // self-repair loop (edit module -> reload -> new behavior) closes fully
-// in-session. The resulting module identity is keyed on the overlay directory's
-// ID, so a further edit yields a further reload and an unchanged overlay is a
-// cache hit.
+// in-session. A live workspace's module is keyed on the overlay it was read
+// through, so a further edit yields a further reload and an unchanged overlay
+// is a cache hit. A value workspace's module is keyed on what its load read
+// (core.ModuleSource.CallAnchored): an edit outside it is a cache hit too.
 //
 // Only entries the overlay actually touches are re-resolved; everything else
 // keeps using the served module, so a clean workspace (or one whose edits are
