@@ -17,10 +17,12 @@ import (
 // A recipe ID does have a way: it holds each call once, by its digest
 // (callpbv1.RecipeDAG). So an engine's save writes a call an argument names
 // inline as its encoded ID (ResultCallLiteral.CallID) when an ID can stand for
-// it, and a start reads the call back from the ID, with its frames shared
-// again (loadCallIDs). Nothing but the JSON of a saved frame changes: the
-// frame in memory names the call as it did, and so do the JSON of an export
-// and of a blob-backed cache's records.
+// it, on a literal that then has no result reference, and a start reads the
+// call back from the ID, with its frames shared again (loadCallIDs). Nothing
+// but the JSON of a saved frame changes: the frame in memory names the call
+// as it did, and so do the JSON of an export and of a blob-backed cache's
+// records. An engine that does not read the ID does not read the store: the
+// form came with a version of its own (cachePersistenceSchemaVersion).
 //
 // An ID stands for a call when every frame of it is one an ID carries whole
 // (callsAsIDs), and decoding the ID gives back the same frames
@@ -37,15 +39,6 @@ import (
 //     argument: only an argument is ever given as a recipe and carried
 //     through (InputSpec.LazyRef), and a literal has room to name the ID
 //     where a reference has none.
-
-// savedCallIDRow is the row a literal that names its call by ID
-// (ResultCallLiteral.CallID) names in its ResultRef, as a save writes it. No
-// store holds that row, and no entry depends on it. An engine that does not
-// read the ID therefore reads a reference to a row the entry does not depend
-// on, and refuses the store at import (validateStoredOwnership) for every
-// such record: without it, it would read an argument that names nothing, and
-// find that out only where it derives a digest of the frame.
-const savedCallIDRow = ^uint64(0)
 
 // maxSavedCallIDBytes is how long an encoded ID a save writes for a call can
 // be (savedForm). An ID holds each call once, so its length is that of the
@@ -239,7 +232,7 @@ func (frame *ResultCall) savedForm(ctx context.Context) (*ResultCall, error) {
 	}
 	for _, arg := range form.args {
 		if id := encoded[arg.ResultRef.Call]; id != nil {
-			arg.CallID, arg.ResultRef = id, &ResultCallRef{ResultID: savedCallIDRow}
+			arg.CallID, arg.ResultRef = id, nil
 		}
 	}
 	if nested && written.inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes {
@@ -363,8 +356,7 @@ func (lit *ResultCallLiteral) loadCallIDs() error {
 		return nil
 	}
 	if lit.CallID != nil {
-		if ref := lit.ResultRef; lit.Kind != ResultCallLiteralKindResultRef ||
-			ref != nil && (ref.ResultID != savedCallIDRow || ref.Call != nil) {
+		if lit.Kind != ResultCallLiteralKindResultRef || lit.ResultRef != nil {
 			return fmt.Errorf("%s literal names a call by its ID beside its value", lit.Kind)
 		}
 		named, err := callFromEncodedID(*lit.CallID)

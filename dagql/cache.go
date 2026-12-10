@@ -262,12 +262,12 @@ type persistedEdge struct {
 // too; a save writes only the rows that changed (persistKept). Older stores
 // keep the record in the results row, so they are wiped on import.
 //
-// A saved call frame that names an argument's call by its encoded recipe ID
-// (ResultCallLiteral.CallID) did not raise this version: only a call whose
-// field takes an argument by lazy reference, given as a recipe, has one, and
-// an engine that does not read the ID refuses the record when it imports it
-// (savedCallIDRow), and starts cold, as it would for another version.
-const cachePersistenceSchemaVersion = "27"
+// 28: a saved call frame names a call an argument names inline by its encoded
+// recipe ID (ResultCallLiteral.CallID), on a literal with no result reference
+// (ResultCall.savedForm). An older engine does not read the ID: it would read
+// an argument that names nothing, and find that out only where it derives a
+// digest of the frame, so stores of another version are wiped on import.
+const cachePersistenceSchemaVersion = "28"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of

@@ -148,7 +148,9 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 	require.NotNil(t, arg.CallID)
 	saved, err := json.Marshal(written)
 	require.NoError(t, err)
-	require.Contains(t, string(saved), `"args":[{"name":"object","value":{"kind":"result_ref","resultRef":{"resultID":18446744073709551615},"callID":"`)
+	require.Nil(t, arg.ResultRef)
+	require.Contains(t, string(saved), `"args":[{"name":"object","value":{"kind":"result_ref","callID":"`)
+	require.NotContains(t, string(saved), `"resultRef":`)
 	require.NotContains(t, string(saved), `"call":`)
 	require.Less(t, len(saved), 64<<10, "201 frames and one kilobyte, each once")
 	require.Contains(t, string(before), `"call":`, "a frame's JSON alone writes the call out")
@@ -156,18 +158,6 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 	// The save's count of what the frame writes out has none of it.
 	require.Zero(t, holder.savedInlineCallBytes(maxSavedInlineCallBytes))
 	require.Equal(t, int64(maxSavedInlineCallBytes+1), holder.inlineCallBytes(maxSavedInlineCallBytes))
-
-	// An engine that does not read the ID reads a reference to a row the
-	// entry does not depend on, which fails its import
-	// (validateStoredOwnership).
-	unread := &ResultCall{}
-	require.NoError(t, json.Unmarshal(saved, unread))
-	var rows []uint64
-	require.NoError(t, visitResultCallReferences(unread, func(ref *PersistedRef) error {
-		rows = append(rows, ref.ResultID)
-		return nil
-	}))
-	require.Equal(t, []uint64{savedCallIDRow}, rows)
 
 	read := &ResultCall{}
 	require.NoError(t, json.Unmarshal(saved, read))
@@ -213,10 +203,13 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"kind":"field","field":"holder","args":[{"name":"object","value":{"kind":"result_ref","callID":"`+id+`"}}]}`), read))
 		require.Error(t, read.loadCallIDs(), "ID %q", id)
 	}
-	// So is one beside a reference to a result.
-	beside := &ResultCall{}
-	require.NoError(t, json.Unmarshal([]byte(strings.Replace(string(saved), `"resultID":18446744073709551615`, `"resultID":7`, 1)), beside))
-	require.ErrorContains(t, beside.loadCallIDs(), "beside its value")
+	// So is one beside a reference, whatever it names.
+	for _, ref := range []string{`{"resultID":7}`, `{"call":{"kind":"field","field":"object"}}`, `{}`} {
+		beside := &ResultCall{}
+		require.NoError(t, json.Unmarshal([]byte(strings.Replace(string(saved), `"kind":"result_ref","callID":`, `"kind":"result_ref","resultRef":`+ref+`,"callID":`, 1)), beside))
+		require.NotNil(t, beside.Args[0].Value.ResultRef)
+		require.ErrorContains(t, beside.loadCallIDs(), "beside its value", "reference %s", ref)
+	}
 }
 
 // What an ID cannot stand for is written nested, as a frame's JSON writes

@@ -272,11 +272,11 @@ A call frame names a call inline when an argument its field takes by lazy
 reference is given as a recipe (`LLM.withTools` on a replayed conversation).
 An engine's save writes such a call as its encoded recipe ID instead of nested
 JSON (`ResultCall.savedForm`): the argument's literal carries
-`"callID": "<encoded ID>"`, and its `resultRef` names a row no store holds
-(`savedCallIDRow`), so that an engine that does not read `callID` refuses the
-store at import rather than reading an argument that names nothing. The ID
-holds each call once, whatever the recipe shares, and the import reads the call
-back from it with its frames shared again (`ResultCall.loadCallIDs`). The save
+`"callID": "<encoded ID>"` and no `resultRef`. The form came with schema
+version 28, so an engine that does not read `callID` wipes the store at import
+rather than reading an argument that names nothing. The ID holds each call
+once, whatever the recipe shares, and the import reads the call back from it
+with its frames shared again (`ResultCall.loadCallIDs`). The save
 writes nested, and counts against `maxSavedInlineCallBytes`, only what no ID
 stands for: a call that names a result by its number, a call known only by its
 recipe digest or a synthetic one, a call with a sensitive argument, a call
