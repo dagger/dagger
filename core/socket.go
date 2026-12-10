@@ -377,6 +377,12 @@ func (socket *Socket) MountSSHAgent(ctx context.Context) (string, func() error, 
 						_ = conn.Close()
 						return
 					}
+					// The cleanup of the mount closes open connections.
+					stop := context.AfterFunc(egCtx, func() {
+						conn.Close()
+						remote.Close()
+					})
+					defer stop()
 					PipeSocketConn(conn, remote)
 				}()
 				continue

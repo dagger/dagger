@@ -1066,14 +1066,14 @@ func (svc *Service) startContainer(
 			stderrWriter = sio.Stderr
 			resizeCh = convertResizeChannel(ctx, sio.ResizeCh)
 		}
-		err = bk.Exec(ctx, svcID, executor.ProcessInfo{
+		// Execs can run at the same time: do not share an error variable.
+		return bk.Exec(ctx, svcID, executor.ProcessInfo{
 			Meta:   meta,
 			Stdin:  stdinReader,
 			Stdout: stdoutWriter,
 			Stderr: stderrWriter,
 			Resize: resizeCh,
 		})
-		return err
 	}
 
 	for {

@@ -1965,7 +1965,10 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err = io.Copy(writeFlusher{w}, resp.Body)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		panic(err) // don't write header because we already wrote to the body, which isn't allowed
+		// The headers are sent already: abort the response, so the client
+		// sees an error rather than a clean end. A stream that its client
+		// resets ends here too, so do not log a stack trace.
+		panic(http.ErrAbortHandler)
 	}
 	// Forward trailers, such as the status of a gRPC call. They are known
 	// only once the body is read.

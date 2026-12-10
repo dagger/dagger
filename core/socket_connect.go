@@ -113,7 +113,6 @@ func dialContainerUnix(ctx context.Context, running *RunningService, path string
 	done := make(chan struct{})
 	var execErr error
 	go func() {
-		defer close(done)
 		execErr = running.Exec(execCtx, []string{"/.init"}, []string{distconsts.InitDialUnixEnv + "=" + path}, &ServiceIO{
 			Stdin:  stdinR,
 			Stdout: stdoutW,
@@ -124,21 +123,18 @@ func dialContainerUnix(ctx context.Context, running *RunningService, path string
 				execErr = fmt.Errorf("%s: %w", msg, execErr)
 			}
 		}
+		// Publish the error before the reader can see EOF.
+		close(done)
 		stdinR.Close()
 		stdoutW.Close()
 	}()
 	conn := &procConn{
 		stdin:  stdinW,
 		stdout: stdoutR,
-		// The helper closes its stdout when the socket closes its write
-		// direction, and keeps copying stdin: do not wait for it to exit.
+		// Stdout ends when the helper exits: done is closed by then.
 		wait: func() error {
-			select {
-			case <-done:
-				return execErr
-			default:
-				return nil
-			}
+			<-done
+			return execErr
 		},
 		stop: func() error {
 			cancel(errors.New("connection closed"))

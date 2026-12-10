@@ -84,11 +84,6 @@ type Server struct {
 	// execs get with daggerInDaggerNewSession; built on first use.
 	newSessionGRPCOnce sync.Once
 	newSessionGRPC     *grpc.Server
-
-	// streamGRPC serves the streams that clients open on the session port
-	// (see engine/streams).
-	streamGRPCOnce sync.Once
-	streamGRPC     *grpc.Server
 	// engineInstanceID names this engine process: a random ID created once at
 	// startup, the service.instance.id of its telemetry.
 	engineInstanceID string

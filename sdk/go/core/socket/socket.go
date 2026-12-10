@@ -35,8 +35,8 @@ import (
 // connection. Any other error from Read means that the connection was
 // aborted: for a stdio server, the process failed.
 //
-// A read deadline interrupts a Read that waits. A write deadline applies when
-// a Write starts.
+// A read deadline interrupts a Read that waits. A write deadline applies
+// before each message of a Write: at most 64 KiB of data.
 type Conn interface {
 	net.Conn
 	// CloseWrite closes the write direction of the connection: the other side
@@ -57,7 +57,9 @@ func WithClient(client *dagger.Client) Option {
 	return func(o *options) { o.client = client }
 }
 
-// Dial opens a new connection to sock.
+// Dial opens a new connection to sock. Like net.Dialer.DialContext, ctx
+// limits only the time to connect: once Dial returns, the connection lives
+// until Close.
 func Dial(ctx context.Context, sock *core.Socket, opts ...Option) (Conn, error) {
 	client, id, err := resolve(ctx, sock, opts)
 	if err != nil {
@@ -153,10 +155,23 @@ const (
 	connectedHeader = "Dagger-Socket-Connected"
 )
 
-func dial(ctx context.Context, client *dagger.Client, id string) (Conn, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
+func dial(ctx context.Context, client *dagger.Client, id string) (rc Conn, rerr error) {
+	// The connection has its own context, with the values of ctx, such as
+	// the trace. ctx cancels it only until the connection is open.
+	connCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() { cancel(context.Cause(ctx)) })
+	defer func() {
+		if !stop() && rerr == nil {
+			// ctx was done before the connection was handed over.
+			rc.Close()
+			rc, rerr = nil, context.Cause(ctx)
+		}
+		if rerr != nil {
+			cancel(rerr)
+		}
+	}()
 	bodyR, bodyW := io.Pipe()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dagger"+connectPath, bodyR)
+	req, err := http.NewRequestWithContext(connCtx, http.MethodPost, "http://dagger"+connectPath, bodyR)
 	if err != nil {
 		cancel(err)
 		return nil, err
@@ -283,23 +298,33 @@ func (c *conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// maxWrite is the most data in one message. The engine accepts larger
+// messages, but small ones keep memory low on each side.
+const maxWrite = 64 << 10
+
 func (c *conn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	select {
-	case <-c.writeDeadline.wait():
-		return 0, os.ErrDeadlineExceeded
-	default:
+	var n int
+	for len(p) > 0 {
+		select {
+		case <-c.writeDeadline.wait():
+			return n, os.ErrDeadlineExceeded
+		default:
+		}
+		chunk := p[:min(len(p), maxWrite)]
+		msg := protowire.AppendTag(nil, 1, protowire.BytesType)
+		msg = protowire.AppendBytes(msg, chunk)
+		frame := make([]byte, 5, 5+len(msg))
+		binary.BigEndian.PutUint32(frame[1:], uint32(len(msg)))
+		frame = append(frame, msg...)
+		if _, err := c.body.Write(frame); err != nil {
+			return n, err
+		}
+		n += len(chunk)
+		p = p[len(chunk):]
 	}
-	msg := protowire.AppendTag(nil, 1, protowire.BytesType)
-	msg = protowire.AppendBytes(msg, p)
-	frame := make([]byte, 5, 5+len(msg))
-	binary.BigEndian.PutUint32(frame[1:], uint32(len(msg)))
-	frame = append(frame, msg...)
-	if _, err := c.body.Write(frame); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return n, nil
 }
 
 func (c *conn) CloseWrite() error {
