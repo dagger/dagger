@@ -34,6 +34,29 @@ func SetScopedResultRelease(enabled bool) bool {
 	return scopedResultRelease.Swap(enabled)
 }
 
+// conversationDetach says whether an agent's committed conversation lets go
+// of the conversations it came from (AgentRuntime.holdCommitted). It needs
+// scoped result release. _DAGGER_NO_CONVERSATION_DETACH turns it off, as the
+// engine's debug server can for the commits made afterwards, only to measure
+// one engine both ways.
+var conversationDetach = func() *atomic.Bool {
+	enabled := &atomic.Bool{}
+	enabled.Store(os.Getenv("_DAGGER_NO_CONVERSATION_DETACH") == "")
+	return enabled
+}()
+
+// ConversationDetach reports whether a committed conversation lets go of the
+// conversations it came from.
+func ConversationDetach() bool {
+	return conversationDetach.Load()
+}
+
+// SetConversationDetach turns ConversationDetach on or off for the commits
+// made from now on, and returns what it was.
+func SetConversationDetach(enabled bool) bool {
+	return conversationDetach.Swap(enabled)
+}
+
 // pinOwnerScope keeps the owner scope ctx claims under from being released
 // while work detached from ctx runs (dagql.Cache.PinOwnerScope): a service,
 // an agent's loop. The returned function unpins.

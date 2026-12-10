@@ -1288,6 +1288,7 @@ type AgentRuntime struct {
 	stopReason    AgentStopReason          // who ended it: a caller's stop, or session teardown
 	loopErr       error                    // why the loop failed, if it did
 	last          dagql.ObjectResult[*LLM] // last committed conversation (initially the seed)
+	lastScope     string                   // the owner scope that holds last, when one does (holdCommitted)
 	cancel        context.CancelCauseFunc  // kills the loop context (set on start)
 	stepCancel    context.CancelCauseFunc  // cancels the in-flight step's context (set while stepping)
 
@@ -1425,7 +1426,7 @@ func (rt *AgentRuntime) publishStateLocked() {
 // a state that no longer matches the conversation it is reading.
 func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[*LLM]) {
 	rt.last = next
-	rt.retain(ctx, next)
+	rt.holdCommitted(ctx, next)
 	rt.lastRevision++
 	// Whatever input the new commit holds is the loop's own to step; only
 	// Reseed holds it back, and it marks that after committing.
@@ -1458,6 +1459,77 @@ func (rt *AgentRuntime) retain(ctx context.Context, res dagql.AnyResult) {
 	if err := cache.HoldSessionResult(dagql.WithSessionOwnerScope(ctx), md.SessionID, res); err != nil && !errors.Is(err, dagql.ErrCacheSessionReleased) {
 		slog.Warn("agent runtime: cannot retain value for the session", "agent", rt.name, "error", err)
 	}
+}
+
+// holdCommitted holds the conversation being committed, and lets go of the
+// one it replaces.
+//
+// A conversation's value is all the conversation is: its messages, and the
+// workspace, tools, skills and expertise it is bound to, which it declares
+// as its dependencies (LLM.AttachDependencyResults). The calls it came by,
+// every prompt, response and tool result back to the seed, each with the
+// workspace and tool states it was given, say only where it came from. So
+// the committed conversation stops depending on its receiver
+// (dagql.Cache.DetachReceiver), and an owner scope of its own holds it,
+// which the next commit releases: the conversation replaced, and what only
+// it kept, go once the step that made the new one lets go of its work
+// (workScope). What the session holds for an agent is then its current
+// conversation, not every one it ever had.
+//
+// The digest the commit publishes is unchanged, and so are the digests of
+// the calls made on the conversation afterwards. The calls themselves were
+// delivered to the client as they were made, so a client still has the
+// recipe of every earlier conversation: loading one (Reseed) evaluates
+// again the calls the cache no longer holds.
+//
+// The seed keeps its calls, which are how the agent was composed, and the
+// session holds it (retain).
+func (rt *AgentRuntime) holdCommitted(ctx context.Context, next dagql.ObjectResult[*LLM]) {
+	if !ScopedResultRelease() || !ConversationDetach() || next.Self() == nil {
+		rt.retain(ctx, next)
+		return
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return
+	}
+	// Held before the scope of the one it replaces is released: they may be
+	// the same result, or depend on the same ones.
+	scope := fmt.Sprintf("agent/%s/committed/%d", rt.key, rt.lastRevision+1)
+	if err := cache.HoldSessionResult(dagql.WithOwnerScope(ctx, scope), md.SessionID, next); err != nil {
+		if !errors.Is(err, dagql.ErrCacheSessionReleased) {
+			slog.Warn("agent runtime: cannot hold committed conversation", "agent", rt.name, "error", err)
+		}
+		return
+	}
+	replaced := rt.lastScope
+	rt.lastScope = scope
+	if !sameResult(next, rt.seed) {
+		if _, err := cache.DetachReceiver(ctx, next); err != nil {
+			// It keeps its calls, and is otherwise as good.
+			slog.Warn("agent runtime: committed conversation keeps its history in the cache", "agent", rt.name, "error", err)
+		}
+	}
+	if replaced != "" {
+		releaseOwnerScope(ctx, replaced)
+	}
+}
+
+// sameResult reports whether a and b are the same result in the cache.
+func sameResult(a, b dagql.AnyResult) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	aID, err := a.ID()
+	if err != nil || aID == nil || aID.EngineResultID() == 0 {
+		return false
+	}
+	bID, err := b.ID()
+	return err == nil && bID != nil && bID.EngineResultID() == aID.EngineResultID()
 }
 
 // State projects the entry's lifecycle state from its facts.
@@ -1597,13 +1669,38 @@ func (rt *AgentRuntime) Snapshot() dagql.ObjectResult[*LLM] {
 // ComposedSnapshot is Snapshot for readers outside the runtime (Agent.snapshot):
 // like Seed, it refuses while spawn is still composing the initial
 // conversation, whose provisional value lacks the expertise being composed.
-func (rt *AgentRuntime) ComposedSnapshot() (dagql.ObjectResult[*LLM], error) {
+//
+// The caller's client holds the conversation it is given (handOutLocked).
+func (rt *AgentRuntime) ComposedSnapshot(ctx context.Context) (dagql.ObjectResult[*LLM], error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.composing {
 		return dagql.ObjectResult[*LLM]{}, fmt.Errorf("agent %q is still composing its initial conversation", rt.name)
 	}
+	rt.handOutLocked(ctx, rt.last)
 	return rt.last, nil
+}
+
+// handOutLocked has ctx's client hold the committed conversation it is being
+// given, as it holds any result it obtains from the cache. The next commit
+// lets go of this conversation (holdCommitted), and may come before the
+// reader has done anything with it. Called with rt.mu held: no commit is
+// made meanwhile, so the conversation is still held as the committed one.
+func (rt *AgentRuntime) handOutLocked(ctx context.Context, res dagql.ObjectResult[*LLM]) {
+	if res.Self() == nil {
+		return
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return
+	}
+	if err := cache.HoldSessionResult(ctx, md.SessionID, res); err != nil && !errors.Is(err, dagql.ErrCacheSessionReleased) {
+		slog.Warn("agent runtime: cannot hold conversation for its reader", "agent", rt.name, "error", err)
+	}
 }
 
 // agentMessageContent validates user blocks and takes ownership of their data.
@@ -2462,6 +2559,7 @@ func (rt *AgentRuntime) beginConversationEdit(ctx context.Context, token string,
 				edit.timer.Reset(lease)
 			}
 			snapshot = rt.last
+			rt.handOutLocked(ctx, snapshot)
 			rt.mu.Unlock()
 			return snapshot, nil
 		}

@@ -1430,11 +1430,14 @@ func (srv *Server) DagqlDebugSnapshot() *dagql.EGraphDebugSnapshot {
 // held when they are reclaimed (see clientResultOwnerScope).
 type DagqlOwnershipDebugSnapshot struct {
 	ScopedResultRelease bool `json:"scoped_result_release"`
+	// ConversationDetach says whether an agent's committed conversation
+	// lets go of the conversations it came from.
+	ConversationDetach bool `json:"conversation_detach"`
 	dagql.CacheDebugOwnership
 }
 
 func (srv *Server) DagqlOwnershipDebugSnapshot() DagqlOwnershipDebugSnapshot {
-	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease()}
+	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease(), ConversationDetach: ConversationDetach()}
 	if srv.engineCache != nil {
 		out.CacheDebugOwnership = srv.engineCache.DebugOwnership()
 	}

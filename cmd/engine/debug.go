@@ -143,6 +143,18 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
 			http.Error(rw, "scoped_release must be on or off", http.StatusBadRequest)
 			return
 		}
+		// Likewise ?conversation_detach, for the agent conversations
+		// committed from then on.
+		switch req.URL.Query().Get("conversation_detach") {
+		case "":
+		case "on":
+			server.SetConversationDetach(true)
+		case "off":
+			server.SetConversationDetach(false)
+		default:
+			http.Error(rw, "conversation_detach must be on or off", http.StatusBadRequest)
+			return
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(rw)
 		enc.SetIndent("", "  ")

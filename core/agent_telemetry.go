@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	telemetry "github.com/dagger/otel-go"
+	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -155,7 +157,7 @@ func rewindDigests(ctx context.Context, from, next dagql.ObjectResult[*LLM]) (st
 	}
 	fromID, err := from.RecipeID(ctx)
 	if err != nil || fromID == nil {
-		return "", "", false
+		return rewindDigestsByHistory(ctx, from, next, toDigest)
 	}
 	fromDigest := fromID.Digest()
 	if fromDigest == toDigest {
@@ -167,4 +169,28 @@ func rewindDigests(ctx context.Context, from, next dagql.ObjectResult[*LLM]) (st
 		}
 	}
 	return "", "", false
+}
+
+// rewindDigestsByHistory is rewindDigests for a conversation whose chain of
+// calls the cache no longer holds, as a committed one's is not
+// (AgentRuntime.holdCommitted): its recipe cannot be walked here. What a
+// rewind does to a conversation is drop its latest messages, so next is
+// taken for an ancestor when its messages are the first of from's and fewer.
+// The client walks the chain itself from the calls it recorded, and marks
+// nothing abandoned when next is not on it (dagui.DB.Rewinds).
+func rewindDigestsByHistory(ctx context.Context, from, next dagql.ObjectResult[*LLM], toDigest digest.Digest) (string, string, bool) {
+	fromDigest, err := from.RecipeDigest(ctx)
+	if err != nil || fromDigest == "" || fromDigest == toDigest {
+		return "", "", false
+	}
+	was, is := from.Self().Messages, next.Self().Messages
+	if len(is) >= len(was) {
+		return "", "", false
+	}
+	for i, msg := range is {
+		if msg != was[i] && !reflect.DeepEqual(msg, was[i]) {
+			return "", "", false
+		}
+	}
+	return fromDigest.String(), toDigest.String(), true
 }

@@ -1378,6 +1378,26 @@ func (llm *LLM) AttachDependencyResults(
 		llm.mcp.skillDirs[i].Directory = dir
 		deps = append(deps, attached)
 	}
+	// A conversation dials its MCP servers' services whenever it lists or
+	// calls their tools, long after the withMcpServer call that named them.
+	for _, name := range slices.Sorted(maps.Keys(llm.mcp.mcpServers)) {
+		server := llm.mcp.mcpServers[name]
+		if server == nil || server.Service.Self() == nil {
+			continue
+		}
+		attached, err := attach(server.Service)
+		if err != nil {
+			return nil, fmt.Errorf("attach llm mcp server: %w", err)
+		}
+		svc, ok := attached.(dagql.ObjectResult[*Service])
+		if !ok {
+			return nil, fmt.Errorf("attach llm mcp server: unexpected result %T", attached)
+		}
+		// The configuration is shared with the conversations this one was
+		// made from.
+		llm.mcp.mcpServers[name] = &MCPServerConfig{Name: server.Name, Service: svc}
+		deps = append(deps, attached)
+	}
 	return deps, nil
 }
 
