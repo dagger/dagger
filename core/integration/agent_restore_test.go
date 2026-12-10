@@ -1011,6 +1011,18 @@ func (AgentRestoreSuite) TestArchiveSurvivesEngineRestart(ctx context.Context, t
 // what the engine kept on its own can make the restore a cache hit.
 func restoreSoleAgentFromArchive(ctx context.Context, t *testctx.T, cfg engineconn.Config, traceID, name, phase string) (*dagger.Client, *agentHandle) {
 	t.Helper()
+	target, _, restored := restoreAgentsFromArchive(ctx, t, cfg, traceID, phase)
+	require.Len(t, restored, 1, phase)
+	require.Contains(t, restored, name, phase)
+	return target, restored[name]
+}
+
+// restoreAgentsFromArchive is restoreSoleAgentFromArchive for a session of
+// any number of agents: each is restored under its own handle, a parent
+// before what it spawned, and returned by name with the new session's client
+// and the sink its telemetry goes to.
+func restoreAgentsFromArchive(ctx context.Context, t *testctx.T, cfg engineconn.Config, traceID, phase string) (*dagger.Client, *agentTraceSink, map[string]*agentHandle) {
+	t.Helper()
 	target, targetSink := connectWithTrace(ctx, t, cfg)
 	client := archive.NewClient(targetSink.conn)
 	var manifest *archive.Manifest
@@ -1026,9 +1038,31 @@ func restoreSoleAgentFromArchive(ctx context.Context, t *testctx.T, cfg engineco
 	})
 	require.NoError(t, err, phase)
 	plan := db.RestorePlan()
-	require.Len(t, plan, 1, phase)
-	require.Equal(t, name, plan[0].Name, phase)
-	return target, restoreAgent(ctx, t, target, db, plan[0])
+	slices.SortStableFunc(plan, func(a, b dagui.AgentRestore) int {
+		return strings.Compare(a.ParentAgentID, b.ParentAgentID)
+	})
+	restored := make(map[string]*agentHandle, len(plan))
+	for _, entry := range plan {
+		restored[entry.Name] = restoreAgent(ctx, t, target, db, entry)
+	}
+	return target, targetSink, restored
+}
+
+// countSpans counts the spans of an exported trace whose name match accepts.
+func countSpans(traces []*coltracepb.ExportTraceServiceRequest, match func(name string) bool) int {
+	var n int
+	for _, req := range traces {
+		for _, rs := range req.GetResourceSpans() {
+			for _, ss := range rs.GetScopeSpans() {
+				for _, span := range ss.GetSpans() {
+					if match(span.GetName()) {
+						n++
+					}
+				}
+			}
+		}
+	}
+	return n
 }
 
 // TestArchiveResumeSecretBuiltSkills resumes an agent whose skills directory
