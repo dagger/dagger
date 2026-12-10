@@ -29,11 +29,17 @@ func TestMacLiveCPUUsesOneSpanAndKeepsFinalTotals(t *testing.T) {
 	ctx, actionSpan := traces.Tracer("test").Start(t.Context(), "Mac action")
 	defer actionSpan.End()
 	ctx = WithCallDigest(ctx, "mac-call")
-	var points []metricdata.DataPoint[int64]
+	readings := enginetel.NewWorkloadReadings(time.Second)
+	ctx = enginetel.WithWorkloadReadings(ctx, readings)
+	var cpuPoints, rssPoints []metricdata.DataPoint[int64]
 	ctx = enginetel.WithTimedMetricExporter(ctx, func(_ context.Context, metrics *metricdata.ResourceMetrics) error {
 		for _, m := range metrics.ScopeMetrics[0].Metrics {
-			if m.Name == telemetry.CPUStatUsage {
-				points = append(points, m.Data.(metricdata.Gauge[int64]).DataPoints...)
+			switch m.Name {
+			case telemetry.CPUStatUsage:
+				cpuPoints = append(cpuPoints, m.Data.(metricdata.Gauge[int64]).DataPoints...)
+			case telemetry.MemoryCurrentBytes:
+				require.Equal(t, "bytes", m.Unit)
+				rssPoints = append(rssPoints, m.Data.(metricdata.Gauge[int64]).DataPoints...)
 			}
 		}
 		return nil
@@ -44,17 +50,18 @@ func TestMacLiveCPUUsesOneSpanAndKeepsFinalTotals(t *testing.T) {
 	var cpu macLiveCPU
 	workerConnect := workerStart.Add(3 * time.Second)
 	require.True(t, cpu.syncClock(fmt.Appendf(nil, `{"clock_unix_nano":%d}`, workerConnect.UnixNano()), workerConnect.Add(time.Hour)))
-	sample := func(elapsed time.Duration, user, system int64) {
+	sample := func(elapsed time.Duration, user, system int64, optionalFields string) {
 		cpu.sample(ctx, dispatched, fmt.Appendf(nil,
-			`{"time_unix_nano":%d,"user_us":%d,"system_us":%d}`,
-			workerStart.Add(elapsed).UnixNano(), user, system))
+			`{"time_unix_nano":%d,"user_us":%d,"system_us":%d%s}`,
+			workerStart.Add(elapsed).UnixNano(), user, system, optionalFields))
 	}
-	sample(0, 0, 0)
-	sample(time.Second, 700_000, 200_000)
-	sample(time.Second, 700_000, 200_000)   // Duplicate reading.
-	sample(2*time.Second, 200_000, 100_000) // Regressing counters.
-	sample(3*time.Second, 1_500_000, 300_000)
-	require.Len(t, points, 3)
+	sample(0, 0, 0, "")
+	sample(time.Second, 700_000, 200_000, `,"rss_bytes":4096`)
+	sample(time.Second, 700_000, 200_000, `,"rss_bytes":8192`)   // Duplicate reading.
+	sample(2*time.Second, 200_000, 100_000, `,"rss_bytes":8192`) // Regressing counters.
+	sample(2*time.Second, 900_000, 250_000, `,"rss_bytes":"invalid"`)
+	sample(3*time.Second, 1_500_000, 300_000, `,"rss_bytes":0`)
+	require.Len(t, cpuPoints, 4)
 
 	var usage []byte
 	for i, elapsed := range []time.Duration{2 * time.Second, 500 * time.Millisecond} {
@@ -88,8 +95,15 @@ func TestMacLiveCPUUsesOneSpanAndKeepsFinalTotals(t *testing.T) {
 		return metricdata.DataPoint[int64]{Time: workerStart.Add(elapsed).Add(time.Hour), Attributes: attrs, Value: value}
 	}
 	require.Equal(t, []metricdata.DataPoint[int64]{
-		point(0, 0), point(time.Second, 900_000), point(3*time.Second, 1_800_000), point(4*time.Second, 2_500_000),
-	}, points)
+		point(0, 0), point(time.Second, 900_000), point(2*time.Second, 1_150_000), point(3*time.Second, 1_800_000), point(4*time.Second, 2_500_000),
+	}, cpuPoints)
+	require.Equal(t, []metricdata.DataPoint[int64]{point(time.Second, 4096), point(3*time.Second, 0)}, rssPoints)
+
+	workload, err := readings.Produce(ctx)
+	require.NoError(t, err)
+	require.Len(t, workload, 1)
+	require.Len(t, workload[0].Metrics, 1)
+	require.Equal(t, telemetry.CPUStatUsage, workload[0].Metrics[0].Name)
 }
 
 type cpuConnectCounter struct {

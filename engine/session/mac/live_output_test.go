@@ -83,8 +83,10 @@ func TestWatchMacCPURejectsNonSampleData(t *testing.T) {
 		t.Skip("requires Perl")
 	}
 	dir := t.TempDir()
-	const sample = `{"time_unix_nano":1000000,"user_us":20,"system_us":10}`
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "command-cpu"), []byte(sample+"\nunrelated data\n"), 0600))
+	const cpu = `{"time_unix_nano":1000000,"user_us":20,"system_us":10}`
+	const cpuAndRSS = `{"time_unix_nano":2000000,"user_us":40,"system_us":20,"rss_bytes":33554432}`
+	const invalid = `{"time_unix_nano":3000000,"user_us":60,"system_us":30,"rss_bytes":"unrelated data"}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "command-cpu"), []byte(cpu+"\n"+cpuAndRSS+"\n"+invalid+"\n"), 0600))
 	cmd := exec.CommandContext(t.Context(), perl, "-e", watchOutputScript, "--", dir, "cpu", "")
 	control, err := cmd.StdinPipe()
 	require.NoError(t, err)
@@ -110,11 +112,13 @@ func TestWatchMacCPURejectsNonSampleData(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Mac VM clock was not delivered")
 	}
-	select {
-	case line := <-lines:
-		require.Equal(t, sample, line)
-	case <-time.After(3 * time.Second):
-		t.Fatal("Mac CPU sample was not delivered")
+	for _, want := range []string{cpu, cpuAndRSS} {
+		select {
+		case line := <-lines:
+			require.Equal(t, want, line)
+		case <-time.After(3 * time.Second):
+			t.Fatal("Mac usage sample was not delivered")
+		}
 	}
 	require.NoError(t, control.Close())
 	for line := range lines {
