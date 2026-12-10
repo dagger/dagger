@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
 	"reflect"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/core"
@@ -626,27 +624,19 @@ func (sess *daggerSession) finishClientRuntimeReclamation(reclamation clientRunt
 	parentLease.Release()
 }
 
-// scopedResultRelease says whether a client that runs a module function
-// call holds what it obtains from the dagql cache under an owner scope of
-// its own, released when its runtime is reclaimed, rather than under the
-// session, released when the session ends. _DAGGER_NO_SCOPED_RELEASE turns
-// it off, and the debug server can for the sessions that start after, only
-// to measure one engine both ways.
-var scopedResultRelease = func() *atomic.Bool {
-	enabled := &atomic.Bool{}
-	enabled.Store(os.Getenv("_DAGGER_NO_SCOPED_RELEASE") == "")
-	return enabled
-}()
-
-// SetScopedResultRelease turns scopedResultRelease on or off for the clients
-// initialized from now on, and returns what it was.
+// SetScopedResultRelease turns core.ScopedResultRelease on or off for the
+// clients initialized, and the agent steps started, from now on, and returns
+// what it was.
 func SetScopedResultRelease(enabled bool) bool {
-	return scopedResultRelease.Swap(enabled)
+	return core.SetScopedResultRelease(enabled)
 }
 
-// ScopedResultRelease reports whether scopedResultRelease is on.
+// ScopedResultRelease reports whether core.ScopedResultRelease is on: a
+// client that runs a module function call then holds what it obtains from
+// the dagql cache under an owner scope of its own, released when its runtime
+// is reclaimed, rather than under the session.
 func ScopedResultRelease() bool {
-	return scopedResultRelease.Load()
+	return core.ScopedResultRelease()
 }
 
 // clientResultOwnerScope is the dagql owner scope client's requests claim
@@ -664,7 +654,7 @@ func ScopedResultRelease() bool {
 // output or a file, and a CLI's client is such a client's parent as often as
 // not. Their results stay the session's.
 func clientResultOwnerScope(client *clientRuntime) string {
-	if !scopedResultRelease.Load() || len(client.parentClientIDs) == 0 || !client.fnCall.HandsOffReturn() {
+	if !core.ScopedResultRelease() || len(client.parentClientIDs) == 0 || !client.fnCall.HandsOffReturn() {
 		return ""
 	}
 	return client.clientID

@@ -123,6 +123,9 @@ type RunningService struct {
 	resourceSnapshotCache bkcache.SnapshotManager
 	resourceLeaseID       string
 	clientScopeLease      *engine.ClientLifecycleLease
+	// unpinOwnerScope lets the dagql owner scope the service was started
+	// under be released (pinOwnerScope), with the lease above.
+	unpinOwnerScope func()
 
 	workspaceMu sync.Mutex
 
@@ -1102,6 +1105,8 @@ func (svc *RunningService) ReleaseTrackedRefs(ctx context.Context) error {
 	svc.resourceLeaseID = ""
 	clientScopeLease := svc.clientScopeLease
 	svc.clientScopeLease = nil
+	unpinOwnerScope := svc.unpinOwnerScope
+	svc.unpinOwnerScope = nil
 	svc.refsMu.Unlock()
 
 	var errs error
@@ -1115,6 +1120,9 @@ func (svc *RunningService) ReleaseTrackedRefs(ctx context.Context) error {
 	// lease is the terminal transition and may immediately reclaim a closed
 	// client runtime.
 	clientScopeLease.Release()
+	if unpinOwnerScope != nil {
+		unpinOwnerScope()
+	}
 	return errs
 }
 
@@ -1335,6 +1343,10 @@ func (ss *Services) startWithKey(
 				return nil, nil, fmt.Errorf("acquire service client scope: %w", scopeErr)
 			}
 			running.clientScopeLease = clientScopeLease
+			// The service runs on under the owner scope of whoever started
+			// it, which may be over long before, an agent's step for one:
+			// what the service holds there stays until it is cleaned up.
+			running.unpinOwnerScope = pinOwnerScope(ctx)
 			svcCtx, cancel := context.WithCancelCause(svcBase)
 			var profOp *wcprof.Op
 			if wcprof.Enabled(svcCtx) {

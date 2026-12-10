@@ -1953,6 +1953,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	c.sessionMu.Lock()
 	delete(c.sessionResultIDsBySession, plan.sessionID)
 	delete(c.sessionScopedResultIDs, plan.sessionID)
+	delete(c.sessionScopePins, plan.sessionID)
 	delete(c.sessionArbitraryCallKeysBySession, plan.sessionID)
 	delete(c.sessionLazySpansBySession, plan.sessionID)
 	delete(c.sessionLazySpansProvisional, plan.sessionID)
@@ -3251,7 +3252,10 @@ type Cache struct {
 	// edges claimed under that scope (WithOwnerScope) rather than under the
 	// session itself. Each edge is an ownership unit of its own, so a result
 	// two scopes hold outlives the release of either (ReleaseOwnerScope).
-	sessionScopedResultIDs            map[string]map[string]map[sharedResultID]struct{}
+	sessionScopedResultIDs map[string]map[string]map[sharedResultID]struct{}
+	// sessionScopePins holds, per session and owner scope, the work still
+	// running under the scope that a release of it waits for (PinOwnerScope).
+	sessionScopePins                  map[string]map[string]*ownerScopePin
 	sessionArbitraryCallKeysBySession map[string]map[string]struct{}
 	sessionLazySpansBySession         map[string]map[sharedResultID]trace.SpanContext
 	// sessionLazySpansProvisional marks the sessionLazySpansBySession entries
@@ -4493,6 +4497,9 @@ type ongoingCall struct {
 	clientScopeLease            *engine.ClientLifecycleLease
 	releaseOperationLeaseFn     func(context.Context) error
 	releaseSharedWorkLeasesOnce sync.Once
+	// unpinOwnerScope lets the owner scope the callback runs under be
+	// released (PinOwnerScope), with the shared work's leases.
+	unpinOwnerScope func()
 	// fnDone is set under callsMu once the callback has returned. A callback
 	// that returns successfully while waiters remain delegates publication and
 	// lease release to them, so the last waiter to leave must check it.
@@ -4643,6 +4650,9 @@ func (oc *ongoingCall) releaseSharedWorkLeases(ctx context.Context) error {
 			err = oc.releaseOperationLeaseFn(ctx)
 		}
 		oc.clientScopeLease.Release()
+		if oc.unpinOwnerScope != nil {
+			oc.unpinOwnerScope()
+		}
 	})
 	return err
 }
@@ -6506,6 +6516,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			clientScopeLease.Release()
 			return fmt.Errorf("start lazy evaluation: %w", err)
 		}
+		// The attempt claims under its first waiter's owner scope and can
+		// outlive that waiter: the scope is not released from under it.
+		unpinOwnerScope := c.pinOwnerScopeOf(attemptCtx)
 		evalCtx := attemptCtx
 		lazyEval := g.eval
 		resultCall := shared.loadResultCall()
@@ -6595,6 +6608,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			spawnStep.End(nil)
 			// Finish the cache operation (including any deferred ReleaseSession
 			// cleanup) before releasing the runtime that owns this work.
+			defer unpinOwnerScope()
 			defer clientScopeLease.Release()
 			defer attemptOp.finish(false)
 			if spec != nil {
@@ -7822,6 +7836,10 @@ func (c *Cache) getOrInitCallInner(
 		profSkip: req.ResultCall.ProfileSkip,
 	}
 	oc.sharedWorkCtx = context.WithValue(oc.sharedWorkCtx, ongoingCallContextKey{}, oc)
+	// The callback claims under the first caller's owner scope, and can
+	// outlive that caller: other callers join it, and it is published under
+	// its own context. The scope is not released from under it.
+	oc.unpinOwnerScope = c.PinOwnerScope(ctx, sessionID)
 	addWaitLocked(ctx, oc)
 	if req.IsPersistable {
 		oc.isPersistable.Store(true)

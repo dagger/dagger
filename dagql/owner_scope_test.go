@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"gotest.tools/v3/assert"
@@ -327,6 +328,116 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 		assert.Assert(t, anchor(res))
 	}
 	assert.Equal(t, len(s.c.ResultInstallSpans(ctx, session, base)), 1)
+}
+
+// A release of a scope that work still runs under waits for that work: what
+// the work obtained under the scope is not collected from under it.
+func TestOwnerScopeReleaseWaitsForPinnedWork(t *testing.T) {
+	t.Run("an explicit pin", func(t *testing.T) {
+		s := newOwnerScopeTest(t)
+		ctx := t.Context()
+		const session = "pinned"
+		stepCtx := WithOwnerScope(ctx, "step")
+		res := s.call(ctx, session, "step", "made", false)
+
+		unpinFirst := s.c.PinOwnerScope(stepCtx, session)
+		unpinSecond := s.c.PinOwnerScope(stepCtx, session)
+		assert.NilError(t, s.c.ReleaseOwnerScope(ctx, session, "step"))
+		assert.Assert(t, s.registered(res), "the release waits for the pins")
+		assert.Assert(t, s.held(session, "step", res))
+
+		unpinFirst()
+		unpinFirst()
+		assert.Assert(t, s.registered(res), "unpinning twice counts once")
+		unpinSecond()
+		assert.Assert(t, !s.registered(res), "the release happens with the last pin")
+		assertCacheOwnershipExact(t, s.c)
+
+		// Without a release asked for, a pin leaves the scope as it was.
+		res = s.call(ctx, session, "step", "made", false)
+		s.c.PinOwnerScope(stepCtx, session)()
+		assert.Assert(t, s.registered(res))
+		// The session's own scope takes no pin.
+		s.c.PinOwnerScope(ctx, session)()
+		s.c.sessionMu.Lock()
+		pins := len(s.c.sessionScopePins)
+		s.c.sessionMu.Unlock()
+		assert.Equal(t, pins, 0)
+	})
+
+	t.Run("a shared call another caller joined", func(t *testing.T) {
+		s := newOwnerScopeTest(t)
+		ctx := t.Context()
+		const session = "joined"
+		outer := cacheTestIntCall("outer")
+		started, proceed := make(chan struct{}), make(chan struct{})
+		var inner AnyResult
+		work := func(ctx context.Context) (AnyResult, error) {
+			close(started)
+			<-proceed
+			// The work goes on under the scope of the caller that started it.
+			inner = s.call(ctx, session, CurrentOwnerScope(ctx), "inner", false)
+			return cacheTestIntResult(outer, 1), nil
+		}
+		call := func(ctx context.Context) (AnyResult, error) {
+			return s.c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: outer, ConcurrencyKey: "shared"}, work)
+		}
+
+		starterCtx, cancelStarter := context.WithCancel(WithOwnerScope(ctx, "step"))
+		starterDone := make(chan error, 1)
+		go func() {
+			_, err := call(starterCtx)
+			starterDone <- err
+		}()
+		<-started
+		type outcome struct {
+			res AnyResult
+			err error
+		}
+		joinerDone := make(chan outcome, 1)
+		go func() {
+			res, err := call(ctx)
+			joinerDone <- outcome{res, err}
+		}()
+		// Wait for the joiner, so the starter leaving doesn't cancel the work.
+		assert.Assert(t, func() bool {
+			for range 2000 {
+				s.c.callsMu.Lock()
+				joined := false
+				for _, oc := range s.c.ongoingCalls {
+					joined = joined || oc.waiters == 2
+				}
+				s.c.callsMu.Unlock()
+				if joined {
+					return true
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return false
+		}(), "the second caller never joined")
+
+		// The starter gives up and its scope is released, as a step's is.
+		cancelStarter()
+		assert.ErrorIs(t, <-starterDone, context.Canceled)
+		assert.NilError(t, s.c.ReleaseOwnerScope(ctx, session, "step"))
+
+		close(proceed)
+		joined := <-joinerDone
+		assert.NilError(t, joined.err)
+		assert.Assert(t, s.registered(joined.res), "the joiner holds the call's result")
+		assert.Assert(t, s.held(session, "", joined.res))
+		// What the work obtained under the starter's scope went once it was
+		// done, and no sooner.
+		assert.Assert(t, inner != nil)
+		assert.Assert(t, !s.registered(inner))
+		s.c.sessionMu.Lock()
+		_, scopeLeft := s.c.sessionScopedResultIDs[session]["step"]
+		_, pinLeft := s.c.sessionScopePins[session]["step"]
+		s.c.sessionMu.Unlock()
+		assert.Assert(t, !scopeLeft)
+		assert.Assert(t, !pinLeft)
+		assertCacheOwnershipExact(t, s.c)
+	})
 }
 
 func TestOwnerScopeDefaultIsTheSession(t *testing.T) {

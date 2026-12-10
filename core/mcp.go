@@ -1999,6 +1999,7 @@ func (m *MCP) outputToLLM(ctx context.Context, srv *dagql.Server, val dagql.Type
 	if err != nil {
 		return "", fmt.Errorf("failed to simplify result: %w", err)
 	}
+	holdResultsNamedToModel(ctx, result)
 
 	if str, ok := result.(string); ok {
 		// Return string content directly, without wrapping it in JSON.
@@ -2014,6 +2015,51 @@ func (m *MCP) outputToLLM(ctx context.Context, srv *dagql.Server, val dagql.Type
 	return toolStructuredResponse(map[string]any{
 		"result": result,
 	})
+}
+
+// holdResultsNamedToModel has the session hold every result that a tool's
+// value names by ID, as a string or in a list of them. The model reads the
+// ID in the tool's result and may pass it to a later call, in a later step,
+// while what the step that ran the tool held in the cache is released when
+// the step is committed (AgentRuntime.workScope). A conversation's text
+// isn't something the cache can follow, so the session keeps such a result
+// for as long as it lasts.
+func holdResultsNamedToModel(ctx context.Context, result any) {
+	hold := func(id *call.ID) {
+		if !id.IsHandle() {
+			return
+		}
+		cache, err := dagql.EngineCache(ctx)
+		if err != nil {
+			return
+		}
+		md, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil {
+			return
+		}
+		_, _ = cache.HoldSessionResultID(dagql.WithSessionOwnerScope(ctx), md.SessionID, id.EngineResultID())
+	}
+	switch result := result.(type) {
+	case []any:
+		for _, item := range result {
+			holdResultsNamedToModel(ctx, item)
+		}
+	case dagql.String:
+		holdResultsNamedToModel(ctx, result.String())
+	case string:
+		if !maybeEncodedID(result) {
+			return
+		}
+		var id call.ID
+		if err := id.Decode(result); err == nil {
+			hold(&id)
+		}
+	case dagql.IDable:
+		// An ID scalar.
+		if id, err := result.ID(); err == nil {
+			hold(id)
+		}
+	}
 }
 
 func (m *MCP) sanitizeResult(val dagql.Typed) (any, error) {
