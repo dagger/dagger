@@ -503,7 +503,7 @@ func (s agentSchema) snapshot(ctx context.Context, parent dagql.ObjectResult[*co
 		// session resources.
 		return res, fmt.Errorf("%w; read its messages or transcript instead", core.ErrForeignAgent("snapshot"))
 	}
-	return rt.ComposedSnapshot()
+	return rt.ComposedSnapshot(ctx)
 }
 
 // agentConversation is the agent's committed conversation for the data-only

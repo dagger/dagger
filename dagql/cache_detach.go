@@ -52,7 +52,8 @@ func (c *Cache) DetachReceiver(ctx context.Context, res AnyResult) (bool, error)
 	if frame == nil || frame.Receiver == nil || frame.Receiver.ResultID == 0 {
 		return false, nil
 	}
-	if shared.lazy.Load() != nil && !shared.lazyComplete() {
+	if !shared.lazyComplete() && !freshValueMade(res) {
+		// An evaluation of it is still pending.
 		return false, nil
 	}
 	receiverID := sharedResultID(frame.Receiver.ResultID)

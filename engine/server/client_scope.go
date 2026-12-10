@@ -639,6 +639,18 @@ func ScopedResultRelease() bool {
 	return core.ScopedResultRelease()
 }
 
+// SetConversationDetach turns core.ConversationDetach on or off for the
+// agent conversations committed from now on, and returns what it was.
+func SetConversationDetach(enabled bool) bool {
+	return core.SetConversationDetach(enabled)
+}
+
+// ConversationDetach reports whether core.ConversationDetach is on: an
+// agent's committed conversation then lets go of the ones it came from.
+func ConversationDetach() bool {
+	return core.ConversationDetach()
+}
+
 // clientResultOwnerScope is the dagql owner scope client's requests claim
 // results under: its own, named by its ID, when it runs a module function
 // call whose caller takes hold of what the call returns, and the session's
