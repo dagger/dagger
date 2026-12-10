@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,6 +134,40 @@ func TestRetainedSaveLeavesOutFrameWithManyPathsToItsInlineCalls(t *testing.T) {
 	require.True(t, call(s, c, srv, "resumed", "retained-frame-small").HitCache())
 	call(s, c, srv, "resumed", "retained-frame-large")
 	require.Equal(t, map[string]int{"retained-frame-large": 1}, ran)
+}
+
+// An export sends frames as JSON as a save writes them: a root that reaches
+// a row whose frame is too large to write is left out of it, and the root
+// beside it goes.
+func TestExportLeavesOutFrameWithManyPathsToItsInlineCalls(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := transferTestCache(t)
+	call := func(field string, depth int) AnyResult {
+		t.Helper()
+		frame := savedFrameTestHolder(field, savedFrameTestSharedCall(depth, 1<<10))
+		res, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(String(field), frame)
+		})
+		require.NoError(t, err)
+		return res
+	}
+	small := call("export-frame-small", 3)
+	large := call("export-frame-large", 12)
+
+	var values *ExportedValues
+	err := c.WithExportedValues(ctx, ValueSelection{Roots: []AnyResult{large, small}}, config.RefConfig{}, func(_ context.Context, exported *ExportedValues) error {
+		values = exported
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, values.LeftOut, 1)
+	require.Equal(t, 0, values.LeftOut[0].Index)
+	require.Equal(t, rowNumber(large), values.LeftOut[0].Row)
+	require.Empty(t, values.LeftOut[0].Kind, "the root is refused, not busy")
+	require.ErrorContains(t, values.LeftOut[0].Err, "names calls inline")
+	require.Equal(t, map[uint64]bool{rowNumber(small): true}, senderNumbers(values.Bundle))
+	_, err = validateValueBundle(values.Bundle)
+	require.NoError(t, err)
 }
 
 // A result's frame names an argument given as a recipe by its call, when the
