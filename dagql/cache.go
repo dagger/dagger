@@ -1405,22 +1405,33 @@ func spanKeyOf(spanCtx trace.SpanContext) spanKey {
 	return spanKey{traceID: spanCtx.TraceID(), spanID: spanCtx.SpanID()}
 }
 
-// sessionResultInstalls is a result's install sites in a session, one per
-// span. Most results have one, so the first is kept inline. The next few go
-// in a slice, searched in order; a result installed by more spans than that,
-// such as a shared base every call returns, keeps them in a map.
+// sessionResultInstalls is a result's install sites in an owner scope of a
+// session, one per span, oldest first. Most results have one, so the first
+// is kept inline and the next few go in a slice, searched in order.
+//
+// A result keeps only its most recent install sites, 1+maxFewInstallSpans of
+// them. One that a long-lived scope's calls keep returning, such as a module's
+// object or a shared base, would otherwise gain a site per call for as long
+// as the scope lives, and its failure would link every call that ever
+// returned it. So the table's size follows the results a scope holds and not
+// the calls it made. A failure of such a result is attributed to the latest
+// calls that returned it, the one that resumed it among them.
+//
+// Whether a result's sites are still of use is not something the cache can
+// tell, to drop them sooner: a result with nothing left to evaluate stands
+// for the lazy work of what it depends on when a span owns its closure, and
+// a caller may ask for any result's sites at any time (ResultInstallSpans).
 type sessionResultInstalls struct {
 	first sessionResultInstallSpan
 	few   []sessionResultInstallSpan
-	many  map[spanKey]sessionResultInstallSpan
 	// ownsClosure records that one of the spans owns the result's closure.
 	// An ancestor walk asks it of every result above the one resuming, and
 	// most own none.
 	ownsClosure bool
 }
 
-// maxFewInstallSpans is how many further install spans a result keeps in a
-// slice before it moves them to a map.
+// maxFewInstallSpans is how many install spans a result keeps beside its
+// first.
 const maxFewInstallSpans = 8
 
 func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClosure bool) {
@@ -1432,12 +1443,6 @@ func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClo
 	}
 	if !installs.first.spanCtx.IsValid() || spanKeyOf(installs.first.spanCtx) == key {
 		merge(&installs.first)
-		return
-	}
-	if installs.many != nil {
-		install := installs.many[key]
-		merge(&install)
-		installs.many[key] = install
 		return
 	}
 	for i := range installs.few {
@@ -1452,12 +1457,14 @@ func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClo
 		installs.few = append(installs.few, install)
 		return
 	}
-	installs.many = make(map[spanKey]sessionResultInstallSpan, len(installs.few)+1)
-	for _, few := range installs.few {
-		installs.many[spanKeyOf(few.spanCtx)] = few
+	// Full: the oldest site goes.
+	installs.first = installs.few[0]
+	copy(installs.few, installs.few[1:])
+	installs.few[len(installs.few)-1] = install
+	installs.ownsClosure = false
+	for kept := range installs.all {
+		installs.ownsClosure = installs.ownsClosure || kept.ownsClosure
 	}
-	installs.many[key] = install
-	installs.few = nil
 }
 
 func (installs *sessionResultInstalls) all(yield func(sessionResultInstallSpan) bool) {
@@ -1465,11 +1472,6 @@ func (installs *sessionResultInstalls) all(yield func(sessionResultInstallSpan) 
 		return
 	}
 	for _, install := range installs.few {
-		if !yield(install) {
-			return
-		}
-	}
-	for _, install := range installs.many {
 		if !yield(install) {
 			return
 		}

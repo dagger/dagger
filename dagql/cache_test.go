@@ -562,9 +562,11 @@ func TestSessionResultInstallSpansMergeClosureOwnership(t *testing.T) {
 		[]trace.SpanContext{spanCtxs[0], spanCtxs[2]})
 }
 
-// A result installed by more spans than its slice keeps still reports each
-// span once, closure owners included, after its installs move to a map.
-func TestSessionResultInstallSpansBeyondTheSlice(t *testing.T) {
+// A result that a long-lived scope's calls keep returning keeps its most
+// recent install spans and no more, so what the session records of it does
+// not grow with the calls made. A span among those kept still merges, and a
+// closure owner that is dropped no longer owns the closure.
+func TestSessionResultInstallSpansAreBounded(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -578,7 +580,70 @@ func TestSessionResultInstallSpansBeyondTheSlice(t *testing.T) {
 	c.egraphMu.Unlock()
 	assert.NilError(t, err)
 
-	n := maxFewInstallSpans + 3
+	const kept = 1 + maxFewInstallSpans
+	n := 1000
+	spanCtxs := make([]trace.SpanContext, n)
+	for i := range spanCtxs {
+		spanCtxs[i] = trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: trace.TraceID{1, byte(i >> 8), byte(i)},
+			SpanID:  trace.SpanID{1, byte(i >> 8), byte(i)},
+		})
+	}
+	recorded := func() int {
+		count := 0
+		for range c.sessionResultInstallSpans["test-session"][""][owner.id].all {
+			count++
+		}
+		return count
+	}
+
+	// The first call that returned it owns its closure.
+	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[0], true)
+	for i := 1; i < kept; i++ {
+		c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[i], false)
+	}
+	assert.Equal(t, recorded(), kept)
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", owner.id), spanCtxs[:kept])
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", dep.id), spanCtxs[:1])
+
+	// Every later call adds a span and drops the oldest.
+	for i := kept; i < n; i++ {
+		c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[i], false)
+		assert.Equal(t, recorded(), kept)
+	}
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", owner.id), spanCtxs[n-kept:])
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", dep.id), []trace.SpanContext(nil))
+
+	// A span still kept merges where it is, and a later write doesn't demote.
+	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[n-2], true)
+	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[n-2], false)
+	assert.Equal(t, recorded(), kept)
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", dep.id), spanCtxs[n-2:n-1])
+
+	// Another owner scope of the session keeps its own.
+	scoped := WithOwnerScope(ctx, "call")
+	c.recordSessionResultInstallSpanLocked(scoped, "test-session", owner.id, spanCtxs[0], false)
+	assert.DeepEqual(t, c.sessionResultInstallSpanContexts(ctx, "test-session", owner.id),
+		append([]trace.SpanContext{spanCtxs[0]}, spanCtxs[n-kept:]...))
+}
+
+// A result installed by more spans than its first keeps each once, closure
+// owners included.
+func TestSessionResultInstallSpansBeyondTheFirst(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := &Cache{resultsByID: map[sharedResultID]*sharedResult{}}
+	owner := &sharedResult{id: 1}
+	dep := &sharedResult{id: 2}
+	c.resultsByID[owner.id] = owner
+	c.resultsByID[dep.id] = dep
+	c.egraphMu.Lock()
+	err := c.addExplicitDependencyLocked(ctx, owner, dep, "test")
+	c.egraphMu.Unlock()
+	assert.NilError(t, err)
+
+	n := maxFewInstallSpans + 1
 	spanCtxs := make([]trace.SpanContext, n)
 	for i := range spanCtxs {
 		spanCtxs[i] = trace.NewSpanContext(trace.SpanContextConfig{
@@ -589,12 +654,12 @@ func TestSessionResultInstallSpansBeyondTheSlice(t *testing.T) {
 	for _, i := range []int{0, 1, 2, 1} {
 		c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[i], false)
 	}
-	// A span in the slice comes to own the closure, then the installs move.
+	// A span in the slice comes to own the closure, then the slice fills.
 	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[2], true)
 	for i := 3; i < n; i++ {
 		c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[i], false)
 	}
-	// Spans already in the map merge there, and a later write doesn't demote.
+	// Spans already recorded merge, and a later write doesn't demote.
 	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[n-1], true)
 	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[n-1], false)
 	c.recordSessionResultInstallSpanLocked(ctx, "test-session", owner.id, spanCtxs[2], false)
