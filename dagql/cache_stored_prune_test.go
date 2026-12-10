@@ -237,7 +237,7 @@ func TestPoolEstimateCountsTheStoredRootsClosure(t *testing.T) {
 	var want int64
 	for _, size := range sizes {
 		require.Positive(t, size, "a merged record has its size")
-		want += size + cacheMetadataResultEstimatedBytes
+		want += size + cacheStoredValueEstimatedBytes
 	}
 	require.Equal(t, 2, estimate.ResultCount, "R and P; not the service, which only its sender's holding keeps")
 	require.Equal(t, want, estimate.EstimatedBytes)

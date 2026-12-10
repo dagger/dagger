@@ -117,9 +117,23 @@ type CacheRetentionDrop struct {
 }
 
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 3072
+	// cacheMetadataResultEstimatedBytes is what an entry costs the engine's
+	// heap besides its term and class: the entry and its value, and for an
+	// entry that owns snapshots or was evaluated lazily, which the estimate
+	// does not tell apart, its share of the snapshot manager's records, of
+	// the lease and snapshot records in the metadata store, and of its lazy
+	// evaluation state. Measured over the entries that agent steps left in
+	// an engine's cache, by its live heap after a collection: 7.7 KiB an
+	// entry in all for a function making directories (6 entries a step,
+	// half of them owning a snapshot), 10.6 KiB for the reload of a
+	// workspace's modules (226 entries a file written).
+	cacheMetadataResultEstimatedBytes    int64 = 8192
 	cacheMetadataTermEstimatedBytes      int64 = 512
 	cacheMetadataClassSlotEstimatedBytes int64 = 768
+	// cacheStoredValueEstimatedBytes is what a value of a blob-backed cache
+	// costs besides its record: such a cache holds no snapshots and
+	// evaluates nothing, and the measurement above says nothing of it.
+	cacheStoredValueEstimatedBytes int64 = 3072
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL

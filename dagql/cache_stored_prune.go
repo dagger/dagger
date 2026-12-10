@@ -206,7 +206,7 @@ func (c *Cache) storedPoolLocked() map[sharedResultID]*sharedResult {
 // storedValueBytes is what the memory stage counts for a value of a
 // blob-backed cache. Requires egraphMu.
 func (res *sharedResult) storedValueBytes() int64 {
-	return res.storedRecordBytes + cacheMetadataResultEstimatedBytes
+	return res.storedRecordBytes + cacheStoredValueEstimatedBytes
 }
 
 // poolEstimateLocked is the memory stage's measure of a blob-backed cache:
