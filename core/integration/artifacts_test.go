@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -1574,6 +1576,46 @@ func composeArtifactAgents(ctx context.Context, c *dagger.Client, ws *core.Works
 		return nil, err
 	}
 	return core.Ref[*core.LLM](core.NewQuery(c), id), nil
+}
+
+// What a check reads is part of its identity: two overlays of one checkout
+// that differ in a file the check reads through its +defaultPath argument have
+// two checks, each with its own result.
+func (ArtifactsSuite) TestChecksOfOverlaysReadTheirOwnFiles(ctx context.Context, t *testctx.T) {
+	dir := t.TempDir()
+	for path, contents := range map[string]string{
+		"dagger.toml":             "[modules.tool]\nsource = \"./tool\"\n",
+		"tool/dagger-module.toml": "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n",
+		"tool/main.dang": `type Tool {
+  verify(src: Directory! @defaultPath(path: "/src")): Void @check {
+    if (src.file("a.txt").contents != "ok") { raise "a.txt does not say ok" }
+    null
+  }
+}`,
+		"src/a.txt": "ok",
+	} {
+		file := filepath.Join(dir, path)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte(contents), 0o600))
+	}
+	// A directory outside a git checkout is a workspace with no modules.
+	initGitRepo(ctx, t, dir)
+	c := connect(ctx, t, dagger.WithWorkdir(dir))
+	checkout := core.NewQuery(c).CurrentWorkspace()
+	check := func(contents string) (core.ID, bool) {
+		overlay := checkout.WithNewFile("src/a.txt", contents)
+		check := artifactValue[*core.Check](ctx, t, c, overlay.Artifacts().FilterURI("dag://tool/verify").One())
+		id, err := check.ID(ctx)
+		require.NoError(t, err)
+		pass, err := check.Pass(ctx)
+		require.NoError(t, err)
+		return id, pass
+	}
+	passingID, passing := check("ok")
+	failingID, failing := check("not ok")
+	require.NotEqual(t, passingID, failingID)
+	require.True(t, passing)
+	require.False(t, failing)
 }
 
 func (ArtifactsSuite) TestCheckCachePolicy(ctx context.Context, t *testctx.T) {
