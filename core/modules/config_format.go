@@ -11,7 +11,8 @@ import (
 type ModuleEntrypointKind string
 
 const (
-	ModuleEntrypointKindDang ModuleEntrypointKind = "dang"
+	ModuleEntrypointKindDang   ModuleEntrypointKind = "dang"
+	ModuleEntrypointKindNative ModuleEntrypointKind = "native"
 )
 
 // ModuleManifestV2 is the version 2 dagger-module.toml schema. The presence of
@@ -34,7 +35,7 @@ type ModuleManifestV2 struct {
 // ModuleEntrypointConfig selects and configures a module entrypoint.
 type ModuleEntrypointConfig struct {
 	Kind   ModuleEntrypointKind `json:"kind" toml:"kind"`
-	Source string               `json:"source" toml:"source"`
+	Source string               `json:"source" toml:"source,omitempty"`
 }
 
 // CurrentModuleConfigWithUserFields is the public schema for dagger-module.toml.
