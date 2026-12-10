@@ -1,0 +1,30 @@
+Expected stderr:
+
+CHECKS  ✘ 1 failed
+✘ testSummary X.Xs ERROR
+  ! nested test failed
+  TESTS
+    ✘ github.com/dagger/dagger/dagql/idtui/viztest FAIL
+    ✘ viztest › TestProvision FAIL
+    ✘ viztest › TestProvision › TestEngineGC FAIL
+    ✘ viztest › TestProvision › TestEngineGC › docker FAIL
+
+    ✘ viztest › TestProvision › TestEngineGC › docker › cleanup FAIL
+          cleanup: unable to garbage collect engine
+
+    ∅ viztest › TestProvision › skipped test 01 SKIP
+          skipped test 01 log line 1
+          skipped test 01 log line 2
+
+    ∅ viztest › TestProvision › skipped test 02 SKIP
+          skipped test 02 log line 1
+          skipped test 02 log line 2
+
+    ✘ 1 failed
+    ∅ 2 skipped
+    ✔ 2 passed
+
+RUN LOCALLY
+  dagger check "testSummary"
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

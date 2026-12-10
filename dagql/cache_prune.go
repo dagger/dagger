@@ -1,0 +1,1581 @@
+package dagql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/slog"
+)
+
+type pruneCandidate struct {
+	resultID      sharedResultID
+	entry         CacheUsageEntry
+	expiresAtUnix int64
+}
+
+type pruneUsageIdentityState struct {
+	sizeBytes    int64
+	aliveMembers int
+	ownerID      sharedResultID
+}
+
+type pruneSnapshotResult struct {
+	resultID          sharedResultID
+	incomingCount     int64
+	deps              []sharedResultID
+	offers            []offerOwnerID
+	directResultBytes int64
+	usageIdentities   []string
+	// entry is the entry's usage, without its call label, which only the
+	// entries a pass removes take (prunePlanLabels). frame is its call frame
+	// as the snapshot read it, which the label and the log of a removed
+	// entry read.
+	entry                    CacheUsageEntry
+	frame                    entryFrame
+	hasPersistedEdge         bool
+	persistedEdgeUnpruneable bool
+	// imageHeld is that the engine's image ships the result: its merge at
+	// start gave the result an image holding.
+	imageHeld     bool
+	expiresAtUnix int64
+}
+
+type pruneSnapshotOwner struct {
+	holds int64
+	slots int64
+	deps  []sharedResultID
+	bytes int64
+}
+
+type pruneSnapshot struct {
+	owners          map[offerOwnerID]pruneSnapshotOwner
+	results         map[sharedResultID]pruneSnapshotResult
+	usageIdentities map[string]pruneUsageIdentityState
+	usedBytes       int64
+}
+
+type prunePlanEntry struct {
+	candidate    pruneCandidate
+	reclaimBytes int64
+}
+
+// prunePlanLabels returns the call label of each entry the plan removes,
+// as the usage report names it (cacheUsageDagqlCallLocked), read before the
+// plan removes any of them: so a removed entry whose receiver the same pass
+// removes is labelled with its receiver's type, as before. Only the entries
+// a pass removes are labelled, since only they are reported and logged. A
+// frame held compressed is decoded first, outside egraphMu.
+func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry) map[sharedResultID]string {
+	frames := make(map[sharedResultID]*ResultCall, len(plan))
+	for _, planEntry := range plan {
+		snapRes, ok := snapshot.results[planEntry.candidate.resultID]
+		if !ok {
+			continue
+		}
+		if frame, err := snapRes.frame.decode(); err == nil && frame != nil {
+			frames[planEntry.candidate.resultID] = frame
+		}
+	}
+	labels := make(map[sharedResultID]string, len(frames))
+	read := c.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	for id, frame := range frames {
+		labels[id] = c.cacheUsageDagqlCallOfLocked(frame)
+	}
+	return labels
+}
+
+type pruneSimulationState struct {
+	remainingOwnerHolds       map[offerOwnerID]int64
+	remainingIncomingCount    map[sharedResultID]int64
+	aliveCountByUsageIdentity map[string]int
+	sizeBytesByUsageIdentity  map[string]int64
+	collected                 map[sharedResultID]struct{}
+}
+
+var errCacheUsageChanged = errors.New("cache usage population changed during sampling")
+
+type pruneSnapshotMode uint8
+
+const (
+	pruneSnapshotDisk pruneSnapshotMode = iota
+	pruneSnapshotMetadata
+	pruneCancellationCheckInterval = 256
+)
+
+type pruneCancellationChecker struct {
+	ctx  context.Context
+	work uint64
+}
+
+func newPruneCancellationChecker(ctx context.Context) *pruneCancellationChecker {
+	if ctx.Done() == nil {
+		return nil
+	}
+	return &pruneCancellationChecker{ctx: ctx}
+}
+
+func (checker *pruneCancellationChecker) checkNow() error {
+	if checker == nil {
+		return nil
+	}
+	return checker.ctx.Err()
+}
+
+func (checker *pruneCancellationChecker) check() error {
+	checker.work++
+	if checker.work == 1 || checker.work%pruneCancellationCheckInterval == 0 {
+		return checker.ctx.Err()
+	}
+	return nil
+}
+
+func metadataDirectResultBytes(estimate CacheMetadataEstimate) int64 {
+	if estimate.ResultCount <= 0 {
+		return 0
+	}
+	sharedGraphBytes := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
+	return cacheMetadataResultEstimatedBytes +
+		(sharedGraphBytes+int64(estimate.ResultCount)-1)/int64(estimate.ResultCount)
+}
+
+// MetadataPruneOption adjusts one PruneMetadataEstimate.
+type MetadataPruneOption func(*metadataPruneOptions)
+
+type metadataPruneOptions struct {
+	overshootAllowance int64
+}
+
+// WithOvershootAllowance gives a metadata prune the allowance that
+// CachePrunePolicy.OvershootAllowance gives a prune: it passes over a root
+// whose removal would free more than the bytes down to the target plus
+// allowance, unless that leaves the estimate over its maximum.
+func WithOvershootAllowance(allowance int64) MetadataPruneOption {
+	return func(o *metadataPruneOptions) { o.overshootAllowance = allowance }
+}
+
+// PruneMetadataEstimate removes cold persisted roots when the coarse DAGQL
+// structural estimate exceeds maximumBytes. It deliberately skips physical
+// usage measurement and returns only aggregate information.
+func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetBytes int64, opts ...MetadataPruneOption) (report CacheMetadataPruneReport, rerr error) {
+	var options metadataPruneOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	started := time.Now()
+	report.MaximumEstimatedBytes = maximumBytes
+	report.TargetEstimatedBytes = targetBytes
+	defer func() {
+		if c != nil && c.changes != nil {
+			// A pass releases the graph lock between its drops; what they
+			// changed is handed back once it ends.
+			c.lockGraphFor(ctx, workUpkeep)
+			c.takeChangesLocked(&report.Change)
+			c.egraphMu.Unlock()
+		}
+		report.Duration = time.Since(started)
+		if report.Triggered && c != nil {
+			c.traceMetadataPruneFinished(ctx, report, rerr)
+			metadataPruneLog(ctx, report, rerr)
+		}
+	}()
+
+	if c == nil {
+		return report, fmt.Errorf("metadata prune: nil cache")
+	}
+	if maximumBytes <= 0 {
+		return report, fmt.Errorf("metadata prune: maximum estimated bytes must be positive")
+	}
+	if targetBytes <= 0 || targetBytes >= maximumBytes {
+		return report, fmt.Errorf("metadata prune: target estimated bytes must be positive and lower than maximum")
+	}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
+	step := c.lockGraphAs(ctx, "dagql.prune.metadataEstimate")
+	// Classes that ended since the last collection, joined into another or
+	// made and never used, hold no entry: they are freed before the
+	// estimate counts them, as the next collection would free them.
+	c.freeEndedEqClassesLocked()
+	report.Before = c.metadataPruneEstimateLocked()
+	report.AfterPrune = report.Before
+	if report.Before.EstimatedBytes <= maximumBytes {
+		c.unlockGraphAs(step)
+		return report, nil
+	}
+	report.Triggered = true
+	c.traceMetadataPruneStarted(ctx, maximumBytes, targetBytes)
+	c.unlockGraphAs(step)
+
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+
+	pruneCtx := withMetadataPruneContext(ctx)
+	checker := newPruneCancellationChecker(pruneCtx)
+	activeRoots, err := c.snapshotSessionResultIDsCancelable(checker)
+	if err != nil {
+		return report, err
+	}
+	directResultBytes := metadataDirectResultBytes(report.Before)
+	snapshot, err := c.snapshotPruneStateCancelable(activeRoots, pruneSnapshotMetadata, directResultBytes, checker)
+	if err != nil {
+		return report, err
+	}
+	activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
+	if err != nil {
+		return report, err
+	}
+	candidates, err := c.collectPruneCandidatesCancelable(
+		pruneCtx,
+		-1,
+		snapshot,
+		activeClosure,
+		CachePrunePolicy{All: true},
+		time.Now(),
+		checker,
+	)
+	if err != nil {
+		return report, err
+	}
+	report.CandidateCount = len(candidates)
+
+	reclaimTarget := report.Before.EstimatedBytes - targetBytes
+	required := report.Before.EstimatedBytes - maximumBytes
+	plan, simulatedReclaimed, simulatedCollected, err := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, reclaimTarget, required, options.overshootAllowance, checker)
+	if err != nil {
+		return report, err
+	}
+	report.PlannedRootCount = len(plan)
+	report.SimulatedStructuralBytes = simulatedReclaimed
+	report.SimulatedCollectedResultCount = simulatedCollected
+	report.CandidatesExhausted = len(plan) == len(candidates) && simulatedReclaimed < reclaimTarget
+
+	for _, planEntry := range plan {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		droppedAt, removed, droppedValues, err := c.removePrunedEdge(pruneCtx, planEntry.candidate.resultID)
+		report.DroppedValues += droppedValues
+		if removed {
+			report.RemovedPersistedRootCount++
+			report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
+		}
+		if err != nil {
+			return report, err
+		}
+	}
+
+	step = c.lockGraphAs(ctx, "dagql.prune.metadataMeasure")
+	report.AfterPrune = c.metadataPruneEstimateLocked()
+	c.unlockGraphAs(step)
+
+	if report.RemovedPersistedRootCount > 0 && c.snapshotGC != nil {
+		report.SnapshotGCAttempted = true
+		if err := c.snapshotGC(pruneCtx); err != nil {
+			return report, fmt.Errorf("snapshot gc after metadata prune: %w", err)
+		}
+		report.SnapshotGCSucceeded = true
+	}
+
+	return report, nil
+}
+
+// metadataPruneEstimateLocked is what the memory stage measures: an engine's
+// structural estimate, or a blob-backed cache's pool (poolEstimateLocked).
+// Requires egraphMu.
+func (c *Cache) metadataPruneEstimateLocked() CacheMetadataEstimate {
+	if c.blobBacked {
+		return c.poolEstimateLocked()
+	}
+	return c.cacheMetadataEstimateLocked()
+}
+
+func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err error) {
+	attrs := []any{
+		"triggered", report.Triggered,
+		"maximumEstimatedBytes", report.MaximumEstimatedBytes,
+		"targetEstimatedBytes", report.TargetEstimatedBytes,
+		"beforeEstimatedBytes", report.Before.EstimatedBytes,
+		"beforeResults", report.Before.ResultCount,
+		"beforeTerms", report.Before.TermCount,
+		"beforeClassSlots", report.Before.ClassSlotCount,
+		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
+		"afterPruneResults", report.AfterPrune.ResultCount,
+		"afterPruneTerms", report.AfterPrune.TermCount,
+		"afterPruneClassSlots", report.AfterPrune.ClassSlotCount,
+		"candidateCount", report.CandidateCount,
+		"plannedRootCount", report.PlannedRootCount,
+		"simulatedCollectedResultCount", report.SimulatedCollectedResultCount,
+		"simulatedStructuralBytes", report.SimulatedStructuralBytes,
+		"removedPersistedRootCount", report.RemovedPersistedRootCount,
+		"droppedValues", report.DroppedValues,
+		"candidatesExhausted", report.CandidatesExhausted,
+		"snapshotGCAttempted", report.SnapshotGCAttempted,
+		"snapshotGCSucceeded", report.SnapshotGCSucceeded,
+		"duration", report.Duration,
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err)
+	}
+	slog.InfoContext(ctx, "dagql metadata prune finished", attrs...)
+}
+
+// measurePruneState measures result sizes and snapshots the prune state for
+// a policy. ok=false means the measurement was incomplete and the policy is
+// deferred.
+func (c *Cache) measurePruneState(ctx context.Context, policyIdx int) (map[sharedResultID]struct{}, pruneSnapshot, bool, error) {
+	activeRoots := c.snapshotSessionResultIDs()
+	// A blob-backed cache measures its blobs from its stored parts, in the
+	// snapshot below.
+	if !c.blobBacked {
+		if err := c.measureAllResultSizes(ctx); err != nil {
+			if err == errCacheUsageChanged {
+				slog.Debug("dagql prune defer policy: incomplete usage measurement", "policyIndex", policyIdx)
+				return nil, pruneSnapshot{}, false, nil
+			}
+			return nil, pruneSnapshot{}, false, err
+		}
+	}
+	snapshot, err := c.snapshotPruneStateCancelable(activeRoots, pruneSnapshotDisk, 0, newPruneCancellationChecker(ctx))
+	if err == errCacheUsageChanged {
+		// Unknown identity membership could overstate physical reclaim.
+		slog.Debug("dagql prune defer policy: incomplete identity population", "policyIndex", policyIdx)
+		return nil, pruneSnapshot{}, false, nil
+	}
+	if err != nil {
+		return nil, pruneSnapshot{}, false, err
+	}
+	return activeRoots, snapshot, true, nil
+}
+
+func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePruneReport, error) {
+	report, err := c.prune(ctx, policies)
+	if c.changes != nil {
+		// A run releases the graph lock between its drops; what they changed
+		// is handed back once it ends.
+		c.lockGraphFor(ctx, workUpkeep)
+		c.takeChangesLocked(&report.Change)
+		c.egraphMu.Unlock()
+	}
+	return report, err
+}
+
+// logPrunedResult logs an entry a prune removed: its call's label, as the
+// snapshot read its frame, and the frame's recipe digest and arguments.
+func (c *Cache) logPrunedResult(planEntry prunePlanEntry, snapRes pruneSnapshotResult, label string) {
+	digest := ""
+	args := []string(nil)
+	if frame, err := snapRes.frame.decode(); err == nil && frame != nil {
+		callFrame := frame.clone()
+		if dig, err := callFrame.deriveRecipeDigest(c); err == nil {
+			digest = dig.String()
+		}
+		args = pruneLogCallArgs(callFrame.Args)
+	}
+	slog.Info("dagql pruned result",
+		"resultID", planEntry.candidate.resultID,
+		"call", label,
+		"digest", digest,
+		"args", args,
+		"description", snapRes.entry.Description,
+		"measuredSizeBytes", snapRes.entry.SizeBytes,
+		"reclaimedBytes", planEntry.reclaimBytes)
+}
+
+// prune is Prune's run.
+func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePruneReport, error) {
+	report := CachePruneReport{}
+	if len(policies) == 0 {
+		return report, nil
+	}
+	// A blob-backed cache keeps the bytes its disk stage measures, the
+	// distinct blobs of its pool (cache_pool_measure.go): it measures only
+	// when a policy will act on them, to plan what to drop.
+	if c.blobBacked {
+		step := c.readLockGraphAs(ctx, "dagql.prune.decide", workUpkeep)
+		used := c.pool.blobBytes
+		c.runlockGraphAs(&step)
+		if !slices.ContainsFunc(policies, func(policy CachePrunePolicy) bool {
+			target, _ := pruneTargetBytes(policy, used)
+			return target > 0
+		}) {
+			return report, nil
+		}
+	}
+
+	now := time.Now()
+	var (
+		activeRoots map[sharedResultID]struct{}
+		snapshot    pruneSnapshot
+		// measured reports that snapshot is still usable. Measuring is most
+		// of the cost of a pass and holds E, so a later policy reuses it to
+		// decide it has nothing to do; most passes remove nothing.
+		measured bool
+	)
+	for policyIdx, policy := range policies {
+		if c.testBeforePrunePolicy != nil {
+			c.testBeforePrunePolicy(policyIdx)
+		}
+		fresh := false
+		if !measured {
+			var ok bool
+			var err error
+			activeRoots, snapshot, ok, err = c.measurePruneState(ctx, policyIdx)
+			if err != nil {
+				return report, err
+			}
+			if !ok {
+				continue
+			}
+			measured, fresh = true, true
+		}
+
+		targetBytes, _ := pruneTargetBytes(policy, snapshot.usedBytes)
+		if targetBytes > 0 && !fresh {
+			// Results published since the reused measurement may retain what
+			// this policy would remove, so measure again before planning.
+			var ok bool
+			var err error
+			activeRoots, snapshot, ok, err = c.measurePruneState(ctx, policyIdx)
+			if err != nil {
+				return report, err
+			}
+			if !ok {
+				measured = false
+				continue
+			}
+			targetBytes, _ = pruneTargetBytes(policy, snapshot.usedBytes)
+		}
+		if targetBytes <= 0 {
+			slog.Debug("dagql prune skip policy: no reclaim target",
+				"policyIndex", policyIdx,
+				"usedBytes", snapshot.usedBytes)
+			continue
+		}
+
+		activeClosure := pruneActiveClosure(snapshot, activeRoots)
+		candidates := c.collectPruneCandidates(ctx, policyIdx, snapshot, activeClosure, policy, now)
+		if len(candidates) == 0 {
+			continue
+		}
+
+		plan, plannedReclaim, _, _ := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, targetBytes, pruneRequiredBytes(policy, snapshot.usedBytes), policy.OvershootAllowance, nil)
+		if len(plan) == 0 {
+			continue
+		}
+
+		labels := c.prunePlanLabels(snapshot, plan)
+		policyReclaimed := int64(0)
+		policyApplied := 0
+		for _, planEntry := range plan {
+			snapRes, ok := snapshot.results[planEntry.candidate.resultID]
+			if ok {
+				c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+			}
+			droppedAt, removed, droppedValues, err := c.removePrunedEdge(ctx, planEntry.candidate.resultID)
+			report.DroppedValues += droppedValues
+			if removed {
+				report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
+			}
+			if err != nil {
+				return report, err
+			}
+			if !removed {
+				continue
+			}
+			if ok {
+				c.tracePrunePersistedEdgeRemoved(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
+			}
+			policyApplied++
+			label := labels[planEntry.candidate.resultID]
+			if ok {
+				c.logPrunedResult(planEntry, snapRes, label)
+			}
+			selectedEntry := planEntry.candidate.entry
+			selectedEntry.DagqlCall = label
+			selectedEntry.SizeBytes = planEntry.reclaimBytes
+			report.Entries = append(report.Entries, selectedEntry)
+			report.ReclaimedBytes += planEntry.reclaimBytes
+			policyReclaimed += planEntry.reclaimBytes
+		}
+
+		if policyApplied > 0 {
+			measured = false
+			slog.Debug("dagql prune applied plan",
+				"policyIndex", policyIdx,
+				"plannedCandidates", len(plan),
+				"appliedCandidates", policyApplied,
+				"plannedReclaimedBytes", plannedReclaim,
+				"appliedReclaimedBytes", policyReclaimed,
+				"policyTargetBytes", targetBytes)
+		}
+	}
+
+	if len(report.Entries) > 0 && c.snapshotGC != nil {
+		if err := c.snapshotGC(ctx); err != nil {
+			return report, fmt.Errorf("snapshot gc after prune: %w", err)
+		}
+	}
+
+	return report, nil
+}
+
+func (c *Cache) snapshotPruneState(mode pruneSnapshotMode, directResultBytes int64) pruneSnapshot {
+	snapshot, _ := c.snapshotPruneStateCancelable(nil, mode, directResultBytes, nil)
+	return snapshot
+}
+
+func (c *Cache) snapshotPruneStateCancelable(
+	activeRoots map[sharedResultID]struct{},
+	mode pruneSnapshotMode,
+	directResultBytes int64,
+	checker *pruneCancellationChecker,
+) (_ pruneSnapshot, rerr error) {
+	ctx := context.Background()
+	if checker != nil {
+		ctx = checker.ctx
+	}
+	var usage *cacheUsageSnapshot
+	if mode == pruneSnapshotDisk && !c.blobBacked {
+		var err error
+		usage, err = c.collectUsageMeasurementInputs(ctx, false)
+		if err != nil {
+			return pruneSnapshot{}, err
+		}
+		defer func() {
+			if err := usage.close(ctx); err != nil {
+				rerr = errors.Join(rerr, err)
+			}
+		}()
+	}
+	if usage != nil {
+		step := c.lockGraphAs(ctx, "dagql.prune.snapshot")
+		defer c.unlockGraphAs(step)
+	} else {
+		step := c.readLockGraphAs(ctx, "dagql.prune.snapshot", workUpkeep)
+		defer c.runlockGraphAs(&step)
+	}
+	if c.blobBacked {
+		var blobs *storedBlobUsage
+		if mode == pruneSnapshotDisk {
+			var err error
+			if blobs, err = c.storedBlobUsageLocked(checker); err != nil {
+				return pruneSnapshot{}, err
+			}
+		}
+		return c.snapshotPruneStateLocked(activeRoots, mode, directResultBytes, checker, nil, blobs)
+	}
+	identities, err := c.pruneUsageIdentitiesLocked(usage)
+	if err != nil {
+		return pruneSnapshot{}, err
+	}
+	return c.snapshotPruneStateLocked(activeRoots, mode, directResultBytes, checker, identities, nil)
+}
+
+// pruneUsageIdentitiesLocked removes measurement holds and validates the live
+// identity population before any graph or ownership counts are copied.
+func (c *Cache) pruneUsageIdentitiesLocked(usage *cacheUsageSnapshot) (map[sharedResultID][]string, error) {
+	identities := make(map[sharedResultID][]string)
+	if usage == nil {
+		return identities, nil
+	}
+	usage.releaseLocked(context.Background())
+	identities, err := usage.finalizeLocked()
+	if err != nil {
+		return nil, err
+	}
+	c.publishUsageMeasurementsLocked(usage, identities)
+	return identities, nil
+}
+
+func (c *Cache) snapshotPruneStateLocked(
+	activeRoots map[sharedResultID]struct{},
+	mode pruneSnapshotMode,
+	directResultBytes int64,
+	checker *pruneCancellationChecker,
+	identities map[sharedResultID][]string,
+	blobs *storedBlobUsage,
+) (pruneSnapshot, error) {
+	snapshot := pruneSnapshot{
+		results:         make(map[sharedResultID]pruneSnapshotResult, len(c.resultsByID)),
+		owners:          make(map[offerOwnerID]pruneSnapshotOwner, len(c.offerOwners)),
+		usageIdentities: make(map[string]pruneUsageIdentityState),
+	}
+	if err := checker.checkNow(); err != nil {
+		return pruneSnapshot{}, err
+	}
+	if len(c.resultsByID) == 0 {
+		return snapshot, nil
+	}
+
+	for id, owner := range c.offerOwners {
+		copy := pruneSnapshotOwner{holds: owner.holds, slots: owner.slots}
+		for dep := range offerOwnershipChildrenLocked(owner) {
+			copy.deps = append(copy.deps, dep.id)
+		}
+		if mode == pruneSnapshotMetadata {
+			copy.bytes = offerMetadataBytes(owner)
+		}
+		snapshot.owners[id] = copy
+	}
+
+	if mode == pruneSnapshotDisk {
+		identities = snapshot.useStoredBlobs(identities, blobs)
+		if err := c.snapshotPruneDiskUsageIdentitiesLocked(&snapshot, identities, blobs, checker); err != nil {
+			return pruneSnapshot{}, err
+		}
+	}
+
+	for resID, res := range c.resultsByID {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return pruneSnapshot{}, err
+			}
+		}
+		if res == nil {
+			continue
+		}
+		state := res.loadPayloadState()
+		incoming, prunable := c.pruneIncomingLocked(res, state)
+		if !prunable {
+			continue
+		}
+		createdAt := state.createdAtUnixNano
+		lastUsedAt := state.lastUsedAtUnixNano
+		if createdAt == 0 {
+			createdAt = lastUsedAt
+		}
+		if lastUsedAt == 0 {
+			lastUsedAt = createdAt
+		}
+		_, activelyUsed := activeRoots[resID]
+
+		deps := make([]sharedResultID, 0, len(res.deps))
+		for _, depID := range res.deps {
+			if checker != nil {
+				if err := checker.check(); err != nil {
+					return pruneSnapshot{}, err
+				}
+			}
+			deps = append(deps, depID)
+		}
+		if len(deps) > 1 {
+			if err := sortPruneResultIDsCancelable(deps, checker); err != nil {
+				return pruneSnapshot{}, err
+			}
+		}
+
+		edge, hasPersistedEdge := c.persistedEdgesByResult[resID]
+		_, image := res.imageHoldingLocked()
+		snapshotResult := pruneSnapshotResult{
+			resultID:      resID,
+			incomingCount: incoming,
+			deps:          deps,
+			entry: CacheUsageEntry{
+				CreatedTimeUnixNano:       createdAt,
+				MostRecentUseTimeUnixNano: lastUsedAt,
+				ActivelyUsed:              activelyUsed,
+			},
+			hasPersistedEdge:         hasPersistedEdge,
+			persistedEdgeUnpruneable: edge.unpruneable,
+			imageHeld:                image != nil,
+			expiresAtUnix:            edge.expiresAtUnix,
+		}
+		if mode == pruneSnapshotMetadata {
+			direct := c.pruneDirectBytesLocked(res, directResultBytes)
+			snapshotResult.directResultBytes = direct
+			snapshotResult.entry.SizeBytes = direct
+		} else {
+			usageIdentities := identities[resID]
+			sizeBytes := int64(0)
+			for _, measured := range blobs.measuredSizes(res, usageIdentities) {
+				if checker != nil {
+					if err := checker.check(); err != nil {
+						return pruneSnapshot{}, err
+					}
+				}
+				if measured > 0 {
+					sizeBytes += measured
+				}
+			}
+			recordTypes := cacheUsageRecordTypesFromMap(res.cacheUsageRecordTypeByID)
+			recordType := cacheUsagePrimaryRecordType(recordTypes, handleString(res.recordType))
+			description := handleString(res.description)
+			if description == "" {
+				description = fmt.Sprintf("dagql cache result %d", resID)
+			}
+			snapshotResult.usageIdentities = usageIdentities
+			snapshotResult.entry.ID = fmt.Sprintf("dagql.result.%d", resID)
+			snapshotResult.entry.Description = description
+			snapshotResult.entry.RecordType = recordType
+			snapshotResult.entry.RecordTypes = recordTypes
+			snapshotResult.entry.SizeBytes = sizeBytes
+			snapshotResult.frame = res.entryFrameLocked()
+			if blobs == nil {
+				snapshot.usedBytes += sizeBytes
+			}
+		}
+		for child := range c.resultOwnershipChildrenLocked(res) {
+			if child.owner != nil {
+				snapshotResult.offers = append(snapshotResult.offers, child.owner.id)
+			}
+		}
+		snapshot.results[resID] = snapshotResult
+	}
+
+	if err := checker.checkNow(); err != nil {
+		return pruneSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// useStoredBlobs returns the usage identities the disk stage counts: for a
+// blob-backed cache, whose usage is blobs, its values' blobs, with the used
+// bytes the pool's distinct blobs; otherwise identities as they are.
+func (snapshot *pruneSnapshot) useStoredBlobs(identities map[sharedResultID][]string, blobs *storedBlobUsage) map[sharedResultID][]string {
+	if blobs == nil {
+		return identities
+	}
+	snapshot.usedBytes = blobs.poolBytes
+	return blobs.byResult
+}
+
+// pruneIncomingLocked returns the ownership a prune's simulation counts for
+// res, and whether res has anything to free. A prune of a blob-backed cache
+// goes through holdings (dropPrunedValuesLocked): an entry with no value has
+// nothing to free, and a value is kept by its other owners only. Requires
+// egraphMu.
+func (c *Cache) pruneIncomingLocked(res *sharedResult, state sharedResultPayloadState) (int64, bool) {
+	if !c.blobBacked {
+		return res.incomingOwnershipCount.Load(), true
+	}
+	if !state.hasValue && state.persistedEnvelope == nil {
+		return 0, false
+	}
+	return res.incomingOwnershipCount.Load() - res.engineHoldingsLocked(), true
+}
+
+// pruneDirectBytesLocked is what the memory stage frees with res: an
+// engine's uniform share and its payload, or a blob-backed cache's value's
+// own bytes. Requires egraphMu.
+func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform int64) int64 {
+	if c.blobBacked {
+		return res.storedValueBytes()
+	}
+	return uniform + res.payloadBytes.Load()
+}
+
+// measuredSizes returns the disk stage's sizes of res's usage identities: its
+// measured snapshots on an engine, its blobs on a blob-backed cache (blobs
+// set).
+func (blobs *storedBlobUsage) measuredSizes(res *sharedResult, identities []string) map[string]int64 {
+	if blobs == nil {
+		return res.cacheUsageSizeByIdentity
+	}
+	sizes := make(map[string]int64, len(identities))
+	for _, identity := range identities {
+		sizes[identity] = blobs.sizes[identity]
+	}
+	return sizes
+}
+
+func (c *Cache) snapshotPruneDiskUsageIdentitiesLocked(snapshot *pruneSnapshot, identities map[sharedResultID][]string, blobs *storedBlobUsage, checker *pruneCancellationChecker) error {
+	for resID, res := range c.resultsByID {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
+		if res == nil {
+			continue
+		}
+		for _, usageIdentity := range identities[resID] {
+			if checker != nil {
+				if err := checker.check(); err != nil {
+					return err
+				}
+			}
+			identityState := snapshot.usageIdentities[usageIdentity]
+			if identityState.ownerID == 0 || resID < identityState.ownerID {
+				identityState.ownerID = resID
+			}
+			sizeBytes, ok := res.cacheUsageSizeByIdentity[usageIdentity]
+			if blobs != nil {
+				sizeBytes, ok = blobs.sizes[usageIdentity], true
+			}
+			if ok && sizeBytes > identityState.sizeBytes {
+				identityState.sizeBytes = sizeBytes
+			}
+			identityState.aliveMembers++
+			snapshot.usageIdentities[usageIdentity] = identityState
+		}
+	}
+	return nil
+}
+
+func pruneActiveClosure(snapshot pruneSnapshot, activeRoots map[sharedResultID]struct{}) map[sharedResultID]struct{} {
+	closure, _ := pruneActiveClosureCancelable(snapshot, activeRoots, nil)
+	return closure
+}
+
+func pruneActiveClosureCancelable(
+	snapshot pruneSnapshot,
+	activeRoots map[sharedResultID]struct{},
+	checker *pruneCancellationChecker,
+) (map[sharedResultID]struct{}, error) {
+	if err := checker.checkNow(); err != nil {
+		return nil, err
+	}
+
+	closure := make(map[sharedResultID]struct{}, len(activeRoots))
+	stack := make([]sharedResultID, 0, len(activeRoots))
+	for _, owner := range snapshot.owners {
+		if owner.holds > owner.slots {
+			stack = append(stack, owner.deps...)
+		}
+	}
+	for resultID := range activeRoots {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
+		stack = append(stack, resultID)
+	}
+
+	for len(stack) > 0 {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
+		n := len(stack) - 1
+		curID := stack[n]
+		stack = stack[:n]
+		if _, seen := closure[curID]; seen {
+			continue
+		}
+		closure[curID] = struct{}{}
+		cur, ok := snapshot.results[curID]
+		if !ok {
+			continue
+		}
+		for _, id := range cur.offers {
+			stack = append(stack, snapshot.owners[id].deps...)
+		}
+		for _, depID := range cur.deps {
+			if checker != nil {
+				if err := checker.check(); err != nil {
+					return nil, err
+				}
+			}
+			stack = append(stack, depID)
+		}
+	}
+
+	if err := checker.checkNow(); err != nil {
+		return nil, err
+	}
+	return closure, nil
+}
+
+func (c *Cache) collectPruneCandidates(ctx context.Context, policyIndex int, snapshot pruneSnapshot, activeClosure map[sharedResultID]struct{}, policy CachePrunePolicy, now time.Time) []pruneCandidate {
+	candidates, _ := c.collectPruneCandidatesCancelable(ctx, policyIndex, snapshot, activeClosure, policy, now, nil)
+	return candidates
+}
+
+func (c *Cache) collectPruneCandidatesCancelable(
+	ctx context.Context,
+	policyIndex int,
+	snapshot pruneSnapshot,
+	activeClosure map[sharedResultID]struct{},
+	policy CachePrunePolicy,
+	now time.Time,
+	checker *pruneCancellationChecker,
+) ([]pruneCandidate, error) {
+	if err := checker.checkNow(); err != nil {
+		return nil, err
+	}
+	cutoffUnixNano := int64(0)
+	if policy.KeepDuration > 0 {
+		cutoffUnixNano = now.Add(-policy.KeepDuration).UnixNano()
+	}
+
+	candidates := make([]pruneCandidate, 0, len(snapshot.results))
+	for resultID, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
+		if !res.hasPersistedEdge {
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "no_persisted_edge", res)
+			continue
+		}
+		if res.persistedEdgeUnpruneable {
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "unpruneable", res)
+			continue
+		}
+		// What the engine's image ships is part of the engine: the built-in
+		// SDKs' files can't be made again, and the pre-built builds would cost
+		// every later module load their compile. The image's merge gives
+		// them their holding at every start; it isn't saved, so an older
+		// image's results, which no merge holds, prune as any other.
+		if res.imageHeld {
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "image_entry", res)
+			continue
+		}
+		switch {
+		case resultInActiveClosure(activeClosure, resultID):
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "active_closure", res)
+			continue
+		case cutoffUnixNano > 0 && entryRecentlyUsed(res.entry, cutoffUnixNano) && !persistedEdgeExpired(now, persistedEdge{expiresAtUnix: res.expiresAtUnix}):
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "recently_used_and_not_expired", res)
+			continue
+		case !cachePrunePolicyMatchesEntry(policy, res.entry):
+			c.tracePruneCandidateSkipped(ctx, policyIndex, "policy_filter", res)
+			continue
+		}
+		candidates = append(candidates, pruneCandidate{
+			resultID:      resultID,
+			entry:         res.entry,
+			expiresAtUnix: res.expiresAtUnix,
+		})
+	}
+
+	if err := sortPruneCandidatesCancelable(candidates, now, checker); err != nil {
+		return nil, err
+	}
+
+	return candidates, nil
+}
+
+type pruneSortCancellation struct {
+	err error
+}
+
+func sortPruneResultIDsCancelable(resultIDs []sharedResultID, checker *pruneCancellationChecker) error {
+	if checker == nil {
+		slices.Sort(resultIDs)
+		return nil
+	}
+	return sortPruneSliceCancelable(resultIDs, checker, func(a, b sharedResultID) int {
+		switch {
+		case a < b:
+			return -1
+		case a > b:
+			return 1
+		default:
+			return 0
+		}
+	})
+}
+
+func sortPruneCandidatesCancelable(candidates []pruneCandidate, now time.Time, checker *pruneCancellationChecker) error {
+	return sortPruneSliceCancelable(candidates, checker, func(a, b pruneCandidate) int {
+		return comparePruneCandidates(a, b, now)
+	})
+}
+
+func sortPruneSliceCancelable[S ~[]E, E any](items S, checker *pruneCancellationChecker, compare func(E, E) int) (rerr error) {
+	if checker == nil {
+		slices.SortFunc(items, compare)
+		return nil
+	}
+
+	// slices.SortFunc cannot return an error from its comparator. Use a private
+	// sentinel to stop it immediately on cancellation, while preserving every
+	// unrelated panic. The partially ordered slice is discarded by the caller.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			canceled, ok := recovered.(pruneSortCancellation)
+			if !ok {
+				panic(recovered)
+			}
+			rerr = canceled.err
+		}
+	}()
+
+	slices.SortFunc(items, func(a, b E) int {
+		if err := checker.check(); err != nil {
+			panic(pruneSortCancellation{err: err})
+		}
+		return compare(a, b)
+	})
+	return checker.checkNow()
+}
+
+func comparePruneCandidates(a, b pruneCandidate, now time.Time) int {
+	if aExpired, bExpired := persistedEdgeExpired(now, persistedEdge{expiresAtUnix: a.expiresAtUnix}), persistedEdgeExpired(now, persistedEdge{expiresAtUnix: b.expiresAtUnix}); aExpired != bExpired {
+		if aExpired {
+			return -1
+		}
+		return 1
+	}
+	if a.entry.MostRecentUseTimeUnixNano != b.entry.MostRecentUseTimeUnixNano {
+		if a.entry.MostRecentUseTimeUnixNano < b.entry.MostRecentUseTimeUnixNano {
+			return -1
+		}
+		return 1
+	}
+	if a.entry.CreatedTimeUnixNano != b.entry.CreatedTimeUnixNano {
+		if a.entry.CreatedTimeUnixNano < b.entry.CreatedTimeUnixNano {
+			return -1
+		}
+		return 1
+	}
+	if a.entry.SizeBytes != b.entry.SizeBytes {
+		if a.entry.SizeBytes > b.entry.SizeBytes {
+			return -1
+		}
+		return 1
+	}
+	switch {
+	case a.entry.ID < b.entry.ID:
+		return -1
+	case a.entry.ID > b.entry.ID:
+		return 1
+	case a.resultID < b.resultID:
+		return -1
+	case a.resultID > b.resultID:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func buildPrunePlan(snapshot pruneSnapshot, candidates []pruneCandidate, targetBytes int64) ([]prunePlanEntry, int64, int) {
+	plan, reclaimed, collected, _ := buildPrunePlanCancelable(snapshot, candidates, targetBytes, nil)
+	return plan, reclaimed, collected
+}
+
+// buildPrunePlanWithAllowanceCancelable plans like buildPrunePlanCancelable,
+// oldest first until needBytes are freed, but passes over a candidate whose
+// removal would take what the plan has freed past needBytes plus allowance,
+// and tries the next. A plan that passed over candidates must still free
+// requiredBytes, what its caller can't do without; when it can't, the plan
+// is the plain oldest-first one. A zero allowance is the plain plan
+// (CachePrunePolicy.OvershootAllowance).
+func buildPrunePlanWithAllowanceCancelable(
+	snapshot pruneSnapshot,
+	candidates []pruneCandidate,
+	needBytes, requiredBytes, allowance int64,
+	checker *pruneCancellationChecker,
+) ([]prunePlanEntry, int64, int, error) {
+	if allowance <= 0 || needBytes > math.MaxInt64-allowance {
+		return buildPrunePlanCancelable(snapshot, candidates, needBytes, checker)
+	}
+	if err := checker.checkNow(); err != nil {
+		return nil, 0, 0, err
+	}
+	if len(candidates) == 0 {
+		return nil, 0, 0, nil
+	}
+	sim, err := newPruneSimulationStateCancelable(snapshot, checker)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	limit := needBytes + allowance
+	plan := make([]prunePlanEntry, 0, len(candidates))
+	var reclaimed int64
+	var collected int
+	for _, candidate := range candidates {
+		if reclaimed >= needBytes {
+			break
+		}
+		var undo pruneSimulationUndo
+		immediateReclaim, immediateCollected, err := sim.applyCandidateCancelable(snapshot, candidate.resultID, checker, &undo)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if reclaimed+immediateReclaim > limit {
+			undo.rollback()
+			continue
+		}
+		plan = append(plan, prunePlanEntry{candidate: candidate, reclaimBytes: immediateReclaim})
+		reclaimed += immediateReclaim
+		collected += immediateCollected
+	}
+	if reclaimed < requiredBytes {
+		return buildPrunePlanCancelable(snapshot, candidates, needBytes, checker)
+	}
+	if err := checker.checkNow(); err != nil {
+		return nil, 0, 0, err
+	}
+	return plan, reclaimed, collected, nil
+}
+
+func buildPrunePlanCancelable(
+	snapshot pruneSnapshot,
+	candidates []pruneCandidate,
+	targetBytes int64,
+	checker *pruneCancellationChecker,
+) ([]prunePlanEntry, int64, int, error) {
+	if err := checker.checkNow(); err != nil {
+		return nil, 0, 0, err
+	}
+	if len(candidates) == 0 {
+		return nil, 0, 0, nil
+	}
+	sim, err := newPruneSimulationStateCancelable(snapshot, checker)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	plan := make([]prunePlanEntry, 0, len(candidates))
+	var reclaimed int64
+	var collected int
+	for _, candidate := range candidates {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		immediateReclaim, immediateCollected, err := sim.applyCandidateCancelable(snapshot, candidate.resultID, checker, nil)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		plan = append(plan, prunePlanEntry{
+			candidate:    candidate,
+			reclaimBytes: immediateReclaim,
+		})
+		reclaimed += immediateReclaim
+		collected += immediateCollected
+		if reclaimed >= targetBytes {
+			break
+		}
+	}
+	if err := checker.checkNow(); err != nil {
+		return nil, 0, 0, err
+	}
+	return plan, reclaimed, collected, nil
+}
+
+func newPruneSimulationStateCancelable(snapshot pruneSnapshot, checker *pruneCancellationChecker) (pruneSimulationState, error) {
+	state := pruneSimulationState{
+		remainingIncomingCount:    make(map[sharedResultID]int64, len(snapshot.results)),
+		remainingOwnerHolds:       make(map[offerOwnerID]int64, len(snapshot.owners)),
+		aliveCountByUsageIdentity: make(map[string]int, len(snapshot.usageIdentities)),
+		sizeBytesByUsageIdentity:  make(map[string]int64, len(snapshot.usageIdentities)),
+		collected:                 make(map[sharedResultID]struct{}),
+	}
+	for id, owner := range snapshot.owners {
+		state.remainingOwnerHolds[id] = owner.holds
+	}
+	for resultID, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return pruneSimulationState{}, err
+			}
+		}
+		state.remainingIncomingCount[resultID] = res.incomingCount
+	}
+	for identity, identityState := range snapshot.usageIdentities {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return pruneSimulationState{}, err
+			}
+		}
+		state.aliveCountByUsageIdentity[identity] = identityState.aliveMembers
+		state.sizeBytesByUsageIdentity[identity] = identityState.sizeBytes
+	}
+	return state, nil
+}
+
+// pruneSimulationUndo takes back what one applyCandidateCancelable did to the
+// simulation, newest change first, so a plan can pass over a candidate.
+type pruneSimulationUndo []func()
+
+func (u *pruneSimulationUndo) record(restore func()) {
+	*u = append(*u, restore)
+}
+
+func (u pruneSimulationUndo) rollback() {
+	for i := len(u) - 1; i >= 0; i-- {
+		u[i]()
+	}
+}
+
+func (s *pruneSimulationState) applyCandidateCancelable(
+	snapshot pruneSnapshot,
+	resultID sharedResultID,
+	checker *pruneCancellationChecker,
+	undo *pruneSimulationUndo,
+) (int64, int, error) {
+	if checker != nil {
+		if err := checker.check(); err != nil {
+			return 0, 0, err
+		}
+	}
+	curCount, ok := s.remainingIncomingCount[resultID]
+	if !ok {
+		return 0, 0, nil
+	}
+	if undo != nil {
+		undo.record(func() { s.remainingIncomingCount[resultID] = curCount })
+	}
+	s.remainingIncomingCount[resultID] = curCount - 1
+
+	queue := make([]sharedResultID, 0, 1)
+	if curCount-1 == 0 {
+		queue = append(queue, resultID)
+	}
+
+	var reclaimed int64
+	var collected int
+	for len(queue) > 0 {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return 0, 0, err
+			}
+		}
+		curID := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+
+		if _, seen := s.collected[curID]; seen {
+			continue
+		}
+		if s.remainingIncomingCount[curID] != 0 {
+			continue
+		}
+		s.collected[curID] = struct{}{}
+		if undo != nil {
+			undo.record(func() { delete(s.collected, curID) })
+		}
+		collected++
+
+		cur, ok := snapshot.results[curID]
+		if !ok {
+			continue
+		}
+		reclaimed += cur.directResultBytes
+		for _, identity := range cur.usageIdentities {
+			if checker != nil {
+				if err := checker.check(); err != nil {
+					return 0, 0, err
+				}
+			}
+			alive := s.aliveCountByUsageIdentity[identity] - 1
+			if undo != nil {
+				undo.record(func() { s.aliveCountByUsageIdentity[identity] = alive + 1 })
+			}
+			s.aliveCountByUsageIdentity[identity] = alive
+			if alive == 0 {
+				reclaimed += s.sizeBytesByUsageIdentity[identity]
+			}
+		}
+
+		deps := slices.Clone(cur.deps)
+		for _, id := range cur.offers {
+			holds := s.remainingOwnerHolds[id]
+			if undo != nil {
+				undo.record(func() { s.remainingOwnerHolds[id] = holds })
+			}
+			s.remainingOwnerHolds[id]--
+			if s.remainingOwnerHolds[id] == 0 {
+				owner := snapshot.owners[id]
+				deps = append(deps, owner.deps...)
+				reclaimed += owner.bytes
+			}
+		}
+		for _, depID := range deps {
+			if checker != nil {
+				if err := checker.check(); err != nil {
+					return 0, 0, err
+				}
+			}
+			depCount, ok := s.remainingIncomingCount[depID]
+			if !ok {
+				continue
+			}
+			before := depCount
+			if undo != nil {
+				undo.record(func() { s.remainingIncomingCount[depID] = before })
+			}
+			depCount--
+			s.remainingIncomingCount[depID] = depCount
+			if depCount == 0 {
+				queue = append(queue, depID)
+			}
+		}
+	}
+
+	return reclaimed, collected, nil
+}
+
+func resultInActiveClosure(activeClosure map[sharedResultID]struct{}, resultID sharedResultID) bool {
+	if len(activeClosure) == 0 {
+		return false
+	}
+	_, blocked := activeClosure[resultID]
+	return blocked
+}
+
+func persistedEdgeExpired(now time.Time, edge persistedEdge) bool {
+	return edge.expiresAtUnix > 0 && now.Unix() >= edge.expiresAtUnix
+}
+
+func entryRecentlyUsed(entry CacheUsageEntry, cutoffUnixNano int64) bool {
+	mostRecentUse := entry.MostRecentUseTimeUnixNano
+	if mostRecentUse == 0 {
+		mostRecentUse = entry.CreatedTimeUnixNano
+	}
+	return mostRecentUse >= cutoffUnixNano
+}
+
+func pruneLogCallArgs(args []*ResultCallArg) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	formatted := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		formatted = append(formatted, arg.Name+"="+pruneLogLiteralValue(arg, arg.Value, 3))
+	}
+	if len(formatted) == 0 {
+		return nil
+	}
+	return formatted
+}
+
+func pruneLogLiteralValue(arg *ResultCallArg, lit *ResultCallLiteral, depth int) string {
+	if arg != nil && arg.IsSensitive {
+		return "<sensitive>"
+	}
+	if depth <= 0 {
+		return "<max-depth>"
+	}
+	if lit == nil {
+		return "null"
+	}
+	switch lit.Kind {
+	case ResultCallLiteralKindNull:
+		return "null"
+	case ResultCallLiteralKindBool:
+		if lit.BoolValue {
+			return "true"
+		}
+		return "false"
+	case ResultCallLiteralKindInt:
+		return strconv.FormatInt(lit.IntValue, 10)
+	case ResultCallLiteralKindFloat:
+		return strconv.FormatFloat(lit.FloatValue, 'g', -1, 64)
+	case ResultCallLiteralKindString:
+		return strconv.Quote(pruneLogTruncateString(lit.StringValue, 120))
+	case ResultCallLiteralKindBytes:
+		return call.DisplayBytes(lit.BytesValue)
+	case ResultCallLiteralKindEnum:
+		return lit.EnumValue
+	case ResultCallLiteralKindDigestedString:
+		if lit.DigestedStringDigest == "" {
+			return "digest:<missing>"
+		}
+		return "digest:" + lit.DigestedStringDigest.String()
+	case ResultCallLiteralKindResultRef:
+		switch {
+		case lit.ResultRef == nil:
+			return "result:<missing>"
+		case lit.ResultRef.ResultID != 0:
+			return "result:" + strconv.FormatUint(lit.ResultRef.ResultID, 10)
+		case lit.ResultRef.Call != nil:
+			if field, err := resultCallIdentityField(lit.ResultRef.Call); err == nil && field != "" {
+				return "inline:" + field
+			}
+			return "inline_call"
+		default:
+			return "result:<missing>"
+		}
+	case ResultCallLiteralKindList:
+		limit := len(lit.ListItems)
+		if limit > 5 {
+			limit = 5
+		}
+		items := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			items = append(items, pruneLogLiteralValue(nil, lit.ListItems[i], depth-1))
+		}
+		if len(lit.ListItems) > limit {
+			items = append(items, fmt.Sprintf("...(+%d)", len(lit.ListItems)-limit))
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	case ResultCallLiteralKindObject:
+		limit := len(lit.ObjectFields)
+		if limit > 5 {
+			limit = 5
+		}
+		fields := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			field := lit.ObjectFields[i]
+			if field == nil {
+				continue
+			}
+			fields = append(fields, field.Name+":"+pruneLogLiteralValue(field, field.Value, depth-1))
+		}
+		if len(lit.ObjectFields) > limit {
+			fields = append(fields, fmt.Sprintf("...(+%d)", len(lit.ObjectFields)-limit))
+		}
+		return "{" + strings.Join(fields, ", ") + "}"
+	default:
+		return "<unknown>"
+	}
+}
+
+func pruneLogTruncateString(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return s[:maxLen]
+	}
+	return s[:maxLen-3] + "..."
+}
+
+func pruneTargetBytes(policy CachePrunePolicy, usedBytes int64) (int64, bool) {
+	target := int64(0)
+	thresholdTriggered := false
+	thresholdConfigured := policy.MaxUsedSpace > 0 ||
+		policy.ReservedSpace > 0 ||
+		policy.MinFreeSpace > 0 ||
+		policy.TargetSpace > 0
+
+	keepTargetBytes := int64(0)
+	hasKeepTarget := false
+	addKeepTarget := func(keepBytes int64) {
+		if keepBytes < 0 {
+			keepBytes = 0
+		}
+		if !hasKeepTarget || keepBytes > keepTargetBytes {
+			keepTargetBytes = keepBytes
+		}
+		hasKeepTarget = true
+	}
+	if policy.MaxUsedSpace > 0 && usedBytes > policy.MaxUsedSpace {
+		thresholdTriggered = true
+		addKeepTarget(max(policy.MaxUsedSpace, policy.ReservedSpace))
+	}
+	if policy.MinFreeSpace > 0 && policy.CurrentFreeSpace < policy.MinFreeSpace {
+		thresholdTriggered = true
+		target = max(target, policy.MinFreeSpace-policy.CurrentFreeSpace)
+	}
+	if hasKeepTarget && usedBytes > keepTargetBytes {
+		target = max(target, usedBytes-keepTargetBytes)
+	}
+	if thresholdTriggered && policy.TargetSpace > 0 && usedBytes > policy.TargetSpace {
+		target = max(target, usedBytes-max(policy.TargetSpace, policy.ReservedSpace))
+	}
+	if !thresholdTriggered && !thresholdConfigured && (policy.All || len(policy.Filters) > 0) {
+		return math.MaxInt64, false
+	}
+
+	return target, thresholdTriggered
+}
+
+// pruneRequiredBytes is the part of pruneTargetBytes that a policy can't do
+// without: the bytes over its maximum (or reserved space) and under its
+// minimum free space, leaving out the target it prunes down to.
+func pruneRequiredBytes(policy CachePrunePolicy, usedBytes int64) int64 {
+	required := int64(0)
+	if policy.MaxUsedSpace > 0 && usedBytes > policy.MaxUsedSpace {
+		required = max(required, usedBytes-max(policy.MaxUsedSpace, policy.ReservedSpace))
+	}
+	if policy.MinFreeSpace > 0 && policy.CurrentFreeSpace < policy.MinFreeSpace {
+		required = max(required, policy.MinFreeSpace-policy.CurrentFreeSpace)
+	}
+	return required
+}
+
+func cachePrunePolicyMatchesEntry(policy CachePrunePolicy, entry CacheUsageEntry) bool {
+	if policy.All {
+		return true
+	}
+	if len(policy.Filters) == 0 {
+		return true
+	}
+	for _, filter := range policy.Filters {
+		if !cachePruneFilterMatchesEntry(filter, entry) {
+			return false
+		}
+	}
+	return true
+}
+
+func cachePruneFilterMatchesEntry(filter string, entry CacheUsageEntry) bool {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		return false
+	}
+
+	if strings.Contains(filter, ",") {
+		clauses := strings.Split(filter, ",")
+		recordTypeFilter := true
+		recordTypeMatch := false
+		for _, clause := range clauses {
+			key, value, ok := strings.Cut(clause, "==")
+			if !ok {
+				recordTypeFilter = false
+				break
+			}
+			key = strings.TrimSpace(strings.ToLower(key))
+			if key != "type" && key != "recordtype" {
+				recordTypeFilter = false
+				break
+			}
+			if cacheUsageEntryRecordTypeMatches(entry, strings.TrimSpace(value)) {
+				recordTypeMatch = true
+			}
+		}
+		if recordTypeFilter {
+			return recordTypeMatch
+		}
+	}
+
+	key, value, ok := strings.Cut(filter, "==")
+	if !ok {
+		return false
+	}
+	key = strings.TrimSpace(strings.ToLower(key))
+	value = strings.TrimSpace(value)
+	switch key {
+	case "id":
+		return entry.ID == value
+	case "type", "recordtype":
+		return cacheUsageEntryRecordTypeMatches(entry, value)
+	case "description":
+		return entry.Description == value
+	case "inuse":
+		want, err := strconv.ParseBool(value)
+		return err == nil && entry.ActivelyUsed == want
+	default:
+		return false
+	}
+}
+
+func cacheUsageEntryRecordTypeMatches(entry CacheUsageEntry, value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, recordType := range entry.RecordTypes {
+		if recordType == value {
+			return true
+		}
+	}
+	return entry.RecordType == value
+}
+
+func max(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

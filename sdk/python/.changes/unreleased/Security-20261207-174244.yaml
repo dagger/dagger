@@ -1,0 +1,6 @@
+kind: Security
+body: Require httpcore 1.0.9 or later so HTTP parsing uses the h11 fix for CVE-2025-43859.
+time: 2026-12-07T17:42:44Z
+custom:
+    Author: matipan
+    PR: "15376"

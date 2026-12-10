@@ -1,0 +1,78 @@
+pub description = "Toolchain to release the Dagger Ruby libraries, which dagger/ruby-sdk builds"
+
+type RubyClientDev {
+  """
+  Workspace
+  """
+  let ws: Workspace!
+
+  """
+  The gems a release publishes, built by dagger/ruby-sdk: dagger-sdk, the SDK
+  library, and dagger-clients-core, the core client generated from this
+  workspace's API
+  """
+  libraries(
+    """
+    The version of the libraries, without a leading "v"
+    """
+    version: String!,
+  ): Directory! {
+    rubySdk.libraries.dist(version, engineSchema(ws: self.ws).introspectionJson)
+  }
+
+  """
+  Check that the gems a release publishes build, install and load alone
+  """
+  releaseDryRun: Void @check {
+    rubySdk.libraries.check(libraries("1.0.0-beta.99"))
+  }
+
+  """
+  Push the gems to RubyGems, dagger-sdk first, skipping a gem the registry
+  already has at that version
+  """
+  release(
+    """
+    Source git tag to release
+    """
+    sourceTag: String!,
+    """
+    RubyGems API key with the push scope
+    """
+    apiKey: Secret!,
+    """
+    RubyGems base URL
+    """
+    url: String! = "https://rubygems.org",
+  ): Void {
+    let version = sourceTag.trimPrefix("v")
+    container
+      .from("ruby:4.0-slim@sha256:ccc3afdcf3fdf474e7faea6b82ee071e5744c1c045bbf126cc9ecd407f8ce0df")
+      .withDirectory("/dist", libraries(version))
+      .withSecretVariable("GEM_HOST_API_KEY", apiKey)
+      .withEnvVariable("RUBYGEMS_URL", url)
+      .withEnvVariable("VERSION", version.replace("-", "."))
+      .withNewFile("/publish.sh", publishScript)
+      .withExec(["sh", "/publish.sh"])
+      .sync
+    null
+  }
+
+  """
+  CI passes a secret that does not exist as an empty one, so the key is
+  checked before anything is pushed. A gem the registry has is skipped, so a
+  release that failed between the two pushes can run again.
+  """
+  let publishScript: String! = """
+set -eu
+: "${GEM_HOST_API_KEY:?the RubyGems API key is empty}"
+for name in dagger-sdk dagger-clients-core; do
+  status="$(ruby -rnet/http -e 'print Net::HTTP.get_response(URI(ARGV[0])).code' "$RUBYGEMS_URL/api/v2/rubygems/$name/versions/$VERSION.json")"
+  case "$status" in
+    200) echo "$name $VERSION is already published" ;;
+    404) gem push --host "$RUBYGEMS_URL" "/dist/$name-$VERSION.gem" ;;
+    *) echo "$name $VERSION: RubyGems answered $status" >&2; exit 1 ;;
+  esac
+done
+"""
+}

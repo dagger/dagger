@@ -1,0 +1,46 @@
+Expected stdout:
+
+hey
+
+
+Expected stderr:
+
+✔ connect X.Xs
+├╴✔ starting engine X.Xs
+├╴✔ connecting to engine X.Xs
+│ ┃ XX:XX:XX INF connected name=xxxxxxxxxxxxx.xxxxxxxxxxxxx.dagger.local client-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx server-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx
+╰╴✔ starting session X.Xs
+
+✔ load workspace: . X.Xs
+✔ parsing command line arguments X.Xs
+
+$ viztest: Viztest! X.Xs CACHED
+✔ .dockerBuild: Container! X.Xs
+├╴✔ withNewFile Dockerfile (contents: "FROM busybox:1.35\nRUN echo the time is currently 20XX-XX-XX XX:XX:XX.XXXX +XXXX UTC m=+X.X\nRUN echo hello, world!\nRUN echo what is up?\nRUN echo im another layer\n") X.Xs
+╰╴✔ .dockerBuild(platform: "linux/ARCH"): Container! X.Xs
+  ├╴$ Container.from(address: "docker.io/library/busybox:1.35@sha256:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"): Container! X.Xs CACHED
+  │
+  ├╴✔ withExec /bin/sh -c 'echo the time is currently 20XX-XX-XX XX:XX:XX.XXXX +XXXX UTC m=+X.X' (disableDaggerInDagger: true) X.Xs
+  │ ┃ the time is currently 20XX-XX-XX XX:XX:XX.XXXX +XXXX UTC m=+X.X
+  ├╴○ withEnvVariable PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin X.Xs
+  ├╴○ withWorkdir / X.Xs
+  ├╴✔ withExec /bin/sh -c 'echo hello, world!' (disableDaggerInDagger: true) X.Xs
+  │ ┃ hello, world!
+  ├╴○ withEnvVariable PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin X.Xs
+  ├╴○ withWorkdir / X.Xs
+  ├╴✔ withExec /bin/sh -c 'echo what is up?' (disableDaggerInDagger: true) X.Xs
+  │ ┃ what is up?
+  ├╴○ withEnvVariable PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin X.Xs
+  ├╴○ withWorkdir / X.Xs
+  ├╴✔ withExec /bin/sh -c 'echo im another layer' (disableDaggerInDagger: true) X.Xs
+  │ ┃ im another layer
+  ├╴○ withEnvVariable PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin X.Xs
+  ├╴○ .withoutEntrypoint(keepDefaultArgs: true): Container! X.Xs
+  ╰╴✔ .withDefaultArgs(args: ["sh"]): Container! X.Xs
+✔ withExec echo hey X.Xs
+┃ hey
+✔ .stdout: String! X.Xs
+┃ hey
+
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

@@ -1,0 +1,13 @@
+name = "ruby-client-dev"
+engineVersion = "v0.21.9"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "engine-schema"
+  source = "../engine-schema"
+
+[[dependencies]]
+  name = "ruby-sdk"
+  source = "github.com/dagger/ruby-sdk@v1.5.1"

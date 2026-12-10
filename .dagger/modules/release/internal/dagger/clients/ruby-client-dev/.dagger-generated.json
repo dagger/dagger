@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "files": {
+    "dagger.gen.go": "d37078395f9f04088d5f11270ec4eec0b4c64d1550fd914c32bb9ecfbf0d8e53",
+    "ruby-client-dev.gen.go": "4ee025b3a985a83ca64afbd2d5c7d483611401735a1e253e1d55e5e94c5b5162"
+  }
+}

@@ -1,0 +1,430 @@
+"""
+Test suites to run.
+
+Diagnostics are off by default to avoid verbose log and goroutine dump overhead.
+Set the module's diagnostics option to enable verbose test output and dev-engine
+stacks at 15 and 25 minutes, for example:
+`dagger api call test-split --diagnostics test-workspaces`.
+"""
+type TestSplit {
+  """
+  Enable verbose test output and engine goroutine dumps at 15 and 25 minutes
+  """
+  diagnostics: Boolean! = false
+
+  let dumpAfter: [String!]! = if (diagnostics) { ["15m", "25m"] } else { [] }
+
+  """
+  Workspace
+  """
+  let ws: Workspace!
+
+  """
+  The engine's tests, to run against a test engine with the Go builds its
+  image's entries ship, as a release's: every engine a test starts from it is
+  as warm as a user's. A shard that loads no Go module goes without them: they
+  only make its image larger.
+  """
+  let tests(imageEntries: Boolean! = true): EngineTests! {
+    if (imageEntries) {
+      engineTests(ws: self.ws).withImageEntries
+    } else {
+      engineTests(ws: self.ws)
+    }
+  }
+
+  """
+  Lower-level API for running specific tests
+  """
+  pub testSpecific(
+    run: [String!]!,
+    ebpfProgs: [String!],
+    pkg: String! = "./core/integration",
+    race: Boolean,
+    timeout: String,
+    parallel: Int,
+    """
+    Run the privileged eBPF tests (Linux 6.15 or newer)
+    """
+    ebpf: Boolean,
+    """
+    Run against an engine with the Go builds its image's entries ship
+    """
+    imageEntries: Boolean! = true,
+  ): Void {
+    tests(imageEntries: imageEntries).test(parallel: parallel, timeout: timeout, race: race, run: run.join("|"), ebpfProgs: ebpfProgs, pkg: pkg, ebpf: ebpf, testVerbose: self.diagnostics, dumpAfter: self.dumpAfter)
+  }
+
+  let testCliEngineSpecific(
+    run: [String!]!,
+    ebpfProgs: [String!],
+    pkg: String! = "./core/integration",
+    race: Boolean,
+    imageEntries: Boolean! = true,
+  ): Void {
+    tests(imageEntries: imageEntries)
+      .withEngineConfig("worker.oci", [
+        "minFreeSpace = \"30%\"",
+        "maxUsedSpace = \"50%\"",
+      ].join("\n"))
+      .test(race: race, run: run.join("|"), ebpfProgs: ebpfProgs, pkg: pkg, testVerbose: self.diagnostics, dumpAfter: self.dumpAfter)
+  }
+
+  let testSkip(
+    skip: [String!]!,
+    ebpfProgs: [String!],
+    pkg: String! = "./core/integration",
+    race: Boolean,
+    parallel: Int,
+    imageEntries: Boolean! = true,
+  ): Void {
+    tests(imageEntries: imageEntries).test(parallel: parallel, race: race, skip: skip.join("|"), ebpfProgs: ebpfProgs, pkg: pkg, testVerbose: self.diagnostics, dumpAfter: self.dumpAfter)
+  }
+
+  """
+  Base integration tests not assigned to another shard
+  """
+  pub testBase: Void @check {
+    testSkip(
+      # Exact exclusions preserve similarly named suites and leave new suites
+      # in this catch-all shard until they are explicitly assigned elsewhere.
+      skip: [
+        "^TestCLI$",
+        "^TestCachePersistence$",
+        "^TestCall$",
+        "^TestContainer$",
+        "^TestDaggerCMD$",
+        "^TestDockerfile$",
+        "^TestElixir$",
+        "^TestEngine$",
+        "^TestGo$",
+        "^TestInterface$",
+        "^TestJava$",
+        "^TestLLM$",
+        "^TestLocalCache$",
+        "^TestModule$",
+        "^TestModuleConfig$",
+        "^TestModuleLoading$",
+        "^TestPHP$",
+        "^TestProvision$",
+        "^TestPython$",
+        "^TestShell$",
+        "^TestTelemetry$",
+        "^TestTypescript$",
+        "^TestWorkspace$",
+        "^TestWorkspaceAPI$",
+        "^TestWorkspaceCompat$",
+        "^TestWorkspaceLegacyDefaultPath$",
+        "^TestWorkspaceMigration$",
+        "^TestWorkspaceModules$",
+        "^TestWorkspaceSelection$",
+        "^TestAgentRestore$",
+        "^TestAgents$",
+        "^TestArtifacts$",
+        "^TestCache$",
+        "^TestCallIDRebuild$",
+        "^TestCommandHints$",
+        "^TestDaggerUpVerifyHarness$",
+        "^TestDang$",
+        "^TestDirectory$",
+        "^TestEnvFile$",
+        "^TestGPU$",
+        "^TestGenerators$",
+        "^TestGit$",
+        "^TestHTTP$",
+        "^TestHost$",
+        "^TestLegacy$",
+        "^TestListen$",
+        "^TestLocalDir$",
+        "^TestLockfile$",
+        "^TestRuntimeCodegen$",
+        "^TestSecretProvider$",
+        "^TestSequential$",
+        "^TestType$",
+      ],
+      race: true,
+      parallel: 16,
+    )
+  }
+
+  """
+  Base integration tests assigned to the additional shard
+  """
+  pub testBaseExtra: Void @check {
+    testSpecific(
+      run: [
+        "^TestAgentRestore$",
+        "^TestAgents$",
+        "^TestArtifacts$",
+        "^TestCache$",
+        "^TestCallIDRebuild$",
+        "^TestCommandHints$",
+        "^TestDaggerUpVerifyHarness$",
+        "^TestDang$",
+        "^TestDirectory$",
+        "^TestEnvFile$",
+        "^TestGPU$",
+        "^TestGenerators$",
+        "^TestGit$",
+        "^TestHTTP$",
+        "^TestHost$",
+        "^TestLegacy$",
+        "^TestListen$",
+        "^TestLocalDir$",
+        "^TestLockfile$",
+        "^TestRuntimeCodegen$",
+        "^TestSecretProvider$",
+        "^TestSequential$",
+        "^TestType$",
+      ],
+      race: true,
+      parallel: 16,
+    )
+  }
+
+  """
+  Package tests outside core/integration, with the engine fixtures preserved,
+  and internal/fastbolt's package tests, in a module of its own. The two run
+  at once.
+  """
+  pub testPackages: Void @check {
+    let ran = {{
+      packages: packageTests,
+      fastbolt: testFastbolt,
+    }}
+    null
+  }
+
+  let packageTests: Void {
+    testSkip(
+      # Preserve the old base exclusions: telemetry and CLI package suites
+      # already have dedicated checks, while similarly named tests still run.
+      skip: [
+        "^TestCLI$",
+        "^TestCachePersistence$",
+        "^TestCall$",
+        "^TestContainer$",
+        "^TestDaggerCMD$",
+        "^TestDockerfile$",
+        "^TestElixir$",
+        "^TestEngine$",
+        "^TestGo$",
+        "^TestInterface$",
+        "^TestJava$",
+        "^TestLLM$",
+        "^TestLocalCache$",
+        "^TestModule$",
+        "^TestModuleConfig$",
+        "^TestModuleLoading$",
+        "^TestPHP$",
+        "^TestProvision$",
+        "^TestPython$",
+        "^TestShell$",
+        "^TestTelemetry$",
+        "^TestTypescript$",
+        "^TestWorkspace$",
+        "^TestWorkspaceAPI$",
+        "^TestWorkspaceCompat$",
+        "^TestWorkspaceLegacyDefaultPath$",
+        "^TestWorkspaceMigration$",
+        "^TestWorkspaceModules$",
+        "^TestWorkspaceSelection$",
+      ],
+      # Every package of the engine's source with tests but core/integration
+      pkg: "./... !./core/integration",
+      race: true,
+      parallel: 4,
+      # It loads no Go module.
+      imageEntries: false,
+    )
+  }
+
+  """
+  internal/fastbolt, the engine's in-memory replacement for bbolt: its own
+  tests with the race detector, a save to a full filesystem, a differential
+  test against the real bbolt, and containerd's metadata and snapshot storage
+  tests run on it. testPackages runs it.
+  """
+  pub testFastbolt: Void {
+    engineTests(ws: self.ws).goEnv(cgo: true)
+      .withDirectory("hack/fastbolt-difftest", self.ws.directory("hack/fastbolt-difftest"))
+      .withMountedTemp("/small", size: 1048576)
+      .withEnvVariable("FASTBOLT_SMALL_FS", "/small")
+      .withExec(["sh", "-ec", """
+        root=$PWD
+        moddir() { GOFLAGS=-mod=mod go mod download -json "$1" | grep '"Dir":' | cut -d'"' -f4; }
+
+        cd "$root/internal/fastbolt"
+        go vet ./...
+        go test -race -count=1 ./...
+
+        # The real bbolt, renamed to realbolt so both can be imported at once.
+        real="$root/hack/fastbolt-difftest/realbolt"
+        rm -rf "$real"
+        cp -R "$(moddir go.etcd.io/bbolt@v1.4.3)" "$real"
+        chmod -R u+w "$real"
+        rm -rf "$real/cmd" "$real/tests"
+        find "$real" -name '*_test.go' -delete
+        sed -i '1s#.*#module realbolt#' "$real/go.mod"
+        find "$real" -name '*.go' -exec sed -i 's#"go.etcd.io/bbolt/#"realbolt/#g; s#"go.etcd.io/bbolt"#"realbolt"#g' {} +
+        cd "$root/hack/fastbolt-difftest"
+        go mod tidy
+        go test -count=1 -run TestDifferential ./...
+        go test -race -count=1 -run TestConcurrent ./...
+
+        # containerd's own metadata and snapshot storage tests, on the store,
+        # at the containerd version the engine uses.
+        cd "$root"
+        ctd=/tmp/containerd
+        cp -R "$(moddir "github.com/containerd/containerd/v2@$(go list -m -f '{{.Version}}' github.com/containerd/containerd/v2)")" "$ctd"
+        chmod -R u+w "$ctd"
+        cd "$ctd"
+        go mod edit -replace "go.etcd.io/bbolt=$root/internal/fastbolt"
+        go mod tidy
+        go test -count=1 ./core/metadata/... ./core/snapshots/storage/...
+        go test -race -count=1 -cpu=1,4,16 ./core/metadata/...
+      """])
+      .sync
+    null
+  }
+
+  """
+  Test Provision
+  """
+  pub testProvision: Void @check {
+    # It loads no Go module.
+    testSpecific(["TestProvision"], imageEntries: false)
+  }
+
+  """
+  Test Telemetry
+  """
+  pub testTelemetry: Void @check {
+    # Rendering goldens require their warmup cache to survive session teardown.
+    tests
+      .withEngineConfig("worker.oci", "gc = false")
+      .test(run: "^TestTelemetry$", pkg: "./dagql/idtui", testVerbose: self.diagnostics, dumpAfter: self.dumpAfter)
+    testSpecific(["^TestTelemetry$"])
+
+    null
+  }
+
+  """
+  Test Call and Shell
+  """
+  pub testCallAndShell: Void @check {
+    testSpecific(["^TestCall$", "^TestShell$"])
+    testSpecific(["^TestDaggerCMD$"], pkg: "./internal/cmd/dagger")
+
+    null
+  }
+
+  """
+  Test CLI Engine
+  """
+  pub testCliEngine: Void @check {
+    testCliEngineSpecific(["TestCLI", "TestEngine"])
+  }
+
+  """
+  Test cache persistence
+  """
+  pub testCachePersistence: Void @check {
+    testCliEngineSpecific(["TestCachePersistence"])
+  }
+
+  """
+  Test local cache
+  """
+  pub testLocalCache: Void @check {
+    # It loads no Go module.
+    testCliEngineSpecific(["TestLocalCache"], imageEntries: false)
+  }
+
+  """
+  Test Container
+  """
+  pub testContainer: Void @check {
+    testSpecific(["TestContainer", "TestDockerfile"])
+  }
+
+  """
+  Test Interface
+  """
+  pub testInterface: Void @check {
+    testSpecific(["TestInterface"])
+  }
+
+  """
+  Test LLM
+  """
+  pub testLlm: Void @check {
+    testSpecific(["TestLLM"])
+  }
+
+  """
+  Test Module Runtimes
+  """
+  pub testModuleRuntimes: Void @check {
+    testSpecific(["TestGo", "TestPython", "TestTypescript", "TestElixir", "TestPHP", "TestJava"])
+  }
+
+  """
+  Test Modules
+  """
+  pub testModules: Void @check {
+    testSpecific(["^TestModule$", "^TestModuleConfig$", "^TestModuleLoading$"])
+  }
+
+  """
+  Test Workspaces
+  """
+  pub testWorkspaces: Void @check {
+    testSpecific(["TestWorkspace"])
+  }
+
+  """
+  Test eBPF network accounting of engine subprocesses and executor workloads,
+  the exec_sched eBPF program's measurement of an exec, the trees of chains
+  imported onto overlayfs, whose whiteouts and opaque directories need
+  privileges, the declared git reads, whose git commands make mount
+  namespaces, and the declared fields run twice, some of which mount
+  snapshots, in a privileged test container
+  """
+  pub testEbpf: Void @check {
+    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema", ebpf: true, imageEntries: false)
+  }
+
+  """
+  Compare this tree's API at the view of the newest release below
+  internal/version/VERSION with that release's own API: a client of the
+  release must see no difference
+  """
+  pub testReleasedSchema: Void @check {
+    let repo = git("https://github.com/dagger/dagger")
+    let dump = "core/schema/released_schema_test.go"
+    let run = ["go", "test", "./core/schema", "-run", "^TestWriteReleasedViewSDL$", "-count=1"]
+    let branch = engineTests(ws: self.ws).goEnv
+      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
+      .withEnvVariable("RELEASED_SCHEMA_TAGS", repo.tags(patterns: ["refs/tags/v*"]).join(" "))
+      .withExec(run)
+    let version = branch.file("/tmp/version").contents
+    let released = engineTests(ws: self.ws)
+      .goEnv(source: repo.tag(version).tree.withFile(dump, self.ws.file(dump)))
+      .withEnvVariable("RELEASED_SCHEMA_OUT", "/tmp")
+      .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
+      .withExec(run)
+    branch
+      .withFile("/tmp/released.graphqls", released.file("/tmp/schema.graphqls"))
+      .withEnvVariable("RELEASED_SCHEMA_VERSION", version)
+      .withExec(["sh", "-c", """
+        diff -u /tmp/released.graphqls /tmp/schema.graphqls || {
+          echo "Lines with - are the API the $RELEASED_SCHEMA_VERSION release serves; lines with + are the API this tree serves at the $RELEASED_SCHEMA_VERSION view." >&2
+          echo "Gate the new API with View(AfterVersion(<next release from internal/version/VERSION>))." >&2
+          exit 1
+        }
+      """])
+      .sync
+    null
+  }
+}

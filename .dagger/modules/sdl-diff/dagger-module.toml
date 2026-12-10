@@ -1,0 +1,13 @@
+name = "sdl-diff"
+engineVersion = "v1.0.0-0"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "go"
+  source = "github.com/dagger/go@v0.5.0"
+
+[[dependencies]]
+  name = "wolfi"
+  source = "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"

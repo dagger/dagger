@@ -1,0 +1,24 @@
+Expected stderr:
+
+✔ connect X.Xs
+├╴✔ starting engine X.Xs
+├╴✔ connecting to engine X.Xs
+│ ┃ XX:XX:XX INF connected name=xxxxxxxxxxxxx.xxxxxxxxxxxxx.dagger.local client-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx server-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx
+╰╴✔ starting session X.Xs
+
+✔ load workspace: . X.Xs
+✔ parsing command line arguments X.Xs
+
+$ viztest: Viztest! X.Xs CACHED
+✔ .cachedExecs: Void X.Xs
+├╴$ container(platform: "linux/ARCH"): Container! X.Xs CACHED
+├╴$ .from(address: "alpine"): Container! X.Xs CACHED
+├╴$ withExec echo 'cached-execs cached for good' X.Xs CACHED
+├╴$ withExec echo 'im also cached for good' X.Xs CACHED
+├╴✔ withExec echo 'im a buster' '20XX-XX-XX XX:XX:XX.XXXX +XXXX UTC m=+X.X' X.Xs
+│ ┃ im a buster 20XX-XX-XX XX:XX:XX.XXXX +XXXX UTC m=+X.X
+├╴✔ withExec sleep 1 X.Xs
+╰╴✔ withExec echo 'im busted by that buster' X.Xs ⋯ waited X.Xs on sleep 1
+  ┃ im busted by that buster
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

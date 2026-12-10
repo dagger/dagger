@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "files": {
+    "alpine.gen.go": "cf5269c8c9a7c9795d8c433ec7f79e906cd4bcc70b920691768b39ad78400dba",
+    "dagger.gen.go": "6bf2add56aa9165da3e9d02dae79267a750426fca7c51d8c31978cd4d944a92b"
+  }
+}

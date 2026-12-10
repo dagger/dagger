@@ -1,0 +1,1137 @@
+package schema
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/images"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
+	"github.com/dagger/dagger/engine/client/pathutil"
+	"github.com/dagger/dagger/internal/buildkit/util/contentutil"
+	telemetry "github.com/dagger/otel-go"
+	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/engineutil"
+	"github.com/dagger/dagger/engine/filesync"
+	"github.com/dagger/dagger/engine/slog"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	enginetel "github.com/dagger/dagger/engine/telemetry"
+	"github.com/dagger/dagger/util/gitutil"
+)
+
+type hostSchema struct{}
+
+var _ SchemaResolvers = &hostSchema{}
+
+func (s *hostSchema) Install(srv *dagql.Server) {
+	dagql.Fields[*core.Query]{
+		dagql.Func("host", func(ctx context.Context, parent *core.Query, args struct{}) (*core.Host, error) {
+			return parent.NewHost(), nil
+		}).Doc(`Queries the host environment.`),
+
+		dagql.NodeFunc("__bundledDirectory", s.bundledDirectory).
+			Doc("The directory with this content digest that the engine image's entries hold, such as a built-in SDK's files. Fails when the image ships none: no other result answers, since a content digest is not a secret."),
+
+		dagql.NodeFunc("_engineImageBundle", s.engineImageBundle).
+			View(AfterVersion("v1.0.0-beta.26")).
+			Doc("The entries of results, exported for an engine image to ship: a directory's or file's snapshot, a container's image config and filesystem, and a Git module source's checkout. Returns the bundle an engine built from the image merges at start, and its blobs. Called by the engine image's build.").
+			Args(
+				dagql.Arg("results").Doc("The results to export."),
+				dagql.Arg("sourceDateEpoch").Doc(
+					`Clamp the times of every entry of the blobs to this time, so that the same files make the same blobs whenever they were written.`,
+					`Formatted in seconds following Unix epoch, as Container.publish's sourceDateEpoch.`),
+			),
+	}.Install(srv)
+
+	dagql.Fields[*core.Host]{
+		dagql.NodeFunc("directory", s.directory).
+			NotReplayable("Reads a directory from the originating client").
+			WithInput(dagql.RequestedCacheInput("noCache")).
+			Doc(`Accesses a directory on the host.`).
+			Args(
+				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
+				dagql.Arg("exclude").Doc(`Exclude artifacts that match the given pattern (e.g., ["node_modules/", ".git*"]).`),
+				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
+				dagql.Arg("noCache").Doc(`If true, the directory will always be reloaded from the host.`),
+				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory`),
+			),
+
+		dagql.NodeFunc("file", s.file).
+			NotReplayable("Reads a file from the originating client").
+			WithInput(dagql.RequestedCacheInput("noCache")).
+			Doc(`Accesses a file on the host.`).
+			Args(
+				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
+				dagql.Arg("noCache").Doc(`If true, the file will always be reloaded from the host.`),
+			),
+
+		dagql.NodeFunc("findUp", s.findUp).
+			WithInput(dagql.RequestedCacheInput("noCache")).
+			Doc(`Search for a file or directory by walking up the tree from system workdir. Return its relative path. If no match, return null`).
+			Args(
+				dagql.Arg("name").Doc(`name of the file or directory to search for`),
+			),
+
+		dagql.NodeFunc("unixSocket", s.socket).
+			NotReplayable("Uses a socket on the originating client").
+			WithInput(dagql.PerClientInput).
+			Doc(`Accesses a Unix socket on the host.`).
+			Args(
+				dagql.Arg("path").Doc(`Location of the Unix socket (e.g., "/var/run/docker.sock").`),
+			),
+
+		dagql.NodeFunc("_sshAuthSocket", s.sshAuthSocket).
+			WithInput(dagql.PerCallInput).
+			Doc(`Accesses the SSH auth socket on the host and returns a socket scoped to SSH identities.`).
+			Args(
+				dagql.Arg("source").Doc(`Optional source socket to scope. If not set, uses the caller's SSH_AUTH_SOCK.`),
+			),
+
+		dagql.Func("tunnel", s.tunnel).
+			WithInput(dagql.PerClientInput).
+			Doc(`Creates a tunnel that forwards traffic from the host to a service.`).
+			Args(
+				dagql.Arg("service").Doc(`Service to send traffic from the tunnel.`),
+				dagql.Arg("native").Doc(
+					`Map each service port to the same port on the host, as if the service were running natively.`,
+					`Note: enabling may result in port conflicts.`),
+				dagql.Arg("ports").Doc(
+					`Configure explicit port forwarding rules for the tunnel.`,
+					`If a port's frontend is unspecified or 0, a random port will be chosen
+					by the host.`,
+					`If no ports are given, all of the service's ports are forwarded. If
+					native is true, each port maps to the same port on the host. If native
+					is false, each port maps to a random port chosen by the host.`,
+					`If ports are given and native is true, the ports are additive.`),
+			),
+
+		dagql.NodeFunc("service", s.service).
+			WithInput(dagql.PerSessionInput).     // host services shouldn't cross sessions
+			WithInput(core.CachePerCallerModule). // services should be shared from different function calls in a module
+			Doc(`Creates a service that forwards traffic to a specified address via the host.`).
+			Args(
+				dagql.Arg("ports").Doc(
+					`Ports to expose via the service, forwarding through the host network.`,
+					`If a port's frontend is unspecified or 0, it defaults to the same as
+				the backend port.`,
+					`An empty set of ports is not valid; an error will be returned.`),
+				dagql.Arg("host").Doc(`Upstream host to forward traffic to.`),
+			),
+
+		dagql.NodeFunc("containerImage", s.containerImage).
+			WithInput(dagql.PerClientInput).
+			Doc(`Accesses a container image on the host.`).
+			Args(
+				dagql.Arg("name").Doc(`Name of the image to access.`),
+			),
+
+		dagql.NodeFunc("__gitDir", s.gitDir).
+			NotReplayable("Reconstructs a Git checkout from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) A canonical .git directory for the client checkout at path, reconstructed from the client's own git pack.`,
+				`The engine never interprets a host checkout's raw git layout (worktree/submodule pointer files, commondirs, separate git dirs): the client's own git packs the repository and the engine rebuilds a standalone .git from the pack.`,
+				`The reconstruction is shared by every client of the same host, and kept across sessions, until the checkout's refs move. A new state is built from the last one, from only the objects the checkout gained.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
+			),
+		dagql.NodeFunc("__glob", s.glob).
+			WithInput(dagql.PerClientInput).
+			Doc(`(Internal-only) The paths under path on the client's host that match pattern.`,
+				`Cached per client, like directory: callers reading a workspace on a client's host select it as that client, so every module call shares one walk per pattern.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path to match under.`),
+				dagql.Arg("pattern").Doc(`Pattern to match, relative to path.`),
+			),
+		dagql.NodeFunc("__gitCheckoutPin", s.gitCheckoutPin).
+			NotReplayable("Reads a Git checkout's state from the originating client").
+			WithInput(dagql.PerClientInput).
+			Doc(`(Internal-only) The ref state of the client checkout at path, read once per token: a session's stable view of a checkout that may move.`,
+				`Reading it also reconstructs that state (see __gitDir).`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
+				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
+			),
+	}.Install(srv)
+}
+
+type bundledDirectoryArgs struct {
+	Digest string `doc:"The directory's content digest."`
+}
+
+func (s *hostSchema) bundledDirectory(ctx context.Context, parent dagql.ObjectResult[*core.Query], args bundledDirectoryArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	dgst, err := digest.Parse(args.Digest)
+	if err != nil {
+		return inst, fmt.Errorf("bundled directory digest: %w", err)
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return inst, err
+	}
+	number, err := cache.ImageEntryByContent(dgst, (&core.Directory{}).Type().Name())
+	if err != nil {
+		return inst, fmt.Errorf("bundled directory: %w", err)
+	}
+	return dagql.NewID[*core.Directory](call.NewEngineResultID(number, call.NewType((&core.Directory{}).Type()))).Load(ctx, srv)
+}
+
+type hostDirectoryArgs struct {
+	Path string
+
+	core.CopyFilter
+	HostDirCacheConfig
+
+	GitIgnoreRoot      string   `internal:"true" default:""`
+	GitIgnoreOverrides string   `internal:"true" default:""`
+	FollowPaths        []string `internal:"true" default:"[]"`
+	Gitignore          bool     `default:"false"`
+}
+
+//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
+func (s *hostSchema) directory(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostDirectoryArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current query: %w", err)
+	}
+
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get client metadata: %w", err)
+	}
+
+	copyPath := path.Clean(args.Path)
+	initialAbsCopyPath, err := bk.AbsPath(ctx, copyPath)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get host absolute path for %s: %w", copyPath, err)
+	}
+
+	// Relpath is the actual path the user wants to copy, relative to the absRootCopyPath.
+	// If `args.GitIgnore` is set, absRootCopyPath changes to the .git directory location
+	// so we can load .gitignore patterns from there.
+	// Then we copy everything from relPathFromRoot which is the actual path the caller
+	// wants to copy.
+	absRootCopyPath := initialAbsCopyPath
+	relPathFromRoot := "."
+
+	if args.Gitignore {
+		// If `args.GitIgnoreRoot` is set, we use it as the root to load .gitignores
+		// patterns from.
+		// Otherwise, we search for a .git directory to be the new root.
+		if args.GitIgnoreRoot != "" {
+			gitRootPath := args.GitIgnoreRoot
+			absRootCopyPath, err = bk.AbsPath(ctx, gitRootPath)
+			if err != nil {
+				return inst, fmt.Errorf("failed to get absolute path from git ignore root %s: %w", gitRootPath, err)
+			}
+		} else {
+			dotGitPath, found, err := host.Self().FindUp(ctx, core.NewCallerStatFS(bk), initialAbsCopyPath, ".git")
+			if err != nil {
+				return inst, fmt.Errorf("failed to find up .git: %w", err)
+			}
+			if found {
+				absRootCopyPath = dotGitPath
+			}
+		}
+
+		// Compute the relative path to know what the caller actually wants to copy.
+		relPathFromRoot, err = filepath.Rel(absRootCopyPath, initialAbsCopyPath)
+		if err != nil {
+			return inst, fmt.Errorf("failed to get relative path from %q: %w", initialAbsCopyPath, err)
+		}
+	}
+
+	// If relPathFromRoot is different from the rootCopyPath, we include everything
+	// inside the relPathFromRoot directory by default.
+	includePatterns := make([]string, 0, 1+len(args.Include))
+	if relPathFromRoot != "." {
+		includePatterns = append(includePatterns, "!*", relPathFromRoot)
+	}
+	for _, include := range args.Include {
+		include, negative := strings.CutPrefix(include, "!")
+		if !filepath.IsLocal(include) {
+			continue
+		}
+		include = filepath.Join(relPathFromRoot, include)
+		if include == "." {
+			// we were told to include the directory itself, but include
+			// filters seem to ignore ".", so we replace it with the intention
+			// of "*"
+			include = "*"
+		}
+		if negative {
+			include = "!" + include
+		}
+		includePatterns = append(includePatterns, include)
+	}
+
+	excludePatterns := make([]string, 0, len(args.Exclude))
+	for _, exclude := range args.Exclude {
+		exclude, negative := strings.CutPrefix(exclude, "!")
+		if !filepath.IsLocal(exclude) {
+			continue
+		}
+		exclude = filepath.Join(relPathFromRoot, exclude)
+		if exclude == "." {
+			// we were told to exclude the directory itself, but exclude
+			// filters seem to ignore ".", so we replace it with the intention
+			// of "*"
+			exclude = "*"
+		}
+		if negative {
+			exclude = "!" + exclude
+		}
+		excludePatterns = append(excludePatterns, exclude)
+	}
+
+	ws, err := query.CurrentWorkspace(ctx)
+	if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
+		return inst, fmt.Errorf("failed to get current workspace: %w", err)
+	}
+	// Exclude the lockfile to avoid cache busts from automatic writes.
+	if lockExclude, ok := workspaceLockExcludePattern(ws, clientMetadata.ClientID, absRootCopyPath, initialAbsCopyPath); ok {
+		explicitlyIncluded := false
+		for _, include := range includePatterns {
+			explicitlyIncluded = explicitlyIncluded || include == lockExclude
+		}
+		if !explicitlyIncluded {
+			excludePatterns = append(excludePatterns, lockExclude)
+		}
+	}
+
+	followPaths := make([]string, 0, len(args.FollowPaths))
+	for _, followPath := range args.FollowPaths {
+		if !filepath.IsLocal(followPath) {
+			continue
+		}
+		followPaths = append(followPaths, filepath.Join(relPathFromRoot, followPath))
+	}
+
+	snapshotOpts := filesync.SnapshotOpts{
+		IncludePatterns: includePatterns,
+		ExcludePatterns: excludePatterns,
+		FollowPaths:     followPaths,
+		GitIgnore:       args.Gitignore,
+		RelativePath:    relPathFromRoot,
+	}
+	if args.GitIgnoreOverrides != "" {
+		if err := json.Unmarshal([]byte(args.GitIgnoreOverrides), &snapshotOpts.GitIgnoreOverrides); err != nil {
+			return inst, fmt.Errorf("decode ignore rule overrides: %w", err)
+		}
+	}
+	if args.NoCache {
+		snapshotOpts.CacheBuster = rand.Text()
+	}
+
+	callerConn, _, err := query.SpecificClientAttachableConn(ctx, clientMetadata.ClientID, core.SpecificClientAttachableConnOpts{})
+	if err != nil {
+		return inst, fmt.Errorf("failed to get caller attachable conn: %w", err)
+	}
+	drive := pathutil.GetDrive(absRootCopyPath)
+
+	var mirror *core.ClientFilesyncMirror
+	var releaseEphemeralMirror func(context.Context) error
+	if clientMetadata.ClientStableID != "" {
+		var persistedMirror dagql.ObjectResult[*core.ClientFilesyncMirror]
+		if err := srv.Select(ctx, srv.Root(), &persistedMirror, dagql.Selector{
+			Field: "_clientFilesyncMirror",
+			Args: []dagql.NamedInput{
+				{Name: "stableClientID", Value: dagql.String(clientMetadata.ClientStableID)},
+				{Name: "drive", Value: dagql.String(drive)},
+			},
+		}); err != nil {
+			return inst, fmt.Errorf("failed to load client filesync mirror: %w", err)
+		}
+		if err := core.EnsureBackingSnapshot(ctx, persistedMirror); err != nil {
+			return inst, fmt.Errorf("failed to create client filesync mirror: %w", err)
+		}
+		mirror = persistedMirror.Self()
+	} else {
+		mirror = core.NewEphemeralClientFilesyncMirror(drive)
+		if err := mirror.EnsureCreated(ctx, query); err != nil {
+			return inst, fmt.Errorf("failed to create ephemeral client filesync mirror: %w", err)
+		}
+		releaseEphemeralMirror = mirror.OnRelease
+		defer func() {
+			if releaseErr := releaseEphemeralMirror(context.WithoutCancel(ctx)); releaseErr != nil {
+				err = errors.Join(err, fmt.Errorf("release ephemeral client filesync mirror: %w", releaseErr))
+			}
+		}()
+	}
+
+	snapshotCtx, input := filesyncTransfer(ctx, query, clientMetadata.ClientID, enginetel.StartWorkloadInput)
+	ref, contentDgst, err := mirror.Snapshot(snapshotCtx, query, callerConn, absRootCopyPath, snapshotOpts)
+	input.End(contentDgst.String(), err)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get snapshot: %w", err)
+	}
+	dagql.TraceEGraphDebug(ctx, "host_directory_snapshot", "phase", "runtime", "path", args.Path, "abs_root_copy_path", absRootCopyPath, "relative_path_from_root", relPathFromRoot, "no_cache", args.NoCache, "cache_buster", snapshotOpts.CacheBuster != "", "content_digest", contentDgst, "snapshot_ref_id", ref.SnapshotID(), "include_patterns", includePatterns, "exclude_patterns", excludePatterns, "follow_paths", followPaths, "gitignore", args.Gitignore)
+
+	dir := &core.Directory{
+		Platform: query.Platform(),
+		Dir:      new(core.LazyAccessor[string, *core.Directory]),
+		Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
+	}
+	dir.SetPath("/")
+	dir.SetSnapshot(ref)
+
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+	if err != nil {
+		_ = dir.OnRelease(context.WithoutCancel(ctx))
+		return inst, fmt.Errorf("failed to create directory result: %w", err)
+	}
+	inst, err = inst.WithContentDigest(ctx, contentDgst)
+	if err != nil {
+		_ = dir.OnRelease(context.WithoutCancel(ctx))
+		return inst, err
+	}
+
+	return inst, nil
+}
+
+func workspaceLockExcludePattern(ws *core.Workspace, clientID, snapshotRoot, snapshotPath string) (string, bool) {
+	if ws == nil || ws.HostPath() == "" || ws.ClientID == "" || ws.ClientID != clientID {
+		return "", false
+	}
+	if ws.LockFile == "" {
+		return "", false
+	}
+
+	workspacePath := filepath.Clean(ws.HostPath())
+	relWorkspaceFromSnapshot, err := filepath.Rel(filepath.Clean(snapshotPath), workspacePath)
+	if err != nil || !filepath.IsLocal(relWorkspaceFromSnapshot) {
+		return "", false
+	}
+
+	lockPath, err := workspaceHostPath(ws, ws.LockFile)
+	if err != nil {
+		return "", false
+	}
+	relLockFromRoot, err := filepath.Rel(filepath.Clean(snapshotRoot), filepath.Clean(lockPath))
+	if err != nil || !filepath.IsLocal(relLockFromRoot) {
+		return "", false
+	}
+
+	return relLockFromRoot, true
+}
+
+type hostSocketArgs struct {
+	Path string
+}
+
+func (s *hostSchema) socket(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostSocketArgs) (inst dagql.Result[*core.Socket], err error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get dagql cache: %w", err)
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get client metadata: %w", err)
+	}
+
+	concreteVal := &core.Socket{
+		Kind:           core.SocketKindUnixOpaque,
+		URLVal:         (&url.URL{Scheme: "unix", Path: args.Path}).String(),
+		SourceClientID: clientMetadata.ClientID,
+	}
+
+	handle, err := core.HostUnixSocketHandle(ctx, query, args.Path)
+	if err != nil {
+		return inst, fmt.Errorf("failed to derive unix socket handle: %w", err)
+	}
+	if handle == "" {
+		return inst, fmt.Errorf("failed to derive unix socket handle")
+	}
+
+	handleVal := &core.Socket{
+		Kind:   core.SocketKindUnixOpaque,
+		Handle: handle,
+	}
+	inst, err = dagql.NewResultForCurrentCall(ctx, handleVal)
+	if err != nil {
+		return inst, fmt.Errorf("failed to create unix socket handle result: %w", err)
+	}
+	inst, err = inst.WithContentDigest(ctx, digest.Digest(handle))
+	if err != nil {
+		return inst, err
+	}
+	inst, err = inst.WithSessionResourceHandle(ctx, handle)
+	if err != nil {
+		return inst, err
+	}
+
+	if err := cache.BindSessionResource(ctx, clientMetadata.SessionID, clientMetadata.ClientID, handle, concreteVal); err != nil {
+		return inst, err
+	}
+
+	return inst, nil
+}
+
+type hostSSHAuthSocketArgs struct {
+	Source dagql.Optional[core.SocketID] `name:"source"`
+}
+
+// checkoutSSHAuthSocketPath stands in for SSH_AUTH_SOCK when a client without
+// one replays a recipe that scoped its owner's SSH agent, e.g. a workspace
+// snapshot taken with an agent prepared from the owner's SSH identities. Live
+// calls never get here without a socket; recipes do, such as when resuming a
+// trace. As when a session snapshots the checkout, the client's own checkout
+// authorizes preparing an agent for its SSH origin. Module code never gets one
+// prepared on its behalf.
+func checkoutSSHAuthSocketPath(ctx context.Context, query *core.Query, caller *engine.ClientMetadata) (string, error) {
+	parent, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get non-module parent client metadata: %w", err)
+	}
+	if parent.ClientID != caller.ClientID {
+		return "", nil
+	}
+	ws, err := query.CurrentWorkspace(ctx)
+	if err != nil || ws == nil || ws.ClientID != caller.ClientID || ws.HostPath() == "" {
+		return "", nil //nolint:nilerr // no checkout of the caller's own to authorize an agent
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get engine client: %w", err)
+	}
+	origin := hostCheckoutOriginURL(ctx, bk, ws.HostPath())
+	if remote, err := gitutil.ParseURL(origin); err != nil || remote.Scheme != gitutil.SSHProtocol {
+		return "", nil //nolint:nilerr // not an SSH origin, so no agent to prepare
+	}
+	path, err := bk.PrepareGitSSHAuth(ctx, origin)
+	if err != nil {
+		return "", fmt.Errorf("SSH_AUTH_SOCK is not set; prepare SSH authentication for %s: %w", origin, err)
+	}
+	return path, nil
+}
+
+func (s *hostSchema) sshAuthSocket(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostSSHAuthSocketArgs) (inst dagql.Result[*core.Socket], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get dagql cache: %w", err)
+	}
+
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get client metadata: %w", err)
+	}
+
+	var concreteSelf *core.Socket
+	if args.Source.Valid {
+		concrete, err := args.Source.Value.Load(ctx, srv)
+		if err != nil {
+			return inst, fmt.Errorf("failed to load source socket: %w", err)
+		}
+		concreteSelf, _ = dagql.UnwrapAs[*core.Socket](concrete)
+		if concreteSelf == nil {
+			return inst, errors.New("source socket is nil")
+		}
+		concreteSelf, err = core.ResolveSessionSocket(ctx, concreteSelf)
+		if err != nil {
+			return inst, fmt.Errorf("failed to resolve source socket: %w", err)
+		}
+		if concreteSelf == nil {
+			return inst, errors.New("resolved source socket is nil")
+		}
+	} else {
+		sshAuthSocketPath := clientMetadata.SSHAuthSocketPath
+		if sshAuthSocketPath == "" {
+			sshAuthSocketPath, err = checkoutSSHAuthSocketPath(ctx, query, clientMetadata)
+			if err != nil {
+				return inst, err
+			}
+		}
+		if sshAuthSocketPath == "" {
+			return inst, errors.New("SSH_AUTH_SOCK is not set")
+		}
+		concreteVal := &core.Socket{
+			Kind:           core.SocketKindUnixOpaque,
+			URLVal:         (&url.URL{Scheme: "unix", Path: sshAuthSocketPath}).String(),
+			SourceClientID: clientMetadata.ClientID,
+		}
+		concreteSelf = concreteVal
+	}
+
+	fingerprints, err := concreteSelf.AgentFingerprints(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get SSH auth socket fingerprints: %w", err)
+	}
+	handle := core.ScopedSSHAuthSocketHandle(query.SecretSalt(), fingerprints)
+	mainClientMetadata, err := query.MainClientCallerMetadata(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get main client metadata: %w", err)
+	}
+	if clientMetadata.ClientID != mainClientMetadata.ClientID {
+		handle = core.ScopedNestedSSHAuthSocketHandle(query.SecretSalt(), fingerprints, clientMetadata.ClientID)
+	}
+	if handle == "" {
+		return inst, fmt.Errorf("failed to derive SSH auth socket handle")
+	}
+
+	handleVal := &core.Socket{
+		Kind:   core.SocketKindSSHHandle,
+		Handle: handle,
+	}
+	inst, err = dagql.NewResultForCurrentCall(ctx, handleVal)
+	if err != nil {
+		return inst, fmt.Errorf("failed to create instance: %w", err)
+	}
+	inst, err = inst.WithContentDigest(ctx, digest.Digest(handle))
+	if err != nil {
+		return inst, err
+	}
+	inst, err = inst.WithSessionResourceHandle(ctx, handle)
+	if err != nil {
+		return inst, err
+	}
+	if err := cache.BindSessionResource(ctx, clientMetadata.SessionID, clientMetadata.ClientID, handle, concreteSelf); err != nil {
+		return inst, err
+	}
+
+	return inst, nil
+}
+
+type hostFileArgs struct {
+	Path string
+	HostDirCacheConfig
+}
+
+type HostDirCacheConfig struct {
+	NoCache bool `default:"false"`
+}
+
+func (s *hostSchema) file(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostFileArgs) (i dagql.Result[*core.File], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return i, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+
+	fileDir, fileName := filepath.Split(args.Path)
+
+	if err := srv.Select(ctx, srv.Root(), &i, dagql.Selector{
+		Field: "host",
+	}, dagql.Selector{
+		Field: "directory",
+		Args: []dagql.NamedInput{
+			{
+				Name:  "path",
+				Value: dagql.NewString(fileDir),
+			},
+			{
+				Name:  "include",
+				Value: dagql.ArrayInput[dagql.String]{dagql.NewString(fileName)},
+			},
+			{
+				Name:  "noCache",
+				Value: dagql.NewBoolean(args.NoCache),
+			},
+		},
+	}, dagql.Selector{
+		Field: "file",
+		Args: []dagql.NamedInput{
+			{
+				Name:  "path",
+				Value: dagql.NewString(fileName),
+			},
+		},
+	}); err != nil {
+		return i, err
+	}
+	return i, nil
+}
+
+type hostGlobArgs struct {
+	Path    string
+	Pattern string
+}
+
+func (s *hostSchema) glob(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGlobArgs) (dagql.Array[dagql.String], error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get engine client: %w", err)
+	}
+	matches, err := bk.GlobCallerHostPath(ctx, args.Path, args.Pattern)
+	if err != nil {
+		return nil, err
+	}
+	return dagql.NewStringArray(matches...), nil
+}
+
+type hostFindUpArgs struct {
+	Name string
+	HostDirCacheConfig
+}
+
+func (s *hostSchema) findUp(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostFindUpArgs) (i dagql.Nullable[dagql.String], err error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return i, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return i, fmt.Errorf("failed to get engine client: %w", err)
+	}
+	cwd, foundPaths, err := bk.FindUpCallerHostPaths(ctx, ".", []string{args.Name})
+	foundPath, found := foundPaths[args.Name]
+	if errors.Is(err, engineutil.ErrFindUpUnsupported) {
+		cwd, err = bk.AbsPath(ctx, ".")
+		if err != nil {
+			return i, fmt.Errorf("failed to get cwd: %w", err)
+		}
+		foundPath, found, err = host.Self().FindUp(ctx, core.NewCallerStatFS(bk), cwd, args.Name)
+	}
+	if err != nil {
+		return i, fmt.Errorf("failed to find %s: %w", args.Name, err)
+	}
+	if !found {
+		return dagql.Null[dagql.String](), nil
+	}
+	foundPath = path.Join(foundPath, args.Name)
+	relPath, err := filepath.Rel(cwd, foundPath)
+	if err != nil {
+		return i, fmt.Errorf("failed to make path relative to cwd: %w", err)
+	}
+	return dagql.NonNull(dagql.NewString(relPath)), nil
+}
+
+type hostTunnelArgs struct {
+	Service core.ServiceID
+	Ports   []dagql.InputObject[core.PortForward] `default:"[]"`
+	Native  bool                                  `default:"false"`
+}
+
+func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTunnelArgs) (*core.Service, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+
+	inst, err := args.Service.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+
+	svc := inst.Self()
+
+	if svc.Container.Self() == nil {
+		return nil, errors.New("tunneling to non-Container services is not supported")
+	}
+
+	ports := []core.PortForward{}
+
+	if args.Native {
+		for _, port := range svc.Container.Self().Ports {
+			frontend := port.Port
+			ports = append(ports, core.PortForward{
+				Frontend: &frontend,
+				Backend:  port.Port,
+				Protocol: port.Protocol,
+			})
+		}
+	}
+
+	if len(args.Ports) > 0 {
+		ports = append(ports, collectInputsSlice(args.Ports)...)
+	}
+
+	if len(ports) == 0 {
+		for _, port := range svc.Container.Self().Ports {
+			ports = append(ports, core.PortForward{
+				Frontend: nil, // pick a random port on the host
+				Backend:  port.Port,
+				Protocol: port.Protocol,
+			})
+		}
+	}
+
+	if len(ports) == 0 {
+		return nil, errors.New("no ports to forward")
+	}
+
+	return &core.Service{
+		TunnelUpstream: inst,
+		TunnelPorts:    ports,
+	}, nil
+}
+
+type hostContainerArgs struct {
+	Name string
+}
+
+func resolveHostStoreManifest(
+	ctx context.Context,
+	store content.Store,
+	desc ocispec.Descriptor,
+	platform ocispec.Platform,
+) (*ocispec.Descriptor, error) {
+	matcher := platforms.Only(platforms.Normalize(platform))
+	target, matched, err := resolveHostStoreManifestMatch(ctx, store, desc, matcher)
+	if err != nil {
+		return nil, err
+	}
+	if target != nil {
+		return target, nil
+	}
+	if matched {
+		return nil, fmt.Errorf("requested platform manifest %s is not present locally", platforms.Format(platform))
+	}
+	return nil, fmt.Errorf("no manifest for platform %s in host store", platforms.Format(platform))
+}
+
+func resolveHostStoreManifestMatch(
+	ctx context.Context,
+	store content.Store,
+	desc ocispec.Descriptor,
+	matcher platforms.MatchComparer,
+) (*ocispec.Descriptor, bool, error) {
+	switch desc.MediaType {
+	case ocispec.MediaTypeImageManifest, images.MediaTypeDockerSchema2Manifest:
+		if _, err := store.Info(ctx, desc.Digest); err != nil {
+			if cerrdefs.IsNotFound(err) {
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("stat host manifest %s: %w", desc.Digest, err)
+		}
+		return &desc, true, nil
+
+	case ocispec.MediaTypeImageIndex, images.MediaTypeDockerSchema2ManifestList:
+		indexBlob, err := content.ReadBlob(ctx, store, desc)
+		if err != nil {
+			return nil, false, fmt.Errorf("read host image index blob: %w", err)
+		}
+
+		var idx ocispec.Index
+		if err := json.Unmarshal(indexBlob, &idx); err != nil {
+			return nil, false, fmt.Errorf("unmarshal host image index: %w", err)
+		}
+
+		matched := false
+		for _, manifest := range idx.Manifests {
+			switch manifest.MediaType {
+			case ocispec.MediaTypeImageManifest, images.MediaTypeDockerSchema2Manifest,
+				ocispec.MediaTypeImageIndex, images.MediaTypeDockerSchema2ManifestList:
+			default:
+				continue
+			}
+			if manifest.Platform != nil && !matcher.Match(*manifest.Platform) {
+				continue
+			}
+			target, childMatched, err := resolveHostStoreManifestMatch(ctx, store, manifest, matcher)
+			if err != nil {
+				return nil, false, err
+			}
+			matched = matched || childMatched
+			if target != nil {
+				return target, true, nil
+			}
+		}
+		return nil, matched, nil
+
+	default:
+		return nil, false, fmt.Errorf("unsupported host image media type %s", desc.MediaType)
+	}
+}
+
+func (s *hostSchema) containerImage(ctx context.Context, parent dagql.ObjectResult[*core.Host], args hostContainerArgs) (inst dagql.Result[*core.Container], err error) {
+	refName, err := reference.ParseNormalizedNamed(args.Name)
+	if err != nil {
+		return inst, fmt.Errorf("failed to parse image address %s: %w", args.Name, err)
+	}
+	refName = reference.TagNameOnly(refName)
+
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+
+	imageReader, err := bk.ReadImage(ctx, refName.String())
+	if err != nil {
+		return inst, err
+	}
+
+	if imageReader.ContentStore != nil && imageReader.ImagesStore != nil {
+		img, err := imageReader.ImagesStore.Get(ctx, refName.String())
+		if err != nil {
+			return inst, fmt.Errorf("failed to get image from host store: %w", err)
+		}
+		target, err := resolveHostStoreManifest(ctx, imageReader.ContentStore, img.Target, query.Platform().Spec())
+		if err != nil {
+			return inst, fmt.Errorf("failed to resolve host image manifest: %w", err)
+		}
+
+		err = contentutil.CopyChain(ctx, query.OCIStore(), imageReader.ContentStore, *target)
+		if err != nil {
+			return inst, fmt.Errorf("failed to copy image content: %w", err)
+		}
+
+		ctr := core.NewContainer(query.Platform())
+		ctr, err = ctr.FromOCIStore(ctx, *target, refName.String())
+		if err != nil {
+			return inst, err
+		}
+
+		return dagql.NewResultForCurrentCall(ctx, ctr)
+	}
+
+	if src := imageReader.Tarball; src != nil {
+		defer src.Close()
+
+		ctr := core.NewContainer(query.Platform())
+		ctr, err := ctr.Import(ctx, src, "")
+		if err != nil {
+			return inst, err
+		}
+
+		return dagql.NewResultForCurrentCall(ctx, ctr)
+	}
+
+	return inst, errors.New("invalid save config")
+}
+
+type hostGitDirArgs struct {
+	Path        string
+	StateDigest string
+}
+
+// hostGitCheckoutInput keys a checkout's reconstruction by whose checkout it
+// is (see core.HostGitCheckoutOwner): a stable path names the same checkout
+// across invocations from one host, and nothing across hosts.
+var hostGitCheckoutInput = dagql.ImplicitInput{
+	Name: "hostGitCheckoutOwner",
+	Resolver: func(ctx context.Context, _ map[string]dagql.Input) (dagql.Input, error) {
+		md, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get client metadata: %w", err)
+		}
+		return dagql.NewString(core.HostGitCheckoutOwner(md)), nil
+	},
+}
+
+type hostGitCheckoutPinArgs struct {
+	Path  string
+	Token string
+}
+
+func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitCheckoutPinArgs) (dagql.String, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	_, state, err := core.SelectHostGitDir(ctx, srv, args.Path)
+	if err != nil {
+		return "", err
+	}
+	return dagql.NewString(state), nil
+}
+
+// gitDir reconstructs a canonical .git directory for the client checkout at
+// Path from the client's own git pack (see core.MaterializeGitCheckoutPack).
+// The engine is never the interpreter of a host checkout's raw git layout;
+// the client's git is the oracle.
+func (s *hostSchema) gitDir(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostGitDirArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	// Build on the last reconstruction of this checkout, when there is one:
+	// the client then sends only what the checkout gained since. That only
+	// spares work, so whatever keeps it from working, from finding the
+	// earlier reconstruction to applying the pack on it, falls back to a
+	// pack of the whole checkout, as a checkout with no earlier
+	// reconstruction gets. A canceled call and a checkout that moved while
+	// it was packed fail as they would without it: the caller reads a
+	// moved checkout again.
+	_, base, haves, err := core.HostGitCheckoutBase(ctx, srv, args.Path, args.StateDigest)
+	if err != nil {
+		if ctx.Err() != nil {
+			return inst, ctx.Err()
+		}
+		slog.WarnContext(ctx, "packing the whole git checkout: its last reconstruction can't be built on", "path", args.Path, "error", err)
+		base, haves = nil, nil
+	}
+	dir, err := reconstructOnLastOrWhole(ctx, args.Path, base, haves, func(base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
+		return reconstructHostGitDir(ctx, bk, args, base, haves)
+	})
+	if err != nil {
+		return inst, err
+	}
+	if err := core.RecordHostGitCheckout(ctx, args.Path, args.StateDigest); err != nil {
+		return inst, err
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+}
+
+// reconstructOnLastOrWhole reconstructs the checkout at path on base, its
+// last reconstruction, from a pack relative to haves, and when that fails,
+// from a pack of the whole checkout. Without haves it packs the whole
+// checkout once. A canceled call and a checkout that moved while it was
+// packed aren't retried.
+func reconstructOnLastOrWhole(ctx context.Context, path string, base bkcache.ImmutableRef, haves []string, reconstruct func(bkcache.ImmutableRef, []string) (*core.Directory, error)) (*core.Directory, error) {
+	dir, err := reconstruct(base, haves)
+	if err == nil || haves == nil || ctx.Err() != nil || errors.Is(err, engineutil.ErrGitCheckoutStateChanged) {
+		return dir, err
+	}
+	slog.WarnContext(ctx, "packing the whole git checkout: building on its last reconstruction failed", "path", path, "error", err)
+	return reconstruct(nil, nil)
+}
+
+// reconstructHostGitDir packs the client checkout at args.Path, relative to
+// haves when there are any, and reconstructs its canonical .git directory,
+// on base for a relative pack.
+func reconstructHostGitDir(ctx context.Context, bk *engineutil.Client, args hostGitDirArgs, base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
+	packCtx, packSpan := core.Tracer(ctx).Start(ctx, "pack host git checkout", telemetry.Internal())
+	pack, err := bk.PackGitCheckout(packCtx, args.Path, args.StateDigest, haves)
+	if pack != nil {
+		packSpan.SetAttributes(attribute.Bool("dagger.git.checkout.pack.relative", pack.RelativeToHaves))
+	}
+	packSpan.End()
+	if err != nil {
+		return nil, fmt.Errorf("failed to pack git checkout for %q: %w", args.Path, err)
+	}
+	defer func() { _ = pack.Close() }()
+
+	reconstructCtx, reconstructSpan := core.Tracer(ctx).Start(ctx, "reconstruct host git checkout", telemetry.Internal())
+	dir, err := core.MaterializeGitCheckoutPack(reconstructCtx, pack, hostCheckoutOriginURL(reconstructCtx, bk, args.Path), base)
+	reconstructSpan.End()
+	if err != nil {
+		return nil, fmt.Errorf("failed to materialize git checkout pack for %q: %w", args.Path, err)
+	}
+	return dir, nil
+}
+
+// hostCheckoutOriginURL resolves the origin remote of the client checkout at
+// path, read by the client's own git (GetConfig) like the rest of the
+// checkout's state. Best-effort: a checkout without an origin remote -- or a
+// client that predates sharing it -- reconstructs without remotes, as before.
+// Credential-bearing origins are omitted rather than copied into ordinary
+// Directory contents. SSH usernames select an account and are safe to retain.
+// The origin rides the ref-state-keyed reconstruction, so changing it alone
+// is picked up the next time the checkout's refs move.
+func hostCheckoutOriginURL(ctx context.Context, bk *engineutil.Client, path string) string {
+	entries, err := bk.GetGitConfig(ctx, path)
+	if err != nil {
+		return ""
+	}
+	originURL := ""
+	for _, entry := range entries {
+		if strings.EqualFold(entry.GetKey(), "remote.origin.url") {
+			// git config -l lists less specific scopes first; keep the last
+			// value, matching `git config --get`.
+			originURL = entry.GetValue()
+		}
+	}
+	if strings.Contains(originURL, "://") {
+		parsed, err := url.Parse(originURL)
+		if err != nil {
+			return ""
+		}
+		if parsed.User != nil {
+			_, hasPassword := parsed.User.Password()
+			if hasPassword || !strings.EqualFold(parsed.Scheme, "ssh") {
+				return ""
+			}
+		}
+		// Query strings and fragments can also carry credentials.
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return ""
+		}
+	}
+	return originURL
+}
+
+type hostServiceArgs struct {
+	Host  string `default:"localhost"`
+	Ports []dagql.InputObject[core.PortForward]
+}
+
+func (s *hostSchema) service(ctx context.Context, parent dagql.ObjectResult[*core.Host], args hostServiceArgs) (inst dagql.ObjectResult[*core.Service], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+
+	if len(args.Ports) == 0 {
+		return inst, errors.New("no ports specified")
+	}
+
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get client metadata: %w", err)
+	}
+
+	ports := collectInputsSlice(args.Ports)
+	socks := make([]*core.Socket, 0, len(ports))
+	for _, port := range ports {
+		sock := &core.Socket{
+			Kind:           core.SocketKindHostIP,
+			URLVal:         (&url.URL{Scheme: port.Protocol.Network(), Host: fmt.Sprintf("%s:%d", args.Host, port.Backend)}).String(),
+			PortForwardVal: port,
+			SourceClientID: clientMetadata.ClientID,
+		}
+		socks = append(socks, sock)
+	}
+
+	svc := &core.Service{
+		HostSockets: socks,
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, svc)
+}

@@ -1,0 +1,26 @@
+Expected stderr:
+
+✔ connect X.Xs
+├╴✔ starting engine X.Xs
+├╴✔ connecting to engine X.Xs
+│ ┃ XX:XX:XX INF connected name=xxxxxxxxxxxxx.xxxxxxxxxxxxx.dagger.local client-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx server-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx
+╰╴✔ starting session X.Xs
+
+✔ load workspace: . X.Xs
+✔ parsing command line arguments X.Xs
+
+$ viztest: Viztest! X.Xs CACHED
+✘ .failMulti: Void X.Xs ERROR
+╰╴✘ roll-up pseudo-check span X.Xs ⡀⡄⡆⡇⣇⣧⣷⣿ ERROR
+
+  ┇ sub-thing 1 ›
+  ✘ withExec sh -c 'echo this is a failing effect; exit 1' X.Xs ERROR
+  ┃ this is a failing effect
+  ! exit code: 1
+
+  ┇ sub-thing 2 ›
+  ✘ withExec sh -c 'echo this is another failing effect; exit 1' X.Xs ERROR
+  ┃ this is another failing effect
+  ! exit code: 1
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

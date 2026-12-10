@@ -1,0 +1,3 @@
+Dagger Functions run in containers, not on the host. A function reads host files in one of two ways: from an argument, such as a path passed on the command line, or from the workspace, with `Workspace.directory` and `Workspace.file`.
+
+The `Directory` type represents the state of a directory. This could be either a local directory path or a remote Git reference.

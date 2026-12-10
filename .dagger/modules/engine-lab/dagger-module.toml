@@ -1,0 +1,25 @@
+name = "engine-lab"
+engineVersion = "v1.0.0-0"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "cli-dev"
+  source = "../cli-dev"
+
+[[dependencies]]
+  name = "engine-dev"
+  source = "../engine-dev"
+
+[[dependencies]]
+  name = "engine-tests"
+  source = "../engine-tests"
+
+[[dependencies]]
+  name = "go"
+  source = "github.com/dagger/go@v0.5.0"
+
+[[dependencies]]
+  name = "wolfi"
+  source = "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"

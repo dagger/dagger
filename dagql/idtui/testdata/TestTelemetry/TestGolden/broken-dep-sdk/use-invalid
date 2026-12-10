@@ -1,0 +1,34 @@
+Expected stderr:
+
+✔ connect X.Xs
+├╴✔ starting engine X.Xs
+├╴✔ connecting to engine X.Xs
+│ ┃ XX:XX:XX INF connected name=xxxxxxxxxxxxx.xxxxxxxxxxxxx.dagger.local client-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx server-version=vX.X.X-xxxxxxxxxxxx-xxxxxxxxxxxx
+╰╴✔ starting session X.Xs
+
+✘ load workspace: . X.Xs ERROR
+╰╴✘ load module: ./viztest/broken-dep-sdk X.Xs ERROR
+  ├╴✘ load SDK for invalid: unknown X.Xs ERROR
+  │ ┃ Could not load SDK "unknown".
+  │ ┃
+  │ ┃ Errors:
+  │ ┃ - unknown built-in sdk
+  │ ┃ - local path "/app/dagql/idtui/viztest/broken-dep-sdk/invalid/unknown" does not exist
+  │ ┃
+  │ ┃ The available SDKs are:
+  │ ┃ - go
+  │ ┃ - dang
+  │ ┃ - python
+  │ ┃ - typescript
+  │ ┃ - php
+  │ ┃ - elixir
+  │ ┃ - java
+  │ ┃ - any git module ref, e.g. github.com/dagger/dagger/sdk/elixir@main
+  │ ┃ - any local module path, e.g. ./my-sdk
+  │ ! invalid SDK: "unknown"
+  │ ╰╴✘ moduleSource(refString: "/app/dagql/idtui/viztest/broken-dep-sdk/invalid/unknown", disableFindUp: true): ModuleSource! X.Xs ERROR
+  │   ! local path "/app/dagql/idtui/viztest/broken-dep-sdk/invalid/unknown" does not exist
+  │
+  ╰╴✔ load SDK for invalid-dep: go X.Xs
+
+Setup tracing by running "dagger cloud signup". To hide set DAGGER_NO_NAG=1

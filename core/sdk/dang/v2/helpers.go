@@ -1,0 +1,1889 @@
+package dangv2
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/Khan/genqlient/graphql"
+	"github.com/charmbracelet/x/ansi"
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/iancoleman/strcase"
+	"github.com/zeebo/xxh3"
+
+	"github.com/dagger/dagger/core"
+	dangshared "github.com/dagger/dagger/core/sdk/dang/shared"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
+	telemetry "github.com/dagger/otel-go"
+	"github.com/vito/dang/v2/pkg/dang"
+	"github.com/vito/dang/v2/pkg/hm"
+	"github.com/vito/dang/v2/pkg/introspection"
+	"github.com/vito/dang/v2/pkg/ioctx"
+	"github.com/vito/dang/v2/pkg/querybuilder"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/singleflight"
+)
+
+type dangSourceRunner func(context.Context, string) (dang.ValueScope, error)
+
+// dangModule identifies the module currently being evaluated. It lets the
+// runtime map the module's own local type names (e.g. an interface "Overlay")
+// to the namespaced names present in its runtime schema (e.g. "ModuleAOverlay")
+// when marshaling received values back into GraphQL queries.
+type dangModule struct {
+	name         string     // installed, namespaced module name
+	originalName string     // module name as written in source
+	namer        core.Namer // the naming rules of the module's engine version
+}
+
+func (r *runtime) eval(
+	ctx context.Context,
+	query *core.Query,
+	schemaFile dagql.Result[*core.File],
+	nestedClientMetadata *engine.ClientMetadata,
+	inertAttachables bool,
+	fnCall *core.FunctionCall,
+	moduleContext dagql.ObjectResult[*core.Module],
+) ([]byte, error) {
+	// Only the module-initialization call builds type definitions from the
+	// environment; a function call never reads object directives.
+	forTypeDefs := fnCall.ParentName == ""
+	src := r.modSource.Self()
+	return evalDangSource(ctx, query, r.modSource, schemaFile, nestedClientMetadata, inertAttachables, fnCall, moduleContext, forTypeDefs, func(ctx context.Context, modSrcDir string) (dang.ValueScope, error) {
+		return runStagedDangSource(ctx, src, modSrcDir, func(ctx context.Context, source stagedDangSource, staged bool) (dang.ValueScope, error) {
+			if forTypeDefs || !staged {
+				return dang.RunDir(ctx, source.dir, false)
+			}
+			return runPreparedDangDir(ctx, source, src.EngineVersion, schemaFile, moduleContext)
+		})
+	}, func(ctx context.Context, env dang.ValueScope) ([]byte, error) {
+		if fnCall.ParentName == "" {
+			srv, err := core.CurrentDagqlServer(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("get dagql server: %w", err)
+			}
+			dagMod, err := initDangModule(ctx, srv, env)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(dagMod)
+		}
+
+		self := moduleContext.Self()
+		module := dangModule{name: self.Name(), originalName: self.OriginalName, namer: self.Namer()}
+
+		result, err := callDangFunction(ctx, env, fnCall, module)
+		if err != nil {
+			return nil, returnRaisedError(ctx, fnCall, err)
+		}
+
+		if flushErr := query.Server.FlushSessionTelemetry(ctx); flushErr != nil {
+			slog.Debug("failed to flush telemetry after Dang eval", "error", flushErr)
+		}
+
+		return json.Marshal(result)
+	})
+}
+
+// moduleDangVersion is the Dang version src's source is written in, as
+// ModuleSource.DangVersion holds it. A module source that has none (one given
+// the Dang SDK by withSDK, or persisted before the field existed) gets the
+// default for its engine version.
+func moduleDangVersion(src *core.ModuleSource) string {
+	if src.DangVersion != "" || src.Entrypoint != nil {
+		return src.DangVersion
+	}
+	return DefaultModuleVersions(src.EngineVersion).DangString()
+}
+
+// isDang1Module reports whether src's source is written in Dang 1.0, the
+// language of the Dang v1 line, before Dang 2.
+func isDang1Module(src *core.ModuleSource) bool {
+	v, err := dang.ParseVersion(moduleDangVersion(src))
+	return err == nil && v.Before(dang.Version2_0)
+}
+
+// evalDangSource runs a module's Dang source and calls withEnv with the
+// resulting environment.
+//
+// forTypeDefs says that withEnv builds the module's type definitions from the
+// environment (initDangModule), which is the only reader of object directives
+// such as @collection. See retainDangObjectDirectives.
+func evalDangSource(
+	ctx context.Context,
+	query *core.Query,
+	modSource dagql.ObjectResult[*core.ModuleSource],
+	schemaFile dagql.Result[*core.File],
+	nestedClientMetadata *engine.ClientMetadata,
+	inertAttachables bool,
+	fnCall *core.FunctionCall,
+	moduleContext dagql.ObjectResult[*core.Module],
+	forTypeDefs bool,
+	runSource dangSourceRunner,
+	withEnv func(context.Context, dang.ValueScope) ([]byte, error),
+) ([]byte, error) {
+	ctx = withDangSyntaxCache(ctx)
+	if src := modSource.Self(); src != nil {
+		// Name the module's typedefs by the module's naming rules.
+		ctx = dangshared.WithModuleNaming(ctx, src)
+		// Parse the module's source as the Dang version it is written in,
+		// unless a dang.toml Dang finds declares one (the same one, as the
+		// engine reads it; see ModuleSource.DangVersion).
+		var err error
+		ctx, err = ContextWithDangVersion(ctx, moduleDangVersion(src))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dangshared.WithNestedClientServer(ctx, query, nestedClientMetadata, inertAttachables, fnCall, moduleContext, func(ctx context.Context, gqlClient graphql.Client) ([]byte, error) {
+		schema, err := loadDangSchema(ctx, schemaFile)
+		if err != nil {
+			return nil, err
+		}
+
+		// Route the program's stdout/stderr to the USER-FACING span, not
+		// whatever span happens to be current. A module function call runs
+		// under dagql's call_exec profiling span (dagql/otelprof_hooks.go
+		// beginOTelCallExec), which is telemetry.Passthrough() — no frontend
+		// renders it as a row, and log capture treats it as nested work. Logs
+		// parented there vanish from the row that should show them: a Dang
+		// `print` would land one hop deeper than the function call the user
+		// sees. Containerized SDKs get this right by construction, since the
+		// executor injects the same user-facing span context as the
+		// container's traceparent (engineutil executor_spec.go); an in-engine
+		// runtime has to ask for it explicitly.
+		stdio := userFacingStdio(ctx)
+		defer stdio.Close()
+		ctx = ioctx.StdoutToContext(ctx, stdio.Stdout)
+		ctx = ioctx.StderrToContext(ctx, stdio.Stderr)
+
+		modCtx := modSource.Self().ContextDirectory
+		var env dang.ValueScope
+		err = modCtx.Self().Mount(ctx, modCtx, func(path string) error {
+			modSrcDir, cleanup, err := dangSourceDir(
+				filepath.Join(path, modSource.Self().SourceSubpath),
+				filepath.Join(path, modSource.Self().SourceRootSubpath),
+			)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			// During the typedef/declaration phase (ModuleTypes) the schema
+			// handed to us is deps-only: it does not yet carry the module's own
+			// object/interface/enum types, because those are exactly what this
+			// pass produces. Self-call fields annotate their return as
+			// Dagger.<T> — the module's own type as it lives in the runtime
+			// schema, carrying a GraphQL id + Node, not the bare local type — so
+			// make every such name resolvable here by parsing the module source
+			// for its declared types. At runtime the served schema already
+			// includes the module's own types (Module.IncludeSelfInDeps), so
+			// this is a no-op then. The stand-in sources keep the engine
+			// version, which picks the naming rules the types are namespaced
+			// by.
+			selfSource := modSource.Self()
+			if forTypeDefs {
+				selfSource = &core.ModuleSource{ModuleName: selfSource.ModuleOriginalName, ModuleOriginalName: selfSource.ModuleOriginalName, EngineVersion: selfSource.EngineVersion}
+			} else if self := moduleContext.Self(); self != nil {
+				selfSource = &core.ModuleSource{ModuleName: self.Name(), ModuleOriginalName: self.OriginalName, EngineVersion: selfSource.EngineVersion}
+			}
+			ctx = dang.ContextWithImportConfigs(ctx, dang.ImportConfig{
+				Name: "Dagger", Client: gqlClient, Schema: ensureModuleSelfTypes(ctx, schema, selfSource, modSrcDir), AutoImport: true,
+			})
+
+			env, err = runSource(ctx, modSrcDir)
+			if err != nil {
+				if isDangSourceError(err) {
+					return reportDangSourceError(stdio.Stderr, err)
+				}
+				return fmt.Errorf("run dir: %w", err)
+			}
+			return retainDangObjectDirectives(ctx, env, modSrcDir, forTypeDefs)
+		})
+		if err != nil {
+			if errors.As(err, new(*dangSourceError)) {
+				// Already reported to stderr; the message is intentionally
+				// short, so don't bury it under mount plumbing.
+				return nil, err
+			}
+			return nil, fmt.Errorf("mount source: %w", err)
+		}
+
+		return withEnv(ctx, env)
+	})
+}
+
+// userFacingStdio is the stdout and stderr of ctx's user-facing span (see
+// evalDangSource).
+func userFacingStdio(ctx context.Context) telemetry.SpanStreams {
+	return telemetry.SpanStdio(trace.ContextWithSpanContext(ctx, dagql.UserFacingSpanContext(ctx)), core.InstrumentationLibrary)
+}
+
+// dangSourceDir returns the directory to read a module's source in srcDir
+// from, whose version Dang decides as the engine does. The module runtime
+// stages the source from there (see runStagedDangSource) and runs the staged
+// copy, at the version this directory decides. Dang finds the dang.toml that
+// decides the source's version by walking up from it, to a .git or the
+// filesystem root, while the engine reads only one up to the module directory
+// moduleDir (see ModuleSource.DangVersion), whatever else the module context
+// holds above it. When Dang's walk would reach a dang.toml above moduleDir,
+// the source is read from a copy of its .dang files that no dang.toml
+// governs, so the version the engine resolved, set with
+// ContextWithDangVersion, decides; otherwise from srcDir itself. cleanup
+// removes the copy.
+func dangSourceDir(srcDir, moduleDir string) (dir string, cleanup func(), rerr error) {
+	noop := func() {}
+	configPath, _, err := dang.FindProjectConfig(srcDir)
+	if err == nil {
+		if configPath == "" {
+			return srcDir, noop, nil
+		}
+		configDir := filepath.Dir(configPath)
+		if configDir == filepath.Clean(srcDir) {
+			// The source directory's own, which the engine reads too.
+			return srcDir, noop, nil
+		}
+		if rel, err := filepath.Rel(moduleDir, configDir); err == nil && filepath.IsLocal(rel) {
+			return srcDir, noop, nil
+		}
+	}
+	// A dang.toml above the module directory, or one that does not even
+	// parse there: Dang must not see it.
+	files, _ := readDangSourceFiles(srcDir)
+	tmp, err := os.MkdirTemp("", "dagger-dang-module-")
+	if err != nil {
+		return "", noop, fmt.Errorf("isolate module source: %w", err)
+	}
+	cleanup = func() { os.RemoveAll(tmp) }
+	for _, file := range files {
+		if err := os.WriteFile(filepath.Join(tmp, file.name), file.content, 0o600); err != nil {
+			cleanup()
+			return "", noop, fmt.Errorf("isolate module source: %w", err)
+		}
+	}
+	return tmp, cleanup, nil
+}
+
+// loadDangSchema reuses decoding of an immutable schema File through the engine
+// cache. Clients and inferred types remain local to each native invocation.
+func loadDangSchema(ctx context.Context, file dagql.Result[*core.File]) (*introspection.Schema, error) {
+	read := func(ctx context.Context) (*introspection.Schema, error) {
+		f, err := file.Self().Open(ctx, dagql.ObjectResult[*core.File]{Result: file})
+		if err != nil {
+			return nil, fmt.Errorf("open schema file: %w", err)
+		}
+		defer f.Close()
+		var intro introspection.Response
+		if err := json.NewDecoder(f).Decode(&intro); err != nil {
+			return nil, fmt.Errorf("decode schema: %w", err)
+		}
+		return intro.Schema, nil
+	}
+	id, idErr := file.ID()
+	if idErr != nil {
+		return read(ctx)
+	}
+	key, err := id.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return cachedDangSchema(ctx, key, read)
+}
+
+func cachedDangSchema(ctx context.Context, key string, read func(context.Context) (*introspection.Schema, error)) (*introspection.Schema, error) {
+	cache, cacheErr := dagql.EngineCache(ctx)
+	metadata, metadataErr := engine.ClientMetadataFromContext(ctx)
+	if cacheErr != nil || metadataErr != nil {
+		return read(ctx)
+	}
+	result, err := cache.GetOrInitArbitrary(ctx, metadata.SessionID, "native-dang-schema:"+key,
+		func(ctx context.Context) (any, error) { return read(ctx) })
+	if err != nil {
+		return nil, err
+	}
+	schema, ok := result.Value().(*introspection.Schema)
+	if !ok {
+		return nil, fmt.Errorf("invalid Dang schema cache result %T", result.Value())
+	}
+	// Every call of the session shares this schema, which lets a prepared
+	// program recognize it by pointer. Callers must not modify it.
+	return schema, nil
+}
+
+// dangSourceError is the span error for a module whose Dang source failed to
+// parse, infer, or evaluate. Dang renders those failures as full reports —
+// multi-line, ANSI-colored source excerpts, one per inference error — and an
+// error string is copied verbatim into tool results and the TUI's error line,
+// where a report of that size is unreadable. The report goes to the
+// user-facing span's stderr instead (reportDangSourceError); this error carries
+// the first diagnostic's message. The original error stays reachable through
+// Unwrap so errors.As-based handling (e.g. dangshared.ConvertError extracting a
+// GraphQL error raised during top-level evaluation) keeps working.
+type dangSourceError struct {
+	err error
+}
+
+func (e *dangSourceError) Error() string {
+	return dangSourceMessage(e.err)
+}
+
+// dangSourceMessage selects the first diagnostic from an aggregate and removes
+// source-report wrappers before rendering. Keep ordinary error context, and
+// normalize user-provided messages (including raised errors) to one plain line.
+func dangSourceMessage(err error) string {
+	switch e := err.(type) {
+	case *dang.SourceError:
+		return dangSourceMessage(e.Inner)
+	case *dang.InferError:
+		return dangSourceMessage(e.Inner)
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if inner != nil {
+				return dangSourceMessage(inner)
+			}
+		}
+	default:
+		// Includes Dang's unexported uncaught-error report, which unwraps
+		// to a RaisedError whose Error method returns only its message.
+		if inner := errors.Unwrap(err); inner != nil && isDangSourceError(err) {
+			return dangSourceMessage(inner)
+		}
+	}
+	return strings.Join(strings.Fields(ansi.Strip(err.Error())), " ")
+}
+
+func (e *dangSourceError) Unwrap() error {
+	return e.err
+}
+
+// isDangSourceError reports whether err is one Dang renders as a source
+// report: inference errors, source-located parse/eval errors, or an uncaught
+// raise. Anything else (a missing source dir, I/O failures) is infrastructure
+// whose plain message should surface as-is.
+func isDangSourceError(err error) bool {
+	var (
+		inferErrs *dang.InferenceErrors
+		inferErr  *dang.InferError
+		srcErr    *dang.SourceError
+		raised    *dang.RaisedError
+	)
+	return errors.As(err, &inferErrs) ||
+		errors.As(err, &inferErr) ||
+		errors.As(err, &srcErr) ||
+		errors.As(err, &raised)
+}
+
+// reportDangSourceError writes Dang's rendered report for err to stderr (see
+// dangSourceReport) and returns the short dangSourceError to surface as the
+// span error.
+func reportDangSourceError(stderr io.Writer, err error) error {
+	fmt.Fprint(stderr, strings.TrimRight(dangSourceReport(err), "\n")+"\n")
+	return &dangSourceError{err: err}
+}
+
+// dangSourceReport is Dang's rendered report for err, without the context
+// Dang wraps around a report that names its file already ("failed to parse
+// file <path>: "), and with the paths of staged sources relative to the
+// module's context directory, as the user knows them, not the engine's copy.
+func dangSourceReport(err error) string {
+	for {
+		inner := errors.Unwrap(err)
+		if inner == nil || !strings.HasSuffix(err.Error(), ": "+inner.Error()) {
+			break
+		}
+		err = inner
+	}
+	return stagedDangSourcePath.ReplaceAllString(err.Error(), "")
+}
+
+// Dang validates object directives but does not retain them on its runtime
+// Type. Keep these declarations alongside the field directives for registration.
+//
+// Only type registration reads them (createObjectTypeDef), so nothing is
+// parsed unless forTypeDefs says the environment is used for that.
+func retainDangObjectDirectives(ctx context.Context, env dang.ValueScope, dir string, forTypeDefs bool) error {
+	if !forTypeDefs {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".dang" {
+			continue
+		}
+		file, err := parseDangSource(ctx, filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		for _, form := range file.Forms {
+			decl, ok := form.(*dang.ObjectDecl)
+			if !ok || len(decl.Directives) == 0 {
+				continue
+			}
+			value, found, err := env.Lookup(ctx, decl.Name.Name)
+			if err != nil {
+				return err
+			}
+			if constructor, ok := value.(*dang.ConstructorFunction); found && ok {
+				constructor.ObjectType.SetDirectives("", decl.Directives)
+			}
+		}
+	}
+	return nil
+}
+
+// ensureModuleSelfTypes makes each of the module's own declared object,
+// interface, enum and scalar types resolvable as Dagger.<T> during the
+// deps-only declaration phase (ModuleTypes), where the schema does not yet
+// carry the module's own installed types — those are exactly what that pass
+// produces. Self-call fields declare their return as Dagger.<T> because a
+// self-call (e.g. `tuiQa`, or `test.fresh` returning the module's own type)
+// yields the type as it lives in the runtime schema (carrying a GraphQL id,
+// implementing Node), not the bare local type.
+//
+// The names are namespaced (via core.Namer.NamespaceObject, by the module's
+// naming rules) to match what the engine
+// installs and what the runtime schema exposes once Module.IncludeSelfInDeps is
+// in effect: the main object keeps the module's final name, secondary types are
+// module-prefixed (a `type Widget` in module `Test` becomes `TestWidget`).
+//
+// The synthesized types are only ever used for name resolution and typedef
+// references (via `withObject(name:)` / `withInterface(name:)`, which core then
+// namespaces consistently); they are never emitted as TypeDefs, so a minimal
+// shape suffices. Once the served runtime schema already carries the types
+// (Module.IncludeSelfInDeps), this is a no-op.
+//
+// The given schema is never modified, since it may be shared with other calls
+// (cachedDangSchema). When types are missing, they are added to a copy, which
+// is returned; otherwise the schema itself is returned.
+func ensureModuleSelfTypes(ctx context.Context, schema *introspection.Schema, src *core.ModuleSource, modSrcDir string) *introspection.Schema {
+	if schema == nil || src == nil {
+		return schema
+	}
+	moduleName := src.ModuleName
+	if moduleName == "" {
+		moduleName = src.ModuleOriginalName
+	}
+	if moduleName == "" {
+		return schema
+	}
+
+	shared := schema
+	namer := src.Namer()
+	for _, localName := range moduleDeclaredTypeNames(ctx, modSrcDir, moduleName) {
+		schemaName := namer.NamespaceObject(localName, moduleName, src.ModuleOriginalName)
+		if schema.Types.Get(schemaName) != nil {
+			continue
+		}
+		if schema == shared {
+			local := *shared
+			local.Types = slices.Clone(shared.Types)
+			schema = &local
+		}
+		schema.Types = append(schema.Types, &introspection.Type{
+			Kind: introspection.TypeKindObject,
+			Name: schemaName,
+			Fields: []*introspection.Field{
+				{
+					Name: "id",
+					TypeRef: &introspection.TypeRef{
+						Kind: introspection.TypeKindNonNull,
+						OfType: &introspection.TypeRef{
+							Kind: introspection.TypeKindScalar,
+							Name: "ID",
+						},
+					},
+				},
+			},
+		})
+	}
+	return schema
+}
+
+// moduleDeclaredTypeNames parses the module's .dang source files and returns the
+// local names of every public top-level type declaration (object, interface,
+// enum, scalar). Only top-level declarations become module types in the schema,
+// so types nested inside a body are intentionally ignored. The main object type
+// — whose local name matches the module name — is always included even if the
+// source can't be parsed, so the common case keeps working. Parsing here is
+// best-effort: it drives name resolution only, and any genuine syntax error
+// surfaces later when the source is actually declared/run.
+// declaredTypeNames memoizes moduleDeclaredTypeNames. The names are a pure
+// function of the module name and of the module's .dang files, and finding
+// them means parsing every file, which each function call would otherwise
+// repeat only to learn that the runtime schema already has all of them.
+//
+// It holds at most 256 modules' names; an entry is a 16-byte key and the
+// module's type names.
+var declaredTypeNames, _ = lru.New[string, []string](256) // error is impossible on positive size
+
+// parseDangSource parses a module's source file for the engine's own reads
+// of its syntax, through the engine's Dang syntax cache, which RunDir and
+// DeclareDir use too: a module's source is parsed once for all of them. It
+// is replaceable so tests can count parses.
+var parseDangSource = func(ctx context.Context, filename string) (*dang.FileBlock, error) {
+	return dang.ParseSourceFile(withDangSyntaxCache(ctx), filename)
+}
+
+// dangSourceFile is one .dang file of a module's source directory.
+type dangSourceFile struct {
+	name    string
+	content []byte
+}
+
+// readDangSourceFiles reads the .dang files at the top level of dir. It
+// reports false when the directory or one of the files could not be read; the
+// files that could be read are still returned.
+func readDangSourceFiles(dir string) ([]dangSourceFile, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		slog.Debug("ensureModuleSelfTypes: read module dir", "dir", dir, "error", err)
+		return nil, false
+	}
+	complete := true
+	var files []dangSourceFile
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".dang" {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			slog.Debug("ensureModuleSelfTypes: read module file", "file", entry.Name(), "error", err)
+			complete = false
+			continue
+		}
+		files = append(files, dangSourceFile{name: entry.Name(), content: content})
+	}
+	return files, complete
+}
+
+// moduleDeclaredTypeNames returns the local names of the types a module
+// declares at the top level of its source. The result is shared between
+// callers and must not be modified.
+//
+// The memo key is the Dang version the source is parsed as and the content
+// of the files that were read, and a module's source is an immutable mount,
+// so what is parsed is that content: a file that fails to parse fails for
+// its content and version and can be remembered. A directory, file or
+// dang.toml that cannot be read is not: the names found are returned, and
+// the next call tries again.
+func moduleDeclaredTypeNames(ctx context.Context, modSrcDir, moduleName string) []string {
+	files, complete := readDangSourceFiles(modSrcDir)
+	version, err := dang.VersionForDir(ctx, modSrcDir)
+	if err != nil {
+		slog.Debug("ensureModuleSelfTypes: determine Dang version", "dir", modSrcDir, "error", err)
+		complete = false
+	}
+	if !complete {
+		return parseDeclaredTypeNames(ctx, modSrcDir, moduleName, files)
+	}
+	key := declaredTypeNamesKey(moduleName, version, files)
+	if names, ok := declaredTypeNames.Get(key); ok {
+		return names
+	}
+	// The module's prebuild (PrebuildRuntime) parses the same source while
+	// its dependencies load; a load that needs the names before it is done
+	// waits for that parse rather than parsing the source a second time. The
+	// parse reads the files from the first caller's modSrcDir, so that caller
+	// returns only once it is done, even when its context is canceled, and
+	// its directory stays in place until then.
+	names, _, _ := declaredTypeNamesParses.Do(key, func() (any, error) {
+		names := parseDeclaredTypeNames(ctx, modSrcDir, moduleName, files)
+		declaredTypeNames.Add(key, names)
+		return names, nil
+	})
+	return names.([]string)
+}
+
+// declaredTypeNamesParses lets concurrent moduleDeclaredTypeNames calls for
+// the same source share one parse.
+var declaredTypeNamesParses singleflight.Group
+
+// declaredTypeNamesKey identifies a module's declared type names by its name,
+// the Dang version its source is parsed as, and the names and content of its
+// .dang files.
+func declaredTypeNamesKey(moduleName string, version dang.Version, files []dangSourceFile) string {
+	h := xxh3.New()
+	writeField := func(b []byte) {
+		var size [8]byte
+		binary.LittleEndian.PutUint64(size[:], uint64(len(b)))
+		h.Write(size[:])
+		h.Write(b)
+	}
+	writeField([]byte(moduleName))
+	writeField([]byte(version.String()))
+	for _, file := range files {
+		writeField([]byte(file.name))
+		writeField(file.content)
+	}
+	sum := h.Sum128().Bytes()
+	return string(sum[:])
+}
+
+// parseDeclaredTypeNames parses the module's source files for its declared
+// type names.
+func parseDeclaredTypeNames(ctx context.Context, modSrcDir, moduleName string, files []dangSourceFile) []string {
+	seen := map[string]struct{}{}
+	var names []string
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+
+	// The main object's local name matches the module name (capitalized camel
+	// case); NamespaceObject collapses it to the module's final name. Seed it
+	// unconditionally so a self-call returning the main type resolves even if
+	// the rest of the source fails to parse.
+	add(strcase.ToCamel(moduleName))
+
+	for _, src := range files {
+		file, err := parseDangSource(ctx, filepath.Join(modSrcDir, src.name))
+		if err != nil {
+			slog.Debug("ensureModuleSelfTypes: parse module file", "file", src.name, "error", err)
+			continue
+		}
+		// Only top-level type declarations become module types in the schema;
+		// types declared inside a body are not hoisted, so iterate the file's
+		// own forms rather than walking the AST recursively.
+		for _, form := range file.Forms {
+			switch decl := form.(type) {
+			case *dang.ObjectDecl:
+				if decl.Visibility >= dang.PublicVisibility && decl.Name != nil {
+					add(decl.Name.Name)
+				}
+			case *dang.InterfaceDecl:
+				if decl.Visibility >= dang.PublicVisibility && decl.Name != nil {
+					add(decl.Name.Name)
+				}
+			case *dang.EnumDecl:
+				if decl.Visibility >= dang.PublicVisibility && decl.Name != nil {
+					add(decl.Name.Name)
+				}
+			case *dang.ScalarDecl:
+				if decl.Visibility >= dang.PublicVisibility && decl.Name != nil {
+					add(decl.Name.Name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+func runDangDirForModuleTypes(ctx context.Context, dirPath string) (dang.ValueScope, error) {
+	env, err := dang.DeclareDir(ctx, dirPath, false)
+	if err != nil {
+		if isDangSourceError(err) {
+			// Rendered verbatim to stderr; a prefix would mangle the report.
+			return nil, err
+		}
+		return nil, fmt.Errorf("declare Dang module types: %w", err)
+	}
+	return env, nil
+}
+
+func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.FunctionCall, module dangModule) (dang.Value, error) {
+	inputArgs := make(map[string][]byte, len(fnCall.InputArgs))
+	for _, arg := range fnCall.InputArgs {
+		inputArgs[arg.Name] = []byte(arg.Value)
+	}
+
+	parentModBase, found, err := env.Lookup(ctx, fnCall.ParentName)
+	if err != nil {
+		return nil, fmt.Errorf("lookup parent type %s: %w", fnCall.ParentName, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("unknown parent type: %s", fnCall.ParentName)
+	}
+
+	parentState, err := decodeReceivedParent(ctx, fnCall.Parent)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal parent: %w", err)
+	}
+
+	parentConstructor := parentModBase.(*dang.ConstructorFunction)
+	parentModType := parentConstructor.ObjectType
+	// Use the class file's captured env so rehydrated method calls keep the
+	// imports that were in scope when the type was declared.
+	parentClosure := parentConstructor.Closure
+
+	// Argument and parent-state values are converted against the captured
+	// closure and the executing module's identity (for local-type namespacing).
+	conv := dangConverter{env: parentClosure, module: module, objects: map[receivedObjectKey]dang.Value{}}
+
+	var fnType *hm.FunctionType
+	if fnCall.Name == "" {
+		fnType = parentConstructor.FnType
+	} else {
+		fnScheme, found := parentModType.SchemeOf(fnCall.Name)
+		if !found {
+			return nil, fmt.Errorf("unknown function: %s", fnCall.Name)
+		}
+		t, mono := fnScheme.Type()
+		if !mono {
+			return nil, fmt.Errorf("non-monotype function %s", fnCall.Name)
+		}
+		var ok bool
+		fnType, ok = t.(*hm.FunctionType)
+		if !ok {
+			return nil, fmt.Errorf("expected function type, got %T", fnScheme)
+		}
+	}
+
+	var args dang.Record
+	argMap := make(map[string]dang.Value, len(args))
+	for _, arg := range fnType.Arg().(*dang.RecordType).Fields {
+		argType, mono := arg.Value.Type()
+		if !mono {
+			return nil, fmt.Errorf("non-monotype argument %s", arg.Key)
+		}
+		jsonValue, provided := inputArgs[arg.Key]
+		if !provided {
+			continue
+		}
+		val, err := decodeReceived(ctx, jsonValue)
+		if err != nil {
+			return nil, fmt.Errorf("unmarshal arg %s: %w", arg.Key, err)
+		}
+		dangVal, err := conv.convert(ctx, val, argType)
+		if err != nil {
+			return nil, fmt.Errorf("convert arg %s: %w", arg.Key, err)
+		}
+		argMap[arg.Key] = dangVal
+		args = append(args, dang.Keyed[dang.Node]{
+			Key:   arg.Key,
+			Value: &dang.ValueNode{Val: dangVal},
+		})
+	}
+
+	if fnCall.Name == "" {
+		return parentConstructor.Call(ctx, env, argMap)
+	}
+
+	parentModEnv := dang.NewObject(parentModType)
+
+	for name, value := range parentState {
+		if name == "__daggerCollectionBase" {
+			base, ok := value.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid collection base %T", value)
+			}
+			parentModEnv.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
+			continue
+		}
+		scheme, found := parentModType.SchemeOf(name)
+		if !found {
+			return nil, fmt.Errorf("unknown field: %s", name)
+		}
+		fieldType, isMono := scheme.Type()
+		if !isMono {
+			return nil, fmt.Errorf("non-monotype field %s", name)
+		}
+		dangVal, err := conv.convert(ctx, value, fieldType)
+		if err != nil {
+			return nil, fmt.Errorf("convert field %s: %w", name, err)
+		}
+		parentModEnv.Bind(name, dangVal, dang.PrivateVisibility)
+	}
+
+	bodyEnv := dang.CreateOverlayValueScope(parentModEnv, parentClosure)
+	bodyEnv.EnterSelf(parentModEnv)
+	_, err = dang.EvaluateFormsWithPhases(ctx, parentConstructor.ObjectBodyForms, bodyEnv)
+	if err != nil {
+		return nil, fmt.Errorf("evaluating class body for %s: %w", parentConstructor.ObjectName, err)
+	}
+
+	call := &dang.FunCall{
+		Fun: &dang.Select{
+			Receiver: &dang.ValueNode{Val: parentModEnv},
+			Field:    &dang.Symbol{Name: fnCall.Name},
+		},
+		Args: args,
+	}
+	return call.Eval(ctx, bodyEnv)
+}
+
+type dangLocalTypes struct {
+	modules map[*dang.Type]struct{}
+}
+
+func dangEvalModule(env dang.ValueScope) (dang.TypeScope, bool) {
+	modVal, ok := env.(*dang.Object)
+	if !ok {
+		return nil, false
+	}
+	return modVal.Mod, true
+}
+
+func collectDangLocalTypes(env dang.ValueScope) dangLocalTypes {
+	local := dangLocalTypes{modules: map[*dang.Type]struct{}{}}
+	mod, ok := dangEvalModule(env)
+	if !ok {
+		return local
+	}
+	for name, namedType := range mod.NamedTypes() {
+		origin, found := mod.LocalTypeOrigin(name)
+		if !found || origin.Kind != dang.BindingOriginLocal {
+			continue
+		}
+		if localMod, ok := namedType.(*dang.Type); ok {
+			local.modules[localMod] = struct{}{}
+		}
+	}
+	return local
+}
+
+func isDangLocalValueBinding(env dang.ValueScope, name string) bool {
+	mod, ok := dangEvalModule(env)
+	if !ok {
+		return true
+	}
+	origin, found := mod.LocalValueOrigin(name)
+	return !found || origin.Kind == dang.BindingOriginLocal
+}
+
+func (local dangLocalTypes) contains(mod *dang.Type) bool {
+	_, ok := local.modules[mod]
+	return ok
+}
+
+func dangLocalTypeName(name string) string {
+	return "DangSDKLocalType" + name
+}
+
+func withDangLocalName[T dagql.Typed](
+	ctx context.Context,
+	srv *dagql.Server,
+	typeDef dagql.ObjectResult[*core.TypeDef],
+	res dagql.ObjectResult[T],
+	temporaryName string,
+	kind string,
+	withField string,
+	argName string,
+) (dagql.ObjectResult[*core.TypeDef], error) {
+	var renamed dagql.ObjectResult[T]
+	if err := srv.Select(ctx, res, &renamed, dagql.Selector{
+		Field: "__withName",
+		Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(temporaryName)}},
+	}); err != nil {
+		return typeDef, fmt.Errorf("mark local %s type: %w", kind, err)
+	}
+	renamedID, err := core.ResultIDInput(renamed)
+	if err != nil {
+		return typeDef, fmt.Errorf("local %s type ID: %w", kind, err)
+	}
+	var updated dagql.ObjectResult[*core.TypeDef]
+	if err := srv.Select(ctx, typeDef, &updated, dagql.Selector{
+		Field: withField,
+		Args:  []dagql.NamedInput{{Name: argName, Value: renamedID}},
+	}); err != nil {
+		return typeDef, fmt.Errorf("mark local %s typedef: %w", kind, err)
+	}
+	return updated, nil
+}
+
+// markDangLocalType gives a local Dang type a temporary, non-core schema name
+// while preserving its OriginalName. Core's Module.WithObject namespacing later
+// uses OriginalName to produce the final module-prefixed name; the temporary
+// Name only prevents local references like Container from being mistaken for
+// daggercore.Container before namespacing runs.
+func markDangLocalType(ctx context.Context, srv *dagql.Server, typeDef dagql.ObjectResult[*core.TypeDef], name string) (dagql.ObjectResult[*core.TypeDef], error) {
+	if name == "" || typeDef.Self() == nil {
+		return typeDef, nil
+	}
+	temporaryName := dangLocalTypeName(name)
+	switch typeDef.Self().Kind {
+	case core.TypeDefKindObject:
+		return withDangLocalName(ctx, srv, typeDef, typeDef.Self().AsObject.Value, temporaryName, "object", "__withObjectTypeDef", "objectTypeDef")
+	case core.TypeDefKindInterface:
+		return withDangLocalName(ctx, srv, typeDef, typeDef.Self().AsInterface.Value, temporaryName, "interface", "__withInterfaceTypeDef", "interfaceTypeDef")
+	case core.TypeDefKindEnum:
+		return withDangLocalName(ctx, srv, typeDef, typeDef.Self().AsEnum.Value, temporaryName, "enum", "__withEnumTypeDef", "enumTypeDef")
+	default:
+		return typeDef, nil
+	}
+}
+
+func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope) (res dagql.ObjectResult[*core.Module], _ error) {
+	localTypes := collectDangLocalTypes(env)
+	sels := []dagql.Selector{
+		{
+			Field: "module",
+		},
+	}
+
+	binds := env.Bindings(dang.PublicVisibility)
+	for _, binding := range binds {
+		if !isDangLocalValueBinding(env, binding.Key) {
+			continue
+		}
+		switch val := binding.Value.(type) {
+		case *dang.ConstructorFunction:
+			objDef, err := createObjectTypeDef(ctx, srv, binding.Key, val, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create object %s: %w", binding.Key, err)
+			}
+			fnDef, err := createFunction(ctx, srv, val.ObjectType, binding.Key, val.FnType, val.Closure, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create constructor for %s: %w", binding.Key, err)
+			}
+			fnDefID, err := fnDef.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get constructor ID for %s: %w", binding.Key, err)
+			}
+
+			var objDefWithCtor dagql.ObjectResult[*core.TypeDef]
+			if err := srv.Select(ctx, objDef, &objDefWithCtor, dagql.Selector{
+				Field: "withConstructor",
+				Args:  []dagql.NamedInput{{Name: "function", Value: dagql.NewID[*core.Function](fnDefID)}},
+			}); err != nil {
+				return res, fmt.Errorf("failed to add constructor to object: %w", err)
+			}
+			objDefWithCtorID, err := objDefWithCtor.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get object typedef ID for %s: %w", binding.Key, err)
+			}
+
+			sels = append(sels, dagql.Selector{
+				Field: "withObject",
+				Args:  []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*core.TypeDef](objDefWithCtorID)}},
+			})
+
+		case *dang.Object:
+			mod, ok := dangDeclaredType(val)
+			if !ok {
+				slog.Warn("skipping non-module module value", "name", binding.Key)
+				break
+			}
+			switch mod.Kind {
+			case dang.EnumKind:
+				enumDef, err := createEnumTypeDef(ctx, srv, binding.Key, val, localTypes)
+				if err != nil {
+					return res, fmt.Errorf("failed to create enum %s: %w", binding.Key, err)
+				}
+				enumDefID, err := enumDef.ID()
+				if err != nil {
+					return res, fmt.Errorf("failed to get enum typedef ID for %s: %w", binding.Key, err)
+				}
+				sels = append(sels, dagql.Selector{
+					Field: "withEnum",
+					Args:  []dagql.NamedInput{{Name: "enum", Value: dagql.NewID[*core.TypeDef](enumDefID)}},
+				})
+			case dang.ScalarKind:
+				slog.Info("skipping scalar module value (handled as string type)", "name", binding.Key)
+			case dang.InterfaceKind:
+				interfaceDef, err := createInterfaceTypeDef(ctx, srv, binding.Key, mod, env, localTypes)
+				if err != nil {
+					return res, fmt.Errorf("failed to create interface %s: %w", binding.Key, err)
+				}
+				interfaceDefID, err := interfaceDef.ID()
+				if err != nil {
+					return res, fmt.Errorf("failed to get interface typedef ID for %s: %w", binding.Key, err)
+				}
+				sels = append(sels, dagql.Selector{
+					Field: "withInterface",
+					Args:  []dagql.NamedInput{{Name: "iface", Value: dagql.NewID[*core.TypeDef](interfaceDefID)}},
+				})
+			default:
+				slog.Warn("unknown module kind", "name", binding.Key, "kind", mod.Kind)
+			}
+
+		default:
+			slog.Info("skipping non-class public binding", "name", binding.Key, "type", fmt.Sprintf("%T", val))
+		}
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, err
+	}
+
+	return res, nil
+}
+
+// createFunction builds a core.Function for the named slot. directiveScope is the
+// file-local scope used to evaluate directive arguments; it must be the owning
+// type's captured closure (ConstructorFunction.Closure) so that directive args
+// referencing imported symbols (e.g. @cache(policy: FunctionCachePolicy.Never))
+// resolve the same way the type's own source does. See issue #13440.
+func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name string, fn *hm.FunctionType, directiveScope dang.ValueScope, localTypes dangLocalTypes) (dagql.ObjectResult[*core.Function], error) {
+	var res dagql.ObjectResult[*core.Function]
+
+	retTypeDef, err := dangTypeToTypeDef(ctx, srv, fn.Ret(false), localTypes)
+	if err != nil {
+		return res, fmt.Errorf("failed to convert return type for %s: %w", fn, err)
+	}
+	retTypeDefID, err := retTypeDef.ID()
+	if err != nil {
+		return res, fmt.Errorf("failed to get return type ID for %s: %w", name, err)
+	}
+
+	sels := []dagql.Selector{
+		{
+			Field: "function",
+			Args: []dagql.NamedInput{
+				{Name: "name", Value: dagql.String(name)},
+				{Name: "returnType", Value: dagql.NewID[*core.TypeDef](retTypeDefID)},
+			},
+		},
+	}
+
+	if desc, ok := mod.GetDocString(name); ok {
+		sels = append(sels, dagql.Selector{
+			Field: "withDescription",
+			Args:  []dagql.NamedInput{{Name: "description", Value: dagql.String(desc)}},
+		})
+	}
+
+	dirSels, err := functionDirectiveSelectors(ctx, directiveScope, mod.GetDirectives(name))
+	if err != nil {
+		return res, fmt.Errorf("directives for %s: %w", name, err)
+	}
+	sels = append(sels, dirSels...)
+
+	args := fn.Arg().(*dang.RecordType)
+	for _, arg := range args.Fields {
+		argType, mono := arg.Value.Type()
+		if !mono {
+			return res, fmt.Errorf("non-monotype argument %s", arg.Key)
+		}
+		typeDef, err := dangTypeToTypeDef(ctx, srv, argType, localTypes)
+		if err != nil {
+			return res, fmt.Errorf("failed to convert argument type for %s: %w", arg.Key, err)
+		}
+
+		if _, isNonNull := argType.(hm.NonNullType); !isNonNull {
+			var optTypeDef dagql.ObjectResult[*core.TypeDef]
+			if err := srv.Select(ctx, typeDef, &optTypeDef, dagql.Selector{
+				Field: "withOptional",
+				Args:  []dagql.NamedInput{{Name: "optional", Value: dagql.Boolean(true)}},
+			}); err != nil {
+				return res, fmt.Errorf("failed to make argument optional: %w", err)
+			}
+			typeDef = optTypeDef
+		}
+		typeDefID, err := typeDef.ID()
+		if err != nil {
+			return res, fmt.Errorf("failed to get argument type ID for %s: %w", arg.Key, err)
+		}
+
+		argArgs := []dagql.NamedInput{
+			{Name: "name", Value: dagql.String(arg.Key)},
+			{Name: "typeDef", Value: dagql.NewID[*core.TypeDef](typeDefID)},
+		}
+
+		if doc := args.DocStrings[arg.Key]; doc != "" {
+			argArgs = append(argArgs, dagql.NamedInput{Name: "description", Value: dagql.String(doc)})
+		}
+
+		argArgs, err = applyArgDirectives(ctx, directiveScope, argArgs, arg.Key, args.Directives)
+		if err != nil {
+			return res, err
+		}
+
+		sels = append(sels, dagql.Selector{
+			Field: "withArg",
+			Args:  argArgs,
+		})
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, fmt.Errorf("failed to create function: %w", err)
+	}
+
+	return res, nil
+}
+
+// functionDirectiveSelectors converts function-level directives (@check,
+// @generate, @up, @agent, @cache) into dagql selectors.
+func functionDirectiveSelectors(ctx context.Context, env dang.ValueScope, directives []*dang.DirectiveApplication) ([]dagql.Selector, error) {
+	var sels []dagql.Selector
+	for _, directive := range directives {
+		switch directive.Name {
+		case "check":
+			sels = append(sels, dagql.Selector{Field: "withCheck"})
+		case "generate":
+			sels = append(sels, dagql.Selector{Field: "withGenerator"})
+		case "up":
+			sels = append(sels, dagql.Selector{Field: "withUp"})
+		case "agent":
+			sels = append(sels, dagql.Selector{Field: "withAgent"})
+		case "cache":
+			sel, err := cacheDirectiveSelector(ctx, env, directive)
+			if err != nil {
+				return nil, err
+			}
+			sels = append(sels, sel)
+		}
+	}
+	return sels, nil
+}
+
+// cacheDirectiveSelector converts a @cache directive into a withCachePolicy selector.
+func cacheDirectiveSelector(ctx context.Context, env dang.ValueScope, directive *dang.DirectiveApplication) (dagql.Selector, error) {
+	var policy core.FunctionCachePolicy
+	var ttl string
+	for _, arg := range directive.Args {
+		val, err := evalDirectiveArg(ctx, env, arg.Value)
+		if err != nil {
+			return dagql.Selector{}, fmt.Errorf("failed to evaluate @cache argument %s: %w", arg.Key, err)
+		}
+		switch arg.Key {
+		case "policy":
+			if s, ok := val.(string); ok {
+				// The member is spelled for the module's view: NEVER, or Never
+				// before engine.IdentifierCasingVersion. Both decode to the policy.
+				policy, err = core.FunctionCachePolicyEnum.Lookup(s)
+				if err != nil {
+					return dagql.Selector{}, fmt.Errorf("@cache policy: %w", err)
+				}
+			}
+		case "ttl":
+			if s, ok := val.(string); ok {
+				ttl = s
+			}
+		}
+	}
+	if policy == "" {
+		policy = core.FunctionCachePolicyDefault
+	}
+	args := []dagql.NamedInput{
+		{Name: "policy", Value: policy},
+	}
+	if ttl != "" {
+		args = append(args, dagql.NamedInput{Name: "timeToLive", Value: dagql.Opt(dagql.String(ttl))})
+	}
+	return dagql.Selector{Field: "withCachePolicy", Args: args}, nil
+}
+
+// applyArgDirectives processes argument-level directives (@defaultPath,
+// @ignorePatterns) and appends the resulting inputs to argArgs.
+func applyArgDirectives(ctx context.Context, env dang.ValueScope, argArgs []dagql.NamedInput, argName string, allDirs []dang.Keyed[[]*dang.DirectiveApplication]) ([]dagql.NamedInput, error) {
+	for _, argDirs := range allDirs {
+		if argDirs.Key != argName {
+			continue
+		}
+		for _, dir := range argDirs.Value {
+			switch dir.Name {
+			case "defaultPath":
+				for _, a := range dir.Args {
+					if a.Key == "path" { // TODO: positional
+						val, err := evalDirectiveArg(ctx, env, a.Value)
+						if err != nil {
+							return nil, fmt.Errorf("@defaultPath.path for %s: %w", argName, err)
+						}
+						if path, ok := val.(string); ok {
+							argArgs = append(argArgs, dagql.NamedInput{Name: "defaultPath", Value: dagql.String(path)})
+						}
+					}
+				}
+			case "ignorePatterns":
+				for _, a := range dir.Args {
+					if a.Key == "patterns" {
+						val, err := evalDirectiveArg(ctx, env, a.Value)
+						if err != nil {
+							return nil, fmt.Errorf("@ignorePatterns.patterns for %s: %w", argName, err)
+						}
+						ignore, ok := val.([]any)
+						if !ok {
+							return nil, fmt.Errorf("@ignorePatterns for %s: expected []any, got %T", argName, val)
+						}
+						var patterns []string
+						for _, p := range ignore {
+							str, ok := p.(string)
+							if !ok {
+								return nil, fmt.Errorf("@ignorePatterns for %s: expected string element, got %T", argName, p)
+							}
+							patterns = append(patterns, str)
+						}
+						if len(patterns) > 0 {
+							argArgs = append(argArgs, dagql.NamedInput{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(patterns...))})
+						}
+					}
+				}
+			}
+		}
+	}
+	return argArgs, nil
+}
+
+// evalDirectiveArg evaluates a directive argument AST node through the Dang
+// runtime and converts the resulting Value to a plain Go value.
+func evalDirectiveArg(ctx context.Context, env dang.ValueScope, node dang.Node) (any, error) {
+	val, err := dang.EvalNode(ctx, env, node)
+	if err != nil {
+		return nil, err
+	}
+	return dangValToGo(val)
+}
+
+// dangValToGo converts a Dang Value to a plain Go value.
+func dangValToGo(val dang.Value) (any, error) {
+	switch v := val.(type) {
+	case dang.StringValue:
+		return v.Val, nil
+	case dang.IntValue:
+		return v.Val, nil
+	case dang.BoolValue:
+		return v.Val, nil
+	case dang.EnumValue:
+		return v.Val, nil
+	case dang.ListValue:
+		elements := make([]any, len(v.Elements))
+		for i, elem := range v.Elements {
+			g, err := dangValToGo(elem)
+			if err != nil {
+				return nil, fmt.Errorf("list element %d: %w", i, err)
+			}
+			elements[i] = g
+		}
+		return elements, nil
+	case dang.NullValue:
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unsupported directive argument value type: %T", val)
+	}
+}
+
+func createObjectTypeDef(ctx context.Context, srv *dagql.Server, name string, module *dang.ConstructorFunction, localTypes dangLocalTypes) (dagql.ObjectResult[*core.TypeDef], error) {
+	var res dagql.ObjectResult[*core.TypeDef]
+
+	classMod := module.ObjectType
+	withObjectArgs := []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}}
+	if desc := classMod.GetTypeDocString(); desc != "" {
+		withObjectArgs = append(withObjectArgs, dagql.NamedInput{Name: "description", Value: dagql.String(desc)})
+	}
+
+	sels := []dagql.Selector{
+		{Field: "typeDef"},
+		{
+			Field: "withObject",
+			Args:  withObjectArgs,
+		},
+	}
+	for _, directive := range classMod.GetDirectives("") {
+		if directive.Name == "collection" {
+			sels = append(sels, dagql.Selector{Field: "withCollection"})
+		}
+	}
+
+	for _, form := range module.ObjectBodyForms {
+		slot, ok := form.(*dang.FieldDecl)
+		if !ok || slot.Visibility < dang.PublicVisibility {
+			continue
+		}
+
+		bindingName := slot.Name.Name
+		scheme, found := classMod.LocalSchemeOf(bindingName)
+		if !found {
+			return res, fmt.Errorf("missing local slot %s for %s", bindingName, name)
+		}
+
+		slotType, isMono := scheme.Type()
+		if !isMono {
+			return res, fmt.Errorf("non-monotype method %s", bindingName)
+		}
+		switch x := slotType.(type) {
+		case *hm.FunctionType:
+			fnDef, err := createFunction(ctx, srv, classMod, bindingName, x, module.Closure, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create method %s for %s: %w", bindingName, name, err)
+			}
+			fnDefID, err := fnDef.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get function ID for %s: %w", bindingName, err)
+			}
+
+			sels = append(sels, dagql.Selector{
+				Field: "withFunction",
+				Args:  []dagql.NamedInput{{Name: "function", Value: dagql.NewID[*core.Function](fnDefID)}},
+			})
+		default:
+			fieldDef, err := dangTypeToTypeDef(ctx, srv, slotType, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create field %s: %w", bindingName, err)
+			}
+			fieldDefID, err := fieldDef.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get field type ID for %s: %w", bindingName, err)
+			}
+
+			fieldArgs := []dagql.NamedInput{
+				{Name: "name", Value: dagql.String(bindingName)},
+				{Name: "typeDef", Value: dagql.NewID[*core.TypeDef](fieldDefID)},
+			}
+
+			if desc, ok := classMod.GetDocString(bindingName); ok {
+				fieldArgs = append(fieldArgs, dagql.NamedInput{Name: "description", Value: dagql.String(desc)})
+			}
+
+			sels = append(sels, dagql.Selector{
+				Field: "withField",
+				Args:  fieldArgs,
+			})
+		}
+		for _, directive := range classMod.GetDirectives(bindingName) {
+			var field string
+			switch directive.Name {
+			case "keys":
+				if _, isFunction := slotType.(*hm.FunctionType); isFunction {
+					return res, fmt.Errorf("collection keys must be a stored field")
+				}
+				field = "withCollectionKeys"
+			case "get":
+				if _, isFunction := slotType.(*hm.FunctionType); !isFunction {
+					return res, fmt.Errorf("collection get must be a function")
+				}
+				field = "withCollectionGet"
+			case "delta":
+				if _, isFunction := slotType.(*hm.FunctionType); isFunction {
+					return res, fmt.Errorf("collection delta must be a stored field")
+				}
+				field = "withCollectionDelta"
+			default:
+				continue
+			}
+			sels = append(sels, dagql.Selector{Field: field, Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(bindingName)}}})
+		}
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, fmt.Errorf("failed to create object typedef: %w", err)
+	}
+	if localTypes.contains(classMod) {
+		var err error
+		res, err = markDangLocalType(ctx, srv, res, name)
+		if err != nil {
+			return res, fmt.Errorf("failed to mark local object typedef: %w", err)
+		}
+	}
+
+	return res, nil
+}
+
+func dangTypeToTypeDef(ctx context.Context, srv *dagql.Server, dangType hm.Type, localTypes dangLocalTypes) (dagql.ObjectResult[*core.TypeDef], error) {
+	var res dagql.ObjectResult[*core.TypeDef]
+
+	sels := []dagql.Selector{{Field: "typeDef"}}
+
+	if nonNull, isNonNull := dangType.(hm.NonNullType); isNonNull {
+		inner, err := dangTypeToTypeDef(ctx, srv, nonNull.Type, localTypes)
+		if err != nil {
+			return res, fmt.Errorf("failed to convert non-null type: %w", err)
+		}
+		if err := srv.Select(ctx, inner, &res, dagql.Selector{
+			Field: "withOptional",
+			Args:  []dagql.NamedInput{{Name: "optional", Value: dagql.Boolean(false)}},
+		}); err != nil {
+			return res, err
+		}
+		return res, nil
+	}
+
+	sels = append(sels, dagql.Selector{
+		Field: "withOptional",
+		Args:  []dagql.NamedInput{{Name: "optional", Value: dagql.Boolean(true)}},
+	})
+
+	switch t := dangType.(type) {
+	case dang.MapType:
+		return res, fmt.Errorf("%s cannot be exposed via GraphQL; store maps in private (let) fields instead", t)
+	case dang.ListType:
+		elemTypeDef, err := dangTypeToTypeDef(ctx, srv, t.Type, localTypes)
+		if err != nil {
+			return res, fmt.Errorf("failed to convert list element type: %w", err)
+		}
+		elemTypeDefID, err := elemTypeDef.ID()
+		if err != nil {
+			return res, fmt.Errorf("failed to get list element type ID: %w", err)
+		}
+		sels = append(sels, dagql.Selector{
+			Field: "withListOf",
+			Args: []dagql.NamedInput{
+				{Name: "elementType", Value: dagql.NewID[*core.TypeDef](elemTypeDefID)},
+			},
+		})
+	case *dang.Type:
+		switch t.Named {
+		case "String":
+			sels = append(sels, dagql.Selector{
+				Field: "withKind",
+				Args:  []dagql.NamedInput{{Name: "kind", Value: core.TypeDefKindString}},
+			})
+		case "Int":
+			sels = append(sels, dagql.Selector{
+				Field: "withKind",
+				Args:  []dagql.NamedInput{{Name: "kind", Value: core.TypeDefKindInteger}},
+			})
+		case "Boolean":
+			sels = append(sels, dagql.Selector{
+				Field: "withKind",
+				Args:  []dagql.NamedInput{{Name: "kind", Value: core.TypeDefKindBoolean}},
+			})
+		case "Void":
+			sels = append(sels, dagql.Selector{
+				Field: "withKind",
+				Args:  []dagql.NamedInput{{Name: "kind", Value: core.TypeDefKindVoid}},
+			})
+		case "":
+			return res, fmt.Errorf("cannot directly expose ad-hoc object type: %s", t)
+		default:
+			switch t.Kind {
+			case dang.EnumKind:
+				sels = append(sels, dagql.Selector{
+					Field: "withEnum",
+					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(t.Named)}},
+				})
+			case dang.ScalarKind:
+				sels = append(sels, dagql.Selector{
+					Field: "withKind",
+					Args:  []dagql.NamedInput{{Name: "kind", Value: core.TypeDefKindString}},
+				})
+			case dang.InterfaceKind:
+				sels = append(sels, dagql.Selector{
+					Field: "withInterface",
+					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(t.Named)}},
+				})
+			default:
+				sels = append(sels, dagql.Selector{
+					Field: "withObject",
+					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(t.Named)}},
+				})
+			}
+		}
+	default:
+		return res, fmt.Errorf("unknown type: %T: %s", dangType, dangType)
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, fmt.Errorf("failed to select typedef: %w", err)
+	}
+	if mod, ok := dangType.(*dang.Type); ok && localTypes.contains(mod) {
+		var err error
+		res, err = markDangLocalType(ctx, srv, res, mod.Named)
+		if err != nil {
+			return res, fmt.Errorf("failed to mark local typedef: %w", err)
+		}
+	}
+
+	return res, nil
+}
+
+func createEnumTypeDef(ctx context.Context, srv *dagql.Server, name string, enumMod *dang.Object, localTypes dangLocalTypes) (dagql.ObjectResult[*core.TypeDef], error) {
+	var res dagql.ObjectResult[*core.TypeDef]
+
+	sels := []dagql.Selector{
+		{Field: "typeDef"},
+		{
+			Field: "withEnum",
+			Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}},
+		},
+	}
+
+	// Register the members in the order the module declares them, which Dang
+	// keeps in the enum's values list. enumMod.Values is a map, so ranging over
+	// it would give a different order on every load.
+	members, ok := enumMod.Values["values"].(dang.ListValue)
+	if !ok {
+		return res, fmt.Errorf("enum %s has no values list", name)
+	}
+	for _, member := range members.Elements {
+		enumVal, ok := member.(dang.EnumValue)
+		if !ok {
+			return res, fmt.Errorf("enum %s: unexpected member %T", name, member)
+		}
+		sels = append(sels, dagql.Selector{
+			Field: "withEnumMember",
+			Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(enumVal.Val)}},
+		})
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, fmt.Errorf("failed to create enum typedef: %w", err)
+	}
+	if mod, ok := enumMod.Mod.(*dang.Type); ok && localTypes.contains(mod) {
+		var err error
+		res, err = markDangLocalType(ctx, srv, res, name)
+		if err != nil {
+			return res, fmt.Errorf("failed to mark local enum typedef: %w", err)
+		}
+	}
+
+	return res, nil
+}
+
+// dangDeclaredType is the type a module's top-level value declares. Dang
+// binds an interface's name to its namespace, an object of the interface's
+// meta-type, which has no members of its own; the interface is the type that
+// meta-type describes.
+func dangDeclaredType(val *dang.Object) (*dang.Type, bool) {
+	mod, ok := val.Mod.(*dang.Type)
+	if !ok {
+		return nil, false
+	}
+	if instance := mod.InstanceType(); instance != nil {
+		return instance, true
+	}
+	return mod, true
+}
+
+func createInterfaceTypeDef(ctx context.Context, srv *dagql.Server, name string, mod *dang.Type, env dang.ValueScope, localTypes dangLocalTypes) (dagql.ObjectResult[*core.TypeDef], error) {
+	var res dagql.ObjectResult[*core.TypeDef]
+
+	// A module's imports are file-local: evaluate the methods' directive
+	// arguments in the scope of the file declaring the interface, so they
+	// can name its imports.
+	directiveScope := dang.DeclarationScope(env, name)
+
+	sels := []dagql.Selector{
+		{Field: "typeDef"},
+		{
+			Field: "withInterface",
+			Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String(name)}},
+		},
+	}
+
+	for fieldName, scheme := range mod.Bindings(dang.PublicVisibility) {
+		fieldType, isMono := scheme.Type()
+		if !isMono {
+			return res, fmt.Errorf("non-monotype field %s in interface %s", fieldName, name)
+		}
+		switch x := fieldType.(type) {
+		case *hm.FunctionType:
+			fnDef, err := createFunction(ctx, srv, mod, fieldName, x, directiveScope, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create method %s for interface %s: %w", fieldName, name, err)
+			}
+			fnDefID, err := fnDef.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get function ID for %s: %w", fieldName, err)
+			}
+			sels = append(sels, dagql.Selector{
+				Field: "withFunction",
+				Args:  []dagql.NamedInput{{Name: "function", Value: dagql.NewID[*core.Function](fnDefID)}},
+			})
+		default:
+			fieldTypeDef, err := dangTypeToTypeDef(ctx, srv, fieldType, localTypes)
+			if err != nil {
+				return res, fmt.Errorf("failed to create field %s for interface %s: %w", fieldName, name, err)
+			}
+			fieldTypeDefID, err := fieldTypeDef.ID()
+			if err != nil {
+				return res, fmt.Errorf("failed to get field type ID for %s: %w", fieldName, err)
+			}
+			fieldArgs := []dagql.NamedInput{
+				{Name: "name", Value: dagql.String(fieldName)},
+				{Name: "typeDef", Value: dagql.NewID[*core.TypeDef](fieldTypeDefID)},
+			}
+			if desc, ok := mod.GetDocString(fieldName); ok {
+				fieldArgs = append(fieldArgs, dagql.NamedInput{Name: "description", Value: dagql.String(desc)})
+			}
+			sels = append(sels, dagql.Selector{
+				Field: "withField",
+				Args:  fieldArgs,
+			})
+		}
+	}
+
+	if err := srv.Select(ctx, srv.Root(), &res, dangshared.NamingSelectors(ctx, srv, sels...)...); err != nil {
+		return res, fmt.Errorf("failed to create interface typedef: %w", err)
+	}
+	if localTypes.contains(mod) {
+		var err error
+		res, err = markDangLocalType(ctx, srv, res, name)
+		if err != nil {
+			return res, fmt.Errorf("failed to mark local interface typedef: %w", err)
+		}
+	}
+
+	return res, nil
+}
+
+// dangConverter converts the JSON values decoded from a function call's
+// arguments and parent state into Dang values. It resolves names against a
+// fixed scope (the parent type's captured closure) and carries the executing
+// module's identity, so a module's own local type names can be mapped to the
+// namespaced names its runtime schema actually exposes.
+type dangConverter struct {
+	env    dang.ValueScope
+	module dangModule
+
+	// objects holds the objects this call has rebuilt, so an object received
+	// in many places is rebuilt once.
+	objects map[receivedObjectKey]dang.Value
+}
+
+type receivedObjectKey struct {
+	obj *receivedObject
+	mod dang.TypeScope
+}
+
+// convert turns a decoded JSON value into the Dang value expected by fieldType.
+func (c dangConverter) convert(ctx context.Context, val any, fieldType hm.Type) (dang.Value, error) {
+	if nonNull, ok := fieldType.(hm.NonNullType); ok {
+		return c.convert(ctx, val, nonNull.Type)
+	}
+	switch v := val.(type) {
+	case string:
+		return c.convertString(ctx, v, fieldType)
+	case int:
+		return dang.IntValue{Val: v}, nil
+	case json.Number:
+		i, err := v.Int64()
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert json.Number to int64: %w", err)
+		}
+		return dang.IntValue{Val: int(i)}, nil
+	case bool:
+		return dang.BoolValue{Val: v}, nil
+	case []any:
+		return c.convertList(ctx, v, fieldType)
+	case *receivedObject:
+		return c.convertObject(ctx, v, fieldType)
+	case nil:
+		return dang.NullValue{}, nil
+	default:
+		return nil, fmt.Errorf("unsupported type %T", val)
+	}
+}
+
+func (c dangConverter) convertString(ctx context.Context, val string, fieldType hm.Type) (dang.Value, error) {
+	modType, isMod := fieldType.(*dang.Type)
+	if !isMod || modType == dang.StringType {
+		return dang.StringValue{Val: val}, nil
+	}
+
+	switch modType.Kind {
+	case dang.EnumKind:
+		return c.convertEnum(ctx, val, modType)
+	case dang.ScalarKind:
+		return dang.ScalarValue{Val: val, ScalarType: modType}, nil
+	default:
+		return c.convertObjectID(ctx, val, modType)
+	}
+}
+
+func (c dangConverter) convertEnum(ctx context.Context, val string, modType *dang.Type) (dang.Value, error) {
+	enumVal, found, err := c.env.Lookup(ctx, modType.Named)
+	if err != nil {
+		return nil, fmt.Errorf("lookup enum type %s: %w", modType.Named, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("enum type %s not found in environment", modType.Named)
+	}
+
+	enumMod, ok := enumVal.(*dang.Object)
+	if !ok {
+		return nil, fmt.Errorf("enum type %s not found in environment", modType.Named)
+	}
+
+	member, found, err := enumMod.Lookup(ctx, val)
+	if err != nil {
+		return nil, fmt.Errorf("lookup enum value %s.%s: %w", modType.Named, val, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("unknown enum value %s.%s", modType.Named, val)
+	}
+	return member, nil
+}
+
+func (c dangConverter) convertObjectID(ctx context.Context, id string, modType *dang.Type) (dang.Value, error) {
+	nodeVal, found, err := c.env.Lookup(ctx, "node")
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("node field not found in environment")
+	}
+	nodeFn, ok := nodeVal.(dang.GraphQLFunction)
+	if !ok {
+		return nil, fmt.Errorf("node field is %T, not dang.GraphQLFunction", nodeVal)
+	}
+
+	// A module's own types are local in its source (e.g. "Overlay") but
+	// module-namespaced in the schema it queries against ("ModuleAOverlay").
+	// Resolve the local name to its namespaced schema name so the node query and
+	// inline fragment reference a type that actually exists in the schema.
+	schemaName := c.schemaTypeName(nodeFn.Schema, modType.Named)
+
+	field := *nodeFn.Field
+	field.TypeRef = &introspection.TypeRef{
+		Kind: introspection.TypeKindNonNull,
+		OfType: &introspection.TypeRef{
+			Kind: introspection.TypeKindObject,
+			Name: schemaName,
+		},
+	}
+	if schemaType := nodeFn.Schema.Types.Get(schemaName); schemaType != nil {
+		field.TypeRef.OfType.Kind = schemaType.Kind
+	}
+
+	return dang.GraphQLValue{
+		Name:       "node",
+		TypeName:   schemaName,
+		Field:      &field,
+		ValType:    hm.NonNullType{Type: modType},
+		Client:     nodeFn.Client,
+		Schema:     nodeFn.Schema,
+		TypeScope:  nodeFn.TypeScope,
+		QueryChain: querybuilder.Query().Select("node").Arg("id", id).InlineFragment(schemaName),
+		KnownID:    knownObjectID(id),
+	}, nil
+}
+
+// knownObjectID returns id if selecting `id` on node(id:) would hand back the
+// same ID, and "" otherwise. That holds for a handle: the engine scopes the
+// objects it passes in before encoding them. A recipe is evaluated by node(id:)
+// into a handle, which is what the module should pass on.
+func knownObjectID(id string) string {
+	var idp call.ID
+	if err := idp.Decode(id); err != nil || !idp.IsHandle() {
+		return ""
+	}
+	return id
+}
+
+// schemaTypeName maps a (possibly module-local) type name to the name it has in
+// the given schema. A name already present is returned as-is (e.g. a dependency
+// type, already namespaced). Otherwise it's one of the executing module's own
+// local types and is namespaced to match what the engine installed (requires
+// the SELF_CALLS feature so the module's own types are present in its runtime
+// schema).
+func (c dangConverter) schemaTypeName(schema *introspection.Schema, name string) string {
+	if schema != nil && schema.Types.Get(name) != nil {
+		return name
+	}
+	namespaced := c.module.namer.NamespaceObject(name, c.module.name, c.module.originalName)
+	if schema == nil || schema.Types.Get(namespaced) != nil {
+		return namespaced
+	}
+	return name
+}
+
+func (c dangConverter) convertList(ctx context.Context, vals []any, fieldType hm.Type) (dang.Value, error) {
+	listT, isList := fieldType.(dang.ListType)
+	if !isList {
+		return nil, fmt.Errorf("expected list type, got %T", fieldType)
+	}
+
+	listVal := dang.ListValue{ElemType: listT.Type}
+	for _, item := range vals {
+		itemVal, err := c.convert(ctx, item, listT.Type)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert list item: %w", err)
+		}
+		listVal.Elements = append(listVal.Elements, itemVal)
+	}
+	return listVal, nil
+}
+
+// convertMap rehydrates a Map-typed field from its serialized JSON object.
+// JSON decoding does not preserve key order, so keys are sorted to keep
+// rehydrated maps deterministic.
+func (c dangConverter) convertMap(ctx context.Context, vals map[string]any, mapT dang.MapType) (dang.Value, error) {
+	mapVal := dang.MapValue{
+		Keys:    make([]string, 0, len(vals)),
+		Entries: make(map[string]dang.Value, len(vals)),
+		ValType: mapT.Type,
+	}
+	for _, key := range slices.Sorted(maps.Keys(vals)) {
+		entryVal, err := c.convert(ctx, vals[key], mapT.Type)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert map entry %q: %w", key, err)
+		}
+		mapVal.Keys = append(mapVal.Keys, key)
+		mapVal.Entries[key] = entryVal
+	}
+	return mapVal, nil
+}
+
+func (c dangConverter) convertObject(ctx context.Context, obj *receivedObject, fieldType hm.Type) (dang.Value, error) {
+	if mapT, isMap := fieldType.(dang.MapType); isMap {
+		return c.convertMap(ctx, obj.fields, mapT)
+	}
+
+	mod, isMod := fieldType.(dang.TypeScope)
+	if !isMod {
+		return nil, fmt.Errorf("expected module type, got %T", fieldType)
+	}
+
+	key := receivedObjectKey{obj: obj, mod: mod}
+	if modVal, ok := c.objects[key]; ok {
+		return modVal, nil
+	}
+
+	modVal := dang.NewObject(mod)
+	for name, val := range obj.fields {
+		if name == "__daggerCollectionBase" {
+			base, ok := val.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid collection base %T", val)
+			}
+			modVal.Bind(name, dang.StringValue{Val: base}, dang.PrivateVisibility)
+			continue
+		}
+		expectedT, found := mod.SchemeOf(name)
+		if !found {
+			return nil, fmt.Errorf("module %q does not have a scheme for %q", mod.Name(), name)
+		}
+		t, isMono := expectedT.Type()
+		if !isMono {
+			return nil, fmt.Errorf("expected monomorphic type, got %T", t)
+		}
+		dangVal, err := c.convert(ctx, val, t)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert map item %q: %w", name, err)
+		}
+		modVal.Bind(name, dangVal, dang.PrivateVisibility)
+	}
+
+	if err := evaluateDangClassBody(ctx, c.env, mod, modVal); err != nil {
+		return nil, err
+	}
+	c.objects[key] = modVal
+	return modVal, nil
+}
+
+func evaluateDangClassBody(ctx context.Context, env dang.ValueScope, mod dang.TypeScope, modVal *dang.Object) error {
+	if mod.Name() == "" {
+		return nil
+	}
+
+	constructor, found, err := env.Lookup(ctx, mod.Name())
+	if err != nil {
+		return fmt.Errorf("lookup constructor %s: %w", mod.Name(), err)
+	}
+	if !found {
+		return nil
+	}
+
+	constructorFn, ok := constructor.(*dang.ConstructorFunction)
+	if !ok {
+		return nil
+	}
+
+	bodyEnv := dang.CreateOverlayValueScope(modVal, env)
+	bodyEnv.EnterSelf(modVal)
+	_, err = dang.EvaluateFormsWithPhases(ctx, constructorFn.ObjectBodyForms, bodyEnv)
+	if err != nil {
+		return fmt.Errorf("evaluating class body for %s: %w", mod.Name(), err)
+	}
+	return nil
+}

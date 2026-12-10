@@ -1,0 +1,7 @@
+{
+  "name": "editor-ts",
+  "engineVersion": "v1.0.0-beta.20",
+  "sdk": {
+    "source": "typescript"
+  }
+}
