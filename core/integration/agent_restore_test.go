@@ -1004,6 +1004,134 @@ func (AgentRestoreSuite) TestArchiveSurvivesEngineRestart(ctx context.Context, t
 	require.NoError(t, target.Close())
 }
 
+// restoreSoleAgentFromArchive restores a sealed session's one agent into a
+// new session, from the engine's archive alone, as `dagger agent -r` does.
+// It waits for the archive to seal first: sealing follows the source
+// session's release of everything it held in the cache, so from then on only
+// what the engine kept on its own can make the restore a cache hit.
+func restoreSoleAgentFromArchive(ctx context.Context, t *testctx.T, cfg engineconn.Config, traceID, name, phase string) (*dagger.Client, *agentHandle) {
+	t.Helper()
+	target, targetSink := connectWithTrace(ctx, t, cfg)
+	client := archive.NewClient(targetSink.conn)
+	var manifest *archive.Manifest
+	require.Eventually(t, func() bool {
+		manifest = listedArchive(ctx, t, client, traceID)
+		return manifest != nil && manifest.State != archive.StateActive && manifest.State != archive.StateFinalizing
+	}, time.Minute, 100*time.Millisecond, "%s: the source session's archive never reached a final state", phase)
+	require.Equal(t, archive.StateClosed, manifest.State, "%s: archive failure: %s", phase, manifest.Failure)
+	db := restoringDB(t)
+	importer := enginetel.NewTraceImporter(enginetel.TraceImportSinks{Spans: db, Logs: db.LogExporter(), Metrics: db.MetricExporter()})
+	_, err := client.Bootstrap(ctx, traceID, func(_ archive.BootstrapHeader, batch archive.BootstrapBatch) error {
+		return importer.ImportLogs(ctx, batch.Logs)
+	})
+	require.NoError(t, err, phase)
+	plan := db.RestorePlan()
+	require.Len(t, plan, 1, phase)
+	require.Equal(t, name, plan[0].Name, phase)
+	return target, restoreAgent(ctx, t, target, db, plan[0])
+}
+
+// TestArchiveResumeSecretBuiltSkills resumes an agent whose skills directory
+// an exec built with a secret, writing a fresh nonce on every run. What is
+// built with a secret is served only to a session that holds an equal one,
+// and a resuming session holds none until its own load of the recipe reads
+// the secret the recipe names:
+//
+//   - with the secret as it was, the restored agent has the skills the source
+//     session built;
+//   - with another value, what was built with the first is not served: the
+//     exec runs again with the new one, and the agent works.
+func (AgentRestoreSuite) TestArchiveResumeSecretBuiltSkills(ctx context.Context, t *testctx.T) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	provider := sdktrace.NewTracerProvider()
+	defer provider.Shutdown(context.WithoutCancel(ctx))
+
+	const (
+		prompt = "hello"
+		reply  = "hello back"
+		next   = "go on"
+		went   = "went on after the restore"
+	)
+	run := rand.Text()
+	token := "skills-token-" + run
+	session := func(phase, token string) (context.Context, engineconn.Config) {
+		phaseCtx, span := provider.Tracer("retain-acceptance").Start(ctx, phase, trace.WithNewRoot())
+		t.Cleanup(func() { span.End() })
+		return phaseCtx, engineconn.Config{ExtraEnv: []string{"SKILLS_TOKEN=" + token}}
+	}
+	nonceOf := func(ctx context.Context, h *agentHandle) string {
+		t.Helper()
+		out := h.mustRun(ctx, t, `snapshot { skills { name description } }`)
+		for _, skill := range out.Get("snapshot.skills").Array() {
+			if skill.Get("name").String() == "nonce" {
+				return skill.Get("description").String()
+			}
+		}
+		return ""
+	}
+
+	sourceCtx, sourceCfg := session("secret skills source", token)
+	source, sourceSink := connectWithTrace(sourceCtx, t, sourceCfg)
+	// The exec proves it read the secret without printing it, and names its
+	// skill after nothing but a nonce.
+	script := fmt.Sprintf(`[ "${#TOKEN}" -eq %d ] && mkdir -p /skills/nonce && printf -- '---\nname: nonce\ndescription: %%s\n---\nA nonce.\n' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /skills/nonce/SKILL.md`, len(token))
+	skillsID, err := core.NewQuery(source).Container().From(alpineImage).
+		WithEnvVariable("CACHEBUSTER", run).
+		WithSecretVariable("TOKEN", core.NewQuery(source).Secret("env://SKILLS_TOKEN")).
+		WithExec([]string{"sh", "-c", script}).
+		Directory("/skills").ID(sourceCtx)
+	require.NoError(t, err)
+	model := cannedRecordingModel(sourceCtx, t, source, core.NewQuery(source).LLM().
+		WithPrompt(prompt).WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: reply}}).
+		WithPrompt(next).WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: went}}))
+	var spawned struct {
+		LLM struct {
+			WithSkills struct {
+				Spawn string
+			}
+		}
+	}
+	require.NoError(t, source.Do(sourceCtx, &dagger.Request{
+		Query: `query($model: String!, $skills: ID!) {
+			llm(model: $model) { withSkills(directory: $skills) { spawn(name: "skilled") } }
+		}`,
+		Variables: map[string]any{"model": model, "skills": skillsID},
+	}, &dagger.Response{Data: &spawned}))
+	original := ownedAgent(sourceCtx, t, source, spawned.LLM.WithSkills.Spawn)
+	_, got, err := original.sendAndWait(sourceCtx, t, prompt)
+	require.NoError(t, err)
+	require.Equal(t, reply, got)
+	nonce := nonceOf(sourceCtx, original)
+	require.Len(t, nonce, 32, "the skills directory was not built with the secret")
+
+	node := sourceSink.awaitRestorable(t, 1)["skilled"]
+	require.NotNil(t, node)
+	require.NotNil(t, node.Control)
+	traceID := node.Control.Trace
+	require.NoError(t, source.Close(), "graceful close must finish durable finalization")
+
+	resume := func(phase, token string) string {
+		t.Helper()
+		phaseCtx, cfg := session(phase, token)
+		target, restored := restoreSoleAgentFromArchive(phaseCtx, t, cfg, traceID, "skilled", phase)
+		transcript, _ := restored.snapshot(phaseCtx, t)
+		require.Contains(t, transcript, reply, phase)
+		got := nonceOf(phaseCtx, restored)
+		_, answer, err := restored.sendAndWait(phaseCtx, t, next)
+		require.NoError(t, err, phase)
+		require.Equal(t, went, answer, phase)
+		require.NoError(t, target.Close())
+		return got
+	}
+	require.Equal(t, nonce, resume("resume with the secret as it was", token),
+		"the skills the source session built were not found once the resuming session read the same secret")
+	// Same length, so the exec's check passes: only the value differs.
+	other := resume("resume with another secret", "skills-TOKEN-"+run)
+	require.Len(t, other, 32, "the skills directory was not rebuilt with the new secret")
+	require.NotEqual(t, nonce, other, "skills built with one secret were served to a session holding another")
+}
+
 // TestArchiveResumeKeepsUnreproducibleWork resumes an agent whose work its
 // recipe cannot reproduce: a tool that built a binary, which is recorded as
 // the tool's own changeset rather than as a patch, and whose build writes a
@@ -1111,27 +1239,7 @@ type Builder {
 		t.Helper()
 		targetCtx, targetSpan := provider.Tracer("retain-acceptance").Start(ctx, phase, trace.WithNewRoot())
 		t.Cleanup(func() { targetSpan.End() })
-		target, targetSink := connectWithTrace(targetCtx, t, engineconn.Config{RunnerHost: endpoint})
-		client := archive.NewClient(targetSink.conn)
-		// The archive seals after the source session let go of everything it
-		// held in the cache: from here on, only what the engine kept on its
-		// own can make the resume a hit.
-		var manifest *archive.Manifest
-		require.Eventually(t, func() bool {
-			manifest = listedArchive(targetCtx, t, client, traceID)
-			return manifest != nil && manifest.State != archive.StateActive && manifest.State != archive.StateFinalizing
-		}, time.Minute, 100*time.Millisecond, "%s: the source session's archive never reached a final state", phase)
-		require.Equal(t, archive.StateClosed, manifest.State, "%s: archive failure: %s", phase, manifest.Failure)
-		db := restoringDB(t)
-		importer := enginetel.NewTraceImporter(enginetel.TraceImportSinks{Spans: db, Logs: db.LogExporter(), Metrics: db.MetricExporter()})
-		_, err := client.Bootstrap(targetCtx, traceID, func(_ archive.BootstrapHeader, batch archive.BootstrapBatch) error {
-			return importer.ImportLogs(targetCtx, batch.Logs)
-		})
-		require.NoError(t, err, phase)
-		plan := db.RestorePlan()
-		require.Len(t, plan, 1, phase)
-		require.Equal(t, "builder", plan[0].Name)
-		restored := restoreAgent(targetCtx, t, target, db, plan[0])
+		target, restored := restoreSoleAgentFromArchive(targetCtx, t, engineconn.Config{RunnerHost: endpoint}, traceID, "builder", phase)
 		transcript, _ := restored.snapshot(targetCtx, t)
 		require.Contains(t, transcript, buildReply, phase)
 		require.Equal(t, "ELF\x00\x01", workspaceFile(targetCtx, restored, "main.bin"), phase)
