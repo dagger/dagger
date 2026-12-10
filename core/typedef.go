@@ -2591,6 +2591,15 @@ type FunctionCall struct {
 	// module calls. Zero when the call did not originate from an agent turn.
 	callerAgent dagql.ObjectResult[*Agent]
 
+	// callWorkspace is the workspace this function call acts in: the one
+	// bound to the call when it was dispatched (WorkspaceToContext), or else
+	// the one its own caller acts in. Engine-side only, like callerAgent,
+	// and for the same reason: a context value cannot cross the
+	// module-execution boundary. The calls the function makes read the
+	// context of call-anchored module sources from it
+	// (ModuleSource.CallWorkspace). Zero when no workspace was bound.
+	callWorkspace dagql.ObjectResult[*Workspace]
+
 	// composingAgentHandle propagates initial-composition lineage across module
 	// client boundaries without changing callerAgent's provenance semantics.
 	// Like callerAgent, it is set at dispatch and never part of a cache key.
@@ -2804,6 +2813,35 @@ func (fnCall *FunctionCall) CallerAgent() (dagql.ObjectResult[*Agent], bool) {
 // SetCallerAgent stamps the agent whose turn dispatched this function call.
 func (fnCall *FunctionCall) SetCallerAgent(agent dagql.ObjectResult[*Agent]) {
 	fnCall.callerAgent = agent
+}
+
+// CallWorkspace returns the workspace this function call acts in, if one was
+// bound to it or to a call above it.
+func (fnCall *FunctionCall) CallWorkspace() (dagql.ObjectResult[*Workspace], bool) {
+	if fnCall == nil || fnCall.callWorkspace.Self() == nil {
+		return dagql.ObjectResult[*Workspace]{}, false
+	}
+	return fnCall.callWorkspace, true
+}
+
+// SetCallWorkspace stamps the workspace this function call acts in.
+func (fnCall *FunctionCall) SetCallWorkspace(ws dagql.ObjectResult[*Workspace]) {
+	fnCall.callWorkspace = ws
+}
+
+// callWorkspace is the workspace a function call dispatched under ctx acts
+// in: the one bound into ctx, or else the one the enclosing function call
+// acts in.
+func callWorkspace(ctx context.Context) (dagql.ObjectResult[*Workspace], bool) {
+	if ws, ok := WorkspaceFromContext(ctx); ok {
+		return ws, true
+	}
+	if query, err := CurrentQuery(ctx); err == nil {
+		if fnCall, err := query.EnclosingFunctionCall(ctx); err == nil {
+			return fnCall.CallWorkspace()
+		}
+	}
+	return dagql.ObjectResult[*Workspace]{}, false
 }
 
 // CallerRecipe returns the recipe digest of this function call, which the
