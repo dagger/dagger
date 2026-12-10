@@ -770,6 +770,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 		}
 	}
 	rt.control = newAgentControlPublisher(ctx)
+	rt.retainer = newAgentLeafRetainer(rt.home)
 	ars.entries[key] = rt
 	// Visible to other sessions from the moment it is visible here; still
 	// under ars.mu, so teardown's unregistration (also under ars.mu, after
@@ -1319,6 +1320,10 @@ type AgentRuntime struct {
 	// Session teardown stops loops before releasing these tombstone leases.
 	clientScopeLease *engine.ClientLifecycleLease
 
+	// retainer keeps the latest committed conversation in the engine cache
+	// past this session (see agentLeafRetainer), running under home.
+	retainer *agentLeafRetainer
+
 	key  string
 	name string
 
@@ -1503,6 +1508,10 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
+	// The digest just published names this value: keep the value itself in
+	// the engine cache past the session, so resuming from that digest finds
+	// it rather than replaying its recipe.
+	rt.retainer.enqueue(next)
 }
 
 // retain has the session itself hold a value the entry keeps: its identity,
