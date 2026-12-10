@@ -113,6 +113,16 @@ var persistedLLMVisitor = persistedStructVisitor("", func(p *persistedLLMPayload
 	return nil
 })
 
+var _ dagql.PersistedPartsDescriber = (*LLM)(nil)
+
+// DescribePersistedParts says a conversation has no parts of its own: its
+// content is in the rows it names. The cache describes every result's parts
+// as it reports the call that made it, and a conversation is made on every
+// step: this spares each of them an encoding nothing would read.
+func (*LLM) DescribePersistedParts(context.Context, *dagql.PersistEncodeContext) (dagql.PersistedPartsDescription, bool, error) {
+	return dagql.PersistedPartsDescription{}, true, nil
+}
+
 func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
 	_ = ctx
 	if llm == nil || llm.mcp == nil {
@@ -240,7 +250,9 @@ func sameBoundTools(a, b []boundTool) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].id != b[i].id || a[i].objType != b[i].objType ||
+		// The types are compared by name and defining schema: a class is
+		// not a comparable value.
+		if a[i].id != b[i].id || a[i].typeName() != b[i].typeName() || a[i].definingSchema != b[i].definingSchema ||
 			a[i].Owner != b[i].Owner || a[i].Version != b[i].Version ||
 			!slices.Equal(a[i].Except, b[i].Except) {
 			return false
