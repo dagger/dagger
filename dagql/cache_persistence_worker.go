@@ -58,18 +58,64 @@ func (c *Cache) Checkpoint(ctx context.Context) error {
 	return nil
 }
 
+// persistRefusedAttempts is how many times an engine's save starts over
+// without the entries it could not encode (persistRefusedRecords) before it
+// fails as a save that cannot encode a record always did. One attempt finds
+// every record the save cannot encode, so the second writes; the third covers
+// a record that stopped encoding in between.
+const persistRefusedAttempts = 3
+
+// persistRefusedRecords is the error of a save that could not encode the
+// records of some entries: nothing was written. An engine's save starts over
+// without them and what owns them (persistCurrentState).
+type persistRefusedRecords struct {
+	ids  []sharedResultID
+	errs []error
+}
+
+func (e *persistRefusedRecords) Error() string {
+	return fmt.Sprintf("persist: %d record(s) could not be encoded, the first: %v", len(e.ids), e.errs[0])
+}
+
+func (e *persistRefusedRecords) Unwrap() []error { return e.errs }
+
 func (c *Cache) persistCurrentState(ctx context.Context) error {
 	if c.sqlDB == nil || c.pdb == nil {
 		return nil
 	}
 
 	c.prepareMergedPayloadsForSave(ctx)
-	snapshot, err := c.snapshotPersistState(ctx)
-	if err != nil {
-		return err
-	}
-	if err := c.applyPersistStateSnapshot(ctx, c.sqlDB, c.pdb, &snapshot); err != nil {
-		return err
+	// An entry whose record cannot be encoded now, such as a value with no
+	// persisted encoding or one a reader still holds, must not cost the
+	// engine everything else it holds: a save that fails leaves the store
+	// dirty, and a dirty store is discarded whole at the next start. So the
+	// engine's save leaves such an entry out, with the stored roots that own
+	// it, exactly as it leaves out an entry still being attached: those
+	// roots are simply not there after a restart, and their calls run again.
+	defer func() { c.persistRefused = nil }()
+	var snapshot persistStateSnapshot
+	for attempt := 1; ; attempt++ {
+		var err error
+		snapshot, err = c.snapshotPersistState(ctx)
+		if err != nil {
+			return err
+		}
+		err = c.applyPersistStateSnapshot(ctx, c.sqlDB, c.pdb, &snapshot)
+		if err == nil {
+			break
+		}
+		var refused *persistRefusedRecords
+		if c.blobBacked || attempt >= persistRefusedAttempts || !errors.As(err, &refused) {
+			return err
+		}
+		if c.persistRefused == nil {
+			c.persistRefused = make(map[sharedResultID]struct{}, len(refused.ids))
+		}
+		for i, id := range refused.ids {
+			c.persistRefused[id] = struct{}{}
+			slog.Warn("dagql save leaves out a result it cannot encode, and the stored roots that own it",
+				"resultID", id, "err", refused.errs[i])
+		}
 	}
 	// The database holds what this save wrote: the next save compares with
 	// it.
@@ -331,6 +377,17 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	// written, and its encoding and the snapshot's copies of its call frame
 	// and value are let go once it is: the save holds one record's encoding
 	// at a time, not every record's until the commit.
+	// A record that cannot be encoded doesn't end the pass: every such
+	// record is found in it, and the save then fails with all of them
+	// (persistRefusedRecords), having written nothing.
+	var refused *persistRefusedRecords
+	refuse := func(result *persistResultSnapshot, err error) {
+		if refused == nil {
+			refused = &persistRefusedRecords{}
+		}
+		refused.ids = append(refused.ids, result.resultID)
+		refused.errs = append(refused.errs, err)
+	}
 	for i := range snapshot.results {
 		result := &snapshot.results[i]
 		if result.write&persistWriteRecord == 0 {
@@ -338,11 +395,30 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}
 		if result.frame == nil && !result.stored.holdsFrame() {
 			if result.self == nil || result.self.Type() == nil || result.self.Type().Name() != "Query" {
-				return fmt.Errorf("persist result %d: missing result call frame", result.resultID)
+				err := fmt.Errorf("persist result %d: missing result call frame", result.resultID)
+				if c.blobBacked {
+					return err
+				}
+				refuse(result, err)
+				continue
 			}
 		}
 		if err := c.encodePersistedResultRow(ctx, result); err != nil {
-			return err
+			if c.blobBacked {
+				// A blob-backed cache's save copies stored records as
+				// they are, and fails as a whole (persistCurrentState).
+				return err
+			}
+			refuse(result, err)
+			continue
+		}
+		if refused != nil {
+			// Nothing is committed: the rest is only encoded, to find
+			// every record the save must leave out.
+			result.row.SelfPayload = nil
+			result.row.CallFrameJSON = ""
+			result.resultSnapshotLinks = nil
+			continue
 		}
 		var links rowsPrint
 		for _, row := range result.resultSnapshotLinks {
@@ -372,6 +448,9 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		result.self = nil
 		result.stored = nil
 		result.partFacts = nil
+	}
+	if refused != nil {
+		return refused
 	}
 	for _, term := range snapshot.terms {
 		if err := q.UpsertMirrorTerm(ctx, term.row); err != nil {
