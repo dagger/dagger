@@ -267,7 +267,8 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 	}
 
 	// The scope's calls run under their own spans, as a tool call's do; a
-	// result every one of them returns records each as an install.
+	// result every one of them returns records the latest of them as its
+	// installs (sessionResultInstalls).
 	exhaust := s.call(spanned("tool", 1), session, "tool", "exhaust", false)
 	dep := s.call(spanned("tool", 2), session, "tool", "dep", false)
 	returned := s.call(spanned("tool", 3), session, "tool", "returned", false)
@@ -285,7 +286,7 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 	}
 
 	assert.Equal(t, installs("tool", exhaust), 1)
-	assert.Equal(t, installs("tool", base), 20)
+	assert.Equal(t, installs("tool", base), 1+maxFewInstallSpans)
 	assert.Equal(t, installs("", base), 1)
 	for _, res := range []AnyResult{exhaust, dep, returned, base} {
 		assert.Assert(t, lazySpan(res))
@@ -294,7 +295,7 @@ func TestOwnerScopeReleasePurgesSessionRecords(t *testing.T) {
 	assert.Assert(t, lazySpan(persisted))
 	assert.Assert(t, lazySpan(persistedDep))
 	before := s.c.DebugOwnership().Sessions[0]
-	assert.Equal(t, before.InstallSpans, 26)
+	assert.Equal(t, before.InstallSpans, 6+1+maxFewInstallSpans)
 
 	assert.NilError(t, s.c.ReleaseOwnerScope(ctx, session, "tool"))
 
