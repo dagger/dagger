@@ -19,11 +19,16 @@ func llmPersistTestServer(t *testing.T, session string, cache *dagql.Cache) (con
 	query := &Query{Server: &mockServer{}}
 	srv := newCoreDagqlServerForTest(t, query)
 	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	srv.InstallObject(dagql.NewClass[*Service](srv))
 	ran := new(int)
 	dagql.Fields[*Query]{
 		dagql.Func("llm", func(ctx context.Context, q *Query, args struct{ Model string }) (*LLM, error) {
 			*ran++
 			return q.NewLLM(ctx, args.Model, "test-provider")
+		}),
+		dagql.Func("mcpService", func(_ context.Context, _ *Query, args struct{ Command string }) (*Service, error) {
+			*ran++
+			return &Service{Args: []string{args.Command}}, nil
 		}),
 	}.Install(srv)
 	dagql.Fields[*LLM]{
@@ -38,6 +43,17 @@ func llmPersistTestServer(t *testing.T, session string, cache *dagql.Cache) (con
 				return nil, err
 			}
 			return llm.WithToolsOwner(obj, srv.Schema(), []string{"hidden"}, "owner", 3), nil
+		}),
+		dagql.Func("withMcpServer", func(ctx context.Context, llm *LLM, args struct {
+			Name    string
+			Service dagql.ID[*Service]
+		}) (*LLM, error) {
+			*ran++
+			svc, err := args.Service.Load(ctx, srv)
+			if err != nil {
+				return nil, err
+			}
+			return llm.WithMCPServer(args.Name, svc), nil
 		}),
 		dagql.Func("withoutHistory", func(_ context.Context, llm *LLM, _ struct{}) (*LLM, error) {
 			*ran++
@@ -202,9 +218,18 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 				dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("tool-model")}}}))
 			toolObjectID, err := toolObject.ID()
 			require.NoError(t, err)
+			var service dagql.ObjectResult[*Service]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &service,
+				dagql.Selector{Field: "mcpService", Args: []dagql.NamedInput{{Name: "command", Value: dagql.NewString("notes-server")}}}))
+			serviceID, err := service.ID()
+			require.NoError(t, err)
 			sels := []dagql.Selector{
 				{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("test-model")}}},
 				{Field: "withTool", Args: []dagql.NamedInput{{Name: "object", Value: dagql.NewID[*LLM](toolObjectID)}}},
+				{Field: "withMcpServer", Args: []dagql.NamedInput{
+					{Name: "name", Value: dagql.NewString("notes")},
+					{Name: "service", Value: dagql.NewID[*Service](serviceID)},
+				}},
 			}
 			for i := range steps {
 				sels = append(sels, dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString(fmt.Sprintf("prompt %d", i))}}})
@@ -240,7 +265,7 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 			kept := cache.Size()
 			t.Logf("%s: the cache keeps %d results for a conversation of %d steps", name, kept, steps)
 			if detach {
-				require.Equal(t, 2, kept, "the conversation and the tool object it holds")
+				require.Equal(t, 3, kept, "the conversation, the tool object it holds and its MCP server's service")
 			} else {
 				require.GreaterOrEqual(t, kept, steps, "every step it was made from")
 			}
@@ -263,6 +288,11 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("prompt %d", steps-1), restored.Messages[steps-1].TextContent())
 			require.Len(t, restored.mcp.boundTools, 1)
 			require.Nil(t, restored.mcp.boundTools[0].object, "the bound object is not loaded to load the conversation")
+			// An MCP server's service is a dependency of the conversation
+			// like its workspace: it neither keeps the conversation from
+			// the store nor from the session that resumes it.
+			require.Contains(t, restored.mcp.mcpServers, "notes")
+			require.Equal(t, []string{"notes-server"}, restored.mcp.mcpServers["notes"].Service.Self().Args)
 			require.Equal(t, kept, cache.Size(), "nothing of the recipe is loaded either")
 
 			// It goes on as one made here does.
