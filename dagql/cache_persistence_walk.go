@@ -466,6 +466,10 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			if payload.snapshotLinkIntent != nil {
 				payload.snapshotOwnerLinks = cloneSnapshotRefLinks(payload.snapshotLinkIntent.Links)
 			}
+			result.recordDeps = make([]sharedResultID, 0, len(deps))
+			for _, depID := range res.deps {
+				result.recordDeps = append(result.recordDeps, depID)
+			}
 			result.imported = res.imported
 			result.persistDeclined = res.persistDeclined
 			result.boundSession = res.boundSession

@@ -264,6 +264,57 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 	}
 	resultSnapshot.row.SelfPayload = payload
 	resultSnapshot.resultSnapshotLinks, err = resultSnapshotLinkRows(resultSnapshot.resultID, encoding.SnapshotLinks)
+	if err != nil {
+		return err
+	}
+	if !c.blobBacked {
+		if err := checkSavedRecord(resultSnapshot, &encoding); err != nil {
+			return fmt.Errorf("persist result %d: %w", resultSnapshot.resultID, err)
+		}
+	}
+	return nil
+}
+
+// checkSavedRecord checks a record an engine's save is about to write as the
+// next start checks every record it reads (validateStoredOwnership): its
+// payloads are of known families that account for their storage roles, and
+// every row its payloads and its call name is one of the entry's
+// dependencies. A start that finds one record failing this discards the whole
+// store, and everything the engine holds with it. A record that fails it here
+// is left out of the save instead, with the stored roots that own it
+// (persistCurrentState): those roots are values no persistable field
+// returned, kept by a caller (RetainResult), whose dependencies were never
+// saved before.
+func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEncoding) error {
+	env := encoding.Envelope
+	for _, offer := range env.PendingOffers {
+		if err := validateOfferReferences(offer); err != nil {
+			return err
+		}
+	}
+	env.PendingOffers = nil
+	frame := result.frame
+	if frame == nil {
+		// A frame held in a stored body is a blob-backed cache's.
+		return nil
+	}
+	_, err := VisitEncodedReferences(PersistedRecord{
+		ResultID:      uint64(result.resultID),
+		Envelope:      env,
+		Call:          frame,
+		SnapshotLinks: encoding.SnapshotLinks,
+	}, func(ref *PersistedRef) error {
+		if ref.RecipeID != nil {
+			return nil
+		}
+		switch ref.Kind {
+		case PersistedRefChild, PersistedRefCall:
+			if !slices.Contains(result.recordDeps, sharedResultID(ref.ResultID)) {
+				return fmt.Errorf("reference %s to %d is not a direct dependency", ref.Path, ref.ResultID)
+			}
+		}
+		return nil
+	})
 	return err
 }
 
