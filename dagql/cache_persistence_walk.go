@@ -294,6 +294,11 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	// Cloud's numbers: one refused at its preparation
 	// (prepareMergedPayloadsForSave) is left out, with all that owns it.
 	e.valid = res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
+	if _, refused := c.persistRefused[id]; refused {
+		// Its record could not be encoded in this save's earlier attempt:
+		// it is left out too, with all that owns it.
+		e.valid = false
+	}
 	e.edgeAt = int32(len(rd.edges))
 	for depID := range c.ownedResultIDsLocked(res) {
 		rd.edges = append(rd.edges, depID)

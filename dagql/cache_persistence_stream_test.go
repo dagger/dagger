@@ -99,9 +99,12 @@ func TestCachePersistenceSaveHoldsOneRowEncodingAtATime(t *testing.T) {
 	require.Equal(t, rows, full, "every row is saved whole")
 }
 
-// A save that fails to encode a row after it has written earlier ones leaves
-// the previous save as it was.
-func TestCachePersistenceFailedSaveKeepsPreviousSave(t *testing.T) {
+// An engine's save that cannot encode a row leaves that row out, with the
+// stored roots that own it, and saves everything else: one row must not cost
+// the engine its whole store, which a failed save does (a store left dirty is
+// discarded at the next start). The row comes back with the next save that
+// can encode it.
+func TestCachePersistenceSaveLeavesOutUnencodableRow(t *testing.T) {
 	t.Parallel()
 
 	ctx, cache, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
@@ -114,9 +117,18 @@ func TestCachePersistenceFailedSaveKeepsPreviousSave(t *testing.T) {
 		require.NoError(t, err)
 		ids[i] = id
 	}
+	rowIDs := func() map[int64]int {
+		t.Helper()
+		rows, err := cache.pdb.ListMirrorResults(ctx)
+		require.NoError(t, err)
+		sizes := make(map[int64]int, len(rows))
+		for _, row := range rows {
+			sizes[row.ID] = len(row.SelfPayload)
+		}
+		return sizes
+	}
 	require.NoError(t, cache.persistCurrentState(ctx))
-	saved, err := cache.pdb.ListMirrorResults(ctx)
-	require.NoError(t, err)
+	saved := rowIDs()
 	require.GreaterOrEqual(t, len(saved), len(values))
 
 	// The save writes rows in their results' order, so the last result's
@@ -131,19 +143,61 @@ func TestCachePersistenceFailedSaveKeepsPreviousSave(t *testing.T) {
 		value.size = 32
 	}
 	values[last].err = errors.New("stream save test: encode failed")
-	require.ErrorContains(t, cache.persistCurrentState(ctx), "stream save test: encode failed")
+	require.NoError(t, cache.persistCurrentState(ctx))
 
-	after, err := cache.pdb.ListMirrorResults(ctx)
-	require.NoError(t, err)
-	require.Equal(t, saved, after)
+	after := rowIDs()
+	require.Len(t, after, len(saved)-1, "only the row that cannot be encoded is left out")
+	for i, id := range ids {
+		size, found := after[int64(id)]
+		if i == last {
+			require.False(t, found, "the row that cannot be encoded is not saved, in any earlier form")
+			continue
+		}
+		require.True(t, found, "a row that encodes is saved beside one that does not")
+		require.Greater(t, size, saved[int64(id)], "and saved as it is now")
+	}
+	require.Nil(t, cache.persistRefused, "a save's refusals do not outlive it")
 
-	// The next save compares with the store as the failed one left it, and
-	// writes what that one didn't.
+	// The next save compares with the store as that one left it, and writes
+	// what it left out.
 	values[last].err = nil
 	require.NoError(t, cache.persistCurrentState(ctx))
-	fixed, err := cache.pdb.ListMirrorResults(ctx)
-	require.NoError(t, err)
+	fixed := rowIDs()
 	require.Len(t, fixed, len(saved))
-	require.NotEqual(t, saved, fixed)
-	require.Equal(t, len(values), cache.PersistedWritten(), "every value's record changed")
+	require.Contains(t, fixed, int64(ids[last]))
+}
+
+// A stored root that owns a row the save cannot encode is left out with it,
+// while a root that shares another of its dependencies is saved with that
+// dependency.
+func TestCachePersistenceSaveLeavesOutOwnersOfUnencodableRow(t *testing.T) {
+	t.Parallel()
+
+	ctx, cache, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	bad := &streamSaveTestValue{size: 16, err: errors.New("stream save test: encode failed")}
+	badRes := persistedListTestResult(t, ctx, cache, srv, "owned-bad", bad)
+	sharedRes := persistedListTestResult(t, ctx, cache, srv, "owned-shared", &streamSaveTestValue{size: 16})
+	owner := persistedListTestResult(t, ctx, cache, srv, "owner", &streamSaveTestValue{size: 16})
+	other := persistedListTestResult(t, ctx, cache, srv, "other", &streamSaveTestValue{size: 16})
+	require.NoError(t, cache.AddExplicitDependency(ctx, owner, badRes, "test"))
+	require.NoError(t, cache.AddExplicitDependency(ctx, owner, sharedRes, "test"))
+	require.NoError(t, cache.AddExplicitDependency(ctx, other, sharedRes, "test"))
+	id := func(res AnyResult) int64 {
+		t.Helper()
+		id, err := cache.PersistedResultID(res)
+		require.NoError(t, err)
+		return int64(id)
+	}
+
+	require.NoError(t, cache.persistCurrentState(ctx))
+	rows, err := cache.pdb.ListMirrorResults(ctx)
+	require.NoError(t, err)
+	saved := map[int64]bool{}
+	for _, row := range rows {
+		saved[row.ID] = true
+	}
+	require.False(t, saved[id(badRes)])
+	require.False(t, saved[id(owner)], "a root that owns the row is left out with it")
+	require.True(t, saved[id(other)])
+	require.True(t, saved[id(sharedRes)], "what another root owns too is saved for it")
 }
