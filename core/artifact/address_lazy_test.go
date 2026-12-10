@@ -135,6 +135,51 @@ func TestLazyAddressIndexReportsDiscoveryErrors(t *testing.T) {
 	require.False(t, ok)
 }
 
+// A template that fails to discover costs a plan only what depends on it.
+// Which templates share a batch depends on what other callers have already
+// discovered, so a plan that failed with its batch would depend on timing.
+func TestLazyAddressIndexPlansPastAFailedTemplate(t *testing.T) {
+	ctx := context.Background()
+	c := func(dimension, key string) flattening.Coordinate {
+		return flattening.Coordinate{Dimension: dimension, Key: key}
+	}
+	name := func(name string) flattening.Coordinate { return c(flattening.NameDimension, name) }
+	row := func(item, field string) AddressRow {
+		return AddressRow{Type: "*", Coordinates: []flattening.Coordinate{c("items", item), name(field)}}
+	}
+	target := row("a", "file")
+	rows := []AddressRow{target, row("b", "file")}
+	template := func(field string, discover func() ([]AddressRow, error)) *AddressTemplate {
+		return &AddressTemplate{Type: "*", Coordinates: []flattening.Coordinate{name(field)}, Dimensions: []string{"items"},
+			Discover: func(context.Context) ([]AddressRow, error) { return discover() }}
+	}
+	failing := template("parts", func() ([]AddressRow, error) { return nil, fmt.Errorf("collection failed") })
+	// Its row for item a rejects the item alone as the target's address.
+	rejecting := template("broken", func() ([]AddressRow, error) { return []AddressRow{row("a", "broken")}, nil })
+	silent := template("empty", func() ([]AddressRow, error) { return nil, nil })
+
+	want, wantOK := NewAddressIndex(append(slices.Clone(rows), row("a", "broken")), true).Selectors(target)
+	require.True(t, wantOK)
+	for _, templates := range [][]*AddressTemplate{{failing, rejecting}, {rejecting, failing}} {
+		lazy := NewLazyAddressIndex(rows, templates)
+		// The second caller plans over what the first one discovered.
+		for range 2 {
+			got, ok, err := lazy.PlanSelectors(ctx, target)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, want, got)
+		}
+	}
+
+	// With nothing else to reject the item alone, the plan needs the failed
+	// template and reports why it has none.
+	for _, templates := range [][]*AddressTemplate{{failing, silent}, {silent, failing}} {
+		_, ok, err := NewLazyAddressIndex(rows, templates).PlanSelectors(ctx, target)
+		require.ErrorContains(t, err, "collection failed")
+		require.False(t, ok)
+	}
+}
+
 // A candidate that one sibling's row rejects discovers that sibling, not every
 // template whose shape could hold a colliding row.
 func TestLazyAddressIndexRejectedCandidateDiscoversOneTemplate(t *testing.T) {
