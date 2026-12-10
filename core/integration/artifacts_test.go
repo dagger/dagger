@@ -1618,6 +1618,92 @@ func (ArtifactsSuite) TestChecksOfOverlaysReadTheirOwnFiles(ctx context.Context,
 	require.False(t, failing)
 }
 
+// Two sessions, each with a checkout of its own bound to the same tool, plan
+// one and the same check and generator. The session that runs one must not need
+// the session that planned it.
+func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *testctx.T) {
+	type planned struct {
+		check     *core.Check
+		generator *core.Generator
+		ids       []core.ID
+	}
+	plan := func() planned {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("a checkout"), 0o600))
+		c := connect(ctx, t, dagger.WithWorkdir(dir))
+		dag := core.NewQuery(c)
+		source := dag.Directory().
+			WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
+			WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+			WithNewFile("tool/main.dang", `type Tool {
+  tools: LLM! { llm.withTools(currentNode) }
+  verify: Void @check { null }
+  generate: Changeset! @generate { directory.withNewFile("out.txt", "out").changes(directory) }
+}`)
+		tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
+		bound := tools.WithWorkspace(dag.CurrentWorkspace()).Artifacts()
+		p := planned{
+			check:     artifactValue[*core.Check](ctx, t, c, bound.FilterURI("dag://tool/verify").One()),
+			generator: artifactValue[*core.Generator](ctx, t, c, bound.FilterURI("dag://tool/generate").One()),
+		}
+		checkID, err := p.check.ID(ctx)
+		require.NoError(t, err)
+		generatorID, err := p.generator.ID(ctx)
+		require.NoError(t, err)
+		p.ids = []core.ID{checkID, generatorID}
+		return p
+	}
+	first := plan()
+	second := plan()
+	require.Equal(t, first.ids, second.ids, "the two sessions share the check and the generator")
+
+	requireCheckPasses(ctx, t, second.check)
+	empty, err := second.generator.Changeset().IsEmpty(ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+}
+
+// A check's run sees what its planning saw: an optional Git argument that the
+// bound workspace has no checkout for stays absent when the check runs, though
+// the module's own source has one.
+func (ArtifactsSuite) TestCheckKeepsAnAbsentGitArgument(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := core.NewQuery(c)
+	source := dag.Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithWorkdir("/src").
+		WithNewFile("dagger.toml", "[modules.tool]\nsource = \"./tool\"\n").
+		WithNewFile("tool/dagger-module.toml", "name = \"tool\"\nengineVersion = \"v1.0.0-beta.31\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("tool/main.dang", `type Tool {
+  tools: LLM! { llm.withTools(currentNode) }
+  verify(repo: GitRepository @defaultPath(path: ".")): Void @check {
+    if (repo != null) { raise "the git argument was filled in" }
+    null
+  }
+}`).
+		WithExec([]string{"sh", "-c", "git init -q && git add . && git -c user.name=test -c user.email=test@example.com commit -q -m source"}).
+		Directory("/src")
+	tools := artifactValue[*core.LLM](ctx, t, c, source.AsWorkspace().Artifacts().FilterURI("dag://tool/tools").One())
+	bound := dag.Directory().WithNewFile("README.md", "no checkout").AsWorkspace()
+	planned := artifactValue[*core.Check](ctx, t, c, tools.WithWorkspace(bound).Artifacts().FilterURI("dag://tool/verify").One())
+	id, err := planned.ID(ctx)
+	require.NoError(t, err)
+	requireCheckPasses(ctx, t, core.Ref[*core.Check](dag, id))
+}
+
+func requireCheckPasses(ctx context.Context, t *testctx.T, check *core.Check) {
+	t.Helper()
+	pass, err := check.Pass(ctx)
+	require.NoError(t, err)
+	if !pass {
+		checkErr, err := check.Error(ctx)
+		require.NoError(t, err)
+		message, err := checkErr.Message(ctx)
+		require.NoError(t, err)
+		require.Fail(t, "the check failed", message)
+	}
+}
+
 func (ArtifactsSuite) TestCheckCachePolicy(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := nativeWorkspaceBase(t, c).

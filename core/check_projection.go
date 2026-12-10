@@ -16,7 +16,7 @@ import (
 // the function itself, so an unchanged check is a cache hit.
 func (c *Check) runFunction(ctx context.Context) error {
 	ctx = dagql.WithResultScope(ctx, c.ResultScope())
-	ctx, err := withWorkspaceForEvaluation(ctx, c.Workspace)
+	ctx, err := withPlanningWorkspace(ctx, c.Workspace)
 	if err != nil {
 		return err
 	}
