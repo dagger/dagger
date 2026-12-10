@@ -215,6 +215,108 @@ func (WorkspaceSuite) TestFilteredReadsOfEditedWorkspace(ctx context.Context, t 
 	}
 }
 
+// TestGitWorkspaceModuleReadsTheVersionItIsCalledIn asserts that a module of
+// a Git workspace reads the files its functions take as contextual arguments
+// from the version of the workspace each call is made in. A write outside a
+// module doesn't load the module again: the module the next version calls is
+// the one an earlier version loaded, and must not read that version's files.
+// A dependency called by the module's code reads the caller's version too.
+func (WorkspaceSuite) TestGitWorkspaceModuleReadsTheVersionItIsCalledIn(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	reader := func(typeName, more string) string {
+		return `type ` + typeName + ` {
+  pub note(f: File! @defaultPath(path: "/notes/note.txt")): File! {
+    f
+  }
+
+  pub notes(d: Directory! @defaultPath(path: "/notes")): Directory! {
+    d
+  }
+` + more + "}\n"
+	}
+	repo := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", `[modules.probe]
+source = ".dagger/modules/probe"
+`).
+		WithNewFile("notes/note.txt", "committed").
+		WithNewFile(".dagger/modules/probe/dagger.json", `{"name":"probe","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"dep","source":"../dep"}]}`).
+		WithNewFile(".dagger/modules/probe/main.dang", reader("Probe", `
+  pub depNote: File! {
+    dep.note
+  }
+
+  agent(base: LLM!): LLM! @agent {
+    base.withTools(currentNode)
+  }
+
+  pub probeText(f: File! @defaultPath(path: "/notes/note.txt")): String! {
+    "probe read " + f.contents
+  }
+`)).
+		WithNewFile(".dagger/modules/dep/dagger.json", `{"name":"dep","engineVersion":"latest","sdk":{"source":"dang"}}`).
+		WithNewFile(".dagger/modules/dep/main.dang", reader("Dep", ""))
+	gitDaemon, repoURL := gitService(ctx, t, c, repo)
+	committed := core.NewQuery(c).Git(repoURL, core.GitOpts{ExperimentalServiceHost: gitDaemon}).Head().AsWorkspace()
+	first := committed.WithNewFile("notes/note.txt", "first")
+	second := first.WithNewFile("notes/note.txt", "second")
+	// A write outside the module and what it reads: every module of this
+	// version is one an earlier version loaded.
+	third := second.WithNewFile("scratch/unrelated.txt", "unrelated")
+
+	for _, version := range []struct {
+		name string
+		ws   *core.Workspace
+		want string
+	}{
+		{"committed", committed, "committed"},
+		{"first write", first, "first"},
+		{"second write", second, "second"},
+		{"write outside", third, "second"},
+		// Called again after later versions were: the module they share
+		// still reads this version for a call made in it.
+		{"first write again", first, "first"},
+	} {
+		t.Run(version.name, func(ctx context.Context, t *testctx.T) {
+			note, err := version.ws.Resolve("dag://probe/note").File().Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, version.want, note, "a contextual file")
+
+			notes, err := version.ws.Resolve("dag://probe/notes").Directory().File("note.txt").Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, version.want, notes, "a contextual directory")
+
+			depNote, err := version.ws.Resolve("dag://probe/dep-note").File().Contents(ctx)
+			require.NoError(t, err)
+			require.Equal(t, version.want, depNote, "a dependency's contextual file, called by the module's code")
+		})
+	}
+
+	// An agent holds the module's object as its tools, made from one version
+	// of its workspace, and calls them with the workspace it has by then.
+	t.Run("an agent's tool after a write", func(ctx context.Context, t *testctx.T) {
+		const tool = "probeText"
+		model := cannedRecordingModel(ctx, t, c, core.NewQuery(c).LLM().
+			WithPrompt("read the note").
+			WithResponse([]core.LLMContentBlockInput{
+				{Kind: core.LLMContentBlockKindToolCall, CallID: "call_1", ToolName: tool},
+			}).
+			WithToolResult("call_1", "", false).
+			WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "done"}}))
+		composed, err := composeArtifactAgents(ctx, c, first,
+			first.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{"probe"}}),
+			core.NewQuery(c).LLM(core.LLMOpts{Model: model}).WithWorkspace(third))
+		require.NoError(t, err)
+		tools, err := composed.Tools(ctx)
+		require.NoError(t, err)
+		require.Contains(t, tools, "## "+tool)
+		transcript, err := composed.WithPrompt("read the note").Loop().Transcript(ctx)
+		require.NoError(t, err)
+		require.Contains(t, transcript, "probe read second")
+		require.NotContains(t, transcript, "probe read first")
+	})
+}
+
 // uncachedDirectoryToken mounts dir into an exec whose output is random, so two
 // calls return the same token only when the second was a cache hit.
 func uncachedDirectoryToken(ctx context.Context, t *testctx.T, c *dagger.Client, dir *core.Directory) string {
