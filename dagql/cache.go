@@ -1069,6 +1069,16 @@ func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientI
 	return nil
 }
 
+// boundSessionHandlePrefix starts the handle of a session itself
+// (boundSessionHandle).
+const boundSessionHandlePrefix = "dagql.session:"
+
+// isBoundSessionHandle reports whether handle is a session's own, which only
+// that session ever holds.
+func isBoundSessionHandle(handle SessionResourceHandle) bool {
+	return len(handle) > len(boundSessionHandlePrefix) && handle[:len(boundSessionHandlePrefix)] == boundSessionHandlePrefix
+}
+
 // boundSessionHandle returns the handle that only sessionID holds, which
 // requires a result bound to the session (BindToSession), and records that
 // the session holds it. Session release drops it with the session's other
@@ -1077,7 +1087,7 @@ func (c *Cache) boundSessionHandle(sessionID string) (SessionResourceHandle, err
 	if sessionID == "" {
 		return "", errors.New("empty session ID")
 	}
-	handle := SessionResourceHandle("dagql.session:" + sessionID)
+	handle := SessionResourceHandle(boundSessionHandlePrefix + sessionID)
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
@@ -8020,6 +8030,23 @@ func (c *Cache) lookupCacheForDigests(
 	recipeDigest digest.Digest,
 	extraDigests []call.ExtraDigest,
 ) (AnyResult, bool, error) {
+	return c.lookupCacheForDigestsUnmet(ctx, sessionID, resolver, recipeDigest, extraDigests, nil)
+}
+
+// lookupCacheForDigestsUnmet is lookupCacheForDigests that also says, on a
+// miss, when the cache does hold a result for the digests and the session
+// may not use it only for want of session resources: unmet is then set to the
+// handles the session has not bound, of the result that wants the fewest. A
+// caller that can bind them (see recipeLoadState.bindRecipeSessionResources)
+// looks the digests up again.
+func (c *Cache) lookupCacheForDigestsUnmet(
+	ctx context.Context,
+	sessionID string,
+	resolver TypeResolver,
+	recipeDigest digest.Digest,
+	extraDigests []call.ExtraDigest,
+	unmet *[]SessionResourceHandle,
+) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, errors.New("lookup cache for digests: empty session ID")
 	}
@@ -8037,6 +8064,9 @@ func (c *Cache) lookupCacheForDigests(
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
 	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
 	if hitRes == nil {
+		if unmet != nil {
+			*unmet = c.unmetSessionResourcesLocked(sessionID, match.candidates)
+		}
 		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1, "", 0)
 		c.egraphMu.Unlock()
 		return nil, false, nil
