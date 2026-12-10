@@ -5,6 +5,8 @@ import (
 	"unsafe"
 
 	digest "github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/util/heapmodel"
 )
 
 // The memory the snapshot manager holds in its own maps, which the engine adds
@@ -13,31 +15,30 @@ import (
 // trees kept in memory. A busy engine keeps one of each for every snapshot it
 // has ever kept, so the total grows with the snapshots and not with the cache.
 //
-// Every map is counted exactly, by the code that writes it, as it writes it: the
+// Every map is counted by the code that writes it, as it writes it: the
 // metadata store counts its maps (metadataStore.bytes), the content-hash files
 // count theirs (contentHashFiles.bytes), and the manager counts its own through
 // the helpers below (managerMemory), which every write to one of its maps goes
-// through. A write adds or takes away the bytes of the entries it adds or takes
+// through. A write adds or takes away the bytes of the entry it adds or takes
 // away, so reading the total adds a few integers, and no reader walks a map or
 // takes a lock that a write holds.
 //
-// Sizes are estimates of the heap each entry takes, not exact: a map entry takes
-// its key, its value and the map's slack, and a string takes its length. The
-// engine's memory test compares them to the live heap.
+// What an entry takes is what the allocator gives the objects it adds, from the
+// layout of the runtime's maps and its size classes (util/heapmodel): the step
+// that the insert makes a map take, which is a whole group for the first entry
+// of a map and the difference of two tables for the entry that grows one, and
+// each struct, string and slice at the size of the class that holds it. A map's
+// count is a function of its length alone, as the layout is, so a map that
+// has held more than it holds is counted at what it holds now, and the runtime
+// does not give a map's memory back as it shrinks.
 
 const (
 	stringHeaderBytes = int64(unsafe.Sizeof(""))
 	sliceHeaderBytes  = int64(unsafe.Sizeof([]byte(nil)))
 	pointerBytes      = int64(unsafe.Sizeof(uintptr(0)))
 
-	// mapHeaderBytes is what an empty map takes: its header.
-	mapHeaderBytes = 48
-
-	// firstGroupBytes is what a map of strings used as a set takes for its
-	// first entry: a group of eight slots of a string header each, with a
-	// control byte each. A set of a few members takes this and no more, so it
-	// counts once for each set, and the members after it at their average.
-	firstGroupBytes = 8 * (stringHeaderBytes + 1)
+	// mapHeaderBytes is what a map takes before it holds an entry: its header.
+	mapHeaderBytes = heapmodel.MapHeaderBytes
 
 	// snapshotIDBytes is what a snapshot's or a lease's ID takes: the 25
 	// characters of an identity, in the allocator's 32-byte class.
@@ -47,88 +48,167 @@ const (
 	digestBytes = 80
 )
 
-// mapEntryBytes is the memory one entry of a map takes, with a key of keyBytes
-// and a value of valueBytes held in the map itself: the slots at the map's
-// average load, and their control bytes.
-func mapEntryBytes(keyBytes, valueBytes int64) int64 {
-	return (keyBytes+valueBytes)*10/7 + 2
-}
+var (
+	// pointerMapLayout is a map of a string to a pointer: the store's metadata,
+	// the manager's records, a metadata's values, and the map of each map of
+	// sets.
+	pointerMapLayout = heapmodel.MapLayout{SlotBytes: stringHeaderBytes + pointerBytes}
+	// stringMapLayout is a map of a string to a string: a metadata's indexes.
+	stringMapLayout = heapmodel.MapLayout{SlotBytes: 2 * stringHeaderBytes}
+	// bytesMapLayout is a map of a string to a slice of bytes: a metadata's
+	// external values, the content-hash trees that wait for their metadata, and
+	// those kept in memory.
+	bytesMapLayout = heapmodel.MapLayout{SlotBytes: stringHeaderBytes + sliceHeaderBytes}
+	// setMapLayout is a set of strings or of digests. The element takes no
+	// bytes, but the compiler pads a slot that ends in a field of no size by a
+	// word, so a slot is 24 bytes and not the 16 of its key.
+	setMapLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
+		key  string
+		elem struct{}
+	}{}))}
+	// importedMapLayout is each of the two maps of imported layers, the key of
+	// which holds a snapshot's ID and a digest.
+	importedMapLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(ImportedLayerBlobKey{})) + stringHeaderBytes}
+)
+
+// structBytes is what an object of the given size takes: the size class the
+// allocator gives a struct, which holds pointers.
+func structBytes(size uintptr) int64 { return heapmodel.AllocBytes(int64(size), true) }
+
+// stringBytes is what a string of n bytes takes.
+func stringBytes(n int) int64 { return heapmodel.AllocBytes(int64(n), false) }
 
 // metadataBaseBytes is what a snapshot's metadata takes before it holds any
-// value: its struct, the empty maps it makes, its ID, and its entry in the
-// store's map of them.
+// value: its struct, the empty maps it makes and its ID. Its entry in the
+// store's map of them is counted where the store makes it (getOrCreate).
 func metadataBaseBytes(id string) int64 {
-	return int64(unsafe.Sizeof(cacheMetadata{})) + 3*mapHeaderBytes + int64(len(id)) +
-		mapEntryBytes(stringHeaderBytes, pointerBytes)
+	return structBytes(unsafe.Sizeof(cacheMetadata{})) + 3*mapHeaderBytes + stringBytes(len(id))
 }
 
-// valueBytes is what a value takes in its metadata: its entries in the values
-// and the indexes maps, the Value, its bytes and its index. The keys are
-// constants, so only their headers count.
+// valueBytes is what a value takes in its metadata besides its entries in the
+// values and the indexes maps (valueEntryBytes): the Value, its bytes and its
+// index. The keys are constants, so they count nothing.
 func valueBytes(v *Value) int64 {
 	if v == nil {
 		return 0
 	}
-	return mapEntryBytes(stringHeaderBytes, pointerBytes) +
-		mapEntryBytes(stringHeaderBytes, stringHeaderBytes) +
-		int64(unsafe.Sizeof(Value{})) + int64(cap(v.Value)) + int64(len(v.Index))
+	return structBytes(unsafe.Sizeof(Value{})) + heapmodel.AllocBytes(int64(cap(v.Value)), false) + stringBytes(len(v.Index))
 }
 
-// externalBytes is what an in-memory external value takes in its metadata.
+// valueEntryBytes is what the entry of a value takes in the values map and in
+// the indexes map when they hold n entries each.
+func valueEntryBytes(n int) int64 {
+	return pointerMapLayout.Step(n) + stringMapLayout.Step(n)
+}
+
+// externalBytes is what an in-memory external value takes in its metadata
+// besides its entry in the external map (bytesMapLayout).
 func externalBytes(dt []byte) int64 {
-	return mapEntryBytes(stringHeaderBytes, sliceHeaderBytes) + int64(cap(dt))
+	return heapmodel.AllocBytes(int64(cap(dt)), false)
 }
 
-// pendingHashBytes is what a loaded content-hash tree takes while it waits for
-// its snapshot's metadata.
+// pendingHashBytes is what a content-hash tree takes while it waits for its
+// snapshot's metadata, besides its entry in the map of them (bytesMapLayout):
+// its ID and its bytes.
 func pendingHashBytes(id string, dt []byte) int64 {
-	return mapEntryBytes(stringHeaderBytes, sliceHeaderBytes) + int64(len(id)) + int64(cap(dt))
+	return stringBytes(len(id)) + heapmodel.AllocBytes(int64(cap(dt)), false)
 }
 
-// indexSetBytes is what an index key takes in the store's index when it first
-// has a member: its entry, its key, the set's map and its first group.
-func indexSetBytes(idx string) int64 {
-	return mapEntryBytes(stringHeaderBytes, pointerBytes) + int64(len(idx)) + mapHeaderBytes + firstGroupBytes
+// indexSetBytes is what the set of an index key takes in the store's index when
+// it is made, when the index then holds n sets: its entry, its key and the
+// set's header. Its members take their own entries (setMapLayout).
+func indexSetBytes(idx string, n int) int64 {
+	return pointerMapLayout.Step(n) + stringBytes(len(idx)) + mapHeaderBytes
 }
 
-// indexMemberBytes is what a snapshot takes in an index's set: an entry with
-// the ID's header, whose characters its metadata holds.
-func indexMemberBytes(string) int64 {
-	return mapEntryBytes(stringHeaderBytes, 0)
+// indexAddLocked adds id to the set of the index key idx, making the set if
+// there is none, and counts what that took. The set holds the ID's header, whose
+// characters the snapshot's metadata holds. Requires s.mu.
+func (s *metadataStore) indexAddLocked(idx, id string) {
+	set, ok := s.index[idx]
+	if !ok {
+		set = make(map[string]struct{})
+		s.index[idx] = set
+		s.bytes.Add(indexSetBytes(idx, len(s.index)))
+	}
+	if _, member := set[id]; !member {
+		set[id] = struct{}{}
+		s.bytes.Add(setMapLayout.Step(len(set)))
+	}
 }
 
-var (
-	// recordBytes is what a cache record takes in the manager's map of them.
-	recordBytes = mapEntryBytes(stringHeaderBytes, pointerBytes) + int64(unsafe.Sizeof(cacheRecord{}))
+// indexRemoveLocked removes id from the set of idx, and the set if that leaves
+// it empty, and counts what that gave back. Requires s.mu.
+func (s *metadataStore) indexRemoveLocked(idx, id string) {
+	set, ok := s.index[idx]
+	if !ok {
+		return
+	}
+	if _, member := set[id]; member {
+		s.bytes.Add(-setMapLayout.Step(len(set)))
+		delete(set, id)
+	}
+	if len(set) == 0 {
+		s.bytes.Add(-indexSetBytes(idx, len(s.index)))
+		delete(s.index, idx)
+	}
+}
 
-	// importedLayerBytes is what a layer takes in each of the two maps of
-	// imported layers: its key, which holds the parent's ID and a digest, and
-	// the snapshot's ID.
-	importedLayerBytes = mapEntryBytes(2*stringHeaderBytes, stringHeaderBytes) + 2*snapshotIDBytes + digestBytes
+// setPendingLocked keeps the content-hash tree dt of id until its metadata is
+// made, in place of the one that waits, and counts the change. Requires s.mu.
+func (s *metadataStore) setPendingLocked(id string, dt []byte) {
+	old, had := s.pendingContentHashes[id]
+	var n int64
+	if had {
+		n -= pendingHashBytes(id, old)
+	}
+	s.pendingContentHashes[id] = dt
+	if !had {
+		n += bytesMapLayout.Step(len(s.pendingContentHashes))
+	}
+	n += pendingHashBytes(id, dt)
+	s.pendingBytes += n
+	s.bytes.Add(n)
+}
 
-	// setBytes is what a snapshot's or a lease's set takes in a map of sets
-	// when it is made: the key's entry, the key, the set's map and its first
-	// group. The key of a snapshot's owners' set is the string of the snapshot's
-	// metadata when it has one (ownedID), which the metadata counts too, so that
-	// set is counted 32 bytes over. When the snapshot has none, the first lease
-	// inserts one string as the key and as its member, and the key's 32 bytes
-	// cover it once; the copies that later leases retain of the same ID have no
-	// allowance of their own. These sizes stay as they were until the manager is
-	// fitted again to a profile of this layout.
-	setBytes = mapEntryBytes(stringHeaderBytes, pointerBytes) + snapshotIDBytes + mapHeaderBytes + firstGroupBytes
+// deletePendingLocked drops the tree that waits for the metadata of id, and
+// counts what that gave back. Requires s.mu.
+func (s *metadataStore) deletePendingLocked(id string) {
+	data, ok := s.pendingContentHashes[id]
+	if !ok {
+		return
+	}
+	n := bytesMapLayout.Step(len(s.pendingContentHashes)) + pendingHashBytes(id, data)
+	delete(s.pendingContentHashes, id)
+	s.pendingBytes -= n
+	s.bytes.Add(-n)
+}
 
-	// blobMemberBytes and idMemberBytes are what a member of a set takes: a
-	// blob's digest, or an ID whose characters are held elsewhere: a snapshot's
-	// by its metadata when it has one (ownedID), a lease's by the key of the set
-	// of what it owns. A snapshot with no metadata when a lease attaches is held
-	// by the strings the attach gave: the key allowance of the owners' set covers
-	// the first, and the copies that later leases retain have no allowance.
-	blobMemberBytes = mapEntryBytes(stringHeaderBytes, 0) + digestBytes
-	idMemberBytes   = mapEntryBytes(stringHeaderBytes, 0)
+// recordBytes is what a cache record takes besides its entry in the manager's
+// map of them (pointerMapLayout).
+var recordBytes = structBytes(unsafe.Sizeof(cacheRecord{}))
 
-	// hashFileIDBytes is what a snapshot takes in a content-hash file's list:
-	// of the trees on disk, or of the files to delete.
-	hashFileIDBytes = mapEntryBytes(stringHeaderBytes, 0) + snapshotIDBytes
+const (
+	// importedLayerBytes is what a layer takes besides its entry in each of the
+	// two maps of imported layers (importedMapLayout): the strings of its key,
+	// which holds the parent's ID and a digest, and of the snapshot's ID.
+	importedLayerBytes = 2*snapshotIDBytes + digestBytes
+
+	// hashFileIDBytes is what a snapshot takes in a content-hash file's list
+	// besides its entry (setMapLayout): the ID.
+	hashFileIDBytes = snapshotIDBytes
+)
+
+// blobMemberBytes and idMemberBytes are what a member of a set takes besides its
+// entry in the set: a blob's digest, or nothing for an ID whose characters are
+// held elsewhere: a snapshot's by its metadata when it has one (ownedID), a
+// lease's by the key of the set of what it owns. A snapshot with no metadata
+// when a lease attaches is held by the strings the attach gave: the key
+// allowance of the owners' set covers the first, and the copies that later
+// leases retain have no allowance.
+const (
+	blobMemberBytes = digestBytes
+	idMemberBytes   = 0
 )
 
 // managerMemory is the bytes of the manager's maps, one counter for each group of
@@ -146,94 +226,106 @@ func (m *managerMemory) total() int64 {
 	return m.records.Load() + m.imported.Load() + m.content.Load() + m.owned.Load() + m.leases.Load()
 }
 
+// setEntryBytes is what a set takes in its map of sets when it is made, when
+// the map then holds n sets: its entry, its key, which is an ID, and the set's
+// header. Its members take their own entries (setMapLayout).
+func setEntryBytes(n int) int64 {
+	return pointerMapLayout.Step(n) + snapshotIDBytes + mapHeaderBytes
+}
+
 // addToSet adds member to the set of key, making the set if there is none, and
-// returns the bytes that took.
-func addToSet[M comparable](sets map[string]map[M]struct{}, key string, member M, memberBytes int64) int64 {
+// returns the bytes that took. memberExtra is what the member takes besides its
+// entry in the set.
+func addToSet[M comparable](sets map[string]map[M]struct{}, key string, member M, memberExtra int64) int64 {
 	var n int64
 	set := sets[key]
 	if set == nil {
 		set = make(map[M]struct{})
 		sets[key] = set
-		n += setBytes
+		n += setEntryBytes(len(sets))
 	}
 	if _, ok := set[member]; !ok {
 		set[member] = struct{}{}
-		n += memberBytes
+		n += setMapLayout.Step(len(set)) + memberExtra
 	}
 	return n
 }
 
 // removeFromSet removes member from the set of key, and the set if that leaves
 // it empty, and returns the bytes that gave back.
-func removeFromSet[M comparable](sets map[string]map[M]struct{}, key string, member M, memberBytes int64) int64 {
+func removeFromSet[M comparable](sets map[string]map[M]struct{}, key string, member M, memberExtra int64) int64 {
 	set := sets[key]
 	if set == nil {
 		return 0
 	}
 	var n int64
 	if _, ok := set[member]; ok {
+		n -= setMapLayout.Step(len(set)) + memberExtra
 		delete(set, member)
-		n -= memberBytes
 	}
 	if len(set) == 0 {
+		n -= setEntryBytes(len(sets))
 		delete(sets, key)
-		n -= setBytes
 	}
 	return n
 }
 
 // removeSet removes the set of key and returns the bytes that gave back.
-func removeSet[M comparable](sets map[string]map[M]struct{}, key string, memberBytes int64) int64 {
+func removeSet[M comparable](sets map[string]map[M]struct{}, key string, memberExtra int64) int64 {
 	set, ok := sets[key]
 	if !ok {
 		return 0
 	}
+	n := setEntryBytes(len(sets)) + setMapLayout.Bytes(len(set)) - mapHeaderBytes + int64(len(set))*memberExtra
 	delete(sets, key)
-	return -(setBytes + int64(len(set))*memberBytes)
+	return -n
 }
 
 // The helpers below make each write to a map of the manager, and count it.
 // Each requires cm.mu.
 
 func (cm *snapshotManager) setRecordLocked(id string, rec *cacheRecord) {
-	if _, ok := cm.records[id]; !ok {
-		cm.mem.records.Add(recordBytes)
-	}
+	_, had := cm.records[id]
 	cm.records[id] = rec
+	if !had {
+		cm.mem.records.Add(pointerMapLayout.Step(len(cm.records)) + recordBytes)
+	}
 }
 
 func (cm *snapshotManager) deleteRecordLocked(id string) {
 	if _, ok := cm.records[id]; ok {
+		cm.mem.records.Add(-(pointerMapLayout.Step(len(cm.records)) + recordBytes))
 		delete(cm.records, id)
-		cm.mem.records.Add(-recordBytes)
 	}
 }
 
 func (cm *snapshotManager) setImportedByBlobLocked(key ImportedLayerBlobKey, snapshotID string) {
-	if _, ok := cm.importedLayerByBlob[key]; !ok {
-		cm.mem.imported.Add(importedLayerBytes)
-	}
+	_, had := cm.importedLayerByBlob[key]
 	cm.importedLayerByBlob[key] = snapshotID
+	if !had {
+		cm.mem.imported.Add(importedMapLayout.Step(len(cm.importedLayerByBlob)) + importedLayerBytes)
+	}
 }
 
 func (cm *snapshotManager) deleteImportedByBlobLocked(key ImportedLayerBlobKey) {
 	if _, ok := cm.importedLayerByBlob[key]; ok {
+		cm.mem.imported.Add(-(importedMapLayout.Step(len(cm.importedLayerByBlob)) + importedLayerBytes))
 		delete(cm.importedLayerByBlob, key)
-		cm.mem.imported.Add(-importedLayerBytes)
 	}
 }
 
 func (cm *snapshotManager) setImportedByDiffLocked(key ImportedLayerDiffKey, snapshotID string) {
-	if _, ok := cm.importedLayerByDiff[key]; !ok {
-		cm.mem.imported.Add(importedLayerBytes)
-	}
+	_, had := cm.importedLayerByDiff[key]
 	cm.importedLayerByDiff[key] = snapshotID
+	if !had {
+		cm.mem.imported.Add(importedMapLayout.Step(len(cm.importedLayerByDiff)) + importedLayerBytes)
+	}
 }
 
 func (cm *snapshotManager) deleteImportedByDiffLocked(key ImportedLayerDiffKey) {
 	if _, ok := cm.importedLayerByDiff[key]; ok {
+		cm.mem.imported.Add(-(importedMapLayout.Step(len(cm.importedLayerByDiff)) + importedLayerBytes))
 		delete(cm.importedLayerByDiff, key)
-		cm.mem.imported.Add(-importedLayerBytes)
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 
 	"github.com/pkg/errors"
+
+	"github.com/dagger/dagger/util/heapmodel"
 )
 
 // contentHashFiles keeps the serialized content-hash trees of snapshots
@@ -68,48 +70,48 @@ type contentHashFiles struct {
 func (f *contentHashFiles) addIDLocked(id string) {
 	if _, ok := f.ids[id]; !ok {
 		f.ids[id] = struct{}{}
-		f.bytes.Add(hashFileIDBytes)
+		f.bytes.Add(setMapLayout.Step(len(f.ids)) + hashFileIDBytes)
 	}
 }
 
 func (f *contentHashFiles) removeIDLocked(id string) {
 	if _, ok := f.ids[id]; ok {
+		f.bytes.Add(-(setMapLayout.Step(len(f.ids)) + hashFileIDBytes))
 		delete(f.ids, id)
-		f.bytes.Add(-hashFileIDBytes)
 	}
 }
 
 func (f *contentHashFiles) addOrphanLocked(id string) {
 	if _, ok := f.orphans[id]; !ok {
 		f.orphans[id] = struct{}{}
-		f.bytes.Add(hashFileIDBytes)
+		f.bytes.Add(setMapLayout.Step(len(f.orphans)) + hashFileIDBytes)
 	}
 }
 
 func (f *contentHashFiles) removeOrphanLocked(id string) {
 	if _, ok := f.orphans[id]; ok {
+		f.bytes.Add(-(setMapLayout.Step(len(f.orphans)) + hashFileIDBytes))
 		delete(f.orphans, id)
-		f.bytes.Add(-hashFileIDBytes)
 	}
 }
 
 func (f *contentHashFiles) setMemLocked(id string, dt []byte) {
 	f.removeMemLocked(id)
 	f.mem[id] = dt
-	f.bytes.Add(memTreeBytes(id, dt))
+	f.bytes.Add(bytesMapLayout.Step(len(f.mem)) + memTreeBytes(id, dt))
 }
 
 func (f *contentHashFiles) removeMemLocked(id string) {
 	if dt, ok := f.mem[id]; ok {
+		f.bytes.Add(-(bytesMapLayout.Step(len(f.mem)) + memTreeBytes(id, dt)))
 		delete(f.mem, id)
-		f.bytes.Add(-memTreeBytes(id, dt))
 	}
 }
 
-// memTreeBytes is what a tree kept in memory takes: its entry in the map, its
-// ID and its bytes.
+// memTreeBytes is what a tree kept in memory takes besides its entry in the
+// map of them (bytesMapLayout): its ID and its bytes.
 func memTreeBytes(id string, dt []byte) int64 {
-	return mapEntryBytes(stringHeaderBytes, sliceHeaderBytes) + int64(len(id)) + int64(cap(dt))
+	return stringBytes(len(id)) + heapmodel.AllocBytes(int64(cap(dt)), false)
 }
 
 func newContentHashFiles(root string) (*contentHashFiles, error) {

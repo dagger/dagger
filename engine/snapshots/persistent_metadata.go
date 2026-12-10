@@ -74,7 +74,11 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 	defer cm.mu.Unlock()
 
 	// Each map starts again, and its counter with it.
-	cm.snapshotContentDigests = make(map[string]map[digest.Digest]struct{}, len(rows.SnapshotContent))
+	// The maps are made with no size, and grow by the inserts, as the count of
+	// their bytes (heapmodel.MapLayout) assumes: a size from the number of rows
+	// would give a map the tables of every row, where the rows of a snapshot are
+	// one entry of this map, and the rows that no map keeps are none.
+	cm.snapshotContentDigests = make(map[string]map[digest.Digest]struct{})
 	cm.mem.content.Store(0)
 	// The loaded blobs are attached to the owners again as they are
 	// recorded, before any is known to be attached to every one.
@@ -87,8 +91,8 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 		cm.recordContentLocked(row.SnapshotID, row.Digest)
 	}
 
-	cm.importedLayerByBlob = make(map[ImportedLayerBlobKey]string, len(rows.ImportedByBlob))
-	cm.importedLayerByDiff = make(map[ImportedLayerDiffKey]string, len(rows.ImportedByDiff))
+	cm.importedLayerByBlob = make(map[ImportedLayerBlobKey]string)
+	cm.importedLayerByDiff = make(map[ImportedLayerDiffKey]string)
 	cm.mem.imported.Store(0)
 	for _, row := range rows.ImportedByBlob {
 		if row.SnapshotID == "" || row.BlobDigest == "" {
@@ -120,7 +124,8 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 	defer cm.metadataStore.mu.Unlock()
 	cm.metadataStore.bytes.Add(-cm.metadataStore.pendingBytes)
 	cm.metadataStore.pendingBytes = 0
-	cm.metadataStore.pendingContentHashes = make(map[string][]byte, len(rows.ContentHashes))
+	// No size, as above: a hash for metadata that exists is not kept here.
+	cm.metadataStore.pendingContentHashes = make(map[string][]byte)
 	for _, row := range rows.ContentHashes {
 		if row.SnapshotID == "" || len(row.Data) == 0 {
 			continue
@@ -128,13 +133,7 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 		if md, ok := cm.metadataStore.refs[row.SnapshotID]; ok {
 			md.setExternalLocked(ContentHashMetadataKey, row.Data)
 		} else {
-			if old, ok := cm.metadataStore.pendingContentHashes[row.SnapshotID]; ok {
-				cm.metadataStore.pendingBytes -= pendingHashBytes(row.SnapshotID, old)
-				cm.metadataStore.bytes.Add(-pendingHashBytes(row.SnapshotID, old))
-			}
-			cm.metadataStore.pendingContentHashes[row.SnapshotID] = row.Data
-			cm.metadataStore.pendingBytes += pendingHashBytes(row.SnapshotID, row.Data)
-			cm.metadataStore.bytes.Add(pendingHashBytes(row.SnapshotID, row.Data))
+			cm.metadataStore.setPendingLocked(row.SnapshotID, row.Data)
 		}
 	}
 
