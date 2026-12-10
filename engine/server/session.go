@@ -3245,6 +3245,8 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 	// Install the session-owned logger and lifecycle-bound client meter provider.
 	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
 	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
+	timedMetrics := clientMetricExporter{record: client.clientRecord, ps: srv.telemetryPubSub}
+	ctx = enginetel.WithTimedMetricExporter(ctx, timedMetrics.exportTimed)
 	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
 	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
 	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
