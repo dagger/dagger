@@ -277,6 +277,19 @@ type ModuleSource struct {
 	// Directory. SourceRootSubpath remains workspace-root-relative.
 	Workspace dagql.ObjectResult[*Workspace] `json:"-"`
 
+	// CallAnchored marks a source loaded through a workspace for callers that
+	// say which workspace each call acts in (CallWorkspace): the modules a
+	// value workspace installs, which an agent calls with its own workspace
+	// bound. What a call reads through such a source, other than the module's
+	// own files, it reads from the call's workspace, not from Workspace. So
+	// the source's identity (ContentIdentity) names the workspace without
+	// its pending edits, and a module is loaded once for every version of the
+	// workspace in which what its load reads is the same. Workspace is then
+	// the version the module was first loaded from, and what a call with no
+	// workspace of its own falls back on. The source's local dependencies are
+	// marked as it is.
+	CallAnchored bool
+
 	Kind   ModuleSourceKind `field:"true" name:"kind" doc:"The kind of module source (currently local, git or dir)."`
 	Local  *LocalModuleSource
 	Git    *GitModuleSource
@@ -586,6 +599,7 @@ type persistedModuleSourcePayload struct {
 	OriginalSubpath                     string                                `json:"originalSubpath,omitempty"`
 	ContextDirectoryResultID            uint64                                `json:"contextDirectoryResultID,omitempty"`
 	WorkspaceResultID                   uint64                                `json:"workspaceResultID,omitempty"`
+	CallAnchored                        bool                                  `json:"callAnchored,omitempty"`
 	Kind                                ModuleSourceKind                      `json:"kind"`
 	Local                               *LocalModuleSource                    `json:"local,omitempty"`
 	Git                                 *persistedGitModuleSourcePayload      `json:"git,omitempty"`
@@ -950,6 +964,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		SourceSubpath:                       src.SourceSubpath,
 		OriginalRefString:                   src.OriginalRefString,
 		OriginalSubpath:                     src.OriginalSubpath,
+		CallAnchored:                        src.CallAnchored,
 		Kind:                                src.Kind,
 		Local:                               src.Local,
 	}
@@ -992,7 +1007,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		payload.ContextDirectoryResultID = contextDirID
 	}
 	if src.Workspace.Self() != nil {
-		workspaceID, err := ref(src.Workspace, "module source workspace")
+		workspaceID, err := ref(src.Workspace, moduleSourceWorkspaceRef)
 		if err != nil {
 			return persistedModuleSourcePayload{}, err
 		}
@@ -1042,7 +1057,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			Ref:              src.Git.Ref,
 		}
 		if src.Git.UnfilteredContextDir.Self() != nil {
-			unfilteredID, err := ref(src.Git.UnfilteredContextDir, "module source git unfiltered context dir")
+			unfilteredID, err := ref(src.Git.UnfilteredContextDir, moduleSourceGitTreeRef)
 			if err != nil {
 				return persistedModuleSourcePayload{}, err
 			}
@@ -1095,19 +1110,45 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 // It isn't SourceImplementationDigest, which says whether two sources' code
 // is the same: it leaves out the name withName sets, the kind, the ref and
 // workspace the source was loaded from, and it reads the context's bytes.
+//
+// A call-anchored source (CallAnchored) loaded from a Git workspace names the
+// workspace without its pending edits, and leaves out the workspace's whole
+// tree: see sharedByWorkspaceVersions.
 func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bool, error) {
 	if src == nil || src.Kind == ModuleSourceKindLocal {
 		return "", false, nil
 	}
 	var refs []string
+	anyVersion := src.sharedByWorkspaceVersions()
 	payload, err := src.persistedPayload(func(res dagql.AnyResult, label string) (uint64, error) {
-		frame, err := res.ResultCall()
-		if err != nil {
-			return 0, fmt.Errorf("%s call: %w", label, err)
-		}
-		dgst, err := frame.ContentPreferredDigest(ctx)
-		if err != nil {
-			return 0, fmt.Errorf("%s content: %w", label, err)
+		var dgst digest.Digest
+		switch {
+		case anyVersion && label == moduleSourceWorkspaceRef:
+			// The workspace without its pending edits: what the edits
+			// change of what this source read is in its context directory,
+			// named by its files (NameContextByContent), and in the rest
+			// of what the identity holds.
+			base, ok, err := src.Workspace.Self().BaseContentIdentity(ctx)
+			if err != nil {
+				return 0, fmt.Errorf("%s base: %w", label, err)
+			}
+			if !ok {
+				return 0, fmt.Errorf("%s base: workspace has no content identity", label)
+			}
+			dgst = base
+		case anyVersion && label == moduleSourceGitTreeRef:
+			// The workspace's whole tree, which a call reads from its own
+			// workspace (CallWorkspace), not from here.
+			return 0, nil
+		default:
+			frame, err := res.ResultCall()
+			if err != nil {
+				return 0, fmt.Errorf("%s call: %w", label, err)
+			}
+			dgst, err = frame.ContentPreferredDigest(ctx)
+			if err != nil {
+				return 0, fmt.Errorf("%s content: %w", label, err)
+			}
 		}
 		refs = append(refs, label+"="+dgst.String())
 		return uint64(len(refs)), nil
@@ -1140,6 +1181,84 @@ func (src *ModuleSource) ContentIdentity(ctx context.Context) (digest.Digest, bo
 	}
 	parts := append([]string{"ModuleSource.contentIdentity", string(body)}, refs...)
 	return hashutil.HashStrings(append(parts, defaults...)...), true, nil
+}
+
+// The labels persistedPayload gives the two results a source holds that say
+// which version of a workspace it was loaded from.
+const (
+	moduleSourceWorkspaceRef = "module source workspace"
+	moduleSourceGitTreeRef   = "module source git unfiltered context dir"
+)
+
+// sharedByWorkspaceVersions reports whether src's identity leaves out which
+// version of its workspace it was loaded from: it is call-anchored, and its
+// workspace is a Git ref's, with or without edits on top. Such a source reads
+// three things through its workspace. Its own files, its config and what its
+// config includes are its context directory, which a source loaded from an
+// edited workspace names by its files (NameContextByContent). Its
+// dependencies, SDK and user defaults are in its identity as they are in any
+// source's. Everything else, the files its functions take as contextual
+// arguments and the modules its code serves from the tree, a call reads from
+// the workspace it acts in (CallWorkspace).
+//
+// A workspace over a directory keeps its whole tree in the source, as the
+// source's original context, so a source loaded from one is its version's.
+func (src *ModuleSource) SharedByWorkspaceVersions() bool {
+	return src.sharedByWorkspaceVersions()
+}
+
+func (src *ModuleSource) sharedByWorkspaceVersions() bool {
+	if src == nil || !src.CallAnchored || src.Kind != ModuleSourceKindGit {
+		return false
+	}
+	ws := src.Workspace.Self()
+	if ws == nil || !ws.HasContentIdentity() {
+		return false
+	}
+	_, ok := ws.BaseSource().(*WorkspaceSourceGitRef)
+	return ok
+}
+
+// NameContextByContent gives the context directory of a call-anchored source
+// loaded from an edited workspace its files' digest as its content digest.
+// The directory is otherwise named by how it was read, from that version of
+// the workspace, and the source's identity with it. The edits may have
+// changed the module's files, so it is their bytes that say whether this
+// source is the one another version loaded. A workspace without edits is
+// left alone: its context is named by its commit, and reading its bytes
+// would check out the tree that module loading otherwise leaves alone.
+func (src *ModuleSource) NameContextByContent(ctx context.Context) error {
+	if !src.sharedByWorkspaceVersions() || src.ContextDirectory.Self() == nil {
+		return nil
+	}
+	if _, edited := src.Workspace.Self().OverlayChanges(); !edited {
+		return nil
+	}
+	dir := src.ContextDirectory
+	frame, err := dir.ResultCall()
+	if err != nil {
+		return fmt.Errorf("module source context directory call: %w", err)
+	}
+	if frame.ContentDigest() != "" {
+		return nil
+	}
+	snapshot, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
+	if err != nil {
+		return fmt.Errorf("module source context directory snapshot: %w", err)
+	}
+	dirPath, err := dir.Self().Dir.GetOrEval(ctx, dir.Result)
+	if err != nil {
+		return fmt.Errorf("module source context directory path: %w", err)
+	}
+	dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
+	if err != nil {
+		return fmt.Errorf("content-hash module source context directory: %w", err)
+	}
+	src.ContextDirectory, err = dir.WithContentDigest(ctx, dgst)
+	if err != nil {
+		return fmt.Errorf("set module source context directory content digest: %w", err)
+	}
+	return nil
 }
 
 func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -1209,6 +1328,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		OriginalSubpath:                     persisted.OriginalSubpath,
 		ContextDirectory:                    contextDirectory,
 		Workspace:                           workspace,
+		CallAnchored:                        persisted.CallAnchored,
 		Kind:                                persisted.Kind,
 		Local:                               persisted.Local,
 	}
@@ -1850,7 +1970,7 @@ func (src *ModuleSource) LoadContextDir(
 
 	// A bound workspace may carry edits, such as an agent's overlay, that the
 	// module source was loaded without.
-	if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+	if ws, ok := src.CallWorkspace(ctx); ok {
 		inst, err = src.loadContextFromWorkspace(ctx, dag, ws, path, filterInputs)
 	} else {
 		inst, err = NewModuleSourceFS(nil, src).directory(ctx, dag, path, filterInputs)
@@ -1889,6 +2009,52 @@ func (src *ModuleSource) LoadContextDir(
 	}
 
 	return inst, nil
+}
+
+// CallWorkspace is the workspace a call reads src's context from, when it
+// isn't the one src was loaded from: the workspace bound to the call (an
+// agent's own, with its edits; see WorkspaceToContext), when src's context is
+// in it. A call-anchored source also takes the workspace of the function call
+// the caller runs in (FunctionCall.CallWorkspace), since a binding doesn't
+// cross into the calls a module's code makes, and the module it calls may
+// have been loaded from another version of the workspace.
+func (src *ModuleSource) CallWorkspace(ctx context.Context) (dagql.ObjectResult[*Workspace], bool) {
+	if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+		return ws, true
+	}
+	if src.CallAnchored && src.Workspace.Self() != nil {
+		if query, err := CurrentQuery(ctx); err == nil {
+			if fnCall, err := query.EnclosingFunctionCall(ctx); err == nil {
+				return fnCall.CallWorkspace()
+			}
+		}
+	}
+	return dagql.ObjectResult[*Workspace]{}, false
+}
+
+// AtCallWorkspace returns src as a call reads through it: a call-anchored
+// source loaded from a Git workspace, with the workspace the call acts in
+// (CallWorkspace) and that workspace's tree in place of those of the version
+// it was loaded from. The modules its code serves from the tree, and the
+// config that governs it, are read there. Any other source, and any source
+// for a call with no workspace of its own, is returned as it is.
+func (src *ModuleSource) AtCallWorkspace(ctx context.Context, dag *dagql.Server) (*ModuleSource, error) {
+	if !src.sharedByWorkspaceVersions() || src.Git == nil {
+		return src, nil
+	}
+	ws, ok := src.CallWorkspace(ctx)
+	if !ok {
+		return src, nil
+	}
+	at, git := *src, *src.Git
+	if err := dag.Select(ctx, ws, &git.UnfilteredContextDir, dagql.Selector{
+		Field: "directory",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/")}},
+	}); err != nil {
+		return nil, fmt.Errorf("call workspace tree: %w", err)
+	}
+	at.Workspace, at.Git = ws, &git
+	return &at, nil
 }
 
 // contextIsWorkspace reports whether ws's root is src's context root, the only
@@ -2186,6 +2352,40 @@ func (src *ModuleSource) localContextFilePath(path string) (string, error) {
 		return "", fmt.Errorf("path %q is outside of context directory %q, path should be relative to the context directory", path, ctxPath)
 	}
 	return path, nil
+}
+
+// LoadContextualFile loads a file a function takes as a contextual argument.
+// A call-anchored source reads it from the workspace the call acts in
+// (CallWorkspace), as LoadContextDir reads a directory; any other source,
+// and a call with no workspace of its own, reads it as LoadContextFile does.
+func (src *ModuleSource) LoadContextualFile(
+	ctx context.Context,
+	dag *dagql.Server,
+	path string,
+) (inst dagql.ObjectResult[*File], err error) {
+	if src.CallAnchored && src.Workspace.Self() != nil {
+		if ws, ok := src.CallWorkspace(ctx); ok {
+			return src.loadContextFileFromWorkspace(ctx, dag, ws, path)
+		}
+	}
+	return src.LoadContextFile(ctx, dag, path)
+}
+
+func (src *ModuleSource) loadContextFileFromWorkspace(
+	ctx context.Context,
+	dag *dagql.Server,
+	ws dagql.ObjectResult[*Workspace],
+	path string,
+) (inst dagql.ObjectResult[*File], err error) {
+	workspacePath := workspaceContextDirPath(src.SourceRootSubpath, path)
+	if err := dag.Select(ctx, ws, &inst, dagql.Selector{
+		Field: "file",
+		Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String(workspacePath)}},
+	}); err != nil {
+		return inst, fmt.Errorf("failed to select workspace file: %w", err)
+	}
+	// Keyed on its content, as LoadContextFile keys one.
+	return KeyFileByContent(ctx, inst)
 }
 
 // LoadContextFile loads the file a +defaultPath argument names. A source
@@ -2687,6 +2887,12 @@ func ResolveDepToSource(
 					{Name: "path", Value: dagql.String(filepath.ToSlash(filepath.Join("/", depPath)))},
 				},
 			}}
+			if parentSrc.CallAnchored {
+				// A dependency is read as the module that depends on it is.
+				selectors[0].Args = append(selectors[0].Args, dagql.NamedInput{
+					Name: "callAnchored", Value: dagql.Boolean(true),
+				})
+			}
 			if depName != "" {
 				selectors = append(selectors, dagql.Selector{
 					Field: "withName",

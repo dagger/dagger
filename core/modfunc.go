@@ -42,6 +42,10 @@ const declaredClientsInput = "declaredClients"
 // outside the module's source.
 const declaredGitClientsInput = "declaredGitClients"
 
+// callWorkspaceInput puts the edited workspace a call of a call-anchored
+// module acts in into the cache key of the call (see callWorkspaceDigest).
+const callWorkspaceInput = "callWorkspace"
+
 type ModuleFunction struct {
 	mod    dagql.ObjectResult[*Module]
 	objDef *ObjectTypeDef // may be nil for special functions like the module definition function call
@@ -862,6 +866,15 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	callWorkspaceDigest, err := fn.callWorkspaceDigest(ctx)
+	if err != nil {
+		return err
+	}
+	if callWorkspaceDigest != "" {
+		if err := req.SetImplicitInput(ctx, callWorkspaceInput, dagql.NewString(callWorkspaceDigest)); err != nil {
+			return err
+		}
+	}
 	clientsDigest, err := fn.declaredClientsDigest(ctx)
 	if err != nil {
 		return err
@@ -910,6 +923,44 @@ func agentConcurrencyKey(ctx context.Context, req *dagql.CallRequest) {
 	if agent, ok := CallerAgent(ctx); ok && agent.Self().Handle != "" {
 		req.ConcurrencyKey += "\x00agent:" + agent.Self().Handle
 	}
+}
+
+// callWorkspaceDigest is the content identity of the edited workspace a call
+// of a call-anchored module acts in, and empty for any other call. Such a
+// module is loaded once for every version of its workspace, so it doesn't
+// say which version a call reads: the files a function takes as contextual
+// arguments are in the call's key as arguments, but the function's code can
+// read more of the workspace's tree, by serving a module beside it or by
+// calling a dependency that takes contextual arguments of its own. The
+// module's scope held the workspace's identity for those reads while it was
+// loaded once per version (Module._implementationScoped); the call holds it
+// now. As there, a workspace without edits or mounts adds nothing: its commit
+// covers its tree.
+func (fn *ModuleFunction) callWorkspaceDigest(ctx context.Context) (string, error) {
+	mod := fn.mod.Self()
+	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
+		return "", nil
+	}
+	src := mod.Source.Value.Self()
+	if !src.sharedByWorkspaceVersions() {
+		return "", nil
+	}
+	ws, ok := callWorkspace(ctx)
+	if !ok {
+		ws = src.Workspace
+	}
+	_, edited := ws.Self().OverlayChanges()
+	if _, mounted := ws.Self().MountsDir(); !edited && !mounted {
+		return "", nil
+	}
+	identity, ok, err := ws.Self().ContentIdentity(ctx)
+	if err != nil {
+		return "", fmt.Errorf("call workspace identity: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	return identity.String(), nil
 }
 
 // declaredGitClientsDigest digests the git clients that the config governing
@@ -1181,6 +1232,12 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// through arbitrary nesting.
 	if caller, ok := CallerAgent(ctx); ok {
 		fnCall.SetCallerAgent(caller)
+	}
+	// Stamp the workspace the call acts in, as the agent is stamped, so that
+	// the calls the function makes read call-anchored modules' context from
+	// it, through any nesting (ModuleSource.CallWorkspace).
+	if ws, ok := callWorkspace(ctx); ok {
+		fnCall.SetCallWorkspace(ws)
 	}
 	// The function's own call, which the cache installed as the caller of
 	// what runs under it, is the caller of the calls its module makes.
@@ -1613,7 +1670,7 @@ func (fn *ModuleFunction) loadContextualArg(
 		return dagql.NewID[*Directory](dirID), nil
 
 	case "File":
-		f, err := fn.mod.Self().ContextSource.Value.Self().LoadContextFile(ctx, dag, arg.DefaultPath)
+		f, err := fn.mod.Self().ContextSource.Value.Self().LoadContextualFile(ctx, dag, arg.DefaultPath)
 		if err != nil {
 			return nil, fmt.Errorf("load contextual file %q: %w", arg.DefaultPath, err)
 		}

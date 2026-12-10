@@ -44,7 +44,12 @@ func callerTreeModuleSource(
 	if !caller.Self().Source.Valid || caller.Self().Source.Value.Self() == nil {
 		return inst, fmt.Errorf("module %q has no source to resolve %q in", caller.Self().Name(), address)
 	}
-	src := caller.Self().Source.Value.Self()
+	// A call-anchored module may have been loaded from another version of
+	// the workspace than the one this call acts in.
+	src, err := caller.Self().Source.Value.Self().AtCallWorkspace(ctx, dag)
+	if err != nil {
+		return inst, err
+	}
 	target, err := moduleTreePath(src.SourceRootSubpath, address)
 	if err != nil {
 		return inst, err

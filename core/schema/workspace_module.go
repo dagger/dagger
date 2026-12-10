@@ -153,6 +153,13 @@ type workspaceModuleSourceArgs struct {
 	// legacy +defaultPath context, its root, which holds a Workspace config
 	// (dagger.toml), not a Module config. Mirrors Directory.asModuleSource.
 	AllowNotExists bool `internal:"true" default:"false"`
+
+	// CallAnchored loads the source for callers that say which workspace
+	// each call acts in, so that it is one source in every version of the
+	// workspace in which what its load reads is the same (see
+	// core.ModuleSource.CallAnchored). The engine's loader of a value
+	// workspace's modules sets it.
+	CallAnchored bool `internal:"true" default:"false"`
 }
 
 // moduleSource loads a module source from a path within the workspace, applying
@@ -173,11 +180,11 @@ func (s *workspaceSchema) moduleSource(
 
 	switch ws.BaseSource().(type) {
 	case *core.WorkspaceSourceClientLocal:
-		return (&moduleSourceSchema{}).workspaceModuleSource(ctx, parent, filepath.ToSlash(resolvedPath), args.AllowNotExists)
+		return (&moduleSourceSchema{}).workspaceModuleSource(ctx, parent, filepath.ToSlash(resolvedPath), args.AllowNotExists, args.CallAnchored)
 	case *core.WorkspaceSourceGitRef:
 		if ref, ok := ws.SourceGitRef(); ok {
 			if repo := ref.Self().Repo.Self(); repo != nil && repo.URL.Valid {
-				return (&moduleSourceSchema{}).workspaceModuleSource(ctx, parent, filepath.ToSlash(resolvedPath), args.AllowNotExists)
+				return (&moduleSourceSchema{}).workspaceModuleSource(ctx, parent, filepath.ToSlash(resolvedPath), args.AllowNotExists, args.CallAnchored)
 			}
 		}
 	}
