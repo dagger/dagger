@@ -25,6 +25,7 @@ var startListMode bool
 func init() {
 	registerCommandArtifactFlags(startCmd)
 	startCmd.Flags().BoolVarP(&startListMode, "list", "l", false, "List available services")
+	startCmd.Flags().StringArray("port", nil, "Forward `HOST:SERVICE` ports (repeatable; host 0 selects a free port; overrides dagger.toml)")
 }
 
 var startCmd = &cobra.Command{
@@ -38,6 +39,14 @@ var startCmd = &cobra.Command{
 		hiddenAliasesAnnotation: "up",
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		portFlags, err := cmd.Flags().GetStringArray("port")
+		if err != nil {
+			return err
+		}
+		portOverrides, err := parseStartPortOverrides(portFlags)
+		if err != nil {
+			return err
+		}
 		if !startListMode {
 			previous := opts.RootFilter
 			opts.RootFilter = (*dagui.DB).ServiceDisplaySpans
@@ -64,13 +73,13 @@ var startCmd = &cobra.Command{
 				if startListMode {
 					return listArtifactSelection(ctx, dag, services, cmd)
 				}
-				return runServices(ctx, dag, services, cmd)
+				return runServices(ctx, dag, services, portOverrides)
 			},
 		)
 	},
 }
 
-func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifacts, _ *cobra.Command) (rerr error) {
+func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifacts, portOverrides []core.PortForward) (rerr error) {
 	ctx = artifactExecutionContext(ctx)
 	ctx, zoomSpan := Tracer().Start(ctx, "services", telemetry.Passthrough())
 	// The report uses this span's failure to include the cause and its logs.
@@ -93,12 +102,12 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 	if err != nil {
 		return err
 	}
-	mappings := make([][]core.PortForward, len(results))
-	ports := map[string]string{}
+	servicePorts := make([]startServicePorts, len(results))
 	for i, result := range results {
 		if result.Value == nil || result.Value.Type != "Service" {
 			return fmt.Errorf("%s did not return a Service", result.Artifact.URI)
 		}
+		servicePorts[i].uri = result.Artifact.URI
 		name := strings.Join(result.Artifact.Path, "/")
 		for host, mapping := range cfg.Ports {
 			backend := strings.ReplaceAll(mapping.BackendService, ":", "/")
@@ -114,14 +123,11 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			if err != nil {
 				return err
 			}
-			mappings[i] = append(mappings[i], core.PortForward{Frontend: frontend, Backend: mapping.BackendPort, Protocol: core.NetworkProtocolTcp})
+			servicePorts[i].configured = append(servicePorts[i].configured, core.PortForward{Frontend: frontend, Backend: mapping.BackendPort, Protocol: core.NetworkProtocolTcp})
 		}
-		var claimed []string
-		if len(mappings[i]) > 0 {
-			for _, port := range mappings[i] {
-				claimed = append(claimed, fmt.Sprintf("%d/tcp", port.Frontend))
-			}
-		} else {
+		// Overrides identify services by their declared ports, even when the
+		// workspace config forwards those ports to different host ports.
+		if len(servicePorts[i].configured) == 0 || len(portOverrides) > 0 {
 			var response struct {
 				Node struct {
 					Ports []struct {
@@ -137,15 +143,17 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 				return err
 			}
 			for _, port := range response.Node.Ports {
-				claimed = append(claimed, fmt.Sprintf("%d/%s", port.Port, strings.ToLower(port.Protocol)))
+				servicePorts[i].declared = append(servicePorts[i].declared, core.PortForward{
+					Frontend: port.Port,
+					Backend:  port.Port,
+					Protocol: core.NetworkProtocol(port.Protocol),
+				})
 			}
 		}
-		for _, port := range claimed {
-			if owner, exists := ports[port]; exists {
-				return fmt.Errorf("port collision detected: port %s is exposed by both %q and %q", port, owner, result.Artifact.URI)
-			}
-			ports[port] = result.Artifact.URI
-		}
+	}
+	tunnelOpts, err := startServicePortMappings(servicePorts, portOverrides)
+	if err != nil {
+		return err
 	}
 	jobs, runCtx := errgroup.WithContext(ctx)
 	for i, result := range results {
@@ -153,7 +161,7 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			serviceCtx, span := Tracer().Start(runCtx, result.Artifact.URI, trace.WithAttributes(attribute.String(telemetryattrs.ServiceNameAttr, result.Artifact.URI), attribute.Bool(telemetry.UIRollUpLogsAttr, true)))
 			defer telemetry.EndWithCause(span, &err)
 			service := core.Ref[*core.Service](core.NewQuery(dag), result.Value.ID)
-			tunnel, err := core.NewQuery(dag).Host().Tunnel(service, core.HostTunnelOpts{Ports: mappings[i], Native: len(mappings[i]) == 0}).Start(serviceCtx)
+			tunnel, err := core.NewQuery(dag).Host().Tunnel(service, tunnelOpts[i]).Start(serviceCtx)
 			if err != nil {
 				return err
 			}
