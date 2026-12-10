@@ -217,6 +217,66 @@ func TestOwnObjectsKeptInFieldsAreComparedByTheirTypeAndFields(t *testing.T) {
 	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind, "the same objects in the same order are no difference")
 }
 
+// Two holders can be of two loads of one module and keep one object, which only
+// the side of the load that made it reads by its fields. The other has the
+// object itself.
+func TestKeptObjectReadByItsFieldsOnOneSideIsComparedAsTheObject(t *testing.T) {
+	c := newCache()
+	dirA := c.add(field("Directory", "directory", nil, str("path", "a")), content)
+	dirB := c.add(field("Directory", "directory", nil, str("path", "b")), content)
+	// sdk makes an object of the module's own that holds dir, and gives the two
+	// forms a side can have it in.
+	sdk := func(dir uint64) (read, unread recipediff.StoredValue) {
+		source := ids(recipediff.StoredResult, dir)
+		id := c.add(field("SDK", "sdk", nil, obj("source", dir)), content, module, held(fields("source", source)))
+		read = recipediff.StoredValue{Kind: recipediff.StoredMap, Type: "SDK", Result: id, Entries: map[string]recipediff.StoredValue{"source": source}}
+		return read, ids(recipediff.StoredResult, id)
+	}
+	// check compares the checks of two objects that read inputs and keep an SDK.
+	check := func(inputsA uint64, sdkA recipediff.StoredValue, inputsB uint64, sdkB recipediff.StoredValue) *recipediff.Diff {
+		mk := func(inputs uint64, kept recipediff.StoredValue) uint64 {
+			o := c.add(field("Checks", "engine", nil), content, module, held(fields("inputs", ids(recipediff.StoredResult, inputs), "sdk", kept)))
+			return c.add(field("Check", "test", ref(o)))
+		}
+		return compare(t, c, mk(inputsA, sdkA), mk(inputsB, sdkB))
+	}
+	readA, unreadA := sdk(dirA)
+	readB, unreadB := sdk(dirB)
+
+	// One object is no difference, whichever side reads it, and in a list too.
+	for _, sides := range [][2]recipediff.StoredValue{
+		{readA, unreadA},
+		{unreadA, readA},
+		{list(readA), list(unreadA)},
+	} {
+		diff := check(dirA, sides[0], dirB, sides[1])
+		require.Len(t, diff.Differences, 1)
+		require.Equal(t, []string{"Checks.test", "Query.engine <receiver>", `Query.directory <field "inputs">`}, calls(diff.Differences[0]))
+	}
+
+	// Two objects are compared by what they hold, which names what changed
+	// inside, and not the field that keeps them.
+	diff := check(dirA, readA, dirA, unreadB)
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, recipediff.Objects, diff.Differences[0].Kind)
+	require.Equal(t, []string{"Checks.test", "Query.engine <receiver>", `Query.sdk <field "sdk">`, `Query.directory <field "source">`}, calls(diff.Differences[0]))
+
+	// Items of a list are matched across the forms too, so only the one that is
+	// gone is reported.
+	diff = check(dirA, list(readA, readB), dirA, list(unreadB))
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, recipediff.Value, diff.Differences[0].Kind)
+	require.Equal(t, "absent", diff.Differences[0].KindB)
+
+	// An object stored inline names no result: against one it stays a
+	// difference of its field.
+	inline := recipediff.StoredValue{Kind: recipediff.StoredMap, Type: "SDK", Entries: readA.Entries}
+	diff = check(dirA, inline, dirA, unreadA)
+	require.Len(t, diff.Differences, 1)
+	require.Equal(t, recipediff.Value, diff.Differences[0].Kind)
+	require.Equal(t, "sdk", diff.Differences[0].Arg)
+}
+
 func TestListsAreComparedByWhatIsNotInBoth(t *testing.T) {
 	c := newCache()
 	dir := func(p string) recipediff.StoredValue {

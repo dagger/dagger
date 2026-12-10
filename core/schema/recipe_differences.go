@@ -165,6 +165,7 @@ func (s *recipeSource) moduleObject(holder *core.ModuleObject, id *call.ID, ownO
 	}
 	object := recipediff.StoredValue{
 		Kind:    recipediff.StoredMap,
+		Result:  resultID,
 		Type:    obj.TypeDef.Name,
 		Entries: make(map[string]recipediff.StoredValue, len(stored.Fields)),
 	}

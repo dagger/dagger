@@ -47,8 +47,10 @@ const (
 
 // StoredValue is a value of a field.
 type StoredValue struct {
-	Kind    StoredKind
-	Scalar  *dagql.ResultCallLiteral
+	Kind   StoredKind
+	Scalar *dagql.ResultCallLiteral
+	// Result is the result the value names: that of a StoredResult, and of a
+	// StoredMap read from the object a field keeps by its handle.
 	Result  uint64
 	Items   []StoredValue
 	Entries map[string]StoredValue
@@ -120,6 +122,7 @@ func (n *frameDiff) compareStoredObjects(fa, fb *dagql.ResultCall, sa, sb *Store
 // is inside the value, a difference is reported against the field: that is the
 // only name that is the module's own.
 func (n *frameDiff) compareStoredValues(a, b StoredValue, name string) error {
+	a, b = sameForm(a, b)
 	if a.Kind != b.Kind {
 		n.differsValue(name, a.kind(), b.kind())
 		return nil
@@ -166,6 +169,19 @@ func (n *frameDiff) compareStoredValues(a, b StoredValue, name string) error {
 		}
 	}
 	return nil
+}
+
+// sameForm gives two values that name results one form. An object that a field
+// keeps by its handle is read by its fields only where it is its holder's
+// module's own, as that module was loaded, and two holders can be of two loads
+// of one module that share the object. Such a pair is compared as the two
+// results it is.
+func sameForm(a, b StoredValue) (StoredValue, StoredValue) {
+	if a.Kind != b.Kind && a.Result != 0 && b.Result != 0 {
+		a = StoredValue{Kind: StoredResult, Result: a.Result}
+		b = StoredValue{Kind: StoredResult, Result: b.Result}
+	}
+	return a, b
 }
 
 // compareStoredLists compares two lists. An element that both lists have, where
@@ -244,6 +260,7 @@ func (n *frameDiff) compareStoredLists(as, bs []StoredValue, name string) error 
 // sameStored reports whether two values are the same: results are the same by
 // identity or by what the cache holds interchangeable. Nothing is walked into.
 func (n *frameDiff) sameStored(a, b StoredValue) (bool, error) {
+	a, b = sameForm(a, b)
 	if a.Kind != b.Kind {
 		return false, nil
 	}

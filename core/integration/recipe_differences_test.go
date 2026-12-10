@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -294,6 +295,79 @@ source = "dang"
 		changed = append(changed, changedPaths(t, c, d.A, d.B)...)
 	}
 	require.ElementsMatch(t, []string{"src/a.txt", "docs/readme.md"}, changed)
+}
+
+// A module object that a check's object keeps in a field is shared by two
+// workspaces that give it the same inputs, and is read by its fields only on
+// the side of the load of the module that made it. That says nothing about
+// whether the two sides differ. The workspaces are planned one after another,
+// so that which load makes each object is fixed.
+func (RecipeDifferencesSuite) TestKeptObjectOfAnotherLoad(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.app]\nsource = \"./app\"\n").
+		WithNewFile("src/a.txt", "a").
+		WithNewFile("lib/b.txt", "b").
+		WithNewFile("app/dagger-module.toml", `name = "app"
+engineVersion = "v1.0.0-beta.20"
+[runtime]
+source = "dang"
+`).
+		WithNewFile("app/main.dang", `type App {
+  pub lib: Directory! @defaultPath(path: "/lib")
+  pub engine(ws: Workspace!): Checks! { Checks(app: self, ws: ws) }
+}
+
+type Checks {
+  let app: App!
+  let source: Directory!
+
+  new(app: App!, ws: Workspace!) {
+    self.app = app
+    self.source = ws.directory("/src")
+    self
+  }
+
+  pub verify: Void @check { source.file("a.txt").contents; null }
+}`).AsWorkspace()
+	plan := func(ws *core.Workspace) string {
+		checks := recipeChecks(ctx, t, c, ws)
+		require.Len(t, checks, 1)
+		for _, id := range checks {
+			return id
+		}
+		return ""
+	}
+	before := plan(base)
+	// src is edited: the kept App is the one that was planned already.
+	src := base.WithNewFile("src/a.txt", "changed")
+	srcCheck := plan(src)
+	// lib is edited, then src too: the App of both edits is the one lib's edit
+	// made, and it differs from the first.
+	lib := base.WithNewFile("lib/b.txt", "changed")
+	plan(lib)
+	both := plan(lib.WithNewFile("src/a.txt", "changed"))
+
+	pairs, raw := recipeDifferences(t, c, []string{before, before}, []string{srcCheck, both})
+	t.Logf("a kept object of another load:\n%s", raw)
+	require.Len(t, pairs, 2)
+	// kept holds, for each pair, the differences found inside the App the check
+	// keeps.
+	var kept [2][]recipediff.Difference
+	for i, pair := range pairs {
+		require.False(t, pair.Same)
+		require.Empty(t, pair.Error)
+		require.NotEmpty(t, pair.Differences)
+		for _, d := range pair.Differences {
+			require.False(t, d.Field, "no field of a module's object is a difference by itself")
+			if slices.ContainsFunc(d.Path, func(s recipediff.Step) bool { return s.Via == `field "app"` }) {
+				kept[i] = append(kept[i], d)
+			}
+		}
+	}
+	require.Empty(t, kept[0], "the App both workspaces share is no difference")
+	require.Len(t, kept[1], 1)
+	require.Equal(t, []string{"b.txt"}, changedPaths(t, c, kept[1][0].A, kept[1][0].B))
 }
 
 // Two results the cache holds interchangeable are the same, whatever made them.
