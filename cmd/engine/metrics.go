@@ -139,6 +139,10 @@ type dagqlCacheMetadataCollector struct {
 	// term by structure, when the pass that found those completed, and the part
 	// of the term that the results that joined or left since it hold.
 	structureDesc, refreshDesc, sinceRefreshDesc *prometheus.Desc
+	// graphMapEntriesDesc and graphMapRemovedDesc report, for each map of the
+	// graph that a prune may rebuild, its length and the keys deleted from it
+	// since it was made.
+	graphMapEntriesDesc, graphMapRemovedDesc *prometheus.Desc
 }
 
 // The metrics of the collector, in the order it emits them.
@@ -169,6 +173,10 @@ func newDagqlCacheMetadataCollector(read func() dagql.CacheMetadataEstimate) *da
 		"When the last pass that visited every result of the dagql cache and charged it for its state completed, in Unix seconds; 0 before the first. The state term does not follow structures that results make after this until the next such pass", nil, nil)
 	c.sinceRefreshDesc = prometheus.NewDesc("dagger_dagql_cache_metadata_state_bytes_since_refresh",
 		"Bytes of the state term that the results that joined or left the dagql cache since the last such pass hold, and what passes that stopped charged: the term less the sum of its structures", nil, nil)
+	c.graphMapEntriesDesc = prometheus.NewDesc("dagger_dagql_cache_graph_map_entries",
+		"Entries a map of the dagql cache's graph holds. The estimate does not charge the maps by this: a profile of the engine's heap is read against it, since the tables a map holds depend on how many entries it has held", []string{"map"}, nil)
+	c.graphMapRemovedDesc = prometheus.NewDesc("dagger_dagql_cache_graph_map_removed",
+		"Keys deleted from a map of the dagql cache's graph since it was made, at the cache's start or at its last rebuild after a prune. The map held at most its length plus this many entries since then, and a prune rebuilds it when the tables of that number reach twice the tables of its length; the tables it actually holds can differ from those of this count", []string{"map"}, nil)
 	return c
 }
 
@@ -179,6 +187,8 @@ func (c *dagqlCacheMetadataCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.structureDesc
 	ch <- c.refreshDesc
 	ch <- c.sinceRefreshDesc
+	ch <- c.graphMapEntriesDesc
+	ch <- c.graphMapRemovedDesc
 }
 
 func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
@@ -208,6 +218,11 @@ func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.refreshDesc, prometheus.GaugeValue, float64(estimate.StateRefreshedUnixNano)/1e9)
 	ch <- prometheus.MustNewConstMetric(c.sinceRefreshDesc, prometheus.GaugeValue, float64(estimate.StateBytes-byStructure))
+	for i := range dagql.GraphMapCount {
+		name := dagql.GraphMapName(i)
+		ch <- prometheus.MustNewConstMetric(c.graphMapEntriesDesc, prometheus.GaugeValue, float64(estimate.GraphMapEntries[i]), name)
+		ch <- prometheus.MustNewConstMetric(c.graphMapRemovedDesc, prometheus.GaugeValue, float64(estimate.GraphMapRemoved[i]), name)
+	}
 }
 
 // externalMemoryCollector reports the two sources of the external bytes of the

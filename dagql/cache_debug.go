@@ -345,6 +345,10 @@ func (c *Cache) traceMetadataPruneFinished(ctx context.Context, report CacheMeta
 		"simulated_collected_result_count", report.SimulatedCollectedResultCount,
 		"simulated_structural_bytes", report.SimulatedStructuralBytes,
 		"removed_persisted_root_count", report.RemovedPersistedRootCount,
+		"graph_rebuild_maps", report.GraphRebuild.Maps,
+		"graph_rebuild_entries", report.GraphRebuild.Entries,
+		"graph_rebuild_duration", report.GraphRebuild.Duration,
+		"graph_rebuild_longest_hold", report.GraphRebuild.LongestHold,
 		"snapshot_gc_attempted", report.SnapshotGCAttempted,
 		"snapshot_gc_succeeded", report.SnapshotGCSucceeded,
 		"duration", report.Duration,
@@ -353,6 +357,22 @@ func (c *Cache) traceMetadataPruneFinished(ctx context.Context, report CacheMeta
 		args = append(args, "error", err.Error())
 	}
 	c.trace(ctx, "metadata_prune_finished", args...)
+}
+
+// traceGraphMapsRebuilt records a prune's rebuild of the graph's maps: the
+// totals, and for each map it replaced, its entries and how long the graph
+// lock was held to do it.
+func (c *Cache) traceGraphMapsRebuilt(ctx context.Context, report GraphMapRebuild, rebuilt []string) {
+	if !c.traceEnabled() {
+		return
+	}
+	c.trace(ctx, "graph_maps_rebuilt",
+		"phase", "prune",
+		"maps", report.Maps,
+		"entries", report.Entries,
+		"duration", report.Duration,
+		"longest_hold", report.LongestHold,
+		"rebuilt", rebuilt)
 }
 
 func (c *Cache) tracePersistStoreWipedSchemaMismatch(ctx context.Context, expected, actual string) {

@@ -97,6 +97,9 @@ type CachePrunePolicy struct {
 type CachePruneReport struct {
 	Entries        []CacheUsageEntry
 	ReclaimedBytes int64
+	// GraphRebuild is what the run's rebuild of the graph's maps did, which
+	// follows a run that removed entries (rebuildGraphMaps).
+	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the run dropped, in order.
 	DroppedEdges []CacheRetentionDrop
 	// DroppedValues counts the values a blob-backed cache's run dropped:
@@ -117,16 +120,17 @@ type CacheRetentionDrop struct {
 }
 
 // The weights of the cache graph's cardinalities in the estimate. Each is the
-// heap that a unit of the structure its term counts takes at rest, from the live
-// heap of engines that served cli/cli and a second, larger workload (internal-docs/cache_pruning.md,
-// "Weights And Counted Memory Against The Heap"). A result's is its entry, its
-// links to its terms and its place in the cache's other indexes. A term's is the
-// symbolic operation, with the indexes of its inputs, its output class and the
-// provenance of its inputs. A class slot's is a slot of the union-find of
-// equivalent digests. A digest's is its entries in the digest-to-class index and
-// in the digest postings. A dependency edge's is the number in its parent's list
-// of dependencies and the one in its dependency's list of parents, with the
-// lists' spare room.
+// heap that a unit of the structure its term counts takes at rest, read from the
+// heap-reachability profiles of engines: the bytes under each structure of the
+// graph, over the count of the term it grows with, at the same moment
+// (internal-docs/cache_pruning.md, "Weights And Counted Memory Against The
+// Heap"). A result's is its entry, its links to its terms and its place in the
+// cache's other indexes. A term's is the symbolic operation, with the indexes of
+// its inputs, its output class and the provenance of its inputs. A class slot's
+// is a slot of the union-find of equivalent digests. A digest's is its entries in
+// the digest-to-class index and in the digest postings. A dependency edge's is
+// the number in its parent's list of dependencies and the one in its
+// dependency's list of parents, with the lists' spare room.
 //
 // Some of a structure's entries grow with something the term does not count. A
 // second result under a digest adds to the digest's posting list while the count
@@ -149,16 +153,59 @@ type CacheRetentionDrop struct {
 // cached LLM's tools keep an *ast.Schema, for one), and the 9 MiB more that
 // allocation stacks put under schema building at that probe has no verified owner.
 //
-// They are fitted over the at-rest probes of both workloads, and each lies
-// between the two workloads' own: a result's structures took 830 to 950 bytes
-// at rest, a term 440 to 500, a class slot 25 to 47, a digest 200 to 250 and an
-// edge 9 to 20 (the more on cli/cli).
+// The weights of the term, the class slot and the digest are fitted over two
+// profiles of an engine that rebuilds the maps of its graph after a prune
+// (rebuildGraphMaps): one of an engine that served cli/cli, after a prune that
+// removed 24,032 persisted roots (88,386 results), and one of an engine that served
+// the second workload and ran no prune (95,994 results). Each term's error is taken
+// against its profile's own memory. A unit took, in the two profiles, 506 and 415
+// bytes for a term, 28 and 20 for a class slot and 232 and 235 for a digest, and the
+// weights lie between. The second workload has more terms, so it weighs more in the
+// fit, and a term's weight (428) is nearer its bytes there than in cli/cli (506).
+// Over the terms, class slots and digests, the weights count cli/cli at 0.91 of what
+// its profile holds under their fields and the second workload at 1.02; the weights
+// before this fit counted them at 1.29 and 1.44.
+//
+// The bytes of a term in the two workloads stay apart, 506 being 22% more than 415,
+// and the layout of the maps does not explain it. The model gives each of the term
+// maps 256 tables in both workloads (cli/cli's profile shows 256 in each; the second
+// workload's does not separate them), and charging each map by heapmodel.MapLayout
+// at its length leaves 274 and 231 bytes for a term, 19% more. The sets of the
+// class-keyed indexes may: cli/cli has more keys with several members for each term
+// (inputEqClassToTerms holds 12,296 such keys for 128,252 terms, 9.6%, where the
+// second workload holds 7,803 for 175,019, 4.5%), and each takes a set. The bytes of
+// the sets were not measured.
+//
+// The maps that hold the graph hold more bytes than the model gives for their
+// length. A map keeps its tables when entries leave it, and one near the capacity
+// of its tables can grow them when its entries are replaced at a steady length.
+// The cli/cli profile holds 4.7 MiB of that slack in the maps it separates, after
+// the rebuild, and the second workload's 17.8 MiB, which no prune rebuilt (640,964
+// results left its maps as its sessions ended). The weights are fitted to bytes
+// that include it (docs, "Weights And Counted Memory Against The Heap", the map
+// slack).
+//
+// The weights of a result and an edge are not refitted, because the cli/cli profile
+// does not give their bytes: goref's typed scan of resultsByID stopped in it, and
+// 220 MiB of what the results hold sit under its $sub_objects$. A result's bytes
+// are 965 in the second workload's profile; the 958 is the fit over three earlier
+// profiles of cli/cli, which read 904 to 1,056, and a later one read 959. An edge's
+// are the deps and depParents of the results: deps holds 5.51 MiB for 954,337 edges
+// in the cli/cli profile, where one uint64 for each edge needs 7.28 MiB. An edge
+// took 27.8 bytes in the second workload's profile and 19.8 in a profile of cli/cli
+// before the rebuild, which the rebuild does not change for these slices, and the
+// fit over the two is 21.5, so 21 stays. A result's weight also stands for the
+// retention record of each result that has one (persistedEdgesByResult), which is
+// not an edge of the dependency graph, and a term's for the results of each term.
+// Three structures of the entry are in no weight: its part gates, its release
+// functions and the sub-objects of the entry itself (docs, "Weights And Counted
+// Memory Against The Heap").
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 925
-	cacheMetadataTermEstimatedBytes      int64 = 445
-	cacheMetadataClassSlotEstimatedBytes int64 = 40
-	cacheMetadataDigestEstimatedBytes    int64 = 205
-	cacheMetadataEdgeEstimatedBytes      int64 = 18
+	cacheMetadataResultEstimatedBytes    int64 = 958
+	cacheMetadataTermEstimatedBytes      int64 = 428
+	cacheMetadataClassSlotEstimatedBytes int64 = 21
+	cacheMetadataDigestEstimatedBytes    int64 = 235
+	cacheMetadataEdgeEstimatedBytes      int64 = 21
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -212,6 +259,13 @@ type CacheMetadataEstimate struct {
 	// from one to the next takes (snapshotChainBytes). It is counted as it stands
 	// and not credited to any result: removing results does not free it.
 	UsageChainBytes int64
+	// GraphMapEntries and GraphMapRemoved are, for each map of the graph that a
+	// prune may rebuild (GraphMapName), its length and the keys deleted from it
+	// since it was made (mapSlack). The estimate does not charge them: a profile
+	// of the engine's heap is read against them, since the tables a map holds
+	// depend on how many entries it has held, which these two bound.
+	GraphMapEntries [GraphMapCount]int64
+	GraphMapRemoved [GraphMapCount]int64
 	EstimatedBytes  int64
 }
 
@@ -328,6 +382,9 @@ type CacheMetadataPruneReport struct {
 	// RemovableBytes is what removing every candidate would free, set by a
 	// prune that counts only what it can remove (WithRemovableOnly).
 	RemovableBytes int64
+	// GraphRebuild is what the pass's rebuild of the graph's maps did, which
+	// follows a pass that removed roots (rebuildGraphMaps).
+	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the pass dropped, in order.
 	DroppedEdges []CacheRetentionDrop
 	// DroppedValues counts the values a blob-backed cache's pass dropped:
@@ -2296,7 +2353,7 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 		c.unlockGraphAs(step)
 		return time.Time{}, false, 0, nil
 	}
-	delete(c.persistedEdgesByResult, resultID)
+	deleteCounted(c.persistedEdgesByResult, resultID, &c.graphSlack.persistedEdgesByResult)
 	c.noteSavedEntryLocked(resultID)
 	droppedAt = time.Now()
 	res = c.resultsByID[resultID]
@@ -3119,6 +3176,14 @@ type Cache struct {
 	// take it with wcprof.ReadLock and WriteLock, so a profile shows the time
 	// they wait for it (egraphLockIdent).
 	egraphMu wcprof.RWMutex
+	// graphSlack counts the keys deleted from the graph's plain maps since each
+	// was made (cache_graph_rebuild.go), and testGraphMapRebuilt, in tests, runs
+	// after a rebuild's hold of egraphMu for one map ends. Guarded by egraphMu.
+	graphSlack          graphMapSlack
+	testGraphMapRebuilt func(name string)
+	// graphMapsList is graphMaps, made once (graphMapList).
+	graphMapsOnce sync.Once
+	graphMapsList []graphMap
 
 	// engineInstanceID names the engine instance that owns the cache, for the
 	// debug snapshot. bootRestoredResults counts the entries the boot restore
@@ -7173,6 +7238,13 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		estimate.UsageChainBytes = c.usageChainBytes.Load()
 	}
 	estimate.StateByStructure = state.refreshBytes
+	for i, m := range c.graphMapList() {
+		if i >= GraphMapCount {
+			break
+		}
+		estimate.GraphMapEntries[i] = int64(m.entries())
+		estimate.GraphMapRemoved[i] = int64(m.removed())
+	}
 	if !state.refreshedAt.IsZero() {
 		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
 	}
@@ -7219,7 +7291,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
 	c.releaseFrameLocked(res.loadResultCall())
-	delete(c.resultsByID, res.id)
+	deleteCounted(c.resultsByID, res.id, &c.graphSlack.resultsByID)
 	c.chargeLeftLocked(res)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
@@ -9133,7 +9205,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			// edge, which kept the old value, goes with it, and so does the
 			// ownership its old value's dependency edges held.
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
-				delete(c.persistedEdgesByResult, oc.res.id)
+				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
 				c.poolRootLocked(oc.res, -1)
 			}
@@ -9235,7 +9307,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		)
 		if replacedInPlace {
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
-				delete(c.persistedEdgesByResult, oc.res.id)
+				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
 				c.poolRootLocked(oc.res, -1)
 				queue, decErr = c.decrementIncomingOwnershipLocked(ctx, oc.res, queue)

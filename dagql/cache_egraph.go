@@ -335,7 +335,7 @@ func (c *Cache) mergeEqClassesNoRepairLocked(a, b eqClassID, moved *[]egraphTerm
 			c.egraphDigestToClass[dig] = ra
 			c.forgetCallTermsLocked(dig)
 		}
-		delete(c.eqClassToDigests, rb)
+		deleteCounted(c.eqClassToDigests, rb, &c.graphSlack.eqClassToDigests)
 	}
 
 	if srcExtraDigests := c.eqClassExtraDigests[rb]; len(srcExtraDigests) > 0 {
@@ -1051,7 +1051,7 @@ func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses 
 			}
 		}
 	}
-	delete(c.resultIndexedDigests, resID)
+	deleteCounted(c.resultIndexedDigests, resID, &c.graphSlack.resultIndexedDigests)
 	delete(c.restoredDigestGroups, resID)
 	delete(c.broadlyIndexedResults, resID)
 }
@@ -2339,9 +2339,9 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 			}
 			c.outputEqClassToTerms.Remove(outputEqID, termID)
 			c.unuseTermLocked(term)
-			delete(c.egraphTerms, termID)
+			deleteCounted(c.egraphTerms, termID, &c.graphSlack.egraphTerms)
 			c.termResults.Delete(termID)
-			delete(c.termInputProvenance, termID)
+			deleteCounted(c.termInputProvenance, termID, &c.graphSlack.termInputProvenance)
 			c.traceTermRemoved(ctx, termID)
 		}
 		c.outputEqClassToTerms.Delete(outputEqID)
@@ -2381,6 +2381,10 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.broadlyIndexedResults = nil
 	c.restoredDigestGroups = nil
 	c.resultsByID = nil
+	// persistedEdgesByResult is not released here, so it keeps its count: the
+	// edges of the results that left are deleted from it, and the map still
+	// holds the tables it grew to.
+	c.graphSlack = graphMapSlack{persistedEdgesByResult: c.graphSlack.persistedEdgesByResult}
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
 	c.resetChargesLocked()

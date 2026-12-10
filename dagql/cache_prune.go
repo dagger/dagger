@@ -353,9 +353,32 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	report.SimulatedCollectedResultCount = simulatedCollected
 	report.CandidatesExhausted = len(plan) == len(candidates) && simulatedReclaimed < reclaimTarget
 
+	if err := c.removePlannedRoots(ctx, pruneCtx, plan, &report); err != nil {
+		return report, err
+	}
+
+	if report.RemovedPersistedRootCount > 0 {
+		// The maps of the graph keep the tables of their peak: the passes
+		// above removed keys, so copy the maps that lost enough into maps made
+		// at their length before the pass measures what it freed.
+		report.GraphRebuild = c.rebuildGraphMaps(ctx)
+	}
+	report.AfterPrune = c.measurePrunedEstimate(ctx)
+
+	if err := c.collectSnapshotsAfterPrune(ctx, pruneCtx, &report); err != nil {
+		return report, err
+	}
+
+	return report, nil
+}
+
+// removePlannedRoots drops the roots of a prune's plan, one after another, and
+// counts what each drop removed in the report. It stops at the first error or when
+// ctx ends.
+func (c *Cache) removePlannedRoots(ctx, pruneCtx context.Context, plan []prunePlanEntry, report *CacheMetadataPruneReport) error {
 	for _, planEntry := range plan {
 		if err := ctx.Err(); err != nil {
-			return report, err
+			return err
 		}
 		droppedAt, removed, droppedValues, err := c.removePrunedEdge(pruneCtx, planEntry.candidate.resultID)
 		report.DroppedValues += droppedValues
@@ -364,24 +387,26 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			report.DroppedEdges = append(report.DroppedEdges, CacheRetentionDrop{ResultID: uint64(planEntry.candidate.resultID), DroppedAt: droppedAt})
 		}
 		if err != nil {
-			return report, err
+			return err
 		}
 	}
+	return nil
+}
 
+// collectSnapshotsAfterPrune collects the snapshots that a prune that removed
+// roots released, and measures the estimate again, because collecting them frees
+// what the engine holds for them.
+func (c *Cache) collectSnapshotsAfterPrune(ctx, pruneCtx context.Context, report *CacheMetadataPruneReport) error {
+	if report.RemovedPersistedRootCount == 0 || c.snapshotGC == nil {
+		return nil
+	}
+	report.SnapshotGCAttempted = true
+	if err := c.snapshotGC(pruneCtx); err != nil {
+		return fmt.Errorf("snapshot gc after metadata prune: %w", err)
+	}
+	report.SnapshotGCSucceeded = true
 	report.AfterPrune = c.measurePrunedEstimate(ctx)
-
-	if report.RemovedPersistedRootCount > 0 && c.snapshotGC != nil {
-		report.SnapshotGCAttempted = true
-		if err := c.snapshotGC(pruneCtx); err != nil {
-			return report, fmt.Errorf("snapshot gc after metadata prune: %w", err)
-		}
-		report.SnapshotGCSucceeded = true
-		// Collecting the snapshots frees what the engine holds for them, so
-		// the report counts that too.
-		report.AfterPrune = c.measurePrunedEstimate(ctx)
-	}
-
-	return report, nil
+	return nil
 }
 
 // measurePrunedEstimate is the memory stage's measure as a pass finds it now.
@@ -487,6 +512,10 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"removedPersistedRootCount", report.RemovedPersistedRootCount,
 		"droppedValues", report.DroppedValues,
 		"candidatesExhausted", report.CandidatesExhausted,
+		"graphRebuildMaps", report.GraphRebuild.Maps,
+		"graphRebuildEntries", report.GraphRebuild.Entries,
+		"graphRebuildDuration", report.GraphRebuild.Duration,
+		"graphRebuildLongestHold", report.GraphRebuild.LongestHold,
 		"snapshotGCAttempted", report.SnapshotGCAttempted,
 		"snapshotGCSucceeded", report.SnapshotGCSucceeded,
 		"duration", report.Duration,
@@ -688,6 +717,11 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		}
 	}
 
+	if len(report.Entries) > 0 {
+		// The maps of the graph keep the tables of their peak: copy the ones
+		// that lost enough keys into maps made at their length.
+		report.GraphRebuild = c.rebuildGraphMaps(ctx)
+	}
 	if len(report.Entries) > 0 && c.snapshotGC != nil {
 		if err := c.snapshotGC(ctx); err != nil {
 			return report, fmt.Errorf("snapshot gc after prune: %w", err)
@@ -772,6 +806,7 @@ func (c *Cache) pruneUsageIdentitiesLocked(usage *cacheUsageSnapshot) (map[share
 	return identities, nil
 }
 
+//nolint:gocyclo // One pass over the cache's entries under one hold of the graph lock, which reads each entry for both modes of the snapshot; splitting it would hide what that hold covers.
 func (c *Cache) snapshotPruneStateLocked(
 	activeRoots map[sharedResultID]struct{},
 	mode pruneSnapshotMode,

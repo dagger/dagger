@@ -455,35 +455,61 @@ func TestRemovableOnlyPruneThatRemovesNothingEndsWithTheEstimateItFindsNow(t *te
 func TestRemovableOnlyPruneAtTheMaximumWithEveryRootColdRemovesNothing(t *testing.T) {
 	t.Parallel()
 
-	const roots = 3
 	baseCtx := t.Context()
-	c, err := NewCache(baseCtx, "", nil, nil)
-	assert.NilError(t, err)
-	var ids []sharedResultID
-	for i := range roots {
-		session := fmt.Sprintf("all-cold-%d", i)
-		ctx := engine.ContextWithClientMetadata(baseCtx, &engine.ClientMetadata{ClientID: session, SessionID: session})
-		var extras []call.ExtraDigest
-		if i == 0 {
-			// One more digest in the graph, so that its shares do not divide evenly.
-			extras = append(extras, call.ExtraDigest{Digest: testDigest("all-cold-extra"), Label: call.ExtraDigestLabelContent})
-		}
-		frame := cacheTestIntCall(session, extras...)
-		res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
-			return cacheTestIntResult(frame, 1), nil
-		})
+	// build makes a cache of roots released results, the first with extraDigests
+	// more digests in the graph than the others, and returns the rounding of the
+	// results' shares of the graph.
+	build := func(roots, extraDigests int) (*Cache, []sharedResultID, CacheMetadataEstimate, int64) {
+		c, err := NewCache(baseCtx, "", nil, nil)
 		assert.NilError(t, err)
-		assert.NilError(t, c.ReleaseSession(ctx, session))
-		ids = append(ids, res.cacheSharedResult().id)
+		var ids []sharedResultID
+		for i := range roots {
+			session := fmt.Sprintf("all-cold-%d-%d-%d", roots, extraDigests, i)
+			ctx := engine.ContextWithClientMetadata(baseCtx, &engine.ClientMetadata{ClientID: session, SessionID: session})
+			var extras []call.ExtraDigest
+			if i == 0 {
+				for k := range extraDigests {
+					extras = append(extras, call.ExtraDigest{Digest: testDigest(fmt.Sprintf("all-cold-extra-%d", k)), Label: call.ExtraDigestLabelContent})
+				}
+			}
+			frame := cacheTestIntCall(session, extras...)
+			res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+				return cacheTestIntResult(frame, 1), nil
+			})
+			assert.NilError(t, err)
+			assert.NilError(t, c.ReleaseSession(ctx, session))
+			ids = append(ids, res.cacheSharedResult().id)
+		}
+		settleState(c)
+		estimate := c.MetadataEstimate()
+		shared := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
+			cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
+			cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
+			cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
+		rounding := int64(estimate.ResultCount)*metadataDirectResultBytes(estimate) - cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) - shared
+		return c, ids, estimate, rounding
 	}
-	settleState(c)
-	estimate := c.MetadataEstimate()
-	shared := cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
-		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
-		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
-		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
-	rounding := int64(estimate.ResultCount)*metadataDirectResultBytes(estimate) - cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) - shared
-	assert.Assert(t, rounding > 0, "the fixture's shares of the graph divide evenly, so it does not reach the boundary")
+	// The shares of the graph divide evenly for some numbers of results and
+	// digests, whatever the weights are, so the fixture is the first of a few that
+	// they do not divide evenly.
+	var (
+		c        *Cache
+		ids      []sharedResultID
+		estimate CacheMetadataEstimate
+		rounding int64
+		roots    int
+	)
+search:
+	for _, n := range []int{3, 4, 5, 7} {
+		for extraDigests := 1; extraDigests <= 3; extraDigests++ {
+			roots = n
+			c, ids, estimate, rounding = build(n, extraDigests)
+			if rounding > 0 {
+				break search
+			}
+		}
+	}
+	assert.Assert(t, rounding > 0, "no fixture's shares of the graph divide unevenly, so none reaches the boundary")
 
 	report, err := c.PruneMetadataEstimate(t.Context(), estimate.EstimatedBytes, 1, WithRemovableOnly())
 	assert.NilError(t, err)

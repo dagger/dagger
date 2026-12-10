@@ -3883,7 +3883,7 @@ func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, qu
 	}
 	c.unindexRecipesLocked(res)
 	if _, retained := c.persistedEdgesByResult[res.id]; retained {
-		delete(c.persistedEdgesByResult, res.id)
+		deleteCounted(c.persistedEdgesByResult, res.id, &c.graphSlack.persistedEdgesByResult)
 		c.noteSavedEntryLocked(res.id)
 		c.poolRootLocked(res, -1)
 		queue, _ = c.decrementIncomingOwnershipLocked(ctx, res, queue)

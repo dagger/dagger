@@ -214,3 +214,25 @@ func TestStepsOfAMapAddUpToItsBytes(t *testing.T) {
 		assert.Equal(t, MapHeaderBytes, int(l.Bytes(0)))
 	}
 }
+
+// A map takes one table up to the entries a table of 1,024 slots holds at seven
+// eighths, and from there the smallest power of two of tables that hold its entries
+// at that load: the tables the runtime makes for a map made at that size.
+func TestMapTablesStepAtEachPowerOfTwo(t *testing.T) {
+	t.Parallel()
+	for entries, want := range map[int]int64{
+		-1: 1, 0: 1, 1: 1, 896: 1,
+		897: 2, 1792: 2,
+		1793: 4, 3584: 4,
+		3585: 8, 7168: 8,
+		114688: 128, 114689: 256,
+		229376: 256, 229377: 512,
+	} {
+		assert.Equal(t, MapTables(entries), want, "entries %d", entries)
+	}
+	// Bytes charges a map the tables MapTables counts.
+	for _, entries := range []int{897, 1792, 1793, 114688, 114689} {
+		want := MapHeaderBytes + MapTables(entries)*(mapTableBytes+AllocBytes(mapTableMaxSlots/mapGroupSlots*(8+mapGroupSlots*sizeMapLayout.SlotBytes), true))
+		assert.Equal(t, sizeMapLayout.Bytes(entries), want, "entries %d", entries)
+	}
+}
