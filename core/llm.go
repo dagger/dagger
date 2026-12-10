@@ -1290,32 +1290,63 @@ func (llm *LLM) Clone() *LLM {
 
 var _ dagql.HasDependencyResults = (*LLM)(nil)
 
-// AttachDependencyResults declares the results the LLM value embeds outside
-// its call structure: the workspace it is bound to (rebound imperatively by
-// workspace-mutating tool results) and the objects bound
+var _ dagql.HasDependencyResultsKinds = (*LLM)(nil)
+
+// AttachDependencyResults is AttachDependencyResultsKinds without the kinds.
+func (llm *LLM) AttachDependencyResults(
+	ctx context.Context,
+	self dagql.AnyResult,
+	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+) ([]dagql.AnyResult, error) {
+	kinds, err := llm.AttachDependencyResultsKinds(ctx, self, attach)
+	if err != nil {
+		return nil, err
+	}
+	deps := make([]dagql.AnyResult, 0, len(kinds))
+	for _, dep := range kinds {
+		deps = append(deps, dep.Result)
+	}
+	return deps, nil
+}
+
+// AttachDependencyResultsKinds declares the results the LLM value embeds
+// outside its call structure: the workspace it is bound to (rebound
+// imperatively by workspace-mutating tool results) and the objects bound
 // as tools when a tool result rebound them mid-step (a withTools arg is
 // already a structural dependency, but a rebind happens inside step execution).
 // Declaring these edges lets the cache retain the embedded results and
 // propagate any session-resource requirements they carry (e.g. a secret or
 // socket reached through the workspace), so those requirements are not lost
 // just because the dependency is held imperatively rather than structurally.
-func (llm *LLM) AttachDependencyResults(
+//
+// The objects bound as tools are only held (dagql.DependencyResult.Held). A
+// conversation is its messages, its workspace, its skills and the types of
+// its tools; a bound object is what a tool call is made on, and it is loaded
+// and checked there (MCP.boundToolObject). So the conversation keeps its tool
+// objects alive, but a session need not hold what they were built with, a
+// secret or another agent, to be served the conversation itself: resuming an
+// agent finds its conversation whatever its tools hold, and each tool is
+// asked for when it is first used.
+func (llm *LLM) AttachDependencyResultsKinds(
 	ctx context.Context,
 	_ dagql.AnyResult,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
-) ([]dagql.AnyResult, error) {
+) ([]dagql.DependencyResult, error) {
 	_ = ctx
 	if llm == nil || llm.mcp == nil {
 		return nil, nil
 	}
-	var deps []dagql.AnyResult
+	var kinds []dagql.DependencyResult
+	owned := func(dep dagql.AnyResult) dagql.DependencyResult {
+		return dagql.DependencyResult{Result: dep, Owned: true}
+	}
 	for i, entry := range llm.Expertise {
 		attached, err := attach(entry)
 		if err != nil {
 			return nil, fmt.Errorf("attach llm expertise: %w", err)
 		}
 		llm.Expertise[i] = attached.(dagql.ObjectResult[*Expertise])
-		deps = append(deps, attached)
+		kinds = append(kinds, owned(attached))
 	}
 	if llm.mcp.workspace.Self() != nil {
 		attached, err := attach(llm.mcp.workspace)
@@ -1327,7 +1358,7 @@ func (llm *LLM) AttachDependencyResults(
 			return nil, fmt.Errorf("attach llm workspace: unexpected result %T", attached)
 		}
 		llm.mcp.workspace = ws
-		deps = append(deps, attached)
+		kinds = append(kinds, owned(attached))
 	}
 	for i, bound := range llm.mcp.boundTools {
 		// The binding dispatches through its composition-time class, whose
@@ -1341,7 +1372,7 @@ func (llm *LLM) AttachDependencyResults(
 			if err != nil {
 				return nil, fmt.Errorf("attach llm bound tool module: %w", err)
 			}
-			deps = append(deps, attached)
+			kinds = append(kinds, owned(attached))
 		}
 		if bound.object == nil {
 			// A lazy binding (restored from a persisted session) has no loaded
@@ -1364,7 +1395,7 @@ func (llm *LLM) AttachDependencyResults(
 			return nil, fmt.Errorf("attach llm bound tool type: %w", err)
 		}
 		llm.mcp.boundTools[i].object = obj
-		deps = append(deps, obj)
+		kinds = append(kinds, dagql.DependencyResult{Result: obj, Owned: true, Held: true})
 	}
 	for i, skillDir := range llm.mcp.skillDirs {
 		attached, err := attach(skillDir.Directory)
@@ -1376,7 +1407,7 @@ func (llm *LLM) AttachDependencyResults(
 			return nil, fmt.Errorf("attach llm skill directory: unexpected result %T", attached)
 		}
 		llm.mcp.skillDirs[i].Directory = dir
-		deps = append(deps, attached)
+		kinds = append(kinds, owned(attached))
 	}
 	// A conversation dials its MCP servers' services whenever it lists or
 	// calls their tools, long after the withMcpServer call that named them,
@@ -1398,9 +1429,9 @@ func (llm *LLM) AttachDependencyResults(
 		// The configs are shared with the conversations this one was cloned
 		// from: replace this one's rather than change theirs.
 		llm.mcp.mcpServers[name] = &MCPServerConfig{Name: server.Name, Service: svc}
-		deps = append(deps, attached)
+		kinds = append(kinds, owned(attached))
 	}
-	return deps, nil
+	return kinds, nil
 }
 
 // Route resolves model metadata against the live configuration without reading

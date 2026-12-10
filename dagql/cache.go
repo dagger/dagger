@@ -2482,6 +2482,34 @@ func (c *Cache) SessionMayUse(ctx context.Context, sessionID string, res AnyResu
 	return c.sessionSatisfiesResourceRequirementsLocked(sessionID, shared)
 }
 
+// MissingSessionResources lists the resources the session would need to
+// bind to use res. Unlike a recipe lookup this includes non-transferable
+// session bindings: a holder must not assume they can be replayed.
+func (c *Cache) MissingSessionResources(ctx context.Context, sessionID string, res AnyResult) []SessionResourceHandle {
+	if c == nil || res == nil {
+		return nil
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return nil
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	if shared.requiredSessionResources == nil || shared.requiredSessionResources.Empty() {
+		return nil
+	}
+	c.sessionMu.Lock()
+	available := c.sessionHandlesBySession[sessionID]
+	c.sessionMu.Unlock()
+	var missing []SessionResourceHandle
+	for handle := range shared.requiredSessionResources.Items() {
+		if available == nil || !available.Contains(handle) {
+			missing = append(missing, handle)
+		}
+	}
+	return missing
+}
+
 // ReleaseRetention drops the retention edge of res, as a prune would: what
 // only that edge kept is collected, and what a session or another edge still
 // holds stays. It reports whether there was an edge to drop. A caller lets

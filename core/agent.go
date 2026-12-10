@@ -122,6 +122,8 @@ func WithLLMOwnerAgent(ctx context.Context, llm dagql.ObjectResult[*LLM], handle
 	return llm, err
 }
 
+const agentReferencePrefix = "agent-reference:"
+
 // Reference resolves only the current session's runtime table. The runtime
 // incarnation is cache eligibility metadata, never a selector input or recipe
 // dependency: replay under another session resolves that session's runtime.
@@ -133,7 +135,7 @@ func (ars *AgentRuntimes) Reference(ctx context.Context, handle string) (dagql.O
 	if !found {
 		return result, fmt.Errorf("agent handle %q has no runtime entry in this session: spawn or restore it first", handle)
 	}
-	return agentReferenceResult(ctx, "agent-reference:"+ars.incarnation+":"+handle, &Agent{Handle: handle, Name: rt.name})
+	return agentReferenceResult(ctx, agentReferencePrefix+ars.incarnation+":"+handle, &Agent{Handle: handle, Name: rt.name})
 }
 
 // agentReferenceResult builds a seed-free Agent value for the current call,

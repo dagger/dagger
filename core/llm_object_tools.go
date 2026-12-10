@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/vektah/gqlparser/v2/ast"
 	"go.opentelemetry.io/otel/trace"
@@ -172,15 +173,17 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 	// in the same batch is visible. If it needs loading, release the lock first:
 	// srv.Load can be slow and may re-enter MCP, so it must not run under m.mu.
 	m.mu.Lock()
-	var toLoad *call.ID
+	var (
+		toLoad *call.ID
+		held   dagql.AnyObjectResult
+	)
 	for _, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
 		}
 		if b.object != nil {
-			obj := b.object
-			m.mu.Unlock()
-			return obj, true, nil
+			held = b.object
+			break
 		}
 		if b.id == nil {
 			m.mu.Unlock()
@@ -190,25 +193,39 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 		break
 	}
 	m.mu.Unlock()
-	if toLoad == nil {
+
+	var (
+		obj dagql.AnyObjectResult
+		err error
+	)
+	switch {
+	case held != nil:
+		obj, err = loadHeldBoundObject(ctx, srv, held)
+	case toLoad != nil:
+		obj, err = LoadBoundObject(ctx, srv, toLoad)
+	default:
 		return nil, false, nil
 	}
-
-	obj, err := LoadBoundObject(ctx, srv, toLoad)
 	if err != nil {
 		return nil, true, fmt.Errorf("load bound object of type %q: %w", typeName, err)
 	}
 
 	// Store the loaded object back, unless another caller already did (or the
-	// binding was rebound in the meantime — then keep the newer value).
+	// binding was rebound in the meantime — then keep the newer value). Like
+	// a lazy binding's load, this lands on the step's own copy of the
+	// bindings and records nothing: the next step asks again, and by then the
+	// session holds what the load bound.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	heldID, wasHeld := engineResultID(held)
 	for i, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
 		}
 		if b.object != nil {
-			return b.object, true, nil
+			if curID, ok := engineResultID(b.object); !wasHeld || !ok || curID != heldID {
+				return b.object, true, nil
+			}
 		}
 		// Loading through the caller's server can wrap the value in an older
 		// class with the same name. The binding's composition-time class is
@@ -282,6 +299,48 @@ func ContextWithRestoredBindingLoad(ctx context.Context) context.Context {
 func IsRestoredBindingLoad(ctx context.Context) bool {
 	restored, _ := ctx.Value(restoredBindingLoadKey{}).(bool)
 	return restored
+}
+
+// The conversation only holds its tool objects. Check their requirements
+// where they are used, not when serving the conversation. Agent references
+// resolve against this session's runtime table, so reload their recipe to
+// find a restored worker. Other missing resources (such as secrets) must
+// already have been bound by this session: don't replay to acquire them.
+func loadHeldBoundObject(ctx context.Context, srv *dagql.Server, held dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return held, nil // outside an engine cache
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return nil, errors.New("no session to check bound object resources")
+	}
+	missing := cache.MissingSessionResources(ctx, md.SessionID, held)
+	if len(missing) == 0 {
+		return held, nil
+	}
+	for _, handle := range missing {
+		if !strings.HasPrefix(string(handle), agentReferencePrefix) {
+			return nil, errors.New("bound object requires resources not bound in this session")
+		}
+	}
+	recipe, err := held.RecipeID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recipe of an object another session loaded: %w", err)
+	}
+	return srv.Load(ctx, recipe)
+}
+
+// engineResultID is the number of the cache entry behind res, if it has one.
+func engineResultID(res dagql.AnyResult) (uint64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	id, err := res.ID()
+	if err != nil || id == nil || !id.IsHandle() {
+		return 0, false
+	}
+	return id.EngineResultID(), true
 }
 
 // rebindBoundTool replaces the object for typeName's binding with newObj — the
