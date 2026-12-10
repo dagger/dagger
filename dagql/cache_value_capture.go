@@ -239,6 +239,13 @@ func (c *Cache) holdTransferClosure(ctx context.Context, selection ValueSelectio
 		if frame == nil || frame.Type == nil || frame.Type.NamedType == "Query" {
 			return blocked(res.id, blockedRow{row: res.id, err: fmt.Errorf("transfer capture: row %d has no transferable frame", res.id)})
 		}
+		// A frame is sent as JSON, which writes a call the frame names
+		// inline once for every path to it: an engine keeps a row its save
+		// leaves out for that (maxSavedInlineCallBytes), and the roots that
+		// reach it, to itself.
+		if !c.blobBacked && frame.inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes {
+			return blocked(res.id, blockedRow{row: res.id, err: fmt.Errorf("transfer capture: row %d's frame names calls inline that take more than %d bytes to write", res.id, maxSavedInlineCallBytes)})
+		}
 		// A value bound to its session (BindToSession) is no use to another
 		// cache, where its session doesn't exist, and what is built on it
 		// shares its binding: the roots that reach it stay here.
