@@ -93,9 +93,10 @@ func (cpu *macLiveCPU) syncClock(data []byte, received time.Time) bool {
 
 func (cpu *macLiveCPU) sample(ctx context.Context, dispatched time.Time, data []byte) {
 	var sample struct {
-		TimeUnixNano int64  `json:"time_unix_nano"`
-		UserUS       *int64 `json:"user_us"`
-		SystemUS     *int64 `json:"system_us"`
+		TimeUnixNano int64           `json:"time_unix_nano"`
+		UserUS       *int64          `json:"user_us"`
+		SystemUS     *int64          `json:"system_us"`
+		RSSBytes     json.RawMessage `json:"rss_bytes"`
 	}
 	if err := json.Unmarshal(data, &sample); err != nil || sample.TimeUnixNano <= 0 ||
 		sample.UserUS == nil || sample.SystemUS == nil {
@@ -147,7 +148,14 @@ func (cpu *macLiveCPU) sample(ctx context.Context, dispatched time.Time, data []
 		cpu.runCtx, cpu.run = startRemoteCommand(ctx, at)
 	}
 	cpu.last, cpu.userUS, cpu.systemUS = at, user, system
-	recordResources(cpu.runCtx, cpu.run, processUsage{
+	usage := processUsage{
 		userUS: user, systemUS: system, hasUser: true, hasSystem: true,
-	}, at, time.Time{}, phase)
+	}
+	if len(sample.RSSBytes) > 0 {
+		var rss *int64
+		if err := json.Unmarshal(sample.RSSBytes, &rss); err == nil && rss != nil && *rss >= 0 {
+			usage.rssBytes = rss
+		}
+	}
+	recordResources(cpu.runCtx, cpu.run, usage, at, time.Time{}, phase)
 }

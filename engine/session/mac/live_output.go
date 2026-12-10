@@ -56,10 +56,10 @@ while (1) {
             $bytes = '';
             while ($pending =~ s/\A([^\n]*)\n//) {
                 my $line = $1;
-                last unless $line =~ /\A\{"time_unix_nano":[0-9]{1,19},"user_us":[0-9]{1,19},"system_us":[0-9]{1,19}\}\z/;
+                last unless $line =~ /\A\{"time_unix_nano":[0-9]{1,19},"user_us":[0-9]{1,19},"system_us":[0-9]{1,19}(?:,"rss_bytes":[0-9]{1,19})?\}\z/;
                 $bytes .= "$line\n";
             }
-            last if length($pending) > 128;
+            last if length($pending) > 132;
         }
         while (length $bytes) {
             my $wrote = syswrite(STDOUT, $bytes);

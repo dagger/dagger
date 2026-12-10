@@ -63,58 +63,86 @@ sub open_command_cpu {
     return [$file, 1_000_000 / $frequency];
 }
 
-sub command_cpu_times {
+sub command_process_usage {
     my ($pid) = @_;
     # Darwin proc_pid_rusage(pid, RUSAGE_INFO_V1, &usage).
     my $usage = "\0" x 144;
     return unless syscall(336, 9, 0 + $pid, 1, 0, $usage, 0) == 0;
-    return unpack('x16QQx64QQ', $usage);
+    # User and system time, resident bytes, and reaped child CPU time.
+    return unpack('x16QQx32Qx24QQ', $usage);
 }
 
-sub command_cpu_children {
+sub command_process_children {
     my ($parent) = @_;
     # Darwin proc_listpids(PROC_PPID_ONLY, parent, buffer, size).
     my $capacity = 1024;
     while ($capacity <= 1024 * 1024) {
         my $pids = "\0" x $capacity;
         my $size = syscall(336, 1, 6, 0 + $parent, 0, $pids, $capacity);
-        return if $size <= 0;
-        return unpack('i*', substr($pids, 0, $size)) if $size < $capacity;
+        return if $size < 0;
+        return [unpack('i*', substr($pids, 0, $size))] if $size < $capacity;
         $capacity *= 2;
     }
     return;
 }
 
+sub command_process_status {
+    my ($pid, $parent) = @_;
+    # Darwin proc_pidinfo(pid, PROC_PIDTBSDINFO, ...).
+    my $info = "\0" x 136;
+    return unless syscall(336, 2, $pid, 3, 0, $info, length($info)) == length($info);
+    my ($status, $ppid) = unpack('x4Ix8I', $info);
+    return $status if $ppid == $parent;
+    return;
+}
+
 sub write_command_cpu {
-    my ($cpu, $user, $system) = @_;
+    my ($cpu, $user, $system, $resident) = @_;
     my ($file, $scale) = @$cpu;
     my ($seconds, $microseconds) = gettimeofday();
     my $timestamp = $seconds * 1_000_000_000 + $microseconds * 1000;
-    my $line = sprintf("{\"time_unix_nano\":%d,\"user_us\":%d,\"system_us\":%d}\n",
+    my $line = sprintf("{\"time_unix_nano\":%d,\"user_us\":%d,\"system_us\":%d",
         $timestamp, $user * $scale, $system * $scale);
-    syswrite($file, $line);
+    $line .= sprintf(',"rss_bytes":%d', $resident) if defined $resident;
+    syswrite($file, "$line}\n");
 }
 
 sub sample_command_cpu {
     my ($cpu, $command) = @_;
-    my (undef, undef, $user, $system) = command_cpu_times($$);
+    my (undef, undef, undef, $user, $system) = command_process_usage($$);
     return unless defined $system;
+    my ($resident, $live, $complete) = (0, 0, 1);
     my @pending = $command ? ([$command, $$]) : ();
     while (my $process = pop @pending) {
         my ($pid, $parent) = @$process;
-        my ($own_user, $own_system, $child_user, $child_system) = command_cpu_times($pid);
-        next unless defined $child_system;
+        my ($own_user, $own_system, $own_resident, $child_user, $child_system) = command_process_usage($pid);
         # Verify that the PID still belongs to this parent.
-        my $info = "\0" x 136;
-        next unless syscall(336, 2, $pid, 3, 0, $info, length($info)) == length($info);
-        next unless unpack('x16I', $info) == $parent;
-        $user += $own_user + $child_user;
-        $system += $own_system + $child_system;
+        my $status = command_process_status($pid, $parent);
+        if (!defined $status) {
+            $complete = 0;
+            next;
+        }
+        if (defined $child_system) {
+            $user += $own_user + $child_user;
+            $system += $own_system + $child_system;
+        }
+        next if $status == 5; # SZOMB: a process that has already exited.
+        if (defined $own_resident) {
+            $resident += $own_resident;
+            ++$live;
+        } else {
+            $complete = 0;
+        }
         # Read parent usage first. A child reaped between the reads can
         # be absent from this sample, but its CPU cannot be counted twice.
-        push @pending, map { [$_, $pid] } command_cpu_children($pid);
+        my $children = command_process_children($pid);
+        if (defined $children) {
+            push @pending, map { [$_, $pid] } @$children;
+        } else {
+            $complete = 0;
+        }
     }
-    write_command_cpu($cpu, $user, $system);
+    write_command_cpu($cpu, $user, $system, $complete && $live ? $resident : undef);
 }
 
 sub shared_group_is_live {

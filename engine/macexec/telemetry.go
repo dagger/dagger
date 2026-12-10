@@ -177,9 +177,10 @@ func recordResources(ctx context.Context, span trace.Span, usage processUsage, a
 	ctx = enginetel.WithWorkloadReadingTime(ctx, at)
 	ctx = enginetel.WithSamplePhase(ctx, phase)
 	export := enginetel.TimedMetricExporter(ctx)
-	var meter metric.Meter
+	var ordinary, meter metric.Meter
 	if export == nil {
-		meter = telemetry.Meter(ctx, instrumentation)
+		ordinary = telemetry.Meter(ctx, instrumentation)
+		meter = ordinary
 	} else if enginetel.HasWorkloadReadings(ctx) {
 		meter = noop.NewMeterProvider().Meter(instrumentation)
 	}
@@ -188,8 +189,14 @@ func recordResources(ctx context.Context, span trace.Span, usage processUsage, a
 	}
 	var metrics []metricdata.Metrics
 	record := func(name, unit, desc string, value int64) {
-		if meter != nil {
-			gauge, err := meter.Int64Gauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
+		recordMeter := meter
+		if name == telemetry.MemoryCurrentBytes {
+			// Process RSS has different semantics from cgroup memory.current
+			// in the workload export.
+			recordMeter = ordinary
+		}
+		if recordMeter != nil {
+			gauge, err := recordMeter.Int64Gauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
 			if err == nil {
 				gauge.Record(ctx, value, metric.WithAttributeSet(set))
 			}
@@ -224,6 +231,9 @@ func recordResources(ctx context.Context, span trace.Span, usage processUsage, a
 	if usage.hasUser && usage.hasSystem {
 		record(telemetry.CPUStatUsage, telemetry.MicrosecondUnitName, "Mac command total CPU time", usage.userUS+usage.systemUS)
 	}
+	if usage.rssBytes != nil {
+		record(telemetry.MemoryCurrentBytes, "bytes", "Mac command process tree sum of resident set sizes", *usage.rssBytes)
+	}
 	if usage.maxRSS > 0 {
 		record(telemetry.MemoryPeakBytes, "bytes", "Mac command maximum resident set size", usage.maxRSS)
 		span.SetAttributes(attribute.Int64(usagePrefix+"mem_peak_bytes", usage.maxRSS))
@@ -244,6 +254,7 @@ func recordResources(ctx context.Context, span trace.Span, usage processUsage, a
 
 type processUsage struct {
 	userUS, systemUS, maxRSS int64
+	rssBytes                 *int64
 	hasUser, hasSystem       bool
 }
 
