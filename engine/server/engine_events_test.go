@@ -287,7 +287,12 @@ func TestPruneEventsFromGC(t *testing.T) {
 
 	addCold("automaticMetadata")
 	srv.localCacheGCEnabled = true
-	srv.dagqlCacheMaxEstimatedBytes = cache.MetadataEstimate().EstimatedBytes - 1
+	// The automatic pass removes only what no session holds, and counts the
+	// removable bytes against the maximum. The memo of snapshot chains that the
+	// disk passes above kept is in the estimate and in no result's credit, so the
+	// maximum is under the removable bytes by one.
+	estimate := cache.MetadataEstimate()
+	srv.dagqlCacheMaxEstimatedBytes = estimate.EstimatedBytes - estimate.UsageChainBytes - 1
 	srv.dagqlCacheTargetEstimatedBytes = 1
 	require.NoError(t, srv.gcLocked(ctx, localCacheGCScheduled))
 	require.NoError(t, srv.engineEvents.Close(ctx))

@@ -408,18 +408,35 @@ func TestManualMetadataPruneBelowMaximumIsNoOp(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(ctx, "manual-metadata-below-maximum"))
 
 	before := cache.MetadataEstimate()
-	maximum := before.EstimatedBytes + 1
 	target := int64(1)
 	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
-	set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
-		MaxEstimatedBytes:    &maximum,
-		TargetEstimatedBytes: &target,
-	})
-	require.NoError(t, err)
-	require.Zero(t, set.EntryCount)
-	require.Zero(t, sizeCalls.Load(), "metadata-only pruning must not measure physical disk usage")
-	require.Equal(t, 1, cache.EntryStats().RetainedCalls, "an estimate below the maximum must not be pruned toward the target")
-	require.Equal(t, before, cache.MetadataEstimate())
+	// A maximum that the estimate is under, but within the room that the results'
+	// structures could still fill, makes the pass visit the results to charge
+	// them. It removes nothing, and the estimate stays what it was, as the visit
+	// finds the results have made no structures; the second pass visits, and so
+	// records the time of its visit. The first maximum is far above the estimate:
+	// four kilobytes for each result are several times all that a result could be
+	// charged for its structures and their parts (dagql tests the boundary itself).
+	for _, nearer := range []bool{false, true} {
+		maximum := before.EstimatedBytes + 1
+		if !nearer {
+			maximum += int64(before.ResultCount) * 4096
+		}
+		set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+			MaxEstimatedBytes:    &maximum,
+			TargetEstimatedBytes: &target,
+		})
+		require.NoError(t, err)
+		require.Zero(t, set.EntryCount)
+		require.Zero(t, sizeCalls.Load(), "metadata-only pruning must not measure physical disk usage")
+		require.Equal(t, 1, cache.EntryStats().RetainedCalls, "an estimate below the maximum must not be pruned toward the target")
+		after := cache.MetadataEstimate()
+		if !nearer {
+			require.Equal(t, before, after, "an estimate that no structures could put over the maximum is not visited")
+		}
+		after.StateRefreshedUnixNano = 0
+		require.Equal(t, before, after)
+	}
 }
 
 func TestManualCombinedDiskAndMetadataPrune(t *testing.T) {
