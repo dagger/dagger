@@ -610,7 +610,7 @@ func checkArtifactListFlags(cmd *cobra.Command, changed func(string) bool, value
 			}
 		}
 	}
-	if flag := cmd.Flags().Lookup("format"); flag != nil && (isArtifactCommand(cmd) || cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListCollection] != "") {
+	if flag := cmd.Flags().Lookup("format"); flag != nil && (isArtifactCommand(cmd) || cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListMatrix] != "") {
 		return validateArtifactListFormat(value(flag))
 	}
 	return nil

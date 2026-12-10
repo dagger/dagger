@@ -9,6 +9,8 @@ import (
 	"dagger.io/dagger/core"
 
 	"dagger.io/dagger"
+	"github.com/dagger/dagger/core/artifact"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
@@ -17,11 +19,11 @@ import (
 	"github.com/spf13/pflag"
 )
 
-func artifactTypeCommands(types []string, collectionTypes map[string]bool) map[string]string {
+func artifactTypeCommands(types []string, collectionTypes map[string]*artifact.Dimension) map[string]string {
 	byName := map[string][]string{}
 	for _, typeName := range types {
 		name := cliName(typeName)
-		if !collectionTypes[typeName] {
+		if collectionTypes[typeName] == nil {
 			name = inflection.Plural(name)
 		}
 		byName[name] = append(byName[name], typeName)
@@ -31,7 +33,7 @@ func artifactTypeCommands(types []string, collectionTypes map[string]bool) map[s
 		// A collection owns its declared name, even when an item type has
 		// the same plural: GoModules selects its collection items.
 		for _, typeName := range matches {
-			if collectionTypes[typeName] {
+			if collectionTypes[typeName] != nil {
 				commands[name] = typeName
 				break
 			}
@@ -315,10 +317,10 @@ func loadListCommands(ctx context.Context, ec *client.Client, requested string) 
 	if err != nil {
 		return err
 	}
-	collectionTypes := map[string]bool{}
+	collectionTypes := map[string]*artifact.Dimension{}
 	for _, dimension := range dimensions {
 		if dimension.Kind == "COLLECTION" {
-			collectionTypes[dimension.CollectionType] = true
+			collectionTypes[dimension.CollectionType] = dimension
 		}
 	}
 	if err := registerArtifactFilters(ctx, dag, listCmd, dimensions, dimensions, artifacts); err != nil {
@@ -334,8 +336,9 @@ func loadListCommands(ctx context.Context, ec *client.Client, requested string) 
 			}
 		}
 		var cmd *cobra.Command
-		if collectionTypes[typeName] {
-			cmd = addListCommand(name, "List "+typeName+" items", "collections", artifactListCollection, typeName)
+		if dim := collectionTypes[typeName]; dim != nil {
+			link := (&dagaddress.Address{Matrix: dim.ItemType, Query: []dagaddress.Pair{{Dimension: dim.Name}}}).String()
+			cmd = addListCommand(name, "List "+typeName+" items", "collections", artifactListMatrix, link)
 		} else {
 			cmd = addListCommand(name, short, "types", artifactListType, typeName)
 		}
@@ -344,7 +347,7 @@ func loadListCommands(ctx context.Context, ec *client.Client, requested string) 
 		}
 	}
 	if selectedCommand != nil {
-		selected, err := artifactDimensions(ctx, dag, listArtifactTargets(artifacts, selectedCommand, dimensions))
+		selected, err := artifactDimensions(ctx, dag, listArtifactTargets(artifacts, selectedCommand))
 		if err != nil {
 			return err
 		}

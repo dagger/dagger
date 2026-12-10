@@ -315,6 +315,7 @@ func (capture *artifactPreviewCapture) render(cmd *cobra.Command, diagnostics io
 	return err
 }
 
+const artifactPreviewCollection = "dagger.io/preview-collection"
 const artifactPreviewListCommand = "dagger.io/preview-list-command"
 
 func setArtifactPreviewCoordinates(row *listedArtifact, coordinates []flattening.Coordinate) {
@@ -358,14 +359,14 @@ func artifactPreviewCommand(args []string, definitions artifact.Dimensions, path
 			return nil, "", nil, fmt.Errorf("specify a list type or collection")
 		}
 		var types []string
-		collections := map[string]bool{}
+		collections := map[string]*artifact.Dimension{}
 		for _, d := range definitions {
 			if d.Kind == "TYPE" {
 				types = append(types, d.ItemType)
 			}
 			if d.CollectionType != "" {
 				types = append(types, d.CollectionType)
-				collections[d.CollectionType] = true
+				collections[d.CollectionType] = d
 			}
 		}
 		typ := artifactTypeCommands(types, collections)[remaining[0]]
@@ -373,9 +374,9 @@ func artifactPreviewCommand(args []string, definitions artifact.Dimensions, path
 			return nil, "", nil, fmt.Errorf("unknown captured type or collection %q", remaining[0])
 		}
 		cmd.Annotations = map[string]string{artifactPreviewListCommand: remaining[0]}
-		if collections[typ] {
+		if collections[typ] != nil {
 			collection = typ
-			cmd.Annotations[artifactListCollection] = typ
+			cmd.Annotations[artifactPreviewCollection] = typ
 		} else {
 			cmd.Annotations[artifactListType] = typ
 		}

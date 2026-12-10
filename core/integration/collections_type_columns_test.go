@@ -285,21 +285,21 @@ func (*%s) Get(name string) *dagger.File { panic("file must stay deferred") }
 			require.True(t, found, "filtered coordinates are absent from full selection: %v", item.DimensionKeys)
 		}
 	}
+	out, err = base.With(daggerExec("list", "files", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#File\n", out)
+
 	out, err = base.With(daggerExec("list", "alpha-packages", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	matrix := strings.TrimSpace(out)
-	require.Equal(t, "dag://#File", matrix)
-	out, err = base.With(daggerExec("list", "-a", "-f=link", matrix)).Stdout(ctx)
-	require.NoError(t, err)
-	var allLinks []string
-	for _, item := range all.Items {
-		allLinks = append(allLinks, item.URI)
-	}
-	require.ElementsMatch(t, allLinks, strings.Fields(out))
+	link := strings.TrimSpace(out)
+	require.Equal(t, "dag://#File&alpha-packages", link)
 
-	out, err = base.With(daggerExec("list", "alpha-packages", "-a", "-f=link")).Stdout(ctx)
+	rows, err := base.With(daggerExec("list", "alpha-packages", "-a", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{module.Items[0].URI, module.Items[1].URI}, strings.Fields(out))
+	require.ElementsMatch(t, []string{module.Items[0].URI, module.Items[1].URI}, strings.Fields(rows))
+	out, err = base.With(daggerExec("list", "-a", "-f=link", link)).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, strings.Fields(rows), strings.Fields(out))
 
 	for _, tc := range []struct {
 		args, columns []string

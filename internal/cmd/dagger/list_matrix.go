@@ -77,7 +77,7 @@ func listMatrices(items []listedArtifact, byType bool) []listedMatrix {
 	return groups
 }
 
-func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, byType bool) ([]listedMatrix, error) {
+func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, byType bool, collectionLink string) ([]listedMatrix, error) {
 	id, err := selection.ID(ctx)
 	if err != nil {
 		return nil, err
@@ -117,7 +117,7 @@ func readMatrixSummaries(ctx context.Context, dag *dagger.Client, selection *cor
 		groups = response.Node.Matrices
 	}
 	for i := range groups {
-		groups[i].selection = (&dagaddress.Address{Matrix: groups[i].Name}).String()
+		groups[i].selection = cmp.Or(collectionLink, (&dagaddress.Address{Matrix: groups[i].Name}).String())
 	}
 	failures, err := artifactLoadFailures(ctx, dag, selection)
 	if err != nil {

@@ -22,7 +22,7 @@ const artifactSelectorKeyFlag = "dagger.io/artifact-selector-key"
 const artifactDimensionFlag = "dagger.io/artifact-dimension"
 
 const artifactListType = "dagger.io/list-type"
-const artifactListCollection = "dagger.io/list-collection"
+const artifactListMatrix = "dagger.io/list-matrix"
 
 var listCmd = newListCommand()
 
@@ -62,13 +62,13 @@ func registerArtifactListFlags(cmd *cobra.Command) {
 func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected artifact.Dimensions) {
 	names := artifactDimensionFlagNames(cmd, dimensions)
 	var types []string
-	collections := map[string]bool{}
+	collections := map[string]*artifact.Dimension{}
 	for _, dimension := range dimensions {
 		if dimension.Kind == "TYPE" {
 			types = append(types, dimension.ItemType)
 		} else if dimension.CollectionType != "" {
 			types = append(types, dimension.CollectionType)
-			collections[dimension.CollectionType] = true
+			collections[dimension.CollectionType] = dimension
 		}
 	}
 	slices.Sort(types)
@@ -93,7 +93,7 @@ func registerArtifactDimensionHelp(cmd *cobra.Command, dimensions, selected arti
 			values := "dagger list " + cliName(dimension.CollectionType) + " -a"
 			if dimension.Kind == "TYPE" {
 				values = "dagger list --type=" + dimension.ItemType
-				if !collections[dimension.ItemType] {
+				if collections[dimension.ItemType] == nil {
 					for name, typ := range typeCommands {
 						if typ == dimension.ItemType {
 							values = "dagger list " + name
@@ -334,24 +334,18 @@ func runArtifacts(cmd *cobra.Command, addresses []string) error {
 		if err != nil {
 			return err
 		}
-		selected = listArtifactTargets(selected, cmd, defs)
+		selected = listArtifactTargets(selected, cmd)
 		selected = applyArtifactFilters(cmd, &dagaddress.Address{}, selected)
 		return listArtifactSelection(ctx, ec.Dagger(), selected, cmd)
 	})
 }
 
-func listArtifactTargets(all *core.Artifacts, cmd *cobra.Command, definitions artifact.Dimensions) *core.Artifacts {
+func listArtifactTargets(all *core.Artifacts, cmd *cobra.Command) *core.Artifacts {
 	if typeName := cmd.Annotations[artifactListType]; typeName != "" {
 		return all.FilterTypes([]string{typeName})
 	}
-	if collectionType := cmd.Annotations[artifactListCollection]; collectionType != "" {
-		for _, dimension := range definitions {
-			if dimension.CollectionType == collectionType {
-				itemMatrix := (&dagaddress.Address{Matrix: dimension.ItemType, HasScheme: true}).String()
-				return all.FilterURI(itemMatrix).FilterDimensions([]string{dimension.Identifier})
-			}
-		}
-		return all.FilterTypes([]string{})
+	if matrix := cmd.Annotations[artifactListMatrix]; matrix != "" {
+		return all.FilterURI(matrix)
 	}
 	return all
 }

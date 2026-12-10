@@ -99,7 +99,7 @@ func artifactCLIOutputTypes(cmd *cobra.Command, definitions artifact.Dimensions)
 	if typ := cmd.Annotations[artifactListType]; typ != "" {
 		return []string{typ}
 	}
-	if collection := cmd.Annotations[artifactListCollection]; collection != "" {
+	if collection := cmd.Annotations[artifactPreviewCollection]; collection != "" {
 		var types []string
 		for _, definition := range definitions {
 			if definition.CollectionType == collection && definition.ItemType != "" && !slices.Contains(types, definition.ItemType) {

@@ -22,7 +22,7 @@ func listArtifactSelection(ctx context.Context, dag *dagger.Client, selection *c
 	var groups []listedMatrix
 	if !all && (format == "table" || format == "link") {
 		var err error
-		groups, err = readMatrixSummaries(ctx, dag, selection, format == "table" && artifactTypeHeadings(cmd))
+		groups, err = readMatrixSummaries(ctx, dag, selection, format == "table" && artifactTypeHeadings(cmd), cmd.Annotations[artifactListMatrix])
 		if err != nil {
 			return err
 		}
