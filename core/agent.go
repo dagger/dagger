@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
@@ -1377,6 +1378,10 @@ type AgentRuntime struct {
 	interruptSeq uint64
 	msgSeq       uint64
 
+	// workSeq numbers the pieces of work the loop holds cache results for
+	// until it commits them (see workScope).
+	workSeq atomic.Uint64
+
 	// wake unblocks the loop when it is idle. Stop and enqueue poke it;
 	// the loop re-checks the facts (stop request, mailbox) after every
 	// wake, so spurious pokes are harmless.
@@ -1990,7 +1995,9 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			return err
 		}
 		var next dagql.ObjectResult[*LLM]
-		if err := srv.Select(ctx, inst, &next, selector); err != nil {
+		workCtx, releaseWork := rt.workScope(ctx)
+		if err := srv.Select(workCtx, inst, &next, selector); err != nil {
+			releaseWork()
 			// The message was popped but never joined the turn: resolve
 			// it with the failure rather than leaving awaiters to hang on
 			// a record nothing will ever touch again.
@@ -2009,6 +2016,7 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 				rt.resolveLocked(rec, "", rt.interruptedMessageError())
 			})
 			rt.mu.Unlock()
+			releaseWork()
 			continue
 		}
 		rt.transitionLocked(func() {
@@ -2024,7 +2032,28 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			rt.turnOpen = true
 		})
 		rt.mu.Unlock()
+		// The commit holds the conversation; nothing else the Select
+		// obtained is kept.
+		releaseWork()
 	}
+}
+
+// workScope returns the context for one piece of the loop's work, a step or
+// the recording of a message, and the function that releases what the work
+// held in the cache. The work claims under an owner scope of its own
+// (dagql.WithOwnerScope): what a step obtains, its tool calls' results, the
+// values it passes them, what it reads to answer, is of no use once the step
+// is committed, unless the committed conversation depends on it, and that
+// the session holds (commitLast). The release must follow the commit.
+//
+// Work the step started that outlives it, a service or a call another
+// caller joined, keeps the scope until it is done (dagql.Cache.PinOwnerScope).
+func (rt *AgentRuntime) workScope(ctx context.Context) (context.Context, func()) {
+	if !ScopedResultRelease() {
+		return ctx, func() {}
+	}
+	scope := fmt.Sprintf("agent/%s/%d", rt.key, rt.workSeq.Add(1))
+	return dagql.WithOwnerScope(ctx, scope), func() { releaseOwnerScope(ctx, scope) }
 }
 
 // create initializes an inert entry before registry publication. The canonical
@@ -2089,6 +2118,9 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 		return fmt.Errorf("acquire agent client scope: %w", err)
 	}
 	loopCtx, cancel := context.WithCancelCause(base)
+	// The loop runs on under the owner scope of whatever started it, another
+	// agent's step for one: what it holds there stays while it runs.
+	unpinOwnerScope := pinOwnerScope(ctx)
 	rt.cancel = cancel
 	rt.transitionLocked(func() {
 		rt.started = true
@@ -2096,6 +2128,7 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 	rt.mu.Unlock()
 
 	go func() {
+		defer unpinOwnerScope()
 		defer lease.Release()
 		rt.loop(loopCtx)
 	}()
@@ -2299,7 +2332,10 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 			// Each step gets its own cancellable context so Interrupt can
 			// preempt just the step: the loop context stays alive, which is
 			// exactly what distinguishes an interrupt from a stop below.
-			stepCtx, stepCancel := context.WithCancelCause(ctx)
+			// What it obtains from the cache it holds only until its
+			// conversation is committed (workScope).
+			workCtx, releaseWork := rt.workScope(ctx)
+			stepCtx, stepCancel := context.WithCancelCause(workCtx)
 			rt.transitionLocked(func() {
 				rt.turnOpen = true
 				rt.stepping = true
@@ -2331,6 +2367,7 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 				rt.commitLast(ctx, next)
 			})
 			rt.mu.Unlock()
+			releaseWork()
 			if err != nil {
 				if ctx.Err() != nil {
 					// Loop context canceled (stop --kill or session
@@ -2694,6 +2731,7 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 			return fmt.Errorf("acquire resumed agent client scope: %w", err)
 		}
 		loopCtx, cancel := context.WithCancelCause(base)
+		unpinOwnerScope := pinOwnerScope(ctx)
 		rt.transitionLocked(func() {
 			rt.resetForRelaunchLocked()
 			// A FAILED (or killed) tombstone can hold a suspended turn:
@@ -2712,6 +2750,7 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 		})
 		rt.mu.Unlock()
 		go func() {
+			defer unpinOwnerScope()
 			defer lease.Release()
 			rt.loop(loopCtx)
 		}()

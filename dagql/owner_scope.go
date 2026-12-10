@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/slog"
 )
 
 // An owner scope names who, within a session, holds the results a context
@@ -224,6 +228,88 @@ func (c *Cache) HoldSessionResultID(ctx context.Context, sessionID string, resul
 	return true, nil
 }
 
+// ownerScopePin counts the work running under an owner scope that outlived
+// what started it, and whether a release of the scope waits for that work.
+type ownerScopePin struct {
+	count          int
+	releasePending bool
+}
+
+// PinOwnerScope keeps the owner scope ctx claims under, within the session,
+// from being released while work that outlives its starter runs under it: a
+// shared call's callback that other callers joined, a lazy evaluation, a
+// service. A release asked for meanwhile happens once the last pin is gone,
+// so what the work obtained under the scope is not collected from under it.
+// The returned function unpins, once. The session's own scope is never
+// released before the session, and pinning it does nothing.
+func (c *Cache) PinOwnerScope(ctx context.Context, sessionID string) (unpin func()) {
+	scope := ownerScope(ctx)
+	if c == nil || sessionID == "" || scope == "" {
+		return func() {}
+	}
+	c.sessionMu.Lock()
+	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+		c.sessionMu.Unlock()
+		return func() {}
+	}
+	if c.sessionScopePins == nil {
+		c.sessionScopePins = make(map[string]map[string]*ownerScopePin)
+	}
+	pins := c.sessionScopePins[sessionID]
+	if pins == nil {
+		pins = make(map[string]*ownerScopePin)
+		c.sessionScopePins[sessionID] = pins
+	}
+	pin := pins[scope]
+	if pin == nil {
+		pin = &ownerScopePin{}
+		pins[scope] = pin
+	}
+	pin.count++
+	c.sessionMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.sessionMu.Lock()
+			// The session's release drops its pins: nothing is left to do.
+			if c.sessionScopePins[sessionID][scope] != pin {
+				c.sessionMu.Unlock()
+				return
+			}
+			pin.count--
+			if pin.count > 0 {
+				c.sessionMu.Unlock()
+				return
+			}
+			delete(c.sessionScopePins[sessionID], scope)
+			if len(c.sessionScopePins[sessionID]) == 0 {
+				delete(c.sessionScopePins, sessionID)
+			}
+			release := pin.releasePending
+			c.sessionMu.Unlock()
+			if !release {
+				return
+			}
+			if err := c.ReleaseOwnerScope(context.WithoutCancel(ctx), sessionID, scope); err != nil {
+				slog.Warn("dagql cache owner scope release failed", "sessionID", sessionID, "scope", scope, "err", err)
+			}
+		})
+	}
+}
+
+// pinOwnerScopeOf is PinOwnerScope for the session ctx's client is in.
+func (c *Cache) pinOwnerScopeOf(ctx context.Context) (unpin func()) {
+	if ownerScope(ctx) == "" {
+		return func() {}
+	}
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return func() {}
+	}
+	return c.PinOwnerScope(ctx, clientMetadata.SessionID)
+}
+
 // ReleaseOwnerScope drops every edge the session's owner scope holds, and
 // collects what that leaves unowned, as ReleaseSession does for a whole
 // session: a result another scope of the session, the session itself,
@@ -236,7 +322,9 @@ func (c *Cache) HoldSessionResultID(ctx context.Context, sessionID string, resul
 // released with the session and not here. Releasing a scope of a session
 // that is being released is a no-op: the session's release covers it.
 //
-// Cleanup hooks of the collected results run before it returns.
+// While work that outlived its starter runs under the scope (PinOwnerScope),
+// the release waits: it returns at once and happens when that work is done.
+// Otherwise cleanup hooks of the collected results run before it returns.
 func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) error {
 	if c == nil {
 		return nil
@@ -264,6 +352,14 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 	// exactly once, here or by the session's release.
 	c.sessionMu.Lock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+		c.sessionMu.Unlock()
+		c.unlockGraphAs(step)
+		return nil
+	}
+	if pin := c.sessionScopePins[sessionID][scope]; pin != nil {
+		// Work that outlived its starter still runs under the scope
+		// (PinOwnerScope): the release happens when the last of it is done.
+		pin.releasePending = true
 		c.sessionMu.Unlock()
 		c.unlockGraphAs(step)
 		return nil
