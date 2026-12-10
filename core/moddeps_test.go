@@ -374,6 +374,52 @@ func TestSchemaBuilderMemoWorkspaceModules(t *testing.T) {
 	require.Equal(t, 3, loads, "a nil memo loads every time")
 }
 
+// A memo keeps the modules of the workspaces used most recently. Each load
+// holds its modules under an owner scope of its own, and the memo names the
+// scopes of the loads it no longer keeps, for its caller to release: a
+// workspace it dropped, and a load that lost to another of the same workspace.
+func TestSchemaBuilderMemoDropsWorkspaceScopes(t *testing.T) {
+	memo := NewSchemaBuilderMemo()
+	for i := range maxMemoizedWorkspaces + 2 {
+		_, err := memo.WorkspaceModules(strconv.Itoa(i), func() (*InstalledWorkspaceModules, error) {
+			return &InstalledWorkspaceModules{heldBy: "scope-" + strconv.Itoa(i)}, nil
+		})
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"scope-0", "scope-1"}, memo.takeDroppedWorkspaceScopes())
+	require.Empty(t, memo.takeDroppedWorkspaceScopes(), "each is named once")
+
+	// A workspace in use is not the next to go.
+	_, err := memo.WorkspaceModules("2", func() (*InstalledWorkspaceModules, error) {
+		return nil, errors.New("loaded again")
+	})
+	require.NoError(t, err)
+	first := &InstalledWorkspaceModules{heldBy: "first"}
+	kept, err := memo.WorkspaceModules("raced", func() (*InstalledWorkspaceModules, error) {
+		// Another caller's load of the same workspace finishes first.
+		_, err := memo.WorkspaceModules("raced", func() (*InstalledWorkspaceModules, error) { return first, nil })
+		require.NoError(t, err)
+		return &InstalledWorkspaceModules{heldBy: "second"}, nil
+	})
+	require.NoError(t, err)
+	require.Same(t, first, kept)
+	require.Equal(t, []string{"scope-3", "second"}, memo.takeDroppedWorkspaceScopes())
+
+	// A load that holds nothing on the memo's account names no scope.
+	for i := range maxMemoizedWorkspaces {
+		_, err := memo.WorkspaceModules("held by the session "+strconv.Itoa(i), func() (*InstalledWorkspaceModules, error) {
+			return &InstalledWorkspaceModules{}, nil
+		})
+		require.NoError(t, err)
+	}
+	require.Len(t, memo.takeDroppedWorkspaceScopes(), maxMemoizedWorkspaces)
+	_, err = memo.WorkspaceModules("one more", func() (*InstalledWorkspaceModules, error) {
+		return &InstalledWorkspaceModules{}, nil
+	})
+	require.NoError(t, err)
+	require.Empty(t, memo.takeDroppedWorkspaceScopes())
+}
+
 // A memo keeps at most maxMemoizedSchemaBuilders builders, evicting the least
 // recently used. A caller holding an evicted builder keeps its server: the
 // memo only stops sharing it, and the next load of that set builds anew.
