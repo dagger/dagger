@@ -108,11 +108,21 @@ var (
 
 	// setBytes is what a snapshot's or a lease's set takes in a map of sets
 	// when it is made: the key's entry, the key, the set's map and its first
-	// group.
+	// group. The key of a snapshot's owners' set is the string of the snapshot's
+	// metadata when it has one (ownedID), which the metadata counts too, so that
+	// set is counted 32 bytes over. When the snapshot has none, the first lease
+	// inserts one string as the key and as its member, and the key's 32 bytes
+	// cover it once; the copies that later leases retain of the same ID have no
+	// allowance of their own. These sizes stay as they were until the manager is
+	// fitted again to a profile of this layout.
 	setBytes = mapEntryBytes(stringHeaderBytes, pointerBytes) + snapshotIDBytes + mapHeaderBytes + firstGroupBytes
 
 	// blobMemberBytes and idMemberBytes are what a member of a set takes: a
-	// blob's digest, or an ID whose characters its snapshot holds.
+	// blob's digest, or an ID whose characters are held elsewhere: a snapshot's
+	// by its metadata when it has one (ownedID), a lease's by the key of the set
+	// of what it owns. A snapshot with no metadata when a lease attaches is held
+	// by the strings the attach gave: the key allowance of the owners' set covers
+	// the first, and the copies that later leases retain have no allowance.
 	blobMemberBytes = mapEntryBytes(stringHeaderBytes, 0) + digestBytes
 	idMemberBytes   = mapEntryBytes(stringHeaderBytes, 0)
 
@@ -244,7 +254,11 @@ func (cm *snapshotManager) markContentOwnedLocked(snapshotID string, dgst digest
 	cm.mem.owned.Add(addToSet(cm.snapshotContentOwned, snapshotID, dgst, blobMemberBytes))
 }
 
-// addOwnerLocked records leaseID as an owner of the snapshot.
+// addOwnerLocked records leaseID as an owner of the snapshot. The sets hold the
+// string that the snapshot's metadata holds for its ID (ownedID), and not the one
+// the caller passed: AttachLease walks a chain of parents with a new string for
+// each step, so a set that kept the caller's string would hold a copy of each ID
+// for every lease that owns it.
 func (cm *snapshotManager) addOwnerLocked(snapshotID, leaseID string) {
 	if cm.snapshotOwnerLeases == nil {
 		cm.snapshotOwnerLeases = make(map[string]map[string]struct{})
@@ -252,8 +266,21 @@ func (cm *snapshotManager) addOwnerLocked(snapshotID, leaseID string) {
 	if cm.leaseOwnedSnapshots == nil {
 		cm.leaseOwnedSnapshots = make(map[string]map[string]struct{})
 	}
+	snapshotID = cm.ownedID(snapshotID)
 	cm.mem.leases.Add(addToSet(cm.snapshotOwnerLeases, snapshotID, leaseID, idMemberBytes))
 	cm.mem.leases.Add(addToSet(cm.leaseOwnedSnapshots, leaseID, snapshotID, idMemberBytes))
+}
+
+// ownedID returns the string that the metadata of the snapshot holds for its ID,
+// or id when the snapshot has no metadata, in which case the sets hold id itself.
+func (cm *snapshotManager) ownedID(id string) string {
+	if cm.metadataStore == nil {
+		return id
+	}
+	if md, ok := cm.metadataStore.get(id); ok {
+		return md.id
+	}
+	return id
 }
 
 // removeOwnerLeaseLocked drops the lease from the owners of the snapshots it

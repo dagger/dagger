@@ -1,13 +1,16 @@
 package snapshots
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
+	ctdsnapshots "github.com/containerd/containerd/v2/core/snapshots"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
@@ -484,8 +487,9 @@ func TestMemoryBytesTracksTheHeapOfALoadedManager(t *testing.T) {
 		if i%2 == 0 {
 			cm.markContentOwnedLocked(id, blob)
 		}
-		cm.addOwnerLocked(id, leaseIDs[i%owners])
-		cm.addOwnerLocked(id, leaseIDs[(i+3)%owners])
+		// AttachLease passes a new string for each snapshot of a chain it walks.
+		cm.addOwnerLocked(strings.Clone(id), leaseIDs[i%owners])
+		cm.addOwnerLocked(strings.Clone(id), leaseIDs[(i+3)%owners])
 		cm.mu.Unlock()
 		parent = id
 	}
@@ -496,4 +500,188 @@ func TestMemoryBytesTracksTheHeapOfALoadedManager(t *testing.T) {
 	t.Logf("%d snapshots: counted %d bytes, the heap holds %d, ratio %.2f (%d bytes a snapshot counted, %d held)",
 		snapshots, counted, heap, ratio, counted/snapshots, heap/snapshots)
 	require.InDelta(t, 1.1, ratio, 0.3, "counted bytes against live heap")
+}
+
+// The sets of owners hold the string of the snapshot's metadata for its ID, and
+// not the one a caller passes: AttachLease walks a chain of parents with a new
+// string for each step, so a set that kept it would hold a copy of each ID for every
+// lease that owns the snapshot. Every key of the owners' set and every member of a
+// lease's set share their characters with the metadata's ID, however many leases
+// attach, and the counted bytes are what the sets hold. A snapshot with no
+// metadata is held by the string it is given.
+func TestOwnerSetsHoldTheIDStringOfTheirSnapshotsMetadata(t *testing.T) {
+	t.Parallel()
+
+	cm := &snapshotManager{
+		metadataStore:       newMetadataStore(),
+		records:             map[string]*cacheRecord{},
+		snapshotOwnerLeases: map[string]map[string]struct{}{},
+		leaseOwnedSnapshots: map[string]map[string]struct{}{},
+	}
+	const snapshots, leases = 40, 6
+	ids := make([]string, snapshots)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%025d", i)
+		cm.metadataStore.getOrCreate(ids[i])
+	}
+
+	// Each lease owns a chain of the snapshots below some top, as AttachLease
+	// records it: a new string for each snapshot, and the lease's own string.
+	for l := range leases {
+		leaseID := fmt.Sprintf("lease-%d", l)
+		cm.mu.Lock()
+		for i := range ids[:snapshots-l*5] {
+			fresh := strings.Clone(ids[i])
+			require.False(t, sameStringBytes(fresh, ids[i]), "the string passed is a copy")
+			cm.addOwnerLocked(fresh, leaseID)
+		}
+		cm.mu.Unlock()
+	}
+
+	cm.mu.Lock()
+	require.Len(t, cm.snapshotOwnerLeases, snapshots)
+	require.Len(t, cm.leaseOwnedSnapshots, leases)
+	requireOwnersShareMetadataIDs(t, cm)
+
+	// A snapshot with no metadata is in both sets under the string it is given.
+	loose := strings.Clone("loose-snapshot")
+	cm.addOwnerLocked(loose, "lease-0")
+	require.Contains(t, cm.snapshotOwnerLeases["loose-snapshot"], "lease-0")
+	require.Contains(t, cm.leaseOwnedSnapshots["lease-0"], "loose-snapshot")
+	var heldKey, heldMember bool
+	for key := range cm.snapshotOwnerLeases {
+		if key == "loose-snapshot" {
+			heldKey = sameStringBytes(key, loose)
+		}
+	}
+	for member := range cm.leaseOwnedSnapshots["lease-0"] {
+		if member == "loose-snapshot" {
+			heldMember = sameStringBytes(member, loose)
+		}
+	}
+	require.True(t, heldKey, "the key is the string given")
+	require.True(t, heldMember, "the member is the string given")
+	cm.mu.Unlock()
+	require.Equal(t, recountManagerMaps(cm).leases, cm.mem.leases.Load(), "the counted bytes are what the sets hold")
+
+	// Removing the leases gives back every byte the sets took.
+	cm.mu.Lock()
+	for l := range leases {
+		cm.removeOwnerLeaseLocked(fmt.Sprintf("lease-%d", l))
+	}
+	cm.mu.Unlock()
+	require.Empty(t, cm.snapshotOwnerLeases)
+	require.Empty(t, cm.leaseOwnedSnapshots)
+	require.Equal(t, int64(0), cm.mem.leases.Load())
+}
+
+func sameStringBytes(a, b string) bool { return unsafe.StringData(a) == unsafe.StringData(b) }
+
+// requireOwnersShareMetadataIDs fails unless every key of the owners' sets and every
+// member of a lease's set is the string that the metadata of its snapshot holds.
+// Requires cm.mu.
+func requireOwnersShareMetadataIDs(t *testing.T, cm *snapshotManager) {
+	t.Helper()
+	for key, owners := range cm.snapshotOwnerLeases {
+		md, ok := cm.metadataStore.get(key)
+		require.True(t, ok, "metadata of %s", key)
+		require.True(t, sameStringBytes(key, md.ID()), "the key of the owners of %s", key)
+		require.NotEmpty(t, owners)
+	}
+	for leaseID, owned := range cm.leaseOwnedSnapshots {
+		for member := range owned {
+			md, ok := cm.metadataStore.get(member)
+			require.True(t, ok, "metadata of %s", member)
+			require.True(t, sameStringBytes(member, md.ID()), "the member %s of %s", member, leaseID)
+		}
+	}
+}
+
+// freshStatSnapshotter gives back new strings for the name and the parent of a
+// snapshot each time it is asked, as containerd's snapshotter does when it reads
+// them from its database.
+type freshStatSnapshotter struct{ MergeSnapshotter }
+
+func (sn freshStatSnapshotter) Stat(ctx context.Context, key string) (ctdsnapshots.Info, error) {
+	info, err := sn.MergeSnapshotter.Stat(ctx, key)
+	info.Name = strings.Clone(info.Name)
+	info.Parent = strings.Clone(info.Parent)
+	return info, err
+}
+
+// AttachLease walks the chain of the snapshot it is given, a new string for each
+// step from each Stat, and records the lease as an owner of each snapshot. The
+// owners' sets hold the strings of the snapshots' metadata and not the ones the
+// walk made, however many leases attach to the chain. For a chain whose snapshots
+// have no metadata the sets hold the strings of the walk, and a lease's removal
+// takes it from both.
+func TestAttachLeaseOwnerSetsShareTheMetadataIDsOfTheChain(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	cm := newApplySnapshotDiffTestManager(t)
+	cm.Snapshotter = freshStatSnapshotter{cm.Snapshotter}
+	chain := func(prefix string, depth int, metadata bool) []string {
+		ids := make([]string, depth)
+		parent := ""
+		for i := range ids {
+			ids[i] = fmt.Sprintf("%s%020d", prefix, i)
+			if metadata {
+				cm.metadataStore.getOrCreate(ids[i])
+			}
+			require.NoError(t, cm.Snapshotter.Prepare(ctx, ids[i], parent))
+			parent = ids[i]
+		}
+		return ids
+	}
+	const depth, leases = 12, 4
+	ids := chain("with-metadata-", depth, true)
+	for l := range leases {
+		require.NoError(t, cm.AttachLease(ctx, fmt.Sprintf("lease-%d", l), strings.Clone(ids[depth-1])))
+	}
+
+	cm.mu.Lock()
+	require.Len(t, cm.snapshotOwnerLeases, depth)
+	require.Len(t, cm.leaseOwnedSnapshots, leases)
+	for _, owned := range cm.leaseOwnedSnapshots {
+		require.Len(t, owned, depth)
+	}
+	for _, id := range ids {
+		md, ok := cm.metadataStore.get(id)
+		require.True(t, ok)
+		require.Len(t, cm.snapshotOwnerLeases[md.ID()], leases)
+	}
+	requireOwnersShareMetadataIDs(t, cm)
+	cm.mu.Unlock()
+
+	// A chain with no metadata: both sets list each snapshot and lease, under
+	// the strings the walk gave, and removing the leases takes them out.
+	loose := chain("no-metadata-", 3, false)
+	for l := range 2 {
+		require.NoError(t, cm.AttachLease(ctx, fmt.Sprintf("loose-lease-%d", l), loose[2]))
+	}
+	cm.mu.Lock()
+	for _, id := range loose {
+		require.Len(t, cm.snapshotOwnerLeases[id], 2, "owners of %s", id)
+		for l := range 2 {
+			require.Contains(t, cm.leaseOwnedSnapshots[fmt.Sprintf("loose-lease-%d", l)], id)
+		}
+	}
+	cm.mu.Unlock()
+	for l := range 2 {
+		require.NoError(t, cm.RemoveLease(ctx, fmt.Sprintf("loose-lease-%d", l)))
+	}
+	cm.mu.Lock()
+	for _, id := range loose {
+		require.NotContains(t, cm.snapshotOwnerLeases, id)
+	}
+	require.Len(t, cm.snapshotOwnerLeases, depth)
+	requireOwnersShareMetadataIDs(t, cm)
+	cm.mu.Unlock()
+	for l := range leases {
+		require.NoError(t, cm.RemoveLease(ctx, fmt.Sprintf("lease-%d", l)))
+	}
+	require.Empty(t, cm.snapshotOwnerLeases)
+	require.Empty(t, cm.leaseOwnedSnapshots)
+	require.Equal(t, int64(0), cm.mem.leases.Load())
 }
