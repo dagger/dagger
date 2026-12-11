@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -190,8 +191,8 @@ func (o *execObservation) check(ctx context.Context, record *dagql.ObservedRecor
 			continue
 		}
 		var held digest.Digest
-		err := mnt.onDisk(ctx, func(root string) (err error) {
-			held, err = mnt.digestIn(ctx, root, observer.Paths{Looked: reads.Looked, Listed: reads.Listed, Absent: reads.Absent})
+		err := mnt.onDisk(ctx, func(root, at string) (err error) {
+			held, err = mnt.digestIn(ctx, root, at, observer.Paths{Looked: reads.Looked, Listed: reads.Listed, Absent: reads.Absent})
 			return err
 		})
 		if err != nil || held != reads.Digest {
@@ -248,12 +249,12 @@ func execSucceeded(ctx context.Context, container *Container) (bool, error) {
 
 // fill completes reads with what the run read of the mount.
 func (mnt *observedExecMount) fill(ctx context.Context, reads *dagql.ObservedReads) error {
-	return mnt.onDisk(ctx, func(root string) error {
-		paths, err := observer.Classify(root, mnt.selector, observer.Reads{Looked: mnt.reads.Looked, Listed: mnt.reads.Listed})
+	return mnt.onDisk(ctx, func(root, at string) error {
+		paths, err := observer.Classify(root, at, observer.Reads{Looked: mnt.reads.Looked, Listed: mnt.reads.Listed})
 		if err != nil {
 			return err
 		}
-		held, err := mnt.digestIn(ctx, root, paths)
+		held, err := mnt.digestIn(ctx, root, at, paths)
 		if err != nil {
 			return err
 		}
@@ -263,20 +264,27 @@ func (mnt *observedExecMount) fill(ctx context.Context, reads *dagql.ObservedRea
 	})
 }
 
-// onDisk calls fn with the mounted directory as the run was given it.
-func (mnt *observedExecMount) onDisk(ctx context.Context, fn func(root string) error) error {
+// onDisk calls fn with the mounted directory as the run was given it: on disk
+// at root, which is at the path at in its filesystem. A mount follows the
+// symlinks on the way to the selected directory, and what is read of it is
+// named by where they lead, so at is that and not the selector.
+func (mnt *observedExecMount) onDisk(ctx context.Context, fn func(root, at string) error) error {
 	return MountRef(ctx, mnt.ref, func(dir string, _ *ctrdmount.Mount) error {
 		root, err := containerdfs.RootPath(dir, mnt.selector)
 		if err != nil {
 			return err
 		}
-		return fn(root)
+		at, err := filepath.Rel(dir, root)
+		if err != nil {
+			return err
+		}
+		return fn(root, at)
 	})
 }
 
-// digestIn is what paths hold in the mounted directory, on disk at root.
-func (mnt *observedExecMount) digestIn(ctx context.Context, root string, paths observer.Paths) (digest.Digest, error) {
+// digestIn is what paths hold in the mounted directory (see onDisk).
+func (mnt *observedExecMount) digestIn(ctx context.Context, root, at string, paths observer.Paths) (digest.Digest, error) {
 	return observer.Digest(root, func(p string) (digest.Digest, error) {
-		return contenthash.Checksum(ctx, mnt.ref, path.Join("/", mnt.selector, p), contenthash.ChecksumOpts{})
+		return contenthash.Checksum(ctx, mnt.ref, path.Join("/", at, p), contenthash.ChecksumOpts{})
 	}, paths)
 }
