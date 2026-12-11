@@ -18,6 +18,26 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/util/disk"
 )
 
+// defaultCacheVolumeDirName is the directory of an engine with the remote
+// cache that has none configured: beside the engine's worker state, in its
+// state root.
+const defaultCacheVolumeDirName = "cache-volumes"
+
+// initDefaultCacheVolumeDir makes cache volumes directories in the state root,
+// as an engine with the remote cache keeps them, since the remote cache fills
+// directories. If the directory can't be opened, the engine logs why and
+// keeps cache volumes as snapshots: nothing about it may stop the engine.
+func (srv *Server) initDefaultCacheVolumeDir(cfg config.CacheVolumesConfig) {
+	cfg.Dir = filepath.Join(srv.rootDir, defaultCacheVolumeDirName)
+	if err := srv.initCacheVolumeDir(cfg); err != nil {
+		slog.Warn("cache volumes are snapshots for this run: the cache volume directory could not be opened", "dir", cfg.Dir, "error", err)
+		srv.cacheVolumeDir = nil
+		core.SetCacheVolumeDir(nil)
+		return
+	}
+	srv.cacheVolumeDirInState = srv.cacheVolumeDir != nil
+}
+
 // initCacheVolumeDir opens the cache volume directory when one is configured
 // (cacheVolumes.dir), so that cache volumes are directories there instead of
 // snapshots. If another engine owns the directory, this engine keeps cache
@@ -25,6 +45,7 @@ import (
 func (srv *Server) initCacheVolumeDir(cfg config.CacheVolumesConfig) error {
 	srv.cacheVolumesCfg = cfg
 	srv.cacheVolumeDir = nil
+	srv.cacheVolumeDirInState = false
 	core.SetCacheVolumeDir(nil)
 	if cfg.Dir == "" {
 		return nil
@@ -167,13 +188,21 @@ func (srv *Server) collectCacheVolumeDir(ctx context.Context, all bool) (cachevo
 	return report, nil
 }
 
+// cacheVolumeDirOutlivesEngine reports whether the directory is handed to a
+// later engine: one the engine keeps in its state root goes away with the
+// state when the state is discarded, and collecting it at the stop would
+// measure every volume for nothing.
+func (srv *Server) cacheVolumeDirOutlivesEngine() bool {
+	return srv.cacheVolumeDir != nil && (!srv.stateDiscarded || !srv.cacheVolumeDirInState)
+}
+
 // collectCacheVolumeDirAtShutdown collects the directory within its
 // capacity before the engine gives it up. The volumes it removes move to
 // trash at once, and their deletion runs in the background without the stop
 // waiting for it: what's left when the engine exits, the directory's next
 // owner deletes in the background, counted as space being freed until then.
 func (srv *Server) collectCacheVolumeDirAtShutdown(ctx context.Context) error {
-	if srv.cacheVolumeDir == nil {
+	if !srv.cacheVolumeDirOutlivesEngine() {
 		return nil
 	}
 	_, err := srv.collectCacheVolumeDir(ctx, false)

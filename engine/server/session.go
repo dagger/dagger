@@ -1466,6 +1466,10 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 		errs = errors.Join(errs, fmt.Errorf("wait for client scopes: %w", err))
 	}
 	step.end()
+	// Nothing of the session runs any more, not even a detached executor that
+	// was still unwinding after its queries, so the volumes it mounted are done
+	// with. Their saves are counted before the session ends below.
+	srv.saveSessionVolumes(sess.sessionID, sess.cloudClaimID)
 	sess.schemaBuilderMemo.Store(nil)
 	afterDagqlEntries := srv.engineCache.Size()
 	afterDagqlStats := srv.engineCache.EntryStats()

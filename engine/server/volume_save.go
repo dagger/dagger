@@ -1,0 +1,271 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/engine/cachevolumedir"
+	"github.com/dagger/dagger/engine/remotecache"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/slog"
+	"github.com/dagger/dagger/engine/volumecopy"
+)
+
+// volumeSaver saves the engine's cache volumes to the remote cache service
+// when the sessions that used them end, so that a later run of the same check
+// can start from them. A save never makes a step wait: a volume that a step has
+// mounted for writing is left for the session that ends last, and the saves
+// run in the background, counted with the exports so that the engine does not
+// report itself settled while they do.
+type volumeSaver struct {
+	// ctx outlives each save and ends them all: it is the integration's.
+	ctx      context.Context
+	store    *cachevolumedir.Store
+	platform string
+	adapter  *RemoteCacheAdapter
+
+	mu sync.Mutex
+	// claims counts, for each volume by ID and each claim, the sessions of the
+	// claim that ended after using the volume, until a save that the service
+	// kept has sent them. A session that ends while a save is in progress is not
+	// among those the save sent.
+	claims map[string]map[string]int
+	// turns make the saves of one volume end one after the other, by volume ID:
+	// a save builds on the state the one before it left.
+	turns map[string]chan struct{}
+}
+
+func newVolumeSaver(ctx context.Context, store *cachevolumedir.Store, platform string, adapter *RemoteCacheAdapter) *volumeSaver {
+	return &volumeSaver{
+		ctx:      ctx,
+		store:    store,
+		platform: platform,
+		adapter:  adapter,
+		claims:   map[string]map[string]int{},
+		turns:    map[string]chan struct{}{},
+	}
+}
+
+// volumeName is the name a volume has on every engine of the platform.
+func volumeName(ident cachevolumedir.Identity, platform string) protocol.VolumeName {
+	return protocol.VolumeName{
+		Namespace: ident.Namespace,
+		Key:       ident.Key,
+		Sharing:   ident.Sharing,
+		Owner:     ident.Owner,
+		Source:    ident.Source,
+		Mergeable: ident.Mergeable,
+		Platform:  platform,
+	}
+}
+
+// sessionEnded starts the saves of the volumes the session mounted writable,
+// unless a service mounted them. A session without a claim saves nothing: no
+// later run asks for what it used. It does not wait for the saves, and it
+// counts them in the exports before it returns, so a caller that tells the
+// ledger of the session's end afterwards leaves no moment when the engine looks
+// settled with a save still to start.
+func (v *volumeSaver) sessionEnded(sessionID, claim string) {
+	used := v.store.TakeUsed(sessionID)
+	if claim == "" || len(used) == 0 {
+		return
+	}
+	// The volumes' scans share the engine's processors.
+	workers := max(2, runtime.NumCPU()/len(used))
+	for _, ident := range used {
+		v.start(ident, claim, workers)
+	}
+}
+
+func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers int) {
+	a := v.adapter
+	if a.stopped.Load() || !a.exports.tryBegin() {
+		return
+	}
+	ctx, release, ok := a.paused.begin(v.ctx)
+	if !ok {
+		a.exports.end()
+		return
+	}
+	v.addClaim(ident.ID(), claim)
+	go func() {
+		defer a.exports.end()
+		defer release()
+		v.save(ctx, ident, workers)
+	}()
+}
+
+// addClaim records that a session of the claim used the volume.
+func (v *volumeSaver) addClaim(id, claim string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.claims[id] == nil {
+		v.claims[id] = map[string]int{}
+	}
+	v.claims[id][claim]++
+}
+
+// pending returns the claims of the sessions that used the volume since a save
+// last sent them, with how many sessions each counts.
+func (v *volumeSaver) pending(id string) map[string]int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return maps.Clone(v.claims[id])
+}
+
+// sent forgets the sessions of the claims a save has sent.
+func (v *volumeSaver) sent(id string, sent map[string]int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.claims[id] == nil {
+		return
+	}
+	for c, n := range sent {
+		if v.claims[id][c] -= n; v.claims[id][c] <= 0 {
+			delete(v.claims[id], c)
+		}
+	}
+	if len(v.claims[id]) == 0 {
+		delete(v.claims, id)
+	}
+}
+
+func (v *volumeSaver) turn(id string) chan struct{} {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.turns[id] == nil {
+		v.turns[id] = make(chan struct{}, 1)
+	}
+	return v.turns[id]
+}
+
+// save makes a copy of the volume, builds it on the volume's last, and hands
+// it to the service's connection. A save that does not end well leaves the
+// volume's state as it was, except one for which the service lacks an object
+// of an earlier copy: the next save is then of the whole volume.
+func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, workers int) {
+	log := slog.With("key", ident.Key, "namespace", ident.Namespace)
+	turn := v.turn(ident.ID())
+	select {
+	case turn <- struct{}{}:
+		defer func() { <-turn }()
+	case <-ctx.Done():
+		log.Info("saving a cache volume to the remote cache was given up before it began", "cause", context.Cause(ctx))
+		return
+	}
+
+	// The claims are taken in its turn: a save that ran before it may have sent
+	// them, and then this one has nothing to send.
+	sending := v.pending(ident.ID())
+	if len(sending) == 0 {
+		log.Debug("an earlier save of the cache volume sent the claims of the sessions that used it")
+		return
+	}
+	claims := slices.Sorted(maps.Keys(sending))
+
+	// Held until the state is written, so that the volume stays what the
+	// state describes.
+	pin, err := v.store.ReadPin(ident)
+	switch {
+	case errors.Is(err, cachevolumedir.ErrBusy):
+		log.Info("a step has the cache volume mounted for writing; the session that ends last saves it")
+		return
+	case errors.Is(err, os.ErrNotExist):
+		log.Debug("the cache volume is gone; nothing to save")
+		return
+	case err != nil:
+		log.Warn("saving a cache volume to the remote cache failed", "error", err)
+		return
+	}
+	defer pin.Release()
+
+	var prev *volumecopy.State
+	if data, err := v.store.ReadState(ident); err == nil {
+		prev, err = volumecopy.ParseState(data)
+		if err != nil {
+			log.Warn("the cache volume's saved state is unreadable; saving the whole volume", "error", err)
+			prev = nil
+		}
+	}
+	scratch, err := v.store.NewScratch()
+	if err != nil {
+		log.Warn("saving a cache volume to the remote cache failed", "error", err)
+		return
+	}
+	defer os.RemoveAll(scratch)
+
+	start := time.Now()
+	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers})
+	if err != nil {
+		log.Warn("making a copy of a cache volume failed", "error", err)
+		return
+	}
+	if err := pin.Check(); err != nil {
+		log.Info("a step mounted the cache volume for writing while it was copied; the session that ends last saves it")
+		return
+	}
+	st := res.Stats
+	log.Info("made a copy of a cache volume for the remote cache",
+		"entries", st.Entries, "files", st.Files, "changed", st.Changed, "unchanged", st.Unchanged,
+		"touched", st.Touched, "deduped", st.Deduped, "unchangedCopy", res.Unchanged,
+		"newObjects", st.NewObjects, "newPacks", st.NewPacks, "droppedObjects", st.Dropped,
+		"hashedBytes", st.HashedBytes, "packedRawBytes", st.PackedRawBytes, "packedBytes", st.PackedBytes,
+		"scanSeconds", st.Scan.Seconds(), "hashSeconds", st.Hash.Seconds(), "packSeconds", st.Pack.Seconds(),
+		"seconds", time.Since(start).Seconds())
+
+	job := &remotecache.VolumeSave{
+		Copy:   protocol.VolumeCopy{Volume: volumeName(ident, v.platform), Objects: make([]protocol.VolumeObject, len(res.Objects))},
+		Claims: claims,
+		Files:  make(map[digest.Digest]string, len(res.New)),
+		Ctx:    ctx,
+	}
+	for i, o := range res.Objects {
+		job.Copy.Objects[i] = protocol.VolumeObject{Digest: o.Digest, Size: o.Size}
+	}
+	for _, o := range res.New {
+		job.Files[o.Digest] = o.Path
+	}
+	done := make(chan error, 1)
+	job.Done = func(err error) { done <- err }
+	if !v.adapter.offerVolumeSave(job) {
+		log.Info("no connection to the remote cache took the cache volume's copy before the engine gave up", "cause", context.Cause(ctx))
+		return
+	}
+	// The connection ends every save it takes.
+	switch err := <-done; {
+	case err == nil:
+		if err := v.store.WriteState(ident, res.State.Marshal()); err != nil {
+			log.Warn("keeping the state of a cache volume's copy failed; the next save is of the whole volume", "error", err)
+			return
+		}
+		v.sent(ident.ID(), sending)
+	case errors.Is(err, remotecache.ErrVolumeObjectGone):
+		// The copy the state describes is not the service's any more, and
+		// every later save would ask for what only that copy has.
+		if err := v.store.WriteState(ident, nil); err != nil {
+			log.Warn("forgetting the state of a cache volume's copy failed", "error", err)
+		}
+	}
+}
+
+// saveSessionVolumes starts the saves of the cache volumes a session mounted,
+// as it ends. Without the remote cache nothing saves them, and the directory
+// forgets them.
+func (srv *Server) saveSessionVolumes(sessionID, claim string) {
+	if srv.cacheVolumeDir == nil {
+		return
+	}
+	if a := srv.remoteCacheAdapter; a != nil && a.saver != nil {
+		a.saver.sessionEnded(sessionID, claim)
+		return
+	}
+	srv.cacheVolumeDir.TakeUsed(sessionID)
+}

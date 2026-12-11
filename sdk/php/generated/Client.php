@@ -174,6 +174,7 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         ?Directory $source = null,
         ?CacheSharingMode $sharing = null,
         ?string $owner = '',
+        ?bool $mergeable = false,
     ): CacheVolume {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('cacheVolume');
         $innerQueryBuilder->setArgument('key', $key);
@@ -185,6 +186,9 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
         }
         if (null !== $owner) {
         $innerQueryBuilder->setArgument('owner', $owner);
+        }
+        if (null !== $mergeable) {
+        $innerQueryBuilder->setArgument('mergeable', $mergeable);
         }
         return new \Dagger\CacheVolume($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }

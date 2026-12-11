@@ -13,9 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/containerd/platforms"
+
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/volumecopy"
 )
 
 // RemoteCacheIntegrationConfig injects an in-process remote cache integration.
@@ -102,6 +105,12 @@ type RemoteCacheAdapter struct {
 	// ledger is the server's, whose settle state the adapter reports to Run;
 	// nil for an adapter of no server.
 	ledger *sessionLedger
+	// fills fills the engine's cache volumes from the service's copies, and
+	// saver saves them when sessions end; nil when they are snapshots.
+	fills *volumeFiller
+	saver *volumeSaver
+	// saves hands the saver's copies to the connection that sends them.
+	saves chan *remotecache.VolumeSave
 	// stopReserve is remoteCacheStopReserve. A test shortens it.
 	stopReserve time.Duration
 }
@@ -113,6 +122,38 @@ func (a *RemoteCacheAdapter) SettleState() (remotecache.SettleState, <-chan stru
 		return remotecache.SettleState{}, nil
 	}
 	return a.ledger.settleState()
+}
+
+// FillVolumes starts filling the engine's cache volumes from the copies the
+// service sent. It does nothing when cache volumes are snapshots.
+func (a *RemoteCacheAdapter) FillVolumes(copies []protocol.VolumeCopy, get remotecache.VolumeGetter) {
+	if a.fills == nil || a.stopped.Load() {
+		return
+	}
+	a.fills.fill(copies, get)
+}
+
+// TakeVolumeSave waits for the next copy of a cache volume that a session's end
+// made, for the connection to send to the service.
+func (a *RemoteCacheAdapter) TakeVolumeSave(ctx context.Context) (*remotecache.VolumeSave, error) {
+	select {
+	case save := <-a.saves:
+		return save, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// offerVolumeSave hands a copy to the connection, once one takes it. It reports
+// false if the save's context ends first: with no connection, the save waits
+// for the engine to give up its remote-cache work.
+func (a *RemoteCacheAdapter) offerVolumeSave(save *remotecache.VolumeSave) bool {
+	select {
+	case a.saves <- save:
+		return true
+	case <-save.Ctx.Done():
+		return false
+	}
 }
 
 // Settled records the service's Settled for a settle of period that listed
@@ -179,6 +220,7 @@ func newRemoteCacheAdapter(cache *dagql.Cache, bridge *dagql.RemoteCacheBridge) 
 		mergeValues:   cache.MergeServiceValues,
 		checkRestore:  cache.CheckRestoreValues,
 		restoreValues: cache.RestoreCheckedValues,
+		saves:         make(chan *remotecache.VolumeSave),
 		stopReserve:   remoteCacheStopReserve,
 	}
 }
@@ -336,6 +378,14 @@ func (a *RemoteCacheAdapter) Stop(ctx context.Context) error {
 		a.exportsCut = !a.drainExports(ctx)
 		logPartPrefetchCounts(a.cache.PartPrefetchCounts())
 		a.close(errServerShuttingDown)
+		// The fills end with the integration's context, which close
+		// cancelled; the cache volume directory can't be given up
+		// before they have.
+		if a.fills != nil {
+			if err := a.fills.stop(ctx); err != nil {
+				a.stopErr = fmt.Errorf("cache volume fills did not stop: %w", err)
+			}
+		}
 		// A Run that has already returned has stopped, whatever ctx says.
 		select {
 		case <-a.runDone:
@@ -345,7 +395,7 @@ func (a *RemoteCacheAdapter) Stop(ctx context.Context) error {
 		select {
 		case <-a.runDone:
 		case <-ctx.Done():
-			a.stopErr = fmt.Errorf("remote cache integration did not stop: %w", context.Cause(ctx))
+			a.stopErr = errors.Join(a.stopErr, fmt.Errorf("remote cache integration did not stop: %w", context.Cause(ctx)))
 		}
 	})
 	return a.stopErr
@@ -411,6 +461,12 @@ func (srv *Server) startRemoteCacheIntegration(cfg *RemoteCacheIntegrationConfig
 	// exports in progress finish.
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(srv.shutdownCtx))
 	adapter.cancel = cancel
+	if srv.cacheVolumeDir != nil {
+		// Volumes are named by the same platform, saved and filled.
+		platform := platforms.Format(srv.defaultPlatform)
+		adapter.fills = newVolumeFiller(ctx, srv.cacheVolumeDir, platform, volumecopy.NewPool(volumecopy.PoolOptions{}))
+		adapter.saver = newVolumeSaver(ctx, srv.cacheVolumeDir, platform, adapter)
+	}
 	srv.remoteCacheAdapter = adapter
 	go func() {
 		defer close(adapter.runDone)

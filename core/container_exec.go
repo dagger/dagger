@@ -731,8 +731,10 @@ type materializedExecPlan struct {
 // and returns its release. When cache volumes are directories, it first pins
 // every mounted volume, creating it if needed, so that it can't be collected
 // from now until release; the mount sites read the pinned paths. Then, for
-// writable LOCKED and PRIVATE mounts, it takes the volumes' locks.
-func lockMountedCaches(ctx context.Context, mounts []ContainerMount) (_ func(), rerr error) {
+// writable LOCKED and PRIVATE mounts, it takes the volumes' locks. It tells the
+// directory which session mounted which volume writable, and whether a service
+// did, for the saving of the session's volumes (cachevolumedir.NoteUse).
+func lockMountedCaches(ctx context.Context, mounts []ContainerMount, byService bool) (_ func(), rerr error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get current query for cache locks: %w", err)
@@ -772,6 +774,9 @@ func lockMountedCaches(ctx context.Context, mounts []ContainerMount) (_ func(), 
 				return nil, fmt.Errorf("acquire cache volume %q for mount %d: %w", cacheSelf.Key, i, err)
 			}
 			pins = append(pins, pin)
+			if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
+				dir.NoteUse(clientMetadata.SessionID, ident, !ctrMount.Readonly, byService)
+			}
 			dirID = ident.ID()
 			reportCacheVolumeDirMount(ctx, cacheSelf, ctrMount.Target, dirID, pin)
 		}
@@ -1507,7 +1512,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return fmt.Errorf("get current client metadata: %w", err)
 		}
-		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts)
+		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts, false)
 		if err != nil {
 			return err
 		}

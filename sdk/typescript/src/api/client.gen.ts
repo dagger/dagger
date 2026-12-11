@@ -3605,6 +3605,19 @@ export type ClientCacheVolumeOpts = {
    * If the group is omitted, it defaults to the same as the user.
    */
   owner?: string
+
+  /**
+   * Whether a file of one copy of this volume may be added to a copy that lacks it.
+   *
+   * When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.
+   *
+   * Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+   *
+   * Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+   *
+   * It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.
+   */
+  mergeable?: boolean
 }
 
 export type ClientContainerOpts = {
@@ -17063,6 +17076,15 @@ export class Client extends BaseClient {
    * The user and group can either be an ID (1000:1000) or a name (foo:bar).
    *
    * If the group is omitted, it defaults to the same as the user.
+   * @param opts.mergeable Whether a file of one copy of this volume may be added to a copy that lacks it.
+   *
+   * When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.
+   *
+   * Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.
+   *
+   * Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.
+   *
+   * It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.
    */
   cacheVolume = (key: string, opts?: ClientCacheVolumeOpts): CacheVolume => {
     const metadata = {
