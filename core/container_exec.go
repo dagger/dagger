@@ -2467,6 +2467,15 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		// non-emulated withExec is captured too. metaSpec.Args is the
 		// fully-resolved command (entrypoint + args).
 		execMD = state.runMetadata(ctx, query, state.ExecMD, container.Config.Env, metaSpec.Args, inputMounts)
+		// What a Dagger client in the exec is handed, the exec was: it may load an
+		// observed directory by its ID and read it. A module runtime's client
+		// collects for its function call instead. It is the run's own, as the rest
+		// of its metadata is.
+		var nested *dagql.ObservedCollector
+		if execMD != nil && opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
+			nested = dagql.NewObservedCollector(ctx)
+			execMD.ObservedCollector = nested
+		}
 		if emu != nil {
 			metaSpec.Args = append([]string{engineutil.DaggerQemuEmulatorMountPoint}, metaSpec.Args...)
 			execMounts = append(execMounts, executor.Mount{
@@ -2609,7 +2618,15 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if applyErr != nil {
 			return applyErr
 		}
-		observed.record(ctx, container)
+		var handed []dagql.ObservedReads
+		if nested != nil {
+			// Carrying on without this could pass a check over what it read.
+			handed, err = dagCache.HandedObservedReads(ctx, nested, nil)
+			if err != nil {
+				return fmt.Errorf("reads of the exec's nested clients: %w", err)
+			}
+		}
+		observed.record(ctx, container, handed)
 		return nil
 	})
 }

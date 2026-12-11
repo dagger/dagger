@@ -196,8 +196,9 @@ const observedTestType = "ObservedTestDirectory"
 // of them, so it keeps that for a caller whose work is handed only it.
 func TestCacheObservedReadsCollected(t *testing.T) {
 	ObservedType(observedTestType)
-	ObservedRun("String", "observedTestExec")
-	ObservedRun("String", "observedTestUnrecorded")
+	ObservedRun("String", "observedTestExec", nil)
+	ObservedRun("String", "observedTestUnrecorded", nil)
+	ObservedRun("String", "observedTestPending", func(AnyResult) bool { return true })
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, c, srv := persistedListTestCache(t, path)
 
@@ -284,6 +285,11 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 		other := frameOn("observedTestUnrecorded", source)
 		other.Args = []*ResultCallArg{{Name: "other", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindBool, BoolValue: true}}}
 		_, err := get(ctx, other, nil)
+		return err
+	}))
+	// A run still to come has read nothing.
+	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function("takes a run still to come", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("observedTestPending", source), nil)
 		return err
 	}))
 	// A function can return a result that depends on no observed directory, such
