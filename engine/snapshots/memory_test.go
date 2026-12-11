@@ -28,9 +28,12 @@ func recountMetadataBytes(t *testing.T, s *metadataStore) int64 {
 	// the heap for them, less the header that the base of its owner counts.
 	total := pointerMapLayout.Bytes(len(s.refs)) - mapHeaderBytes
 	for id, md := range s.refs {
-		own := pointerMapLayout.Bytes(len(md.values)) + stringMapLayout.Bytes(len(md.indexes)) +
-			bytesMapLayout.Bytes(len(md.external)) - 3*mapHeaderBytes
-		require.Equal(t, len(md.values), len(md.indexes), "the values and the indexes of %q hold the same keys", id)
+		// The base of the metadata counts the header of the values map, and the
+		// external map's header is counted when it is made.
+		own := pointerMapLayout.Bytes(len(md.values)) - mapHeaderBytes
+		if md.external != nil {
+			own += bytesMapLayout.Bytes(len(md.external))
+		}
 		for _, v := range md.values {
 			own += valueBytes(v)
 		}

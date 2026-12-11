@@ -66,9 +66,9 @@ const (
 	// stateExtraLinks is the slice of a resultSnapshots's owner links
 	// (ownerLinks): present when it has any.
 	stateExtraLinks stateExtra = iota
-	// stateExtraOwners is the set of lease roles that a resultSnapshots cleans
-	// up (leaseCleanupRoles), with the string that keys the roles: present when
-	// the set was made.
+	// stateExtraOwners is the slice of lease roles that a resultSnapshots cleans
+	// up (leaseCleanupRoles), with the strings of the keys of the roles: present
+	// when the slice was made.
 	stateExtraOwners
 	// stateExtraGroups is the map of a resultLazy's named evaluation groups
 	// (partGroups), with the group states in it: present when the map was made
@@ -100,31 +100,44 @@ const stateBitCount = int(stateStructureCount) + int(stateExtraCount)
 // The weight of an extra is the bytes under its field, over the objects of its
 // type, in the heap-reachability profiles of two engines at rest, taken together:
 // one that had run cli/cli to a prune, and one that had run a second, much larger
-// workload. The weights are 89 bytes for each slice of owner links, 414 for each
-// set of lease roles with the strings of its keys, 383 for each map of evaluation
-// groups with its group states, and 120 for the keys of each complete parts with
-// their strings and capture versions.
+// workload. The weights are 89 bytes for each slice of owner links, 70 for each
+// slice of lease roles with the strings of its keys, 383 for each map of
+// evaluation groups with its group states, and 120 for the keys of each complete
+// parts with their strings and capture versions.
 //
 // The two profiles read the extras differently. 16% of the second engine's
 // snapshot structures hold links, against 66% of cli/cli's, and 19% of its lazy
 // structures hold groups, against 70%. Read apart, the profiles give 95 and 72
-// bytes for a slice of links, 413 and 428 for a set of lease roles, 391 and 360 for
-// a map of groups and 118 and 128 for the keys of the complete parts (cli/cli, then
-// the second workload). The weights charge cli/cli's state term 38.2 MiB, where its
-// profile holds 38.1, and the second engine's 24.2, where it holds 24.0. Weights
-// read from cli/cli alone (92, 216, 199 and 119) charged the second engine 22.7
-// MiB, 1.3 MiB under what it holds. One weight for each whole structure, read from
+// bytes for a slice of links, 391 and 360 for a map of groups and 118 and 128 for
+// the keys of the complete parts (cli/cli, then the second workload). Weights read
+// from cli/cli alone (92, 216, 199 and 119) charged the second engine 22.7 MiB,
+// 1.3 MiB under what it holds. One weight for each whole structure, read from
 // cli/cli (224, 233 and 188 bytes), charged the second engine 50.0 MiB.
+//
+// Those three were read from engines that held the lease roles of a snapshot
+// structure in a map, which takes a 48-byte header and a 352-byte group for its
+// first role (a 40-byte slot, since the empty value pads the 32-byte key), and
+// charged 414 bytes for it. A slice holds that role in 32 bytes, so the weight of
+// the roles was read again from profiles of engines that hold slices: one that had
+// run cli/cli to its first prune that removed results, where 37,597 slices hold
+// 2.48 MiB (69 bytes each), and one that had run the second workload, where 2,132
+// hold 0.17 MiB (84 bytes each). Taken together they give 70. The change from 414
+// lowers the state term by 344 bytes for each slice of roles, so, projected from
+// each engine's state gauge as compiled (80.0 and 25.7 MiB) and the slices of its
+// profile, the weights charge the state term of cli/cli 67.7 MiB, where its profile
+// holds 69.8 (0.97), and the second workload's 25.0, where it holds 24.8 (1.01).
+// They are projections, and not readings of an engine that has the weight.
 const (
 	stateExtraLinksBytes  int64 = 89
-	stateExtraOwnersBytes int64 = 414
+	stateExtraOwnersBytes int64 = 70
 	stateExtraGroupsBytes int64 = 383
 	stateExtraPartsBytes  int64 = 120
 )
 
 // stateStructureBytes is the weight of each structure's own object: the size
-// class that the allocator gives it, which the profiles confirm (48 bytes for a
-// resultSnapshots, 96 for a resultLazy and a rowCompleteParts).
+// class that the allocator gives it, which the profiles confirm (96 bytes for a
+// resultLazy and a rowCompleteParts, and 64 for a resultSnapshots, which was 48
+// while it held its lease roles in a map).
 var stateStructureBytes = [stateStructureCount]int64{
 	stateSnapshots:     heapmodel.AllocBytes(int64(unsafe.Sizeof(resultSnapshots{})), true),
 	stateLazy:          heapmodel.AllocBytes(int64(unsafe.Sizeof(resultLazy{})), true),

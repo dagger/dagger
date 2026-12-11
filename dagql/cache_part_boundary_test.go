@@ -308,7 +308,7 @@ func TestPartDecisionOfferAfterRunning(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, GateExecutionStarted, outcome)
 		original.gate.mu.Lock()
-		phase := original.gate.groups[lazyGroupAddressKey(original.group)].phase
+		phase := original.gate.groups.get(lazyGroupAddressKey(original.group)).phase
 		original.gate.mu.Unlock()
 		require.Equal(t, LazyEvaluationRunning, phase)
 		return nil

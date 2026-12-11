@@ -96,8 +96,8 @@ func (c *Cache) usesPartAcquisition(ctx context.Context, res AnyResult, row *sha
 	if !shell && !equivalent && !row.partDelegationRestored() && !row.hasPartOffersLocked() {
 		return false
 	}
-	for _, group := range gate.groups {
-		if group.phase == LazyEvaluationRunning {
+	for _, entry := range gate.groups {
+		if entry.state.phase == LazyEvaluationRunning {
 			return false
 		}
 	}
@@ -150,8 +150,8 @@ func (c *Cache) partAcquisitionSettledLocked(row *sharedResult) (settled, uses b
 	if noPartState {
 		return true, false
 	}
-	for _, group := range gate.groups {
-		if group.phase == LazyEvaluationRunning {
+	for _, entry := range gate.groups {
+		if entry.state.phase == LazyEvaluationRunning {
 			return true, false
 		}
 	}
@@ -292,7 +292,7 @@ func (c *Cache) demandPart(ctx context.Context, res AnyResult, address Persisted
 				gate := row.partGateCell().loadOrCreate()
 				key, _ := partAddressKey(address)
 				gate.mu.Lock()
-				state := gate.outputs[key]
+				state := gate.outputs.get(key)
 				gate.mu.Unlock()
 				if state.phase == PartOutputInstalled {
 					joinCtx, endJoin := profDemandStep(ctx, "join")
@@ -836,8 +836,8 @@ func (c *Cache) joinLazyEvaluation(ctx context.Context, res AnyResult, address P
 	gate := res.cacheSharedResult().partGateCell().loadOrCreate()
 	gate.mu.Lock()
 	var token *PartTaskToken
-	for _, group := range gate.groups {
-		if group.phase != LazyEvaluationOpen && containsPart(group.writeSet, address) {
+	for _, entry := range gate.groups {
+		if group := entry.state; group.phase != LazyEvaluationOpen && containsPart(group.writeSet, address) {
 			token = group.task
 			break
 		}

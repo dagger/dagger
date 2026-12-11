@@ -135,11 +135,9 @@ func (s *metadataStore) getOrCreate(id string) *cacheMetadata {
 		return md
 	}
 	md := &cacheMetadata{
-		id:       id,
-		store:    s,
-		values:   make(map[string]*Value),
-		indexes:  make(map[string]string),
-		external: make(map[string][]byte),
+		id:     id,
+		store:  s,
+		values: make(map[string]*Value),
 	}
 	if data, ok := s.pendingContentHashes[id]; ok {
 		s.deletePendingLocked(id)
@@ -187,11 +185,11 @@ func (s *metadataStore) forget(id string) {
 	if !ok {
 		return
 	}
-	for _, idx := range md.indexes {
-		if idx == "" {
+	for _, v := range md.values {
+		if v.Index == "" {
 			continue
 		}
-		s.indexRemoveLocked(idx, id)
+		s.indexRemoveLocked(v.Index, id)
 	}
 	s.bytes.Add(-(md.bytes + metadataBaseBytes(id) + pointerMapLayout.Step(len(s.refs))))
 	delete(s.refs, id)
@@ -328,13 +326,16 @@ func (s *metadataStore) close() error {
 }
 
 type cacheMetadata struct {
-	id       string
-	store    *metadataStore
-	values   map[string]*Value
-	indexes  map[string]string // key -> index
+	id    string
+	store *metadataStore
+	// values are the metadata's values by key. A value holds its own index, so
+	// there is no map of the indexes beside it.
+	values map[string]*Value
+	// external is made when the first value is set in it. It stays nil with the
+	// content-hash trees on disk, which is all that sets one.
 	external map[string][]byte
 	queue    []func(*cacheMetadata) error
-	// bytes is the memory values, indexes and external hold, which store.bytes
+	// bytes is the memory values and external hold, which store.bytes
 	// counts with the rest. Guarded by store.mu.
 	bytes int64
 	// contentHashGone is set, under store.hashFiles.mu, once the metadata is
@@ -425,26 +426,23 @@ func (md *cacheMetadata) commitMetadata() error {
 
 // callers must hold metadataStore.mu lock
 func (md *cacheMetadata) setValueLocked(key string, v *Value) {
-	if oldIdx := md.indexes[key]; oldIdx != "" {
-		md.store.indexRemoveLocked(oldIdx, md.id)
-	}
 	old, had := md.values[key]
 	if had {
+		if old.Index != "" {
+			md.store.indexRemoveLocked(old.Index, md.id)
+		}
 		md.addBytesLocked(-valueBytes(old))
 	}
 
 	if v == nil {
 		if had {
-			// values and indexes hold the same keys.
 			md.addBytesLocked(-valueEntryBytes(len(md.values)))
 		}
 		delete(md.values, key)
-		delete(md.indexes, key)
 		return
 	}
 
 	md.values[key] = v
-	md.indexes[key] = v.Index
 	if !had {
 		md.addBytesLocked(valueEntryBytes(len(md.values)))
 	}
@@ -464,6 +462,10 @@ func (md *cacheMetadata) addBytesLocked(n int64) {
 // setExternalLocked sets the metadata's in-memory external value for key to dt,
 // which it keeps, and counts the change. Callers hold store.mu.
 func (md *cacheMetadata) setExternalLocked(key string, dt []byte) {
+	if md.external == nil {
+		md.external = make(map[string][]byte)
+		md.addBytesLocked(mapHeaderBytes)
+	}
 	old, had := md.external[key]
 	if had {
 		md.addBytesLocked(-externalBytes(old))
