@@ -20,6 +20,8 @@ type CacheVolumeID = dagql.ID[*CacheVolume]
 
 type VolumeID = dagql.ID[*Volume]
 
+type ObservedDirectoryID = dagql.ID[*ObservedDirectory]
+
 type DirectoryID = dagql.ID[*Directory]
 
 type FileID = dagql.ID[*File]

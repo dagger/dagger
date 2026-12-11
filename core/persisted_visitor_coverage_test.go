@@ -67,6 +67,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 // coverage test can't fill generically, each with why.
 var persistedVisitorCoverageExempt = map[string]string{
 	"core.CollectionTypeDef": "its whole payload is the one reference, a bare number, which its visitor walks",
+	"core.ObservedDirectory": "its whole payload is the one reference, a bare number, which its visitor walks",
 }
 
 // persistedVisitorDataFields are the uint64 payload fields, as

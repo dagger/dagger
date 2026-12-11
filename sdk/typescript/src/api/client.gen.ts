@@ -813,7 +813,7 @@ export type ContainerDirectoryOpts = {
   expand?: boolean
 
   /**
-   * Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
+   * Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, socket, and observed directory mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
    */
   resolveBrokenSymlinks?: boolean
 }
@@ -1476,6 +1476,22 @@ export type ContainerWithMountedFileOpts = {
 export type ContainerWithMountedFilesOpts = {
   /**
    * Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/lib").
+   */
+  expand?: boolean
+}
+
+export type ContainerWithMountedObservedDirectoryOpts = {
+  /**
+   * A user:group to set for the mounted directory and its contents.
+   *
+   * The user and group can either be an ID (1000:1000) or a name (foo:bar).
+   *
+   * If the group is omitted, it defaults to the same as the user.
+   */
+  owner?: string
+
+  /**
+   * Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
    */
   expand?: boolean
 }
@@ -7412,7 +7428,7 @@ export class Container extends BaseClient {
    * Mounts are included.
    * @param path The path of the directory to retrieve (e.g., "./src").
    * @param opts.expand Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
-   * @param opts.resolveBrokenSymlinks Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
+   * @param opts.resolveBrokenSymlinks Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, socket, and observed directory mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
    */
   directory = (path: string, opts?: ContainerDirectoryOpts): Directory => {
     const ctx = this._ctx.select("directory", { path, ...opts })
@@ -8393,6 +8409,34 @@ export class Container extends BaseClient {
     opts?: ContainerWithMountedFilesOpts,
   ): Container => {
     const ctx = this._ctx.select("withMountedFiles", { path, sources, ...opts })
+    return new Container(ctx)
+  }
+
+  /**
+   * Retrieves this container plus an observed directory mounted at the given path.
+   *
+   * Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.
+   *
+   * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there.
+   * @param path Location of the mounted directory (e.g., "/mnt/directory").
+   * @param source Identifier of the observed directory.
+   * @param opts.owner A user:group to set for the mounted directory and its contents.
+   *
+   * The user and group can either be an ID (1000:1000) or a name (foo:bar).
+   *
+   * If the group is omitted, it defaults to the same as the user.
+   * @param opts.expand Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  withMountedObservedDirectory = (
+    path: string,
+    source: ObservedDirectory,
+    opts?: ContainerWithMountedObservedDirectoryOpts,
+  ): Container => {
+    const ctx = this._ctx.select("withMountedObservedDirectory", {
+      path,
+      source,
+      ...opts,
+    })
     return new Container(ctx)
   }
 
@@ -9475,6 +9519,16 @@ export class Directory extends BaseClient {
     const response: Awaited<string> = await ctx.execute()
 
     return response
+  }
+
+  /**
+   * Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+   *
+   * The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+   */
+  observed = (): ObservedDirectory => {
+    const ctx = this._ctx.select("observed")
+    return new ObservedDirectory(ctx)
   }
 
   /**
@@ -17399,6 +17453,37 @@ export class ObjectTypeDef extends BaseClient {
     const ctx = this._ctx.select("sourceModuleName")
 
     const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * A directory that can only be mounted, so that the engine can record what is read of it.
+ */
+export class ObservedDirectory extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this ObservedDirectory.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
 
     return response
   }

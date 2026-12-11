@@ -408,6 +408,9 @@ type ContainerWithMountedDirectoryLazy struct {
 	Source   dagql.ObjectResult[*Directory]
 	Owner    string
 	Readonly bool
+	// Observed makes the mount an observed one: Source is the directory of
+	// an ObservedDirectory.
+	Observed bool
 }
 
 type ContainerWithMountedFileLazy struct {
@@ -542,6 +545,12 @@ type ContainerMount struct {
 	// sits beside Readonly, in the padding, so it adds no bytes to the mount.
 	filesShared mountedFilesShare
 
+	// Observed marks the directory mount of an ObservedDirectory. Only the
+	// processes of an exec read it, so that what they read can be recorded:
+	// everything else that would read a path in it fails. What they write to it
+	// is discarded.
+	Observed bool
+
 	// The following fields are mutually exclusive, only one of them should be set.
 
 	// The mounted directory.
@@ -632,6 +641,7 @@ type ContainerMounts []ContainerMount
 type persistedContainerMountPayload struct {
 	Target               string `json:"target"`
 	Readonly             bool   `json:"readonly,omitempty"`
+	Observed             bool   `json:"observed,omitempty"`
 	Kind                 string `json:"kind"`
 	CacheSourceResultID  uint64 `json:"cacheSourceResultID,omitempty"`
 	VolumeSourceResultID uint64 `json:"volumeSourceResultID,omitempty"`
@@ -924,6 +934,7 @@ type persistedContainerWithMountedDirectoryLazy struct {
 	SourceResultID uint64 `json:"sourceResultID"`
 	Owner          string `json:"owner,omitempty"`
 	Readonly       bool   `json:"readonly,omitempty"`
+	Observed       bool   `json:"observed,omitempty"`
 }
 
 type persistedContainerWithMountedFileLazy struct {
@@ -1796,6 +1807,7 @@ func (container *Container) encodeContainerMetadata(enc *dagql.PersistEncodeCont
 		encoded := persistedContainerMountPayload{
 			Target:   mnt.Target,
 			Readonly: mnt.Readonly,
+			Observed: mnt.Observed,
 		}
 		switch {
 		case mnt.DirectorySource != nil:
@@ -1872,6 +1884,7 @@ func decodePersistedContainerResources(ctx context.Context, dec *dagql.PersistDe
 		mnt := ContainerMount{
 			Target:   persistedMount.Target,
 			Readonly: persistedMount.Readonly,
+			Observed: persistedMount.Observed,
 		}
 		switch persistedMount.Kind {
 		case persistedContainerMountKindDirectory:
@@ -4229,6 +4242,7 @@ func (lazy *ContainerWithMountedDirectoryLazy) EvaluateContainerGroup(ctx contex
 			container.Mounts = container.Mounts.With(ContainerMount{
 				Target:          target,
 				Readonly:        lazy.Readonly,
+				Observed:        lazy.Observed,
 				DirectorySource: source,
 			})
 			container.ImageRef = ""
@@ -4310,6 +4324,7 @@ func (lazy *ContainerWithMountedDirectoryLazy) EncodePersisted(ctx context.Conte
 		SourceResultID: sourceID,
 		Owner:          lazy.Owner,
 		Readonly:       lazy.Readonly,
+		Observed:       lazy.Observed,
 	})
 }
 
@@ -5595,6 +5610,7 @@ func decodePersistedContainerRecipe(
 			Source:    source,
 			Owner:     persisted.Owner,
 			Readonly:  persisted.Readonly,
+			Observed:  persisted.Observed,
 		}, nil
 	case "withMountedFile":
 		var persisted persistedContainerWithMountedFileLazy
@@ -7139,6 +7155,27 @@ func (container *Container) WithoutSecretVariable(ctx context.Context, name stri
 	return container, nil
 }
 
+// observedMountError refuses a read of containerPath, which is in an observed
+// mount: no record would hold it.
+func observedMountError(containerPath string) error {
+	return fmt.Errorf("%s: cannot retrieve path from an observed directory mount", containerPath)
+}
+
+// unchangedByExec reports whether an exec leaves the mount as it found it.
+func (mnt *ContainerMount) unchangedByExec() bool {
+	return mnt.Readonly || mnt.Observed
+}
+
+// observedMount returns one of the container's observed mounts, if it has any.
+func (container *Container) observedMount() *ContainerMount {
+	for i := range container.Mounts {
+		if container.Mounts[i].Observed {
+			return &container.Mounts[i]
+		}
+	}
+	return nil
+}
+
 // locatePath finds the mount that contains the given container path. It returns
 // the mount and the subpath of containerPath relative to the mountpoint.
 func locatePath(
@@ -7164,6 +7201,10 @@ func locatePath(
 
 			if mnt.FilesSource != nil {
 				return nil, "", fmt.Errorf("%s: cannot retrieve path from a files mount", containerPath)
+			}
+
+			if mnt.Observed {
+				return nil, "", observedMountError(containerPath)
 			}
 
 			relPath, err := filepath.Rel(mnt.Target, containerPath)

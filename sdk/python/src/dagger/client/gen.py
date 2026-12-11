@@ -3822,9 +3822,9 @@ class Container(Type):
             Repair symlinks that directory selection would break. Resolve
             targets across the root filesystem and directory or file mounts.
             Preserve working relative links and links that already have no
-            target. Cache, volume, tmpfs, secret, and socket mounts cause an
-            error if selection, a resolved link, or mount target resolution
-            needs their contents.
+            target. Cache, volume, tmpfs, secret, socket, and observed
+            directory mounts cause an error if selection, a resolved link, or
+            mount target resolution needs their contents.
         """
         _args = [
             Arg("path", path),
@@ -5554,6 +5554,49 @@ class Container(Type):
         _ctx = self._select("withMountedFiles", _args)
         return Container(_ctx)
 
+    def with_mounted_observed_directory(
+        self,
+        path: str,
+        source: "ObservedDirectory",
+        *,
+        owner: str | None = "",
+        expand: bool | None = False,
+    ) -> Self:
+        """Retrieves this container plus an observed directory mounted at the
+        given path.
+
+        Only the processes of an exec can read the mount: reading a path in it
+        through the container is an error, and so is running a service with
+        it. What an exec writes to it is discarded.
+
+        The result of an exec also serves the same exec over another
+        directory, if everything the exec read of this one is the same there.
+
+        Parameters
+        ----------
+        path:
+            Location of the mounted directory (e.g., "/mnt/directory").
+        source:
+            Identifier of the observed directory.
+        owner:
+            A user:group to set for the mounted directory and its contents.
+            The user and group can either be an ID (1000:1000) or a name
+            (foo:bar).
+            If the group is omitted, it defaults to the same as the user.
+        expand:
+            Replace "${VAR}" or "$VAR" in the value of path according to the
+            current environment variables defined in the container (e.g.
+            "/$VAR/foo").
+        """
+        _args = [
+            Arg("path", path),
+            Arg("source", source),
+            Arg("owner", owner, ""),
+            Arg("expand", expand, False),
+        ]
+        _ctx = self._select("withMountedObservedDirectory", _args)
+        return Container(_ctx)
+
     def with_mounted_secret(
         self,
         path: str,
@@ -7219,6 +7262,18 @@ class Directory(Type):
         _args: list[Arg] = []
         _ctx = self._select("name", _args)
         return await _ctx.execute(str)
+
+    def observed(self) -> "ObservedDirectory":
+        """Returns this directory as one that can only be mounted
+        (Container.withMountedObservedDirectory), so that the engine can
+        record what is read of it.
+
+        The result of an exec that mounts it also serves the same exec over
+        another directory, if everything the exec read is the same there.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("observed", _args)
+        return ObservedDirectory(_ctx)
 
     async def search(
         self,
@@ -16897,6 +16952,40 @@ class ObjectTypeDef(Type):
 
 
 @typecheck
+class ObservedDirectory(Type):
+    """A directory that can only be mounted, so that the engine can record
+    what is read of it."""
+
+    async def id(self) -> str:
+        """A unique identifier for this ObservedDirectory.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class Port(Type):
     """A port exposed by a container."""
 
@@ -23018,6 +23107,7 @@ __all__ = [
     "NetworkProtocol",
     "Node",
     "ObjectTypeDef",
+    "ObservedDirectory",
     "PatchConflict",
     "PipelineLabel",
     "Platform",

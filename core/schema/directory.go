@@ -40,10 +40,15 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 	core.FileTypes.Install(srv)
 	core.PatchConflicts.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.Fields[*core.Stat]{}.Install(srv)
+	srv.InstallObject(dagql.NewClass[*core.ObservedDirectory](srv).View(AfterVersion(observedDirectoryVersion)))
 
 	identifyWorkspaceResults(dagql.Fields[*core.Directory]{
 		Syncer[*core.Directory]().
 			Doc(`Force evaluation in the engine.`),
+		dagql.NodeFunc("observed", s.observed).FollowsFromInputs().
+			View(AfterVersion(observedDirectoryVersion)).
+			Doc(`Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.`,
+				`The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.`),
 		dagql.Func("pipeline", s.pipeline).
 			View(BeforeVersion("v0.13.0")).
 			Deprecated("Explicit pipeline creation is now a no-op").
@@ -2328,6 +2333,29 @@ func maintainContentHashing[A any](
 		}
 		return res, nil
 	}
+}
+
+// observedDirectoryVersion is the first version with ObservedDirectory.
+const observedDirectoryVersion = "v1.0.0-beta.34"
+
+func (s *directorySchema) observed(ctx context.Context, parent dagql.ObjectResult[*core.Directory], _ struct{}) (inst dagql.ObjectResult[*core.ObservedDirectory], _ error) {
+	dir, _, err := contentHashed(ctx, parent)
+	if err != nil {
+		return inst, err
+	}
+	dirDigest, err := dir.ContentPreferredDigest(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("observed directory digest: %w", err)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, &core.ObservedDirectory{Directory: dir})
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, hashutil.HashStrings("ObservedDirectory", dirDigest.String()))
 }
 
 // contentHashed identifies a directory by what it holds, evaluating it first.
