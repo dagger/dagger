@@ -94,6 +94,39 @@ func TestMacHostBlobSeed(t *testing.T) {
 	}
 }
 
+func TestSeedWorkspacePayloads(t *testing.T) {
+	dir := t.TempDir()
+	files := make(map[digest.Digest]string)
+	add := func(name string, n int) digest.Digest {
+		data := make([]byte, n)
+		dg := digest.NewFromBlob(data)
+		files[dg] = filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(files[dg], data, 0600))
+		return dg
+	}
+	add("small", 12)
+	warm := add("already-in-worker", 4096)
+	hit := add("on-host", 4097)
+	miss := add("missing", 4098)
+	remote := &hostBlobTestCAS{present: warm}
+	conn := newHostBlobTestConnection(t, remote)
+	cas, err := rc.NewClientFromConnection(t.Context(), "", conn, conn, rc.StartupCapabilities(false), rc.UseBatchOps(false))
+	require.NoError(t, err)
+	var seen []string
+	control := &hostBlobTestClient{lookup: func(hash string) error {
+		seen = append(seen, hash)
+		if hash == hit.Hash {
+			return io.EOF
+		}
+		return status.Error(codes.NotFound, "missing host blob")
+	}}
+	cache := &macHostBlobs{client: control, lease: "test-lease"}
+	params := &repb.RepMaxCdcParams{MinChunkSizeBytes: 4096, HorizonSizeBytes: 8192}
+	retain := cache.seedWorkspacePayloads(t.Context(), cas, files, params)
+	require.ElementsMatch(t, []string{hit.Hash, miss.Hash}, seen)
+	require.Equal(t, []hostBlobChunk{{digest: miss}}, retain)
+}
+
 func TestMacHostBlobChunkParameters(t *testing.T) {
 	blob := digest.NewFromBlob([]byte("fixture"))
 	for _, params := range []*repb.RepMaxCdcParams{
@@ -143,12 +176,19 @@ func (s *hostBlobTestStream) Recv() (*mac.Bytes, error) {
 type hostBlobTestCAS struct {
 	repb.UnimplementedContentAddressableStorageServer
 	bspb.UnimplementedByteStreamServer
+	present digest.Digest
 	splices chan *repb.SpliceBlobRequest
 	uploads chan digest.Digest
 }
 
 func (cas *hostBlobTestCAS) FindMissingBlobs(_ context.Context, in *repb.FindMissingBlobsRequest) (*repb.FindMissingBlobsResponse, error) {
-	return &repb.FindMissingBlobsResponse{MissingBlobDigests: in.GetBlobDigests()}, nil
+	response := &repb.FindMissingBlobsResponse{}
+	for _, dg := range in.GetBlobDigests() {
+		if dg.Hash != cas.present.Hash {
+			response.MissingBlobDigests = append(response.MissingBlobDigests, dg)
+		}
+	}
+	return response, nil
 }
 
 func (cas *hostBlobTestCAS) SpliceBlob(_ context.Context, in *repb.SpliceBlobRequest) (*repb.SpliceBlobResponse, error) {

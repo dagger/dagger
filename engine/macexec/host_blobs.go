@@ -27,7 +27,7 @@ import (
 
 type verifiedHostBlobInputsKey struct{}
 
-// WithVerifiedHostBlobInputs permits host caching of the input archive after
+// WithVerifiedHostBlobInputs permits host caching of workspace inputs after
 // the engine has checked its provenance for persistent reuse.
 func WithVerifiedHostBlobInputs(ctx context.Context) context.Context {
 	return context.WithValue(ctx, verifiedHostBlobInputsKey{}, true)
@@ -68,7 +68,7 @@ func hostBlobChunks(ctx context.Context, file *os.File, blob digest.Digest, para
 		data, err := reader.ReadNextChunk()
 		if errors.Is(err, io.EOF) {
 			if offset != blob.Size {
-				return nil, errors.New("Mac archive size changed while computing its chunks")
+				return nil, errors.New("Mac input size changed while computing its chunks")
 			}
 			return chunks, nil
 		}
@@ -100,14 +100,76 @@ func forEachHostBlobChunk(parent context.Context, chunks []hostBlobChunk, visit 
 	return parent.Err()
 }
 
-// Seed restores standard REAPI chunks and registers the archive digest in the
-// worker CAS. The SDK falls back to sending the complete archive on a cold miss.
+// The host cache uses one RPC per chunk. Leave small files to the worker's
+// batched uploads and only look up large payloads missing from this VM.
+func (cache *macHostBlobs) seedWorkspacePayloads(ctx context.Context, cas *rc.Client, files map[digest.Digest]string, params *repb.RepMaxCdcParams) []hostBlobChunk {
+	var candidates []digest.Digest
+	for dg := range files {
+		if dg.Size >= int64(params.GetMinChunkSizeBytes()) && dg.Size != 0 {
+			candidates = append(candidates, dg)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, hostBlobTimeout)
+	defer cancel()
+	missing, err := cas.MissingBlobs(ctx, candidates)
+	if err != nil || len(missing) == 0 {
+		return nil
+	}
+	var stats hostSeedStats
+	ctx, span := startMacSpan(ctx, "Seed Mac input files")
+	defer func() {
+		span.SetAttributes(stats.attributes()...)
+		endMacSpan(span, &err)
+	}()
+	var retain []hostBlobChunk
+	for _, dg := range missing {
+		name, ok := files[dg]
+		if !ok {
+			continue
+		}
+		var parts []hostBlobChunk
+		parts, err = cache.seedFile(ctx, cas, name, dg, params, &stats)
+		if err != nil {
+			break
+		}
+		retain = append(retain, parts...)
+	}
+	return retain
+}
+
+type hostSeedStats struct {
+	hits, misses                     int
+	hitBytes, logicalBytes, uploaded int64
+}
+
+func (s *hostSeedStats) attributes() []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.Int("dagger.io/mac.host_blob.hits", s.hits),
+		attribute.Int("dagger.io/mac.host_blob.misses", s.misses),
+		attribute.Int64("dagger.io/mac.host_blob.hit_bytes", s.hitBytes),
+		attribute.Int64("dagger.io/mac.host_blob.logical_bytes", s.logicalBytes),
+		attribute.Int64("dagger.io/mac.host_blob.chunk_upload_bytes", s.uploaded),
+	}
+}
+
 func (cache *macHostBlobs) seed(ctx context.Context, cas *rc.Client, archive string, blob digest.Digest, params *repb.RepMaxCdcParams) (missing []hostBlobChunk, rerr error) {
 	ctx, span := startMacSpan(ctx, "Seed Mac input archive")
 	defer endMacSpan(span, &rerr)
 	ctx, cancel := context.WithTimeout(ctx, hostBlobTimeout)
 	defer cancel()
-	file, err := os.Open(archive)
+	var stats hostSeedStats
+	missing, rerr = cache.seedFile(ctx, cas, archive, blob, params, &stats)
+	span.SetAttributes(stats.attributes()...)
+	return missing, rerr
+}
+
+// Restore verified chunks and register the file in the worker CAS. On a
+// cache miss the SDK uploads the file through the normal input path.
+func (cache *macHostBlobs) seedFile(ctx context.Context, cas *rc.Client, name string, blob digest.Digest, params *repb.RepMaxCdcParams, stats *hostSeedStats) (missing []hostBlobChunk, rerr error) {
+	file, err := os.Open(name)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +197,10 @@ func (cache *macHostBlobs) seed(ctx context.Context, cas *rc.Client, archive str
 			return err
 		}
 	})
-	span.SetAttributes(attribute.Int("dagger.io/mac.host_blob.hits", hits), attribute.Int("dagger.io/mac.host_blob.misses", len(missing)), attribute.Int64("dagger.io/mac.host_blob.hit_bytes", bytes), attribute.Int64("dagger.io/mac.host_blob.logical_bytes", blob.Size))
+	stats.hits += hits
+	stats.misses += len(missing)
+	stats.hitBytes += bytes
+	stats.logicalBytes += blob.Size
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +221,7 @@ func (cache *macHostBlobs) seed(ctx context.Context, cas *rc.Client, archive str
 		uploaded.Add(moved)
 		return err
 	})
-	span.SetAttributes(attribute.Int64("dagger.io/mac.host_blob.chunk_upload_bytes", uploaded.Load()))
+	stats.uploaded += uploaded.Load()
 	if err != nil {
 		return missing, err
 	}
