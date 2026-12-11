@@ -105,9 +105,12 @@ type RemoteCacheAdapter struct {
 	// ledger is the server's, whose settle state the adapter reports to Run;
 	// nil for an adapter of no server.
 	ledger *sessionLedger
-	// fills fills the engine's cache volumes from the service's copies; nil
-	// when they are snapshots.
+	// fills fills the engine's cache volumes from the service's copies, and
+	// saver saves them when sessions end; nil when they are snapshots.
 	fills *volumeFiller
+	saver *volumeSaver
+	// saves hands the saver's copies to the connection that sends them.
+	saves chan *remotecache.VolumeSave
 	// stopReserve is remoteCacheStopReserve. A test shortens it.
 	stopReserve time.Duration
 }
@@ -128,6 +131,29 @@ func (a *RemoteCacheAdapter) FillVolumes(copies []protocol.VolumeCopy, get remot
 		return
 	}
 	a.fills.fill(copies, get)
+}
+
+// TakeVolumeSave waits for the next copy of a cache volume that a session's end
+// made, for the connection to send to the service.
+func (a *RemoteCacheAdapter) TakeVolumeSave(ctx context.Context) (*remotecache.VolumeSave, error) {
+	select {
+	case save := <-a.saves:
+		return save, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// offerVolumeSave hands a copy to the connection, once one takes it. It reports
+// false if the save's context ends first: with no connection, the save waits
+// for the engine to give up its remote-cache work.
+func (a *RemoteCacheAdapter) offerVolumeSave(save *remotecache.VolumeSave) bool {
+	select {
+	case a.saves <- save:
+		return true
+	case <-save.Ctx.Done():
+		return false
+	}
 }
 
 // Settled records the service's Settled for a settle of period that listed
@@ -194,6 +220,7 @@ func newRemoteCacheAdapter(cache *dagql.Cache, bridge *dagql.RemoteCacheBridge) 
 		mergeValues:   cache.MergeServiceValues,
 		checkRestore:  cache.CheckRestoreValues,
 		restoreValues: cache.RestoreCheckedValues,
+		saves:         make(chan *remotecache.VolumeSave),
 		stopReserve:   remoteCacheStopReserve,
 	}
 }
@@ -438,6 +465,7 @@ func (srv *Server) startRemoteCacheIntegration(cfg *RemoteCacheIntegrationConfig
 		// Volumes are named by the same platform, saved and filled.
 		platform := platforms.Format(srv.defaultPlatform)
 		adapter.fills = newVolumeFiller(ctx, srv.cacheVolumeDir, platform, volumecopy.NewPool(volumecopy.PoolOptions{}))
+		adapter.saver = newVolumeSaver(ctx, srv.cacheVolumeDir, platform, adapter)
 	}
 	srv.remoteCacheAdapter = adapter
 	go func() {

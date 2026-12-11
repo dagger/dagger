@@ -167,6 +167,10 @@ type Adapter interface {
 	// fills go on in the background, as long as the engine's integration
 	// does. get downloads ranges of the copies' objects.
 	FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter)
+	// TakeVolumeSave waits for the next copy of a cache volume the engine
+	// wants the service to keep. The connection sends it, and ends the save
+	// with its Done.
+	TakeVolumeSave(ctx context.Context) (*VolumeSave, error)
 }
 
 // SettleState is where the engine stands in settling with the service.

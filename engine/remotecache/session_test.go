@@ -176,6 +176,8 @@ type fakeAdapter struct {
 	readyOnce  sync.Once
 	// fillVolumes, if set, is called by FillVolumes.
 	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
+	// volumeSaves are the saves TakeVolumeSave returns, in order.
+	volumeSaves chan *VolumeSave
 }
 
 type settledCall struct {
@@ -192,6 +194,8 @@ func newFakeAdapter() *fakeAdapter {
 		mergeIDs: make(chan uint64, 64),
 		settled:  make(chan settledCall, 8),
 		ready:    make(chan []uint64, 8),
+
+		volumeSaves: make(chan *VolumeSave, 8),
 
 		readyEnded: make(chan struct{}),
 
@@ -294,6 +298,15 @@ func (a *fakeAdapter) Settled(period uint64, sessions []protocol.SettleSession) 
 func (a *fakeAdapter) FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter) {
 	if a.fillVolumes != nil {
 		a.fillVolumes(copies, get)
+	}
+}
+
+func (a *fakeAdapter) TakeVolumeSave(ctx context.Context) (*VolumeSave, error) {
+	select {
+	case save := <-a.volumeSaves:
+		return save, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
 	}
 }
 

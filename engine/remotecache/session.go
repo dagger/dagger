@@ -100,6 +100,7 @@ func (s *session) serve() (bool, error) {
 	s.go_(s.lookups)
 	s.go_(s.settles)
 	s.go_(s.readies)
+	s.go_(s.volumeSaves)
 	s.go_(s.restorer.run)
 	<-s.ctx.Done()
 	return true, context.Cause(s.ctx)
