@@ -803,6 +803,9 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		})
 		req.ImplicitInputs = implicitInputs
 	}
+	// Merged last, so that scoping, which writes what it scopes into the
+	// call, never sees them.
+	maps.Copy(inputArgs, req.ResolverInputs)
 
 	return r, &preselectResult{
 		inputArgs: inputArgs,

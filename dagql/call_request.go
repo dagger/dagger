@@ -58,6 +58,12 @@ type CallRequest struct {
 	// internal CallRequest constructions that never pass through AroundFunc
 	// leave it nil.
 	CacheEvidence *CacheDecision
+
+	// ResolverInputs are inputs that GetDynamicInput passes to the resolver
+	// with the call's args, after scoping. They are not args of the call:
+	// neither its ID nor its digest holds them, so the hook must key the call
+	// on them in some other way, such as an implicit input.
+	ResolverInputs map[string]Input
 }
 
 func (req *CallRequest) Clone() *CallRequest {
