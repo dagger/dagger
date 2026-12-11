@@ -489,28 +489,67 @@ func artifactCollection(ctx context.Context, artifact *Artifact) (dagql.AnyObjec
 	return value, keys, err
 }
 
-// artifactReceivers holds the collection receivers one expansion has already
-// evaluated, so a deeper receiver or item evaluates from its nearest one
-// instead of selecting every ancestor again from the root. One expansion
-// evaluates all its receivers in the same context, and a receiver's value
-// also depends on the workspace and view it evaluates in, so values are kept
-// per node and per those.
+// artifactReceivers holds the collection receivers that one expansion, or one
+// asChecks, has already evaluated, so a deeper receiver or item evaluates from
+// them instead of selecting every ancestor again from the root. All of them
+// evaluate in the same context, and a receiver's value also depends on the
+// workspace and view it evaluates in, so values are kept per receiver and per
+// those. A receiver is known by what selecting it evaluates, not by its node:
+// each artifact has its own copy of its node chain (see Artifact.Clone).
 type artifactReceivers struct {
 	mu     sync.Mutex
+	paths  map[artifactReceiverStep]int
 	values map[artifactReceiverKey]dagql.AnyObjectResult
+	// fills is set when an evaluation first evaluates the collections it
+	// selects through, once for all who share them.
+	fills map[artifactReceiverKey]*artifactReceiverFill
+}
+
+// artifactReceiverFill is the one evaluation of a shared collection.
+type artifactReceiverFill struct {
+	once sync.Once
+	err  error
+}
+
+// artifactReceiverStep is one node on the way to a receiver, below the path
+// numbered parent: what dagqlValue selects the node by.
+type artifactReceiverStep struct {
+	parent int
+	module *Module
+	// root is the result ID of the live value a bound tree is rooted at.
+	root uint64
+	name string
+	item bool
+	key  string
 }
 
 type artifactReceiverKey struct {
-	node             *ModTreeNode
+	path             int
 	workspace        *Workspace
 	contextWorkspace *Workspace
-	view             *ArtifactView
+	view             string
 }
 
 type artifactReceiversKey struct{}
 
+func newArtifactReceivers() *artifactReceivers {
+	return &artifactReceivers{
+		paths:  map[artifactReceiverStep]int{},
+		values: map[artifactReceiverKey]dagql.AnyObjectResult{},
+	}
+}
+
 func withArtifactReceivers(ctx context.Context) context.Context {
-	return context.WithValue(ctx, artifactReceiversKey{}, &artifactReceivers{values: map[artifactReceiverKey]dagql.AnyObjectResult{}})
+	return context.WithValue(ctx, artifactReceiversKey{}, newArtifactReceivers())
+}
+
+// WithSharedArtifactCollections returns ctx under which evaluating artifacts
+// evaluates each collection on their way once, and selects the rest of their
+// paths, and their collection arguments, from it.
+func WithSharedArtifactCollections(ctx context.Context) context.Context {
+	receivers := newArtifactReceivers()
+	receivers.fills = map[artifactReceiverKey]*artifactReceiverFill{}
+	return context.WithValue(ctx, artifactReceiversKey{}, receivers)
 }
 
 func artifactReceiversFrom(ctx context.Context) *artifactReceivers {
@@ -518,8 +557,49 @@ func artifactReceiversFrom(ctx context.Context) *artifactReceivers {
 	return receivers
 }
 
-func (r *artifactReceivers) key(a *Artifact, node *ModTreeNode) artifactReceiverKey {
-	return artifactReceiverKey{node: node, workspace: a.Workspace.Self(), contextWorkspace: a.ContextWorkspace.Self(), view: a.View}
+// withoutArtifactReceivers keeps the calls made under ctx, module code among
+// them, from reading or filling the receivers of the caller's evaluation.
+func withoutArtifactReceivers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, artifactReceiversKey{}, (*artifactReceivers)(nil))
+}
+
+// key identifies node's value in a's workspace and view. It is false for a
+// node that can't be identified, whose value is not kept. r.mu is held.
+func (r *artifactReceivers) key(a *Artifact, node *ModTreeNode) (artifactReceiverKey, bool) {
+	path, ok := r.path(node)
+	key := artifactReceiverKey{path: path, workspace: a.Workspace.Self(), contextWorkspace: a.ContextWorkspace.Self()}
+	if a.View != nil {
+		key.view = a.View.key
+	}
+	return key, ok
+}
+
+// path numbers the way from the root to node. r.mu is held.
+func (r *artifactReceivers) path(node *ModTreeNode) (int, bool) {
+	if node == nil {
+		return 0, true
+	}
+	parent, ok := r.path(node.Parent)
+	if !ok {
+		return 0, false
+	}
+	step := artifactReceiverStep{parent: parent, module: node.Module.Self(), name: node.Name}
+	if node.RootValue != nil {
+		id, err := node.RootValue.ID()
+		if err != nil {
+			return 0, false
+		}
+		step.root = id.EngineResultID()
+	}
+	if node.CollectionKey != nil {
+		step.item, step.key = true, *node.CollectionKey
+	}
+	path, ok := r.paths[step]
+	if !ok {
+		path = len(r.paths) + 1
+		r.paths[step] = path
+	}
+	return path, true
 }
 
 func (r *artifactReceivers) store(a *Artifact, value dagql.AnyObjectResult) {
@@ -528,7 +608,9 @@ func (r *artifactReceivers) store(a *Artifact, value dagql.AnyObjectResult) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.values[r.key(a, a.Node)] = value
+	if key, ok := r.key(a, a.Node); ok {
+		r.values[key] = value
+	}
 }
 
 func (r *artifactReceivers) load(a *Artifact, node *ModTreeNode) (dagql.AnyObjectResult, bool) {
@@ -537,8 +619,51 @@ func (r *artifactReceivers) load(a *Artifact, node *ModTreeNode) (dagql.AnyObjec
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	value, ok := r.values[r.key(a, node)]
+	key, ok := r.key(a, node)
+	if !ok {
+		return nil, false
+	}
+	value, ok := r.values[key]
 	return value, ok
+}
+
+// fill evaluates and keeps the collections that a selects through, outermost
+// first so that each starts from the one above it. A collection that fails to
+// evaluate is not evaluated again: its error is that of everything under it.
+func (r *artifactReceivers) fill(ctx context.Context, a *Artifact) error {
+	if r.fills == nil {
+		return nil
+	}
+	var collections []*ModTreeNode
+	for node := a.Node; node != nil && node.Parent != nil; node = node.Parent {
+		if node.CollectionKey != nil {
+			collections = append(collections, node.Parent)
+		}
+	}
+	for _, node := range slices.Backward(collections) {
+		r.mu.Lock()
+		key, ok := r.key(a, node)
+		fill := r.fills[key]
+		if ok && fill == nil {
+			fill = &artifactReceiverFill{}
+			r.fills[key] = fill
+		}
+		r.mu.Unlock()
+		if !ok {
+			continue
+		}
+		fill.once.Do(func() {
+			receiver := &Artifact{Node: node, Workspace: a.Workspace, ContextWorkspace: a.ContextWorkspace, View: a.View}
+			var value dagql.AnyObjectResult
+			if fill.err = receiver.Evaluate(ctx, &value); fill.err == nil {
+				r.store(receiver, value)
+			}
+		})
+		if fill.err != nil {
+			return fill.err
+		}
+	}
+	return nil
 }
 
 func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectionKeyFunc) (*Artifacts, error) {
