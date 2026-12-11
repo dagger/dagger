@@ -109,6 +109,33 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 		require.Equal(t, []string{"b"}, copied("a"))
 		require.Equal(t, []string{"a"}, copied("b"))
 	})
+
+	// A directory selected from a content-keyed one is keyed without the rules
+	// above it, so a sync never keys another directory as one of those.
+	t.Run("a selection without rules above it", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		exec := func(script string) *sdkcore.Container {
+			return sdkcore.NewQuery(c).Container().From(alpineImage).
+				WithExec([]string{"sh", "-c", "mkdir -p /out/src && echo " + seed + " selected > /out/src/a && echo b > /out/src/b" + script})
+		}
+		copied := func(dir *sdkcore.Directory) []string {
+			entries, err := sdkcore.NewQuery(c).Directory().
+				WithDirectory("/", dir, sdkcore.DirectoryWithDirectoryOpts{Gitignore: true}).
+				Entries(ctx)
+			require.NoError(t, err)
+			return entries
+		}
+		ruled, err := exec(" && echo a > /out/.gitignore").Directory("/out").
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		require.Equal(t, []string{"b"}, copied(ruled.Directory("src")))
+
+		// The same files at the same path, with no rules above them.
+		free, err := exec("").Directory("/out/src").
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, copied(free))
+	})
 }
 
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {

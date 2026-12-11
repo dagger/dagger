@@ -152,17 +152,21 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 	if err != nil {
 		return dir, err
 	}
-	rules, err := gitignoreFilesAbove(ctx, snapshot, dirPath)
-	if err != nil {
-		return dir, err
-	}
-	if len(rules) > 0 {
-		// The key a directory already has leaves out the rules above it, so
-		// adding this one would make one of directories whose rules differ.
+	if path.Join("/", dirPath) != "/" {
+		// A directory selected from a content-keyed one is keyed by where it is
+		// rooted and its files, which leaves out the .gitignore files above it,
+		// and a copy that applies their rules reads them. So below the root this
+		// key is one of its own, with those files, and a directory that has the
+		// other keeps it alone: both keys on one directory would make one of
+		// directories whose rules differ.
 		if frame.ContentDigest() != "" {
 			return dir, nil
 		}
-		dgst = hashutil.HashStrings(append([]string{string(dgst)}, rules...)...)
+		rules, err := gitignoreFilesAbove(ctx, snapshot, dirPath)
+		if err != nil {
+			return dir, err
+		}
+		dgst = hashutil.HashStrings(append([]string{"keyByContent", string(dgst)}, rules...)...)
 	}
 	if frame.ContentDigest() == dgst {
 		return dir, nil
@@ -175,9 +179,6 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 // .gitignore rules reads them as well as those under the directory it copies.
 func gitignoreFilesAbove(ctx context.Context, snapshot bkcache.ImmutableRef, dirPath string) (files []string, _ error) {
 	dir := path.Join("/", dirPath)
-	if dir == "/" {
-		return nil, nil
-	}
 	err := MountRef(ctx, snapshot, func(root string, _ *mount.Mount) error {
 		for dir != "/" {
 			dir = path.Dir(dir)
