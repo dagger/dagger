@@ -275,6 +275,9 @@ func (c *Cache) debugSessionResultsSnapshot() []CacheDebugSessionResults {
 // cheap summary of the tables that grow with a session's work.
 type CacheDebugSessionOwnership struct {
 	SessionID string `json:"session_id"`
+	// StartedAt is when the cache first saw the session: its first
+	// operation on the cache.
+	StartedAt time.Time `json:"started_at"`
 	// Results is how many distinct results the session holds, through its
 	// own scope or any owner scope.
 	Results int `json:"results"`
@@ -297,6 +300,21 @@ type CacheDebugSessionOwnership struct {
 	InlineCallEntries int   `json:"inline_call_entries"`
 	InlineFrames      int   `json:"inline_frames"`
 	InlineFrameBytes  int64 `json:"inline_frame_bytes"`
+	// HeldEstimatedBytes is the cache's estimate of what the Results hold,
+	// in the units of CacheDebugFreedCount (estimate). It counts the
+	// results the session holds itself, not what those depend on.
+	HeldEstimatedBytes int64 `json:"held_estimated_bytes"`
+	// PeakEdges is the most edges (SessionEdges + ScopedEdges) the session
+	// held at once (exact). A result two of its scopes hold is two edges,
+	// so its Results peaked at no more than this.
+	PeakEdges int `json:"peak_edges"`
+	// OwnerScopesReleased is how many of its owner scopes were released
+	// and OwnerScopeEdgesReleased how many edges they dropped (exact);
+	// FreedByScopeRelease is what left the cache for those releases, the
+	// dependencies they left unowned included.
+	OwnerScopesReleased     int                  `json:"owner_scopes_released"`
+	OwnerScopeEdgesReleased int                  `json:"owner_scope_edges_released"`
+	FreedByScopeRelease     CacheDebugFreedCount `json:"freed_by_scope_release"`
 	// OwnerScopeList lists the OwnerScopes holding the most edges, at most
 	// maxListedOwnerScopes of them, and OwnerScopesNotListed counts the
 	// rest.
@@ -313,6 +331,10 @@ type CacheDebugOwnership struct {
 	// their frames name inline, whoever holds the entries.
 	InlineCalls CacheDebugInlineCalls        `json:"inline_calls"`
 	Sessions    []CacheDebugSessionOwnership `json:"sessions"`
+	// Freed is what left the cache since the engine started, by what
+	// removed it. A session that ended is in it, and no longer in
+	// Sessions.
+	Freed CacheDebugFreed `json:"freed"`
 	// ClaimSites is where sessions claimed under their own scope while
 	// counting is on (SetClaimSites), and absent while it is off.
 	ClaimSites *CacheDebugClaimSites `json:"session_claim_sites,omitempty"`
@@ -499,9 +521,15 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 		frame *ResultCall
 	}
 	frames := make([]decodedFrame, 0, total)
+	// payloads holds the entries' payload sizes, for the sessions'
+	// HeldEstimatedBytes: those of the few that have one.
+	payloads := map[sharedResultID]int64{}
 	for id, res := range c.resultsByID {
 		if frame := res.loadResultCall(); frame != nil {
 			frames = append(frames, decodedFrame{id: id, frame: frame})
+		}
+		if payload := res.payloadBytes.Load(); payload != 0 {
+			payloads[id] = payload
 		}
 	}
 	read.Unlock()
@@ -547,6 +575,10 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 	for sessionID, held := range distinct {
 		s := session(sessionID)
 		s.Results = len(held)
+		s.HeldEstimatedBytes = cacheMetadataResultEstimatedBytes * int64(len(held))
+		for resultID := range held {
+			s.HeldEstimatedBytes += payloads[resultID]
+		}
 		if len(inlineByEntry) == 0 {
 			continue
 		}
@@ -577,11 +609,20 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 	}
 	for sessionID, s := range bySession {
 		s.OwnerScopeList, s.OwnerScopesNotListed = c.debugOwnerScopesLocked(sessionID)
+		if state, ok := c.sessionLifecycles.Load(sessionID); ok {
+			stats := &state.(*cacheSessionLifecycle).stats
+			s.StartedAt = stats.startedAt
+			s.PeakEdges = stats.peakEdges
+			s.OwnerScopesReleased = stats.scopesReleased
+			s.OwnerScopeEdgesReleased = stats.scopeEdgesReleased
+			s.FreedByScopeRelease = stats.freedByScopeRelease.load()
+		}
 	}
 	out := CacheDebugOwnership{
 		Results:     total,
 		InlineCalls: walk.counts,
 		Sessions:    make([]CacheDebugSessionOwnership, 0, len(bySession)),
+		Freed:       c.debugFreed(),
 		ClaimSites:  c.debugClaimSites(),
 	}
 	for _, sessionID := range slices.Sorted(maps.Keys(bySession)) {

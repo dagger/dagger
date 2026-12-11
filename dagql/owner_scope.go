@@ -343,7 +343,7 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 		return fmt.Errorf("release owner scope: %w", err)
 	}
 	defer op.finish(false)
-	ctx = context.WithoutCancel(ctx)
+	ctx, freed := withCacheRemoval(context.WithoutCancel(ctx), removalOwnerScopeRelease)
 
 	step := c.lockGraphAs(ctx, "dagql.releaseOwnerScope")
 	// Taking the edges out of the session's records and checking its
@@ -351,7 +351,8 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 	// tombstone before it snapshots those records, so each edge is released
 	// exactly once, here or by the session's release.
 	c.sessionMu.Lock()
-	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+	state := c.sessionLifecycle(sessionID)
+	if state.lifecycle.Load()&cacheSessionReleasedBit != 0 {
 		c.sessionMu.Unlock()
 		c.unlockGraphAs(step)
 		return nil
@@ -370,6 +371,7 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 		delete(c.sessionScopedResultIDs, sessionID)
 	}
 	delete(c.sessionResultInstallSpans[sessionID], scope)
+	c.noteScopeReleasedLocked(&state.stats, len(resultIDs))
 	c.sessionMu.Unlock()
 
 	var (
@@ -411,5 +413,7 @@ func (c *Cache) ReleaseOwnerScope(ctx context.Context, sessionID, scope string) 
 	c.partReads.forgetSessionResults(sessionID, collected)
 	c.unlockGraphAs(step)
 
-	return errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
+	rerr = errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
+	state.stats.freedByScopeRelease.add(freed.results.Load(), freed.bytes.Load())
+	return rerr
 }

@@ -92,7 +92,7 @@ func (c *Cache) DetachReceiver(ctx context.Context, res AnyResult) (bool, error)
 	}
 	detached.knowRecipeDigest(recipe)
 
-	ctx = context.WithoutCancel(ctx)
+	ctx, _ = withCacheRemoval(context.WithoutCancel(ctx), removalReceiverDetach)
 	step := c.lockGraphAs(ctx, "dagql.detachReceiver")
 	receiver := c.resultsByID[receiverID]
 	switch {
