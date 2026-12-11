@@ -1,0 +1,107 @@
+package dagql
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+)
+
+const observedTestKey = digest.Digest("observed-test-key")
+
+func observedTestRecord(read string) *ObservedRecord {
+	return &ObservedRecord{Key: observedTestKey, Reads: []ObservedReads{{
+		Mount: "/src", Source: "source", Replaced: true, Complete: true,
+		Looked: []string{read}, Digest: digest.FromString(read),
+	}}}
+}
+
+// observedTestRun runs the persistable call named field, whose resolver gives
+// its result the record.
+func observedTestRun(t *testing.T, ctx context.Context, c *Cache, srv *Server, session, field string, record *ObservedRecord) AnyResult {
+	t.Helper()
+	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type())}
+	res, err := c.GetOrInitCall(ctx, session, srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+		SetObservedRecord(ctx, record)
+		return NewResultForCall(String(field), frame)
+	})
+	require.NoError(t, err)
+	return res
+}
+
+func observedTestIDs(ctx context.Context, c *Cache) []uint64 {
+	var ids []uint64
+	for _, candidate := range c.ObservedCandidates(ctx, observedTestKey) {
+		ids = append(ids, candidate.ResultID)
+	}
+	return ids
+}
+
+// A record outlives the engine that made it, and goes when its result does.
+func TestCacheObservedRecordSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := persistedListTestCache(t, path)
+	record := observedTestRecord("go.mod")
+
+	s1 := currentEntryTestSession(ctx, c, "session-1")
+	res := observedTestRun(t, s1, c, srv, "session-1", "observed", record)
+	id := res.cacheSharedResult().id
+	require.Equal(t, []uint64{uint64(id)}, observedTestIDs(s1, c))
+	require.NoError(t, c.ReleaseSession(s1, "session-1"))
+	require.NoError(t, c.WaitSessionRelease(s1, "session-1"))
+	require.NoError(t, c.Close(ctx))
+
+	ctx, c, srv = persistedListTestCache(t, path)
+	candidates := c.ObservedCandidates(ctx, observedTestKey)
+	require.Len(t, candidates, 1)
+	require.Equal(t, uint64(id), candidates[0].ResultID)
+	require.Equal(t, record, candidates[0].Record)
+	s2 := currentEntryTestSession(ctx, c, "session-2")
+	loaded, err := c.LoadResultByResultID(s2, "session-2", srv, candidates[0].ResultID)
+	require.NoError(t, err)
+	require.Equal(t, String("observed"), loaded.Unwrap())
+	require.Equal(t, record, c.ObservedRecordOf(s2, loaded))
+	require.NoError(t, c.ReleaseSession(s2, "session-2"))
+	require.NoError(t, c.WaitSessionRelease(s2, "session-2"))
+
+	_, removed, err := c.removePersistedEdge(ctx, id)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.Empty(t, observedTestIDs(ctx, c))
+}
+
+// A lookup finds each distinct record once, in at most maxObservedRecords of
+// them, and the ones least recently used drop out of it. Their results keep
+// them: what their runs read stays true.
+func TestCacheObservedRecordsPerKeyAreBounded(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+	var results []AnyResult
+	var ids []uint64
+	run := func(field, read string) {
+		res := observedTestRun(t, ctx, c, srv, "session", field, observedTestRecord(read))
+		results = append(results, res)
+		ids = append(ids, uint64(res.cacheSharedResult().id))
+	}
+	for i := range maxObservedRecords {
+		run(fmt.Sprintf("run%d", i), fmt.Sprintf("file%d", i))
+	}
+	// The same record again: the lookup finds it once, at its newer result.
+	run("again", "file0")
+	found := observedTestIDs(ctx, c)
+	require.Len(t, found, maxObservedRecords)
+	require.Equal(t, ids[maxObservedRecords], found[0])
+	require.NotContains(t, found, ids[0])
+
+	// file1 was used since file2 was, so one more record takes file2's place.
+	c.UseObserved(ctx, ids[1])
+	run("more", "another")
+	found = observedTestIDs(ctx, c)
+	require.Len(t, found, maxObservedRecords)
+	require.Contains(t, found, ids[1])
+	require.NotContains(t, found, ids[2])
+	require.Equal(t, observedTestRecord("file2"), c.ObservedRecordOf(ctx, results[2]))
+}

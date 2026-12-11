@@ -53,6 +53,7 @@ type persistResultSnapshot struct {
 	row                   persistdb.MirrorResult
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
+	observed              *persistdb.MirrorResultObserved
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
 	write                 persistEntryWrites
@@ -78,6 +79,7 @@ const (
 	persistWriteRecord
 	persistWriteDeps
 	persistWriteClasses
+	persistWriteObserved
 	persistWriteEdge
 )
 

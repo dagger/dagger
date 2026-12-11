@@ -344,6 +344,14 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	next.classes = classesPrint.value(seed)
 	rd.classRows = classes
 
+	var observed *persistdb.MirrorResultObserved
+	var observedPrint rowsPrint
+	if entry := c.observedByResult[id]; entry != nil {
+		observed = &persistdb.MirrorResultObserved{ResultID: int64(id), Record: entry.encoded}
+		observedPrint.add(rowPrint(seed, string(entry.encoded)))
+	}
+	next.observed = observedPrint.value(seed)
+
 	var edge *persistdb.MirrorPersistedEdge
 	var edgePrint rowsPrint
 	if pe, root := c.persistedEdgesByResult[id]; root {
@@ -420,6 +428,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	if !held || next.classes != prev.classes {
 		writes |= persistWriteClasses
 	}
+	if !held || next.observed != prev.observed {
+		writes |= persistWriteObserved
+	}
 	if !held || next.edge != prev.edge {
 		writes |= persistWriteEdge
 	}
@@ -436,6 +447,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		}
 		if writes&persistWriteClasses != 0 {
 			result.outputEqClasses = slices.Clone(classes)
+		}
+		if writes&persistWriteObserved != 0 {
+			result.observed = observed
 		}
 		if writes&persistWriteEdge != 0 {
 			result.edge = edge
@@ -736,7 +750,7 @@ func newPersistPrints() *persistPrints {
 // persistEntryPrint is an entry's fingerprints but its record's, with its
 // results row's taken without its last use.
 type persistEntryPrint struct {
-	Row, RecordInputs, Deps, Classes, Edge uint64
+	Row, RecordInputs, Deps, Classes, Observed, Edge uint64
 }
 
 // noteEntry keeps an entry read's fingerprints without its last use, which a
@@ -749,6 +763,7 @@ func (p *persistPrints) noteEntry(seed maphash.Seed, e *persistEntryRead, row pe
 		RecordInputs: e.next.recordInputs,
 		Deps:         e.next.deps,
 		Classes:      e.next.classes,
+		Observed:     e.next.observed,
 		Edge:         e.next.edge,
 	}
 }
