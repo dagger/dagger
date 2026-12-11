@@ -432,22 +432,33 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 	if err != nil {
 		return nil, false, err
 	}
-	// So may what a call with no record of it took.
+	// So may what a call with no record of it took. A collection has many runs
+	// over the same inputs, so one walk names them all, as observedRun does
+	// each, and one more finds what those with no record took.
+	names := &contentPreferredDigestTraversal{cache: c, noMemos: true}
+	var uncovered []sharedResultID
 	for _, run := range ran {
-		call, took, err := c.observedRun(ctx, run.call)
-		if err != nil {
-			return nil, false, err
-		}
-		if len(took) == 0 || run.record.covers(call) {
-			continue
+		if run.record != nil {
+			name, err := run.call.DigestWithInputs(names.refDigest)
+			if err != nil {
+				return nil, false, fmt.Errorf("name call %s: %w", run.call.Field, err)
+			}
+			if run.record.covers(name) {
+				continue
+			}
 		}
 		// A run still to come has read nothing: its record is found by whatever
 		// is handed what it makes. A run that failed is among failed.
 		if stillToRun(run.call, run.result) {
 			continue
 		}
-		all = append(all, took...)
+		uncovered = append(uncovered, run.call.inputResultIDs()...)
 	}
+	took, err := c.observedDirectories(ctx, uncovered)
+	if err != nil {
+		return nil, false, err
+	}
+	all = append(all, took...)
 	if unknown {
 		all = append(all, sources...)
 	}

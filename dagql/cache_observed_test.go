@@ -317,6 +317,26 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 			return err
 		}))
 	}
+	// In one collection, a run with no record counts only against what it took.
+	otherFrame := frameOn("other source", nil)
+	otherFrame.Type = sourceFrame.Type
+	other, err := get(session, otherFrame, nil)
+	require.NoError(t, err)
+	otherSources, err := c.ObservedInputs(session, frameOn("function", other))
+	require.NoError(t, err)
+	both := NewObservedCollector(session)
+	mixed := WithObservedCollector(session, both)
+	for _, frame := range []*ResultCall{
+		frameOn("observedTestExec", source),
+		frameOn("observedTestUnrecorded", other),
+		frameOn("observedTestPending", other),
+	} {
+		_, err := get(mixed, frame, nil)
+		require.NoError(t, err)
+	}
+	reads, _, err := c.CollectObservedReads(session, both, []digest.Digest{sources[0], otherSources[0]})
+	require.NoError(t, err)
+	require.Equal(t, []ObservedReads{read[0], {Source: otherSources[0]}}, reads)
 	// A run still to come has read nothing.
 	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function("takes a run still to come", func(ctx context.Context) error {
 		_, err := get(ctx, frameOn("observedTestPending", source), nil)
