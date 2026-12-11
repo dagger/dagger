@@ -21,4 +21,13 @@ class Socket extends Client\AbstractObject implements Client\IdAble, Node
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('id');
         return new \Dagger\Id((string)$this->queryLeaf($leafQueryBuilder, 'id'));
     }
+
+    /**
+     * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+     */
+    public function asEndpoint(): ServiceEndpoint
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asEndpoint');
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
 }

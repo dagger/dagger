@@ -56,7 +56,7 @@ defmodule Dagger.Container do
   end
 
   @doc """
-  Turn the container into a stdio server: a socket that starts a new process for each connection.
+  Turn the container into a stdio server: an endpoint that starts a new process for each connection.
 
   The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
 
@@ -71,7 +71,7 @@ defmodule Dagger.Container do
           {:insecure_root_capabilities, boolean() | nil},
           {:expand, boolean() | nil},
           {:no_init, boolean() | nil}
-        ]) :: Dagger.Socket.t()
+        ]) :: Dagger.ServiceEndpoint.t()
   def as_stdio_server(%__MODULE__{} = container, optional_args \\ []) do
     query_builder =
       container.query_builder
@@ -91,7 +91,7 @@ defmodule Dagger.Container do
       |> QB.maybe_put_arg("expand", optional_args[:expand])
       |> QB.maybe_put_arg("noInit", optional_args[:no_init])
 
-    %Dagger.Socket{
+    %Dagger.ServiceEndpoint{
       query_builder: query_builder,
       client: container.client
     }
@@ -1106,6 +1106,24 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+
+  The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+
+  The service is ready only when the socket accepts connections.
+  """
+  @spec with_exposed_unix_socket(t(), String.t()) :: Dagger.Container.t()
+  def with_exposed_unix_socket(%__MODULE__{} = container, path) do
+    query_builder =
+      container.query_builder |> QB.select("withExposedUnixSocket") |> QB.put_arg("path", path)
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Return a container snapshot with a file added
   """
   @spec with_file(t(), String.t(), Dagger.File.t(), [
@@ -1494,6 +1512,33 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+  """
+  @spec with_service_endpoint_variable(t(), String.t(), String.t(), String.t(), [
+          {:scheme, String.t() | nil}
+        ]) :: Dagger.Container.t()
+  def with_service_endpoint_variable(
+        %__MODULE__{} = container,
+        name,
+        alias,
+        endpoint,
+        optional_args \\ []
+      ) do
+    query_builder =
+      container.query_builder
+      |> QB.select("withServiceEndpointVariable")
+      |> QB.put_arg("name", name)
+      |> QB.put_arg("alias", alias)
+      |> QB.put_arg("endpoint", endpoint)
+      |> QB.maybe_put_arg("scheme", optional_args[:scheme])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Set the shell used by terminal() and withRun().
   """
   @spec with_shell(t(), [String.t()], [
@@ -1714,6 +1759,20 @@ defmodule Dagger.Container do
       |> QB.select("withoutExposedPort")
       |> QB.put_arg("port", port)
       |> QB.maybe_put_arg("protocol", optional_args[:protocol])
+
+    %Dagger.Container{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
+  Unexpose a previously exposed unix socket.
+  """
+  @spec without_exposed_unix_socket(t(), String.t()) :: Dagger.Container.t()
+  def without_exposed_unix_socket(%__MODULE__{} = container, path) do
+    query_builder =
+      container.query_builder |> QB.select("withoutExposedUnixSocket") |> QB.put_arg("path", path)
 
     %Dagger.Container{
       query_builder: query_builder,

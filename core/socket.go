@@ -88,6 +88,14 @@ type persistedSocketPayload struct {
 }
 
 func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	payload, err := encodeSocketPayload(enc, socket)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(payload)
+}
+
+func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persistedSocketPayload, error) {
 	payload := persistedSocketPayload{}
 	if socket != nil {
 		payload.Kind = socket.Kind
@@ -99,13 +107,13 @@ func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.Pers
 			var err error
 			payload.ServiceResultID, err = encodePersistedObjectRef(enc, socket.Service, "socket service")
 			if err != nil {
-				return dagql.PersistedObjectEncoding{}, err
+				return persistedSocketPayload{}, err
 			}
 		}
 		payload.Port = socket.Port
 		payload.Path = socket.Path
 	}
-	return encodePersistedObjectPayload(payload)
+	return payload, nil
 }
 
 func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -115,6 +123,10 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 			return nil, fmt.Errorf("decode persisted socket payload: %w", err)
 		}
 	}
+	return decodeSocketPayload(ctx, dec, persisted)
+}
+
+func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, persisted persistedSocketPayload) (*Socket, error) {
 	svc, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.ServiceResultID, "socket service")
 	if err != nil {
 		return nil, err

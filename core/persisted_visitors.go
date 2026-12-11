@@ -337,41 +337,44 @@ var persistedFileLazyVisitors = map[string]persistedLazyVisitor{
 // recipe payload keyed by the recorded call field, mirroring
 // decodePersistedContainerRecipe.
 var persistedContainerRecipeVisitors = map[string]persistedLazyVisitor{
-	"withEntrypoint":            parentOnly(func(p *persistedContainerWithEntrypointLazy) *uint64 { return &p.ParentResultID }),
-	"withoutEntrypoint":         parentOnly(func(p *persistedContainerWithoutEntrypointLazy) *uint64 { return &p.ParentResultID }),
-	"withDefaultArgs":           parentOnly(func(p *persistedContainerWithDefaultArgsLazy) *uint64 { return &p.ParentResultID }),
-	"withoutDefaultArgs":        parentOnly(func(p *persistedContainerWithoutDefaultArgsLazy) *uint64 { return &p.ParentResultID }),
-	"withUser":                  parentOnly(func(p *persistedContainerWithUserLazy) *uint64 { return &p.ParentResultID }),
-	"withoutUser":               parentOnly(func(p *persistedContainerWithoutUserLazy) *uint64 { return &p.ParentResultID }),
-	"withWorkdir":               parentOnly(func(p *persistedContainerWithWorkdirLazy) *uint64 { return &p.ParentResultID }),
-	"withoutWorkdir":            parentOnly(func(p *persistedContainerWithoutWorkdirLazy) *uint64 { return &p.ParentResultID }),
-	"withEnvVariable":           parentOnly(func(p *persistedContainerWithEnvVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withEnvFileVariables":      parentAndSource("sourceResultID", func(p *persistedContainerWithEnvFileVariablesLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithEnvFileVariablesLazy) *uint64 { return &p.SourceResultID }),
-	"__withSystemEnvVariable":   parentOnly(func(p *persistedContainerWithSystemEnvVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withVolatileVariable":      parentOnly(func(p *persistedContainerWithVolatileVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withoutEnvVariable":        parentOnly(func(p *persistedContainerWithoutEnvVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withoutVolatileVariable":   parentOnly(func(p *persistedContainerWithoutVolatileVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withLabel":                 parentOnly(func(p *persistedContainerWithLabelLazy) *uint64 { return &p.ParentResultID }),
-	"withoutLabel":              parentOnly(func(p *persistedContainerWithoutLabelLazy) *uint64 { return &p.ParentResultID }),
-	"__withImageConfigMetadata": parentOnly(func(p *persistedContainerWithImageConfigMetadataLazy) *uint64 { return &p.ParentResultID }),
-	"withDockerHealthcheck":     parentOnly(func(p *persistedContainerWithHealthcheckLazy) *uint64 { return &p.ParentResultID }),
-	"withoutDockerHealthcheck":  parentOnly(func(p *persistedContainerWithoutHealthcheckLazy) *uint64 { return &p.ParentResultID }),
-	"withGPU":                   parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
-	"experimentalWithGPU":       parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
-	"experimentalWithAllGPUs":   parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"withEntrypoint":              parentOnly(func(p *persistedContainerWithEntrypointLazy) *uint64 { return &p.ParentResultID }),
+	"withoutEntrypoint":           parentOnly(func(p *persistedContainerWithoutEntrypointLazy) *uint64 { return &p.ParentResultID }),
+	"withDefaultArgs":             parentOnly(func(p *persistedContainerWithDefaultArgsLazy) *uint64 { return &p.ParentResultID }),
+	"withoutDefaultArgs":          parentOnly(func(p *persistedContainerWithoutDefaultArgsLazy) *uint64 { return &p.ParentResultID }),
+	"withUser":                    parentOnly(func(p *persistedContainerWithUserLazy) *uint64 { return &p.ParentResultID }),
+	"withoutUser":                 parentOnly(func(p *persistedContainerWithoutUserLazy) *uint64 { return &p.ParentResultID }),
+	"withWorkdir":                 parentOnly(func(p *persistedContainerWithWorkdirLazy) *uint64 { return &p.ParentResultID }),
+	"withoutWorkdir":              parentOnly(func(p *persistedContainerWithoutWorkdirLazy) *uint64 { return &p.ParentResultID }),
+	"withEnvVariable":             parentOnly(func(p *persistedContainerWithEnvVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withServiceEndpointVariable": parentOnly(func(p *persistedContainerWithEnvVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withEnvFileVariables":        parentAndSource("sourceResultID", func(p *persistedContainerWithEnvFileVariablesLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithEnvFileVariablesLazy) *uint64 { return &p.SourceResultID }),
+	"__withSystemEnvVariable":     parentOnly(func(p *persistedContainerWithSystemEnvVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withVolatileVariable":        parentOnly(func(p *persistedContainerWithVolatileVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withoutEnvVariable":          parentOnly(func(p *persistedContainerWithoutEnvVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withoutVolatileVariable":     parentOnly(func(p *persistedContainerWithoutVolatileVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withLabel":                   parentOnly(func(p *persistedContainerWithLabelLazy) *uint64 { return &p.ParentResultID }),
+	"withoutLabel":                parentOnly(func(p *persistedContainerWithoutLabelLazy) *uint64 { return &p.ParentResultID }),
+	"__withImageConfigMetadata":   parentOnly(func(p *persistedContainerWithImageConfigMetadataLazy) *uint64 { return &p.ParentResultID }),
+	"withDockerHealthcheck":       parentOnly(func(p *persistedContainerWithHealthcheckLazy) *uint64 { return &p.ParentResultID }),
+	"withoutDockerHealthcheck":    parentOnly(func(p *persistedContainerWithoutHealthcheckLazy) *uint64 { return &p.ParentResultID }),
+	"withGPU":                     parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"experimentalWithGPU":         parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"experimentalWithAllGPUs":     parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
 	// The GPU fields' names from engine.IdentifierCasingVersion on.
-	"withGpu":                 parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
-	"experimentalWithGpu":     parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
-	"experimentalWithAllGpus": parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
-	"withAnnotation":          parentOnly(func(p *persistedContainerWithAnnotationLazy) *uint64 { return &p.ParentResultID }),
-	"withoutAnnotation":       parentOnly(func(p *persistedContainerWithoutAnnotationLazy) *uint64 { return &p.ParentResultID }),
-	"withSecretVariable":      parentAndSource("secretResultID", func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.SecretResultID }),
-	"withoutSecretVariable":   parentOnly(func(p *persistedContainerWithoutSecretVariableLazy) *uint64 { return &p.ParentResultID }),
-	"withServiceBinding":      parentAndSource("serviceResultID", func(p *persistedContainerWithServiceBindingLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithServiceBindingLazy) *uint64 { return &p.ServiceResultID }),
-	"withExposedPort":         parentOnly(func(p *persistedContainerWithExposedPortLazy) *uint64 { return &p.ParentResultID }),
-	"withoutExposedPort":      parentOnly(func(p *persistedContainerWithoutExposedPortLazy) *uint64 { return &p.ParentResultID }),
-	"withDefaultTerminalCmd":  parentOnly(func(p *persistedContainerWithDefaultTerminalCmdLazy) *uint64 { return &p.ParentResultID }),
-	"withShell":               parentOnly(func(p *persistedContainerWithDefaultTerminalCmdLazy) *uint64 { return &p.ParentResultID }),
+	"withGpu":                  parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"experimentalWithGpu":      parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"experimentalWithAllGpus":  parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"withAnnotation":           parentOnly(func(p *persistedContainerWithAnnotationLazy) *uint64 { return &p.ParentResultID }),
+	"withoutAnnotation":        parentOnly(func(p *persistedContainerWithoutAnnotationLazy) *uint64 { return &p.ParentResultID }),
+	"withSecretVariable":       parentAndSource("secretResultID", func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.SecretResultID }),
+	"withoutSecretVariable":    parentOnly(func(p *persistedContainerWithoutSecretVariableLazy) *uint64 { return &p.ParentResultID }),
+	"withServiceBinding":       parentAndSource("serviceResultID", func(p *persistedContainerWithServiceBindingLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithServiceBindingLazy) *uint64 { return &p.ServiceResultID }),
+	"withExposedPort":          parentOnly(func(p *persistedContainerWithExposedPortLazy) *uint64 { return &p.ParentResultID }),
+	"withoutExposedPort":       parentOnly(func(p *persistedContainerWithoutExposedPortLazy) *uint64 { return &p.ParentResultID }),
+	"withExposedUnixSocket":    parentOnly(func(p *persistedContainerWithExposedUnixSocketLazy) *uint64 { return &p.ParentResultID }),
+	"withoutExposedUnixSocket": parentOnly(func(p *persistedContainerWithExposedUnixSocketLazy) *uint64 { return &p.ParentResultID }),
+	"withDefaultTerminalCmd":   parentOnly(func(p *persistedContainerWithDefaultTerminalCmdLazy) *uint64 { return &p.ParentResultID }),
+	"withShell":                parentOnly(func(p *persistedContainerWithDefaultTerminalCmdLazy) *uint64 { return &p.ParentResultID }),
 	"from": persistedLazyStructVisitor(func(p *persistedContainerFromLazy, w *persistedRefWalker) error {
 		if err := w.child("parentResultID", &p.ParentResultID); err != nil {
 			return err
@@ -500,7 +503,24 @@ var persistedServiceVisitor = persistedStructVisitor("", func(p *persistedServic
 	if err := w.child("moduleContextResultID", &p.ModuleContextResultID); err != nil {
 		return err
 	}
+	for i := range p.Endpoints {
+		if err := w.at("endpoints").index(i).at("endpoint").at("socket").child("serviceResultID", &p.Endpoints[i].Endpoint.Socket.ServiceResultID); err != nil {
+			return err
+		}
+	}
 	return w.child("tunnelUpstreamResultID", &p.TunnelUpstreamResultID)
+})
+
+var persistedSocketVisitor = persistedStructVisitor("", func(p *persistedSocketPayload, w *persistedRefWalker) error {
+	return w.child("serviceResultID", &p.ServiceResultID)
+})
+
+var persistedHostTunnelVisitor = persistedStructVisitor("", func(p *persistedHostTunnelPayload, w *persistedRefWalker) error {
+	return w.child("serviceResultID", &p.ServiceResultID)
+})
+
+var persistedServiceEndpointVisitor = persistedStructVisitor("", func(p *persistedServiceEndpointPayload, w *persistedRefWalker) error {
+	return w.at("socket").child("serviceResultID", &p.Socket.ServiceResultID)
 })
 
 var persistedVolumeVisitor = persistedStructVisitor("", func(p *persistedVolumePayload, w *persistedRefWalker) error {

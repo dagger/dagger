@@ -1299,6 +1299,30 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+     *
+     * The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+     *
+     * The service is ready only when the socket accepts connections.
+     */
+    public function withExposedUnixSocket(string $path): Container
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withExposedUnixSocket');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * Unexpose a previously exposed unix socket.
+     */
+    public function withoutExposedUnixSocket(string $path): Container
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withoutExposedUnixSocket');
+        $innerQueryBuilder->setArgument('path', $path);
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Retrieves the list of exposed ports.
      *
      * This includes ports already exposed by the image, even if not explicitly added with dagger.
@@ -1518,7 +1542,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
-     * Turn the container into a stdio server: a socket that starts a new process for each connection.
+     * Turn the container into a stdio server: an endpoint that starts a new process for each connection.
      *
      * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
      *
@@ -1533,7 +1557,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         ?bool $insecureRootCapabilities = false,
         ?bool $expand = false,
         ?bool $noInit = false,
-    ): Socket {
+    ): ServiceEndpoint {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asStdioServer');
         if (null !== $args) {
         $innerQueryBuilder->setArgument('args', $args);
@@ -1559,7 +1583,7 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         if (null !== $noInit) {
         $innerQueryBuilder->setArgument('noInit', $noInit);
         }
-        return new \Dagger\Socket($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+        return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
@@ -1611,5 +1635,24 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
         $leafQueryBuilder->setArgument('noInit', $noInit);
         }
         $this->queryLeaf($leafQueryBuilder, 'up');
+    }
+
+    /**
+     * Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+     */
+    public function withServiceEndpointVariable(
+        string $name,
+        string $alias,
+        string $endpoint,
+        ?string $scheme = '',
+    ): Container {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withServiceEndpointVariable');
+        $innerQueryBuilder->setArgument('name', $name);
+        $innerQueryBuilder->setArgument('alias', $alias);
+        $innerQueryBuilder->setArgument('endpoint', $endpoint);
+        if (null !== $scheme) {
+        $innerQueryBuilder->setArgument('scheme', $scheme);
+        }
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

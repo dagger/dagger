@@ -276,6 +276,13 @@ func ServeModule(ctx context.Context, address string, opts ...core.ServeModuleOp
 	return core.ServeModule(ctx, address, opts...)
 }
 
+// A service with no endpoints. Add endpoints with Service.withEndpoint.
+//
+// Deprecated: use dagger.io/dagger/core.NewService instead.
+func Service() *core.Service {
+	return core.NewService()
+}
+
 // Sets a secret given a user defined name to its plaintext and returns the secret.
 //
 // The plaintext value is limited to a size of 128000 bytes.

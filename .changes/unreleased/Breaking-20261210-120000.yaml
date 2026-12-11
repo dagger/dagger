@@ -1,0 +1,6 @@
+kind: Breaking
+body: 'In the new API version, `Service.endpoint(port, scheme): String!` becomes `endpoint(name): ServiceEndpoint!`, and `Host.tunnel(service, native, ports): Service!` becomes `tunnel(service): HostTunnel!`. Use the alias in the URL, or `withServiceEndpointVariable`. Older clients keep the old form.'
+time: 2026-12-10T12:00:01Z
+custom:
+  Author: shykes
+  PR: "TBD"

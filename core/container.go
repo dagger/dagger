@@ -333,6 +333,15 @@ type ContainerWithoutExposedPortLazy struct {
 	Protocol NetworkProtocol
 }
 
+// ContainerWithExposedUnixSocketLazy serves withExposedUnixSocket, and
+// withoutExposedUnixSocket when Remove is set.
+type ContainerWithExposedUnixSocketLazy struct {
+	LazyState
+	Parent dagql.ObjectResult[*Container]
+	Path   string
+	Remove bool
+}
+
 type ContainerWithDefaultTerminalCmdLazy struct {
 	LazyState
 	Parent dagql.ObjectResult[*Container]
@@ -776,6 +785,12 @@ type persistedContainerWithoutExposedPortLazy struct {
 	ParentResultID uint64          `json:"parentResultID"`
 	Port           int             `json:"port"`
 	Protocol       NetworkProtocol `json:"protocol"`
+}
+
+type persistedContainerWithExposedUnixSocketLazy struct {
+	ParentResultID uint64 `json:"parentResultID"`
+	Path           string `json:"path"`
+	Remove         bool   `json:"remove,omitempty"`
 }
 
 type persistedContainerWithDefaultTerminalCmdLazy struct {
@@ -3402,6 +3417,41 @@ func (lazy *ContainerWithoutExposedPortLazy) EncodePersisted(ctx context.Context
 	})
 }
 
+func (lazy *ContainerWithExposedUnixSocketLazy) Evaluate(ctx context.Context, container *Container) error {
+	return container.evaluateAllLazyGroups(ctx, lazy)
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) ContainerLazyGroups(_ context.Context, ctr *Container, parts []dagql.PartKey) ([]dagql.LazyGroupKey, error) {
+	return templateAContainerGroups(ctr, parts)
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) EvaluateContainerGroup(ctx context.Context, container *Container, group dagql.LazyGroupKey) error {
+	return evaluateTemplateAContainerGroup(ctx, lazy, "Container.withExposedUnixSocket", container, lazy.Parent, group, func(ctx context.Context) error {
+		return container.WithExposedUnixSocket(lazy.Path, lazy.Remove)
+	})
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	parent, err := attachContainerResult(attach, lazy.Parent, "attach container withExposedUnixSocket parent")
+	if err != nil {
+		return nil, err
+	}
+	lazy.Parent = parent
+	return []dagql.AnyResult{parent}, nil
+}
+
+func (lazy *ContainerWithExposedUnixSocketLazy) EncodePersisted(ctx context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
+	parentID, err := encodePersistedObjectRef(enc, lazy.Parent, "container withExposedUnixSocket parent")
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(persistedContainerWithExposedUnixSocketLazy{
+		ParentResultID: parentID,
+		Path:           lazy.Path,
+		Remove:         lazy.Remove,
+	})
+}
+
 func (lazy *ContainerWithDefaultTerminalCmdLazy) Evaluate(ctx context.Context, container *Container) error {
 	return container.evaluateAllLazyGroups(ctx, lazy)
 }
@@ -5007,7 +5057,8 @@ func decodePersistedContainerRecipe(
 			LazyState: NewLazyState(),
 			Parent:    parent,
 		}, nil
-	case "withEnvVariable":
+	// withServiceEndpointVariable sets a variable to a value it computes.
+	case "withEnvVariable", "withServiceEndpointVariable":
 		var persisted persistedContainerWithEnvVariableLazy
 		if err := json.Unmarshal(payload, &persisted); err != nil {
 			return nil, fmt.Errorf("decode persisted container withEnvVariable lazy payload: %w", err)
@@ -5297,6 +5348,21 @@ func decodePersistedContainerRecipe(
 			Parent:    parent,
 			Port:      persisted.Port,
 			Protocol:  persisted.Protocol,
+		}, nil
+	case "withExposedUnixSocket", "withoutExposedUnixSocket":
+		var persisted persistedContainerWithExposedUnixSocketLazy
+		if err := json.Unmarshal(payload, &persisted); err != nil {
+			return nil, fmt.Errorf("decode persisted container %s lazy payload: %w", call.Field, err)
+		}
+		parent, err := loadPersistedObjectResultByResultID[*Container](ctx, dec, persisted.ParentResultID, "container withExposedUnixSocket parent")
+		if err != nil {
+			return nil, err
+		}
+		return &ContainerWithExposedUnixSocketLazy{
+			LazyState: NewLazyState(),
+			Parent:    parent,
+			Path:      persisted.Path,
+			Remove:    persisted.Remove,
 		}, nil
 	// withShell sets the same default terminal command, with batch arguments.
 	case "withDefaultTerminalCmd", "withShell":
@@ -7605,6 +7671,31 @@ func (container *Container) WithoutExposedPort(port int, protocol NetworkProtoco
 	container.ImageRef = ""
 
 	return container, nil
+}
+
+// WithExposedUnixSocket adds the unix socket at sockPath to the sockets that
+// the container exposes, or removes it. An OCI label keeps it, so that it
+// stays in a published image. It mutates the container: the caller must have
+// handled cloning or creating a new child.
+func (container *Container) WithExposedUnixSocket(sockPath string, remove bool) error {
+	labels := maps.Clone(container.Config.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	for k, v := range labels {
+		if strings.HasPrefix(k, UnixSocketLabelPrefix) && v == sockPath {
+			delete(labels, k)
+		}
+	}
+	if !remove {
+		key := UnixSocketLabelPrefix + UnixSocketEndpointName(sockPath)
+		if other, ok := labels[key]; ok {
+			return fmt.Errorf("unix sockets %s and %s have the same endpoint name %q", other, sockPath, UnixSocketEndpointName(sockPath))
+		}
+		labels[key] = sockPath
+	}
+	container.Config.Labels = labels
+	return nil
 }
 
 // mutates container caller must have handled cloning or creating a new child.

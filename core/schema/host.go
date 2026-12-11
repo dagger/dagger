@@ -103,7 +103,17 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("source").Doc(`Optional source socket to scope. If not set, uses the caller's SSH_AUTH_SOCK.`),
 			),
 
+		dagql.Func("tunnel", s.tunnelEndpoints).
+			View(AfterVersion(engine.ServiceEndpointsVersion)).
+			WithInput(dagql.PerClientInput).
+			Doc(`Make the TCP endpoints of a service available on the host, at their TCP ports.`,
+				`An endpoint with the TCP port 0 gets a random port. It fails for an endpoint at the forward level IP.`).
+			Args(
+				dagql.Arg("service").Doc(`The service.`),
+			),
+
 		dagql.Func("tunnel", s.tunnel).
+			View(BeforeVersion(engine.ServiceEndpointsVersion)).
 			WithInput(dagql.PerClientInput).
 			Doc(`Creates a tunnel that forwards traffic from the host to a service.`).
 			Args(
@@ -744,6 +754,20 @@ type hostTunnelArgs struct {
 	Service core.ServiceID
 	Ports   []dagql.InputObject[core.PortForward] `default:"[]"`
 	Native  bool                                  `default:"false"`
+}
+
+func (s *hostSchema) tunnelEndpoints(ctx context.Context, parent *core.Host, args struct {
+	Service core.ServiceID
+}) (*core.HostTunnel, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	inst, err := args.Service.Load(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	return &core.HostTunnel{Service: inst}, nil
 }
 
 func (s *hostSchema) tunnel(ctx context.Context, parent *core.Host, args hostTunnelArgs) (*core.Service, error) {

@@ -38,6 +38,10 @@ const (
 	// uses it to connect to a unix socket in a running container.
 	InitDialUnixEnv   = "_DAGGER_INIT_DIAL_UNIX"
 	InitDialUnixReady = byte(0)
+	// InitProbeUnixEnv makes /.init wait until the unix socket at this path
+	// accepts a connection, then exit. The engine uses it for the health
+	// check of an exposed unix socket.
+	InitProbeUnixEnv = "_DAGGER_INIT_PROBE_UNIX"
 )
 
 const (

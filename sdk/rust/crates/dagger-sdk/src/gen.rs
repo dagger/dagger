@@ -3591,6 +3591,12 @@ pub struct ContainerUpOpts<'a> {
     #[builder(setter(into, strip_option), default)]
     pub use_entrypoint: Option<bool>,
 }
+#[derive(Builder, Debug, PartialEq)]
+pub struct ContainerWithServiceEndpointVariableOpts<'a> {
+    /// The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+    #[builder(setter(into, strip_option), default)]
+    pub scheme: Option<&'a str>,
+}
 impl IntoID<Id> for Container {
     fn into_id(
         self,
@@ -5932,6 +5938,36 @@ impl Container {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+    /// The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+    /// The service is ready only when the socket accepts connections.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute path of the socket in the container. Example: "/run/docker.sock"
+    pub fn with_exposed_unix_socket(&self, path: impl Into<String>) -> Container {
+        let mut query = self.selection.select("withExposedUnixSocket");
+        query = query.arg("path", path.into());
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Unexpose a previously exposed unix socket.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute path of the socket to unexpose.
+    pub fn without_exposed_unix_socket(&self, path: impl Into<String>) -> Container {
+        let mut query = self.selection.select("withoutExposedUnixSocket");
+        query = query.arg("path", path.into());
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Retrieves the list of exposed ports.
     /// This includes ports already exposed by the image, even if not explicitly added with dagger.
     pub async fn exposed_ports(&self) -> Result<Vec<Port>, DaggerError> {
@@ -6307,29 +6343,32 @@ impl Container {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Turn the container into a stdio server: a socket that starts a new process for each connection.
+    /// Turn the container into a stdio server: an endpoint that starts a new process for each connection.
     /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
     /// When the process exits with an error, the connection is aborted with that error.
     ///
     /// # Arguments
     ///
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn as_stdio_server(&self) -> Socket {
+    pub fn as_stdio_server(&self) -> ServiceEndpoint {
         let query = self.selection.select("asStdioServer");
-        Socket {
+        ServiceEndpoint {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Turn the container into a stdio server: a socket that starts a new process for each connection.
+    /// Turn the container into a stdio server: an endpoint that starts a new process for each connection.
     /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
     /// When the process exits with an error, the connection is aborted with that error.
     ///
     /// # Arguments
     ///
     /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn as_stdio_server_opts<'a>(&self, opts: ContainerAsStdioServerOpts<'a>) -> Socket {
+    pub fn as_stdio_server_opts<'a>(
+        &self,
+        opts: ContainerAsStdioServerOpts<'a>,
+    ) -> ServiceEndpoint {
         let mut query = self.selection.select("asStdioServer");
         if let Some(args) = opts.args {
             query = query.arg("args", args);
@@ -6358,7 +6397,7 @@ impl Container {
         if let Some(no_init) = opts.no_init {
             query = query.arg("noInit", no_init);
         }
-        Socket {
+        ServiceEndpoint {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -6416,6 +6455,58 @@ impl Container {
             query = query.arg("noInit", no_init);
         }
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the environment variable.
+    /// * `alias` - The alias of the service binding.
+    /// * `endpoint` - The name of the endpoint.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> Container {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("endpoint", endpoint.into());
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the environment variable.
+    /// * `alias` - The alias of the service binding.
+    /// * `endpoint` - The name of the endpoint.
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn with_service_endpoint_variable_opts<'a>(
+        &self,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        endpoint: impl Into<String>,
+        opts: ContainerWithServiceEndpointVariableOpts<'a>,
+    ) -> Container {
+        let mut query = self.selection.select("withServiceEndpointVariable");
+        query = query.arg("name", name.into());
+        query = query.arg("alias", alias.into());
+        query = query.arg("endpoint", endpoint.into());
+        if let Some(scheme) = opts.scheme {
+            query = query.arg("scheme", scheme);
+        }
+        Container {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
 }
 impl Exportable for Container {
@@ -12276,19 +12367,6 @@ pub struct HostFindUpOpts {
     pub no_cache: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct HostTunnelOpts {
-    /// Map each service port to the same port on the host, as if the service were running natively.
-    /// Note: enabling may result in port conflicts.
-    #[builder(setter(into, strip_option), default)]
-    pub native: Option<bool>,
-    /// Configure explicit port forwarding rules for the tunnel.
-    /// If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-    /// If no ports are given, all of the service's ports are forwarded. If native is true, each port maps to the same port on the host. If native is false, each port maps to a random port chosen by the host.
-    /// If ports are given and native is true, the ports are additive.
-    #[builder(setter(into, strip_option), default)]
-    pub ports: Option<Vec<PortForward>>,
-}
-#[derive(Builder, Debug, PartialEq)]
 pub struct HostServiceOpts<'a> {
     /// Upstream host to forward traffic to.
     #[builder(setter(into, strip_option), default)]
@@ -12445,13 +12523,13 @@ impl Host {
             graphql_client: self.graphql_client.clone(),
         }
     }
-    /// Creates a tunnel that forwards traffic from the host to a service.
+    /// Make the TCP endpoints of a service available on the host, at their TCP ports.
+    /// An endpoint with the TCP port 0 gets a random port. It fails for an endpoint at the forward level IP.
     ///
     /// # Arguments
     ///
-    /// * `service` - Service to send traffic from the tunnel.
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn tunnel(&self, service: impl IntoID<Id>) -> Service {
+    /// * `service` - The service.
+    pub fn tunnel(&self, service: impl IntoID<Id>) -> HostTunnel {
         let mut query = self.selection.select("tunnel");
         query = query.arg_lazy(
             "service",
@@ -12460,34 +12538,7 @@ impl Host {
                 Box::pin(async move { service.into_id().await.unwrap().quote() })
             }),
         );
-        Service {
-            proc: self.proc.clone(),
-            selection: query,
-            graphql_client: self.graphql_client.clone(),
-        }
-    }
-    /// Creates a tunnel that forwards traffic from the host to a service.
-    ///
-    /// # Arguments
-    ///
-    /// * `service` - Service to send traffic from the tunnel.
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub fn tunnel_opts(&self, service: impl IntoID<Id>, opts: HostTunnelOpts) -> Service {
-        let mut query = self.selection.select("tunnel");
-        query = query.arg_lazy(
-            "service",
-            Box::new(move || {
-                let service = service.clone();
-                Box::pin(async move { service.into_id().await.unwrap().quote() })
-            }),
-        );
-        if let Some(native) = opts.native {
-            query = query.arg("native", native);
-        }
-        if let Some(ports) = opts.ports {
-            query = query.arg("ports", ports);
-        }
-        Service {
+        HostTunnel {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -12550,6 +12601,78 @@ impl Host {
     }
 }
 impl Node for Host {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
+    }
+}
+#[derive(Clone)]
+pub struct HostTunnel {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for HostTunnel {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for HostTunnel {
+    fn graphql_type() -> &'static str {
+        "HostTunnel"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl HostTunnel {
+    /// A unique identifier for this HostTunnel.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+    ///
+    /// # Arguments
+    ///
+    /// * `endpoint` - The name of the endpoint.
+    pub async fn address(&self, endpoint: impl Into<String>) -> Result<String, DaggerError> {
+        let mut query = self.selection.select("address");
+        query = query.arg("endpoint", endpoint.into());
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Start the tunnel.
+    pub async fn start(&self) -> Result<HostTunnel, DaggerError> {
+        let query = self.selection.select("start");
+        let id: Id = query.execute(self.graphql_client.clone()).await?;
+        Ok(HostTunnel {
+            proc: self.proc.clone(),
+            selection: query
+                .root()
+                .select("node")
+                .arg("id", &id.0)
+                .inline_fragment("HostTunnel"),
+            graphql_client: self.graphql_client.clone(),
+        })
+    }
+    /// Stop the tunnel.
+    pub async fn stop(&self) -> Result<Void, DaggerError> {
+        let query = self.selection.select("stop");
+        query.execute(self.graphql_client.clone()).await
+    }
+}
+impl Node for HostTunnel {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
         let query = self.selection.select("id");
         let graphql_client = self.graphql_client.clone();
@@ -17022,6 +17145,15 @@ impl Query {
         let query = self.selection.select("defaultPlatform");
         query.execute(self.graphql_client.clone()).await
     }
+    /// A service with no endpoints. Add endpoints with Service.withEndpoint.
+    pub fn service(&self) -> Service {
+        let query = self.selection.select("service");
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
     /// Create a new module source instance from a source ref string
     ///
     /// # Arguments
@@ -17872,15 +18004,6 @@ pub struct ServicePortsOpts {
     pub declared: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
-pub struct ServiceEndpointOpts<'a> {
-    /// The exposed port number for the endpoint
-    #[builder(setter(into, strip_option), default)]
-    pub port: Option<isize>,
-    /// Return a URL with the given scheme, eg. http for http://
-    #[builder(setter(into, strip_option), default)]
-    pub scheme: Option<&'a str>,
-}
-#[derive(Builder, Debug, PartialEq)]
 pub struct ServiceUpOpts {
     /// List of frontend/backend port mappings to forward.
     /// Frontend is the port accepting traffic on the host, backend is the service port.
@@ -18008,63 +18131,15 @@ impl Service {
             })
             .collect())
     }
-    /// Retrieves an endpoint that clients can use to reach this container.
-    /// If no port is specified, the first exposed port is used. If none exist an error is returned.
-    /// If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
+    /// The endpoint with this name.
     ///
     /// # Arguments
     ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn endpoint(&self) -> Result<String, DaggerError> {
-        let query = self.selection.select("endpoint");
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// Retrieves an endpoint that clients can use to reach this container.
-    /// If no port is specified, the first exposed port is used. If none exist an error is returned.
-    /// If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-    ///
-    /// # Arguments
-    ///
-    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
-    pub async fn endpoint_opts<'a>(
-        &self,
-        opts: ServiceEndpointOpts<'a>,
-    ) -> Result<String, DaggerError> {
+    /// * `name` - The name of the endpoint. Example: "tcp-80"
+    pub fn endpoint(&self, name: impl Into<String>) -> ServiceEndpoint {
         let mut query = self.selection.select("endpoint");
-        if let Some(port) = opts.port {
-            query = query.arg("port", port);
-        }
-        if let Some(scheme) = opts.scheme {
-            query = query.arg("scheme", scheme);
-        }
-        query.execute(self.graphql_client.clone()).await
-    }
-    /// Returns a socket that connects to a TCP port of the service.
-    /// The service starts at the first connection, and stays up while a connection is open.
-    ///
-    /// # Arguments
-    ///
-    /// * `port` - The port number.
-    pub fn tcp_socket(&self, port: isize) -> Socket {
-        let mut query = self.selection.select("tcpSocket");
-        query = query.arg("port", port);
-        Socket {
-            proc: self.proc.clone(),
-            selection: query,
-            graphql_client: self.graphql_client.clone(),
-        }
-    }
-    /// Returns a socket that connects to a unix socket in the container of the service.
-    /// The service starts at the first connection, and stays up while a connection is open.
-    /// The service must not use noInit: the injected init connects to the socket in the container.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").
-    pub fn unix_socket(&self, path: impl Into<String>) -> Socket {
-        let mut query = self.selection.select("unixSocket");
-        query = query.arg("path", path.into());
-        Socket {
+        query = query.arg("name", name.into());
+        ServiceEndpoint {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -18175,6 +18250,48 @@ impl Service {
             graphql_client: self.graphql_client.clone(),
         }
     }
+    /// The names of the endpoints.
+    pub async fn endpoints(&self) -> Result<Vec<String>, DaggerError> {
+        let query = self.selection.select("endpoints");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Add an endpoint, or replace the endpoint with this name.
+    /// The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint. Use a-z, 0-9 and hyphens.
+    /// * `endpoint` - The endpoint.
+    pub fn with_endpoint(&self, name: impl Into<String>, endpoint: impl IntoID<Id>) -> Service {
+        let mut query = self.selection.select("withEndpoint");
+        query = query.arg("name", name.into());
+        query = query.arg_lazy(
+            "endpoint",
+            Box::new(move || {
+                let endpoint = endpoint.clone();
+                Box::pin(async move { endpoint.into_id().await.unwrap().quote() })
+            }),
+        );
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the endpoint with this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the endpoint.
+    pub fn without_endpoint(&self, name: impl Into<String>) -> Service {
+        let mut query = self.selection.select("withoutEndpoint");
+        query = query.arg("name", name.into());
+        Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
 }
 impl Node for Service {
     fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
@@ -18205,6 +18322,155 @@ impl Syncer for Service {
                 graphql_client,
             })
         }
+    }
+}
+#[derive(Clone)]
+pub struct ServiceEndpoint {
+    pub proc: Option<Arc<DaggerSessionProc>>,
+    pub selection: Selection,
+    pub graphql_client: DynGraphQLClient,
+}
+impl IntoID<Id> for ServiceEndpoint {
+    fn into_id(
+        self,
+    ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<Id, DaggerError>> + Send>> {
+        Box::pin(async move { self.id().await })
+    }
+}
+impl Loadable for ServiceEndpoint {
+    fn graphql_type() -> &'static str {
+        "ServiceEndpoint"
+    }
+    fn from_query(
+        proc: Option<Arc<DaggerSessionProc>>,
+        selection: Selection,
+        graphql_client: DynGraphQLClient,
+    ) -> Self {
+        Self {
+            proc,
+            selection,
+            graphql_client,
+        }
+    }
+}
+impl ServiceEndpoint {
+    /// A unique identifier for this ServiceEndpoint.
+    pub async fn id(&self) -> Result<Id, DaggerError> {
+        let query = self.selection.select("id");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+    pub async fn app_protocol(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("appProtocol");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the IANA service name of the protocol.
+    ///
+    /// # Arguments
+    ///
+    /// * `protocol` - The IANA service name. Example: "http"
+    pub fn with_app_protocol(&self, protocol: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("withAppProtocol");
+        query = query.arg("protocol", protocol.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+    /// Default: the port of the server, or the port of appProtocol.
+    pub async fn tcp_port(&self) -> Result<isize, DaggerError> {
+        let query = self.selection.select("tcpPort");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the port of a TCP binding.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - The port. 0 is a random port, only for Host.tunnel.
+    pub fn with_tcp_port(&self, port: isize) -> ServiceEndpoint {
+        let mut query = self.selection.select("withTcpPort");
+        query = query.arg("port", port);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the TCP binding.
+    pub fn without_tcp_port(&self) -> ServiceEndpoint {
+        let query = self.selection.select("withoutTcpPort");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The path of a unix socket binding. Null is no unix socket binding.
+    /// Default: the path of the server, for a unix socket.
+    pub async fn unix_path(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("unixPath");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set the path of a unix socket binding.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The absolute path. Example: "/run/docker.sock"
+    pub fn with_unix_path(&self, path: impl Into<String>) -> ServiceEndpoint {
+        let mut query = self.selection.select("withUnixPath");
+        query = query.arg("path", path.into());
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Remove the unix socket binding.
+    pub fn without_unix_path(&self) -> ServiceEndpoint {
+        let query = self.selection.select("withoutUnixPath");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+    pub async fn forward_level(&self) -> Result<ForwardLevel, DaggerError> {
+        let query = self.selection.select("forwardLevel");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// Set how a binding can forward the endpoint. A setting that breaks the level fails.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The forward level.
+    pub fn with_forward_level(&self, level: ForwardLevel) -> ServiceEndpoint {
+        let mut query = self.selection.select("withForwardLevel");
+        query = query.arg("level", level);
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+    /// It fails at the forward level IP.
+    pub fn socket(&self) -> Socket {
+        let query = self.selection.select("socket");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+}
+impl Node for ServiceEndpoint {
+    fn id(&self) -> impl core::future::Future<Output = Result<Id, DaggerError>> + Send {
+        let query = self.selection.select("id");
+        let graphql_client = self.graphql_client.clone();
+        async move { query.execute(graphql_client).await }
     }
 }
 #[derive(Clone)]
@@ -18241,6 +18507,15 @@ impl Socket {
     pub async fn id(&self) -> Result<Id, DaggerError> {
         let query = self.selection.select("id");
         query.execute(self.graphql_client.clone()).await
+    }
+    /// An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+    pub fn as_endpoint(&self) -> ServiceEndpoint {
+        let query = self.selection.select("asEndpoint");
+        ServiceEndpoint {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
 }
 impl Node for Socket {
@@ -22041,6 +22316,17 @@ pub enum FileType {
     SymlinkType,
     #[serde(rename = "UNKNOWN")]
     Unknown,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum ForwardLevel {
+    #[serde(rename = "ANY_PROTOCOL")]
+    AnyProtocol,
+    #[serde(rename = "IP")]
+    Ip,
+    #[serde(rename = "TCP_ANY_PORT")]
+    TcpAnyPort,
+    #[serde(rename = "TCP_SAME_PORT")]
+    TcpSamePort,
 }
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum FunctionCachePolicy {
