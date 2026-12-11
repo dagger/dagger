@@ -122,6 +122,82 @@ func (UpSuite) TestUpPortCollision(ctx context.Context, t *testctx.T) {
 	require.Contains(t, out, "8080")
 }
 
+func (UpSuite) TestUpPortOverrideAmbiguous(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	modGen, err := upTestEnv(t, c)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	out, err := modGen.WithWorkdir("port-collision").
+		With(daggerExecFail("start", "--port", "18080:8080")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "multiple selected services")
+	require.Contains(t, out, "8080")
+}
+
+func (UpSuite) TestUpPortOverride(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	for _, tc := range []struct {
+		name     string
+		args     string
+		occupied int
+		config   string
+	}{
+		{
+			name:     "native port",
+			args:     "web --port 8080:80",
+			occupied: 80,
+		},
+		{
+			name:     "configured port",
+			args:     "--port 8080:80",
+			occupied: 3000,
+			config: `[modules.hello-with-services]
+source = "hello-with-services"
+up.skip = ["redis", "infra/database"]
+
+[ports.3000]
+backendService = "hello-with-services/web"
+backendPort = 80
+`,
+		},
+	} {
+		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+			modGen, err := upTestEnv(t, c)
+			require.NoError(t, err)
+			if tc.config == "" {
+				modGen = modGen.WithWorkdir("hello-with-services")
+			} else {
+				modGen = modGen.WithNewFile("dagger.toml", tc.config)
+			}
+
+			// Occupy the original host port. The override must replace the
+			// native/configured binding, not add another binding alongside it.
+			out, err := modGen.
+				WithNewFile("/tmp/occupied/index.html", "occupied\n").
+				WithNewFile("/tmp/verify-port.sh", upVerifyScript(tc.args,
+					"http://localhost:8080", "nginx", "OK: port override works",
+					upVerifyBounds{prepare: 300, ready: 120, probe: 5, shutdown: 30})).
+				WithExec([]string{"sh", "-ec", fmt.Sprintf(`
+apk add --no-cache busybox-extras || exit 1
+busybox-extras httpd -f -p %d -h /tmp/occupied &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || :' EXIT
+if ! timeout 15 sh -c 'until wget -T 1 -qO- http://localhost:%d | grep -qx occupied; do kill -0 "$1" 2>/dev/null || exit 1; sleep 0.1; done' sh "$!"; then
+    echo "FAIL: port-occupying HTTP server failed to start"
+    exit 1
+fi
+sh /tmp/verify-port.sh
+`, tc.occupied, tc.occupied)}).
+				CombinedOutput(ctx)
+			require.NoError(t, err, out)
+			require.Contains(t, out, "OK: port override works")
+		})
+	}
+}
+
 func (UpSuite) TestUpValidationRejectsBadSignature(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 

@@ -1,0 +1,6 @@
+kind: Added
+body: Allow overriding host port mappings with the --port flag in dagger start.
+time: 2026-12-10T08:32:08.3127288+05:30
+custom:
+    Author: kayden-vs
+    PR: "15451"
