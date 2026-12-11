@@ -692,6 +692,12 @@ type Artifacts implements Node {
   asChangesets: [Changeset!]!
 
   """
+  Evaluate the selected artifacts and return their MacContainer values. Fails if
+  a selected artifact has another type or its module cannot load.
+  """
+  asMacContainers: [MacContainer!]!
+
+  """
   Convert the selection to Services. Fail if any artifact is not a Service; a
   module load failure fails with its load error. Does not apply command filters
   or start the services.
@@ -4889,6 +4895,92 @@ type Host implements Node {
     """Name of the image to access."""
     name: String!
   ): Container!
+
+  """
+  List VM reservations on the current client's host and report any inventory warnings.
+  """
+  machineInventory: HostMachineInventory! @reevaluate
+
+  """Inspect a VM reservation on the current client's host."""
+  machine(
+    """Exact name as reported by the VM inventory."""
+    name: String!
+  ): HostMachine! @reevaluate
+
+  """Read VM capacity from the current client's host."""
+  machineCapacity: HostMachineCapacity! @reevaluate
+
+  """Stop a VM reservation on the current client's host."""
+  stopMachine(
+    """Exact name as reported by the VM inventory."""
+    name: String!
+
+    """Permit stopping a VM with active operations."""
+    force: Boolean = false
+  ): Void @reevaluate
+}
+
+"""A VM reservation on the current client's host."""
+type HostMachine implements Node {
+  """A unique identifier for this HostMachine."""
+  id: ID!
+
+  """Host that supplies this VM."""
+  host: String!
+
+  """VM provider."""
+  provider: String!
+
+  """VM name on the provider."""
+  name: String!
+
+  """Reservation mode."""
+  mode: String!
+
+  """State of the reservation record."""
+  state: String!
+
+  """Number of active operations, if known."""
+  activeOperations: Int
+
+  """Idle grace deadline in RFC 3339 format, if known."""
+  idleUntil: String
+
+  """Trace IDs of the recorded operations."""
+  traceIDs: [String!]!
+}
+
+"""A snapshot of VM capacity on the current client's host."""
+type HostMachineCapacity implements Node {
+  """A unique identifier for this HostMachineCapacity."""
+  id: ID!
+
+  """Host that supplies these VMs."""
+  host: String!
+
+  """Configured limit on running VMs, if known."""
+  limit: Int
+
+  """Observed number of running VMs, if known. More VMs can be running."""
+  observedRunning: Int
+
+  """Number of requests waiting for capacity, if known."""
+  waiting: Int
+
+  """Problems that limited this snapshot."""
+  warnings: [String!]!
+}
+
+"""A snapshot of VM reservations on the current client's host."""
+type HostMachineInventory implements Node {
+  """A unique identifier for this HostMachineInventory."""
+  id: ID!
+
+  """VM reservations in this snapshot."""
+  machines: [HostMachine!]!
+
+  """Problems that limited this snapshot."""
+  warnings: [String!]!
 }
 
 """A name parsed into words, which can be formatted in any casing."""
@@ -5804,6 +5896,230 @@ type ListTypeDef implements Node {
   elementTypeDef: TypeDef!
 }
 
+"""
+An immutable workspace for trusted native macOS builds. Changes return a new
+MacContainer. The workspace tracks inputs and outputs.
+
+Use withExec for unprivileged commands that keep workspace changes. Eligible
+commands can share a VM. In a shared VM, each command can write only in its
+workspace and in its own temporary directory. Use TMPDIR for temporary files.
+
+Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+
+A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
+"""
+type MacContainer implements Node {
+  """A unique identifier for this MacContainer."""
+  id: ID!
+
+  """
+  Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
+  """
+  withDirectory(
+    """
+    Destination relative to the working directory, or an absolute VM path. Paths
+    outside the workspace change the VM filesystem.
+    """
+    path: String!
+
+    """Directory whose contents to copy."""
+    directory: ID! @expectedType(name: "Directory")
+  ): MacContainer!
+
+  """
+  Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
+  """
+  withFile(
+    """
+    Destination relative to the working directory, or an absolute VM path. Paths
+    outside the workspace change the VM filesystem.
+    """
+    path: String!
+
+    """File whose contents to copy."""
+    file: ID! @expectedType(name: "File")
+  ): MacContainer!
+
+  """
+  Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
+  """
+  withWorkdir(
+    """
+    Absolute VM path or path relative to the current working directory. Missing workspace directories are created.
+    """
+    path: String!
+  ): MacContainer!
+
+  """
+  Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
+  """
+  withEnvVariable(
+    """
+    Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    """
+    name: String!
+
+    """Literal value. Use withSecretVariable for credentials."""
+    value: String!
+  ): MacContainer!
+
+  """
+  Bind a service for later commands. Use withServiceEndpointVariable to give a
+  command its VM address and allocated TCP port. Service bindings bypass command
+  result caching.
+  """
+  withServiceBinding(
+    """
+    Hostname in the VM for the service. An empty alias uses the service
+    hostname. Binding the same alias again replaces its target.
+    """
+    alias: String!
+
+    """
+    Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
+    """
+    service: ID! @expectedType(name: "Service")
+  ): MacContainer!
+
+  """
+  Set a command variable to a bound service endpoint. Each command gets its own
+  listener port. For a Docker client, use name DOCKER_HOST, alias docker, port
+  2375, and scheme tcp.
+  """
+  withServiceEndpointVariable(
+    """
+    Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    """
+    name: String!
+
+    """Name of the service binding in this container, or its bound hostname."""
+    alias: String!
+
+    """
+    Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
+    """
+    port: Int!
+
+    """
+    URL scheme, for example tcp or http. An empty scheme returns host:port.
+    """
+    scheme: String = ""
+  ): MacContainer!
+
+  """
+  Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
+  """
+  withSecretVariable(
+    """
+    Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+    """
+    name: String!
+
+    """Secret whose value the command receives."""
+    secret: ID! @expectedType(name: "Secret")
+  ): MacContainer!
+
+  """
+  Run a command as the unprivileged VM user in the working directory. Keep
+  changes to the workspace and discard other VM changes. Eligible commands can
+  share a VM. Use TMPDIR for temporary files.
+  """
+  withExec(
+    """
+    Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+    """
+    args: [String!]!
+
+    """Run even if Dagger has a cached result for these inputs."""
+    noCache: Boolean = false
+
+    """
+    Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+    """
+    timeoutSeconds: Int = 0
+
+    """
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+    """
+    disableDaggerInDagger: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  """
+  Run a command as root inside a private VM in the working directory. Keep
+  workspace and VM filesystem changes. Requires a provider that permits root and
+  VM state capture. Secret variables are not supported.
+  """
+  withSystemExec(
+    """
+    Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+    """
+    args: [String!]!
+
+    """Run even if Dagger has a cached result for these inputs."""
+    noCache: Boolean = false
+
+    """
+    Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+    """
+    timeoutSeconds: Int = 0
+
+    """
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+    """
+    disableDaggerInDagger: Boolean = false
+  ): MacContainer! @reevaluate(when: ["noCache"])
+
+  """
+  Evaluate pending commands and validate staged files. Return this container, or the first error.
+  """
+  sync: MacContainer!
+
+  """
+  Open an interactive shell in the working directory. Edits are discarded on
+  exit. Bound services and their endpoint variables are available. Secret
+  variables are omitted.
+  """
+  terminal(
+    """
+    Executable and arguments for the interactive session. An empty list opens /bin/zsh.
+    """
+    cmd: [String!] = []
+
+    """
+    Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+    """
+    disableDaggerInDagger: Boolean = false
+  ): MacContainer! @reevaluate
+
+  """
+  Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to
+  connect a VNC viewer. Desktop edits are discarded when the service stops.
+  Requires a container without service bindings.
+  """
+  desktop: Service!
+
+  """
+  Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
+  """
+  directory(
+    """Path relative to the working directory, or an absolute VM path."""
+    path: String!
+  ): Directory!
+
+  """
+  Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
+  """
+  file(
+    """Path relative to the working directory, or an absolute VM path."""
+    path: String!
+  ): File!
+
+  """
+  Read standard output from the last command. Fails if no command has run.
+  """
+  stdout: String!
+}
+
 """A Dagger module."""
 type Module implements Node & Syncer {
   """A unique identifier for this Module."""
@@ -6553,6 +6869,29 @@ type Query implements Node {
   """Creates an empty changeset"""
   changeset: Changeset!
 
+  """
+  Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+  """
+  mac(
+    """
+    Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
+    """
+    arch: String = ""
+
+    """
+    Required macOS version. Leave empty to accept any available version. The
+    built-in image provider accepts 15 or 15.3.1. Other providers match the
+    configured version exactly.
+    """
+    macOSVersion: String = ""
+
+    """
+    Required Xcode version. Configure a VM with this version installed. The
+    built-in image does not supply Xcode. Leave empty if Xcode is optional.
+    """
+    xcodeVersion: String = ""
+  ): MacContainer!
+
   """Creates a file with the specified contents."""
   file(
     """
@@ -7113,7 +7452,8 @@ type Service implements Node & Syncer {
   """Retrieves the list of ports provided by the service."""
   ports(
     """
-    Return only container ports declared before startup. Other service types return an empty list.
+    Return ports declared before startup, including exposed container ports and
+    the Mac desktop VNC port. Returns an empty list for tunnels.
     """
     declared: Boolean = false
   ): [Port!]! @reevaluate

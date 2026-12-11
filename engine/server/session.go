@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,9 @@ type daggerSession struct {
 	// archivePendingTitle is a title published before the archive existed.
 	archivePendingTitle pendingArchiveTitle
 	mainClientCallerID  string
+	// execMacProvisioning is the route bound to a session opened by one exec
+	// endpoint. It is set only when the session is created, under lifecycleMu.
+	execMacProvisioning *macProvisioningRoute
 	// cloudClaimID is the Dagger Cloud claim the main client connected under,
 	// set when the session is initialized.
 	cloudClaimID string
@@ -380,8 +384,16 @@ type clientRecord struct {
 	// attachablesClientID.
 	attachablesFromExecHelper bool
 
+	// attachablesFromParent marks a nested transport with inherited host access.
+	attachablesFromParent bool
+
 	// Synthetic clients may route host services through this stable ancestor ID.
 	hostServiceProxyClientID string
+
+	// macProvisioningParent is sealed when the client is registered.
+	macProvisioningParent     *macProvisioningRoute
+	macProvisioningAuthority  string
+	macProvisioningCacheRoute *macProvisioningRoute
 
 	// telemetryUnread says nothing reads this client's telemetry store, so
 	// telemetry is not written to it and it has none. Sealed at transport
@@ -1668,6 +1680,9 @@ type ClientInitOpts struct {
 	// not implicitly create roots.
 	RootClient bool
 
+	// execMacProvisioning is set only by a trusted new-session endpoint.
+	execMacProvisioning *macProvisioningRoute
+
 	// BootstrapOnly allows registration-adjacent attachable, /init, and shutdown
 	// requests to reconcile metadata without constructing the executable runtime.
 	// The first non-bootstrap request seals metadata before initialization.
@@ -1743,6 +1758,7 @@ func (srv *Server) initializeSessionEngineClient(ctx context.Context, sess *dagg
 	engineUtilOpts.Dialer = dialer
 	engineUtilOpts.GetClientCaller = sess.getClientCaller
 	engineUtilOpts.GetHostServiceCaller = sess.resolveHostServiceCaller
+	engineUtilOpts.GetMacProvisioningClient = srv.macProvisioningClient
 	engineUtilOpts.GetMainClientCaller = sess.getMainClientCaller
 	engineUtilOpts.GetRegistryResolver = srv.RegistryResolver
 	engineUtilOpts.Interactive = sess.interactive
@@ -2267,6 +2283,13 @@ func (srv *Server) getOrInitClient(
 		}
 	}()
 
+	if createdSession {
+		sess.execMacProvisioning = opts.execMacProvisioning
+	}
+	if opts.RootClient && sess.execMacProvisioning != opts.execMacProvisioning {
+		return nil, nil, status.Error(codes.PermissionDenied, "session belongs to a different engine endpoint")
+	}
+
 	switch sess.state.Load() {
 	case sessionStateUninitialized:
 		if err := srv.initializeDaggerSession(opts.ClientMetadata, sess, failureCleanups); err != nil {
@@ -2333,12 +2356,19 @@ func (srv *Server) getOrInitClient(
 	defer unlockScope()
 
 	if !clientExists {
+		macAuthority := rand.Text()
+		if route := sess.execMacProvisioning; route != nil {
+			macAuthority = route.authority
+		}
 		record = &clientRecord{
-			daggerSession:   sess,
-			clientID:        clientID,
-			shutdownCh:      make(chan struct{}),
-			parentClientIDs: parentClientIDs,
-			accepting:       true,
+			daggerSession:             sess,
+			clientID:                  clientID,
+			shutdownCh:                make(chan struct{}),
+			parentClientIDs:           parentClientIDs,
+			accepting:                 true,
+			macProvisioningParent:     sess.execMacProvisioning,
+			macProvisioningAuthority:  macAuthority,
+			macProvisioningCacheRoute: sess.execMacProvisioning,
 		}
 		client = &clientRuntime{
 			clientRecord:    record,
@@ -2564,6 +2594,10 @@ func (srv *Server) reapDaggerSession(ctx context.Context, sess *daggerSession, m
 
 // ServeHTTP serves clients directly hitting the engine API (i.e. main client callers, not nested execs like module functions)
 func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	srv.serveHTTPRootClient(w, r, nil)
+}
+
+func (srv *Server) serveHTTPRootClient(w http.ResponseWriter, r *http.Request, route *macProvisioningRoute) {
 	clientMetadata, err := engine.ClientMetadataFromHTTPHeaders(r.Header)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to get client metadata: %v", err), http.StatusInternalServerError)
@@ -2576,25 +2610,37 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpHandlerFunc(srv.serveHTTPToClient, &ClientInitOpts{
-		ClientMetadata: clientMetadata,
-		RootClient:     true,
+		ClientMetadata:      clientMetadata,
+		RootClient:          true,
+		execMacProvisioning: route,
 	}).ServeHTTP(w, r)
 }
 
-// ServeHTTPToNewSession serves an exec's new session endpoint the same way the
-// engine's main listener serves clients: gRPC requests go to the control API
-// the client handshake uses, and every other request is a root client, so each
-// client that connects starts its own session.
-func (srv *Server) ServeHTTPToNewSession(w http.ResponseWriter, r *http.Request) {
-	if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
-		srv.newSessionGRPCOnce.Do(func() {
-			srv.newSessionGRPC = grpc.NewServer()
-			srv.Register(srv.newSessionGRPC)
-		})
-		srv.newSessionGRPC.ServeHTTP(w, r)
-		return
+// NewExecSessionHandler binds the exec's new-session endpoint to its verified
+// caller for Mac provisioning. Its clients still open independent sessions.
+func (srv *Server) NewExecSessionHandler(ctx context.Context) (http.Handler, error) {
+	route, err := srv.newMacProvisioningRoute(ctx)
+	if err != nil {
+		return nil, err
 	}
-	srv.ServeHTTP(w, r)
+	route.done = ctx.Done()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-route.done:
+			http.Error(w, "exec session endpoint is closed", http.StatusGone)
+			return
+		default:
+		}
+		if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("content-type"), "application/grpc") {
+			srv.newSessionGRPCOnce.Do(func() {
+				srv.newSessionGRPC = grpc.NewServer()
+				srv.Register(srv.newSessionGRPC)
+			})
+			srv.newSessionGRPC.ServeHTTP(w, r)
+			return
+		}
+		srv.serveHTTPRootClient(w, r, route)
+	}), nil
 }
 
 // ServeHTTPToNestedClient serves nested clients, including module function calls.
@@ -2855,6 +2901,7 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 				_ = cleanup()
 				return httpErr(fmt.Errorf("create request client scope: %w", err), http.StatusInternalServerError)
 			}
+			requestScope = client.withMacProvisioningScope(requestScope)
 			ctx, err = engine.ContextWithClientScope(ctx, requestScope)
 			if err != nil {
 				_ = cleanup()
@@ -3196,6 +3243,8 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 	// Install the session-owned logger and lifecycle-bound client meter provider.
 	ctx = telemetry.WithLoggerProvider(ctx, sess.loggerProvider)
 	ctx = telemetry.WithMeterProvider(ctx, client.meterProvider)
+	timedMetrics := clientMetricExporter{record: client.clientRecord, ps: srv.telemetryPubSub}
+	ctx = enginetel.WithTimedMetricExporter(ctx, timedMetrics.exportTimed)
 	ctx = enginetel.WithWorkloadReadings(ctx, client.workloadReadings)
 	ctx = enginetel.WithWorkloadTracer(ctx, sess.workloadTracerProvider)
 	ctx = enginetel.WithWorkloadUses(ctx, sess.workloadUses)
@@ -4309,31 +4358,49 @@ func (srv *Server) clientAttachableCallerWithin(
 }
 
 func (srv *Server) SpecificClientAttachableConn(ctx context.Context, clientID string, opts core.SpecificClientAttachableConnOpts) (*grpc.ClientConn, bool, error) {
-	record, err := srv.clientRecordFromContext(ctx)
-	if err != nil {
-		return nil, false, err
+	var caller engineutil.SessionCaller
+	var err error
+	if opts.CurrentClientOnly {
+		caller, err = srv.currentClientAttachableCaller(ctx, clientID, opts.IfAvailable)
+	} else {
+		record, lookupErr := srv.clientRecordFromContext(ctx)
+		if lookupErr != nil {
+			return nil, false, lookupErr
+		}
+		requested, lookupErr := srv.clientRecordFromIDs(record.daggerSession.sessionID, clientID)
+		if lookupErr != nil {
+			return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, lookupErr)
+		}
+		wait := func(ctx context.Context, id string) (engineutil.SessionCaller, error) {
+			return srv.clientAttachableCaller(ctx, record.daggerSession.sessionID, id, false)
+		}
+		caller, _, err = record.daggerSession.resolveClientAttachableCaller(ctx, requested, opts.IfAvailable, wait)
 	}
-	requested, err := srv.clientRecordFromIDs(record.daggerSession.sessionID, clientID)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, err)
 	}
-	wait := func(ctx context.Context, id string) (engineutil.SessionCaller, error) {
-		caller, err := srv.clientAttachableCaller(ctx, record.daggerSession.sessionID, id, false)
-		return caller, err
-	}
-	caller, ok, err := record.daggerSession.resolveClientAttachableCaller(ctx, requested, opts.IfAvailable, wait)
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to get session attachable caller for client %q: %w", clientID, err)
-	}
-	if !ok {
+	if caller == nil {
 		return nil, false, nil
 	}
-
 	conn := caller.Conn()
 	if conn == nil {
 		return nil, false, fmt.Errorf("session attachable conn for client %q was nil", clientID)
 	}
 	return conn, true, nil
+}
+
+func (srv *Server) currentClientAttachableCaller(ctx context.Context, clientID string, ifAvailable bool) (engineutil.SessionCaller, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client.daggerSession.scopeMu.Lock()
+	inherited := client.attachablesFromParent || client.hostServiceProxyClientID != ""
+	client.daggerSession.scopeMu.Unlock()
+	if client.clientID != clientID || inherited {
+		return nil, status.Error(codes.PermissionDenied, "access requires the current client's own attachables")
+	}
+	return srv.clientAttachableCallerWithin(ctx, client.daggerSession.sessionID, clientID, ifAvailable, defaultAttachablesWait)
 }
 
 // SessionScopedContext returns a context that lives for the remainder of the

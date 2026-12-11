@@ -31,6 +31,9 @@ func (host *PartHost) Evaluate(ctx context.Context, parts ...PartKey) error {
 	if len(host.path) == 0 {
 		return host.cache.EvaluateParts(ctx, Result[Typed]{shared: host.row}, parts...)
 	}
+	if err := host.cache.observeMacProvisioningRow(ctx, host.row); err != nil {
+		return err
+	}
 	root := Result[Typed]{shared: host.row}
 	value, err := inlineValueAt(root, host.row.loadResultCall(), host.path)
 	if err != nil {
@@ -43,6 +46,9 @@ func (host *PartHost) Evaluate(ctx context.Context, parts ...PartKey) error {
 			err := host.cache.evaluateAcquiredScope(ctx, root, host.row, host.path, parts)
 			if partCanReselect(err) {
 				continue
+			}
+			if accessErr := host.cache.observeMacProvisioningRow(ctx, host.row); accessErr != nil {
+				return accessErr
 			}
 			return err
 		}

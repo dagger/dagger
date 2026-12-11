@@ -86,6 +86,24 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+     */
+    public function mac(?string $arch = '', ?string $macOSVersion = '', ?string $xcodeVersion = ''): MacContainer
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('mac');
+        if (null !== $arch) {
+        $innerQueryBuilder->setArgument('arch', $arch);
+        }
+        if (null !== $macOSVersion) {
+        $innerQueryBuilder->setArgument('macOSVersion', $macOSVersion);
+        }
+        if (null !== $xcodeVersion) {
+        $innerQueryBuilder->setArgument('xcodeVersion', $xcodeVersion);
+        }
+        return new \Dagger\MacContainer($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Creates a file with the specified contents.
      */
     public function file(string $name, string $contents, ?int $permissions = 420): File

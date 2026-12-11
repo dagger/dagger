@@ -1095,6 +1095,7 @@ var metricsVerbosity = map[string]int{
 	telemetry.IOStatDiskReadBytes:          3,
 	telemetry.IOStatDiskWriteBytes:         3,
 	telemetry.IOStatPressureSomeTotal:      3,
+	telemetry.CPUStatUsage:                 3,
 	telemetry.CPUStatPressureSomeTotal:     3,
 	telemetry.CPUStatPressureFullTotal:     3,
 	telemetry.MemoryCurrentBytes:           3,
@@ -1128,6 +1129,7 @@ func (r renderer) renderMetrics(out TermOutput, span *dagui.Span) {
 			r.renderMetricIfNonzero(out, metricsByName, telemetry.IOStatPressureSomeTotal, "IO Pressure", durationString)
 
 			// CPU Stats
+			r.renderMetric(out, metricsByName, telemetry.CPUStatUsage, "CPU time", durationString)
 			r.renderMetricIfNonzero(out, metricsByName, telemetry.CPUStatPressureSomeTotal, "CPU Pressure (some)", durationString)
 			r.renderMetricIfNonzero(out, metricsByName, telemetry.CPUStatPressureFullTotal, "CPU Pressure (full)", durationString)
 

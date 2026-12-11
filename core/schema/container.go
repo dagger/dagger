@@ -1862,13 +1862,19 @@ func (s *containerSchema) withExecDynamicInputs(
 	args containerExecArgs,
 	req *dagql.CallRequest,
 ) error {
-	if args.ModuleContext.Valid {
-		return nil
-	}
 	// The call is not current yet, so the request carries its view.
 	nesting, err := execNesting(core.AfterVersion(defaultNestingVersion).Contains(req.View), args)
-	if err != nil || !nesting {
+	if err != nil {
 		return err
+	}
+	// Earlier engines could cache the absence of a provider inside this exec.
+	if nesting || args.DaggerInDaggerNewSession {
+		if err := req.SetImplicitInput(ctx, "nestedMacProvisioningVersion", dagql.Int(1)); err != nil {
+			return err
+		}
+	}
+	if !nesting || args.ModuleContext.Valid {
+		return nil
 	}
 	fnCall, err := core.CurrentModuleProcessCall(ctx)
 	if err != nil || fnCall == nil {
@@ -1883,6 +1889,13 @@ func (s *containerSchema) withExecDynamicInputs(
 	}
 	if !core.IsModuleProcessExec(fnCall, env) {
 		return nil
+	}
+	// The function must run to record its current inputs. A cached exec
+	// would skip the module code that reports them.
+	if nonce := fnCall.ExecNonce(); nonce != "" {
+		if err := req.SetImplicitInput(ctx, dagql.PerCallInput.Name, dagql.NewString(nonce)); err != nil {
+			return err
+		}
 	}
 	mod, err := core.ModuleProcessModule(ctx)
 	if err != nil || mod.Self() == nil {

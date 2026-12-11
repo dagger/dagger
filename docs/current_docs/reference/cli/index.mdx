@@ -30,10 +30,12 @@ dagger [options] [subcommand | file...]
 * [dagger install](#dagger-install)	 - Install a module into your workspace
 * [dagger list](#dagger-list)	 - List artifacts or collection items
 * [dagger lock](#dagger-lock)	 - Manage Dagger lockfiles
+* [dagger mac](#dagger-mac)	 - Use a native Mac
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 * [dagger module](#dagger-module)	 - Install, use, and develop Dagger modules
 * [dagger sdk](#dagger-sdk)	 - Inspect and configure SDKs
 * [dagger settings](#dagger-settings)	 - Get, set, or unset module settings (use --env for an env overlay)
-* [dagger shell](#dagger-shell)	 - Open a terminal for a container or directory in your project
+* [dagger shell](#dagger-shell)	 - Open a terminal for a container, directory, or Mac in your project
 * [dagger start](#dagger-start)	 - Run your project's services for local development — databases, APIs, dev servers, etc.
 * [dagger uninstall](#dagger-uninstall)	 - Uninstall a module from your workspace
 * [dagger version](#dagger-version)	 - Print dagger version
@@ -78,7 +80,7 @@ dagger agent [FILTERS] [OPTIONS]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -146,7 +148,7 @@ dagger api call [options] [function]...
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -194,7 +196,7 @@ dagger api functions [options] [function]...
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -259,7 +261,7 @@ EOF
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -321,7 +323,7 @@ dagger api with-session python main.py
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -369,7 +371,7 @@ dagger check [--fail-fast] [FILTERS] [OPTIONS]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1226,7 +1228,7 @@ dagger generate [FILTERS] [OPTIONS]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1267,7 +1269,7 @@ dagger init
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1318,7 +1320,7 @@ dagger module install github.com/shykes/daggerverse/hello@v0.3.0
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1411,7 +1413,7 @@ dagger list [TYPE | COLLECTION]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1467,7 +1469,7 @@ dagger lock list [SELECTOR...]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1530,7 +1532,7 @@ dagger lock update [SELECTOR...]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1539,6 +1541,233 @@ dagger lock update [SELECTOR...]
 ### SEE ALSO
 
 * [dagger lock](#dagger-lock)	 - Manage Dagger lockfiles
+
+## dagger mac
+
+Use a native Mac
+
+### Options inherited from parent commands
+
+```
+  -v, --verbose count   Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+* [dagger mac desktop](#dagger-mac-desktop)	 - Open a Mac desktop in Screen Sharing
+* [dagger mac ps](#dagger-mac-ps)	 - List VM reservations on the selected host
+
+## dagger mac desktop
+
+Open a Mac desktop in Screen Sharing
+
+### Synopsis
+
+On a macOS client, open the VM in Screen Sharing through a local VNC tunnel. Press Ctrl+C to close the tunnel and release the desktop.
+
+```
+dagger mac desktop
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -E, --no-exit                 Leave the TUI running after completion
+      --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
+  -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+  -s, --silent                  Do not show progress at all
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+  -w, --web                     Open trace URL in a web browser
+```
+
+### SEE ALSO
+
+* [dagger mac](#dagger-mac)	 - Use a native Mac
+
+## dagger mac ps
+
+List VM reservations on the selected host
+
+### Synopsis
+
+Show VM reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
+
+```
+dagger mac ps
+```
+
+### Options
+
+```
+      --json    Print one JSON object per snapshot
+      --watch   Refresh two seconds after each snapshot
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger mac](#dagger-mac)	 - Use a native Mac
+
+## dagger machine
+
+Manage VM reservations
+
+### Options inherited from parent commands
+
+```
+  -v, --verbose count   Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger](#dagger)	 - A tool to run composable workflows in containers
+* [dagger machine capacity](#dagger-machine-capacity)	 - Show capacity on the selected host
+* [dagger machine inspect](#dagger-machine-inspect)	 - Show details for a VM reservation
+* [dagger machine ps](#dagger-machine-ps)	 - List VM reservations on the selected host
+* [dagger machine stop](#dagger-machine-stop)	 - Stop a managed VM
+
+## dagger machine capacity
+
+Show capacity on the selected host
+
+### Synopsis
+
+Show the VM limit, the observed number of running VMs, and the number of requests waiting for capacity.
+
+```
+dagger machine capacity
+```
+
+### Options
+
+```
+      --json   Print capacity as JSON
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
+
+## dagger machine inspect
+
+Show details for a VM reservation
+
+### Synopsis
+
+Use the name in the VM column of dagger machine ps. Use dagger trace with an owner trace ID to inspect its call.
+
+```
+dagger machine inspect NAME
+```
+
+### Options
+
+```
+      --json   Print VM details as JSON
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
+
+## dagger machine ps
+
+List VM reservations on the selected host
+
+### Synopsis
+
+Show VM reservations and owner trace IDs. Set DAGGER_MAC_HOST to select a remote Mac host over SSH.
+
+```
+dagger machine ps
+```
+
+### Options
+
+```
+      --json    Print one JSON object per snapshot
+      --watch   Refresh two seconds after each snapshot
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
+
+## dagger machine stop
+
+Stop a managed VM
+
+### Synopsis
+
+Use the name in the VM column of dagger machine ps. Stop blocks new work and waits for active work to finish. Use --force to allow interruption of active work.
+
+```
+dagger machine stop NAME
+```
+
+### Options
+
+```
+      --force   Allow interruption of active work
+```
+
+### Options inherited from parent commands
+
+```
+  -d, --debug                   Enable engine and trace diagnostics
+      --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
+      --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
+  -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
+```
+
+### SEE ALSO
+
+* [dagger machine](#dagger-machine)	 - Manage VM reservations
 
 ## dagger module
 
@@ -1626,7 +1855,7 @@ dagger module client add <module> [--sdk=SDK]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1666,7 +1895,7 @@ dagger module client list [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1709,7 +1938,7 @@ dagger module client rm <module> [--sdk=SDK]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1741,7 +1970,7 @@ dagger module client scope [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1789,7 +2018,7 @@ dagger module client update
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1833,7 +2062,7 @@ dagger module init SDK [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1884,7 +2113,7 @@ dagger module install github.com/shykes/daggerverse/hello@v0.3.0
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1908,7 +2137,7 @@ dagger module list [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -1955,7 +2184,7 @@ dagger module migrate [PATH] [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -1994,7 +2223,7 @@ dagger module recommend [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -2065,7 +2294,7 @@ dagger module settings [module] [key] [value...] [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2110,7 +2339,7 @@ dagger module uninstall hello
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2158,7 +2387,7 @@ dagger module update [NAME|SOURCE...] [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2190,7 +2419,7 @@ dagger module version NAME|SOURCE [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2234,7 +2463,7 @@ dagger sdk list [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2297,7 +2526,7 @@ dagger sdk scope is-module [BOOL] [flags]
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
       --path string             Select a scope by path instead of the workspace CWD
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2330,7 +2559,7 @@ dagger sdk scope list [flags]
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
       --path string             Select a scope by path instead of the workspace CWD
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2361,7 +2590,7 @@ dagger sdk scope name [NAME] [flags]
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
       --path string             Select a scope by path instead of the workspace CWD
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2392,7 +2621,7 @@ dagger sdk scope sdk [SDK] [flags]
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
       --path string             Select a scope by path instead of the workspace CWD
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2425,7 +2654,7 @@ dagger settings [module] [key] [value...]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2437,7 +2666,7 @@ dagger settings [module] [key] [value...]
 
 ## dagger shell
 
-Open a terminal for a container or directory in your project
+Open a terminal for a container, directory, or Mac in your project
 
 ```
 dagger shell [FILTERS] [OPTIONS]
@@ -2465,7 +2694,7 @@ dagger shell [FILTERS] [OPTIONS]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -2504,7 +2733,7 @@ dagger start [FILTERS] [OPTIONS]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -2551,7 +2780,7 @@ dagger module uninstall hello
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2607,7 +2836,7 @@ applies a named overlay; dagger.toml is the source of truth.
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2681,7 +2910,7 @@ dagger workspace cat PATH [PATH...] [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2734,7 +2963,7 @@ dagger workspace config [key] [value] [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2757,7 +2986,7 @@ dagger workspace config-file [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2780,7 +3009,7 @@ dagger workspace cwd [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2818,7 +3047,7 @@ dagger workspace doctor [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -2876,7 +3105,7 @@ dagger workspace exec [OPTIONS] [--] COMMAND [ARGS...] [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -2928,7 +3157,7 @@ dagger workspace export [PATH] -o DEST [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2970,7 +3199,7 @@ dagger workspace find [PATH...] [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -2996,7 +3225,7 @@ They do not load installed modules.
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3032,7 +3261,7 @@ dagger workspace git dirty [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3073,7 +3302,7 @@ dagger workspace git log [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3096,7 +3325,7 @@ dagger workspace git ref [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3119,7 +3348,7 @@ dagger workspace git sha [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3155,7 +3384,7 @@ dagger workspace git url [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3210,7 +3439,7 @@ dagger workspace grep PATTERN [PATH...] [flags]
   -i, --ignore-case          Ignore case when matching
       --json                 Print a JSON array of structured matches
       --multiline            Allow matches to span multiple lines
-      --shell-on-error       Open a shell when a container exec fails (needs an interactive terminal)
+      --shell-on-error       Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
 ```
 
 ### Options inherited from parent commands
@@ -3251,7 +3480,7 @@ dagger workspace ls [PATH...] [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3290,7 +3519,7 @@ dagger workspace main [NAME] [flags]
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
       --env string              Apply a named env overlay; writes target it, creating it if missing
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3336,7 +3565,7 @@ dagger workspace migrate [flags]
   -E, --no-exit                 Leave the TUI running after completion
       --progress string         Progress output format (auto, plain, tty, dots, logs, report) (default "auto")
   -q, --quiet count             Reduce verbosity (show progress, but clean up at the end)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
   -s, --silent                  Do not show progress at all
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
@@ -3380,7 +3609,7 @@ dagger workspace remotes [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)
@@ -3403,7 +3632,7 @@ dagger workspace root [flags]
 ```
   -d, --debug                   Enable engine and trace diagnostics
       --engine string           Select the engine: cloud, image://, container://, tcp://, tls://, ssh://, kube-pod://, unix:// (or set DAGGER_ENGINE; run 'dagger help engine' for details)
-  -i, --shell-on-error          Open a shell when a container exec fails (needs an interactive terminal)
+  -i, --shell-on-error          Open a shell when a Linux or Mac container command fails (needs an interactive terminal)
       --stop-timeout duration   How long services and execs get to stop after an interrupt (Ctrl-C, SIGTERM) before they are killed; 0 kills them at once. Overrides stopTimeout in the user config file (default 10s)
   -v, --verbose count           Increase verbosity (use -vv or -vvv for more)
   -W, --workspace string        Select the workspace location to load from (local path or git ref)

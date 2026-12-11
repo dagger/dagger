@@ -1,0 +1,128 @@
+syntax = "proto3";
+package dagger.mac;
+option go_package = "github.com/dagger/dagger/engine/session/mac";
+
+service Machines {
+  rpc Resolve(Requirements) returns (Environment);
+  // ResolveCache identifies a stable base without contacting or starting a VM.
+  rpc ResolveCache(Requirements) returns (Environment);
+  // PinActionState verifies access and keeps an action checkpoint for this session.
+  rpc PinActionState(ActionStatePinRequest) returns (ActionStatePinResponse);
+  rpc Prepare(Preparation) returns (State);
+  rpc StageFile(stream StageFileRequest) returns (StageFileResponse);
+  // The stream owns one operation. An affinity retains its VM across operations.
+  // Closing the send side ends the operation. The final status reports cleanup.
+  rpc Lease(stream LeaseRequest) returns (stream LeaseResponse);
+  rpc Connect(stream Bytes) returns (stream Bytes);
+  // A private lease advertises incoming connections to its service bindings.
+  rpc ServiceConnections(ServiceConnectionsRequest) returns (stream ServiceConnection);
+  // The metadata selects one pending connection from ServiceConnections.
+  rpc ServiceConnect(stream Bytes) returns (stream Bytes);
+  // Desktop holds an exclusive operation until the client closes its send side.
+  rpc Desktop(stream DesktopRequest) returns (stream DesktopResponse);
+}
+
+message Requirements {
+  string arch = 1;
+  string flavor = 2;
+  string macos_version = 3;
+  string xcode_version = 4;
+  bool private_machine = 5;
+}
+message Environment {
+  string id = 1;
+  bool snapshot = 2;
+  string arch = 3;
+  string macos_build = 4;
+  string xcode_build = 5;
+  string revision = 6;
+  bool capture_machine = 7;
+  bool private_machine = 8;
+  string action_state_scope = 9;
+  bool root_allowed = 10;
+}
+message ActionStatePinRequest {
+  string environment = 1;
+  // Empty when checking root access without a checkpoint.
+  string state = 2;
+  bool root = 3;
+}
+message ActionStatePinResponse {}
+message Command {
+  repeated string args = 1;
+  bool root = 2;
+  string cache_key = 3;
+  string file_digest = 4;
+  bool file_home = 5;
+}
+message StageFileRequest {
+  // The first message identifies the archive. The rest contain only data.
+  string environment = 1;
+  string digest = 2;
+  bytes data = 3;
+}
+message StageFileResponse {}
+message Preparation { string environment = 1; string parent = 2; Command command = 3; }
+message State {
+  string id = 1;
+  bool persistent = 2;
+}
+message LeaseRequest {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+  bool exclusive = 4;
+  map<string, string> secrets = 5;
+  string affinity = 6;
+  // The initial request reserves a private VM. A second request with only
+  // this field set commits VM state after the provider validates the outputs.
+  bool capture_machine = 7;
+  bool root = 8;
+  bool private_machine = 9;
+  // Legacy same-port bindings. Current providers reject these requests.
+  repeated ServiceBinding service_bindings = 10 [deprecated = true];
+  // Runtime-only credential for an Engine session reachable through the lease.
+  string nested_session_token = 11;
+  string nested_session_client_id = 12;
+  // Backend destinations for which the provider allocates listeners in the VM.
+  repeated ServiceBinding service_endpoints = 13;
+}
+message ServiceBinding {
+  // Identifies connections on the wire and must appear in names if set.
+  string alias = 1;
+  // Backend TCP ports. ServiceConnection reports a port from this list.
+  repeated uint32 ports = 2;
+  // All names in the VM for one endpoint. Older clients omit this field.
+  repeated string names = 3;
+  // TCP listener ports in the VM, in the same order as the backend ports.
+  repeated uint32 frontend_ports = 4;
+}
+message ServiceConnectionsRequest { string lease = 1; }
+message ServiceConnection {
+  string id = 1;
+  string alias = 2;
+  uint32 port = 3;
+}
+message LeaseResponse {
+  string id = 1;
+  string secret_file = 2;
+  State state = 3;
+  uint32 nested_session_port = 4;
+  // The requested service endpoints with their allocated listener ports in the VM.
+  repeated ServiceBinding service_endpoints = 5;
+}
+message Bytes { bytes data = 1; bool eof = 2; }
+message DesktopRequest {
+  string environment = 1;
+  string state = 2;
+  repeated Command replay = 3;
+  string affinity = 4;
+  // A non-empty root requires workspace archive frames after the first request.
+  string workspace_root = 5;
+  bytes archive = 6;
+  bool archive_end = 7;
+}
+message DesktopResponse {
+  uint32 port = 1;
+  string id = 2;
+}

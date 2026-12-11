@@ -1,0 +1,145 @@
+"""
+Build a resource bundle and check service access from a Mac VM.
+"""
+type NativeMac {
+  let arch: String! = ""
+  let macOSVersion: String! = ""
+
+  new(arch: String! = "", macOSVersion: String! = "") {
+    self.arch = arch
+    self.macOSVersion = macOSVersion
+    self
+  }
+
+  let machine: MacContainer! {
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion)
+  }
+
+  """
+  Compile two Go packages on a Mac and link them into an executable.
+  """
+  pub goBuild(source: Directory!): File! {
+    let archives = {{
+      first: compileGoPackage(source.file("first/first.go"), "first").sync,
+      second: compileGoPackage(source.file("second/second.go"), "second").sync,
+    }}
+    goBase
+      .withDirectory("runtime", goRuntime)
+      .withFile("compile", goCompiler)
+      .withFile("link", goTools.file("link"))
+      .withFile("main.go", source.file("main.go"))
+      .withFile("first.a", archives.first)
+      .withFile("second.a", archives.second)
+      .withFile("link-go.sh", Dagger.currentModule.source.file("link-go.sh"))
+      .withExec(["/bin/sh", "link-go.sh"])
+      .file("app")
+  }
+
+  let goArchive: File! {
+    Dagger.http("https://go.dev/dl/go1.26.3.darwin-arm64.tar.gz")
+  }
+
+  let goTools: Directory! {
+    goArchive.extract(include: [
+      "go/pkg/tool/darwin_arm64/compile",
+      "go/pkg/tool/darwin_arm64/link",
+    ]).directory("go/pkg/tool/darwin_arm64")
+  }
+
+  let goCompiler: File! {
+    goTools.file("compile")
+  }
+
+  let goBase: MacContainer! {
+    Dagger.mac(arch: "arm64", macOSVersion: macOSVersion)
+  }
+
+  let goRuntime: Directory! {
+    goBase
+      .withFile("go.tar.gz", goArchive)
+      .withFile("prepare-go-runtime.sh", Dagger.currentModule.source.file("prepare-go-runtime.sh"))
+      .withExec(["/bin/sh", "prepare-go-runtime.sh"])
+      .directory("runtime")
+  }
+
+  let compileGoPackage(source: File!, name: String!): File! {
+    let archive = name + ".a"
+    goBase
+      .withFile("compile", goCompiler)
+      .withFile(name + ".go", source)
+      .withExec(
+        [
+          "/bin/sh", "-ec",
+          "exec ./compile -trimpath \"$PWD=>$1\" -p \"$1\" -pack -o \"$2.a\" \"$2.go\"",
+          "compile", "example.com/native-mac-demo/" + name, name,
+        ],
+      )
+      .file(archive)
+  }
+
+  """
+Return a resource bundle with a validated binary property list.
+  """
+  pub bundle(resources: Directory!, info: File!): Directory! {
+    packageBundle(resources, info).directory("NativeInfo.bundle")
+  }
+
+  """
+Return the property list validation report from the bundle build.
+  """
+  pub validationReport(resources: Directory!, info: File!): File! {
+    packageBundle(resources, info).file("validation.txt")
+  }
+
+  """
+Print the OS, architecture, OS version, and a new UUID from the leased Mac.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub identity: String! {
+    machine
+      .withExec([
+        "/bin/sh", "-ec", "/usr/bin/uname -sm; /usr/bin/sw_vers -productVersion; /usr/bin/uuidgen",
+      ], noCache: true)
+      .stdout
+  }
+
+  """
+  Check service access from a Mac command.
+  Bind two HTTP services that both listen on TCP port 4242.
+  Return each allocated VM URL and verify which service answers.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  pub serviceBindings: String! {
+    machine
+      .withServiceBinding("first", httpService("first"))
+      .withServiceBinding("second", httpService("second"))
+      .withServiceEndpointVariable("FIRST_URL", "first", 4242, scheme: "http")
+      .withServiceEndpointVariable("SECOND_URL", "second", 4242, scheme: "http")
+      .withFile("check.sh", Dagger.currentModule.source.file("check-service-bindings.sh"))
+      .withExec(["/bin/sh", "check.sh"], noCache: true)
+      .stdout
+  }
+
+  let httpService(body: String!): Service! {
+    Dagger.container.from("python:3.13-alpine")
+      .withNewFile("/www/index.html", body)
+      .withExposedPort(4242)
+      .asService(args: ["python", "-m", "http.server", "4242", "--directory", "/www"])
+  }
+
+  let packageBundle(resources: Directory!, info: File!): MacContainer! {
+    machine
+      .withDirectory("resources", resources)
+      .withFile("Info.plist", info)
+      .withExec([
+        "/bin/sh", "-ec",
+        "/bin/mkdir -p NativeInfo.bundle/Contents/Resources\n" +
+          "/usr/bin/plutil -convert binary1 -o NativeInfo.bundle/Contents/Info.plist Info.plist\n" +
+          "/bin/cp -R resources/. NativeInfo.bundle/Contents/Resources/",
+      ])
+      .withExec([
+        "/bin/sh", "-ec",
+        "/usr/bin/plutil -lint NativeInfo.bundle/Contents/Info.plist > validation.txt",
+      ])
+  }
+}

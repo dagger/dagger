@@ -345,7 +345,7 @@ func artifactPreviewCommand(args []string, definitions artifact.Dimensions, path
 			cmd = candidate
 		}
 	}
-	if cmd == nil || !slices.Contains([]string{"check", "generate", "list"}, cmd.Name()) {
+	if cmd == nil || !slices.Contains([]string{"check", "generate", "shell", "list"}, cmd.Name()) {
 		return nil, "", nil, fmt.Errorf("unsupported preview command %q", args[0])
 	}
 	remaining := args[1:]

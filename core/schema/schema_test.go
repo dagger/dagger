@@ -337,6 +337,9 @@ func TestSchemaJSONScrubbing(t *testing.T) {
 	requireWorkspaceArgument(t, full.Schema)
 	require.NotNil(t, full.Schema.Types.Get("Host"))
 	require.NotNil(t, schemaField(full.Schema.Query(), "host"))
+	require.NotNil(t, full.Schema.Types.Get("HostMachine"))
+	require.NotNil(t, full.Schema.Types.Get("HostMachineCapacity"))
+	require.NotNil(t, full.Schema.Types.Get("HostMachineInventory"))
 
 	t.Run("module and client policies", func(t *testing.T) {
 		moduleHiddenTypes := append([]string{}, core.TypesToIgnoreForModuleIntrospection...)
@@ -359,6 +362,9 @@ func TestSchemaJSONScrubbing(t *testing.T) {
 		requireWorkspaceArgument(t, moduleSchema.Schema)
 		require.Nil(t, moduleSchema.Schema.Types.Get("Host"))
 		require.Nil(t, schemaField(moduleSchema.Schema.Query(), "host"))
+		require.Nil(t, moduleSchema.Schema.Types.Get("HostMachine"))
+		require.Nil(t, moduleSchema.Schema.Types.Get("HostMachineCapacity"))
+		require.Nil(t, moduleSchema.Schema.Types.Get("HostMachineInventory"))
 
 		clientSchema := decodeSchemaResponse(t, fullJSON)
 		require.NotNil(t, schemaField(clientSchema.Schema.Query(), "currentWorkspace"))

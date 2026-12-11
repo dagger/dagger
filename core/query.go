@@ -69,6 +69,8 @@ type SpecificClientAttachableConnOpts struct {
 	// IfAvailable returns ok=false instead of waiting when the client currently
 	// has no active session attachables.
 	IfAvailable bool
+	// CurrentClientOnly requires the held execution scope and its own attachables.
+	CurrentClientOnly bool
 }
 
 // APIs from the server+session+client that are needed by core APIs
@@ -290,7 +292,7 @@ type Server interface {
 type queryKey struct{}
 
 func ContextWithQuery(ctx context.Context, q *Query) context.Context {
-	return context.WithValue(ctx, queryKey{}, q)
+	return dagql.WithMacProvisioningAccess(context.WithValue(ctx, queryKey{}, q), ObservePrivateMac)
 }
 
 func CurrentQuery(ctx context.Context) (*Query, error) {

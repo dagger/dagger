@@ -55,8 +55,8 @@ func (proof *partDelegationProof) currentLocked(c *Cache, source *PartSourceLeas
 		return false
 	}
 	return source.sessionID != "" &&
-		c.sessionSatisfiesResourceRequirementsLocked(source.sessionID, row) &&
-		c.sessionSatisfiesResourceRequirementsLocked(source.sessionID, proof.parent) &&
+		c.resultResourcesSatisfiedLocked(source.resourceScope(), row) &&
+		c.resultResourcesSatisfiedLocked(source.resourceScope(), proof.parent) &&
 		containsPart([]PersistedPartAddress{proof.target}, source.target) &&
 		containsPart([]PersistedPartAddress{proof.source}, source.descriptor.Address)
 }
@@ -131,7 +131,8 @@ func (c *Cache) selectDemandPartSource(ctx context.Context, receiver AnyResult, 
 		c.egraphMu.Unlock()
 		return nil, nil, fmt.Errorf("part delegation: receiver %d has no distinct exact direct parent %d", row.id, mapping.ParentResultID)
 	}
-	if !c.sessionSatisfiesResourceRequirementsLocked(session, row) || !c.sessionSatisfiesResourceRequirementsLocked(session, parent) {
+	scope := resultResourceScopeFromContext(ctx, session)
+	if !c.resultResourcesSatisfiedLocked(scope, row) || !c.resultResourcesSatisfiedLocked(scope, parent) {
 		c.egraphMu.Unlock()
 		return nil, nil, fmt.Errorf("part delegation: requesting session lacks parent resources")
 	}
@@ -139,7 +140,7 @@ func (c *Cache) selectDemandPartSource(ctx context.Context, receiver AnyResult, 
 	facts := c.partFactsLocked(parent)
 	c.incrementIncomingOwnershipLocked(ctx, parent)
 	c.egraphMu.Unlock()
-	hold := &PartSourceLease{cache: c, source: parent, sourceID: uint64(parent.id), sessionID: session, target: clonePartAddress(address)}
+	hold := &PartSourceLease{cache: c, source: parent, sourceID: uint64(parent.id), sessionID: session, macAuthority: scope.macAuthority, target: clonePartAddress(address)}
 	defer func() {
 		if hold != nil {
 			rerr = errors.Join(rerr, hold.Release(ctx))

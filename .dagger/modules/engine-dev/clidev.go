@@ -23,6 +23,8 @@ var cliDevSourceIgnore = []string{
 	"!**/*.sql",
 	"!core/prompts/*.md",
 	"!core/sdk/sdkmeta/sdks.json",
+	"!engine/session/mac/worker/**",
+	"!engine/macexec/*.pl",
 }
 
 // The engine's source as cli-dev takes it: what a CLI of this source is built

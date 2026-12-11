@@ -1,0 +1,9 @@
+kind: Experimental
+body: |
+  Run native macOS commands in a MacContainer on a local or remote Mac VM host.
+  Pass Dagger files and directories into the VM, return build artifacts, open a
+  terminal, or expose a desktop as a service.
+time: 2026-12-04T21:20:00Z
+custom:
+  Author: shykes
+  PR: "15333"

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	ctrdmount "github.com/containerd/containerd/v2/core/mount"
 	containerdfs "github.com/containerd/continuity/fs"
@@ -2077,8 +2078,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			_ = releaseOutputRefs()
 		}()
 
+		unscopedMacOutput := false
 		defer func() {
-			if rerr == nil {
+			if rerr == nil || unscopedMacOutput {
 				return
 			}
 
@@ -2410,11 +2412,15 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		recordBoundServiceFQDNs(execMD, container.Services, runningSvcs)
 
 		execCtx := ctx
+		var usedMac *atomic.Bool
+		if opts.ExperimentalPrivilegedNesting || opts.DaggerInDaggerNewSession {
+			execCtx, usedMac = engine.WithNestedMacUse(execCtx)
+		}
 		var cancelExec context.CancelCauseFunc
 		var serviceErrCh <-chan error
 		stopServiceMonitors := func() {}
 		if len(runningSvcs) > 0 {
-			execCtx, cancelExec = context.WithCancelCause(ctx)
+			execCtx, cancelExec = context.WithCancelCause(execCtx)
 			serviceErrCh, stopServiceMonitors = monitorServiceBindings(ctx, container.Services, runningSvcs, cancelExec)
 			defer cancelExec(nil)
 			defer stopServiceMonitors()
@@ -2496,6 +2502,12 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			<-execErrCh
 		}
 		stopServiceMonitors()
+		if usedMac != nil && usedMac.Load() {
+			if err := container.RequireMacProvisioningAuthority(ctx); err != nil {
+				unscopedMacOutput = true
+				return err
+			}
+		}
 
 		var invalidateErr error
 		for i, ctrMount := range inputMounts {
@@ -2533,6 +2545,27 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		return nil
 	})
+}
+
+// RequireMacProvisioningAuthority restricts the exec result to the provider
+// owner before the exec makes its outputs available.
+func (container *Container) RequireMacProvisioningAuthority(ctx context.Context) error {
+	if err := ObservePrivateMac(ctx); err != nil {
+		return err
+	}
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	var marker dagql.Result[dagql.Typed]
+	if err := srv.Select(ctx, srv.Root(), &marker, dagql.Selector{Field: "__macProvisioningResource"}); err != nil {
+		return err
+	}
+	host := container.PartHostBinding()
+	if host == nil {
+		return fmt.Errorf("Mac-dependent exec has no cache result to scope")
+	}
+	return host.AddDependencies(ctx, []dagql.AnyResult{marker})
 }
 
 // terminalFailureMount returns the terminal container's mount for a writable

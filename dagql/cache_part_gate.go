@@ -434,7 +434,7 @@ type SourceCheck struct {
 	gateRevision   uint64
 	candidates     []partCandidate
 	lookup         partLookup
-	sessionID      string
+	resourceScope  resultResourceScope
 	demand         *PartDemandState
 	demandRevision uint64
 	checked        bool

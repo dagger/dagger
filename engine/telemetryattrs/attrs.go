@@ -1497,3 +1497,10 @@ type EngineRestorePart struct {
 	PrepareLockWaits map[string]int64 `json:"prepareLockWaits,omitempty"`
 	DecodeWait       int64            `json:"decodeWait,omitempty"`
 }
+
+const (
+	MacSimulatorScopeAttr         = "dagger.io/mac.simulator.scope"
+	MacSimulatorSamplesAttr       = "dagger.io/mac.simulator.samples"
+	MacSimulatorCPUSampled        = "dagger.io/mac.simulator.cpu.sampled"
+	MacSimulatorPeakSumRSSSampled = "dagger.io/mac.simulator.memory.rss_peak_sampled"
+)

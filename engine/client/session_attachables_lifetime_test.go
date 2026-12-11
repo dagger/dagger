@@ -17,6 +17,7 @@ import (
 
 	"github.com/Khan/genqlient/graphql"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -228,6 +229,25 @@ func TestSessionClosedByEngineReportsCause(t *testing.T) {
 			require.NotContains(t, err.Error(), "unexpected request")
 		})
 	}
+}
+
+func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
+	t.Setenv("DAGGER_MAC_HOST", "test-mac")
+	t.Setenv("PATH", t.TempDir())
+	host, err := mac.NewVMHostAttachable(t.Context(), "test", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = host.Close() })
+
+	clientConn, engineConn := net.Pipe()
+	c := &Client{
+		internalCtx: t.Context(), closeCtx: t.Context(), eg: new(errgroup.Group),
+		sessionSrv: NewSessionAttachablesServer(t.Context(), clientConn, host),
+	}
+	c.runSessionAttachables()
+	require.NoError(t, engineConn.Close())
+	require.NoError(t, c.eg.Wait())
+	_, err = host.Resolve(t.Context(), &mac.Requirements{})
+	require.ErrorIs(t, err, grpc.ErrClientConnClosing)
 }
 
 func TestSessionClosedByEngineDuringShutdownIsNotLost(t *testing.T) {

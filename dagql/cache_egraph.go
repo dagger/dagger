@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
@@ -790,6 +791,10 @@ func (c *Cache) appendTermSetResultsLocked(candidates *set.TreeSet[*sharedResult
 }
 
 func (c *Cache) sessionSatisfiesResourceRequirementsLocked(sessionID string, res *sharedResult) bool {
+	return c.resultResourcesSatisfiedLocked(resultResourceScope{sessionID: sessionID}, res)
+}
+
+func (c *Cache) resultResourcesSatisfiedLocked(scope resultResourceScope, res *sharedResult) bool {
 	if res == nil || res.requiredSessionResources == nil || res.requiredSessionResources.Empty() {
 		return true
 	}
@@ -797,12 +802,21 @@ func (c *Cache) sessionSatisfiesResourceRequirementsLocked(sessionID string, res
 	// The set is immutable once published (BindSessionResource replaces it),
 	// so it can be read after sessionMu is dropped.
 	c.sessionMu.Lock()
-	available := c.sessionHandlesBySession[sessionID]
+	available := c.sessionHandlesBySession[scope.sessionID]
 	c.sessionMu.Unlock()
-	if available == nil {
-		return false
+	if res.flags.Load()&entryMacProvisioningScoped == 0 {
+		return available != nil && available.Subset(res.requiredSessionResources)
 	}
-	return available.Subset(res.requiredSessionResources)
+	for handle := range res.requiredSessionResources.Items() {
+		if authority, scoped := strings.CutPrefix(string(handle), macProvisioningResourcePrefix); scoped {
+			if scope.macAuthority == "" || authority != scope.macAuthority {
+				return false
+			}
+		} else if available == nil || !available.Contains(handle) {
+			return false
+		}
+	}
+	return true
 }
 
 // sessionStillSatisfiesResourceRequirements re-runs the lookup filter after
@@ -825,7 +839,7 @@ func (c *Cache) sessionStillSatisfiesResourceRequirements(ctx context.Context, s
 	}
 	read := c.lookupReadLockGraph(ctx)
 	defer read.Unlock()
-	return c.sessionSatisfiesResourceRequirementsLocked(sessionID, res)
+	return c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), res)
 }
 
 // selectLookupCandidateForSessionLocked returns the first candidate the
@@ -833,7 +847,7 @@ func (c *Cache) sessionStillSatisfiesResourceRequirements(ctx context.Context, s
 // one: that value is the session's own outcome, which an entry another
 // session made doesn't stand for. A bound candidate the session may use is
 // bound to that session, since only it holds the handle.
-func (c *Cache) selectLookupCandidateForSessionLocked(sessionID string, candidates *set.TreeSet[*sharedResult]) *sharedResult {
+func (c *Cache) selectLookupCandidateForSessionLocked(scope resultResourceScope, candidates *set.TreeSet[*sharedResult]) *sharedResult {
 	if candidates == nil {
 		return nil
 	}
@@ -842,7 +856,7 @@ func (c *Cache) selectLookupCandidateForSessionLocked(sessionID string, candidat
 		if first != nil && res.boundSession == "" {
 			continue
 		}
-		if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) || !servableLocked(res) {
+		if !c.resultResourcesSatisfiedLocked(scope, res) || !servableLocked(res) {
 			continue
 		}
 		if res.boundSession != "" {
@@ -1088,7 +1102,8 @@ func (c *Cache) lookupCacheForRequestLocked(
 		match = c.lookupMatchForCallLocked(req.ResultCall, requestDigest, requestSelf, requestInputs, nowUnix)
 	}
 	c.traceLookupAttempt(ctx, requestDigest.String(), match.selfDigest.String(), match.inputDigests, req.IsPersistable)
-	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
+	scope := resultResourceScopeFromContext(ctx, sessionID)
+	hitRes := c.selectLookupCandidateForSessionLocked(scope, match.candidates)
 
 	// Fill the request's cache-evidence carrier (when armed) with the facts
 	// that exist only at this decision point; plain field writes of values
@@ -1111,7 +1126,7 @@ func (c *Cache) lookupCacheForRequestLocked(
 			// for a part no source could supply.
 			if match.candidates != nil {
 				for res := range match.candidates.Items() {
-					if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
+					if !c.resultResourcesSatisfiedLocked(scope, res) {
 						ev.MissIncompatibleCandidates = true
 						ev.MissIncompatibleRemote = ev.MissIncompatibleRemote || res.imported
 					} else {
@@ -1753,7 +1768,7 @@ func (c *Cache) resultIDForCall(ctx context.Context, sessionID string, frame *Re
 	read := c.readGraph(ctx, workLookup)
 	defer read.Unlock()
 	match := c.lookupMatchForCallLocked(frame, requestDigest, requestSelf, requestInputs, time.Now().Unix())
-	if res := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates); res != nil {
+	if res := c.selectLookupCandidateForSessionLocked(resultResourceScopeFromContext(ctx, sessionID), match.candidates); res != nil {
 		return res.id, nil
 	}
 	return 0, fmt.Errorf("resolve result ID for call: no attached result for %s", requestDigest)

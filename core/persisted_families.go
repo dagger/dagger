@@ -23,6 +23,9 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	{Name: "core.RemoteGitMirror", Typed: (*RemoteGitMirror)(nil), Visitor: persistedRemoteGitMirrorVisitor, Transfer: foreignFamilyCodec("RemoteGitMirror")},
 
 	// Module, workspace and action state.
+	{Name: "core.Mac", Typed: (*Mac)(nil), Visitor: persistedMacVisitor},
+	{Name: "core.MacContainer", Typed: (*MacContainer)(nil), Visitor: persistedMacTenantVisitor},
+	{Name: "core.MacTenant", Typed: (*MacTenant)(nil), Visitor: persistedMacTenantVisitor},
 	{Name: "core.Module", Typed: (*Module)(nil), Visitor: persistedModuleVisitor},
 	{Name: "core.ModuleSource", Typed: (*ModuleSource)(nil), Visitor: persistedModuleSourceVisitor, Transfer: foreignFamilyCodec("ModuleSource")},
 	{Name: "core.ModuleObject", Typed: (*ModuleObject)(nil), Visitor: persistedModuleObjectVisitor},

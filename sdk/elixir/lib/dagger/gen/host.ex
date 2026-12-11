@@ -98,6 +98,48 @@ defmodule Dagger.Host do
   end
 
   @doc """
+  Inspect a VM reservation on the current client's host.
+  """
+  @spec machine(t(), String.t()) :: Dagger.HostMachine.t()
+  def machine(%__MODULE__{} = host, name) do
+    query_builder =
+      host.query_builder |> QB.select("machine") |> QB.put_arg("name", name)
+
+    %Dagger.HostMachine{
+      query_builder: query_builder,
+      client: host.client
+    }
+  end
+
+  @doc """
+  Read VM capacity from the current client's host.
+  """
+  @spec machine_capacity(t()) :: Dagger.HostMachineCapacity.t()
+  def machine_capacity(%__MODULE__{} = host) do
+    query_builder =
+      host.query_builder |> QB.select("machineCapacity")
+
+    %Dagger.HostMachineCapacity{
+      query_builder: query_builder,
+      client: host.client
+    }
+  end
+
+  @doc """
+  List VM reservations on the current client's host and report any inventory warnings.
+  """
+  @spec machine_inventory(t()) :: Dagger.HostMachineInventory.t()
+  def machine_inventory(%__MODULE__{} = host) do
+    query_builder =
+      host.query_builder |> QB.select("machineInventory")
+
+    %Dagger.HostMachineInventory{
+      query_builder: query_builder,
+      client: host.client
+    }
+  end
+
+  @doc """
   Creates a service that forwards traffic to a specified address via the host.
   """
   @spec service(t(), [Dagger.PortForward.t()], [{:host, String.t() | nil}]) :: Dagger.Service.t()
@@ -112,6 +154,23 @@ defmodule Dagger.Host do
       query_builder: query_builder,
       client: host.client
     }
+  end
+
+  @doc """
+  Stop a VM reservation on the current client's host.
+  """
+  @spec stop_machine(t(), String.t(), [{:force, boolean() | nil}]) :: :ok | {:error, term()}
+  def stop_machine(%__MODULE__{} = host, name, optional_args \\ []) do
+    query_builder =
+      host.query_builder
+      |> QB.select("stopMachine")
+      |> QB.put_arg("name", name)
+      |> QB.maybe_put_arg("force", optional_args[:force])
+
+    case Client.execute(host.client, query_builder) do
+      {:ok, _} -> :ok
+      error -> error
+    end
   end
 
   @doc """

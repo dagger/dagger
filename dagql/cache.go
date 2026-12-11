@@ -1003,6 +1003,7 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		return false, nil
 	}
 	res.requiredSessionResources = reqs
+	res.updateMacProvisioningResourceFlag()
 	res.requiredSessionResourcesGen.Add(1)
 	return true, nil
 }
@@ -1367,7 +1368,9 @@ func (c *Cache) captureSessionResultInstallSpan(ctx context.Context, sessionID s
 	if shared == nil || shared.id == 0 {
 		return
 	}
-	spanCtx := trace.SpanContextFromContext(ctx)
+	// Dependency attachment can run under a profiling span. Link later
+	// evaluation to the API call that installed the result.
+	spanCtx := UserFacingSpanContext(ctx)
 	if !spanCtx.IsValid() {
 		return
 	}
@@ -2952,6 +2955,12 @@ type Cache struct {
 	nextOfferOwnerID offerOwnerID
 	// callsMu protects in-flight call bookkeeping and arbitrary in-memory call maps.
 	callsMu sync.Mutex
+	// The hint index learns which inputs a call's resolver has used. It is
+	// independent of result ownership and e-graph equivalence.
+	observedHintsMu         sync.Mutex
+	observedHints           map[digest.Digest][]string
+	structuralObservedHints map[digest.Digest][]*observedSelectorHint
+	pureObservedFailures    map[observedFailureKey]string
 	// sessionMu protects per-session tracked cache-backed results, arbitrary
 	// values, resources, and telemetry maps. Hot operation admission uses the
 	// per-session atomic lifecycle records below instead of this global mutex.
@@ -3464,6 +3473,14 @@ type cacheUsageMayChange interface {
 	CacheUsageMayChange() bool
 }
 
+const (
+	// entryRecipeRunLogged marks a record from another engine with no offer
+	// that has already been logged as running its recipe again.
+	entryRecipeRunLogged uint32 = 1 << iota
+	// entryMacProvisioningScoped marks requirements tied to a Mac provisioning authority.
+	entryMacProvisioningScoped
+)
+
 // sharedResult holds cache-entry state and shared payload published to per-call Result values.
 type sharedResult struct {
 	inlineBorrow *PartHost
@@ -3594,10 +3611,8 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
+	// flags share one atomic word to keep the entry in its heap size class.
+	flags atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value
@@ -3634,8 +3649,7 @@ type sharedResult struct {
 	// set it and storeResultCall holds to read it; id, which putResultLocked's
 	// callers write under egraphMu alone, can't be read there. A plain bool
 	// because it sits in the padding after the bools above, where the entry
-	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
-	// bytes and doesn't fit. See registeredFrameReplacements.
+	// has room (TestAnEntryFitsGosSizeClassOf576Bytes). See registeredFrameReplacements.
 	registered bool
 
 	onRelease OnReleaseFunc
@@ -4421,6 +4435,9 @@ type ongoingCall struct {
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
 	borrowed                *borrowedResults
+	observations            *observedCall
+	observedInputs          []ObservedInput
+	observedPublication     *observedPublication
 	initCompletedResultOnce sync.Once
 	handoffHoldActive       bool
 	initCompletedResultErr  error
@@ -4630,7 +4647,7 @@ func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID st
 // attachment, so adoption must never swap to a result whose attachment could
 // still fail. It only reads the e-graph: the caller holds egraphMu for
 // reading or writing.
-func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sharedResult, nowUnix int64, requireCleanAttachment bool) *sharedResult {
+func (c *Cache) canonicalEquivalentSharedResultLocked(scope resultResourceScope, res *sharedResult, nowUnix int64, requireCleanAttachment bool) *sharedResult {
 	if res == nil || res.id == 0 {
 		return nil
 	}
@@ -4649,7 +4666,7 @@ func (c *Cache) canonicalEquivalentSharedResultLocked(sessionID string, res *sha
 		candidates = clean
 	}
 
-	if canonical := c.selectLookupCandidateForSessionLocked(sessionID, candidates); canonical != nil {
+	if canonical := c.selectLookupCandidateForSessionLocked(scope, candidates); canonical != nil {
 		return canonical
 	}
 	return res
@@ -5436,6 +5453,7 @@ func (r Result[T]) WithContentDigest(ctx context.Context, contentDigest digest.D
 		r.shared.snapshotState().ownerLinks = state.snapshotOwnerLinks
 	}
 	frame = r.shared.loadResultCall()
+	r.shared.updateMacProvisioningResourceFlag()
 	replaced := false
 	for i, extra := range frame.ExtraDigests {
 		if extra.Label != call.ExtraDigestLabelContent {
@@ -5544,6 +5562,7 @@ func (r Result[T]) WithSessionResourceHandle(ctx context.Context, handle Session
 	if frame != nil {
 		r.shared.storeResultCall(frame.fork())
 	}
+	r.shared.updateMacProvisioningResourceFlag()
 	return r, nil
 }
 
@@ -6071,6 +6090,10 @@ func (c *Cache) evaluateOne(ctx context.Context, res AnyResult) (rerr error) {
 	if shared == nil {
 		return nil
 	}
+	if err := c.observeMacProvisioningAccess(ctx, res); err != nil {
+		waiterOp.finish(false)
+		return err
+	}
 	defer func() {
 		if waiterOp.finish(rerr == nil) {
 			rerr = fmt.Errorf("evaluate: %w: %q", ErrCacheSessionReleased, waiterOp.sessionID)
@@ -6086,6 +6109,9 @@ func (c *Cache) evaluateOne(ctx context.Context, res AnyResult) (rerr error) {
 	for {
 		watch.again(ctx, shared, PersistedPartAddress{})
 		err := c.evaluateResolved(ctx, res, shared, nil)
+		if accessErr := c.observeMacProvisioningAccess(ctx, res); accessErr != nil {
+			return accessErr
+		}
 		if partCanReselect(err) {
 			watch.refused(err)
 			continue
@@ -6109,6 +6135,10 @@ func (c *Cache) EvaluateParts(ctx context.Context, res AnyResult, parts ...PartK
 	if shared == nil {
 		return nil
 	}
+	if err := c.observeMacProvisioningAccess(ctx, res); err != nil {
+		waiterOp.finish(false)
+		return err
+	}
 	defer func() {
 		if waiterOp.finish(rerr == nil) {
 			rerr = fmt.Errorf("evaluate: %w: %q", ErrCacheSessionReleased, waiterOp.sessionID)
@@ -6124,6 +6154,9 @@ func (c *Cache) EvaluateParts(ctx context.Context, res AnyResult, parts ...PartK
 	for {
 		watch.again(ctx, shared, PersistedPartAddress{})
 		err := c.evaluateResolved(ctx, res, shared, parts)
+		if accessErr := c.observeMacProvisioningAccess(ctx, res); accessErr != nil {
+			return accessErr
+		}
 		if partCanReselect(err) {
 			watch.refused(err)
 			continue
@@ -7321,13 +7354,61 @@ func (c *Cache) GetOrInitCall(
 	if err != nil {
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
-	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn)
+	if req != nil && req.ResultCall != nil {
+		if err := c.observeMacProvisioningRef(ctx, req.Receiver); err != nil {
+			op.finish(false)
+			return nil, err
+		}
+	}
+	prepared := req
+	if req != nil && req.ResultCall != nil && req.ResolveObservedInputs != nil {
+		prepared, err = c.prepareObservedCall(ctx, req)
+		if err != nil {
+			op.finish(false)
+			return nil, fmt.Errorf("prepare observed inputs: %w", err)
+		}
+	}
+	var callFrame *ResultCall
+	if req != nil {
+		callFrame = req.ResultCall
+	}
+	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, prepared, callFrame, fn)
+	// A call that materializes an input can fail after it discovers a Mac
+	// dependency. Check inputs even when there is no result to authorize.
+	if req != nil && req.ResultCall != nil {
+		if err := c.observeMacProvisioningRef(ctx, req.Receiver); err != nil {
+			op.finish(false)
+			return nil, err
+		}
+		if callErr != nil {
+			if err := c.observeMacProvisioningCallError(ctx, prepared); err != nil {
+				op.finish(false)
+				return nil, err
+			}
+		}
+	}
+	if prepared != req {
+		req.ObservedInputs = prepared.ObservedInputs
+		req.EffectiveResultCall = prepared.EffectiveResultCall
+		if req.DoNotCache {
+			req.ObservedInputs = prepared.observations.load()
+		}
+		if req.OnObservedInputs != nil && len(req.ObservedInputs) != 0 {
+			if err := req.OnObservedInputs(ctx, req.ObservedInputs); callErr == nil {
+				callErr = err
+			}
+		}
+	}
 	var hit *CacheDecision
 	if callErr == nil {
-		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
+		if ev := prepared.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
 			// The hit's own work goes on to its return (CacheDecision.HitLoad).
 			hit = ev
 			ctx = withHitLoad(ctx, ev.hitLoad)
+		}
+		if err := c.observeMacProvisioningAccess(ctx, res); err != nil {
+			op.finish(false)
+			return nil, err
 		}
 		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
@@ -7345,6 +7426,7 @@ func (c *Cache) getOrInitCall(
 	sessionID string,
 	resolver TypeResolver,
 	req *CallRequest,
+	callFrame *ResultCall,
 	fn func(context.Context) (AnyResult, error),
 ) (AnyResult, error) {
 	// Native wcprof is deliberately NOT filtered by profile-skip: it is opt-in / dev-only,
@@ -7352,6 +7434,9 @@ func (c *Cache) getOrInitCall(
 	// records the reflection/introspection class too. Only the OTel second source
 	// (volume-constrained, always-on) skips that class. ProfileSkip never reaches a
 	// native profiling check.
+	if req != nil {
+		ctx = withQualifiedOwnCallSpan(ctx, callFrame, req.ResultCall)
+	}
 	if !wcprof.Enabled(ctx) || req == nil || req.ResultCall == nil {
 		return c.getOrInitCallTakingOver(ctx, sessionID, resolver, req, fn, nil)
 	}
@@ -7394,10 +7479,22 @@ func (c *Cache) getOrInitCall(
 	case outcome == wcprof.OutcomeNone:
 		outcome = wcprof.OutcomeOK
 	}
-	if !handOverCallOpEnd(ctx, req.ResultCall, profOp, outcome, profResultID(res)) {
+	if !handOverCallOpEnd(ctx, callFrame, profOp, outcome, profResultID(res)) {
 		profOp.EndWithResult(outcome, profResultID(res))
 	}
 	return res, err
+}
+
+// withQualifiedOwnCallSpan keeps the server's span associated with its call
+// when observed inputs give the request a new frame.
+func withQualifiedOwnCallSpan(ctx context.Context, base, qualified *ResultCall) context.Context {
+	if base != qualified {
+		if span, ok := ctx.Value(ownCallSpanKey{}).(ownCallSpanValue); ok && span.call == base {
+			span.call = qualified
+			ctx = context.WithValue(ctx, ownCallSpanKey{}, span)
+		}
+	}
+	return ctx
 }
 
 // maxSharedCallTakeovers bounds how many times one invocation takes over a
@@ -7533,7 +7630,7 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
-		val, err := fn(ctx)
+		val, err := fn(withObservedCall(ctx, req.observations))
 		if err != nil {
 			return nil, err
 		}
@@ -7565,6 +7662,7 @@ func (c *Cache) getOrInitCallInner(
 			detached.sessionResourceHandle = shared.sessionResourceHandle
 			if shared.requiredSessionResources != nil {
 				detached.requiredSessionResources = shared.requiredSessionResources.Copy()
+				detached.updateMacProvisioningResourceFlag()
 			}
 		}
 		if onReleaser, ok := UnwrapAs[OnReleaser](val); ok {
@@ -7650,6 +7748,9 @@ func (c *Cache) getOrInitCallInner(
 		return nil, err
 	}
 	if hit {
+		if req.observations != nil {
+			req.EffectiveResultCall = req.ResultCall
+		}
 		if ev != nil {
 			// The lookup fact only: a hit on a still-pending lazy shell stays
 			// outcome=hit while dag.pending/dag.cached keep the evaluation
@@ -7659,6 +7760,10 @@ func (c *Cache) getOrInitCallInner(
 		c.captureSessionLazySpanContext(ctx, sessionID, hitRes)
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
 		return hitRes, nil
+	}
+	if req.observations != nil {
+		req.ObservedInputs = nil
+		req.EffectiveResultCall = nil
 	}
 	if lookup := c.noteRemoteMiss(req, callDigest, requestSelf, requestInputs); ev != nil {
 		ev.MissRemoteLookup = lookup
@@ -7694,7 +7799,18 @@ func (c *Cache) getOrInitCallInner(
 				ev.Outcome = CacheOutcomeJoined
 			}
 			profOp.SetOutcomeHint(wcprof.OutcomeJoined)
-			return c.wait(ctx, sessionID, resolver, oc, req, true)
+			joined, err := c.wait(ctx, sessionID, resolver, oc, req, true)
+			if req.observations != nil && ctx.Err() == nil && !observationsCurrent(ctx, req) {
+				// The producer used inputs that this caller cannot reuse.
+				// Execute once with this caller's own resolver and scope.
+				req.ConcurrencyKey = ""
+				req.observations.runtimeNonce = ""
+				base := req.ResultCall
+				req.ResultCall = observedFrame(base, req.observations.nonce)
+				ctx = withQualifiedOwnCallSpan(ctx, base, req.ResultCall)
+				return c.getOrInitCallInner(ctx, sessionID, resolver, req, fn, profOp)
+			}
+			return joined, err
 		}
 	}
 
@@ -7756,6 +7872,7 @@ func (c *Cache) getOrInitCallInner(
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
+	sharedWorkCtx = withObservedCall(sharedWorkCtx, req.observations)
 	oc := &ongoingCall{
 		callConcurrencyKeys:     callConcKeys,
 		ttlSeconds:              req.TTL,
@@ -7767,6 +7884,7 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		observations:            req.observations,
 		releaseOperationLeaseFn: releaseOperationLease,
 		profOpID:                execOp.ID(),
 		// snapshot the target's skip decision for the OTel wait condition (oc.res is not
@@ -7793,6 +7911,10 @@ func (c *Cache) getOrInitCallInner(
 	go func() {
 		defer close(oc.waitCh)
 		val, err := fn(oc.sharedWorkCtx)
+		if oc.observations != nil {
+			oc.observedInputs = oc.observations.load()
+			c.recordObservedExecution(oc.observations, oc.observedInputs, err)
+		}
 		oc.err = err
 		oc.val = val
 		execOp.EndWithResult(profErrOutcome(err), profResultID(val))
@@ -7898,7 +8020,7 @@ func (c *Cache) lookupCacheForDigests(
 	nowUnix := now.Unix()
 	match := c.lookupMatchForDigestsLocked(recipeDigest, extraDigests, nowUnix)
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
-	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
+	hitRes := c.selectLookupCandidateForSessionLocked(resultResourceScopeFromContext(ctx, sessionID), match.candidates)
 	if hitRes == nil {
 		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1, "", 0)
 		c.egraphMu.Unlock()
@@ -7960,6 +8082,9 @@ func (c *Cache) lookupCacheForDigests(
 	if c.traceEnabled() {
 		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, trackedCount)
 	}
+	if err := c.observeMacProvisioningAccess(ctx, loadedHit); err != nil {
+		return nil, false, err
+	}
 	return loadedHit, true, nil
 }
 
@@ -8014,6 +8139,9 @@ func (c *Cache) wait(
 
 	if completed {
 		completionErr = oc.err
+		if oc.observations != nil {
+			req.ObservedInputs = slices.Clone(oc.observedInputs)
+		}
 	}
 
 	if !completed {
@@ -8135,6 +8263,21 @@ func (c *Cache) wait(
 	}
 
 	touchSharedResultLastUsed(oc.res, time.Now().UnixNano())
+	if publication := oc.observedPublication; publication != nil {
+		req.EffectiveResultCall = publication.frame
+		if ev := req.CacheEvidence; ev != nil {
+			if ev.SelfDigest != publication.self {
+				// The provisional lookup used other observations. Report the
+				// published identity without attributing that lookup to it.
+				*ev = CacheDecision{
+					Outcome: ev.Outcome, Caller: ev.Caller, PairingDigest: ev.PairingDigest,
+					MissUnknownInputIndex: -1, cache: ev.cache,
+				}
+			}
+			ev.SelfDigest = publication.self
+			ev.StructuralInputs = publication.inputs
+		}
+	}
 	if ev := req.CacheEvidence; ev != nil {
 		// The last waiter creates the edge, possibly after this call's span
 		// ends; until then the span reports it as the publication's. The
@@ -8282,7 +8425,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if oc.val != nil {
 		if existingRes := oc.val.cacheSharedResult(); existingRes != nil && existingRes.id != 0 {
 			c.lockGraphFor(ctx, workPublication)
-			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, time.Now().Unix(), true)
+			oc.res = c.canonicalEquivalentSharedResultLocked(resultResourceScopeFromContext(ctx, sessionID), existingRes, time.Now().Unix(), true)
 			// Take the publication handoff hold inside the same critical
 			// section as the canonical pick: the adopted result may be owned
 			// only by another session, and a concurrent session release must
@@ -8317,6 +8460,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				oc.res.sessionResourceHandle = shared.sessionResourceHandle
 				if shared.requiredSessionResources != nil {
 					oc.res.requiredSessionResources = shared.requiredSessionResources.Copy()
+					oc.res.updateMacProvisioningResourceFlag()
 				}
 			}
 			if oc.res.loadResultCall() == nil {
@@ -8351,6 +8495,33 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 	}
 	requestForIndex := req
+	var observedPrivate bool
+	var observationHint *observedSelectorHint
+	if oc.observations != nil {
+		observations := oc.observedInputs
+		observationHint = observedSelectors(oc.observations.hint, observations)
+		identity, usable := observedIdentity(observations)
+		if !usable {
+			observedPrivate = true
+			identity = oc.observations.nonce
+			if !resWasCacheBacked {
+				oc.res.persistDeclined = true
+			}
+		}
+		publication := *req
+		publication.ResultCall = observedFrame(req.ResultCall, identity)
+		if usable {
+			publication.ResultCall.ObservedSelectors = observationHint
+		}
+		requestForIndex = &publication
+		if !resWasCacheBacked {
+			if frame := oc.res.loadResultCall(); frame != nil {
+				frame = observedFrame(frame, identity)
+				frame.ObservedSelectors = publication.ResultCall.ObservedSelectors
+				oc.res.storeResultCall(frame)
+			}
+		}
+	}
 	if oc.res.createdAtUnixNano == 0 {
 		oc.res.createdAtUnixNano = now.UnixNano()
 	}
@@ -8401,6 +8572,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			return fmt.Errorf("derive request term input digest: %w", err)
 		}
 		requestInputs = append(requestInputs, dig)
+	}
+	if oc.observations != nil {
+		oc.observedPublication = &observedPublication{frame: requestForIndex.ResultCall, self: requestSelf, inputs: requestInputs}
 	}
 	var responseDigest digest.Digest
 	if resultCall := oc.res.loadResultCall(); resultCall != nil {
@@ -8636,7 +8810,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			// without changing its recipe. A session that does not cover
 			// them publishes its own value, not indexed, as it would without
 			// D1, and hits it from then on.
-			if !c.sessionSatisfiesResourceRequirementsLocked(sessionID, cur) {
+			if !c.resultResourcesSatisfiedLocked(resultResourceScopeFromContext(ctx, sessionID), cur) {
 				unindexed = true
 				break
 			}
@@ -8699,7 +8873,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		replacedInPlace = true
 		break
 	}
-	oc.resDeclined = oc.res.persistDeclined
+	oc.resDeclined = oc.res.persistDeclined || observedPrivate
 	// A returned cache-backed result can already be visible to lookups.
 	// TTL merge policy for shared results:
 	// - 0 means "no TTL for this writer", not necessarily "never expire globally".
@@ -8767,6 +8941,9 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	if indexErr != nil {
 		return failPartialPublication(indexErr)
+	}
+	if observationHint != nil && resWasCacheBacked && !adoptedCurrent && !oc.resDeclined && oc.isPersistable.Load() && !requestForIndex.SessionBound() {
+		c.rememberObservedAliasLocked(oc.res, observationHint)
 	}
 	if !resWasCacheBacked && !replacedInPlace && !unindexed {
 		c.indexRecipeLocked(recipeDigest, oc.res)
@@ -8919,6 +9096,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		c.registerLazyEvaluation(oc.res, oc.val)
 	}
 	finishAttachDeps(nil)
+	c.rememberObservedSelectors(observationHint)
 
 	return nil
 }

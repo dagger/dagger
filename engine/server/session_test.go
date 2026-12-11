@@ -5330,6 +5330,70 @@ func TestSpecificClientAttachableConnRejectsInertClient(t *testing.T) {
 	require.Nil(t, caller)
 }
 
+func TestCurrentClientAttachableConnRejectsInheritedAccess(t *testing.T) {
+	t.Parallel()
+
+	srv, sess, parent, parentCtx, requestScope := newNestedTransportTestFixture(t)
+	defer requestScope.Lease().Release()
+	parentConn := &grpc.ClientConn{}
+	childConn := &grpc.ClientConn{}
+	sess.attachables = newSessionAttachableManager()
+	sess.attachables.callers[parent.clientID] = &sessionAttachableCaller{ctx: t.Context(), conn: parentConn}
+	opts := core.SpecificClientAttachableConnOpts{CurrentClientOnly: true, IfAvailable: true}
+	conn, found, err := srv.SpecificClientAttachableConn(parentCtx, parent.clientID, opts)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Same(t, parentConn, conn)
+
+	for _, tc := range []struct {
+		name      string
+		inherited bool
+		proxy     bool
+		inert     bool
+	}{
+		{name: "direct"},
+		{name: "inherited", inherited: true},
+		{name: "proxy", proxy: true},
+		{name: "inert", inert: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := nestedTransportTestMetadata(tc.name)
+			transport, err := srv.registerNestedClientTransport(parentCtx, metadata, parent.clientID, "", false, tc.inherited)
+			require.NoError(t, err)
+			defer transport.Close()
+			child := sess.clientRuntimes[metadata.ClientID]
+			child.inertAttachables = tc.inert
+			if tc.proxy {
+				child.hostServiceProxyClientID = parent.clientID
+			}
+			require.NoError(t, sealClientMetadataForTest(sess, child))
+			scope, err := sess.acquireRootClientScope(child, engine.ClientLeaseRequest, "test")
+			require.NoError(t, err)
+			defer scope.Lease().Release()
+			childCtx, err := engine.ContextWithClientScope(t.Context(), scope)
+			require.NoError(t, err)
+			childCtx = engine.ContextWithClientMetadata(childCtx, parent.clientMetadata)
+
+			if tc.inherited || tc.proxy || tc.inert {
+				conn, found, err := srv.SpecificClientAttachableConn(childCtx, child.clientID, opts)
+				require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+				require.False(t, found)
+				require.Nil(t, conn)
+				return
+			}
+			sess.attachables.callers[child.clientID] = &sessionAttachableCaller{ctx: t.Context(), conn: childConn}
+			conn, found, err := srv.SpecificClientAttachableConn(childCtx, child.clientID, opts)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Same(t, childConn, conn)
+			conn, found, err = srv.SpecificClientAttachableConn(childCtx, parent.clientID, opts)
+			require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+			require.False(t, found)
+			require.Nil(t, conn)
+		})
+	}
+}
+
 func TestResolveHostServiceCallerFallsBackToParentRecordWithoutRuntime(t *testing.T) {
 	t.Parallel()
 

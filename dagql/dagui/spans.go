@@ -1358,8 +1358,8 @@ func (span *Span) Hidden(opts FrontendOpts) bool {
 	if v, ok := opts.SpanVerbosity[span.ID]; ok {
 		verbosity = v
 	}
-	if span.IsInternal() && verbosity < ShowInternalVerbosity {
-		// internal spans are hidden by default
+	if span.IsInternal() && !span.Passthrough && verbosity < ShowInternalVerbosity {
+		// Hide internal spans by default. Visit children of passthrough spans.
 		return true
 	}
 	return span.EncapsulationHidden(opts)

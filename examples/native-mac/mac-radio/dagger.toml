@@ -1,0 +1,3 @@
+[modules.mac-radio]
+source = "station"
+main = true

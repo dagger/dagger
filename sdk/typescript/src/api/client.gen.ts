@@ -2749,6 +2749,13 @@ export type HostServiceOpts = {
   host?: string
 }
 
+export type HostStopMachineOpts = {
+  /**
+   * Permit stopping a VM with active operations.
+   */
+  force?: boolean
+}
+
 export type HostTunnelOpts = {
   /**
    * Map each service port to the same port on the host, as if the service were running natively.
@@ -3368,6 +3375,59 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
       return name as LLMMessageRole
   }
 }
+export type MacContainerTerminalOpts = {
+  /**
+   * Executable and arguments for the interactive session. An empty list opens /bin/zsh.
+   */
+  cmd?: string[]
+
+  /**
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+}
+
+export type MacContainerWithExecOpts = {
+  /**
+   * Run even if Dagger has a cached result for these inputs.
+   */
+  noCache?: boolean
+
+  /**
+   * Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+}
+
+export type MacContainerWithServiceEndpointVariableOpts = {
+  /**
+   * URL scheme, for example tcp or http. An empty scheme returns host:port.
+   */
+  scheme?: string
+}
+
+export type MacContainerWithSystemExecOpts = {
+  /**
+   * Run even if Dagger has a cached result for these inputs.
+   */
+  noCache?: boolean
+
+  /**
+   * Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   */
+  timeoutSeconds?: number
+
+  /**
+   * Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+}
+
 export type ModuleServeOpts = {
   /**
    * Expose the dependencies of this module to the client
@@ -3763,6 +3823,23 @@ export type ClientLLMOpts = {
   provider?: string
 }
 
+export type ClientMacOpts = {
+  /**
+   * Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   */
+  arch?: string
+
+  /**
+   * Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
+   */
+  macOSVersion?: string
+
+  /**
+   * Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   */
+  xcodeVersion?: string
+}
+
 export type ClientModuleSourceOpts = {
   /**
    * Version query for a Git module source.
@@ -3946,7 +4023,7 @@ export type ServiceEndpointOpts = {
 
 export type ServicePortsOpts = {
   /**
-   * Return only container ports declared before startup. Other service types return an empty list.
+   * Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
    */
   declared?: boolean
 }
@@ -6006,6 +6083,23 @@ export class Artifacts extends BaseClient {
 
     return response.map(
       (r) => new Generator(ctx.copy().selectNode(r.id, "Generator")),
+    )
+  }
+
+  /**
+   * Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
+   */
+  asMacContainers = async (): Promise<MacContainer[]> => {
+    type asMacContainers = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("asMacContainers").select("id")
+
+    const response: Awaited<asMacContainers[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new MacContainer(ctx.copy().selectNode(r.id, "MacContainer")),
     )
   }
 
@@ -13205,15 +13299,17 @@ export class HealthcheckConfig extends BaseClient {
 export class Host extends BaseClient {
   private readonly _id?: ID = undefined
   private readonly _findUp?: string = undefined
+  private readonly _stopMachine?: Void = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
    */
-  constructor(ctx?: Context, _id?: ID, _findUp?: string) {
+  constructor(ctx?: Context, _id?: ID, _findUp?: string, _stopMachine?: Void) {
     super(ctx)
 
     this._id = _id
     this._findUp = _findUp
+    this._stopMachine = _stopMachine
   }
 
   /**
@@ -13280,6 +13376,31 @@ export class Host extends BaseClient {
   }
 
   /**
+   * Inspect a VM reservation on the current client's host.
+   * @param name Exact name as reported by the VM inventory.
+   */
+  machine = (name: string): HostMachine => {
+    const ctx = this._ctx.select("machine", { name })
+    return new HostMachine(ctx)
+  }
+
+  /**
+   * Read VM capacity from the current client's host.
+   */
+  machineCapacity = (): HostMachineCapacity => {
+    const ctx = this._ctx.select("machineCapacity")
+    return new HostMachineCapacity(ctx)
+  }
+
+  /**
+   * List VM reservations on the current client's host and report any inventory warnings.
+   */
+  machineInventory = (): HostMachineInventory => {
+    const ctx = this._ctx.select("machineInventory")
+    return new HostMachineInventory(ctx)
+  }
+
+  /**
    * Creates a service that forwards traffic to a specified address via the host.
    * @param ports Ports to expose via the service, forwarding through the host network.
    *
@@ -13291,6 +13412,24 @@ export class Host extends BaseClient {
   service = (ports: PortForward[], opts?: HostServiceOpts): Service => {
     const ctx = this._ctx.select("service", { ports, ...opts })
     return new Service(ctx)
+  }
+
+  /**
+   * Stop a VM reservation on the current client's host.
+   * @param name Exact name as reported by the VM inventory.
+   * @param opts.force Permit stopping a VM with active operations.
+   */
+  stopMachine = async (
+    name: string,
+    opts?: HostStopMachineOpts,
+  ): Promise<void> => {
+    if (this._stopMachine) {
+      return
+    }
+
+    const ctx = this._ctx.select("stopMachine", { name, ...opts })
+
+    await ctx.execute()
   }
 
   /**
@@ -13319,6 +13458,353 @@ export class Host extends BaseClient {
   unixSocket = (path: string): Socket => {
     const ctx = this._ctx.select("unixSocket", { path })
     return new Socket(ctx)
+  }
+}
+
+/**
+ * A VM reservation on the current client's host.
+ */
+export class HostMachine extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _activeOperations?: number = undefined
+  private readonly _host?: string = undefined
+  private readonly _idleUntil?: string = undefined
+  private readonly _mode?: string = undefined
+  private readonly _name?: string = undefined
+  private readonly _provider?: string = undefined
+  private readonly _state?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _activeOperations?: number,
+    _host?: string,
+    _idleUntil?: string,
+    _mode?: string,
+    _name?: string,
+    _provider?: string,
+    _state?: string,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._activeOperations = _activeOperations
+    this._host = _host
+    this._idleUntil = _idleUntil
+    this._mode = _mode
+    this._name = _name
+    this._provider = _provider
+    this._state = _state
+  }
+
+  /**
+   * A unique identifier for this HostMachine.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Number of active operations, if known.
+   */
+  activeOperations = async (): Promise<number> => {
+    if (this._activeOperations) {
+      return this._activeOperations
+    }
+
+    const ctx = this._ctx.select("activeOperations")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Host that supplies this VM.
+   */
+  host = async (): Promise<string> => {
+    if (this._host) {
+      return this._host
+    }
+
+    const ctx = this._ctx.select("host")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Idle grace deadline in RFC 3339 format, if known.
+   */
+  idleUntil = async (): Promise<string> => {
+    if (this._idleUntil) {
+      return this._idleUntil
+    }
+
+    const ctx = this._ctx.select("idleUntil")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Reservation mode.
+   */
+  mode = async (): Promise<string> => {
+    if (this._mode) {
+      return this._mode
+    }
+
+    const ctx = this._ctx.select("mode")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * VM name on the provider.
+   */
+  name = async (): Promise<string> => {
+    if (this._name) {
+      return this._name
+    }
+
+    const ctx = this._ctx.select("name")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * VM provider.
+   */
+  provider = async (): Promise<string> => {
+    if (this._provider) {
+      return this._provider
+    }
+
+    const ctx = this._ctx.select("provider")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * State of the reservation record.
+   */
+  state = async (): Promise<string> => {
+    if (this._state) {
+      return this._state
+    }
+
+    const ctx = this._ctx.select("state")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Trace IDs of the recorded operations.
+   */
+  traceIDs = async (): Promise<string[]> => {
+    const ctx = this._ctx.select("traceIDs")
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * A snapshot of VM capacity on the current client's host.
+ */
+export class HostMachineCapacity extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _host?: string = undefined
+  private readonly _limit?: number = undefined
+  private readonly _observedRunning?: number = undefined
+  private readonly _waiting?: number = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _host?: string,
+    _limit?: number,
+    _observedRunning?: number,
+    _waiting?: number,
+  ) {
+    super(ctx)
+
+    this._id = _id
+    this._host = _host
+    this._limit = _limit
+    this._observedRunning = _observedRunning
+    this._waiting = _waiting
+  }
+
+  /**
+   * A unique identifier for this HostMachineCapacity.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Host that supplies these VMs.
+   */
+  host = async (): Promise<string> => {
+    if (this._host) {
+      return this._host
+    }
+
+    const ctx = this._ctx.select("host")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Configured limit on running VMs, if known.
+   */
+  limit = async (): Promise<number> => {
+    if (this._limit) {
+      return this._limit
+    }
+
+    const ctx = this._ctx.select("limit")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Observed number of running VMs, if known. More VMs can be running.
+   */
+  observedRunning = async (): Promise<number> => {
+    if (this._observedRunning) {
+      return this._observedRunning
+    }
+
+    const ctx = this._ctx.select("observedRunning")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Number of requests waiting for capacity, if known.
+   */
+  waiting = async (): Promise<number> => {
+    if (this._waiting) {
+      return this._waiting
+    }
+
+    const ctx = this._ctx.select("waiting")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Problems that limited this snapshot.
+   */
+  warnings = async (): Promise<string[]> => {
+    const ctx = this._ctx.select("warnings")
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+    return response
+  }
+}
+
+/**
+ * A snapshot of VM reservations on the current client's host.
+ */
+export class HostMachineInventory extends BaseClient {
+  private readonly _id?: ID = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID) {
+    super(ctx)
+
+    this._id = _id
+  }
+
+  /**
+   * A unique identifier for this HostMachineInventory.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * VM reservations in this snapshot.
+   */
+  machines = async (): Promise<HostMachine[]> => {
+    type machines = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("machines").select("id")
+
+    const response: Awaited<machines[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new HostMachine(ctx.copy().selectNode(r.id, "HostMachine")),
+    )
+  }
+
+  /**
+   * Problems that limited this snapshot.
+   */
+  warnings = async (): Promise<string[]> => {
+    const ctx = this._ctx.select("warnings")
+
+    const response: Awaited<string[]> = await ctx.execute()
+
+    return response
   }
 }
 
@@ -15271,6 +15757,224 @@ export class ListTypeDef extends BaseClient {
   elementTypeDef = (): TypeDef => {
     const ctx = this._ctx.select("elementTypeDef")
     return new TypeDef(ctx)
+  }
+}
+
+/**
+ * An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
+ *
+ * Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
+ *
+ * Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+ *
+ * A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
+ */
+export class MacContainer extends BaseClient {
+  private readonly _id?: ID = undefined
+  private readonly _stdout?: string = undefined
+
+  /**
+   * Constructor is used for internal usage only, do not create object from it.
+   */
+  constructor(ctx?: Context, _id?: ID, _stdout?: string) {
+    super(ctx)
+
+    this._id = _id
+    this._stdout = _stdout
+  }
+
+  /**
+   * A unique identifier for this MacContainer.
+   */
+  id = async (): Promise<ID> => {
+    if (this._id) {
+      return this._id
+    }
+
+    const ctx = this._ctx.select("id")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
+   */
+  desktop = (): Service => {
+    const ctx = this._ctx.select("desktop")
+    return new Service(ctx)
+  }
+
+  /**
+   * Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
+   * @param path Path relative to the working directory, or an absolute VM path.
+   */
+  directory = (path: string): Directory => {
+    const ctx = this._ctx.select("directory", { path })
+    return new Directory(ctx)
+  }
+
+  /**
+   * Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
+   * @param path Path relative to the working directory, or an absolute VM path.
+   */
+  file = (path: string): File => {
+    const ctx = this._ctx.select("file", { path })
+    return new File(ctx)
+  }
+
+  /**
+   * Read standard output from the last command. Fails if no command has run.
+   */
+  stdout = async (): Promise<string> => {
+    if (this._stdout) {
+      return this._stdout
+    }
+
+    const ctx = this._ctx.select("stdout")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Evaluate pending commands and validate staged files. Return this container, or the first error.
+   */
+  sync = (): MacContainer => {
+    const ctx = this._ctx.select("sync")
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Open an interactive shell in the working directory. Edits are discarded on exit. Bound services and their endpoint variables are available. Secret variables are omitted.
+   * @param opts.cmd Executable and arguments for the interactive session. An empty list opens /bin/zsh.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  terminal = (opts?: MacContainerTerminalOpts): MacContainer => {
+    const ctx = this._ctx.select("terminal", { ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
+   * @param path Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
+   * @param directory Directory whose contents to copy.
+   */
+  withDirectory = (path: string, directory: Directory): MacContainer => {
+    const ctx = this._ctx.select("withDirectory", { path, directory })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param value Literal value. Use withSecretVariable for credentials.
+   */
+  withEnvVariable = (name: string, value: string): MacContainer => {
+    const ctx = this._ctx.select("withEnvVariable", { name, value })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
+   * @param args Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+   * @param opts.noCache Run even if Dagger has a cached result for these inputs.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  withExec = (
+    args: string[],
+    opts?: MacContainerWithExecOpts,
+  ): MacContainer => {
+    const ctx = this._ctx.select("withExec", { args, ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
+   * @param path Destination relative to the working directory, or an absolute VM path. Paths outside the workspace change the VM filesystem.
+   * @param file File whose contents to copy.
+   */
+  withFile = (path: string, file: File): MacContainer => {
+    const ctx = this._ctx.select("withFile", { path, file })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param secret Secret whose value the command receives.
+   */
+  withSecretVariable = (name: string, secret: Secret): MacContainer => {
+    const ctx = this._ctx.select("withSecretVariable", { name, secret })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
+   * @param alias Hostname in the VM for the service. An empty alias uses the service hostname. Binding the same alias again replaces its target.
+   * @param service Dagger service with at least one exposed TCP port. If using host.tunnel elsewhere, pass the original service here.
+   */
+  withServiceBinding = (alias: string, service: Service): MacContainer => {
+    const ctx = this._ctx.select("withServiceBinding", { alias, service })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+   * @param name Environment variable name, for example HOME. Use letters, digits, and underscores, starting with a letter or underscore.
+   * @param alias Name of the service binding in this container, or its bound hostname.
+   * @param port Exposed TCP port on the service. Read the allocated VM port from the variable at runtime.
+   * @param opts.scheme URL scheme, for example tcp or http. An empty scheme returns host:port.
+   */
+  withServiceEndpointVariable = (
+    name: string,
+    alias: string,
+    port: number,
+    opts?: MacContainerWithServiceEndpointVariableOpts,
+  ): MacContainer => {
+    const ctx = this._ctx.select("withServiceEndpointVariable", {
+      name,
+      alias,
+      port,
+      ...opts,
+    })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+   * @param args Executable and arguments. Use an explicit shell such as /bin/sh -c for pipes or variable expansion.
+   * @param opts.noCache Run even if Dagger has a cached result for these inputs.
+   * @param opts.timeoutSeconds Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+   * @param opts.disableDaggerInDagger Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+   */
+  withSystemExec = (
+    args: string[],
+    opts?: MacContainerWithSystemExecOpts,
+  ): MacContainer => {
+    const ctx = this._ctx.select("withSystemExec", { args, ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
+   * @param path Absolute VM path or path relative to the current working directory. Missing workspace directories are created.
+   */
+  withWorkdir = (path: string): MacContainer => {
+    const ctx = this._ctx.select("withWorkdir", { path })
+    return new MacContainer(ctx)
+  }
+
+  /**
+   * Call the provided function with current MacContainer.
+   *
+   * This is useful for reusability and readability by not breaking the calling chain.
+   */
+  with = (arg: (param: MacContainer) => MacContainer) => {
+    return arg(this)
   }
 }
 
@@ -17395,6 +18099,17 @@ export class Client extends BaseClient {
   }
 
   /**
+   * Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+   * @param opts.arch Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
+   * @param opts.macOSVersion Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
+   * @param opts.xcodeVersion Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+   */
+  mac = (opts?: ClientMacOpts): MacContainer => {
+    const ctx = this._ctx.select("mac", { ...opts })
+    return new MacContainer(ctx)
+  }
+
+  /**
    * Create a new module.
    */
   module_ = (): Module_ => {
@@ -18209,7 +18924,7 @@ export class Service extends BaseClient {
 
   /**
    * Retrieves the list of ports provided by the service.
-   * @param opts.declared Return only container ports declared before startup. Other service types return an empty list.
+   * @param opts.declared Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
    */
   ports = async (opts?: ServicePortsOpts): Promise<Port[]> => {
     type ports = {

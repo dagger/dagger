@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/core"
@@ -115,6 +116,7 @@ func TestNestingExecCallView(t *testing.T) {
 	}{
 		{name: "internal default", want: true},
 		{name: "internal opt-out", arg: []dagql.NamedInput{{Name: "disableDaggerInDagger", Value: dagql.Boolean(true)}}},
+		{name: "new session", arg: []dagql.NamedInput{{Name: "daggerInDaggerNewSession", Value: dagql.Boolean(true)}}},
 		{name: "deprecated opt-in ignored", arg: []dagql.NamedInput{
 			{Name: "experimentalPrivilegedNesting", Value: dagql.Boolean(true)},
 			{Name: "disableDaggerInDagger", Value: dagql.Boolean(true)},
@@ -134,6 +136,11 @@ func TestNestingExecCallView(t *testing.T) {
 			lazy, ok := ctr.Self().Lazy.(*core.ContainerExecLazy)
 			require.True(t, ok)
 			require.Equal(t, tc.want, lazy.State.Opts.ExperimentalPrivilegedNesting)
+			frame, err := ctr.ResultCall()
+			require.NoError(t, err)
+			require.Equal(t, tc.want || lazy.State.Opts.DaggerInDaggerNewSession, slices.ContainsFunc(frame.ImplicitInputs, func(input *dagql.ResultCallArg) bool {
+				return input.Name == "nestedMacProvisioningVersion"
+			}))
 		})
 	}
 }
