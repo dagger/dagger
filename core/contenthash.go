@@ -30,8 +30,9 @@ var checksumG singleflight.Group[string, digest.Digest]
 // Directory.diff takes only directories rooted at /. So the content digest of
 // a directory rooted anywhere but / says where its files are rooted as well as
 // what they are, as a file's says its path, and filesDigest is the hash of its
-// files alone. A directory rooted at / is keyed by its files alone, and
-// filesDigest is "".
+// files alone. A copy that applies .gitignore rules reads them from its
+// source's root down, so the files are all the key needs of them.
+// A directory rooted at / is keyed by its files alone, and filesDigest is "".
 func GetContentHashFromDirectory(
 	ctx context.Context,
 	snapshot bkcache.ImmutableRef,
@@ -158,14 +159,14 @@ func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagq
 }
 
 // KeyDirectoryOnSync keys dir on its content for Directory.sync(keyByContent:),
-// evaluating it, unless it already has a content key.
+// evaluating it. A directory keyed some other way, as by the arguments of the
+// copy that made it, gets this key too, so equal directories are one however
+// they were made. KeyDirectoryByContent, which keys the directory of a module's
+// context or of an address, leaves a directory that has a key as it is.
 func KeyDirectoryOnSync(ctx context.Context, dir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
 	frame, err := dir.ResultCall()
 	if err != nil {
 		return dir, err
-	}
-	if frame.ContentDigest() != "" {
-		return dir, nil
 	}
 	// A sync can leave a result completed on another engine to its reader, so
 	// bring the content here to hash it.
@@ -189,6 +190,9 @@ func KeyDirectoryOnSync(ctx context.Context, dir dagql.ObjectResult[*Directory])
 	dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
 	if err != nil {
 		return dir, err
+	}
+	if frame.ContentDigest() == dgst {
+		return dir, nil
 	}
 	return dir.WithContentDigest(ctx, dgst)
 }

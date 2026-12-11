@@ -7379,7 +7379,7 @@ class Directory(Type):
         key_by_content:
             Also key the directory by its content, so that what consumes it is
             cached across any two recipes that produce the same directory.
-            This hashes the directory unless it already has a content key.
+            This hashes the directory.
 
         Raises
         ------

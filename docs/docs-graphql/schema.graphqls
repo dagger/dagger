@@ -3058,7 +3058,7 @@ type Directory implements Exportable & Node & Syncer {
     """
     Also key the directory by its content, so that what consumes it is cached
     across any two recipes that produce the same directory. This hashes the
-    directory unless it already has a content key.
+    directory.
     """
     keyByContent: Boolean
   ): ID! @expectedType(name: "Directory")

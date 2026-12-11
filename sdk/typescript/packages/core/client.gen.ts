@@ -1975,7 +1975,7 @@ export type DirectoryStatOpts = {
 
 export type DirectorySyncOpts = {
   /**
-   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.
+   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.
    */
   keyByContent?: boolean
 }
@@ -10264,7 +10264,7 @@ export class Directory extends BaseClient {
 
   /**
    * Force evaluation in the engine.
-   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.
+   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.
    */
   sync = async (
     opts?: DirectorySyncOpts): Promise<Directory> => {
