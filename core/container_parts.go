@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -1024,6 +1025,52 @@ func copyContainerPart(ctx context.Context, cache *dagql.Cache, dst *Container, 
 	default:
 		return fmt.Errorf("copy container part %q: unknown part", part)
 	}
+}
+
+// copyContainerParts copies src's parts into dst, all of them or none: when
+// one fails, what was copied before it is released and dst is left as it was.
+func copyContainerParts(ctx context.Context, cache *dagql.Cache, dst *Container, src dagql.ObjectResult[*Container], parts []dagql.PartKey) (rerr error) {
+	staged := &Container{Mounts: slices.Clone(dst.Mounts)}
+	for i := range staged.Mounts {
+		mnt := &staged.Mounts[i]
+		if mnt.DirectorySource != nil {
+			mnt.DirectorySource = new(LazyAccessor[*Directory, *Container])
+		}
+		if mnt.FileSource != nil {
+			mnt.FileSource = new(LazyAccessor[*File, *Container])
+		}
+	}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, staged.OnRelease(context.WithoutCancel(ctx)))
+		}
+	}()
+	for _, part := range parts {
+		if err := copyContainerPart(ctx, cache, staged, src, part); err != nil {
+			return err
+		}
+	}
+
+	if staged.FS != nil {
+		copyContainerDirectoryAccessorValue(dst.ensureFSAccessor(), staged.FS)
+	}
+	if staged.MetaSnapshot != nil {
+		if snapshot, ok := staged.MetaSnapshot.Peek(); ok && snapshot != nil {
+			dst.ensureMetaSnapshotAccessor().SetValue(snapshot)
+		}
+	}
+	for _, mnt := range staged.Mounts {
+		dstMnt := dst.mountAt(mnt.Target)
+		if mnt.DirectorySource != nil {
+			copyContainerDirectoryAccessorValue(dstMnt.DirectorySource, mnt.DirectorySource)
+		}
+		if mnt.FileSource != nil {
+			if file, ok := mnt.FileSource.Peek(); ok && file != nil {
+				dstMnt.FileSource.SetValue(file)
+			}
+		}
+	}
+	return nil
 }
 
 // containerPartSource returns the result that delegation copies part
