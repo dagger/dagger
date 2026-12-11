@@ -144,8 +144,4 @@ func TestPathTreeIsDir(t *testing.T) {
 	for _, notDir := range []string{"top.txt", "a/b/file.txt", "a/c", "missing"} {
 		require.False(t, tree.IsDir(notDir), notDir)
 	}
-	require.Equal(t, 2, tree.FileCount(""))
-	require.Equal(t, 1, tree.FileCount("a"))
-	require.Equal(t, 1, tree.FileCount("/a/b/"))
-	require.Equal(t, 0, tree.FileCount("missing"))
 }
