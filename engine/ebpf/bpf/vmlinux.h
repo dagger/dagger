@@ -179,6 +179,16 @@ struct qstr {
     const unsigned char *name;
 };
 
+/* The fields below are only read with BPF_CORE_READ, which relocates them to
+ * the running kernel's offsets, so their order here doesn't matter. */
+struct super_block {
+    u32 s_dev;
+};
+
+struct inode {
+    unsigned short i_mode;
+};
+
 /* Directory entry - represents a path component */
 struct dentry {
     unsigned int d_flags;
@@ -186,7 +196,17 @@ struct dentry {
     void *d_hash_padding;     /* struct hlist_bl_node */
     struct dentry *d_parent;
     struct qstr d_name;
+    struct inode *d_inode;
+    struct super_block *d_sb;
     /* ... more fields we don't need */
+};
+
+struct path {
+    struct dentry *dentry;
+};
+
+struct file {
+    struct path f_path;
 };
 
 #endif /* __VMLINUX_H__ */
