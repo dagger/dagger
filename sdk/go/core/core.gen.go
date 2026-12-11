@@ -7527,7 +7527,7 @@ func (r *Directory) Stat(ctx context.Context, path string, opts ...DirectoryStat
 
 // DirectorySyncOpts contains options for Directory.Sync
 type DirectorySyncOpts struct {
-	// Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.
+	// Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory below the root of its filesystem that already has a content key keeps that key, so it is not shared with an equal directory made another way.
 	KeyByContent bool
 }
 

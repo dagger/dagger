@@ -47,7 +47,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 			DoNotCache(syncDoNotCacheReason).
 			Doc(`Force evaluation in the engine.`).
 			Args(
-				dagql.Arg("keyByContent").View(AfterVersion(directoryKeyByContentVersion)).Doc(`Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.`),
+				dagql.Arg("keyByContent").View(AfterVersion(directoryKeyByContentVersion)).Doc(`Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory below the root of its filesystem that already has a content key keeps that key, so it is not shared with an equal directory made another way.`),
 			),
 		dagql.NodeFunc("observed", s.observed).FollowsFromInputs().
 			View(AfterVersion(observedDirectoryVersion)).
