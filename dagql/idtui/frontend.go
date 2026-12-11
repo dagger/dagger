@@ -279,6 +279,10 @@ type AgentRestorer interface {
 	// from; it fails loudly, naming the frame whose payload never arrived,
 	// which §5.3.3 turns into a failed restore.
 	EncodedIDForCallDigest(digest string) (string, error)
+	// AgentHandlesNamedBy lists the agent handles the recipe behind a call
+	// digest names (dagui.DB.AgentHandlesNamedBy): for a committed
+	// conversation, the agents it can address.
+	AgentHandlesNamedBy(digest string) ([]string, error)
 }
 
 // The pretty frontend is the one that can restore -- as with the trace
