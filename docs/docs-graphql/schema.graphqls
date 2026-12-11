@@ -5,6 +5,15 @@ Indicates that this function is a source of expertise, composed by dagger agent.
 """
 directive @agent on FIELD_DEFINITION
 
+"""
+Marks a check's argument that takes an enclosing collection only so that the
+checks of its items can share work, such as one build of all of them.
+
+The argument is left out of what identifies the check's run, so the check's
+result must not depend on which items the collection holds.
+"""
+directive @batch on ARGUMENT_DEFINITION
+
 """Controls the caching behavior of a function."""
 directive @cache(
   """The cache policy to use."""
@@ -4251,6 +4260,14 @@ type Function implements Node {
     """If deprecated, the reason or migration path."""
     deprecated: String
 
+    """
+    Marks a check's required argument of an enclosing collection as one the
+    check takes only to share work with its other items. It is left out of what
+    identifies the check's run, so the result must not depend on which items it
+    holds.
+    """
+    batch: Boolean = false
+
     defaultAddress: String = ""
   ): Function!
 
@@ -4336,6 +4353,11 @@ type FunctionArg implements Node {
 
   """The type of the argument."""
   typeDef: TypeDef!
+
+  """
+  Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+  """
+  batch: Boolean!
 }
 
 """The behavior configured for function result caching."""

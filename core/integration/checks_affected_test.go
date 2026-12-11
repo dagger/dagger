@@ -952,7 +952,9 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 // which keeps only the chapter's pages.
 // Each check records its runs, in a cache volume of the test's own. The pages
 // are a filtered read, which an edited workspace tells by its files too.
-func shelvesWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+// The module declares engineVersion, and bookArgs is the arguments of a book's
+// check, in Dang.
+func shelvesWorkspace(t testing.TB, c *dagger.Client, engineVersion, bookArgs string) *core.Container {
 	t.Helper()
 	nonce := rand.Text()
 	record := func(line string) string {
@@ -966,14 +968,14 @@ func shelvesWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 		WithNewFile("dagger.toml", `[modules.shelves]
 source = "./shelves-module"
 `).
-		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \""+engineVersion+"\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("shelves-module/main.dang", `type Shelves {
   books(ws: Workspace!): Books! { Books(names: ["a", "b"], pages: ws.directory("books", include: ["**"])) }
   """Lists the checks that ran, one line each time."""
-  runs: String! @cache(policy: FunctionCachePolicy.Never) {
+  runs(at: String!): String! {
     container.from("`+alpineImage+`").
       withMountedCache("/runs", cacheVolume("shelves-`+nonce+`")).
-      withEnvVariable("AT", currentTimestamp).
+      withEnvVariable("AT", at).
       withExec(["sh", "-c", "sort /runs/log"]).
       stdout
   }
@@ -990,7 +992,7 @@ type Book {
   pub pages: Directory!
   pub chapter: Chapter!
   """Reads a book."""
-  pub verifyBook: Void @check {
+  pub verifyBook`+bookArgs+`: Void @check {
     pages.file("page.md").contents
     `+record(`"book-" + name`)+`
     null
@@ -1020,7 +1022,7 @@ type Chapter {
 // affected checks run again.
 func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := shelvesWorkspace(t, c)
+	base := shelvesWorkspace(t, c, "v1.0.0-beta.22", "")
 	chapterEdited := base.WithNewFile("books/a/chapter/page.md", "edited")
 	bookEdited := base.WithNewFile("books/a/page.md", "edited")
 
@@ -1040,29 +1042,53 @@ func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testc
 		require.NotContains(t, out, "shelves-book=b")
 	}
 
-	run := func(ctr *core.Container) {
-		t.Helper()
-		out, err := ctr.
-			WithEnvVariable("CACHE_BUST", rand.Text()).
-			With(daggerNonNestedExec("--progress=report", "check")).
-			CombinedOutput(ctx)
-		require.NoError(t, err)
-		t.Logf("dagger check\n%s", out)
-	}
-	runs := func() []string {
-		t.Helper()
-		out, err := base.
-			WithEnvVariable("CACHE_BUST", rand.Text()).
-			With(daggerNonNestedExec("call", "shelves", "runs")).
-			Stdout(ctx)
-		require.NoError(t, err)
-		return strings.Fields(out)
-	}
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, bookEdited)
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+}
 
-	run(base)
-	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, runs())
-	run(bookEdited)
-	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, runs())
+// checkShelves runs every check of a shelvesWorkspace.
+func checkShelves(ctx context.Context, t *testctx.T, ctr *core.Container) {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
+// shelvesRuns is the checks of a shelvesWorkspace that have run, one for each
+// time.
+func shelvesRuns(ctx context.Context, t *testctx.T, ctr *core.Container) []string {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("call", "shelves", "runs", "--at="+rand.Text())).
+		Stdout(ctx)
+	require.NoError(t, err)
+	return strings.Fields(out)
+}
+
+// The collection a check takes as @batch is no part of what tells its run: an
+// edit of what one item holds changes the collection every check takes, and
+// runs only that item's checks again.
+func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(books: Books! @batch)")
+
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, base.WithNewFile("books/a/page.md", "edited"))
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+
+	// Any other argument is part of what tells a run, so it takes no @batch.
+	out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(title: String! @batch)").
+		With(daggerNonNestedExecFail("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "@batch is only for a check's required argument of a collection")
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of

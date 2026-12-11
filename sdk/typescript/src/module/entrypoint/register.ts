@@ -250,6 +250,10 @@ export class Register {
           opts.ignore = arg.ignore
         }
 
+        if (arg.batch) {
+          opts.batch = true
+        }
+
         fct = fct.withArg(arg.name, typeDef, opts)
       })
 

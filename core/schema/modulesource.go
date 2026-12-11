@@ -4054,6 +4054,9 @@ func withNamespacedDefinition(ctx context.Context, mod, def *core.Module, modNam
 			return nil, fmt.Errorf("failed to add enum to module %q: %w", modName, err)
 		}
 	}
+	if err := mod.ValidateBatchArgs(); err != nil {
+		return nil, fmt.Errorf("module %q: %w", modName, err)
+	}
 	if err := mod.Patch(ctx); err != nil {
 		return nil, fmt.Errorf("failed to patch module %q: %w", modName, err)
 	}

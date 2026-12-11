@@ -18,6 +18,17 @@ defmodule Dagger.FunctionArg do
   @type t() :: %__MODULE__{}
 
   @doc """
+  Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+  """
+  @spec batch(t()) :: {:ok, boolean()} | {:error, term()}
+  def batch(%__MODULE__{} = function_arg) do
+    query_builder =
+      function_arg.query_builder |> QB.select("batch")
+
+    Client.execute(function_arg.client, query_builder)
+  end
+
+  @doc """
   Only applies to arguments of type Container. If the argument is not set, load it from the given address (e.g. alpine:latest)
   """
   @spec default_address(t()) :: {:ok, String.t()} | {:error, term()}

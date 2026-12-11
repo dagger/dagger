@@ -165,6 +165,7 @@ defmodule Dagger.Function do
           {:ignore, [String.t()]},
           {:source_map, Dagger.SourceMap.t() | nil},
           {:deprecated, String.t() | nil},
+          {:batch, boolean() | nil},
           {:default_address, String.t() | nil}
         ]) :: Dagger.Function.t()
   def with_arg(%__MODULE__{} = function, name, type_def, optional_args \\ []) do
@@ -182,6 +183,7 @@ defmodule Dagger.Function do
         if(optional_args[:source_map], do: Dagger.ID.id!(optional_args[:source_map]), else: nil)
       )
       |> QB.maybe_put_arg("deprecated", optional_args[:deprecated])
+      |> QB.maybe_put_arg("batch", optional_args[:batch])
       |> QB.maybe_put_arg("defaultAddress", optional_args[:default_address])
 
     %Dagger.Function{

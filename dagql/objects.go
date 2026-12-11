@@ -613,6 +613,11 @@ func scopeDynamicInputs(ctx context.Context, srv *Server, scope ResultScope, spe
 			continue
 		}
 		inputArgs[argSpec.Name] = updated
+		// A volatile argument is scoped for the resolver, and stays out of
+		// the call.
+		if argSpec.Volatile {
+			continue
+		}
 		if err := req.SetArgInput(ctx, argSpec.Name, updated, argSpec.Sensitive); err != nil {
 			return err
 		}
@@ -1329,9 +1334,8 @@ type InputSpec struct {
 	// into the call: not its cache identity, its ID, or its telemetry. Calls
 	// that differ only in it are the same call, and share whichever result
 	// was made first. Use it only for an argument that cannot change the
-	// result, such as a performance hint. It needs a default: rebuilding a
-	// call fills its arguments from the call before the volatile values are
-	// put back.
+	// result, such as a performance hint. One without a default must be on
+	// every selection of the field: a call loaded from its ID lacks it.
 	Volatile bool
 }
 
@@ -1483,6 +1487,19 @@ func (specs *InputSpecs) Add(target ...InputSpec) {
 	specs.views = &inputSpecViews{}
 }
 
+// WithVolatile returns the specs with the arguments named made volatile
+// (InputSpec.Volatile). The specs themselves are left as they are.
+func (specs InputSpecs) WithVolatile(names ...string) InputSpecs {
+	if len(names) == 0 {
+		return specs
+	}
+	raw := slices.Clone(specs.raw)
+	for i := range raw {
+		raw[i].Volatile = raw[i].Volatile || slices.Contains(names, raw[i].Name)
+	}
+	return NewInputSpecs(raw...)
+}
+
 func (specs InputSpecs) HasRequired(view call.View) bool {
 	for _, input := range specs.inputs(view) {
 		if input.Default == nil && input.Type.Type().NonNull {
@@ -1600,6 +1617,8 @@ func (specs InputSpecs) InputsFromResultCallArgs(ctx context.Context, args []*Re
 			inputs[argSpec.Name] = input
 		case argSpec.Default != nil:
 			inputs[argSpec.Name] = argSpec.Default
+		case argSpec.Volatile:
+			// No call holds it: whoever selected the field has its value.
 		case argSpec.Type.Type().NonNull:
 			return nil, fmt.Errorf("missing required argument: %q", argSpec.Name)
 		}

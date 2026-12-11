@@ -1,5 +1,6 @@
 from typing_extensions import Doc
 
+from dagger.mod._arguments import Batch
 from dagger.mod._arguments import DefaultAddress
 from dagger.mod._arguments import DefaultPath
 from dagger.mod._arguments import Deprecated
@@ -32,6 +33,7 @@ def default_module() -> Module:
 
 
 __all__ = [
+    "Batch",
     "DefaultAddress",
     "DefaultPath",
     "Deprecated",
