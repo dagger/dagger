@@ -28,6 +28,11 @@ import (
 // time, and a lookup tries each.
 const maxObservedRecords = 8
 
+// maxObservedCalls bounds the calls one result's record names. A result that
+// many calls are answered with, such as an empty directory, would otherwise
+// keep every one of them and what it read.
+const maxObservedCalls = 1024
+
 // ObservedRecord is what the run behind a result read of the directories it
 // observed.
 type ObservedRecord struct {
@@ -298,25 +303,31 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 }
 
 // setObservedLocked gives res the record, or keeps the one it has when record
-// is nil, and adds also to it, with the calls of that were read by. Requires
-// egraphMu for writing.
+// is nil, and adds also to it, with the calls of that were read by. Past
+// maxObservedCalls the record starts over from the new ones: a call it no
+// longer names counts as having read all it took. Requires egraphMu for
+// writing.
 func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest) {
 	if (record == nil && len(also) == 0 && len(of) == 0) || c.resultsByID[res.id] != res {
 		return
 	}
-	next := ObservedRecord{}
+	var next, held ObservedRecord
 	if prior := c.observedByResult[res.id]; prior != nil {
-		next = *prior.record
-		also = mergeObservedReads(prior.record.Also, also)
-		of = slices.Concat(prior.record.Of, of)
+		next, held = *prior.record, *prior.record
 	}
 	if record != nil {
 		next = *record
 		also = mergeObservedReads(record.Also, also)
 		of = slices.Concat(record.Of, of)
 	}
-	slices.Sort(of)
-	next.Also, next.Of = also, slices.Compact(of)
+	all := slices.Concat(held.Of, of)
+	slices.Sort(all)
+	if all = slices.Compact(all); len(all) > maxObservedCalls {
+		held = ObservedRecord{}
+		slices.Sort(of)
+		all = slices.Compact(of)
+	}
+	next.Also, next.Of = mergeObservedReads(held.Also, also), all
 	entry, err := newObservedEntry(&next)
 	if err != nil {
 		return
