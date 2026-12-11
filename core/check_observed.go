@@ -19,9 +19,6 @@ import (
 // later run that differs only in those directories takes the earlier one's
 // pass, without running, when what was read holds in its own.
 
-// observedStandIn stands for an observed directory in a check run's key.
-var observedStandIn = digest.FromString("observed directory")
-
 // checkObservation is what one run of a check's function observes. A nil one
 // observes nothing.
 type checkObservation struct {
@@ -64,8 +61,8 @@ func observeCheck(ctx context.Context, mod dagql.ObjectResult[*Module]) (*checkO
 }
 
 // standIn is the digest the key counts an input by, when that is not the
-// input's own: an observed directory is only there, and an object of the
-// module counts by its fields, with the same for those they hold.
+// input's own: an observed directory counts as add says, and an object of the
+// module by its fields, with the same for those they hold.
 func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*Module], ref *dagql.ResultCallRef) (digest.Digest, bool, error) {
 	if ref.ResultID == 0 {
 		return "", false, nil
@@ -83,10 +80,8 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 		return "", false, fmt.Errorf("load input %d: %w", ref.ResultID, err)
 	}
 	if dir, ok := res.(dagql.ObjectResult[*ObservedDirectory]); ok {
-		if err := o.add(ctx, dir); err != nil {
-			return "", false, err
-		}
-		return observedStandIn, true, nil
+		standIn, err := o.add(ctx, dir)
+		return standIn, true, err
 	}
 	obj, ok := dagql.UnwrapAs[*ModuleObject](res)
 	if !ok {
@@ -96,14 +91,14 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 		return "", false, err
 	}
 	content := NewCollectedContent()
-	content.leaveOut = func(ctx context.Context, id *call.ID) error {
+	content.leaveOut = func(ctx context.Context, id *call.ID) (digest.Digest, error) {
 		loaded, err := srv.Load(ctx, id)
 		if err != nil {
-			return fmt.Errorf("load observed directory: %w", err)
+			return "", fmt.Errorf("load observed directory: %w", err)
 		}
 		dir, ok := loaded.(dagql.ObjectResult[*ObservedDirectory])
 		if !ok {
-			return fmt.Errorf("observed directory is a %T", loaded)
+			return "", fmt.Errorf("observed directory is a %T", loaded)
 		}
 		return o.add(ctx, dir)
 	}
@@ -114,13 +109,20 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 	return content.Digest(), true, nil
 }
 
-func (o *checkObservation) add(ctx context.Context, dir dagql.ObjectResult[*ObservedDirectory]) error {
+// add takes dir as the next of the run's observed directories, and returns what
+// the key counts it by: not what it holds, only which of the run's others hold
+// the same, which the run can tell by their IDs without reading them.
+func (o *checkObservation) add(ctx context.Context, dir dagql.ObjectResult[*ObservedDirectory]) (digest.Digest, error) {
 	source, err := dir.ContentPreferredDigest(ctx)
 	if err != nil {
-		return fmt.Errorf("observed directory digest: %w", err)
+		return "", fmt.Errorf("observed directory digest: %w", err)
+	}
+	same := slices.IndexFunc(o.inputs, func(input checkObservedInput) bool { return input.source == source })
+	if same < 0 {
+		same = len(o.inputs)
 	}
 	o.inputs = append(o.inputs, checkObservedInput{dir: dir, source: source})
-	return nil
+	return digest.FromString("observed directory " + strconv.Itoa(same)), nil
 }
 
 // reuse reports whether an earlier run's record holds in the run's observed

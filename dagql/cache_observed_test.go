@@ -14,7 +14,7 @@ import (
 const observedTestKey = digest.Digest("observed-test-key")
 
 func observedTestRecord(read string) *ObservedRecord {
-	return &ObservedRecord{Key: observedTestKey, Reads: []ObservedReads{{
+	return &ObservedRecord{Key: observedTestKey, Ran: true, Reads: []ObservedReads{{
 		Mount: "/src", Source: "source", Complete: true,
 		Looked: []string{read}, Digest: digest.FromString(read),
 	}}}
@@ -195,6 +195,8 @@ const observedTestType = "ObservedTestDirectory"
 // of them, so it keeps that for a caller whose work is handed only it.
 func TestCacheObservedReadsCollected(t *testing.T) {
 	ObservedType(observedTestType)
+	ObservedRun("String", "observedTestExec")
+	ObservedRun("String", "observedTestUnrecorded")
 	path := filepath.Join(t.TempDir(), "cache.db")
 	ctx, c, srv := persistedListTestCache(t, path)
 
@@ -233,7 +235,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	}
 	start()
 	read := []ObservedReads{{Source: sources[0], Complete: true, Looked: []string{"a"}}}
-	exec, err := get(session, frameOn("exec", source), func(ctx context.Context) error {
+	exec, err := get(session, frameOn("observedTestExec", source), func(ctx context.Context) error {
 		SetObservedRecord(ctx, &ObservedRecord{Reads: read})
 		return nil
 	})
@@ -261,7 +263,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	}
 
 	require.Equal(t, read, function("inner", func(ctx context.Context) error {
-		_, err := get(ctx, frameOn("exec", source), nil)
+		_, err := get(ctx, frameOn("observedTestExec", source), nil)
 		return err
 	}))
 	callInner := func(ctx context.Context) error {
@@ -274,6 +276,36 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 
 	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function("reads nothing", func(context.Context) error {
 		return nil
+	}))
+	// A run that left no record, as of a value from the remote cache, may have
+	// read anything.
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes an unrecorded run", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("observedTestUnrecorded", source), nil)
+		return err
+	}))
+	// A function can return a result that depends on no observed directory, such
+	// as one it chose by what it read. What it read stays with that result.
+	plain, err := get(session, frameOn("plain", nil), nil)
+	require.NoError(t, err)
+	chooses := func(ctx context.Context) error {
+		_, err := c.GetOrInitCall(ctx, "session", srv, &CallRequest{ResultCall: frameOn("chooses", source), IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			collector := NewObservedCollector(ctx)
+			if _, err := get(WithObservedCollector(ctx, collector), frameOn("observedTestExec", source), nil); err != nil {
+				return nil, err
+			}
+			reads, err := c.CollectObservedReads(ctx, collector, sources)
+			if err != nil {
+				return nil, err
+			}
+			AddObservedReads(ctx, reads)
+			return plain, nil
+		})
+		return err
+	}
+	require.NoError(t, chooses(session))
+	require.Equal(t, read, function("takes what chooses returned", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("sync", plain), nil)
+		return err
 	}))
 	// A call that fails may have run an exec whose reads no record holds, and
 	// the work may carry on after it.

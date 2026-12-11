@@ -9518,8 +9518,12 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	// A result the call took from the cache keeps its own run's record.
 	record, also := oc.observed.load()
-	if resWasCacheBacked {
+	switch {
+	case resWasCacheBacked:
 		record = nil
+	case record == nil && oc.res.observedBelow() && req.ResultCall.Module != nil:
+		// A module's field has run once it returns: what it read is in also.
+		record = &ObservedRecord{}
 	}
 	c.setObservedLocked(oc.res, record, also)
 	// The cache-backed path already took the handoff hold when it adopted the
