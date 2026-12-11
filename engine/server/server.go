@@ -1493,6 +1493,13 @@ func (srv *Server) DagqlOwnershipDebugSnapshot() DagqlOwnershipDebugSnapshot {
 	return out
 }
 
+// SetDagqlClaimSites turns on or off the counting of where sessions claim
+// results under their own owner scope (dagql.Cache.SetClaimSites), which the
+// ownership snapshot reports while it is on.
+func (srv *Server) SetDagqlClaimSites(on bool) {
+	srv.engineCache.SetClaimSites(on)
+}
+
 func (srv *Server) WriteDagqlCacheDebugSnapshot(w io.Writer) error {
 	if srv.engineCache == nil {
 		return fmt.Errorf("dagql cache not available")

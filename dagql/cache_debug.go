@@ -297,6 +297,11 @@ type CacheDebugSessionOwnership struct {
 	InlineCallEntries int   `json:"inline_call_entries"`
 	InlineFrames      int   `json:"inline_frames"`
 	InlineFrameBytes  int64 `json:"inline_frame_bytes"`
+	// OwnerScopeList lists the OwnerScopes holding the most edges, at most
+	// maxListedOwnerScopes of them, and OwnerScopesNotListed counts the
+	// rest.
+	OwnerScopeList       []CacheDebugOwnerScope `json:"owner_scope_list,omitempty"`
+	OwnerScopesNotListed int                    `json:"owner_scopes_not_listed,omitempty"`
 }
 
 // CacheDebugOwnership is the /debug/dagql/ownership snapshot.
@@ -308,6 +313,9 @@ type CacheDebugOwnership struct {
 	// their frames name inline, whoever holds the entries.
 	InlineCalls CacheDebugInlineCalls        `json:"inline_calls"`
 	Sessions    []CacheDebugSessionOwnership `json:"sessions"`
+	// ClaimSites is where sessions claimed under their own scope while
+	// counting is on (SetClaimSites), and absent while it is off.
+	ClaimSites *CacheDebugClaimSites `json:"session_claim_sites,omitempty"`
 }
 
 // CacheDebugInlineCalls counts the frames the cache's entries hold for the
@@ -567,7 +575,15 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 	for sessionID, anchors := range c.sessionLazyAnchors {
 		session(sessionID).LazyAnchors = len(anchors)
 	}
-	out := CacheDebugOwnership{Results: total, InlineCalls: walk.counts, Sessions: make([]CacheDebugSessionOwnership, 0, len(bySession))}
+	for sessionID, s := range bySession {
+		s.OwnerScopeList, s.OwnerScopesNotListed = c.debugOwnerScopesLocked(sessionID)
+	}
+	out := CacheDebugOwnership{
+		Results:     total,
+		InlineCalls: walk.counts,
+		Sessions:    make([]CacheDebugSessionOwnership, 0, len(bySession)),
+		ClaimSites:  c.debugClaimSites(),
+	}
 	for _, sessionID := range slices.Sorted(maps.Keys(bySession)) {
 		out.Sessions = append(out.Sessions, *bySession[sessionID])
 	}

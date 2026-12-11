@@ -969,6 +969,7 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 		return true, len(edges), nil
 	}
 	edges[shared.id] = struct{}{}
+	c.recordClaimSite(ctx, shared)
 	if c.testAfterSessionResultRecord != nil {
 		c.testAfterSessionResultRecord()
 	}
@@ -3480,6 +3481,10 @@ type Cache struct {
 	sessionResourcesBySession    map[string]map[SessionResourceHandle]*sessionResourceBindings
 	sessionHandlesBySession      map[string]*set.TreeSet[SessionResourceHandle]
 	sessionVolatileVarsBySession map[string]map[string]string
+
+	// claimSites counts where sessions claim under their own scope, while
+	// the debug server asks for it (cache_debug_claims.go).
+	claimSites claimSites
 
 	sqlDB *sql.DB
 	// persistent normalized cache store (disk persistence/import).
