@@ -22,16 +22,36 @@ func serviceEndpointURL(ctx context.Context, svc *core.Service, port int, scheme
 		return "", err
 	}
 	if port == 0 {
-		ports, err := svc.Ports(ctx)
+		// Do not use Service.ports: it needs a running service. The
+		// declared ports of a container, and the endpoints of other
+		// services, do not.
+		ports, err := svc.Ports(ctx, core.ServicePortsOpts{Declared: true})
 		if err != nil {
 			return "", err
 		}
-		if len(ports) == 0 {
+		if len(ports) > 0 {
+			port, err = ports[0].Port(ctx)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			names, err := svc.Endpoints(ctx)
+			if err != nil {
+				return "", err
+			}
+			for _, name := range names {
+				p, err := svc.Endpoint(name).TCPPort(ctx)
+				if err != nil {
+					return "", err
+				}
+				if p > 0 {
+					port = p
+					break
+				}
+			}
+		}
+		if port == 0 {
 			return "", fmt.Errorf("service has no ports")
-		}
-		port, err = ports[0].Port(ctx)
-		if err != nil {
-			return "", err
 		}
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
