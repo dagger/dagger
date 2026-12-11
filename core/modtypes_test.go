@@ -101,6 +101,31 @@ func TestCollectContentIdentifiesObjects(t *testing.T) {
 	fields := map[string]any{"subnet": 89}
 	nested := map[string]any{"child": map[string]any{"n": 1}}
 
+	// A type with one field, tags, an optional list of strings.
+	text := newTypeDefAttachedResult(t, ctx, cache, dag, "text", (&TypeDef{}).WithKind(TypeDefKindString))
+	tags := (&TypeDef{}).WithListTypeDef(newTypeDefAttachedResult(t, ctx, cache, dag, "tags-list",
+		&ListTypeDef{ElementTypeDef: text})).WithOptional(true)
+	tagsDef := NewObjectTypeDef("Tagged", "", nil)
+	tagsDef.Fields = append(tagsDef.Fields, newTypeDefDetachedResult(t, dag, "tags-field",
+		NewFieldTypeDef("tags", newTypeDefAttachedResult(t, ctx, cache, dag, "tags-type", tags), "", nil)))
+	tagged := &ModuleObjectType{mod: mod, typeDef: tagsDef}
+
+	// Values that hold nothing are still different values.
+	for name, tc := range map[string]struct {
+		typ  *ModuleObjectType
+		a, b map[string]any
+	}{
+		"a null list and an empty one": {tagged,
+			map[string]any{"tags": nil}, map[string]any{"tags": []any{}}},
+		"a private empty list and an empty object": {typ(mod, "EngineDev"),
+			map[string]any{"state": []any{}}, map[string]any{"state": map[string]any{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Assert(t, digestOf(t, tc.typ, tc.a) != digestOf(t, tc.typ, tc.b))
+			assert.Equal(t, digestOf(t, tc.typ, tc.a), digestOf(t, tc.typ, tc.a))
+		})
+	}
+
 	for name, tc := range map[string]struct {
 		a, b       *ModuleObjectType
 		fields     map[string]any
