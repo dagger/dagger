@@ -779,7 +779,6 @@ func (mod *Module) patchFunctionArg(
 	return updatedFn, !sameAttachedResult(updatedFn, fn), nil
 }
 
-//nolint:gocyclo // intrinsically long state machine; refactoring would hurt clarity
 func (mod *Module) ApplyLegacyCustomizationsToTypeDefs(ctx context.Context, dag *dagql.Server, customizations []*modules.ModuleConfigArgument) error {
 	if len(customizations) == 0 {
 		return nil
@@ -869,40 +868,44 @@ func (mod *Module) ApplyLegacyCustomizationsToTypeDefs(ctx context.Context, dag 
 		if !changed {
 			continue
 		}
-		updatedObjectTypeDef := objDef.Self().AsObject.Value
-		fnID, err := ResultIDInput(updatedFn)
-		if err != nil {
-			return fmt.Errorf("legacy customization function id: %w", err)
+		if err := mod.replaceFunction(ctx, dag, objDef, updatedFn, constructor); err != nil {
+			return fmt.Errorf("legacy customization %v: %w", cust.Function, err)
 		}
-		if constructor {
-			if err := dag.Select(ctx, updatedObjectTypeDef, &updatedObjectTypeDef, dagql.Selector{
-				Field: "__withConstructor",
-				Args:  []dagql.NamedInput{{Name: "function", Value: fnID}},
+	}
+	return nil
+}
+
+// replaceFunction replaces the function of objDef, or its constructor, that
+// fn patched.
+func (mod *Module) replaceFunction(ctx context.Context, dag *dagql.Server, objDef dagql.ObjectResult[*TypeDef], fn dagql.ObjectResult[*Function], constructor bool) error {
+	updatedObjectTypeDef := objDef.Self().AsObject.Value
+	fnID, err := ResultIDInput(fn)
+	if err != nil {
+		return fmt.Errorf("function id: %w", err)
+	}
+	field := "__withFunction"
+	if constructor {
+		field = "__withConstructor"
+	}
+	if err := dag.Select(ctx, updatedObjectTypeDef, &updatedObjectTypeDef, dagql.Selector{
+		Field: field,
+		Args:  []dagql.NamedInput{{Name: "function", Value: fnID}},
+	}); err != nil {
+		return fmt.Errorf("function: %w", err)
+	}
+	objectTypeDefID, err := ResultIDInput(updatedObjectTypeDef)
+	if err != nil {
+		return fmt.Errorf("object typedef id: %w", err)
+	}
+	for i, existing := range mod.ObjectDefs {
+		if sameAttachedResult(existing, objDef) {
+			if err := dag.Select(ctx, existing, &mod.ObjectDefs[i], dagql.Selector{
+				Field: "__withObjectTypeDef",
+				Args:  []dagql.NamedInput{{Name: "objectTypeDef", Value: objectTypeDefID}},
 			}); err != nil {
-				return fmt.Errorf("legacy customization constructor %v: %w", cust.Function, err)
+				return fmt.Errorf("object typedef: %w", err)
 			}
-		} else {
-			if err := dag.Select(ctx, updatedObjectTypeDef, &updatedObjectTypeDef, dagql.Selector{
-				Field: "__withFunction",
-				Args:  []dagql.NamedInput{{Name: "function", Value: fnID}},
-			}); err != nil {
-				return fmt.Errorf("legacy customization function %v: %w", cust.Function, err)
-			}
-		}
-		objectTypeDefID, err := ResultIDInput(updatedObjectTypeDef)
-		if err != nil {
-			return fmt.Errorf("legacy customization object typedef id: %w", err)
-		}
-		for i, existing := range mod.ObjectDefs {
-			if sameAttachedResult(existing, objDef) {
-				if err := dag.Select(ctx, existing, &mod.ObjectDefs[i], dagql.Selector{
-					Field: "__withObjectTypeDef",
-					Args:  []dagql.NamedInput{{Name: "objectTypeDef", Value: objectTypeDefID}},
-				}); err != nil {
-					return fmt.Errorf("legacy customization object typedef: %w", err)
-				}
-				break
-			}
+			break
 		}
 	}
 	return nil
