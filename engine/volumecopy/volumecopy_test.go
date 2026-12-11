@@ -1,0 +1,816 @@
+package volumecopy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+	"github.com/zeebo/xxh3"
+	"golang.org/x/sys/unix"
+)
+
+// fixture builds a tree with what a cache volume holds: many small files,
+// files that are cut in extents, copies of the same contents, empty files,
+// read-only files and directories, links, other owners and extended
+// attributes.
+type fixture struct {
+	t       *testing.T
+	root    string
+	rng     *rand.ChaCha8
+	xattrs  bool
+	asRoot  bool
+	medium  []byte
+	written int
+}
+
+func newFixture(t *testing.T) *fixture {
+	var seed [32]byte
+	copy(seed[:], "volumecopy test fixture")
+	f := &fixture{t: t, root: t.TempDir(), rng: rand.NewChaCha8(seed), asRoot: os.Getuid() == 0}
+	t.Cleanup(func() { makeWritable(f.root) })
+	return f
+}
+
+// makeWritable lets the test's temporary directory be removed by a user
+// that doesn't own what is in it.
+func makeWritable(root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+}
+
+func (f *fixture) random(n int) []byte {
+	b := make([]byte, n)
+	_, _ = f.rng.Read(b)
+	return b
+}
+
+// text is data that compresses well.
+func (f *fixture) text(n int) []byte {
+	var sb strings.Builder
+	for i := 0; sb.Len() < n; i++ {
+		fmt.Fprintf(&sb, "line %d of a file that a build tool wrote, with words repeated: cache cache cache\n", i%97)
+	}
+	return []byte(sb.String()[:n])
+}
+
+func (f *fixture) at(i int) time.Time {
+	return time.Date(2020, 1, 2, 3, 4, 5, 123456789, time.UTC).Add(time.Duration(i)*time.Second + time.Duration(i*7919)*time.Nanosecond)
+}
+
+func (f *fixture) write(path string, data []byte, mode os.FileMode, i int) {
+	f.t.Helper()
+	full := filepath.Join(f.root, path)
+	require.NoError(f.t, os.MkdirAll(filepath.Dir(full), 0o755))
+	require.NoError(f.t, os.WriteFile(full, data, 0o600))
+	require.NoError(f.t, os.Chmod(full, mode))
+	require.NoError(f.t, os.Chtimes(full, f.at(i), f.at(i)))
+}
+
+func (f *fixture) build() {
+	t := f.t
+	for i := 0; i < 300; i++ {
+		var data []byte
+		size := (i * 977) % 40000
+		if i%2 == 0 {
+			data = f.text(size)
+		} else {
+			data = f.random(size)
+		}
+		f.write(fmt.Sprintf("d%d/e%d/file%03d", i%7, i%3, i), data, 0o644, i)
+	}
+	f.write("empty", nil, 0o644, 301)
+	f.write("exec.sh", f.text(100), 0o755, 302)
+	f.write("private", f.random(10), 0o600, 303)
+	f.write("readonly", f.random(20), 0o444, 304)
+	f.write("group-write", f.random(30), 0o664, 305)
+	f.write("setuid", f.random(40), os.FileMode(0o755)|os.ModeSetuid, 306)
+
+	// A file of 300 KiB, and another with its contents.
+	f.medium = f.random(300 << 10)
+	f.write("medium/a", f.medium, 0o644, 307)
+	f.write("other/medium-copy", f.medium, 0o640, 308)
+	// A file of 9 MiB, which is three extents, and another with its contents.
+	big := f.random(9 << 20)
+	f.write("big/data", big, 0o644, 309)
+	f.write("big/data-copy", big, 0o644, 310)
+	// A read-only file of 5 MiB.
+	f.write("big/ro", f.random(5<<20), 0o444, 311)
+	// Read-only directories, as Go's module cache has.
+	f.write("ro/a/file", f.text(1000), 0o444, 312)
+	f.write("ro/b", f.text(500), 0o444, 313)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(f.root, "links"), 0o755))
+	require.NoError(t, os.Symlink("../d0/e0/file000", filepath.Join(f.root, "links/relative")))
+	require.NoError(t, os.Symlink("/absolute/target", filepath.Join(f.root, "links/absolute")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(f.root, "links/dangling")))
+	f.write("hl/one", f.text(2000), 0o644, 314)
+	require.NoError(t, os.Link(filepath.Join(f.root, "hl/one"), filepath.Join(f.root, "hl/two")))
+	require.NoError(t, os.MkdirAll(filepath.Join(f.root, "d2"), 0o755))
+	require.NoError(t, os.Link(filepath.Join(f.root, "hl/one"), filepath.Join(f.root, "d2/hardlink")))
+
+	if err := unix.Lsetxattr(filepath.Join(f.root, "exec.sh"), "user.volumecopy", []byte("a value"), 0); err == nil {
+		f.xattrs = true
+		require.NoError(t, unix.Lsetxattr(filepath.Join(f.root, "d0"), "user.dir", []byte{0, 1, 2}, 0))
+		require.NoError(t, unix.Lsetxattr(filepath.Join(f.root, "big/data"), "user.big", nil, 0))
+	}
+	if f.asRoot {
+		require.NoError(t, os.Lchown(filepath.Join(f.root, "readonly"), 1234, 5678))
+		require.NoError(t, os.Lchown(filepath.Join(f.root, "d1/e1/file001"), 11, 22))
+		require.NoError(t, os.Lchown(filepath.Join(f.root, "d3"), 33, 44))
+		require.NoError(t, os.Lchown(filepath.Join(f.root, "links/relative"), 55, 66))
+		require.NoError(t, os.Lchown(filepath.Join(f.root, "big/ro"), 77, 88))
+	}
+	require.NoError(t, os.Chmod(filepath.Join(f.root, "ro/a"), 0o555))
+	require.NoError(t, os.Chmod(filepath.Join(f.root, "ro"), 0o555))
+	require.NoError(t, os.Chmod(filepath.Join(f.root, "d4"), 0o750))
+	f.setDirTimes()
+}
+
+// setDirTimes gives every directory a time of its own, deepest first, after
+// everything is made.
+func (f *fixture) setDirTimes() {
+	var dirs []string
+	require.NoError(f.t, filepath.WalkDir(f.root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return err
+	}))
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for i, d := range dirs {
+		require.NoError(f.t, os.Chtimes(d, f.at(1000+i), f.at(1000+i)))
+	}
+}
+
+type entryInfo struct {
+	Kind   string
+	Mode   uint32
+	UID    uint32
+	GID    uint32
+	Mtime  int64
+	Size   int64
+	Sum    string
+	Target string
+	Xattrs string
+}
+
+// snapshot describes everything under root, and which paths are hard links to
+// each other.
+func snapshot(t *testing.T, root string) (map[string]entryInfo, []string) {
+	t.Helper()
+	infos := map[string]entryInfo{}
+	groups := map[uint64][]string{}
+	require.NoError(t, filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			rel = ""
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			return err
+		}
+		info := entryInfo{Mode: uint32(st.Mode) & 0o7777, UID: st.Uid, GID: st.Gid, Mtime: st.Mtim.Nano()}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+			info.Kind = "dir"
+		case unix.S_IFLNK:
+			info.Kind = "symlink"
+			info.Target, err = os.Readlink(p)
+			if err != nil {
+				return err
+			}
+		case unix.S_IFREG:
+			info.Kind, info.Size = "file", st.Size
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(b)
+			info.Sum = hex.EncodeToString(sum[:])
+			if st.Nlink > 1 {
+				groups[st.Ino] = append(groups[st.Ino], rel)
+			}
+		}
+		xs, err := readXattrs(p)
+		if err != nil {
+			return err
+		}
+		info.Xattrs = fmt.Sprintf("%q", xs)
+		infos[rel] = info
+		return nil
+	}))
+	var links []string
+	for _, g := range groups {
+		sort.Strings(g)
+		links = append(links, strings.Join(g, " "))
+	}
+	sort.Strings(links)
+	return infos, links
+}
+
+func requireSameTree(t *testing.T, want, got string) {
+	t.Helper()
+	wantInfos, wantLinks := snapshot(t, want)
+	gotInfos, gotLinks := snapshot(t, got)
+	var diffs []string
+	for p, w := range wantInfos {
+		g, ok := gotInfos[p]
+		if !ok {
+			diffs = append(diffs, fmt.Sprintf("%q is missing", p))
+		} else if g != w {
+			diffs = append(diffs, fmt.Sprintf("%q is %+v, and should be %+v", p, g, w))
+		}
+	}
+	for p := range gotInfos {
+		if _, ok := wantInfos[p]; !ok {
+			diffs = append(diffs, fmt.Sprintf("%q should not be there", p))
+		}
+	}
+	sort.Strings(diffs)
+	if len(diffs) > 10 {
+		diffs = append(diffs[:10], fmt.Sprintf("and %d more", len(diffs)-10))
+	}
+	require.Empty(t, diffs, "the trees differ")
+	require.Equal(t, wantLinks, gotLinks, "the hard links differ")
+}
+
+// dirFetcher serves objects from files named by their digests.
+type dirFetcher struct {
+	dirs    []string
+	hook    func(ctx context.Context, obj Object, off int64) error
+	corrupt func(obj Object) bool
+
+	cur, max atomic.Int64
+	mu       sync.Mutex
+	seen     map[digest.Digest]int
+}
+
+func (f *dirFetcher) Fetch(ctx context.Context, obj Object, off int64, p []byte) error {
+	n := f.cur.Add(1)
+	defer f.cur.Add(-1)
+	for {
+		m := f.max.Load()
+		if n <= m || f.max.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	f.mu.Lock()
+	if f.seen == nil {
+		f.seen = map[digest.Digest]int{}
+	}
+	f.seen[obj.Digest]++
+	f.mu.Unlock()
+	if f.hook != nil {
+		if err := f.hook(ctx, obj, off); err != nil {
+			return err
+		}
+	}
+	for _, d := range f.dirs {
+		file, err := os.Open(filepath.Join(d, obj.Digest.Encoded()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if _, err := file.ReadAt(p, off); err != nil {
+			return err
+		}
+		if f.corrupt != nil && f.corrupt(obj) && len(p) > 0 {
+			p[0] ^= 0xff
+		}
+		return nil
+	}
+	return fmt.Errorf("the object %s is in none of the directories", obj.Digest)
+}
+
+func (f *dirFetcher) fetched(d digest.Digest) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seen[d]
+}
+
+func testPool() *Pool {
+	return NewPool(PoolOptions{Connections: 8, Workers: 4, InFlight: 8 << 20, Idle: 10 * time.Second})
+}
+
+func saveTree(t *testing.T, root string, prev *State, mod func(*SaveOptions)) (*Saved, string) {
+	t.Helper()
+	dir := t.TempDir()
+	opts := SaveOptions{Name: "test volume", Dir: dir, Workers: 4}
+	if mod != nil {
+		mod(&opts)
+	}
+	res, err := Save(context.Background(), root, prev, opts)
+	require.NoError(t, err)
+	// No object is named twice.
+	seen := map[digest.Digest]bool{}
+	for _, o := range res.Objects {
+		require.False(t, seen[o.Digest], "the object %s is in the copy twice", o.Digest)
+		seen[o.Digest] = true
+	}
+	for _, o := range res.New {
+		require.True(t, seen[o.Digest], "the new object %s is not in the copy", o.Digest)
+	}
+	require.Len(t, res.State.Manifest.Objects, len(res.Objects)-1)
+	return res, dir
+}
+
+func fillTree(t *testing.T, objects []Object, dirs ...string) (string, *Filled) {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(func() { makeWritable(root) })
+	filled, err := testPool().Fill(context.Background(), &dirFetcher{dirs: dirs}, objects, root)
+	require.NoError(t, err)
+	return root, filled
+}
+
+// pass lets the time of the files written so far be further in the past than
+// the window in which a save reads a file again.
+func pass() { time.Sleep(3 * racyWindow / 1_000_000 * time.Millisecond) }
+
+func TestRoundTrip(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	t.Logf("as root: %v, with extended attributes: %v", fx.asRoot, fx.xattrs)
+	pass()
+	res, dir := saveTree(t, fx.root, nil, nil)
+
+	require.Equal(t, res.New[0].Digest, res.Objects[0].Digest, "the manifest is first")
+	require.Equal(t, 2, res.Stats.Deduped, "the two copies of contents are stored once")
+	require.Zero(t, res.Stats.Unchanged)
+	require.NotEmpty(t, res.State.Manifest.Packs)
+	t.Logf("saved %d entries in %d new objects, %d packs: %d bytes raw, %d packed", res.Stats.Entries, res.Stats.NewObjects, res.Stats.NewPacks, res.Stats.PackedRawBytes, res.Stats.PackedBytes)
+
+	// Every file that has contents has its hash, in the state of the save and
+	// in the manifest the fill read.
+	root, filled := fillTree(t, res.Objects, dir)
+	hashes := 0
+	for i, e := range res.State.Manifest.Entries {
+		require.Equal(t, e.Hash, filled.State.Manifest.Entries[i].Hash, e.Path)
+		if e.Kind != KindFile || e.Size == 0 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(fx.root, e.Path))
+		require.NoError(t, err)
+		require.Equal(t, xxh3.Hash128(data).Bytes(), e.Hash, e.Path)
+		hashes++
+	}
+	require.Greater(t, hashes, 300)
+	requireSameTree(t, fx.root, root)
+	require.Zero(t, filled.Stats.XattrErrors)
+	if fx.xattrs {
+		xs, err := readXattrs(filepath.Join(root, "exec.sh"))
+		require.NoError(t, err)
+		require.Equal(t, []Xattr{{Name: "user.volumecopy", Value: []byte("a value")}}, xs)
+	}
+
+	// A save of the filled volume, at once, finds nothing changed, and its copy
+	// is the same: that is also so for the hard linked files, whose change times
+	// the links moved.
+	res2, _ := saveTree(t, root, filled.State, nil)
+	require.Zero(t, res2.Stats.Changed)
+	require.Equal(t, res2.Stats.Files, res2.Stats.Unchanged)
+	require.True(t, res2.Unchanged, "the copy is the one before")
+	require.Empty(t, res2.New)
+}
+
+func TestSaveOnTop(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res1, dir1 := saveTree(t, fx.root, nil, nil)
+	pass()
+
+	// Change the volume in the ways that tools do.
+	r := func(p string) string { return filepath.Join(fx.root, p) }
+	require.NoError(t, os.WriteFile(r("d0/e0/file000"), fx.random(12345), 0o644))
+	// Other contents of the same size, with the time put back.
+	old, err := os.Stat(r("d1/e1/file001"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(r("d1/e1/file001"), fx.random(int(old.Size())), 0o644))
+	require.NoError(t, os.Chtimes(r("d1/e1/file001"), old.ModTime(), old.ModTime()))
+	fx.write("new/small", fx.random(500), 0o644, 2001)
+	fx.write("new/medium", fx.random(400<<10), 0o644, 2002)
+	fx.write("new/medium-copy", fx.medium, 0o644, 2003)
+	require.NoError(t, os.Remove(r("d2/e2/file002")))
+	require.NoError(t, os.RemoveAll(r("d3")))
+	require.NoError(t, os.Rename(r("d4"), r("d4-renamed")))
+	require.NoError(t, os.Chmod(r("exec.sh"), 0o700))
+	require.NoError(t, os.Chtimes(r("private"), fx.at(3001), fx.at(3001)))
+	appendTo, err := os.OpenFile(r("big/data"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = appendTo.Write(fx.random(1 << 20))
+	require.NoError(t, err)
+	require.NoError(t, appendTo.Close())
+	if fx.xattrs {
+		require.NoError(t, unix.Lsetxattr(r("exec.sh"), "user.volumecopy", []byte("another value"), 0))
+	}
+	fx.setDirTimes()
+	pass()
+
+	res2, dir2 := saveTree(t, fx.root, res1.State, nil)
+	t.Logf("the second save: %+v", res2.Stats)
+	require.False(t, res2.Unchanged)
+	require.Greater(t, res2.Stats.Unchanged, res2.Stats.Changed*2, "most files are as they were")
+	require.GreaterOrEqual(t, res2.Stats.Deduped, 1, "a new file with the contents of an old one is not stored again")
+	require.GreaterOrEqual(t, res2.Stats.Touched, 2, "files that only changed their mode or their time keep their packs")
+	require.Less(t, res2.Stats.PackedRawBytes, int64(14<<20), "the save packed what changed")
+
+	root, _ := fillTree(t, res2.Objects, dir1, dir2)
+	requireSameTree(t, fx.root, root)
+
+	// And once more, with nothing changed: the same copy.
+	pass()
+	res3, _ := saveTree(t, fx.root, res2.State, nil)
+	require.True(t, res3.Unchanged)
+}
+
+func TestIdenticalObjectsAreOne(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	fx := &fixture{t: t, root: root, rng: rand.NewChaCha8([32]byte{4})}
+	data := fx.random(1000)
+	fx.write("a", data, 0o644, 1)
+	pass()
+	res1, dir1 := saveTree(t, root, nil, nil)
+	require.Len(t, res1.State.Manifest.Objects, 1)
+
+	// A file with the contents of the first, which a save packs as it did the
+	// first, makes the same object.
+	fx.write("b", data, 0o644, 2)
+	pass()
+	res2, dir2 := saveTree(t, root, res1.State, nil)
+	require.Len(t, res2.State.Manifest.Objects, 1, "the object is the same")
+	require.Zero(t, res2.Stats.NewObjects)
+	require.Len(t, res2.New, 1, "and only the manifest is new")
+	require.Equal(t, 1, res2.Stats.NewPacks)
+
+	filled, _ := fillTree(t, res2.Objects, dir1, dir2)
+	requireSameTree(t, root, filled)
+}
+
+func TestSpecialFilesAreLeftOut(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	fx := &fixture{t: t, root: root, rng: rand.NewChaCha8([32]byte{3})}
+	fx.write("file", fx.random(100), 0o644, 1)
+	require.NoError(t, unix.Mkfifo(filepath.Join(root, "pipe"), 0o644))
+	l, err := net.Listen("unix", filepath.Join(root, "socket"))
+	require.NoError(t, err)
+	defer l.Close()
+	pass()
+	res, dir := saveTree(t, root, nil, nil)
+	require.Equal(t, 2, res.Stats.Skipped)
+	filled, _ := fillTree(t, res.Objects, dir)
+	_, err = os.Lstat(filepath.Join(filled, "file"))
+	require.NoError(t, err)
+	for _, name := range []string{"pipe", "socket"} {
+		_, err = os.Lstat(filepath.Join(filled, name))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
+// contentFiles counts the files of a copy that have contents.
+func contentFiles(m *Manifest) int {
+	n := 0
+	for _, e := range m.Entries {
+		if e.Kind == KindFile && e.Size > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRacyFile(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res, _ := saveTree(t, fx.root, nil, nil)
+	// A state that says it was scanned long before the files were written can
+	// not vouch for any of them.
+	st := res.State
+	st.ScanStart = 0
+	res2, _ := saveTree(t, fx.root, st, nil)
+	require.Zero(t, res2.Stats.Unchanged)
+	require.Equal(t, res2.Stats.Files, res2.Stats.Changed)
+	// Every file with contents is read, and none is packed again.
+	require.Equal(t, contentFiles(res.State.Manifest), res2.Stats.Touched)
+	require.Zero(t, res2.Stats.PackedRawBytes)
+	require.True(t, res2.Unchanged, "the copy is the one before")
+}
+
+func TestTouchedFiles(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res1, dir1 := saveTree(t, fx.root, nil, nil)
+	pass()
+
+	// A tool that sets the time of every file it reads, as Go's build cache
+	// does, and one that changes a mode and sets it back.
+	var files int
+	require.NoError(t, filepath.WalkDir(fx.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		files++
+		return os.Chtimes(p, fx.at(5000+files), fx.at(5000+files))
+	}))
+	pass()
+
+	res2, dir2 := saveTree(t, fx.root, res1.State, nil)
+	t.Logf("the second save: %+v", res2.Stats)
+	require.Zero(t, res2.Stats.Unchanged)
+	require.Equal(t, contentFiles(res1.State.Manifest), res2.Stats.Touched, "every file with contents was read, and was as it was")
+	require.Zero(t, res2.Stats.PackedRawBytes)
+	require.Zero(t, res2.Stats.NewPacks)
+	require.Zero(t, res2.Stats.NewObjects, "no data object is made")
+	require.Zero(t, res2.Stats.Dropped)
+	require.Len(t, res2.New, 1, "only the manifest is new, for the new times")
+	require.False(t, res2.Unchanged)
+
+	root, _ := fillTree(t, res2.Objects, dir1, dir2)
+	requireSameTree(t, fx.root, root)
+}
+
+func TestRepackWhenMostlyDead(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	fx := &fixture{t: t, root: root, rng: rand.NewChaCha8([32]byte{1})}
+	// Sixteen files of 1 MiB: four packs of four files, each its own object.
+	for i := 0; i < 16; i++ {
+		fx.write(fmt.Sprintf("f%02d", i), fx.random(1<<20), 0o644, i)
+	}
+	pass()
+	small := func(o *SaveOptions) { o.objectMax = 1 << 20; o.smallObject = 1 }
+	res1, dir1 := saveTree(t, root, nil, small)
+	require.Len(t, res1.State.Manifest.Objects, 4)
+	pass()
+
+	// Three of the first pack's four files go: it is three quarters dead.
+	for i := 0; i < 3; i++ {
+		require.NoError(t, os.Remove(filepath.Join(root, fmt.Sprintf("f%02d", i))))
+	}
+	res2, dir2 := saveTree(t, root, res1.State, small)
+	require.Equal(t, 1, res2.Stats.Dropped, "the mostly dead object is dropped")
+	require.Equal(t, 1, res2.Stats.NewPacks, "and its live file is packed again")
+	require.Len(t, res2.State.Manifest.Objects, 4)
+	for _, o := range res2.State.Manifest.Objects {
+		require.NotEqual(t, res1.State.Manifest.Objects[0].Digest, o.Digest, "the old object is not in the copy")
+	}
+
+	f := &dirFetcher{dirs: []string{dir1, dir2}}
+	filled := t.TempDir()
+	_, err := testPool().Fill(context.Background(), f, res2.Objects, filled)
+	require.NoError(t, err)
+	require.Zero(t, f.fetched(res1.State.Manifest.Objects[0].Digest), "nothing downloads the dropped object")
+	requireSameTree(t, root, filled)
+
+	// One of two packs that are mostly live stays.
+	require.NoError(t, os.Remove(filepath.Join(root, "f04")))
+	pass()
+	res3, _ := saveTree(t, root, res2.State, small)
+	require.Zero(t, res3.Stats.Dropped)
+	require.Zero(t, res3.Stats.NewPacks)
+}
+
+func TestMergeSmallObjects(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	fx := &fixture{t: t, root: root, rng: rand.NewChaCha8([32]byte{2})}
+	var dirs []string
+	var prev *State
+	var res *Saved
+	for i := 0; i <= MaxSmallObjects+1; i++ {
+		fx.write(fmt.Sprintf("file%02d", i), fx.random(1000), 0o644, i)
+		pass()
+		var dir string
+		res, dir = saveTree(t, root, prev, nil)
+		dirs = append(dirs, dir)
+		prev = res.State
+		if i < MaxSmallObjects {
+			require.Len(t, res.State.Manifest.Objects, i+1, "each save adds a small object")
+		}
+	}
+	require.Len(t, res.State.Manifest.Objects, 1, "more than %d small objects are packed together", MaxSmallObjects)
+	require.Equal(t, MaxSmallObjects+1, res.Stats.Dropped)
+	filled := t.TempDir()
+	_, err := testPool().Fill(context.Background(), &dirFetcher{dirs: dirs[len(dirs)-1:]}, res.Objects, filled)
+	require.NoError(t, err)
+	requireSameTree(t, root, filled)
+}
+
+func TestFillRefusesWhatIsNotTheCopy(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res, dir := saveTree(t, fx.root, nil, nil)
+
+	t.Run("a pack that was changed", func(t *testing.T) {
+		pk := res.State.Manifest.Packs[0]
+		f := &dirFetcher{dirs: []string{dir}, corrupt: func(o Object) bool { return o.Digest == res.State.Manifest.Objects[pk.Object].Digest }}
+		_, err := testPool().Fill(context.Background(), f, res.Objects, t.TempDir())
+		require.ErrorContains(t, err, "digest")
+	})
+	t.Run("a manifest that was changed", func(t *testing.T) {
+		f := &dirFetcher{dirs: []string{dir}, corrupt: func(o Object) bool { return o.Digest == res.Objects[0].Digest }}
+		_, err := testPool().Fill(context.Background(), f, res.Objects, t.TempDir())
+		require.ErrorContains(t, err, "digest")
+	})
+	t.Run("an object that is missing", func(t *testing.T) {
+		_, err := testPool().Fill(context.Background(), &dirFetcher{dirs: []string{dir}}, res.Objects[:1], t.TempDir())
+		require.ErrorContains(t, err, "does not have")
+	})
+}
+
+func TestFillStallsAndStops(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res, dir := saveTree(t, fx.root, nil, nil)
+	hang := func(ctx context.Context, obj Object, off int64) error {
+		if obj.Digest == res.Objects[0].Digest {
+			return nil
+		}
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+
+	t.Run("no pack arrives", func(t *testing.T) {
+		pool := NewPool(PoolOptions{Connections: 4, Workers: 2, Idle: 200 * time.Millisecond})
+		start := time.Now()
+		_, err := pool.Fill(context.Background(), &dirFetcher{dirs: []string{dir}, hook: hang}, res.Objects, t.TempDir())
+		require.ErrorIs(t, err, errIdle)
+		require.Less(t, time.Since(start), 5*time.Second)
+	})
+	t.Run("the caller gives up", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		_, err := testPool().Fill(ctx, &dirFetcher{dirs: []string{dir}, hook: hang}, res.Objects, t.TempDir())
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+// A fill is idle only while it works and makes no progress. A fill that waits
+// for the pool's connections or memory behind other fills has not stalled,
+// and a long step of finishing the files is progress.
+func TestFillIdleOnlyWhileWorking(t *testing.T) {
+	t.Parallel()
+	pool := NewPool(PoolOptions{Idle: 200 * time.Millisecond})
+	watch := func() (*fill, context.Context, func()) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		fl := &fill{p: pool, cancel: cancel}
+		fl.touch()
+		stop := fl.watch(ctx)
+		return fl, ctx, func() { stop(); cancel(nil) }
+	}
+	t.Run("waiting for the pool", func(t *testing.T) {
+		_, ctx, done := watch()
+		defer done()
+		time.Sleep(3 * pool.idle)
+		require.NoError(t, ctx.Err())
+	})
+	t.Run("working with no progress", func(t *testing.T) {
+		fl, ctx, done := watch()
+		defer done()
+		fl.begin()
+		select {
+		case <-ctx.Done():
+			require.ErrorIs(t, context.Cause(ctx), errIdle)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a fill that works and makes no progress is not stopped")
+		}
+	})
+	t.Run("working with progress", func(t *testing.T) {
+		fl, ctx, done := watch()
+		defer done()
+		fl.begin()
+		for range 12 {
+			time.Sleep(50 * time.Millisecond)
+			fl.touch()
+		}
+		fl.end()
+		require.NoError(t, ctx.Err())
+	})
+}
+
+func TestFillsShareAPool(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	res, dir := saveTree(t, fx.root, nil, nil)
+	pool := NewPool(PoolOptions{Connections: 3, Workers: 2, InFlight: 2 << 20})
+	f := &dirFetcher{dirs: []string{dir}}
+	var wg sync.WaitGroup
+	roots := make([]string, 3)
+	errs := make([]error, 3)
+	for i := range roots {
+		roots[i] = t.TempDir()
+		root := roots[i]
+		t.Cleanup(func() { makeWritable(root) })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = pool.Fill(context.Background(), f, res.Objects, roots[i])
+		}()
+	}
+	wg.Wait()
+	for i := range roots {
+		require.NoError(t, errs[i])
+		requireSameTree(t, fx.root, roots[i])
+	}
+	require.LessOrEqual(t, f.max.Load(), int64(3), "the fills share the pool's connections")
+}
+
+func TestManifest(t *testing.T) {
+	t.Parallel()
+	m := &Manifest{
+		Name:    "a volume",
+		Objects: []Object{{Digest: digest.FromString("one"), Size: 1000}},
+		Packs:   []Pack{{Object: 0, Off: 0, Size: 600, Raw: 5000, Sum: sha256.Sum256([]byte("pack"))}},
+		Entries: []Entry{
+			{Path: "", Kind: KindDir, Mode: 0o755, Mtime: 5},
+			{Path: "a", Kind: KindDir, Mode: 0o555, UID: 3, GID: 4, Mtime: -7, Xattrs: []Xattr{{Name: "user.x", Value: []byte("v")}}},
+			{Path: "a/b", Kind: KindFile, Mode: 0o4755, Size: 300, Mtime: 1 << 60, Extents: []Extent{{Pack: 0, Off: 10, Len: 300}}},
+			{Path: "a/big", Kind: KindFile, Mode: 0o644, Size: 600, Hash: [16]byte{1}, Extents: []Extent{{Pack: 0, Off: 0, Len: 200}, {Pack: 0, Off: 200, Len: 400}}},
+			{Path: "a/empty", Kind: KindFile, Mode: 0o644, Extents: []Extent{}},
+			{Path: "a/link", Kind: KindSymlink, Mode: 0o777, Target: "../b"},
+			{Path: "a/same", Kind: KindHardlink, Mode: 0o4755, Target: "a/b"},
+		},
+	}
+	got, err := ParseManifest(m.Marshal())
+	require.NoError(t, err)
+	require.Equal(t, m, got)
+
+	st := &State{Manifest: m, ManifestDigest: digest.FromString("m"), Dev: 9, ScanStart: 77, Stats: make([]FileStat, len(m.Entries))}
+	st.Stats[2] = FileStat{Ino: 12, Ctime: 34}
+	st.Stats[3] = FileStat{Ino: 56, Ctime: -78}
+	got2, err := ParseState(st.Marshal())
+	require.NoError(t, err)
+	require.Equal(t, st, got2)
+
+	bad := func(name string, mod func(m *Manifest)) {
+		t.Run(name, func(t *testing.T) {
+			c := *m
+			c.Entries = append([]Entry(nil), m.Entries...)
+			mod(&c)
+			_, err := decodeManifest(c.encode())
+			require.ErrorIs(t, err, errCorrupt)
+		})
+	}
+	bad("a path that leaves the volume", func(m *Manifest) { m.Entries[3].Path = "a/../../c" })
+	bad("an absolute path", func(m *Manifest) { m.Entries[2].Path = "/etc/passwd" })
+	bad("entries out of order", func(m *Manifest) { m.Entries[2], m.Entries[3] = m.Entries[3], m.Entries[2] })
+	bad("a path twice", func(m *Manifest) { m.Entries[3].Path = "a/b" })
+	bad("a first entry that is not the root", func(m *Manifest) { m.Entries[0].Path = "x" })
+	bad("extents that do not add up to the size", func(m *Manifest) { m.Entries[2].Size = 301 })
+	bad("an extent past its pack", func(m *Manifest) {
+		m.Entries[2].Extents = []Extent{{Pack: 0, Off: 4900, Len: 300}}
+		m.Entries[2].Size = 300
+	})
+	bad("a pack that is not there", func(m *Manifest) { m.Entries[2].Extents = []Extent{{Pack: 3, Off: 0, Len: 300}} })
+	bad("a hard link to a path that leaves the volume", func(m *Manifest) { m.Entries[6].Target = "../x" })
+	bad("a mode that is not one", func(m *Manifest) { m.Entries[1].Mode = 0o170000 })
+
+	data := m.encode()
+	for _, n := range []int{0, 3, 10, len(data) / 2, len(data) - 1} {
+		_, err := decodeManifest(data[:n])
+		require.Error(t, err, "a manifest cut at %d bytes", n)
+	}
+	_, err = ParseManifest([]byte("not a manifest"))
+	require.Error(t, err)
+}
