@@ -2419,6 +2419,8 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			if opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
 				nested = dagql.NewObservedCollector(ctx)
 				execMD.ObservedCollector = nested
+				// The metadata is kept with the container.
+				defer nested.Release()
 			}
 			// Same in-process pattern; a module runtime's parent metadata
 			// already names the function call instead.

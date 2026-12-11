@@ -474,3 +474,21 @@ func TestCacheObservedDroppedRunNotCovered(t *testing.T) {
 	require.Equal(t, byID, record.Also)
 	require.True(t, record.ReadsUnknown)
 }
+
+// A collector its owner released holds nothing, and what reaches it still
+// reaches the one above.
+func TestCacheObservedCollectorRelease(t *testing.T) {
+	outer := &ObservedCollector{}
+	inner := &ObservedCollector{parent: outer}
+	inner.hand(&sharedResult{id: 1})
+	inner.readAll([]sharedResultID{2})
+	inner.Release()
+	inner.hand(&sharedResult{id: 3})
+	handed, failed, answers := inner.collected()
+	require.Empty(t, handed)
+	require.Empty(t, failed)
+	require.Empty(t, answers)
+	handed, failed, _ = outer.collected()
+	require.ElementsMatch(t, []sharedResultID{1, 3}, handed)
+	require.Equal(t, []sharedResultID{2}, failed)
+}

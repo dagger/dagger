@@ -435,6 +435,13 @@ func (o *checkObservation) collect(ctx context.Context) (context.Context, error)
 	return dagql.WithObservedCollector(ctx, o.collector), nil
 }
 
+// release drops what the check's work collected.
+func (o *checkObservation) release() {
+	if o != nil {
+		o.collector.Release()
+	}
+}
+
 // record gives the result of a check that passed what its work read of its
 // observed directories. One whose reads aren't known is compared in full.
 func (o *checkObservation) record(ctx context.Context) {
