@@ -139,6 +139,8 @@ func (c *Cache) replaceResultValueInPlaceLocked(ctx context.Context, cur, fresh 
 	cur.storedTransfer.Store(nil)
 	cur.unavailableParts = nil
 	c.forgetListItemLocked(cur)
+	// The record is the replaced value's run's.
+	c.dropObservedLocked(cur)
 	c.setStoredRecordBytesLocked(cur, fresh.storedRecordBytes)
 	for _, offer := range cur.partOffersLocked() {
 		more, err := c.retirePartOfferLocked(ctx, cur, offer.held.Address)

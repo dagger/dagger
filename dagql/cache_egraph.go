@@ -2402,6 +2402,8 @@ func (c *Cache) maybeResetEgraphLocked() {
 	// edges of the results that left are deleted from it, and the map still
 	// holds the tables it grew to.
 	c.graphSlack = graphMapSlack{persistedEdgesByResult: c.graphSlack.persistedEdgesByResult}
+	c.observedByResult = nil
+	c.observedByKey = nil
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
 	c.resetChargesLocked()

@@ -3524,6 +3524,11 @@ type Cache struct {
 
 	// Explicit retained-root edges for persisted results.
 	persistedEdgesByResult map[sharedResultID]persistedEdge
+	// observedByResult holds what each entry's run read of the directories it
+	// observed, and observedByKey indexes the entries a lookup may find by
+	// their record's key (cache_observed.go). Guarded by egraphMu.
+	observedByResult map[sharedResultID]*observedEntry
+	observedByKey    map[digest.Digest][]*sharedResult
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
@@ -4779,6 +4784,9 @@ type ongoingCall struct {
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
 	borrowed                *borrowedResults
+	// observed takes the record the resolver gives its result
+	// (SetObservedRecord).
+	observed                *observedSink
 	initCompletedResultOnce sync.Once
 	handoffHoldActive       bool
 	initCompletedResultErr  error
@@ -6922,6 +6930,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			attempt.spanCtx = lazySpan.SpanContext()
 			RecordOpSpan(lazyOp, lazySpan)
 		}
+		lazyCallbackCtx, observed := withObservedSink(lazyCallbackCtx)
 		g.attempt = attempt
 		lz.mu.Unlock()
 		if spec == nil && lazyEval != nil && storedPart == "" {
@@ -6965,6 +6974,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeCtx, completeStep := BeginStep(callbackCtx, "lazy.completeNative")
 				err = c.completeNativePartTask(completeCtx, installationToken)
 				completeStep.End(err)
+			}
+			if err == nil {
+				c.setObserved(context.WithoutCancel(callbackCtx), shared, observed.load())
 			}
 
 			retireCtx, retireStep := BeginStep(evalCtx, "lazy.retire")
@@ -7382,6 +7394,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.noteSavedEntryLocked(res.id)
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
+	c.dropObservedLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
 	// A frame the entry still holds, as the last entry does, is one holder
 	// fewer.
@@ -8342,6 +8355,7 @@ func (c *Cache) getOrInitCallInner(
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, expiryLimitKey{}, expiry)
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
+	sharedWorkCtx, observed := withObservedSink(sharedWorkCtx)
 	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
 	oc := &ongoingCall{
 		callConcurrencyKeys:     callConcKeys,
@@ -8355,6 +8369,7 @@ func (c *Cache) getOrInitCallInner(
 		persistDecline:          decline,
 		expiryLimit:             expiry,
 		borrowed:                borrowed,
+		observed:                observed,
 		releaseOperationLeaseFn: releaseOperationLease,
 		profOpID:                execOp.ID(),
 		// snapshot the target's skip decision for the OTel wait condition (oc.res is not
@@ -9454,6 +9469,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	}
 	if _, err := c.recomputeRequiredSessionResourcesLocked(oc.res); err != nil {
 		return failPartialPublication(err)
+	}
+	// A result the call took from the cache keeps its own run's record.
+	if !resWasCacheBacked {
+		c.setObservedLocked(oc.res, oc.observed.load())
 	}
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
