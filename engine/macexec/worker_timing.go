@@ -1,8 +1,11 @@
 package macexec
 
 import (
+	"context"
+	"encoding/binary"
 	"time"
 
+	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
 )
 
@@ -12,8 +15,8 @@ type workerPhases struct {
 
 // placeWorkerPhases keeps worker spans inside the engine's Execute RPC.
 // Buildbarn's timestamps share the VM clock, which can differ from the
-// engine clock. Shift the phases together so their durations and gaps survive.
-func placeWorkerPhases(request *command.TimeInterval, phases workerPhases) workerPhases {
+// engine clock. Shift the phases together, preferring the live clock offset.
+func placeWorkerPhases(request *command.TimeInterval, phases workerPhases, shift time.Duration) workerPhases {
 	if !validInterval(request) {
 		return workerPhases{}
 	}
@@ -51,13 +54,7 @@ func placeWorkerPhases(request *command.TimeInterval, phases workerPhases) worke
 		first, last = anchor.From, anchor.To
 	}
 
-	var shift time.Duration
-	switch {
-	case first.Before(request.From):
-		shift = request.From.Sub(first)
-	case last.After(request.To):
-		shift = request.To.Sub(last)
-	}
+	shift = min(max(shift, request.From.Sub(first)), request.To.Sub(last))
 	for _, slot := range intervals {
 		if interval := *slot; interval != nil {
 			from, to := interval.From.Add(shift), interval.To.Add(shift)
@@ -69,4 +66,35 @@ func placeWorkerPhases(request *command.TimeInterval, phases workerPhases) worke
 		}
 	}
 	return phases
+}
+
+const (
+	commandTimingFile = "command-timing"
+	commandTimingSize = 24
+)
+
+func parseCommandTiming(data []byte) command.TimeInterval {
+	if len(data) != commandTimingSize || string(data[:8]) != "DMacTime" {
+		return command.TimeInterval{}
+	}
+	start := int64(binary.BigEndian.Uint64(data[8:16]))
+	end := int64(binary.BigEndian.Uint64(data[16:24]))
+	if start <= 0 || end < start {
+		return command.TimeInterval{}
+	}
+	return command.TimeInterval{From: time.Unix(0, start), To: time.Unix(0, end)}
+}
+
+func readFailedCommandTiming(ctx context.Context, c *rc.Client, md *command.Metadata) command.TimeInterval {
+	dg, ok := md.OutputFileDigests[commandTimingFile]
+	if !ok || dg.Size != commandTimingSize {
+		return command.TimeInterval{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, _, err := c.ReadBlob(ctx, dg)
+	if err != nil {
+		return command.TimeInterval{}
+	}
+	return parseCommandTiming(data)
 }

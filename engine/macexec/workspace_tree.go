@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -63,7 +64,7 @@ func (r *omittedTarBodies) Seek(offset int64, whence int) (int64, error) {
 	return r.skipped, nil
 }
 
-func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest string, span trace.Span, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) error {
+func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest string, span trace.Span, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams, timing *command.TimeInterval) error {
 	headerDigest, ok := ec.Metadata.OutputFileDigests[workspaceHeaders]
 	if !ok {
 		return errors.New("worker did not return Mac workspace headers")
@@ -93,6 +94,14 @@ func downloadWorkspaceTree(ctx context.Context, c *rc.Client, ec *rexec.Context,
 	headers, err := os.Open(headerPath)
 	if err != nil {
 		return err
+	}
+	if ec.Result.Status != command.CacheHitResultStatus && span.IsRecording() && headerDigest.Size >= commandTimingSize {
+		// The archive reader stops at the tar end markers. Timing follows
+		// those markers and does not become part of the workspace index.
+		var data [commandTimingSize]byte
+		if _, err := headers.ReadAt(data[:], headerDigest.Size-commandTimingSize); err == nil {
+			*timing = parseCommandTiming(data[:])
+		}
 	}
 	records, blobs, bytes, err := indexWorkspaceHeaders(ctx, headers, outputs)
 	if err := errors.Join(err, headers.Close()); err != nil {

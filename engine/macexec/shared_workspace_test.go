@@ -22,7 +22,7 @@ func TestSharedMacWorkspaceStopsCommandGroup(t *testing.T) {
 	require.NoError(t, err)
 	const run = `
 		require shift @ARGV;
-		my $status = run_shared_command(undef, undef, undef, "", @ARGV);
+		my ($status) = run_shared_command(undef, undef, undef, "", @ARGV);
 		exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
 	`
 	for _, tc := range []struct {

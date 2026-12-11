@@ -72,17 +72,21 @@ func TestMacLiveCPUUsesOneSpanAndKeepsFinalTotals(t *testing.T) {
 	}
 	recordActionMetadata(ctx, &command.Metadata{
 		EventTimes: map[string]*command.TimeInterval{
-			command.EventExecuteRemotely:       {From: dispatched, To: dispatched.Add(5 * time.Second)},
-			command.EventServerWorkerExecution: {From: workerStart, To: workerStart.Add(4 * time.Second)},
+			command.EventExecuteRemotely:       {From: dispatched.Add(-time.Second), To: dispatched.Add(5 * time.Second)},
+			command.EventServerWorkerExecution: {From: workerStart.Add(-time.Second), To: workerStart.Add(4 * time.Second)},
 		},
 		AuxiliaryMetadata: []*anypb.Any{{TypeUrl: "type.googleapis.com/buildbarn.resourceusage.POSIXResourceUsage", Value: usage}},
-	}, command.NewResultFromExitCode(0), true, nil, &cpu)
+	}, command.NewResultFromExitCode(0), true, nil, &cpu, command.TimeInterval{From: workerStart, To: workerStart.Add(3500 * time.Millisecond)})
 
 	var spanID string
 	for _, span := range recorder.Ended() {
 		if span.Name() == "exec.run" {
 			require.Empty(t, spanID, "a second exec.run span would split the CPU series")
 			spanID = span.SpanContext().SpanID().String()
+		}
+		if span.Name() == "Run Mac command" {
+			require.Equal(t, dispatched, span.StartTime())
+			require.Equal(t, dispatched.Add(3500*time.Millisecond), span.EndTime())
 		}
 	}
 	require.NotEmpty(t, spanID)

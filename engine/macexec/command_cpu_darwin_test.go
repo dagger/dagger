@@ -3,12 +3,71 @@ package macexec
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestMacWorkspaceReportsShortCommandTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode actionMode
+		exit int
+	}{
+		{name: "batch", mode: actionBatch},
+		{name: "shared", mode: actionShared},
+		{name: "failed", mode: actionShared, exit: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, err := PrepareWorkspaceTree(t.Context(), t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, workspace.Close()) })
+			const script = `
+				my ($seconds, $microseconds) = gettimeofday();
+				print $seconds * 1_000_000_000 + $microseconds * 1000, "\n";
+				exit shift @ARGV;
+			`
+			cmd := exec.CommandContext(t.Context(), "/usr/bin/perl", "workspace.pl", ".", "", string(tc.mode),
+				"/usr/bin/perl", "-MTime::HiRes=gettimeofday", "-e", script, strconv.Itoa(tc.exit))
+			cmd.Dir = workspace.dir
+			before := time.Now()
+			out, err := cmd.CombinedOutput()
+			after := time.Now()
+			if tc.exit == 0 {
+				require.NoError(t, err, string(out))
+			} else {
+				var exit *exec.ExitError
+				require.ErrorAs(t, err, &exit, string(out))
+				require.Equal(t, tc.exit, exit.ExitCode())
+			}
+			when, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+			require.NoError(t, err, string(out))
+			timingFile := workspaceHeaders
+			if tc.exit != 0 {
+				timingFile = commandTimingFile
+			}
+			data, err := os.ReadFile(filepath.Join(workspace.dir, timingFile))
+			require.NoError(t, err)
+			if tc.exit == 0 {
+				require.Greater(t, len(data), commandTimingSize)
+			} else {
+				require.Len(t, data, commandTimingSize)
+			}
+			timing := parseCommandTiming(data[len(data)-commandTimingSize:])
+			inside := time.Unix(0, when)
+			require.False(t, timing.From.Before(before))
+			require.False(t, timing.From.After(inside))
+			require.False(t, timing.To.Before(inside))
+			require.False(t, timing.To.After(after))
+		})
+	}
+}
 
 func TestMacCommandUsageSamplesActionTree(t *testing.T) {
 	script, err := filepath.Abs("workspace.pl")

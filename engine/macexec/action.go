@@ -478,7 +478,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		}
 		a.Env = env
 	}
-	outputs := []string{workspaceHeaders}
+	outputs := []string{workspaceHeaders, commandTimingFile}
 	if measureSimulator {
 		outputs = append(outputs, simulatorUsageFile)
 	}
@@ -548,7 +548,13 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if measureSimulator && ec.Result.Status != command.CacheHitResultStatus {
 		simulator = readSimulatorUsage(ctx, c, ec.Metadata)
 	}
-	recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator, &cpu)
+	var timing command.TimeInterval
+	if ec.Result.Status == command.NonZeroExitResultStatus && span.IsRecording() {
+		timing = readFailedCommandTiming(ctx, c, ec.Metadata)
+	}
+	defer func() {
+		recordActionMetadata(ctx, ec.Metadata, ec.Result, a.SkipCache, simulator, &cpu, timing)
+	}()
 	scrub := func(b []byte) string {
 		s := string(b)
 		if nestedToken != "" {
@@ -593,7 +599,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			return err
 		}
 	}
-	return downloadOutputs(ctx, c, ec, src, a.Root, dest, out, hostBlobs, params)
+	return downloadOutputs(ctx, c, ec, src, a.Root, dest, out, hostBlobs, params, &timing)
 }
 
 func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.Metadata, status int) bool {
@@ -608,10 +614,10 @@ func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.M
 	return err == nil && string(data) == want
 }
 
-func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
+func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams, timing *command.TimeInterval) (rerr error) {
 	ctx, span := startMacSpan(ctx, "Download Mac outputs", telemetry.Reveal())
 	defer endMacSpan(span, &rerr)
-	if err := downloadWorkspaceTree(ctx, c, ec, src, vmRoot, dest, span, hostBlobs, params); err != nil {
+	if err := downloadWorkspaceTree(ctx, c, ec, src, vmRoot, dest, span, hostBlobs, params, timing); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dest, "stdout"), []byte(stdout), 0600)
