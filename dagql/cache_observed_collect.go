@@ -365,11 +365,13 @@ func (reads *ObservedReads) add(other ObservedReads) {
 // mergeObservedReads returns the union of a and b for each directory in them.
 func mergeObservedReads(a, b []ObservedReads) []ObservedReads {
 	var out []ObservedReads
+	at := map[digest.Digest]int{}
 	for _, reads := range slices.Concat(a, b) {
-		i := slices.IndexFunc(out, func(other ObservedReads) bool { return other.Source == reads.Source })
-		if i < 0 {
+		i, ok := at[reads.Source]
+		if !ok {
+			i = len(out)
+			at[reads.Source] = i
 			out = append(out, ObservedReads{Source: reads.Source, Complete: true})
-			i = len(out) - 1
 		}
 		out[i].add(reads)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -334,4 +335,29 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	ctx, c, srv = persistedListTestCache(t, path)
 	start()
 	require.Equal(t, read, function("after a restart", callInner))
+}
+
+// A result that many calls are answered with, such as an empty directory,
+// names only so many of them.
+func TestCacheObservedCallsBounded(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	session := currentEntryTestSession(ctx, c, "session")
+	frame := &ResultCall{Kind: ResultCallKindField, Field: "shared", Type: NewResultCallType(String("").Type())}
+	res, err := c.GetOrInitCall(session, "session", srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(String("shared"), frame)
+	})
+	require.NoError(t, err)
+
+	var named []digest.Digest
+	var read []ObservedReads
+	for i := range maxObservedCalls + 1 {
+		call := digest.FromString(strconv.Itoa(i))
+		named, read = []digest.Digest{call}, []ObservedReads{{Source: call, Complete: true}}
+		c.egraphMu.Lock()
+		c.setObservedLocked(res.cacheSharedResult(), nil, read, named)
+		c.egraphMu.Unlock()
+	}
+	record := c.ObservedRecordOf(session, res)
+	require.Equal(t, named, record.Of)
+	require.Equal(t, read, record.Also)
 }
