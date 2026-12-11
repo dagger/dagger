@@ -33,14 +33,15 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) == 4 && (os.Args[1] == "internal-mac-worker-gate" || os.Args[1] == "internal-mac-worker-control") {
+	if (len(os.Args) == 4 && os.Args[1] == "internal-mac-worker-gate") ||
+		(len(os.Args) == 3 && os.Args[1] == "internal-mac-worker-ready") {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		var err error
 		if os.Args[1] == "internal-mac-worker-gate" {
 			err = mac.RunSharedMacWorkerGate(ctx, os.Args[2], os.Args[3])
 		} else {
-			err = mac.InvokeSharedMacWorkerGate(ctx, os.Args[2], os.Args[3], os.Stdout)
+			err = mac.WaitForSharedMacWorker(ctx, os.Args[2])
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

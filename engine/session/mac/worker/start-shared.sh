@@ -59,7 +59,9 @@ start gate "$worker_dir/dagger" internal-mac-worker-gate "$root" "$MAC_STATE"
 wait_socket gate
 wait_socket execute
 /bin/chmod 0600 execute queue control gate
+# Only the provider account may open the gate through SSH.
+/usr/sbin/chown dagger gate
 printf '(import "shared-cluster.libsonnet").worker\n' > worker.jsonnet
 start worker "$worker_dir/bb_worker" "$PWD/worker.jsonnet"
-"$worker_dir/dagger" internal-mac-worker-control "$root" '{"Action":"ready"}' || fail
+"$worker_dir/dagger" internal-mac-worker-ready "$root" || fail
 check_pids

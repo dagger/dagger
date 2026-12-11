@@ -3,7 +3,6 @@ package mac
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -100,20 +99,20 @@ func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 			endSpan(wait, &rerr)
 		}
 	}()
+	api := path.Join(sharedGuestWorkerRoot, "admin", "api")
+	if err := g.openTunnelAt(ctx, g.providerEndpoint(), api); err != nil {
+		return err
+	}
 	// An interrupted open can create a lease even if its response is lost.
 	// Cleanup must contact the gate from this point onward.
 	g.sharedContainer.workerOpened = true
 	for {
 		g.sharedContainer.workerBusy = false
-		response, err := g.sharedWorkerControl(ctx, "open")
+		slot, err := g.sharedWorkerControl(ctx, "open")
 		if err == nil {
 			if wait != nil {
 				wait.End()
 				wait = nil
-			}
-			slot, err := parseSharedWorkerSlot(response)
-			if err != nil {
-				return err
 			}
 			g.sharedContainer.workerSlot = slot
 			g.sharedContainer.name = sharedWorkerAccount(slot)
@@ -124,8 +123,7 @@ func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 				return errors.New("invalid shared Mac VM SSH endpoint")
 			}
 			g.endpoint = "ssh://" + g.sharedContainer.name + "@" + address
-			api := path.Join(sharedGuestWorkerRoot, "admin", "api")
-			return g.openTunnelAt(ctx, g.providerEndpoint(), api)
+			return nil
 		}
 		if !strings.Contains(err.Error(), "all shared Mac runner slots are occupied") {
 			return err
@@ -145,37 +143,11 @@ func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 	}
 }
 
-func parseSharedWorkerSlot(response string) (string, error) {
-	// SSH can print a multiplexing diagnostic alongside a valid response.
-	slot := ""
-	for line := range strings.SplitSeq(response, "\n") {
-		value, found := strings.CutPrefix(line, sharedWorkerSlotResult)
-		if !found {
-			continue
-		}
-		idx, err := strconv.Atoi(value)
-		if slot != "" || err != nil || idx < 0 || idx >= sharedWorkerSlots || strconv.Itoa(idx) != value {
-			return "", errors.New("invalid shared Mac runner slot")
-		}
-		slot = value
-	}
-	if slot == "" {
-		return "", errors.New("missing shared Mac runner slot")
-	}
-	return slot, nil
-}
-
 func (g *guest) sharedWorkerControl(ctx context.Context, action string) (string, error) {
 	request := sharedWorkerControl{Action: action, ID: g.id, Retire: action == "drain" && g.sharedContainer.retire}
 	if action == "open" {
 		request.Workspace = g.sharedContainer.root
 		request.PublicKey = g.sharedContainer.publicKey
 	}
-	data, err := json.Marshal(request)
-	if err != nil {
-		return "", err
-	}
-	command := []string{path.Join(sharedContainerWorkerDir, "dagger"), "internal-mac-worker-control",
-		sharedGuestWorkerRoot, string(data)}
-	return g.runSharedContainerSetup(ctx, command)
+	return callWorkerGate(ctx, path.Join(g.localDir, "gate"), request)
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -305,33 +304,4 @@ func RunSharedMacWorkerGate(ctx context.Context, root, state string) error {
 			_ = json.NewEncoder(c).Encode(r)
 		}()
 	}
-}
-
-// InvokeSharedMacWorkerGate sends one control request to the worker in a Mac VM.
-func InvokeSharedMacWorkerGate(ctx context.Context, root, raw string, out io.Writer) error {
-	var request sharedWorkerControl
-	if err := json.Unmarshal([]byte(raw), &request); err != nil {
-		return err
-	}
-	c, err := (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(root, "admin", "gate"))
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer stop()
-	if err := json.NewEncoder(c).Encode(request); err != nil {
-		return err
-	}
-	var r sharedWorkerControlResult
-	if err := json.NewDecoder(c).Decode(&r); err != nil {
-		return err
-	}
-	if r.Error != "" {
-		return errors.New(r.Error)
-	}
-	if r.Slot != "" {
-		_, err = fmt.Fprintln(out, sharedWorkerSlotResult+r.Slot)
-	}
-	return err
 }

@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -154,12 +157,47 @@ func TestSharedContainerRelaysUseDifferentGuestPorts(t *testing.T) {
 	}, 4)
 }
 
-func TestParseSharedWorkerSlotWithSSHDiagnostic(t *testing.T) {
-	response := "ControlSocket mux already exists, disabling multiplexing\n" + sharedWorkerSlotResult + "2"
-	slot, err := parseSharedWorkerSlot(response)
+func TestSharedWorkerGateOpen(t *testing.T) {
+	dir, err := os.MkdirTemp("", "gate-")
 	require.NoError(t, err)
-	require.Equal(t, "2", slot)
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "gate")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	require.NoError(t, err)
+	defer listener.Close()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 
-	_, err = parseSharedWorkerSlot(sharedWorkerSlotResult + "0\n" + sharedWorkerSlotResult + "2")
-	require.Error(t, err)
+	for _, tc := range []struct {
+		reply   sharedWorkerControlResult
+		wantErr string
+	}{
+		{sharedWorkerControlResult{Slot: "2"}, ""},
+		{sharedWorkerControlResult{Error: "busy"}, "busy"},
+		{sharedWorkerControlResult{}, "invalid shared Mac runner slot"},
+		{sharedWorkerControlResult{Slot: "4"}, "invalid shared Mac runner slot"},
+	} {
+		request := sharedWorkerControl{Action: "open", ID: "test"}
+		var received sharedWorkerControl
+		done := make(chan error, 1)
+		go func() {
+			conn, err := listener.Accept()
+			if err == nil {
+				defer conn.Close()
+				err = json.NewDecoder(conn).Decode(&received)
+				if err == nil {
+					err = json.NewEncoder(conn).Encode(tc.reply)
+				}
+			}
+			done <- err
+		}()
+		slot, err := callWorkerGate(t.Context(), socket, request)
+		require.NoError(t, <-done)
+		require.Equal(t, request, received)
+		if tc.wantErr != "" {
+			require.ErrorContains(t, err, tc.wantErr)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tc.reply.Slot, slot)
+	}
 }
