@@ -2650,6 +2650,10 @@ type FunctionCall struct {
 	// engine-side only like readScope: the calls the module's requests make
 	// are the function's direct calls.
 	readCollector *dagql.ReadCollector
+	// observed collects what the call's work is handed, when its inputs hold
+	// observed directories (dagql.ObservedCollector), carried engine-side
+	// only like readScope, for the same reason.
+	observed *dagql.ObservedCollector
 
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
@@ -2866,9 +2870,10 @@ func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
 // ContextForRequests returns ctx carrying what the requests this function
 // call's module makes are made under: the function call as their caller, what
 // their part reads count as, the collector of what they read when the cache
-// records it, and the run whose work the function call is. A function call that
-// has none of them, such as the nil one of an ordinary exec's client, leaves ctx
-// as it is, so what the exec's own requests carry stays.
+// records it, what it is handed (dagql.WithObservedCollector), and the run
+// whose work the function call is. A function call that has none of them, such
+// as the nil one of an ordinary exec's client, leaves ctx as it is, so what the
+// exec's own requests carry stays.
 func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
 	if caller := fnCall.CallerRecipe(); caller != "" {
 		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
@@ -2879,6 +2884,7 @@ func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Cont
 	if rc := fnCall.ReadCollector(); rc != nil {
 		ctx = dagql.ContextWithReadCollector(ctx, rc)
 	}
+	ctx = dagql.WithObservedCollector(ctx, fnCall.ObservedCollector())
 	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
 }
 
@@ -2969,6 +2975,16 @@ func (fnCall *FunctionCall) ReadCollector() *dagql.ReadCollector {
 		return nil
 	}
 	return fnCall.readCollector
+}
+
+// ObservedCollector returns what collects the gets of this function call's
+// work, or nil, for the requests its module makes to carry
+// (dagql.WithObservedCollector).
+func (fnCall *FunctionCall) ObservedCollector() *dagql.ObservedCollector {
+	if fnCall == nil {
+		return nil
+	}
+	return fnCall.observed
 }
 
 // EngineWork reports whether the call was made as the engine's own work

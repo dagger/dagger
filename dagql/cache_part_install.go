@@ -357,6 +357,7 @@ func (c *Cache) applyPartDependenciesLocked(ctx context.Context, receiver *share
 	if unboundAdded {
 		c.open.changes.Add(1)
 	}
+	c.cascadeObservedBelowLocked(receiver)
 	for row, req := range requirements {
 		if !sessionResourceSetsEqual(row.requiredSessionResources, req) {
 			row.requiredSessionResources = req

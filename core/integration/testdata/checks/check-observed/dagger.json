@@ -1,0 +1,13 @@
+{
+  "name": "check-observed",
+  "engineVersion": "latest",
+  "sdk": {
+    "source": "go"
+  },
+  "dependencies": [
+    {
+      "name": "reader",
+      "source": "reader"
+    }
+  ]
+}

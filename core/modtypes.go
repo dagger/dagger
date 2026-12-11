@@ -35,6 +35,9 @@ type CollectedContent struct {
 	// held, when set, takes the objects of other modules served from a revision
 	// that the collected value holds (collectHeld).
 	held *heldObjects
+	// leaveOut, if set, takes each observed directory in the value, whose
+	// contents are then no part of the digest: only that one was here.
+	leaveOut func(context.Context, *call.ID) error
 
 	// objects are the module objects already collected, so that an object held
 	// in many places is walked once.
@@ -93,6 +96,7 @@ func (content *CollectedContent) part() *CollectedContent {
 		moduleDigests: content.moduleDigests,
 		digests:       content.digests,
 		held:          content.held,
+		leaveOut:      content.leaveOut,
 		objects:       content.objects,
 	}
 }
@@ -195,6 +199,13 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			content.held.uncheckable = true
 			return nil
 		}
+	}
+	if _, ok := dagql.UnwrapAs[*ObservedDirectory](res); ok && content.leaveOut != nil {
+		if err := content.leaveOut(ctx, idp); err != nil {
+			return err
+		}
+		content.hasher.WithString(observedStandIn.String())
+		return nil
 	}
 	dgst, err := content.digests.Of(ctx, res)
 	if err != nil {

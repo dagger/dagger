@@ -339,3 +339,39 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 		checkCachingRun(ctx, t, ctr, core.ReturnTypeSuccess, "check", "-W", remoteRef)
 	})
 }
+
+// A check over observed directories passes without running while what its work
+// read of them holds, however the work reached what read it.
+func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	env, err := checksTestEnv(t, c)
+	require.NoError(t, err)
+	mod := checkCachingModule(env, "check-observed")
+	// The module's data is "read" and "unread"; other is an ordinary input.
+	with := func(read, unread, other string) *core.Container {
+		return mod.
+			WithNewFile("/work/input/read", read).
+			WithNewFile("/work/input/unread", unread).
+			WithNewFile("/work/other/value", other)
+	}
+	// check runs the check in a new session and returns how often its body has
+	// run by then.
+	check := func(name string, ctr *core.Container) string {
+		checkCachingRun(ctx, t, ctr, core.ReturnTypeSuccess, "check", name)
+		return checkCachingRuns(ctx, t, ctr, "--name", name)
+	}
+
+	require.Equal(t, "1", check("scalar", with("one", "one", "a")))
+	require.Equal(t, "1", check("scalar", with("one", "two", "a")), "an unread file changed")
+	require.Equal(t, "2", check("scalar", with("two", "two", "a")), "the file its exec read changed")
+
+	require.Equal(t, "1", check("inner", with("one", "one", "a")))
+	// The check runs again for its other input, and the function it calls
+	// doesn't: the check keeps what that function's exec read.
+	require.Equal(t, "2", check("inner", with("one", "one", "b")))
+	require.Equal(t, "2", check("inner", with("one", "two", "b")), "an unread file changed")
+	require.Equal(t, "3", check("inner", with("two", "two", "b")), "the file the function's exec read changed")
+
+	require.Equal(t, "1", check("rescue", with("one", "one", "a")))
+	require.Equal(t, "2", check("rescue", with("one", "two", "a")), "a failed exec may have read anything")
+}

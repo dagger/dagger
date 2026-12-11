@@ -270,16 +270,19 @@ const (
 )
 
 // The bits of sharedResult.atomicBits. A read mark is the bit that its
-// readMark constant is, and the others are above them.
+// readMark constant is, and the entry's flags are above them.
 const (
 	// entryRecipeRunLogged is set once the entry's value, a record from another
 	// engine with no download address for any part, has been logged as run
 	// again (logRecordRunForWantOfOffers).
 	entryRecipeRunLogged uint32 = 1 << 31
+	// entryObservedBelow is set while a walk for observed records goes through
+	// the entry (sharedResult.observedBelow).
+	entryObservedBelow uint32 = 1 << 30
 	// entryReadMarksMask is the bits that are the entry's read marks: every bit
-	// below entryRecipeRunLogged, so that a mark that is added later is kept on
+	// below the entry's flags, so that a mark that is added later is kept on
 	// the entry without being listed here.
-	entryReadMarksMask = entryRecipeRunLogged - 1
+	entryReadMarksMask = entryObservedBelow - 1
 )
 
 func (m *readMarks) load() uint32 {

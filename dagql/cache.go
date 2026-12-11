@@ -1114,6 +1114,9 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
+	if collector := observedCollectorFrom(ctx); collector != nil {
+		collector.hand(shared.id)
+	}
 	if c.sessionResultIDsBySession == nil {
 		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
 	}
@@ -1283,6 +1286,8 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 	if res == nil {
 		return false, nil
 	}
+	// What else follows from deps and cascades to their parents with them.
+	observedChanged := c.setObservedBelowLocked(res)
 
 	var reqs *set.TreeSet[SessionResourceHandle]
 	for _, handle := range []SessionResourceHandle{res.sessionResourceHandle, res.boundSession, res.ownMixedHandle()} {
@@ -1312,7 +1317,7 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		reqs = nil
 	}
 	if sessionResourceSetsEqual(res.requiredSessionResources, reqs) {
-		return false, nil
+		return observedChanged, nil
 	}
 	res.requiredSessionResources = reqs
 	res.requiredSessionResourcesGen.Add(1)
@@ -3858,12 +3863,14 @@ type sharedResult struct {
 	// share words.
 
 	// atomicBits are the entry's flags that are set once it is shared, by code
-	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
-	// entryReadMarksMask what the resolver that made the entry's value read of
-	// the commit its caller ran at from outside its inputs, when its call was
-	// keyed to its session (readMarkAmbientRevision): a later call in that
-	// session that this entry answers did the same read. The marks are set at
-	// publication.
+	// that holds no lock for writing: entryRecipeRunLogged, entryObservedBelow,
+	// and in the bits of entryReadMarksMask what the resolver that made the
+	// entry's value read of the commit its caller ran at from outside its
+	// inputs, when its call was keyed to its session (readMarkAmbientRevision):
+	// a later call in that session that this entry answers did the same read.
+	// The marks are set at publication. The bits share the word of an atomic
+	// flag because the entry has no byte left for them
+	// (TestAnEntryFitsGosSizeClassOf576Bytes).
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
@@ -4027,6 +4034,34 @@ type sharedResult struct {
 	// lock-free under egraphMu (read or write); invalidated in O(1) whenever
 	// Cache.open.changes advances under egraphMu for writing.
 	unboundMemo atomic.Uint64
+}
+
+// recipeRunLogged is whether the entry's value, a record from another engine
+// with no download address for any part, has been logged as run again
+// (logRecordRunForWantOfOffers).
+func (res *sharedResult) recipeRunLogged() bool {
+	return res.atomicBits.Load()&entryRecipeRunLogged != 0
+}
+
+// markRecipeRunLogged sets recipeRunLogged, and reports whether this call did,
+// and not another.
+func (res *sharedResult) markRecipeRunLogged() bool {
+	return res.atomicBits.Or(entryRecipeRunLogged)&entryRecipeRunLogged == 0
+}
+
+// observedBelow is whether a walk for observed records goes through the entry
+// (setObservedBelowLocked). It is set with egraphMu held for writing, and read
+// with it held for reading.
+func (res *sharedResult) observedBelow() bool {
+	return res.atomicBits.Load()&entryObservedBelow != 0
+}
+
+func (res *sharedResult) setObservedBelow(below bool) {
+	if below {
+		res.atomicBits.Or(entryObservedBelow)
+	} else {
+		res.atomicBits.And(^entryObservedBelow)
+	}
 }
 
 // resultSnapshots are the snapshots an entry's value owns, and the leases
@@ -7058,7 +7093,8 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeStep.End(err)
 			}
 			if err == nil {
-				c.setObserved(context.WithoutCancel(callbackCtx), shared, observed.load())
+				record, _ := observed.load()
+				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
 			retireCtx, retireStep := BeginStep(evalCtx, "lazy.retire")
@@ -7974,6 +8010,11 @@ func (c *Cache) GetOrInitCall(
 		// So does every call of a tainted session (cache_mixed_run.go), so that
 		// the service keeps nothing of it.
 		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
+	}
+	if callErr != nil && req != nil {
+		if collector := observedCollectorFrom(ctx); collector != nil {
+			collector.fail(req.ResultCall)
+		}
 	}
 	var hit *CacheDecision
 	if callErr == nil {
@@ -10156,9 +10197,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(err)
 	}
 	// A result the call took from the cache keeps its own run's record.
-	if !resWasCacheBacked {
-		c.setObservedLocked(oc.res, oc.observed.load())
+	record, also := oc.observed.load()
+	if resWasCacheBacked {
+		record = nil
 	}
+	c.setObservedLocked(oc.res, record, also)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {

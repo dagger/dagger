@@ -18,6 +18,10 @@ type ObservedDirectory struct {
 	Directory dagql.ObjectResult[*Directory]
 }
 
+func init() {
+	dagql.ObservedType((&ObservedDirectory{}).Type().Name())
+}
+
 func (*ObservedDirectory) Type() *ast.Type {
 	return &ast.Type{NamedType: "ObservedDirectory", NonNull: true}
 }

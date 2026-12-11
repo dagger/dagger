@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -185,4 +186,110 @@ func TestCacheObservedKey(t *testing.T) {
 	got, err := c.ObservedKey(field("exec", below), follow, replaced)
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+const observedTestType = "ObservedTestDirectory"
+
+// What a call's work read of the observed directories among its inputs is what
+// the records of the results it was handed say. Its own result depends on none
+// of them, so it keeps that for a caller whose work is handed only it.
+func TestCacheObservedReadsCollected(t *testing.T) {
+	ObservedType(observedTestType)
+	path := filepath.Join(t.TempDir(), "cache.db")
+	ctx, c, srv := persistedListTestCache(t, path)
+
+	// session is the work of one engine's session over c.
+	var session context.Context
+	get := func(ctx context.Context, frame *ResultCall, resolve func(context.Context) error) (AnyResult, error) {
+		return c.GetOrInitCall(ctx, "session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			if resolve != nil {
+				if err := resolve(ctx); err != nil {
+					return nil, err
+				}
+			}
+			return NewResultForCall(String(frame.Field), frame)
+		})
+	}
+	frameOn := func(field string, receiver AnyResult) *ResultCall {
+		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type())}
+		if receiver != nil {
+			frame.Receiver = &ResultCallRef{ResultID: uint64(receiver.cacheSharedResult().id)}
+		}
+		return frame
+	}
+	sourceFrame := frameOn("source", nil)
+	sourceFrame.Type = &ResultCallType{NamedType: observedTestType, NonNull: true}
+
+	var source, exec AnyResult
+	var sources []digest.Digest
+	start := func() {
+		session = currentEntryTestSession(ctx, c, "session")
+		var err error
+		source, err = get(session, sourceFrame.clone(), nil)
+		require.NoError(t, err)
+		sources, err = c.ObservedInputs(session, frameOn("function", source))
+		require.NoError(t, err)
+		require.Len(t, sources, 1)
+	}
+	start()
+	read := []ObservedReads{{Source: sources[0], Complete: true, Looked: []string{"a"}}}
+	exec, err := get(session, frameOn("exec", source), func(ctx context.Context) error {
+		SetObservedRecord(ctx, &ObservedRecord{Reads: read})
+		return nil
+	})
+	require.NoError(t, err)
+
+	// function runs the call named field over the source as a module function
+	// does, doing work, and returns what was read.
+	function := func(field string, work func(context.Context) error) []ObservedReads {
+		res, err := get(session, frameOn(field, source), func(ctx context.Context) error {
+			collector := NewObservedCollector(ctx)
+			if err := work(WithObservedCollector(ctx, collector)); err != nil {
+				return err
+			}
+			reads, err := c.CollectObservedReads(ctx, collector, sources)
+			if err != nil {
+				return err
+			}
+			AddObservedReads(ctx, reads)
+			return nil
+		})
+		require.NoError(t, err)
+		record := c.ObservedRecordOf(session, res)
+		require.NotNil(t, record)
+		return record.Also
+	}
+
+	require.Equal(t, read, function("inner", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("exec", source), nil)
+		return err
+	}))
+	callInner := func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("inner", source), func(context.Context) error {
+			return errors.New("the inner function ran again")
+		})
+		return err
+	}
+	require.Equal(t, read, function("outer", callInner))
+
+	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function("reads nothing", func(context.Context) error {
+		return nil
+	}))
+	// A call that fails may have run an exec whose reads no record holds, and
+	// the work may carry on after it.
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("rescues", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("sync", exec), func(context.Context) error {
+			return errors.New("exit code 1")
+		})
+		require.Error(t, err)
+		return nil
+	}))
+
+	// Both outlive the engine.
+	require.NoError(t, c.ReleaseSession(session, "session"))
+	require.NoError(t, c.WaitSessionRelease(session, "session"))
+	require.NoError(t, c.Close(ctx))
+	ctx, c, srv = persistedListTestCache(t, path)
+	start()
+	require.Equal(t, read, function("after a restart", callInner))
 }
