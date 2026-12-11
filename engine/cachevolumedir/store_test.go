@@ -309,6 +309,241 @@ func TestAcquireFailedPopulateLeavesNothing(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(pin.Path(), "partial"))
 }
 
+// fillFiles is what a fill writes: a file and a read-only directory, as Go's
+// module cache makes them.
+func fillFiles(t *testing.T, state string) func(context.Context, string) ([]byte, error) {
+	return func(_ context.Context, fsDir string) ([]byte, error) {
+		writeFile(t, filepath.Join(fsDir, "file"), 10)
+		require.NoError(t, os.MkdirAll(filepath.Join(fsDir, "ro"), 0o755))
+		writeFile(t, filepath.Join(fsDir, "ro", "file"), 10)
+		require.NoError(t, os.Chmod(filepath.Join(fsDir, "ro"), 0o555))
+		return []byte(state), nil
+	}
+}
+
+func TestFillCreatesTheVolumeAndTheFirstPinSaysSo(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	ident := Identity{Key: "k"}
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	require.NoError(t, fill.Run(t.Context(), fillFiles(t, "the state")))
+	state, err := s.ReadState(ident)
+	require.NoError(t, err)
+	require.Equal(t, "the state", string(state))
+
+	notCreated := func(context.Context, string) error {
+		t.Error("a filled volume is not populated")
+		return nil
+	}
+	pin, err := s.Acquire(t.Context(), ident, true, notCreated)
+	require.NoError(t, err)
+	require.False(t, pin.Created(), "the fill created it")
+	require.True(t, pin.FirstPin())
+	from, filled := pin.FilledFrom()
+	require.True(t, filled)
+	require.Equal(t, "run 1", from)
+	require.FileExists(t, filepath.Join(pin.Path(), "file"))
+	require.FileExists(t, filepath.Join(pin.Path(), "ro", "file"))
+	pin.Release()
+
+	pin, err = s.Acquire(t.Context(), ident, false, notCreated)
+	require.NoError(t, err)
+	_, filled = pin.FilledFrom()
+	require.False(t, filled, "only the first pin says it")
+	pin.Release()
+
+	require.NoError(t, s.WriteState(ident, []byte("a later state")))
+	state, err = s.ReadState(ident)
+	require.NoError(t, err)
+	require.Equal(t, "a later state", string(state))
+	require.ErrorIs(t, s.WriteState(Identity{Key: "other"}, nil), os.ErrNotExist)
+	_, err = s.ReadState(Identity{Key: "other"})
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestAcquireWaitsForAFillAndLeavingEndsOnlyItsWait(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	ident := Identity{Key: "k"}
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	finish := make(chan struct{})
+	fillEnded := make(chan error, 1)
+	go func() {
+		fillEnded <- fill.Run(context.Background(), func(ctx context.Context, fsDir string) ([]byte, error) {
+			select {
+			case <-finish:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return fillFiles(t, "s")(ctx, fsDir)
+		})
+	}()
+
+	type acquired struct {
+		pin *Pin
+		err error
+	}
+	acquire := func(ctx context.Context) chan acquired {
+		ch := make(chan acquired, 1)
+		go func() {
+			pin, err := s.Acquire(ctx, ident, true, emptyPopulate)
+			ch <- acquired{pin, err}
+		}()
+		return ch
+	}
+	leaves, leave := context.WithCancel(t.Context())
+	gone := acquire(leaves)
+	stays := acquire(t.Context())
+	select {
+	case r := <-stays:
+		t.Fatalf("a step took the volume while it was being filled: %v", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	leave()
+	require.ErrorIs(t, (<-gone).err, context.Canceled)
+	select {
+	case err := <-fillEnded:
+		t.Fatalf("the step that left ended the fill: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(finish)
+	require.NoError(t, <-fillEnded)
+	r := <-stays
+	require.NoError(t, r.err)
+	defer r.pin.Release()
+	require.False(t, r.pin.Created())
+	from, filled := r.pin.FilledFrom()
+	require.True(t, filled)
+	require.Equal(t, "run 1", from)
+	require.FileExists(t, filepath.Join(r.pin.Path(), "file"))
+}
+
+func TestFailedFillLeavesNoVolume(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, nil)
+	ident := Identity{Key: "k"}
+	boom := errors.New("boom")
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	err := fill.Run(t.Context(), func(ctx context.Context, fsDir string) ([]byte, error) {
+		if _, err := fillFiles(t, "s")(ctx, fsDir); err != nil {
+			return nil, err
+		}
+		return nil, boom
+	})
+	require.ErrorIs(t, err, boom)
+	require.NoDirExists(t, volumeDir(dir, ident))
+	ents, err := os.ReadDir(filepath.Join(dir, "v1", "tmp"))
+	require.NoError(t, err)
+	require.Empty(t, ents, "what the fill had made, read-only directories included, is removed")
+
+	var populated bool
+	pin, err := s.Acquire(t.Context(), ident, true, func(context.Context, string) error {
+		populated = true
+		return nil
+	})
+	require.NoError(t, err, "the step starts the volume as it would have")
+	defer pin.Release()
+	require.True(t, populated)
+	require.True(t, pin.Created())
+	_, filled := pin.FilledFrom()
+	require.False(t, filled)
+}
+
+func TestReserveFillLeavesWhatIsThere(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir, nil)
+
+	existing := Identity{Key: "existing"}
+	use(t, s, existing, true, "file", 1)
+	_, ok := s.ReserveFill(existing, "run 1")
+	require.False(t, ok, "a volume that is there is not filled")
+
+	creating := Identity{Key: "creating"}
+	populating, finish := make(chan struct{}), make(chan struct{})
+	done := make(chan *Pin, 1)
+	go func() {
+		pin, _ := s.Acquire(t.Context(), creating, true, func(context.Context, string) error {
+			close(populating)
+			<-finish
+			return nil
+		})
+		done <- pin
+	}()
+	<-populating
+	_, ok = s.ReserveFill(creating, "run 1")
+	require.False(t, ok, "nor is one a step is creating, and nothing waits for it")
+	close(finish)
+	(<-done).Release()
+
+	fresh := Identity{Key: "fresh"}
+	fill, ok := s.ReserveFill(fresh, "run 1")
+	require.True(t, ok)
+	_, ok = s.ReserveFill(fresh, "run 2")
+	require.False(t, ok, "a volume is reserved once")
+	require.ErrorIs(t, s.Close(), ErrPinned, "a reservation keeps the directory owned")
+	fill.Cancel()
+	fill.Cancel()
+	require.NoDirExists(t, volumeDir(dir, fresh))
+	fill, ok = s.ReserveFill(fresh, "run 3")
+	require.True(t, ok, "a cancelled reservation frees the volume")
+	fill.Cancel()
+	require.NoError(t, s.Close(), "and lets the directory go")
+}
+
+// A collection that starts as the fill moves the volume in place cannot take it
+// before the fill has marked it as filled, since the mark would then outlive the
+// volume and be taken for the mark of the volume a step makes next.
+func TestCollectionRacingTheEndOfAFillLeavesNoMark(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	ident := Identity{Key: "k"}
+	collected := make(chan struct{})
+	s.afterRename = func() {
+		go func() {
+			defer close(collected)
+			_, err := s.Collect(t.Context(), Policy{All: true})
+			assert.NoError(t, err)
+		}()
+		select {
+		case <-collected:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	require.NoError(t, fill.Run(t.Context(), fillFiles(t, "state")))
+	<-collected
+	require.NoError(t, s.WaitRemovals(t.Context()))
+	s.afterRename = nil
+
+	pin, err := s.Acquire(t.Context(), ident, true, emptyPopulate)
+	require.NoError(t, err)
+	defer pin.Release()
+	require.True(t, pin.Created(), "the collection took the filled volume")
+	_, filled := pin.FilledFrom()
+	require.False(t, filled, "a volume a step made is not one that was filled")
+}
+
+func TestCollectedFilledVolumeForgetsWhereItCameFrom(t *testing.T) {
+	s := openStore(t, t.TempDir(), nil)
+	ident := Identity{Key: "k"}
+	fill, ok := s.ReserveFill(ident, "run 1")
+	require.True(t, ok)
+	require.NoError(t, fill.Run(t.Context(), fillFiles(t, "s")))
+	_, err := s.Collect(t.Context(), Policy{All: true})
+	require.NoError(t, err)
+	require.NoError(t, s.WaitRemovals(t.Context()))
+
+	pin, err := s.Acquire(t.Context(), ident, true, emptyPopulate)
+	require.NoError(t, err)
+	defer pin.Release()
+	require.True(t, pin.Created(), "the collected volume is made again")
+	_, filled := pin.FilledFrom()
+	require.False(t, filled)
+}
+
 func TestUsageMeasuresWrites(t *testing.T) {
 	dir := t.TempDir()
 	s := openStore(t, dir, nil)
