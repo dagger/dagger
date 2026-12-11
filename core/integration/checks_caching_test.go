@@ -592,7 +592,7 @@ func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t
 			WithMountedTemp("/tmp").
 			WithEnvVariable("CACHE_BUST", rand.Text()).
 			// A check that fails doesn't stop the count.
-			WithExec([]string{"sh", "-c", `dagger call observed warm >&2; dagger call asking warm >&2
+			WithExec([]string{"sh", "-c", `dagger call observed warm >&2 && dagger call asking warm >&2 || exit 1
 for others in "serving asking" "observed asking" "observed serving"; do
 	set -- $others
 	dagger --progress=report check --skip="dag://?module=$1" --skip="dag://?module=$2" >&2

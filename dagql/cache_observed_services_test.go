@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,4 +37,25 @@ func TestCacheServiceReadersOverlap(t *testing.T) {
 	c.releaseServiceReaders("session")
 	c.releaseServiceReaders("another")
 	require.Empty(t, c.serviceReaders)
+}
+
+// No run takes an earlier one's record beside a service that reads for itself,
+// which may answer it otherwise.
+func TestCacheObservedNotTakenBesideAServiceReader(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+	observedTestRun(t, ctx, c, srv, "session", "first", observedTestRecord("go.mod"))
+	taken := func() bool {
+		candidates := c.ObservedCandidates(ctx, observedTestKey)
+		require.Len(t, candidates, 1)
+		_, ok, err := c.LoadObserved(ctx, "session", srv, candidates[0])
+		require.NoError(t, err)
+		return ok
+	}
+	require.True(t, taken())
+	reader := c.NewServiceReader("session")
+	reader.Reads()
+	require.False(t, taken())
+	reader.Close()
+	require.True(t, taken())
 }
