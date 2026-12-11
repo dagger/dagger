@@ -73,7 +73,7 @@ func TestLocatePath(t *testing.T) {
 // there.
 func TestLocatePathWithAnObservedMount(t *testing.T) {
 	ctr := &Container{Mounts: []ContainerMount{
-		{Target: "/src", Observed: true},
+		{Target: "/src", ObservedSource: "observed"},
 		{Target: "/src/child/"},
 	}}
 

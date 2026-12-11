@@ -104,7 +104,7 @@ func newContainerSelectionSource(ctx context.Context, parent dagql.ObjectResult[
 	for _, mnt := range mounts {
 		entry := &containerSelectionMount{target: filepath.Join("/", mnt.Target)}
 		switch {
-		case mnt.Observed:
+		case mnt.observed():
 			entry.load = func() (*containerSelectionBacking, error) {
 				return nil, observedMountError(mnt.Target)
 			}

@@ -5,6 +5,8 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"strconv"
 	"testing"
 
 	"github.com/dagger/testctx"
@@ -75,4 +77,75 @@ func (ObservedSuite) TestOnlyAnExecReadsTheMount(ctx context.Context, t *testctx
 		_, err = ctr.AsService(sdkcore.ContainerAsServiceOpts{Args: []string{"sleep", "60"}}).Start(ctx)
 		requireErrOut(t, err, "a service cannot run with an observed directory mount")
 	}
+}
+
+// An exec takes the result of an earlier one that differs from it only in its
+// observed directories, when what that run read holds in them, and runs
+// otherwise.
+func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	query := sdkcore.NewQuery(c)
+	src := query.Directory().
+		WithNewFile("read", "one").
+		WithNewFile("unread", "one").
+		WithNewFile("stdin", "one").
+		WithNewFile("listed/a", "").
+		WithNewFile("other/a", "")
+	// The output is random, so two equal outputs are one run's.
+	const script = `cat /src/read; ls /src/listed; test -e /src/missing; cat; head -c 16 /dev/urandom | od -An -tx1; exit "$0"`
+	base := query.Container().From(alpineImage).WithEnvVariable("ONCE", rand.Text())
+	run := func(src *sdkcore.Directory, exit int) string {
+		out, err := base.
+			WithMountedObservedDirectory("/src", src.Observed()).
+			WithExec([]string{"sh", "-c", script, strconv.Itoa(exit)}, sdkcore.ContainerWithExecOpts{
+				RedirectStdin: "/src/stdin",
+				Expect:        sdkcore.ReturnTypeAny,
+			}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+
+	first := run(src, 0)
+	require.Equal(t, first, run(src.WithNewFile("unread", "two"), 0), "an unread file")
+	require.Equal(t, first, run(src.WithNewFile("other/b", ""), 0), "a new name in a directory it didn't list")
+	require.Equal(t, first, run(src.WithoutFile("unread"), 0), "an unread file gone")
+
+	require.NotEqual(t, first, run(src.WithNewFile("stdin", "two"), 0), "its standard input")
+	require.NotEqual(t, first, run(src.WithNewFile("listed/b", ""), 0), "a directory it listed")
+	require.NotEqual(t, first, run(src.WithNewFile("missing", ""), 0), "a name it found missing")
+	// A file written over keeps its mode, so it is removed first.
+	require.NotEqual(t, first, run(src.WithoutFile("read").WithNewFile("read", "one", sdkcore.DirectoryWithNewFileOpts{Permissions: 0o755}), 0), "a read file's mode")
+	second := run(src.WithNewFile("read", "two"), 0)
+	require.NotEqual(t, first, second, "a read file")
+	require.Equal(t, second, run(src.WithNewFile("read", "two").WithNewFile("unread", "two"), 0), "the newer run's result")
+
+	// A run that failed is never taken.
+	failed := run(src, 3)
+	require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
+}
+
+// What a nested session reads of the mount, the exec's own processes read for
+// it, so it is recorded like any other read.
+func (ObservedSuite) TestNestedSessionReadsAreRecorded(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	src := sdkcore.NewQuery(c).Directory().
+		WithNewFile("read", "one").
+		WithNewFile("unread", "one")
+	base := daggerCliBase(t, c).WithEnvVariable("ONCE", rand.Text())
+	run := func(src *sdkcore.Directory) string {
+		out, err := base.
+			WithMountedObservedDirectory("/src", src.Observed()).
+			WithExec([]string{"sh", "-c", `dagger query; head -c 16 /dev/urandom | od -An -tx1`}, sdkcore.ContainerWithExecOpts{
+				Stdin: `{host{file(path:"/src/read"){contents}}}`,
+			}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+
+	first := run(src)
+	require.Contains(t, first, "one")
+	require.Equal(t, first, run(src.WithNewFile("unread", "two")))
+	require.Contains(t, run(src.WithNewFile("read", "two")), "two")
 }
