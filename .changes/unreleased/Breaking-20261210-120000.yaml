@@ -3,4 +3,4 @@ body: 'In the new API version, `Service.endpoint(port, scheme): String!` becomes
 time: 2026-12-10T12:00:01Z
 custom:
   Author: shykes
-  PR: "TBD"
+  PR: "15465"

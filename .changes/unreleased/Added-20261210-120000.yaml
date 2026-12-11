@@ -3,4 +3,4 @@ body: 'A `Service` is now a set of named endpoints: `Service.endpoints`, `endpoi
 time: 2026-12-10T12:00:00Z
 custom:
   Author: shykes
-  PR: "TBD"
+  PR: "15465"
