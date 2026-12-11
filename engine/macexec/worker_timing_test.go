@@ -67,8 +67,17 @@ func TestRecordMacWorkerPhasesUsesEngineTime(t *testing.T) {
 	base := time.Date(2026, time.December, 4, 0, 0, 0, 0, time.UTC)
 	workerStart := base.Add(28 * time.Minute)
 	md := &command.Metadata{EventTimes: map[string]*command.TimeInterval{
-		command.EventExecuteRemotely:       {From: base, To: base.Add(10 * time.Second)},
-		command.EventServerWorkerExecution: {From: workerStart, To: workerStart.Add(7 * time.Second)},
+		command.EventExecuteRemotely: {From: base, To: base.Add(10 * time.Second)},
+		command.EventServerQueued:    {From: workerStart, To: workerStart.Add(time.Second)},
+		command.EventServerWorkerInputFetch: {
+			From: workerStart.Add(time.Second), To: workerStart.Add(2 * time.Second),
+		},
+		command.EventServerWorkerExecution: {
+			From: workerStart.Add(2 * time.Second), To: workerStart.Add(9 * time.Second),
+		},
+		command.EventServerWorkerOutputUpload: {
+			From: workerStart.Add(9 * time.Second), To: workerStart.Add(10 * time.Second),
+		},
 	}}
 	for _, tc := range []struct {
 		name   string
@@ -90,12 +99,25 @@ func TestRecordMacWorkerPhasesUsesEngineTime(t *testing.T) {
 				require.Equal(t, "Mac action", spans[0].Name())
 				return
 			}
-			require.Len(t, spans, 4)
-			require.Equal(t, "Run Mac command", spans[0].Name())
-			require.Contains(t, spans[0].Attributes(), attribute.Bool(telemetry.UIRevealAttr, true))
-			for _, span := range spans[:3] {
-				require.Equal(t, base.Add(3*time.Second), span.StartTime(), span.Name())
-				require.Equal(t, base.Add(10*time.Second), span.EndTime(), span.Name())
+			require.Len(t, spans, 7)
+			byName := make(map[string]sdktrace.ReadOnlySpan)
+			for _, span := range spans {
+				byName[span.Name()] = span
+			}
+			for _, phase := range []struct {
+				name       string
+				start, end time.Duration
+			}{
+				{"Queue Mac command", 0, time.Second},
+				{"Fetch Mac worker inputs", time.Second, 2 * time.Second},
+				{"Run Mac command", 2 * time.Second, 9 * time.Second},
+				{"Upload Mac worker outputs", 9 * time.Second, 10 * time.Second},
+			} {
+				span := byName[phase.name]
+				require.NotNil(t, span, phase.name)
+				require.Contains(t, span.Attributes(), attribute.Bool(telemetry.UIRevealAttr, true), phase.name)
+				require.Equal(t, base.Add(phase.start), span.StartTime(), phase.name)
+				require.Equal(t, base.Add(phase.end), span.EndTime(), phase.name)
 			}
 		})
 	}

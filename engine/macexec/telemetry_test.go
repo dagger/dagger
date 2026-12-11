@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/engine/session/mac"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
@@ -14,11 +16,75 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func TestMacDispatchShowsUnderWithExec(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		header metadata.MD
+		title  string
+		attrs  []attribute.KeyValue
+	}{
+		{
+			name: "shared VM",
+			header: metadata.Pairs(mac.MacVMHeader, "dagger-shared-test",
+				mac.MacVMDispatchHeader, "reused", mac.SharedWorkerSlotHeader, "1", mac.SharedWorkerSlotsHeader, "4"),
+			title: "Acquire Mac worker (dagger-shared-test, reused, slot 2/4)",
+			attrs: []attribute.KeyValue{
+				attribute.String("dagger.mac.vm", "dagger-shared-test"),
+				attribute.String("dagger.mac.vm.dispatch", "reused"),
+				attribute.String("dagger.mac.worker.slot", "1"),
+				attribute.Int("dagger.mac.worker.slots", 4),
+			},
+		},
+		{
+			name:   "disposable VM",
+			header: metadata.Pairs(mac.MacVMHeader, "dagger-mac-test", mac.MacVMDispatchHeader, "new"),
+			title:  "Acquire Mac worker (dagger-mac-test, new)",
+		},
+		{
+			name:  "legacy provider",
+			title: "Acquire Mac worker",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { require.NoError(t, traces.Shutdown(context.Background())) })
+			ctx, root := traces.Tracer("test").Start(t.Context(), "request")
+			_, withExec := traces.Tracer("test").Start(ctx, "withExec", telemetry.Encapsulate())
+			withExec.End()
+			ctx, resume := traces.Tracer("test").Start(ctx, "resume __macContainerAction")
+			ctx = WithPublicCallOrigin(ctx, "mac-digest", withExec.SpanContext())
+
+			stream := &testMacLeaseStream{header: tt.header, ready: &mac.LeaseResponse{Id: "test", NestedSessionPort: 1}}
+			client := &testMacClient{stream: stream}
+			err := Run(ctx, client, &mac.LeaseRequest{}, Action{Args: []string{"true"}, Workdir: "."}, nil, "")
+			require.ErrorContains(t, err, "did not approve the nested Dagger session")
+			resume.End()
+			root.End()
+
+			spans := recorder.Ended()
+			db := dagui.NewDB()
+			require.NoError(t, db.ExportSpans(t.Context(), spans))
+			call := db.Spans.Map[dagui.SpanID{SpanID: withExec.SpanContext().SpanID()}]
+			require.NotNil(t, call)
+			for _, span := range spans {
+				if span.Name() == tt.title {
+					require.Subset(t, span.Attributes(), tt.attrs)
+					require.True(t, call.RevealedSpans.Has(dagui.SpanID{SpanID: span.SpanContext().SpanID()}))
+					return
+				}
+			}
+			t.Fatalf("trace did not record %q", tt.title)
+		})
+	}
+}
 
 func TestMacCommandResourceMetricsUseWorkerTimes(t *testing.T) {
 	ctx := t.Context()

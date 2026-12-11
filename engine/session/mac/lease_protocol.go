@@ -10,6 +10,10 @@ const (
 	SafeReuseHeader = "dagger-mac-safe-reuse"
 	// SharedLeaseHeader identifies an allocation that uses that protocol.
 	SharedLeaseHeader = "dagger-mac-shared-lease"
+	// MacVMHeader and MacVMDispatchHeader describe the VM assigned to the lease.
+	// The provider sends a VM name and either "new" or "reused" when known.
+	MacVMHeader         = "dagger-mac-vm"
+	MacVMDispatchHeader = "dagger-mac-vm-dispatch"
 	// SharedContainerHeader negotiates a shared VM with a separate user
 	// and workspace for each public container command. The engine sends the
 	// workspace root and the provider acknowledges it with "1".
@@ -19,6 +23,8 @@ const (
 	SharedWorkerSlotHeader   = "dagger-mac-worker-slot"
 	SharedWorkerSlotProperty = "dagger.mac.slot"
 	SharedWorkerLeaseEnv     = "_DAGGER_MAC_RUNNER_LEASE"
+	// SharedWorkerSlotsHeader gives the total number of slots on that VM.
+	SharedWorkerSlotsHeader = "dagger-mac-worker-slots"
 	// HostBlobsHeader negotiates copies of Engine-verified inputs between a
 	// private Mac host cache and this lease's VM cache.
 	HostBlobsHeader = "dagger-mac-host-blobs"

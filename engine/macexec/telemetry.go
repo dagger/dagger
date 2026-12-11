@@ -2,9 +2,14 @@ package macexec
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/dagger/dagger/engine/session/mac"
 	"github.com/dagger/dagger/engine/slog"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	"github.com/dagger/dagger/engine/telemetryattrs"
@@ -17,6 +22,7 @@ import (
 	sdkinstrumentation "go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -48,6 +54,39 @@ func endMacSpan(span trace.Span, err *error) {
 	span.End()
 }
 
+var traceMacVMName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func recordMacDispatch(span trace.Span, header metadata.MD) {
+	if !span.IsRecording() {
+		return
+	}
+	var details []string
+	if vm := header.Get(mac.MacVMHeader); len(vm) == 1 && traceMacVMName.MatchString(vm[0]) {
+		details = append(details, vm[0])
+		span.SetAttributes(attribute.String("dagger.mac.vm", vm[0]))
+	}
+	if dispatch := header.Get(mac.MacVMDispatchHeader); len(dispatch) == 1 && (dispatch[0] == "new" || dispatch[0] == "reused") {
+		details = append(details, dispatch[0])
+		span.SetAttributes(attribute.String("dagger.mac.vm.dispatch", dispatch[0]))
+	}
+	if slots := header.Get(mac.SharedWorkerSlotHeader); len(slots) == 1 {
+		if slot, err := strconv.ParseUint(slots[0], 10, 16); err == nil && strconv.FormatUint(slot, 10) == slots[0] {
+			label := fmt.Sprintf("slot %d", slot+1)
+			span.SetAttributes(attribute.String("dagger.mac.worker.slot", slots[0]))
+			if counts := header.Get(mac.SharedWorkerSlotsHeader); len(counts) == 1 {
+				if count, err := strconv.ParseUint(counts[0], 10, 16); err == nil && count > slot {
+					label += fmt.Sprintf("/%d", count)
+					span.SetAttributes(attribute.Int("dagger.mac.worker.slots", int(count)))
+				}
+			}
+			details = append(details, label)
+		}
+	}
+	if len(details) > 0 {
+		span.SetName("Acquire Mac worker (" + strings.Join(details, ", ") + ")")
+	}
+}
+
 func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage, cpu *macLiveCPU) {
 	if cpu != nil && cpu.run != nil {
 		defer func() {
@@ -67,14 +106,14 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 		attribute.Bool("dagger.io/mac.reapi.cache_hit", cached),
 		attribute.Bool("dagger.io/mac.reapi.cache_bypass", skipCache),
 	)
-	emitMacPhase(ctx, "Hash Mac inputs", md.EventTimes[command.EventComputeMerkleTree],
+	emitMacPhase(ctx, "Hash Mac inputs", md.EventTimes[command.EventComputeMerkleTree], trace.WithAttributes(
 		attribute.Int("dagger.io/mac.input.files", md.InputFiles),
 		attribute.Int64("dagger.io/mac.input.bytes", md.TotalInputBytes),
-	)
-	emitMacPhase(ctx, "Check Mac action cache", md.EventTimes[command.EventCheckActionCache], attribute.Bool(telemetry.CachedAttr, cached && request == nil))
-	emitMacPhase(ctx, "Upload Mac inputs", md.EventTimes[command.EventUploadInputs],
-		attribute.Int64("dagger.io/mac.input.uploaded_bytes", md.RealBytesUploaded),
-	)
+	))
+	emitMacPhase(ctx, "Check Mac action cache", md.EventTimes[command.EventCheckActionCache],
+		trace.WithAttributes(attribute.Bool(telemetry.CachedAttr, cached && request == nil)))
+	emitMacPhase(ctx, "Upload Mac inputs", md.EventTimes[command.EventUploadInputs], telemetry.Reveal(),
+		trace.WithAttributes(attribute.Int64("dagger.io/mac.input.uploaded_bytes", md.RealBytesUploaded)))
 	if cached {
 		// The ActionResult can describe the original worker run. Do not report
 		// its timing or resources as fresh work on this cache hit.
@@ -92,20 +131,20 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 		exec:   md.EventTimes[command.EventServerWorkerExecution],
 		upload: md.EventTimes[command.EventServerWorkerOutputUpload],
 	})
-	emitMacPhase(ctx, "Queue Mac command", worker.queue)
-	emitMacPhase(ctx, "Fetch Mac worker inputs", worker.fetch)
+	emitMacPhase(ctx, "Queue Mac command", worker.queue, telemetry.Reveal())
+	emitMacPhase(ctx, "Fetch Mac worker inputs", worker.fetch, telemetry.Reveal())
 	recordRemoteCommand(ctx, worker.exec, md, result, cpu)
 	if simulator != nil && worker.exec != nil {
 		recordSimulatorUsage(ctx, simulator, worker.exec)
 	}
-	emitMacPhase(ctx, "Upload Mac worker outputs", worker.upload)
+	emitMacPhase(ctx, "Upload Mac worker outputs", worker.upload, telemetry.Reveal())
 }
 
-func emitMacPhase(ctx context.Context, name string, interval *command.TimeInterval, attrs ...attribute.KeyValue) {
+func emitMacPhase(ctx context.Context, name string, interval *command.TimeInterval, opts ...trace.SpanStartOption) {
 	if !validInterval(interval) {
 		return
 	}
-	_, span := startMacSpan(ctx, name, trace.WithTimestamp(interval.From), trace.WithAttributes(attrs...))
+	_, span := startMacSpan(ctx, name, append(opts, trace.WithTimestamp(interval.From))...)
 	span.End(trace.WithTimestamp(interval.To))
 }
 

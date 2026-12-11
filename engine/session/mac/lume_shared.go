@@ -193,7 +193,8 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 	if err != nil {
 		return nil, nil, err
 	}
-	if vm.Name == "" {
+	reused := vm.Name != ""
+	if !reused {
 		vm, err = pool.boot(ctx, p, m, parent)
 		if err != nil {
 			return nil, nil, err
@@ -214,6 +215,7 @@ func (pool sharedMacPool) acquire(ctx context.Context, p *Provider, m machine, p
 	}
 	g := newGuest(m)
 	g.parent = &guest{config: m, vm: vm.Name}
+	g.vmReused = reused
 	g.endpoint = vm.Endpoint
 	g.shared = true
 	if pin.proxy != nil {

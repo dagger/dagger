@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -849,8 +850,21 @@ func (p *Provider) Lease(stream Machines_LeaseServer) (rerr error) {
 	if err := g.start(ctx, state, r.Secrets); err != nil {
 		return err
 	}
+	header := metadata.MD{}
+	if vm := g.vmName(); vm != "" {
+		dispatch := "new"
+		if g.vmReused {
+			dispatch = "reused"
+		}
+		header.Set(MacVMHeader, vm)
+		header.Set(MacVMDispatchHeader, dispatch)
+	}
 	if g.sharedContainer != nil && g.sharedContainer.workerSlot != "" {
-		if err := stream.SetHeader(metadata.Pairs(SharedWorkerSlotHeader, g.sharedContainer.workerSlot)); err != nil {
+		header.Set(SharedWorkerSlotHeader, g.sharedContainer.workerSlot)
+		header.Set(SharedWorkerSlotsHeader, strconv.Itoa(sharedWorkerSlots))
+	}
+	if len(header) > 0 {
+		if err := stream.SetHeader(header); err != nil {
 			return err
 		}
 	}
@@ -1063,11 +1077,19 @@ type guest struct {
 	tunnelDone               chan struct{}
 	tunnelErr                error
 	shared                   bool
+	vmReused                 bool
 }
 
 func newGuest(m machine) *guest {
 	id := rand.Text()
 	return &guest{config: m, id: id, dir: "/private/tmp/dagger-mac-" + id}
+}
+
+func (g *guest) vmName() string {
+	if g.parent != nil {
+		return g.parent.vm
+	}
+	return g.vm
 }
 
 func run(ctx context.Context, input io.Reader, name string, args ...string) (string, error) {
@@ -1265,11 +1287,7 @@ func validateSecrets(secrets map[string]string) error {
 func (g *guest) start(ctx context.Context, state string, secrets map[string]string) (rerr error) {
 	ctx, span := startSpan(ctx, "Start Mac worker")
 	defer endSpan(span, &rerr)
-	vm := g.vm
-	if g.parent != nil {
-		vm = g.parent.vm
-	}
-	if vm != "" {
+	if vm := g.vmName(); vm != "" {
 		span.SetAttributes(attribute.String("dagger.mac.vm", vm))
 	}
 	if g.config.sharedWorker && g.sharedContainer != nil && g.parent != nil {

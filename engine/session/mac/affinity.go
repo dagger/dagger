@@ -103,6 +103,7 @@ func (p *Provider) acquireGuest(ctx context.Context, environment, state string, 
 	opCtx, cancel := bindAffinityContext(ctx, a.ctx)
 	g := newGuest(a.guest.config)
 	g.parent = a.guest
+	g.vmReused = found
 	g.endpoint = a.guest.endpoint
 	g.dir = a.guest.dir + "/" + g.id
 	return opCtx, g, func() error {

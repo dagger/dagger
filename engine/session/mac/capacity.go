@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	dagtel "github.com/dagger/otel-go"
 	"github.com/gofrs/flock"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/metadata"
@@ -122,7 +123,7 @@ func waitForMacCapacity(
 	reclaim func(context.Context) bool,
 	occupied func(context.Context, *macCapacityError) bool,
 ) (_ *cuaMachines, rerr error) {
-	ctx, span := startSpan(ctx, "Wait for Mac VM capacity")
+	ctx, span := startSpan(ctx, "Wait for Mac VM capacity", dagtel.Reveal())
 	defer endSpan(span, &rerr)
 	// Reclaim only when capacity is needed. Poll between attempts so
 	// release by another client can unblock us without a local signal.

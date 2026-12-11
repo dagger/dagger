@@ -14,6 +14,7 @@ import (
 
 	dagtel "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -93,6 +94,12 @@ func (g *guest) provisionSharedWorkerAccounts(ctx context.Context) (rerr error) 
 func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 	ctx, span := startSpan(ctx, "Acquire shared Mac runner slot", dagtel.Internal())
 	defer endSpan(span, &rerr)
+	var wait trace.Span
+	defer func() {
+		if wait != nil {
+			endSpan(wait, &rerr)
+		}
+	}()
 	// An interrupted open can create a lease even if its response is lost.
 	// Cleanup must contact the gate from this point onward.
 	g.sharedContainer.workerOpened = true
@@ -100,6 +107,10 @@ func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 		g.sharedContainer.workerBusy = false
 		response, err := g.sharedWorkerControl(ctx, "open")
 		if err == nil {
+			if wait != nil {
+				wait.End()
+				wait = nil
+			}
 			slot, err := parseSharedWorkerSlot(response)
 			if err != nil {
 				return err
@@ -122,6 +133,9 @@ func (g *guest) startPersistentWorker(ctx context.Context) (rerr error) {
 		g.sharedContainer.workerBusy = true
 		if len(metadata.ValueFromIncomingContext(ctx, NestedMacAncestorHeader)) != 0 {
 			return status.Error(codes.FailedPrecondition, "no shared Mac runner slot is available for a nested action")
+		}
+		if wait == nil {
+			_, wait = startSpan(ctx, "Wait for Mac runner slot", dagtel.Reveal())
 		}
 		select {
 		case <-ctx.Done():

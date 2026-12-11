@@ -95,6 +95,8 @@ func TestCuaSharesReadyMacAcrossProviders(t *testing.T) {
 
 	require.Equal(t, name, g1.parent.vm)
 	require.Equal(t, name, g2.parent.vm)
+	require.True(t, g1.vmReused)
+	require.True(t, g2.vmReused)
 	require.NotEqual(t, g1.endpoint, g2.endpoint)
 	require.NoError(t, g2.config.verifyRegistrationPin())
 	g3, ref3, err := first.acquireSharedCua(ctx, m, key, "")
