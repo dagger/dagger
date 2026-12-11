@@ -165,10 +165,8 @@ func (o *execObservation) take(ctx context.Context, cache *dagql.Cache, containe
 			parts = append(parts, ContainerPartMount(mnt.Target))
 		}
 	}
-	for _, part := range parts {
-		if err := copyContainerPart(ctx, cache, container, prior, part); err != nil {
-			return false, err
-		}
+	if err := copyContainerParts(ctx, cache, container, prior, parts); err != nil {
+		return false, err
 	}
 	dagql.SetObservedRecord(ctx, record)
 	return true, nil
