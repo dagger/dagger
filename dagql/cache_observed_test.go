@@ -122,6 +122,20 @@ func TestCacheObservedRecordsPerKeyAreBounded(t *testing.T) {
 	require.Equal(t, ids[len(ids)-1], observedTestIDs(ctx, c)[0])
 }
 
+// Records that don't hold all that was read of a directory are told apart by
+// the directory, which they alone hold for.
+func TestCacheObservedIncompleteRecordsKeptByDirectory(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+	record := func(source digest.Digest, complete bool) *ObservedRecord {
+		return &ObservedRecord{Key: observedTestKey, Reads: []ObservedReads{{Mount: "0", Source: source, Complete: complete}}}
+	}
+	observedTestRun(t, ctx, c, srv, "session", "read nothing", record("one", true))
+	observedTestRun(t, ctx, c, srv, "session", "not known of one", record("one", false))
+	observedTestRun(t, ctx, c, srv, "session", "not known of another", record("two", false))
+	require.Len(t, observedTestIDs(ctx, c), 3)
+}
+
 // A candidate loads only while its result holds the value its record is of.
 func TestCacheObservedCandidateReplacedBeforeItsLoad(t *testing.T) {
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
@@ -251,11 +265,14 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 			if err := work(WithObservedCollector(ctx, collector)); err != nil {
 				return err
 			}
-			reads, err := c.CollectObservedReads(ctx, collector, sources)
+			reads, unknown, err := c.CollectObservedReads(ctx, collector, sources)
 			if err != nil {
 				return err
 			}
 			AddObservedReads(ctx, reads)
+			if unknown {
+				MarkReadsUnknown(ctx)
+			}
 			return nil
 		})
 		require.NoError(t, err)
@@ -302,7 +319,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 			if _, err := get(WithObservedCollector(ctx, collector), frameOn("observedTestExec", source), nil); err != nil {
 				return nil, err
 			}
-			reads, err := c.CollectObservedReads(ctx, collector, sources)
+			reads, _, err := c.CollectObservedReads(ctx, collector, sources)
 			if err != nil {
 				return nil, err
 			}
@@ -345,9 +362,29 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	collector := NewObservedCollector(session)
 	_, err = get(WithObservedCollector(session, collector), frameOn("reads by a name", nil), nil)
 	require.NoError(t, err)
-	handed, err := c.HandedObservedReads(session, collector, nil)
+	handed, unknown, err := c.HandedObservedReads(session, collector, nil)
 	require.NoError(t, err)
+	require.False(t, unknown)
 	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true, ByID: true, Looked: []string{"a"}}}, handed)
+
+	// A result whose reads are unknown, as one a service told what it holds,
+	// makes them so for all that takes it, though it names no directory.
+	_, err = get(session, frameOn("asks a service", nil), func(ctx context.Context) error {
+		MarkReadsUnknown(ctx)
+		return nil
+	})
+	require.NoError(t, err)
+	asked := func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("asks a service", nil), nil)
+		return err
+	}
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes what asked", asked))
+	collector = NewObservedCollector(session)
+	require.NoError(t, asked(WithObservedCollector(session, collector)))
+	handed, unknown, err = c.HandedObservedReads(session, collector, nil)
+	require.NoError(t, err)
+	require.True(t, unknown)
+	require.Empty(t, handed)
 
 	// Both outlive the engine.
 	require.NoError(t, c.ReleaseSession(session, "session"))
@@ -356,6 +393,11 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	ctx, c, srv = persistedListTestCache(t, path)
 	start()
 	require.Equal(t, read, function("after a restart", callInner))
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes what asked, after a restart", asked))
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes what took it", func(ctx context.Context) error {
+		_, err := get(ctx, frameOn("takes what asked", source), nil)
+		return err
+	}))
 }
 
 // A result that many calls are answered with, such as an empty directory,
@@ -372,7 +414,7 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 	// What was read by ID stays: no call is counted for it once forgotten.
 	byID := ObservedReads{Source: "by ID", Complete: true, ByID: true}
 	c.egraphMu.Lock()
-	c.setObservedLocked(res.cacheSharedResult(), nil, []ObservedReads{byID}, nil)
+	c.setObservedLocked(res.cacheSharedResult(), nil, []ObservedReads{byID}, nil, true)
 	c.egraphMu.Unlock()
 	var named []digest.Digest
 	var read []ObservedReads
@@ -380,17 +422,19 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 		call := digest.FromString(strconv.Itoa(i))
 		named, read = []digest.Digest{call}, []ObservedReads{{Source: call, Complete: true}}
 		c.egraphMu.Lock()
-		c.setObservedLocked(res.cacheSharedResult(), nil, read, named)
+		c.setObservedLocked(res.cacheSharedResult(), nil, read, named, false)
 		c.egraphMu.Unlock()
 	}
 	record := c.ObservedRecordOf(session, res)
 	require.Equal(t, named, record.Of)
 	require.ElementsMatch(t, append(read, byID), record.Also)
+	require.True(t, record.ReadsUnknown)
 }
 
 // A value the cache drops takes the reads of its run with it, so the record no
 // longer covers that call, though the entry stays for what else returned it. A
 // check that takes an earlier run's pass has its reads there and nowhere else.
+// What was read by ID, and that reads are unknown, stay with the entry.
 func TestCacheObservedDroppedRunNotCovered(t *testing.T) {
 	ObservedType(observedTestType)
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
@@ -416,7 +460,8 @@ func TestCacheObservedDroppedRunNotCovered(t *testing.T) {
 	pass := field("pass")
 	pass.Receiver = ref(get(sourceFrame, nil))
 	pass.Module = &ResultCallModule{Name: "checks", ResultRef: ref(get(field("module"), nil))}
-	res := get(pass.clone(), &ObservedRecord{Reads: []ObservedReads{{Source: "source", Complete: true}}})
+	byID := []ObservedReads{{Source: "by ID", Complete: true, ByID: true}}
+	res := get(pass.clone(), &ObservedRecord{Reads: []ObservedReads{{Source: "source", Complete: true}}, Also: byID, ReadsUnknown: true})
 	run, _, err := c.observedRun(session, pass)
 	require.NoError(t, err)
 	require.True(t, c.ObservedRecordOf(session, res).covers(run))
@@ -424,5 +469,8 @@ func TestCacheObservedDroppedRunNotCovered(t *testing.T) {
 	c.egraphMu.Lock()
 	c.dropObservedRunLocked(res.cacheSharedResult())
 	c.egraphMu.Unlock()
-	require.False(t, c.ObservedRecordOf(session, res).covers(run))
+	record := c.ObservedRecordOf(session, res)
+	require.False(t, record.covers(run))
+	require.Equal(t, byID, record.Also)
+	require.True(t, record.ReadsUnknown)
 }

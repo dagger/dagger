@@ -8897,7 +8897,15 @@ export class Container extends BaseClient {
    * 
    * Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.
    * 
-   * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there.
+   * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+   * 
+   * Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+   * 
+   * - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+   * 
+   * - a service holding data copied out of the directory, reached by its hostname without a service binding. Bind the service instead.
+   * 
+   * - a service of another session, reached by its full domain name or through the host.
    * @param path Location of the mounted directory (e.g., "/mnt/directory").
    * @param source Identifier of the observed directory.
    * @param opts.owner A user:group to set for the mounted directory and its contents.

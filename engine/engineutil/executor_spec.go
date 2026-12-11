@@ -1481,6 +1481,7 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 		Handler: http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			if req.URL.Path == engine.QueryEndpoint {
 				state.slot.Release()
+				state.queried()
 			}
 			if wcprof.Active() != nil {
 				// whether the request's session records is only known later
@@ -1520,6 +1521,13 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 	return nil
 }
 
+// queried tells the exec's owner that a Dagger client in it made a query.
+func (state *execState) queried() {
+	if state.execMD != nil && state.execMD.OnQuery != nil {
+		state.execMD.OnQuery()
+	}
+}
+
 // setupNewSessionEndpoint gives the container an engine endpoint of its own,
 // so each Dagger client started in it connects as the main client of a new
 // session rather than as a nested client of the caller's session. The stock
@@ -1549,6 +1557,7 @@ func (c *Client) setupNewSessionEndpoint(ctx context.Context, state *execState) 
 		Handler: http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 			if req.URL.Path == engine.QueryEndpoint {
 				state.slot.Release()
+				state.queried()
 			}
 			c.SessionHandler.ServeHTTPToNewSession(resp, req)
 		}),

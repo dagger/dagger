@@ -138,6 +138,27 @@ func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *
 	// A run that failed is never taken.
 	failed := run(src, 3)
 	require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
+
+	// While a service whose Dagger client has queried the engine runs, a run
+	// may be told what it didn't read, so its result is not taken for another.
+	asking, err := query.Container().From(alpineImage).
+		WithEnvVariable("ONCE", rand.Text()).
+		WithExposedPort(8080).
+		AsService(sdkcore.ContainerAsServiceOpts{Args: []string{"sh", "-c", `auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+wget -qO- --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
+	--post-data '{"query": "{ version }"}' "http://127.0.0.1:$DAGGER_SESSION_PORT/query" &&
+while true; do nc -l -p 8080 </dev/null; done`}}).
+		Start(ctx)
+	require.NoError(t, err)
+	third := src.WithNewFile("stdin", "three")
+	beside := run(third, 0)
+	require.NotEqual(t, beside, run(third.WithNewFile("unread", "two"), 0), "beside a service that queries")
+
+	_, err = asking.Stop(ctx, sdkcore.ServiceStopOpts{Kill: true})
+	require.NoError(t, err)
+	fourth := src.WithNewFile("stdin", "four")
+	after := run(fourth, 0)
+	require.Equal(t, after, run(fourth.WithNewFile("unread", "two"), 0), "once the service is gone")
 }
 
 // What a nested session reads of the mount, the exec's own processes read for

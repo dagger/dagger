@@ -55,6 +55,12 @@ type ObservedRecord struct {
 	// neither, may have read anything it took (covers).
 	Run digest.Digest   `json:"run,omitempty"`
 	Of  []digest.Digest `json:"of,omitempty"`
+	// ReadsUnknown is set where the work that returned the result, or made a
+	// result it took, could have had an answer from a service that reads for
+	// itself (ServiceReader). It may then have learned anything of any observed
+	// directory, so work that reaches the record counts as having read all of
+	// every one it took.
+	ReadsUnknown bool `json:"readsUnknown,omitempty"`
 }
 
 // covers reports whether record holds what the call named call read.
@@ -87,7 +93,8 @@ type ObservedReads struct {
 }
 
 // identity is the same for two records that a lookup can't tell apart: they
-// read the same paths of their directories, where those held the same.
+// read the same paths of their directories, where those held the same. One
+// whose reads of a directory are not all known holds for that directory alone.
 func (record *ObservedRecord) identity() digest.Digest {
 	h := hashutil.NewHasher()
 	for _, reads := range record.Reads {
@@ -98,7 +105,10 @@ func (record *ObservedRecord) identity() digest.Digest {
 			}
 			h = h.WithDelim()
 		}
-		h = h.WithString(reads.Digest.String()).WithDelim()
+		if !reads.Complete {
+			h = h.WithString(reads.Source.String())
+		}
+		h = h.WithDelim().WithString(reads.Digest.String()).WithDelim()
 	}
 	return digest.Digest(h.DigestAndClose())
 }
@@ -139,11 +149,12 @@ type savedObservedReads struct {
 }
 
 type savedObservedRecord struct {
-	Key   digest.Digest        `json:"key,omitempty"`
-	Reads []savedObservedReads `json:"reads,omitempty"`
-	Also  []savedObservedReads `json:"also,omitempty"`
-	Run   digest.Digest        `json:"run,omitempty"`
-	Of    []digest.Digest      `json:"of,omitempty"`
+	Key          digest.Digest        `json:"key,omitempty"`
+	Reads        []savedObservedReads `json:"reads,omitempty"`
+	Also         []savedObservedReads `json:"also,omitempty"`
+	Run          digest.Digest        `json:"run,omitempty"`
+	Of           []digest.Digest      `json:"of,omitempty"`
+	ReadsUnknown bool                 `json:"readsUnknown,omitempty"`
 }
 
 // observedEntry is an entry's record. Immutable once the cache holds it
@@ -183,7 +194,7 @@ func newObservedEntry(record *ObservedRecord) (*observedEntry, error) {
 		}
 		return named, nil
 	}
-	saved := savedObservedRecord{Key: own.Key, Run: own.Run, Of: own.Of}
+	saved := savedObservedRecord{Key: own.Key, Run: own.Run, Of: own.Of, ReadsUnknown: own.ReadsUnknown}
 	var err error
 	if saved.Reads, err = name(own.Reads); err != nil {
 		return nil, err
@@ -203,7 +214,7 @@ func decodeObservedEntry(encoded []byte, lists map[digest.Digest]*observedList) 
 	if err := json.Unmarshal(encoded, &saved); err != nil {
 		return nil, err
 	}
-	record := &ObservedRecord{Key: saved.Key, Run: saved.Run, Of: saved.Of}
+	record := &ObservedRecord{Key: saved.Key, Run: saved.Run, Of: saved.Of, ReadsUnknown: saved.ReadsUnknown}
 	entry := &observedEntry{record: record, encoded: encoded}
 	read := func(named []savedObservedReads) ([]ObservedReads, error) {
 		var all []ObservedReads
@@ -420,15 +431,18 @@ type observedSink struct {
 	ran digest.Digest
 	// none says that the call reads no observed directory (ReadsNoObserved).
 	none bool
+	// unknown says that what the call's work read is not known
+	// (MarkReadsUnknown).
+	unknown bool
 }
 
-func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest) {
+func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest, unknown bool) {
 	if s == nil {
-		return nil, nil, ""
+		return nil, nil, "", false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.record, s.also, s.ran
+	return s.record, s.also, s.ran, s.unknown || s.record != nil && s.record.ReadsUnknown
 }
 
 // noteObservedRun records, for the publication of its result, that call ran:
@@ -513,6 +527,17 @@ func AddObservedReads(ctx context.Context, reads []ObservedReads) {
 	}
 }
 
+// MarkReadsUnknown says that what the work of the call whose resolver runs
+// under ctx read is not known (ObservedRecord.ReadsUnknown). It is kept with
+// the call's result once it succeeds. Outside a resolver, it does nothing.
+func MarkReadsUnknown(ctx context.Context) {
+	if sink, _ := ctx.Value(observedSinkKey{}).(*observedSink); sink != nil {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		sink.unknown = true
+	}
+}
+
 // setObserved gives res the record of its own call's run, if any.
 func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *ObservedRecord) {
 	if res == nil || record == nil {
@@ -528,16 +553,17 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 	}
 	c.lockGraphForCtx(ctx, workPublication)
 	defer c.egraphMu.Unlock()
-	c.setObservedLocked(res, &named, nil, nil)
+	c.setObservedLocked(res, &named, nil, nil, named.ReadsUnknown)
 }
 
 // setObservedLocked gives res the record, or keeps the one it has when record
 // is nil, and adds also to it, with the calls of that were read by. Past
 // maxObservedCalls the record starts over from the new ones: a call it no
 // longer names counts as having read all it took. What was read by ID, which no
-// call took, stays. Requires egraphMu for writing.
-func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest) {
-	if (record == nil && len(also) == 0 && len(of) == 0) || c.resultsByID[res.id] != res {
+// call took, stays, as does that reads are unknown, which unknown says.
+// Requires egraphMu for writing.
+func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest, unknown bool) {
+	if (record == nil && len(also) == 0 && len(of) == 0 && !unknown) || c.resultsByID[res.id] != res {
 		return
 	}
 	var next, held ObservedRecord
@@ -552,11 +578,12 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, als
 	all := slices.Concat(held.Of, of)
 	slices.Sort(all)
 	if all = slices.Compact(all); len(all) > maxObservedCalls {
-		held = ObservedRecord{Also: slices.DeleteFunc(slices.Clone(held.Also), func(reads ObservedReads) bool { return !reads.ByID })}
+		held.Also = byIDReads(held.Also)
 		slices.Sort(of)
 		all = slices.Compact(of)
 	}
 	next.Also, next.Of = mergeObservedReads(held.Also, also), all
+	next.ReadsUnknown = unknown || next.ReadsUnknown || held.ReadsUnknown
 	entry, err := newObservedEntry(&next)
 	if err != nil {
 		return
@@ -639,11 +666,17 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	}
 }
 
+// byIDReads returns those of reads that were read by ID.
+func byIDReads(reads []ObservedReads) []ObservedReads {
+	return slices.DeleteFunc(slices.Clone(reads), func(reads ObservedReads) bool { return !reads.ByID })
+}
+
 // dropObservedRunLocked takes what the run of res's value recorded, as when the
 // value goes and the entry stays. What the calls that returned the entry read
-// stays: they still find it. The run's own call is named no more, as what it
-// read may have been in the run's reads alone, as of a pass taken from an
-// earlier run. Requires egraphMu for writing.
+// stays: they still find it, as they do what was read by ID and that reads are
+// unknown. The run's own call is named no more, as what it read may have been
+// in the run's reads alone, as of a pass taken from an earlier run. Requires
+// egraphMu for writing.
 func (c *Cache) dropObservedRunLocked(res *sharedResult) {
 	entry := c.observedByResult[res.id]
 	if entry == nil {
@@ -651,10 +684,14 @@ func (c *Cache) dropObservedRunLocked(res *sharedResult) {
 	}
 	c.dropObservedLocked(res)
 	of := slices.DeleteFunc(slices.Clone(entry.record.Of), func(call digest.Digest) bool { return call == entry.record.Run })
+	also := entry.record.Also
 	if len(of) == 0 {
+		also = byIDReads(also)
+	}
+	if len(of) == 0 && len(also) == 0 && !entry.record.ReadsUnknown {
 		return
 	}
-	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also, Of: of}); err == nil {
+	if left, err := newObservedEntry(&ObservedRecord{Also: also, Of: of, ReadsUnknown: entry.record.ReadsUnknown}); err == nil {
 		c.holdObservedLocked(res, left)
 	}
 }
@@ -715,11 +752,6 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 // one the candidate's record is of, as after an expired value was replaced, or
 // the session lacks a resource the result requires.
 func (c *Cache) LoadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, bool, error) {
-	// An untracked client asked for what the earlier run made, not for the
-	// directories that run was of, which are other ones.
-	if observedCollectorFrom(ctx).underUntracked() {
-		ctx = context.WithValue(ctx, observedCollectorKey{}, (*ObservedCollector)(nil))
-	}
 	if sessionID == "" {
 		return nil, false, fmt.Errorf("load observed result %d: no session to hold it", candidate.ResultID)
 	}

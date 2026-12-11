@@ -778,7 +778,6 @@ func NewCache(
 		partContentSource: NewPartContentSource(nil),
 		partPrefetchRoom:  func(int64) bool { return true },
 		storedLayers:      &storedLayers{},
-		untrackedObserved: ObservedCollector{untracked: true},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -870,7 +869,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, untrackedObserved: ObservedCollector{untracked: true}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -2366,6 +2365,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	delete(c.sessionResourcesBySession, plan.sessionID)
 	delete(c.sessionVolatileVarsBySession, plan.sessionID)
 	delete(c.sessionHandlesBySession, plan.sessionID)
+	c.releaseServiceReaders(plan.sessionID)
 	c.sessionMu.Unlock()
 	return rerr
 }
@@ -3746,8 +3746,10 @@ type Cache struct {
 	observedLists        map[digest.Digest]*observedList
 	observedListsDropped map[digest.Digest]uint64
 	observedListDrops    uint64
-	// untrackedObserved is what UntrackedObservedCollector returns.
-	untrackedObserved ObservedCollector
+	// serviceReaders are, by session, the services that read for themselves
+	// (ServiceReader). Guarded by serviceReadersMu.
+	serviceReadersMu sync.Mutex
+	serviceReaders   map[string]*serviceReaders
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
@@ -7308,7 +7310,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeStep.End(err)
 			}
 			if err == nil {
-				record, _, _ := observed.load()
+				record, _, _, _ := observed.load()
 				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
@@ -10234,7 +10236,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(err)
 	}
 	// A result the call took from the cache keeps its own run's record.
-	record, also, ran := oc.observed.load()
+	record, also, ran, unknown := oc.observed.load()
 	if resWasCacheBacked {
 		record = nil
 	} else if record != nil {
@@ -10254,7 +10256,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if ran != "" && (req.ResultCall.Module != nil || oc.observed.readsNone()) {
 		of = []digest.Digest{ran}
 	}
-	c.setObservedLocked(oc.res, record, also, of)
+	c.setObservedLocked(oc.res, record, also, of, unknown)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {
