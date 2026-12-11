@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A directory that can only be mounted, so that the engine can record what is read of it.
+ * A directory that can only be mounted, so that the engine can record what is read of it. Its ID is opaque: don't make what a check does depend on its value.
  */
 class ObservedDirectory extends Client\AbstractObject implements Client\IdAble, Node
 {

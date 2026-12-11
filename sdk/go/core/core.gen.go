@@ -19093,7 +19093,7 @@ func (r *ObjectTypeDef) AsNode() Node {
 	}
 }
 
-// A directory that can only be mounted, so that the engine can record what is read of it.
+// A directory that can only be mounted, so that the engine can record what is read of it. Its ID is opaque: don't make what a check does depend on its value.
 type ObservedDirectory struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
