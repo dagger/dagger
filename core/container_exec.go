@@ -2476,7 +2476,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		// of its metadata is.
 		var nested *dagql.ObservedCollector
 		if execMD != nil && opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
-			nested = dagql.NewObservedCollector(ctx)
+			nested = dagql.NewObservedCollector(ctx, nil)
 			execMD.ObservedCollector = nested
 			// What it collected is dropped once the evaluation is done.
 			defer nested.Release()

@@ -25,6 +25,8 @@ import (
 // observes nothing.
 type checkObservation struct {
 	cache *dagql.Cache
+	// call is the one that runs the check's function.
+	call *dagql.ResultCall
 	// key is the run's identity without the observed directories its inputs
 	// hold.
 	key digest.Digest
@@ -57,6 +59,7 @@ func observeCheck(ctx context.Context, mod dagql.ObjectResult[*Module]) (*checkO
 	if err != nil || len(o.inputs) == 0 {
 		return nil, err
 	}
+	o.call = current
 	return o, nil
 }
 
@@ -431,7 +434,7 @@ func (o *checkObservation) collect(ctx context.Context) (context.Context, error)
 		return nil, err
 	}
 	o.services = o.cache.MarkServices(metadata.SessionID)
-	o.collector = dagql.NewObservedCollector(ctx)
+	o.collector = dagql.NewObservedCollector(ctx, o.call)
 	return dagql.WithObservedCollector(ctx, o.collector), nil
 }
 
