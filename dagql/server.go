@@ -2460,6 +2460,7 @@ func childFieldCall(parent *ResultCall, receiver *ResultCallRef, field string, f
 		View:     parent.View,
 		Receiver: receiver,
 		Module:   parent.Module.clone(),
+		Trivial:  true,
 	}
 }
 

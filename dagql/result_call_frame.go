@@ -307,6 +307,11 @@ type ResultCall struct {
 	// nothing by it.
 	ContentAlone bool `json:"contentAlone,omitempty"`
 
+	// Trivial is set where the call only takes a part out of its receiver
+	// (FieldSpec.Trivial), as reading a module object's field does. It travels
+	// with the frame as FollowsFromInputs does, and enters no digest.
+	Trivial bool `json:"trivial,omitempty"`
+
 	// ContentPreferred is the content-preferred digest an engine computed
 	// for this frame, with the recipe digest of the frame it computed it for.
 	// A clone writes it (cloneWith): from the frame's own memo once it has
@@ -505,6 +510,7 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 		// A pure function of the recipe, as ProfileSkip is.
 		FollowsFromInputs: frame.FollowsFromInputs,
 		ContentAlone:      frame.ContentAlone,
+		Trivial:           frame.Trivial,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
 	}
@@ -556,6 +562,7 @@ func (frame *ResultCall) fork() *ResultCall {
 		// immutable.
 		ContentAlone:     frame.ContentAlone,
 		ContentPreferred: frame.contentName(),
+		Trivial:          frame.Trivial,
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
 	// the nodes it shares with the source, which the record of them counts for

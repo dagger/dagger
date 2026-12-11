@@ -304,6 +304,19 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 		_, err := get(ctx, other, nil)
 		return err
 	}))
+	// A part of a value, a field of it or an item of a list, is made by no run
+	// of its own.
+	for name, part := range map[string]func(*ResultCall){
+		"takes a field": func(frame *ResultCall) { frame.Trivial = true },
+		"takes an item": func(frame *ResultCall) { frame.Nth = 1 },
+	} {
+		require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function(name, func(ctx context.Context) error {
+			frame := frameOn("observedTestUnrecorded", source)
+			part(frame)
+			_, err := get(ctx, frame, nil)
+			return err
+		}))
+	}
 	// A run still to come has read nothing.
 	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true}}, function("takes a run still to come", func(ctx context.Context) error {
 		_, err := get(ctx, frameOn("observedTestPending", source), nil)
