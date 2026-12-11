@@ -227,3 +227,24 @@ func TestMerge(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", result)
 }
+
+// Cloning a lock must not decode its entries again: the engine clones the
+// session's lock for every lookup.
+func TestLockCloneDoesNotDecodeEntries(t *testing.T) {
+	const entries = 1000
+	lock := NewLock()
+	for i := range entries {
+		require.NoError(t, lock.SetLookup(CoreLockNamespace, LockOperationOCISHA, []any{fmt.Sprintf("image:%d", i)}, "sha256:value"))
+	}
+
+	var clone *Lock
+	allocs := testing.AllocsPerRun(10, func() {
+		var err error
+		clone, err = lock.Clone()
+		require.NoError(t, err)
+	})
+	// Copying the entries takes a few allocations for many of them. Decoding
+	// takes many for each.
+	require.Less(t, allocs, float64(entries))
+	require.Len(t, clone.Entries(), entries)
+}

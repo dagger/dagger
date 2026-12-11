@@ -203,16 +203,15 @@ func (l *Lock) Marshal() ([]byte, error) {
 	return l.file.Marshal()
 }
 
-// Clone returns a deep copy of the lock.
+// Clone returns a deep copy of the lock. It decodes nothing: a lock's entries
+// are already in their canonical form.
 func (l *Lock) Clone() (*Lock, error) {
-	cloned := NewLock()
 	if l == nil {
-		return cloned, nil
+		return NewLock(), nil
 	}
-	if err := cloned.Merge(l); err != nil {
-		return nil, err
-	}
-	return cloned, nil
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return &Lock{file: l.file.Clone()}, nil
 }
 
 // Merge applies all entries from other onto l.

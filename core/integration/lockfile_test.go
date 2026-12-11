@@ -12,10 +12,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -567,6 +569,83 @@ func (LockfileSuite) TestNestedClientsUseOwnImagePins(ctx context.Context, t *te
 		require.NoError(t, err)
 		require.Contains(t, out, tc.release)
 	}
+}
+
+// A session keeps the lock of each remote workspace it reads. Clients of one
+// session can have different remote workspaces, and each still gets the pins of
+// its own workspace's commit. A local workspace in the same session still
+// records its own lookups.
+func (LockfileSuite) TestNestedClientsUseOwnRemoteWorkspaceLocks(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	digestOf := func(address string) string {
+		imageRef, err := core.NewQuery(c).Container().From(address).ImageRef(ctx)
+		require.NoError(t, err)
+		_, digest, found := strings.Cut(imageRef, "@")
+		require.True(t, found, "expected canonical image ref with digest: %q", imageRef)
+		return digest
+	}
+	digest320, digest319 := digestOf("alpine:3.20"), digestOf("alpine:3.19")
+	remote320 := newRemoteLockWorkspace(ctx, t, c, mustMarshalOCISHALock(t, digest320))
+	remote319 := newRemoteLockWorkspace(ctx, t, c, mustMarshalOCISHALock(t, digest319))
+
+	// Each of these calls looks the tag up in the lock for itself.
+	const query = `{
+  default: container { from(address: "alpine:latest") { file(path: "/etc/alpine-release") { contents } } }
+  amd64: container(platform: "linux/amd64") { from(address: "alpine:latest") { file(path: "/etc/alpine-release") { contents } } }
+  address: address(value: "alpine:latest") { container { file(path: "/etc/alpine-release") { contents } } }
+}`
+	base := workspaceBase(t, c).
+		WithNewFile("dagger.toml", "").
+		WithNewFile("query.graphql", query)
+	releases := func(ctr *core.Container) []string {
+		out, err := ctr.Stdout(ctx)
+		require.NoError(t, err)
+		var got map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal([]byte(out), &got), out)
+		require.Len(t, got, 3, out)
+		var releases []string
+		for _, name := range []string{"default", "amd64", "address"} {
+			release := regexp.MustCompile(`\d+\.\d+`).FindString(string(got[name]))
+			releases = append(releases, release)
+		}
+		return releases
+	}
+	remoteRun := func(remote remoteLockWorkspace, nonce string) *core.Container {
+		return base.WithEnvVariable("NONCE", nonce).
+			With(daggerExec("--silent", "-W", remote.commitRef, "query", "--doc", "query.graphql"))
+	}
+
+	require.Equal(t, []string{"3.20", "3.20", "3.20"}, releases(remoteRun(remote320, rand.Text())))
+	require.Equal(t, []string{"3.19", "3.19", "3.19"}, releases(remoteRun(remote319, rand.Text())))
+	require.Equal(t, []string{"3.20", "3.20", "3.20"}, releases(remoteRun(remote320, rand.Text())))
+
+	local := base.With(daggerExec("--silent", "query", "--doc", "query.graphql"))
+	localLock, err := local.File("dagger.lock").Contents(ctx)
+	require.NoError(t, err)
+	assertOCISHALockEntry(t, []byte(localLock))
+	require.NotContains(t, localLock, digest320)
+	require.NotContains(t, localLock, digest319)
+	requireRemoteLockUnchanged(ctx, t, c, remote320, mustMarshalOCISHALock(t, digest320))
+	requireRemoteLockUnchanged(ctx, t, c, remote319, mustMarshalOCISHALock(t, digest319))
+}
+
+// A session reads a remote workspace's lock once, however many lookups it
+// makes: a lock that can't be used is reported once.
+func (LockfileSuite) TestRemoteWorkspaceLockIsReadOncePerSession(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	remote := newRemoteLockWorkspace(ctx, t, c, `[["version","1"]]`)
+	workdir := t.TempDir()
+	queryPath := writeQueryDoc(t, workdir, "query.graphql", `{
+  container { from(address: "alpine:latest") { imageRef } }
+  other: container { from(address: "alpine:3.20") { imageRef } }
+  git(url: "`+lockTestGitRepoURL+`") {
+    tag(name: "`+lockTestGitTagName+`") { commit }
+  }
+}`)
+
+	out, err := hostDaggerExec(ctx, t, workdir, "--silent", "-W", remote.commitRef, "query", "--doc", queryPath)
+	require.NoError(t, err, string(out))
+	require.Equal(t, 1, strings.Count(string(out), "invalid workspace lockfile"), string(out))
 }
 
 // An entrypoint module pulls the image the workspace lock pins for a tag, both

@@ -1,0 +1,6 @@
+kind: Changed
+body: |
+  Listing checks and other artifacts, as `dagger check` does before it runs them, now adds fewer cache entries, so it takes less time when there are many artifacts.
+time: 2026-12-11T18:45:00Z
+custom:
+  Author: sipsma

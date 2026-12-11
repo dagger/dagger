@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/util/flightcontrol"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vito/go-sse/sse"
 	"go.opentelemetry.io/otel/attribute"
@@ -5984,6 +5985,61 @@ func TestReadWorkspaceLockStateDoesNotWriteInvalidLock(t *testing.T) {
 	require.Empty(t, lock.Entries())
 	require.Contains(t, reader.files, lockPath)
 	require.Equal(t, lockContents, reader.files[lockPath])
+}
+
+func TestSessionKeepsRemoteWorkspaceLocks(t *testing.T) {
+	t.Parallel()
+
+	loads := 0
+	pinned := func(digest string) func() (*workspace.Lock, error) {
+		return func() (*workspace.Lock, error) {
+			loads++
+			lock := workspace.NewLock()
+			return lock, lock.SetLookup("", "oci-sha", []any{"alpine:latest"}, digest)
+		}
+	}
+	digestOf := func(lock *workspace.Lock) string {
+		digest, _ := lock.GetLookup("", "oci-sha", []any{"alpine:latest"})
+		return digest
+	}
+	sess := &daggerSession{}
+	tree := remoteLockKey{lockPath: "dagger.lock", root: 1}
+
+	_, err := sess.keptRemoteLock(tree, func() (*workspace.Lock, error) {
+		return nil, errors.New("tree not readable")
+	})
+	require.ErrorContains(t, err, "tree not readable")
+
+	first, err := sess.keptRemoteLock(tree, pinned("sha256:a"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(first))
+	require.NoError(t, first.SetLookup("", "oci-sha", []any{"alpine:latest"}, "sha256:changed"))
+
+	second, err := sess.keptRemoteLock(tree, pinned("sha256:never"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:a", digestOf(second), "a caller changes only its own copy")
+
+	other, err := sess.keptRemoteLock(remoteLockKey{lockPath: "dagger.lock", root: 2}, pinned("sha256:b"))
+	require.NoError(t, err)
+	require.Equal(t, "sha256:b", digestOf(other))
+	require.Equal(t, 2, loads)
+
+	// Lookups made while the lock is being read wait for it. loads is not
+	// guarded: under the race detector, a second load would fail the test.
+	slow := remoteLockKey{lockPath: "dagger.lock", root: 3}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			lock, err := sess.keptRemoteLock(slow, func() (*workspace.Lock, error) {
+				time.Sleep(10 * time.Millisecond)
+				return pinned("sha256:c")()
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, "sha256:c", digestOf(lock))
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 3, loads)
 }
 
 type fakeWorkspaceLockStateReader struct {

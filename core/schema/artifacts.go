@@ -23,6 +23,11 @@ import (
 
 type artifactsSchema struct{}
 
+// readsArtifact is why the engine caches nothing for the getters that only
+// read an artifact: a listing calls them for every artifact, and each cached
+// call would publish an entry.
+const readsArtifact = "Only reads its artifact"
+
 func (s *artifactsSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ArtifactMatrix](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.ArtifactMatrix]{
@@ -112,16 +117,16 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		dagql.Func("__failedCheck", s.failedCheck),
 		dagql.Func("typeName", func(_ context.Context, a *core.Artifact, _ struct{}) (string, error) {
 			return a.TypeName, nil
-		}).View(AllVersion).Doc("The GraphQL type name of the artifact value."),
-		dagql.Func("loadError", s.loadError).Doc("A module load failure, or an empty string if discovery succeeded."),
+		}).View(AllVersion).Doc("The GraphQL type name of the artifact value.").DoNotCacheRead(readsArtifact),
+		dagql.Func("loadError", s.loadError).Doc("A module load failure, or an empty string if discovery succeeded.").DoNotCacheRead(readsArtifact),
 		dagql.Func("arguments", s.arguments).Doc("The arguments accepted by the artifact field."),
 		dagql.Func("description", s.description).Doc("The description of the field that supplies this artifact."),
-		dagql.Func("workspace", s.artifactWorkspace).Doc("The workspace this artifact was discovered in; its address is relative to it. Null for an artifact without a workspace, such as one of an LLM's bound tool objects (see LLM.artifacts)."),
+		dagql.Func("workspace", s.artifactWorkspace).Doc("The workspace this artifact was discovered in; its address is relative to it. Null for an artifact without a workspace, such as one of an LLM's bound tool objects (see LLM.artifacts).").DoNotCacheRead(readsArtifact),
 		dagql.Func("uri", s.artifactURI).View(AllVersion).
 			Doc("The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.").
 			Args(
 				dagql.Arg("absolute").Doc("Include the workspace Git address and commit."),
-			),
+			).DoNotCacheRead(readsArtifact),
 		dagql.Func("moduleName", func(_ context.Context, a *core.Artifact, _ struct{}) (string, error) {
 			return a.ModuleName, nil
 		}),
@@ -1205,6 +1210,8 @@ func (*artifactsSchema) asChecks(ctx context.Context, parent dagql.ObjectResult[
 	errs := make([]error, len(items))
 	var group errgroup.Group
 	group.SetLimit(checkValueConcurrency)
+	// Many checks run through the same collections: evaluate each of those once.
+	ctx = core.WithSharedArtifactCollections(ctx)
 	for i, item := range items {
 		group.Go(func() error {
 			errs[i] = srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: view})
