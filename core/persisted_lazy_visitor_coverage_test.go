@@ -102,6 +102,7 @@ var persistedLazyPayloadTypes = map[string]map[string]any{
 		"withFile":                          persistedContainerWithFileLazy{},
 		"withNewFile":                       persistedContainerWithFileLazy{},
 		"withMountedDirectory":              persistedContainerWithMountedDirectoryLazy{},
+		"withMountedObservedDirectory":      persistedContainerWithMountedDirectoryLazy{},
 		"withMountedFile":                   persistedContainerWithMountedFileLazy{},
 		"__withMountedPathDockerfileCompat": persistedContainerWithMountedPathDockerfileCompatLazy{},
 		"withMountedCache":                  persistedContainerWithMountedCacheLazy{},

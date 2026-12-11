@@ -29,7 +29,7 @@ func (ObservedSuite) TestOnlyAnExecReadsTheMount(ctx context.Context, t *testctx
 		WithNewFile("sub/file", "")
 	mounted := query.Container().From(alpineImage).
 		WithSymlink("/src/go.mod", "/link/go.mod").
-		WithMountedObservedDirectory("/src", src.Observed())
+		WithMountedObservedDirectory("/src/", src.Observed())
 	executed := mounted.WithExec([]string{"sh", "-c", "cat /src/go.mod; echo written > /src/new"})
 
 	out, err := executed.Stdout(ctx)
@@ -40,9 +40,14 @@ func (ObservedSuite) TestOnlyAnExecReadsTheMount(ctx context.Context, t *testctx
 	require.NoError(t, err)
 	require.Equal(t, "go.mod\nsub\n", out)
 
+	_, err = query.Container().From(alpineImage).WithMountedObservedDirectory("/", src.Observed()).Sync(ctx)
+	requireErrOut(t, err, "cannot mount an observed directory at the container's root")
+
 	const refused = "cannot retrieve path from an observed directory mount"
 	for _, ctr := range []*sdkcore.Container{mounted, executed} {
 		_, err := ctr.File("/src/go.mod").Contents(ctx)
+		requireErrOut(t, err, refused)
+		_, err = ctr.File("/etc/../src/go.mod").Contents(ctx)
 		requireErrOut(t, err, refused)
 		_, err = ctr.Directory("/src").Entries(ctx)
 		requireErrOut(t, err, refused)
