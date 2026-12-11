@@ -108,6 +108,10 @@ type FillStats struct {
 	// The time each stage took: the manifest's download, the directories and
 	// the files made empty, the packs, and what is done last.
 	ManifestTime, DirsTime, PacksTime, FinishTime time.Duration
+	// Merged counts the copies after the first that were merged into it, and
+	// Merge says what they added (FillMerged).
+	Merged int
+	Merge  MergeStats
 }
 
 // Filled is a fill's result.
@@ -115,6 +119,10 @@ type Filled struct {
 	// State is what a save of the filled volume builds on.
 	State *State
 	Stats FillStats
+	// Unmerged says why each copy after the first that was left out of the
+	// merge was, by its place in the copies given to FillMerged: its manifest
+	// could not be read.
+	Unmerged map[int]error
 }
 
 var errIdle = errors.New("fill of a volume stalled")
@@ -124,7 +132,17 @@ var errIdle = errors.New("fill of a volume stalled")
 // returns once every file is there, with its owner, mode, times and extended
 // attributes. It fails if no pack arrives for the pool's idle time.
 func (p *Pool) Fill(ctx context.Context, f Fetcher, objects []Object, root string) (*Filled, error) {
-	if len(objects) == 0 {
+	return p.FillMerged(ctx, f, [][]Object{objects}, root)
+}
+
+// FillMerged fills root from the first copy, as Fill does, with the files of
+// each of the other copies whose paths the volume lacks (Merge). The manifests
+// are merged first and the volume is filled once, so that the state the fill
+// returns, which the next save builds on, names the objects of all the copies.
+// A copy after the first whose manifest cannot be read is left out, and
+// reported in the result.
+func (p *Pool) FillMerged(ctx context.Context, f Fetcher, copies [][]Object, root string) (*Filled, error) {
+	if len(copies) == 0 || len(copies[0]) == 0 {
 		return nil, errors.New("fill a volume: the copy has no manifest")
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -133,7 +151,7 @@ func (p *Pool) Fill(ctx context.Context, f Fetcher, objects []Object, root strin
 	fl.touch()
 	stop := fl.watch(ctx)
 	defer stop()
-	res, err := fl.run(ctx, objects)
+	res, err := fl.run(ctx, copies)
 	if err != nil {
 		if cause := context.Cause(ctx); errors.Is(cause, errIdle) {
 			return nil, cause
@@ -221,47 +239,59 @@ func currentUmask() uint32 {
 	return 0o777
 }
 
-func (fl *fill) run(ctx context.Context, objects []Object) (*Filled, error) {
+func (fl *fill) run(ctx context.Context, copies [][]Object) (*Filled, error) {
 	var stats FillStats
 	t0 := time.Now()
 
-	// The manifest.
-	mo := objects[0]
-	if mo.Size <= 0 || mo.Size > maxManifest {
-		return nil, fmt.Errorf("fill a volume: its manifest has %d bytes", mo.Size)
+	// The manifests, at once. A copy after the first that fails to download
+	// or to parse is left out: it adds files, and a volume without them is as
+	// the first copy left it.
+	manifests := make([]*Manifest, len(copies))
+	failures := make([]error, len(copies))
+	// A manifest's fetch counts as work once it has its connection, as the
+	// fetch of a pack does, and not while it waits for one. The first copy's
+	// failure ends the fetches of the others.
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(max(2*fl.p.nworkers, 1))
+	for i := range copies {
+		eg.Go(func() error {
+			m, err := fl.manifest(egCtx, copies[i])
+			if err != nil && i > 0 && egCtx.Err() == nil {
+				failures[i] = err
+				return nil
+			}
+			manifests[i] = m
+			return err
+		})
 	}
-	body := make([]byte, mo.Size)
-	if err := fl.p.conns.Acquire(ctx, 1); err != nil {
-		return nil, context.Cause(ctx)
-	}
-	fl.begin()
-	err := fl.fetch(ctx, mo, 0, body, func(b []byte) error {
-		if got := digest.FromBytes(b); got != mo.Digest {
-			return fmt.Errorf("the manifest's digest is %s, and not %s", got, mo.Digest)
-		}
-		return nil
-	})
-	fl.end()
-	fl.p.conns.Release(1)
-	if err != nil {
+	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
-	m, err := ParseManifest(body)
-	if err != nil {
-		return nil, err
-	}
-	have := map[digest.Digest]Object{}
-	for _, o := range objects[1:] {
-		have[o.Digest] = o
-	}
-	for _, o := range m.Objects {
-		if h, ok := have[o.Digest]; !ok || h.Size != o.Size {
-			return nil, fmt.Errorf("fill a volume: its manifest names the object %s, which the copy does not have", o.Digest)
+	m, mo := manifests[0], copies[0][0]
+	stats.ManifestBytes = mo.Size
+	var unmerged map[int]error
+	var others []*Manifest
+	for i := 1; i < len(copies); i++ {
+		if failures[i] != nil {
+			if unmerged == nil {
+				unmerged = map[int]error{}
+			}
+			unmerged[i] = failures[i]
+			continue
 		}
+		others = append(others, manifests[i])
+		stats.ManifestBytes += copies[i][0].Size
+	}
+	manifestDigest := mo.Digest
+	if len(others) > 0 {
+		// No object holds the merged manifest.
+		m, stats.Merge = Merge(m, others...)
+		stats.Merged = len(others)
+		manifestDigest = ""
 	}
 	fl.m = m
 	fl.fstats = make([]FileStat, len(m.Entries))
-	stats.Entries, stats.ManifestBytes, stats.Packs = len(m.Entries), mo.Size, len(m.Packs)
+	stats.Entries, stats.Packs = len(m.Entries), len(m.Packs)
 	stats.ManifestTime = time.Since(t0)
 
 	rootfd, err := unix.Open(fl.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -311,8 +341,50 @@ func (fl *fill) run(ctx context.Context, objects []Object) (*Filled, error) {
 	for _, st := range fl.fstats {
 		latest = max(latest, st.Ctime)
 	}
-	st := &State{Manifest: m, ManifestDigest: mo.Digest, Stats: fl.fstats, Dev: uint64(rst.Dev), ScanStart: fileClockAfter(latest) + racyWindow}
-	return &Filled{State: st, Stats: stats}, nil
+	st := &State{Manifest: m, ManifestDigest: manifestDigest, Stats: fl.fstats, Dev: uint64(rst.Dev), ScanStart: fileClockAfter(latest) + racyWindow}
+	return &Filled{State: st, Stats: stats, Unmerged: unmerged}, nil
+}
+
+// manifest downloads and parses the manifest of a copy, and checks that the
+// copy has the objects it names.
+func (fl *fill) manifest(ctx context.Context, objects []Object) (*Manifest, error) {
+	if len(objects) == 0 {
+		return nil, errors.New("fill a volume: the copy has no manifest")
+	}
+	mo := objects[0]
+	if mo.Size <= 0 || mo.Size > maxManifest {
+		return nil, fmt.Errorf("fill a volume: its manifest has %d bytes", mo.Size)
+	}
+	body := make([]byte, mo.Size)
+	if err := fl.p.conns.Acquire(ctx, 1); err != nil {
+		return nil, context.Cause(ctx)
+	}
+	fl.begin()
+	err := fl.fetch(ctx, mo, 0, body, func(b []byte) error {
+		if got := digest.FromBytes(b); got != mo.Digest {
+			return fmt.Errorf("the manifest's digest is %s, and not %s", got, mo.Digest)
+		}
+		return nil
+	})
+	fl.end()
+	fl.p.conns.Release(1)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ParseManifest(body)
+	if err != nil {
+		return nil, err
+	}
+	have := map[digest.Digest]Object{}
+	for _, o := range objects[1:] {
+		have[o.Digest] = o
+	}
+	for _, o := range m.Objects {
+		if h, ok := have[o.Digest]; !ok || h.Size != o.Size {
+			return nil, fmt.Errorf("fill a volume: its manifest names the object %s, which the copy does not have", o.Digest)
+		}
+	}
+	return m, nil
 }
 
 // fetch reads a range of an object, and checks it with verify, trying again a
