@@ -759,6 +759,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 			Type:              NewResultCallType(astType),
 			Field:             sel.Field,
 			FollowsFromInputs: field.Spec.FollowsFromInputs,
+			Trivial:           field.Spec.Trivial,
 			View:              view,
 			Receiver:          receiverRef,
 			Module:            module,

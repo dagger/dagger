@@ -44,9 +44,12 @@ func ObservedRun(typeName, field string, notRun func(AnyResult) bool) {
 }
 
 // isObservedRun reports whether running call may read an observed directory it
-// takes.
+// takes. A call that names a part of a value, a field of an object or an item of
+// a list, runs nothing that reads: what made the value did, and its record says
+// what. Most parts are results no call of theirs ever made, so none has a record
+// of its own.
 func isObservedRun(call *ResultCall) bool {
-	if call == nil || call.Kind != ResultCallKindField {
+	if call == nil || call.Kind != ResultCallKindField || call.Trivial || call.Nth != 0 {
 		return false
 	}
 	if call.Module != nil {
