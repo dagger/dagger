@@ -250,9 +250,30 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		release = func(ctx context.Context) { netNS.Release(ctx) }
 	}
 
+	// Check every port before any listener opens, so that a conflict
+	// gives a clear error.
+	used := map[int]string{}
+	for _, ep := range svc.Endpoints {
+		if _, ok := placement.own[ep.Name]; ok {
+			continue
+		}
+		port := ep.Endpoint.EffectiveTCPPort()
+		if port == nil {
+			continue
+		}
+		if *port == 0 {
+			release(context.WithoutCancel(ctx))
+			return fmt.Errorf("endpoint %q: a random port works only with Host.tunnel", ep.Name)
+		}
+		if other, ok := used[*port]; ok {
+			release(context.WithoutCancel(ctx))
+			return fmt.Errorf("endpoints %q and %q use the same TCP port %d", other, ep.Name, *port)
+		}
+		used[*port] = ep.Name
+	}
+
 	svcCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx))
 	listeners := pool.New().WithContext(svcCtx)
-	used := map[int]string{}
 	var listening []net.Listener
 	closeAll := func() {
 		for _, l := range listening {
@@ -267,15 +288,6 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		if port == nil {
 			continue
 		}
-		if *port == 0 {
-			err = fmt.Errorf("endpoint %q: a random port works only with Host.tunnel", ep.Name)
-			break
-		}
-		if other, ok := used[*port]; ok {
-			err = fmt.Errorf("endpoints %q and %q use the same TCP port %d", other, ep.Name, *port)
-			break
-		}
-		used[*port] = ep.Name
 		if placement.native(ctx, ep.Endpoint) {
 			continue
 		}

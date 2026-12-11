@@ -76,10 +76,6 @@ type Service struct {
 	// keeps its backend.
 	Composite bool
 	Endpoints []NamedEndpoint
-
-	// TunnelEndpoints makes a tunnel forward the TCP endpoints of its
-	// upstream, at their TCP ports, in place of TunnelPorts.
-	TunnelEndpoints bool
 }
 
 func (*Service) Type() *ast.Type {
@@ -113,7 +109,6 @@ type persistedServicePayload struct {
 	HostSockets                   []persistedServiceHostSocket  `json:"hostSockets,omitempty"`
 	Composite                     bool                          `json:"composite,omitempty"`
 	Endpoints                     []persistedNamedEndpoint      `json:"endpoints,omitempty"`
-	TunnelEndpoints               bool                          `json:"tunnelEndpoints,omitempty"`
 }
 
 type persistedServiceHostSocket struct {
@@ -179,7 +174,6 @@ func (svc *Service) EncodePersistedObject(ctx context.Context, enc *dagql.Persis
 		})
 	}
 	payload.Composite = svc.Composite
-	payload.TunnelEndpoints = svc.TunnelEndpoints
 	for _, ep := range svc.Endpoints {
 		epPayload, err := encodeServiceEndpointPayload(enc, ep.Endpoint)
 		if err != nil {
@@ -232,7 +226,6 @@ func (*Service) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDec
 	return &Service{
 		Composite:                     persisted.Composite,
 		Endpoints:                     endpoints,
-		TunnelEndpoints:               persisted.TunnelEndpoints,
 		CustomHostname:                persisted.CustomHostname,
 		Container:                     container,
 		Args:                          slices.Clone(persisted.Args),

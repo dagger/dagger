@@ -314,7 +314,7 @@ func ServiceEndpoints(ctx context.Context, svc dagql.ObjectResult[*Service]) ([]
 		}
 		for name, sockPath := range ctr.ExposedUnixSockets() {
 			if seen[name] {
-				continue
+				return nil, fmt.Errorf("unix socket %s has the endpoint name %q, which a port also has", sockPath, name)
 			}
 			seen[name] = true
 			eps = append(eps, NamedEndpoint{Name: name, Endpoint: NewServiceEndpoint(&Socket{Kind: SocketKindServiceUnix, Service: svc, Path: sockPath})})

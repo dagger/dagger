@@ -44,7 +44,7 @@ var (
 
 	// ServiceEndpointsVersion is the first API version where Service.endpoint
 	// takes an endpoint name, and Host.tunnel returns a HostTunnel.
-	ServiceEndpointsVersion = "v1.0.0-beta.32"
+	ServiceEndpointsVersion = "v1.0.0-beta.33"
 
 	// CollectionItemChecksVersion is the first module version where collection
 	// checks no longer replace matching item checks during execution.

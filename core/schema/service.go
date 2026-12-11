@@ -622,7 +622,7 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		dagql.Selector{
 			Field: "tunnel",
 			// The form of Host.tunnel that returns a Service.
-			View: call.View("v1.0.0-beta.31"),
+			View: call.View("v1.0.0-beta.32"),
 			Args: []dagql.NamedInput{
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},

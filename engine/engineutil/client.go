@@ -358,6 +358,13 @@ func (c *Client) ListenHostToContainer(
 				continue
 			}
 
+			if res.GetCloseWrite() {
+				if cw, ok := conn.(interface{ CloseWrite() error }); found && ok {
+					_ = cw.CloseWrite()
+				}
+				continue
+			}
+
 			if !found {
 				// Only the initial, empty announcement opens a connection.
 				// Data can still arrive after its upstream has closed; it must

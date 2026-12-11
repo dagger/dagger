@@ -115,8 +115,18 @@ func (s TunnelListenerAttachable) serveListener(srv TunnelListener_ListenServer,
 					data := make([]byte, 1024)
 					n, err := conn.Read(data)
 					if err != nil {
-						if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-							// conn closed
+						if errors.Is(err, io.EOF) {
+							// The client closed its write direction. Tell
+							// the upstream, which can still answer.
+							sendL.Lock()
+							err = srv.Send(&ListenResponse{ConnId: connID, CloseWrite: true})
+							sendL.Unlock()
+							if err != nil {
+								slog.Warn("listener send close write error", "error", err)
+							}
+							return
+						}
+						if errors.Is(err, net.ErrClosed) {
 							return
 						}
 

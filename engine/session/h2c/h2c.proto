@@ -23,4 +23,7 @@ message ListenResponse {
 	string connId = 2;
 	bytes data = 3;
 	bool close = 4;
+	// closeWrite says that the client closed its write direction: the
+	// upstream reads EOF, and can still write.
+	bool closeWrite = 5;
 }
