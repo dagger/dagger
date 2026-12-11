@@ -54,6 +54,12 @@ Correct or remove those targets to resume generation.
 
 The Go, Python, TypeScript, Java, PHP, and Ruby SDKs generate clients in ordinary projects as well as in modules. The Dang SDK generates clients in Dang modules.
 
+A client gets the [schema overlay](../config-files/dagger-toml.mdx) of its target module only when `dagger.toml` declares the client by a local path: in the scope of the module that uses it, or, for a program, in the deepest scope that contains the program's working directory.
+
+Each argument that an overlay entry targets is optional in the generated client, a required argument included, and has no default there. The generated code holds no overlay value. When a call omits the argument, the engine passes the overlay's value, and a call that passes the argument keeps its own. A Go client sends no zero value, such as `0` or `""`, so the overlay replaces a zero value too.
+
+Since an entry for a required argument changes the function's signature, `dagger generate` rewrites the client when such an entry is added or removed. After the entry is added, the function takes the argument among its options, and a call that passes it as a required argument must move it there. After the entry is removed, the argument is required again.
+
 ## Standalone client libraries
 
 Each SDK also publishes a plain client library for the core API to its language's package registry. Use it when you don't need module-specific bindings, or in a language that has no generated clients yet.
