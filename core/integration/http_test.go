@@ -280,12 +280,9 @@ func (HTTPSuite) TestHTTPETag(ctx context.Context, t *testctx.T) {
 	devEngine := devEngineContainer(c, func(ctr *core.Container) *core.Container {
 		return ctr.WithServiceBinding(hostname, svc)
 	})
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	c1, err := dagger.Connect(
 		ctx,

@@ -126,10 +126,7 @@ func (PlatformSuite) TestFromSinglePlatformTagWithoutExplicitPlatform(ctx contex
 			}),
 		)
 
-		engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
-		require.NoError(t, err)
-
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 		require.NoError(t, err)
 
 		nestedClient, err := dagger.Connect(ctx,
@@ -142,7 +139,7 @@ func (PlatformSuite) TestFromSinglePlatformTagWithoutExplicitPlatform(ctx contex
 		cleanup := func() {
 			cleanupOnce.Do(func() {
 				nestedClient.Close()
-				_, _ = engineSvc.Stop(ctx)
+				_ = engineSvc.Stop(ctx)
 			})
 		}
 		t.Cleanup(cleanup)
@@ -212,10 +209,7 @@ func (PlatformSuite) TestFromMultiPlatformTagWithFreshPullEngines(ctx context.Co
 			}),
 		)
 
-		engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
-		require.NoError(t, err)
-
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 		require.NoError(t, err)
 
 		nestedClient, err := dagger.Connect(ctx,
@@ -228,7 +222,7 @@ func (PlatformSuite) TestFromMultiPlatformTagWithFreshPullEngines(ctx context.Co
 		cleanup := func() {
 			cleanupOnce.Do(func() {
 				nestedClient.Close()
-				_, _ = engineSvc.Stop(ctx)
+				_ = engineSvc.Stop(ctx)
 			})
 		}
 		t.Cleanup(cleanup)

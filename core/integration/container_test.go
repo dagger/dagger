@@ -4358,12 +4358,9 @@ func credentials(r *http.Request) (string, string, bool) {
 		}),
 	)
 
-	engineSvc, err := sdkcore.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, sdkcore.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, sdkcore.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	emptyDockerConfig := t.TempDir()
 	connectNested := func() *dagger.Client {

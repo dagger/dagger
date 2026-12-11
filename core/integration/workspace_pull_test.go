@@ -205,11 +205,9 @@ func (WorkspaceSuite) TestWorkspacePullIncrementalCheckout(ctx context.Context, 
 // prune of the engine-wide cache.
 func (WorkspaceSuite) TestWorkspacePullColdTrees(ctx context.Context, t *testctx.T) {
 	outer := connect(ctx, t)
-	engineSvc, err := core.NewQuery(outer).Host().Tunnel(devEngineContainerAsService(devEngineContainer(outer))).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(outer), devEngineContainerAsService(devEngineContainer(outer)), 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() { engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 	nested := engineconn.Config{RunnerHost: endpoint, LogOutput: testutil.ClientLogOutput(t)}
 
 	c, sink := connectWithTrace(ctx, t, nested)

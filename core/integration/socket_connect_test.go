@@ -22,7 +22,8 @@ func (ServiceSuite) TestSocketConnectServiceTCP(ctx context.Context, t *testctx.
 		WithExec([]string{"apk", "add", "--no-cache", "socat"}).
 		WithExposedPort(7000).
 		AsService(core.ContainerAsServiceOpts{Args: []string{"socat", "TCP-LISTEN:7000,fork,reuseaddr", "EXEC:cat"}}).
-		TCPSocket(7000)
+		Endpoint("tcp-7000").
+		Socket()
 
 	for range 2 {
 		conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
@@ -42,7 +43,7 @@ func (ServiceSuite) TestSocketConnectStdioServer(ctx context.Context, t *testctx
 	ctr := core.NewQuery(c).Container().From(alpineImage)
 
 	t.Run("stdin and stdout", func(ctx context.Context, t *testctx.T) {
-		sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"tr", "a-z", "A-Z"}})
+		sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"tr", "a-z", "A-Z"}}).Socket()
 		conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -55,7 +56,7 @@ func (ServiceSuite) TestSocketConnectStdioServer(ctx context.Context, t *testctx
 	})
 
 	t.Run("exit code aborts", func(ctx context.Context, t *testctx.T) {
-		sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"sh", "-c", "echo partial; exit 3"}})
+		sock := ctr.AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"sh", "-c", "echo partial; exit 3"}}).Socket()
 		conn, err := socket.Dial(ctx, sock, socket.WithClient(c))
 		require.NoError(t, err)
 		defer conn.Close()

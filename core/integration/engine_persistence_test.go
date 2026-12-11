@@ -84,15 +84,12 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		stateKey string,
 		clientOpts []dagger.ClientOpt,
 		opts ...func(*core.Container) *core.Container,
-	) (*core.Service, *core.Service, *dagger.Client) {
+	) (*core.Service, *core.HostTunnel, *dagger.Client) {
 		t.Helper()
 
 		engineCtr := devEngineContainerWithStateKey(client, stateKey, opts...)
 		upstreamSvc := devEngineContainerAsService(engineCtr)
-		engineSvc, err := core.NewQuery(client).Host().Tunnel(upstreamSvc).Start(ctx)
-		require.NoError(t, err)
-
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(client), upstreamSvc, 0, "tcp")
 		require.NoError(t, err)
 
 		connectOpts := []dagger.ClientOpt{
@@ -111,7 +108,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		t *testctx.T,
 		stateKey string,
 		opts ...func(*core.Container) *core.Container,
-	) (*core.Service, *core.Service, *dagger.Client) {
+	) (*core.Service, *core.HostTunnel, *dagger.Client) {
 		t.Helper()
 		return startEngineWithClientOpts(client, ctx, t, stateKey, nil, opts...)
 	}
@@ -120,7 +117,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		ctx context.Context,
 		t *testctx.T,
 		upstreamSvc *core.Service,
-		engineSvc *core.Service,
+		engineSvc *core.HostTunnel,
 		engineClient *dagger.Client,
 	) {
 		t.Helper()
@@ -132,7 +129,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 			require.NoError(t, err, "stop nested engine before restart")
 		}
 		if engineSvc != nil {
-			_, err := engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
+			err := engineSvc.Stop(ctx)
 			require.NoError(t, err, "stop nested engine tunnel")
 		}
 	}
@@ -1185,7 +1182,7 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /work/random.txt
 		_, err := upstreamSvcA.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		upstreamSvcA = nil
-		_, err = engineSvcA.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		err = engineSvcA.Stop(ctx)
 		require.NoError(t, err)
 		engineSvcA = nil
 		// The engine is gone, so this close cannot succeed. It still has to
@@ -1310,7 +1307,7 @@ head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /work/random.txt
 		_, err = upstreamSvcB.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		upstreamSvcB = nil
-		_, err = engineSvcB.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		err = engineSvcB.Stop(ctx)
 		require.NoError(t, err)
 		engineSvcB = nil
 		// The engine is gone, so this close can't succeed, but it stops the
@@ -2538,7 +2535,7 @@ git commit -am next
 			)
 			service := devEngineContainerAsService(engineCtr)
 
-			endpoint, err := service.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+			endpoint, err := serviceEndpointURL(ctx, service, 0, "tcp")
 			require.NoError(t, err)
 
 			return &startedDevEngine{

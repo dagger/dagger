@@ -34,12 +34,9 @@ func (LocalCacheSuite) TestLocalCacheGCDisabled(ctx context.Context, t *testctx.
 	engine := devEngineContainer(c, engineWithConfig(ctx, t, func(ctx context.Context, t *testctx.T, cfg config.Config) config.Config {
 		return config.Config{GC: config.GCConfig{Enabled: &f}}
 	}))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() { engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	c2, err := dagger.Connect(
 		ctx,
@@ -96,12 +93,9 @@ func (LocalCacheSuite) TestLocalCacheGCKeepBytesConfig(ctx context.Context, t *t
 		},
 	} {
 		f := func(ctx context.Context, t *testctx.T, engine *core.Container) {
-			engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+			engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 			require.NoError(t, err)
 			t.Cleanup(func() { engineSvc.Stop(ctx) })
-
-			endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-			require.NoError(t, err)
 
 			c2, err := dagger.Connect(
 				ctx,
@@ -210,12 +204,9 @@ func (LocalCacheSuite) TestLocalCacheGC(ctx context.Context, t *testctx.T) {
 		},
 	} {
 		f := func(ctx context.Context, t *testctx.T, engine *core.Container, automaticGCEnabled bool) {
-			engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+			engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 			require.NoError(t, err)
 			t.Cleanup(func() { engineSvc.Stop(ctx) })
-
-			endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-			require.NoError(t, err)
 
 			c2, err := dagger.Connect(
 				ctx,
@@ -408,12 +399,9 @@ func (LocalCacheSuite) TestLocalCacheGCRunsDuringDiskPressureWithActiveSession(c
 		Size: engineRootSizeBytes,
 	})
 
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	newNestedClient := func() *dagger.Client {
 		t.Helper()
@@ -788,12 +776,9 @@ func (LocalCacheSuite) TestLocalCachePruneSpaceOverrides(ctx context.Context, t 
 		t.Helper()
 
 		engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
-		engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 		require.NoError(t, err)
 		t.Cleanup(func() { engineSvc.Stop(ctx) })
-
-		endpoint, err = engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-		require.NoError(t, err)
 
 		c2, err = dagger.Connect(
 			ctx,
@@ -996,12 +981,9 @@ func (LocalCacheSuite) TestLocalCachePruneRemoteGitSnapshot(ctx context.Context,
 	c := connect(ctx, t)
 
 	engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() { engineSvc.Stop(ctx) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	newNestedClient := func() *dagger.Client {
 		t.Helper()
@@ -1073,12 +1055,9 @@ func (LocalCacheSuite) TestLocalCachePruneDoesNotDropZstdTarballLayerContent(ctx
 	c := connect(ctx, t)
 
 	engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	newNestedClient := func() *dagger.Client {
 		t.Helper()
@@ -1164,12 +1143,9 @@ func (LocalCacheSuite) TestLocalCachePruneDoesNotDropPreparedContainerImageMetad
 	c := connect(ctx, t)
 
 	engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	newNestedClient := func() *dagger.Client {
 		t.Helper()
@@ -1242,14 +1218,11 @@ func (LocalCacheSuite) TestLocalCachePruneDoesNotBreakRunningNestedEngineService
 		_, _ = upstreamSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
 	})
 
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(upstreamSvc).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upstreamSvc, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		_ = engineSvc.Stop(ctx)
 	})
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	runNestedTmpProbe := func(ctx context.Context, client *dagger.Client, worker, iter int) error {
 		_, err := core.NewQuery(client).
@@ -1353,12 +1326,9 @@ func (LocalCacheSuite) TestLocalCachePruneReclaimsStoppedServiceSnapshots(ctx co
 	c := connect(ctx, t)
 
 	engine := devEngineContainer(c, engineWithConfig(ctx, t, engineConfigWithEnabled(false)))
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(engine)).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(engine), 0, "tcp")
 	require.NoError(t, err)
-	t.Cleanup(func() { _, _ = engineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true}) })
-
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 
 	cacheClient, err := dagger.Connect(
 		ctx,

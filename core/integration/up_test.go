@@ -113,13 +113,27 @@ func (UpSuite) TestUpPortCollision(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	modGen = modGen.WithWorkdir("port-collision")
 
-	// Try to run all services — should fail with port collision error
+	// Both services want port 8080 on the host. One gets it, the other gets a
+	// random port.
 	out, err := modGen.
-		With(daggerExecFail("start")).
+		WithExec([]string{"sh", "-c", `
+dagger --progress=plain start > /tmp/start.log 2>&1 &
+PID=$!
+urls() { grep -o 'ready http://localhost:[0-9]*' /tmp/start.log | cut -d' ' -f2 | sort -u; }
+i=0
+while [ "$(urls | wc -l)" -lt 2 ] && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
+for u in $(urls); do echo "URL $u $(wget -qO- "$u")"; done
+kill $PID 2>/dev/null
+wait $PID 2>/dev/null
+[ "$(urls | wc -l)" -ge 2 ] || { echo "FAIL: not ready"; tail -50 /tmp/start.log; }
+`}).
 		CombinedOutput(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "port collision")
-	require.Contains(t, out, "8080")
+	require.NotContains(t, out, "FAIL", out)
+	require.Contains(t, out, "URL http://localhost:8080 ", out)
+	require.Contains(t, out, "first", out)
+	require.Contains(t, out, "second", out)
+	require.Equal(t, 2, strings.Count(out, "URL http://localhost:"), out)
 }
 
 func (UpSuite) TestUpValidationRejectsBadSignature(ctx context.Context, t *testctx.T) {

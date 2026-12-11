@@ -455,7 +455,7 @@ func (ClientSuite) TestCacheSpanCountsPerSessionInSharedTrace(ctx context.Contex
 		WithWorkdir("/src").
 		WithExec([]string{"go", "build", "-o", "/bin/telemetry-session", "./core/integration/testdata/telemetry-session/"}).
 		File("/bin/telemetry-session")
-	endpoint, err := engine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, engine, 1234, "tcp")
 	require.NoError(t, err)
 
 	sequentialTrace, overlappingTrace := randomHex(t, 16), randomHex(t, 16)
