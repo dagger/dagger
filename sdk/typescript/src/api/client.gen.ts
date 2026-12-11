@@ -1981,6 +1981,13 @@ export type DirectoryStatOpts = {
   doNotFollowSymlinks?: boolean
 }
 
+export type DirectorySyncOpts = {
+  /**
+   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.
+   */
+  keyByContent?: boolean
+}
+
 export type DirectoryTerminalOpts = {
   /**
    * If set, override the default container used for the terminal.
@@ -9591,9 +9598,10 @@ export class Directory extends BaseClient {
 
   /**
    * Force evaluation in the engine.
+   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.
    */
-  sync = async (): Promise<Directory> => {
-    const ctx = this._ctx.select("sync")
+  sync = async (opts?: DirectorySyncOpts): Promise<Directory> => {
+    const ctx = this._ctx.select("sync", { ...opts })
 
     const response: Awaited<ID> = await ctx.execute()
 

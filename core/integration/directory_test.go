@@ -39,6 +39,41 @@ func TestDirectory(t *testing.T) {
 // File.sync with keyByContent keys a file by its content whatever made it, so
 // what consumes it is cached across recipes that produce the same file. Without
 // the option, a file from an unevaluated directory keeps its recipe as its key.
+func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	// A filtered copy of a command's output. salt changes its recipe and
+	// nothing it holds.
+	dir := func(c *dagger.Client, salt string) *sdkcore.Directory {
+		return sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithEnvVariable("SALT", salt).
+			WithExec([]string{"sh", "-c", "mkdir /out && echo " + seed + " > /out/a && echo " + salt + " > /out/salt"}).
+			Directory("/out").
+			Filter(sdkcore.DirectoryFilterOpts{Include: []string{"a"}})
+	}
+	// Mounts the directory and runs a command, whose output is random, so an
+	// equal output is a cache hit.
+	consume := func(ctx context.Context, t *testctx.T, c *dagger.Client, dir *sdkcore.Directory) string {
+		out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithMountedDirectory("/mnt/dir", dir).
+			WithExec([]string{"sh", "-c", "cat /mnt/dir/a; head -c 16 /dev/urandom | od -An -tx1"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, seed)
+		return out
+	}
+
+	c := connect(ctx, t)
+	one, err := dir(c, "one").Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+	require.NoError(t, err)
+	two, err := dir(c, "two").Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+	require.NoError(t, err)
+	require.Equal(t, consume(ctx, t, c, one), consume(ctx, t, c, two))
+	// Without the key, the same files from another recipe miss.
+	three, err := dir(c, "three").Sync(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, consume(ctx, t, c, one), consume(ctx, t, c, three))
+}
+
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	seed := rand.Text()
 	// A command's output. salt changes its recipe and nothing it writes.

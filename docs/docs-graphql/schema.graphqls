@@ -3054,7 +3054,14 @@ type Directory implements Exportable & Node & Syncer {
   id: ID!
 
   """Force evaluation in the engine."""
-  sync: ID! @expectedType(name: "Directory")
+  sync(
+    """
+    Also key the directory by its content, so that what consumes it is cached
+    across any two recipes that produce the same directory. This hashes the
+    directory unless it already has a content key.
+    """
+    keyByContent: Boolean = false
+  ): ID! @expectedType(name: "Directory")
 
   """
   Returns this directory as one that can only be mounted

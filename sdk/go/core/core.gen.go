@@ -7527,9 +7527,21 @@ func (r *Directory) Stat(ctx context.Context, path string, opts ...DirectoryStat
 	}, nil
 }
 
+// DirectorySyncOpts contains options for Directory.Sync
+type DirectorySyncOpts struct {
+	// Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.
+	KeyByContent bool
+}
+
 // Force evaluation in the engine.
-func (r *Directory) Sync(ctx context.Context) (*Directory, error) {
+func (r *Directory) Sync(ctx context.Context, opts ...DirectorySyncOpts) (*Directory, error) {
 	q := r.query.Select("sync")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `keyByContent` optional argument
+		if !querybuilder.IsZeroValue(opts[i].KeyByContent) {
+			q = q.Arg("keyByContent", opts[i].KeyByContent)
+		}
+	}
 
 	var id ID
 	if err := q.Bind(&id).Execute(ctx); err != nil {
