@@ -375,6 +375,7 @@ func TestTransferredContainerPassesThroughWhatItsOperationCopies(t *testing.T) {
 		{"_builtinContainer", `{}`, map[dagql.PartKey]bool{ContainerPartFS: false, ContainerPartMount("/a"): false}},
 		{"withEnvVariable", `{}`, map[dagql.PartKey]bool{ContainerPartFS: true, ContainerPartMount("/a"): true, ContainerPartMount("/b"): true}},
 		{"withMountedDirectory", `{"target":"/b"}`, map[dagql.PartKey]bool{ContainerPartFS: true, ContainerPartMount("/a"): true, ContainerPartMount("/b"): false}},
+		{"withMountedObservedDirectory", `{"target":"/b"}`, map[dagql.PartKey]bool{ContainerPartFS: true, ContainerPartMount("/a"): true, ContainerPartMount("/b"): false}},
 	} {
 		v := view(tc.lazyJSON)
 		for part, want := range tc.passes {

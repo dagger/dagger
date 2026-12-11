@@ -5590,7 +5590,7 @@ func decodePersistedContainerRecipe(
 			Permissions: persisted.Permissions,
 			Owner:       persisted.Owner,
 		}, nil
-	case "withMountedDirectory":
+	case "withMountedDirectory", "withMountedObservedDirectory":
 		var persisted persistedContainerWithMountedDirectoryLazy
 		if err := json.Unmarshal(payload, &persisted); err != nil {
 			return nil, fmt.Errorf("decode persisted container withMountedDirectory lazy payload: %w", err)
@@ -7166,6 +7166,23 @@ func (mnt *ContainerMount) unchangedByExec() bool {
 	return mnt.Readonly || mnt.Observed
 }
 
+// inObservedMount reports whether containerPath is at or under an observed
+// mount, with no other mount between. The path counts as what it names, as
+// whatever reads it resolves it.
+func (container *Container) inObservedMount(containerPath string) bool {
+	if container.observedMount() == nil {
+		return false
+	}
+	containerPath = path.Clean(containerPath)
+	for i := len(container.Mounts) - 1; i >= 0; i-- {
+		mnt := &container.Mounts[i]
+		if rest, ok := strings.CutPrefix(containerPath, path.Clean(mnt.Target)); ok && (rest == "" || rest[0] == '/') {
+			return mnt.Observed
+		}
+	}
+	return false
+}
+
 // observedMount returns one of the container's observed mounts, if it has any.
 func (container *Container) observedMount() *ContainerMount {
 	for i := range container.Mounts {
@@ -7184,6 +7201,10 @@ func locatePath(
 ) (*ContainerMount, string, error) {
 	containerPath = absPath(container.Config.WorkingDir, containerPath)
 
+	if container.inObservedMount(containerPath) {
+		return nil, "", observedMountError(containerPath)
+	}
+
 	// NB(vito): iterate in reverse order so we'll find deeper mounts first
 	for i := len(container.Mounts) - 1; i >= 0; i-- {
 		// Look at each mount in place: only the match is copied, so a
@@ -7201,10 +7222,6 @@ func locatePath(
 
 			if mnt.FilesSource != nil {
 				return nil, "", fmt.Errorf("%s: cannot retrieve path from a files mount", containerPath)
-			}
-
-			if mnt.Observed {
-				return nil, "", observedMountError(containerPath)
 			}
 
 			relPath, err := filepath.Rel(mnt.Target, containerPath)

@@ -3822,9 +3822,9 @@ class Container(Type):
             Repair symlinks that directory selection would break. Resolve
             targets across the root filesystem and directory or file mounts.
             Preserve working relative links and links that already have no
-            target. Cache, volume, tmpfs, secret, socket, and observed
-            directory mounts cause an error if selection, a resolved link, or
-            mount target resolution needs their contents.
+            target. Cache, volume, tmpfs, secret, and socket mounts cause an
+            error if selection, a resolved link, or mount target resolution
+            needs their contents.
         """
         _args = [
             Arg("path", path),
