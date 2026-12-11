@@ -4,8 +4,10 @@ local root = std.extVar('PWD');
 local socket(name) = { address: 'unix:' + root + '/' + name };
 local listen(name) = [{ listenPaths: [root + '/' + name], authenticationPolicy: { allow: {} } }];
 local access = { getAuthorizer: { allow: {} }, putAuthorizer: { allow: {} } };
-local disk(name, size) = { 'local': {
-  keyLocationMap: { onBlockDevice: { file: { path: name + '.keys', sizeBytes: 1024 * 1024 } },
+// A source tree can publish tens of thousands of blobs in one action.
+// Keep their lookup keys resident until the engine has read the outputs.
+local disk(name, size, keyMiB = 1) = { 'local': {
+  keyLocationMap: { onBlockDevice: { file: { path: name + '.keys', sizeBytes: keyMiB * 1024 * 1024 } },
                     maximumGetAttempts: 16, maximumPutAttempts: 64 },
   oldBlocks: 4, currentBlocks: 8, newBlocks: 1,
   blocksOnBlockDevice: { source: { file: { path: name + '.blocks', sizeBytes: size } }, spareBlocks: 2 },
@@ -22,7 +24,7 @@ local platform = { properties: [{ name: 'dagger.mac.state', value: std.extVar('M
     schedulers: { '': { endpoint: socket('execute') } },
     executeAuthorizer: { allow: {} },
     contentAddressableStorageServer: access + {
-      contentAddressableStorage: cas(disk('cas', std.parseInt(std.extVar('DAGGER_MAC_CAS_MIB')) * 1024 * 1024) + { 'local'+: { chunkingParameters: { minChunkSizeBytes: 262144, horizonSizeBytes: 2097152 } } }, disk('mapping', 16 * 1024 * 1024)),
+      contentAddressableStorage: cas(disk('cas', std.parseInt(std.extVar('DAGGER_MAC_CAS_MIB')) * 1024 * 1024, 32) + { 'local'+: { chunkingParameters: { minChunkSizeBytes: 262144, horizonSizeBytes: 2097152 } } }, disk('mapping', 16 * 1024 * 1024)),
       maximumChunkCount: 100000, findMissingAuthorizer: { allow: {} },
     },
     actionCache: access + { backend: disk('actions', 16 * 1024 * 1024) },
