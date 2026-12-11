@@ -270,6 +270,67 @@ func (DirectorySuite) TestFilterKeyedByTheFilesItSelects(ctx context.Context, t 
 	})
 }
 
+// A filter keyed by the files it selects makes no copy of them until they are
+// read. The copy is a result of the engine's cache with a snapshot of its own,
+// which has no disk before it is made. An engine of the test's own shows only
+// its results.
+func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	engineSvc, endpoint, err := startTunnelURL(ctx, sdkcore.NewQuery(c), devEngineContainerAsService(devEngineContainer(c)), 0, "tcp")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
+	ec, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { ec.Close() })
+
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "a"), []byte(rand.Text()), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "b"), []byte(rand.Text()), 0o600))
+
+	// copies is how many copies of directories hold disk: the results of
+	// withDirectory that have a snapshot.
+	copies := func() int {
+		res, err := testutil.QueryWithClient[struct {
+			Engine struct {
+				LocalCache struct {
+					EntrySet struct {
+						Entries []struct {
+							Description    string
+							DiskSpaceBytes int
+						}
+					}
+				}
+			}
+		}](ec, t, `{ engine { localCache { entrySet { entries { description diskSpaceBytes } } } } }`, nil)
+		require.NoError(t, err)
+		n := 0
+		for _, entry := range res.Engine.LocalCache.EntrySet.Entries {
+			if entry.Description == "withDirectory" && entry.DiskSpaceBytes > 0 {
+				n++
+			}
+		}
+		return n
+	}
+	host := sdkcore.NewQuery(ec).Host().Directory(src)
+
+	// A filter that applies .gitignore rules reads files, so the filter makes
+	// its copy: the measure sees a copy that is made.
+	eager := host.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"a"}, Gitignore: true})
+	_, err = eager.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, copies(), "a filter with .gitignore rules did not make its copy")
+
+	lazy := host.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"b"}})
+	_, err = lazy.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, copies(), "the filter made its copy before its files were read")
+
+	entries, err := lazy.Entries(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, entries)
+	require.Equal(t, 2, copies(), "the copy was not made when its files were read")
+}
+
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	seed := rand.Text()
 	// A command's output. salt changes its recipe and nothing it writes.
