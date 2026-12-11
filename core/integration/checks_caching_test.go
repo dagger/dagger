@@ -415,6 +415,22 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
       withExec(["wget", "-qO-", "http://reading:8080/"]).
       stdout
   }
+
+  pub holding(src: ObservedDirectory!): Holding! { Holding(reading: Reading(src: src)) }
+
+  pub readings(src: ObservedDirectory!): [Reading!]! { [Reading(src: src)] }
+}
+
+type Holding {
+  pub reading: Reading!
+}
+
+type Reading {
+  let src: ObservedDirectory!
+
+  pub read: String! {
+    `+exec+`src).withExec(["cat", "/src/read"]).stdout
+  }
 }`).
 		WithNewFile("wrap/dagger-module.toml", toml("wrap")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
 		WithNewFile("wrap/main.dang", "# "+nonce+"\n"+`type Wrap {
@@ -500,6 +516,28 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
     null
   }
 
+  """Reads the data through a field of what another module returned."""
+  pub fielded: Void @check {
+    record("fielded")
+    reader.holding(data).reading.read
+    null
+  }
+
+  """Reads the data through each item of a list another module returned."""
+  pub listed: Void @check {
+    record("listed")
+    reader.readings(data).{{ read }}
+    null
+  }
+
+  """Loads an item of such a list by its ID, and reads the data through it."""
+  pub itemized: Void @check {
+    record("itemized")
+    let item = reader.readings(data).{{ id }}[0]!
+    node(id: item.id).{{ ... on ReaderReading! }}.read
+    null
+  }
+
   """Lists the checks that ran, one line each time."""
   pub runs(at: String!): String! {
     `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
@@ -513,7 +551,8 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
     `+runs+`.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo " + name + " >> /runs/log"]).sync
     null
   }
-}`).
+}
+`).
 		WithNewFile("serving/dagger-module.toml", toml("serving")).
 		WithNewFile("serving/main.dang", "# "+nonce+"\n"+`type Serving {
   let served: ObservedDirectory!
@@ -617,12 +656,12 @@ for module in observed serving asking; do dagger call $module runs --at=` + rand
 		return names
 	}
 
-	assert.Equal(t, []string{"byid", "cached", "compared", "inner", "nested", "rescued", "scalar", "served", "wrapped"}, ran("one", "one", "a", "one"))
+	assert.Equal(t, []string{"byid", "cached", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "served", "wrapped"}, ran("one", "one", "a", "one"))
 	// Only inner takes other. The function it calls takes the same data, so it
 	// doesn't run again, and inner keeps what it had read.
 	assert.Equal(t, []string{"inner"}, ran("one", "one", "b", "one"))
 	// A failed exec may have read anything, and so may a comparison.
 	assert.Equal(t, []string{"compared", "rescued"}, ran("one", "two", "b", "one"), "an unread file changed")
-	assert.Equal(t, []string{"byid", "compared", "inner", "nested", "rescued", "scalar", "wrapped"}, ran("two", "two", "b", "one"), "the file read changed")
+	assert.Equal(t, []string{"byid", "compared", "fielded", "inner", "itemized", "listed", "nested", "rescued", "scalar", "wrapped"}, ran("two", "two", "b", "one"), "the file read changed")
 	assert.Equal(t, []string{"cached", "served"}, ran("two", "two", "b", "two"), "the file a service read changed")
 }

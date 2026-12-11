@@ -441,6 +441,7 @@ func cloneResultCall(call *dagql.ResultCall) *dagql.ResultCall {
 		Nth:         call.Nth,
 		Receiver:    call.Receiver,
 		Module:      call.Module,
+		Trivial:     call.Trivial,
 	}
 	if call.EffectIDs != nil {
 		cp.EffectIDs = slices.Clone(call.EffectIDs)
