@@ -1954,7 +1954,11 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 					}
 					return returnType.ConvertFromSDKResult(ctx, nil)
 				}
-				result, err := authoredFunc(observed.collect(ctx), receiver, args, view)
+				runCtx, err := observed.collect(ctx)
+				if err != nil {
+					return nil, err
+				}
+				result, err := authoredFunc(runCtx, receiver, args, view)
 				if err != nil {
 					return nil, err
 				}

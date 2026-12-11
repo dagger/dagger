@@ -1518,6 +1518,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return fmt.Errorf("get current client metadata: %w", err)
 		}
+		// A service that reads for itself, and runs while the exec does, may
+		// tell it what no record of the exec holds.
+		services := dagCache.MarkServiceReaders(clientMetadata.SessionID)
 		// An exec of observed directories takes the result of an earlier run
 		// when what that run read holds in them.
 		observed, err := observeExec(ctx, dagCache, inputMounts)
@@ -2597,14 +2600,15 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			return applyErr
 		}
 		var handed []dagql.ObservedReads
+		var unknown bool
 		if nested != nil {
 			// Carrying on without this could pass a check over what it read.
-			handed, err = dagCache.HandedObservedReads(ctx, nested, nil)
+			handed, unknown, err = dagCache.HandedObservedReads(ctx, nested, nil)
 			if err != nil {
 				return fmt.Errorf("reads of the exec's nested clients: %w", err)
 			}
 		}
-		observed.record(ctx, container, handed)
+		observed.record(ctx, container, handed, unknown || services.Overlapped())
 		return nil
 	})
 }

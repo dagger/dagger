@@ -7,6 +7,7 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -16,6 +17,7 @@ type functionObservation struct {
 	cache     *dagql.Cache
 	collector *dagql.ObservedCollector
 	sources   []digest.Digest
+	services  dagql.ServiceReadersMark
 }
 
 // observeFunctionCall starts collecting what the work of fnCall is handed: in
@@ -32,29 +34,38 @@ func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *Fu
 	if err != nil {
 		return ctx, nil, fmt.Errorf("observed inputs: %w", err)
 	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return ctx, nil, err
+	}
 	collector := dagql.NewObservedCollector(ctx)
 	fnCall.observed = collector
 	return dagql.WithObservedCollector(ctx, collector), &functionObservation{
 		cache:     cache,
 		collector: collector,
 		sources:   sources,
+		services:  cache.MarkServiceReaders(metadata.SessionID),
 	}, nil
 }
 
 // record keeps with the call's result what its work read of its observed
 // inputs, which a caller of it reads too. If that can't be told, it says each
-// may have been read anywhere.
+// may have been read anywhere. If a service may have told the work what it read
+// itself, it says that reads are unknown.
 func (o *functionObservation) record(ctx context.Context) {
 	if o == nil {
 		return
 	}
-	reads, err := o.cache.HandedObservedReads(ctx, o.collector, o.sources)
+	reads, unknown, err := o.cache.HandedObservedReads(ctx, o.collector, o.sources)
 	if err != nil {
 		slog.WarnContext(ctx, "function's reads of its observed inputs are not known", "error", err)
-		reads = nil
+		reads, unknown = nil, true
 		for _, source := range o.sources {
 			reads = append(reads, dagql.ObservedReads{Source: source})
 		}
 	}
 	dagql.AddObservedReads(ctx, reads)
+	if unknown || o.services.Overlapped() {
+		dagql.MarkReadsUnknown(ctx)
+	}
 }
