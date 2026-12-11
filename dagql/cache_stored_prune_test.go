@@ -47,6 +47,18 @@ func storedPruneTestRoot(t *testing.T, ctx context.Context, cloud *Cache, field 
 	return reply.Imported()[0].ResultID
 }
 
+// The memory stage of a blob-backed cache counts a value as its stored record
+// and 3,072 bytes, whatever the weights of the engine's cache graph are. The
+// numbers are written out so that a refit of those weights cannot move the
+// threshold of the Cloud's pool without this test saying so.
+func TestStoredValueBytesIsItsRecordAndTheAllowance(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, int64(3072), (&sharedResult{}).storedValueBytes())
+	require.Equal(t, int64(1000+3072), (&sharedResult{storedRecordBytes: 1000}).storedValueBytes())
+	require.Equal(t, int64(1<<20+3072), (&sharedResult{storedRecordBytes: 1 << 20}).storedValueBytes())
+}
+
 // On a blob-backed cache, a prune that drops a stored root drops every value
 // that only holdings still keep: the root's record and stored parts, and its
 // dependency's, which only the root's value and the sender's holding kept.
@@ -237,7 +249,7 @@ func TestPoolEstimateCountsTheStoredRootsClosure(t *testing.T) {
 	var want int64
 	for _, size := range sizes {
 		require.Positive(t, size, "a merged record has its size")
-		want += size + cacheMetadataResultEstimatedBytes
+		want += size + storedValueAllowanceBytes
 	}
 	require.Equal(t, 2, estimate.ResultCount, "R and P; not the service, which only its sender's holding keeps")
 	require.Equal(t, want, estimate.EstimatedBytes)

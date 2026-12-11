@@ -867,7 +867,9 @@ func (r ObjectResult[T]) call(
 	}
 
 	res, err = cache.GetOrInitCall(ctx, clientMetadata.SessionID, s, req, func(ctx context.Context) (AnyResult, error) {
-		val, err := field.Func(ctx, r, inputArgs, view)
+		// Only a miss gets here, and the field's value keeps copies of the
+		// inputs' strings and never slices of the request's text.
+		val, err := field.Func(ctx, r, detachInputs(inputArgs), view)
 		if err != nil {
 			return nil, err
 		}

@@ -228,6 +228,7 @@ type Server struct {
 	dagqlCacheMaxEstimatedBytes    int64
 	dagqlCacheTargetEstimatedBytes int64
 	metadataPruneMonitorBlocked    atomic.Bool
+	memoryReturner                 memoryReturner
 
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelCauseFunc
@@ -335,7 +336,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	srv.shutdownCtx, srv.shutdownCancel = context.WithCancelCause(context.Background())
 
 	var err error
-	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig); err != nil {
+	if err := srv.configureLocalCacheGC(cfg.GC, ociCfg.GCConfig, configureEngineMemory()); err != nil {
 		return nil, err
 	}
 
@@ -682,8 +683,8 @@ func loadSecretSalt(rootDir string) ([]byte, error) {
 	return secretSalt, nil
 }
 
-func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig) error {
-	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig)
+func (srv *Server) configureLocalCacheGC(gcConfig config.GCConfig, workerGCConfig bkconfig.GCConfig, memory int64) error {
+	enabled, maximum, target, err := resolveDagqlCacheGCConfig(gcConfig, workerGCConfig, memory)
 	if err != nil {
 		return err
 	}
@@ -840,7 +841,11 @@ func (srv *Server) initLocalCacheStateOnce(ctx context.Context, cfg config.Confi
 
 	srv.snapshotGarbage = newSnapshotGarbage(srv.containerdMetaDB, srv.workerCache)
 	snapshotGC := srv.snapshotGarbage.Collect
-	cacheOpts := []dagql.CacheOption{dagql.WithEngineInstanceID(srv.engineInstanceID), dagql.WithPartPrefetchRoom(srv.partPrefetchRoom)}
+	cacheOpts := []dagql.CacheOption{
+		dagql.WithEngineInstanceID(srv.engineInstanceID),
+		dagql.WithPartPrefetchRoom(srv.partPrefetchRoom),
+		dagql.WithExternalBytes(snapshotMemoryBytes(srv.workerCache)),
+	}
 	if srv.engineEvents != nil {
 		cacheOpts = append(cacheOpts, dagql.WithOwedPartReport(srv.emitPartsEvent))
 		cacheOpts = append(cacheOpts, dagql.WithPartReadReport(srv.emitReadEvent))
@@ -1402,11 +1407,13 @@ func (srv *Server) DagqlCacheEntries() int {
 	return srv.engineCache.Size()
 }
 
-func (srv *Server) DagqlCacheMetadataEstimatedBytes() int64 {
+// DagqlCacheMetadataEstimate returns the engine cache's metadata estimate: the
+// counts it is built from, each byte term and the total, read together.
+func (srv *Server) DagqlCacheMetadataEstimate() dagql.CacheMetadataEstimate {
 	if srv.engineCache == nil {
-		return 0
+		return dagql.CacheMetadataEstimate{}
 	}
-	return srv.engineCache.MetadataEstimate().EstimatedBytes
+	return srv.engineCache.MetadataEstimate()
 }
 
 func (srv *Server) DagqlCacheEntryStats() dagql.CacheEntryStats {
@@ -1496,4 +1503,43 @@ func (srv *Server) activeClientIDs() map[string]bool {
 	}
 
 	return keep
+}
+
+// snapshotMemoryBytes returns the function that reports what the engine holds in
+// memory for its snapshots, which the dagql cache counts in its estimate: the
+// metadata databases of containerd, which are in memory (internal/fastbolt),
+// and the maps of the snapshot manager.
+func snapshotMemoryBytes(manager bkcache.SnapshotManager) func() int64 {
+	return func() int64 {
+		return bolt.TotalMemoryBytes() + manager.MemoryBytes()
+	}
+}
+
+// ExternalMemory is what the engine holds in memory for its snapshots, by
+// source: the maps of the snapshot manager, in the groups that add up to them,
+// and the metadata databases of containerd.
+type ExternalMemory struct {
+	SnapshotManagerParts []bkcache.MemoryPart
+	MetadataDB           int64
+}
+
+// SnapshotManager returns the sum of the parts of the snapshot manager's maps.
+func (m ExternalMemory) SnapshotManager() int64 {
+	var n int64
+	for _, part := range m.SnapshotManagerParts {
+		n += part.Bytes
+	}
+	return n
+}
+
+// ExternalMemory returns the two sources of what snapshotMemoryBytes reports,
+// the snapshot manager with its parts, and the metadata databases of containerd,
+// each read once.
+func (srv *Server) ExternalMemory() ExternalMemory {
+	var m ExternalMemory
+	if parter, ok := srv.workerCache.(interface{ MemoryParts() []bkcache.MemoryPart }); ok {
+		m.SnapshotManagerParts = parter.MemoryParts()
+	}
+	m.MetadataDB = bolt.TotalMemoryBytes()
+	return m
 }

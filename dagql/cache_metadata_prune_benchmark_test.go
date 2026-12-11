@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	digest "github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -26,6 +29,7 @@ const (
 	benchmarkMetadataGlob    benchmarkMetadataFixture = "glob-no-match"
 	benchmarkMetadataRich    benchmarkMetadataFixture = "rich-call"
 	benchmarkMetadataShared  benchmarkMetadataFixture = "shared-dependency"
+	benchmarkMetadataMixed   benchmarkMetadataFixture = "mixed-call"
 )
 
 var benchmarkMetadataEstimateSink CacheMetadataEstimate
@@ -114,6 +118,7 @@ func BenchmarkCacheMetadataFixtureCalibration(b *testing.B) {
 		benchmarkMetadataGlob,
 		benchmarkMetadataRich,
 		benchmarkMetadataShared,
+		benchmarkMetadataMixed,
 	} {
 		b.Run(string(fixture), func(b *testing.B) {
 			for _, resultCount := range []int{200_000, 1_000_000} {
@@ -167,6 +172,8 @@ func benchmarkCacheMetadataFixtureLifecycle(b *testing.B, resultCount int, fixtu
 		b.ReportMetric(float64(before.TermCount), "before-terms")
 		b.ReportMetric(float64(before.ClassSlotCount), "before-class-slots")
 		b.ReportMetric(float64(before.EstimatedBytes), "before-estimated-B")
+		b.ReportMetric(float64(before.FrameBytes), "before-frame-B")
+		b.ReportMetric(float64(before.PayloadBytes), "before-payload-B")
 		b.ReportMetric(float64(report.AfterPrune.ResultCount), "after-results")
 		b.ReportMetric(float64(report.AfterPrune.TermCount), "after-terms")
 		b.ReportMetric(float64(report.AfterPrune.ClassSlotCount), "after-class-slots")
@@ -354,7 +361,7 @@ func BenchmarkCacheMetadataCurrentSchemaImport(b *testing.B) {
 	}
 }
 
-func benchmarkMetadataPruneCache(b *testing.B, resultCount int, fixture benchmarkMetadataFixture, dbPath string, logWriter io.Writer) (*Cache, context.Context, int) {
+func benchmarkMetadataPruneCache(b testing.TB, resultCount int, fixture benchmarkMetadataFixture, dbPath string, logWriter io.Writer) (*Cache, context.Context, int) {
 	b.Helper()
 	ctx := benchmarkMetadataContext(b, logWriter)
 	c, err := NewCache(ctx, dbPath, nil, nil)
@@ -364,7 +371,7 @@ func benchmarkMetadataPruneCache(b *testing.B, resultCount int, fixture benchmar
 	const sessionID = "metadata-prune-benchmark"
 	persistedRootCount := resultCount
 	var sharedDependency AnyResult
-	if fixture == benchmarkMetadataGlob || fixture == benchmarkMetadataShared {
+	if fixture == benchmarkMetadataGlob || fixture == benchmarkMetadataShared || fixture == benchmarkMetadataMixed {
 		call := cacheTestIntCall(string(fixture) + "-receiver")
 		sharedDependency, err = c.GetOrInitCall(ctx, sessionID, noopTypeResolver{}, &CallRequest{
 			ResultCall: call,
@@ -449,6 +456,42 @@ func benchmarkMetadataFixtureCall(fixture benchmarkMetadataFixture, i int, share
 		}}
 		return call, cacheTestIntResult(call, i)
 
+	case benchmarkMetadataMixed:
+		// The cache-level shape of a typical engine call, richer than the
+		// integer scalars of the other fixtures: a field of a receiver result,
+		// arguments of five kinds, one of them another result, a path and some
+		// contents that are unique to the call, and, for half of the calls,
+		// an extra digest.
+		frame := &ResultCall{
+			Kind:     ResultCallKindField,
+			Type:     NewResultCallType(NewInt(0).Type()),
+			Field:    "withNewFile",
+			Receiver: benchmarkMetadataResultRef(sharedDependency),
+			Args: []*ResultCallArg{
+				{Name: "path", Value: &ResultCallLiteral{
+					Kind:        ResultCallLiteralKindString,
+					StringValue: fmt.Sprintf("/work/src/pkg-%d/file-%d.go", i%977, i),
+				}},
+				{Name: "contents", Value: &ResultCallLiteral{
+					Kind:        ResultCallLiteralKindString,
+					StringValue: fmt.Sprintf("package p%d\n%s", i, strings.Repeat("// line of source\n", i%12)),
+				}},
+				{Name: "permissions", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindInt, IntValue: 0o644}},
+				{Name: "expand", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindBool, BoolValue: i%2 == 0}},
+				{Name: "source", Value: &ResultCallLiteral{
+					Kind:      ResultCallLiteralKindResultRef,
+					ResultRef: benchmarkMetadataResultRef(sharedDependency),
+				}},
+			},
+		}
+		if i%2 == 0 {
+			frame.ExtraDigests = []call.ExtraDigest{{
+				Digest: digest.FromString("extra-" + strconv.Itoa(i)),
+				Label:  "content",
+			}}
+		}
+		return frame, cacheTestIntResult(frame, i)
+
 	default:
 		panic("unknown metadata benchmark fixture: " + string(fixture))
 	}
@@ -461,7 +504,7 @@ func benchmarkMetadataResultRef(result AnyResult) *ResultCallRef {
 	return &ResultCallRef{ResultID: uint64(result.cacheSharedResult().id)}
 }
 
-func benchmarkMetadataContext(b *testing.B, logWriter io.Writer) context.Context {
+func benchmarkMetadataContext(b testing.TB, logWriter io.Writer) context.Context {
 	b.Helper()
 	return cacheTestContext(slog.WithLogger(
 		b.Context(),

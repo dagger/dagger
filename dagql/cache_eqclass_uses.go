@@ -152,10 +152,10 @@ func (c *Cache) freeEndedEqClassesLocked() {
 // (allocEqClassLocked). Requires egraphMu for writing.
 func (c *Cache) freeEqClassLocked(id eqClassID) {
 	for dig := range c.eqClassToDigests[id].All() {
-		delete(c.egraphDigestToClass, dig)
+		deleteCounted(c.egraphDigestToClass, dig, &c.graphSlack.egraphDigestToClass)
 		c.forgetCallTermsLocked(dig)
 	}
-	delete(c.eqClassToDigests, id)
+	deleteCounted(c.eqClassToDigests, id, &c.graphSlack.eqClassToDigests)
 	delete(c.eqClassExtraDigests, id)
 	c.inputEqClassToTerms.Delete(id)
 	c.outputEqClassToTerms.Delete(id)

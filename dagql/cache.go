@@ -97,6 +97,9 @@ type CachePrunePolicy struct {
 type CachePruneReport struct {
 	Entries        []CacheUsageEntry
 	ReclaimedBytes int64
+	// GraphRebuild is what the run's rebuild of the graph's maps did, which
+	// follows a run that removed entries (rebuildGraphMaps).
+	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the run dropped, in order.
 	DroppedEdges []CacheRetentionDrop
 	// DroppedValues counts the values a blob-backed cache's run dropped:
@@ -116,10 +119,93 @@ type CacheRetentionDrop struct {
 	DroppedAt time.Time
 }
 
+// The weights of the cache graph's cardinalities in the estimate. Each is the
+// heap that a unit of the structure its term counts takes at rest, read from the
+// heap-reachability profiles of engines: the bytes under each structure of the
+// graph, over the count of the term it grows with, at the same moment
+// (internal-docs/cache_pruning.md, "Weights And Counted Memory Against The
+// Heap"). A result's is its entry, its links to its terms and its place in the
+// cache's other indexes. A term's is the symbolic operation, with the indexes of
+// its inputs, its output class and the provenance of its inputs. A class slot's
+// is a slot of the union-find of equivalent digests. A digest's is its entries in
+// the digest-to-class index and in the digest postings. A dependency edge's is
+// the number in its parent's list of dependencies and the one in its
+// dependency's list of parents, with the lists' spare room.
+//
+// Some of a structure's entries grow with something the term does not count. A
+// second result under a digest adds to the digest's posting list while the count
+// of digests stays, and a second term for a result adds to its associations, so
+// a digest's weight is an average over the postings that digests had in the
+// profiles, and a result's over their associations.
+//
+// The weights stand for these structures only. The call frames, the values and
+// the memory outside the cache are counted by what they hold, so no weight covers
+// them. The state of a result's lazy evaluation, part gates and snapshot links is
+// not a weight's either, nor are the engine's schema definitions: the report of
+// the estimate against the heap lists each of them as its own line. A
+// heap-reachability profile of an engine that served the second workload found 25.7 MiB of
+// syntax-tree definitions (ast.FieldDefinition, ast.Definition and
+// ast.ArgumentDefinition) held by caches of the server's own, whatever the
+// results hold: the description cache of the modules' schema (core.schemaASTs,
+// at most 128 module sets, so its size depends on the workload) and the core
+// schema's. A prune of results does not free those bytes. The profile prints one
+// path per object, so it does not show whether a result refers to them too (a
+// cached LLM's tools keep an *ast.Schema, for one), and the 9 MiB more that
+// allocation stacks put under schema building at that probe has no verified owner.
+//
+// The weights of the term, the class slot and the digest are fitted over two
+// profiles of an engine that rebuilds the maps of its graph after a prune
+// (rebuildGraphMaps): one of an engine that served cli/cli, after a prune that
+// removed 24,032 persisted roots (88,386 results), and one of an engine that served
+// the second workload and ran no prune (95,994 results). Each term's error is taken
+// against its profile's own memory. A unit took, in the two profiles, 506 and 415
+// bytes for a term, 28 and 20 for a class slot and 232 and 235 for a digest, and the
+// weights lie between. The second workload has more terms, so it weighs more in the
+// fit, and a term's weight (428) is nearer its bytes there than in cli/cli (506).
+// Over the terms, class slots and digests, the weights count cli/cli at 0.91 of what
+// its profile holds under their fields and the second workload at 1.02; the weights
+// before this fit counted them at 1.29 and 1.44.
+//
+// The bytes of a term in the two workloads stay apart, 506 being 22% more than 415,
+// and the layout of the maps does not explain it. The model gives each of the term
+// maps 256 tables in both workloads (cli/cli's profile shows 256 in each; the second
+// workload's does not separate them), and charging each map by heapmodel.MapLayout
+// at its length leaves 274 and 231 bytes for a term, 19% more. The sets of the
+// class-keyed indexes may: cli/cli has more keys with several members for each term
+// (inputEqClassToTerms holds 12,296 such keys for 128,252 terms, 9.6%, where the
+// second workload holds 7,803 for 175,019, 4.5%), and each takes a set. The bytes of
+// the sets were not measured.
+//
+// The maps that hold the graph hold more bytes than the model gives for their
+// length. A map keeps its tables when entries leave it, and one near the capacity
+// of its tables can grow them when its entries are replaced at a steady length.
+// The cli/cli profile holds 4.7 MiB of that slack in the maps it separates, after
+// the rebuild, and the second workload's 17.8 MiB, which no prune rebuilt (640,964
+// results left its maps as its sessions ended). The weights are fitted to bytes
+// that include it (docs, "Weights And Counted Memory Against The Heap", the map
+// slack).
+//
+// The weights of a result and an edge are not refitted, because the cli/cli profile
+// does not give their bytes: goref's typed scan of resultsByID stopped in it, and
+// 220 MiB of what the results hold sit under its $sub_objects$. A result's bytes
+// are 965 in the second workload's profile; the 958 is the fit over three earlier
+// profiles of cli/cli, which read 904 to 1,056, and a later one read 959. An edge's
+// are the deps and depParents of the results: deps holds 5.51 MiB for 954,337 edges
+// in the cli/cli profile, where one uint64 for each edge needs 7.28 MiB. An edge
+// took 27.8 bytes in the second workload's profile and 19.8 in a profile of cli/cli
+// before the rebuild, which the rebuild does not change for these slices, and the
+// fit over the two is 21.5, so 21 stays. A result's weight also stands for the
+// retention record of each result that has one (persistedEdgesByResult), which is
+// not an edge of the dependency graph, and a term's for the results of each term.
+// Three structures of the entry are in no weight: its part gates, its release
+// functions and the sub-objects of the entry itself (docs, "Weights And Counted
+// Memory Against The Heap").
 const (
-	cacheMetadataResultEstimatedBytes    int64 = 3072
-	cacheMetadataTermEstimatedBytes      int64 = 512
-	cacheMetadataClassSlotEstimatedBytes int64 = 768
+	cacheMetadataResultEstimatedBytes    int64 = 958
+	cacheMetadataTermEstimatedBytes      int64 = 428
+	cacheMetadataClassSlotEstimatedBytes int64 = 21
+	cacheMetadataDigestEstimatedBytes    int64 = 235
+	cacheMetadataEdgeEstimatedBytes      int64 = 21
 )
 
 // CacheMetadataEstimate is a coarse estimate of memory retained by the DAGQL
@@ -127,12 +213,59 @@ const (
 // term, and allocated eq-class cardinalities, plus the large byte payloads
 // whose lengths values report through CachePayloadSizer.
 type CacheMetadataEstimate struct {
-	ResultCount     int
-	TermCount       int
-	ClassSlotCount  int
+	ResultCount    int
+	TermCount      int
+	ClassSlotCount int
+	// DigestCount is the number of digests in the cache's digest index
+	// (egraphDigestToClass), which a result with more digests has more of.
+	DigestCount int
+	// EdgeCount is the number of dependency edges between the cache's results:
+	// each is a number in the parent's list of dependencies and one in the
+	// dependency's list of parents (sharedResult.deps and depParents), which
+	// a result of an engine that runs many calls has dozens of.
+	EdgeCount       int
 	OfferOwnerCount int
 	OfferOwnerBytes int64
 	PayloadBytes    int64
+	// FrameBytes is what the results' call frames hold, each counted once
+	// (result_call_bytes.go).
+	FrameBytes int64
+	// ExternalBytes is what the engine holds in memory for the snapshots the
+	// results own, which the engine reports (WithExternalBytes). A prune's
+	// simulation shares it among the results that own snapshots.
+	ExternalBytes int64
+	// StateBytes is what the results' snapshot, lazy evaluation and
+	// complete-part state is charged: the weight of each structure a result
+	// has, and of each optional part of one that it holds
+	// (cache_state_charge.go). It is the total of the charges recorded now, and
+	// reading it makes no pass over the results: a result is charged for a
+	// structure it makes after it joins when the next metadata prune snapshot or
+	// usage publication reaches it, so StateBytes can be short of what the
+	// results hold, by at most the weights of all the structures and optional
+	// parts of all the results less StateBytes. StateByStructure is StateBytes by
+	// structure as the last pass that visited every result and completed found
+	// them, and StateRefreshedUnixNano when that pass completed (0 before the
+	// first). StateBytes less the sum of StateByStructure is what the results
+	// that joined or left, and the passes that stopped, changed since.
+	StateBytes             int64
+	StateByStructure       [StateStructureCount]int64
+	StateRefreshedUnixNano int64
+	// UsageBytes is what the results' usage maps are charged (usageMapsBytes):
+	// the sizes and record types that the usage measurement published for the
+	// identities each result owns. A result that owns none has no map. It is
+	// exact at every moment, because the maps change only together with it.
+	UsageBytes int64
+	// UsageChainBytes is what the memo of snapshot chains that usage passes carry
+	// from one to the next takes (snapshotChainBytes). It is counted as it stands
+	// and not credited to any result: removing results does not free it.
+	UsageChainBytes int64
+	// GraphMapEntries and GraphMapRemoved are, for each map of the graph that a
+	// prune may rebuild (GraphMapName), its length and the keys deleted from it
+	// since it was made (mapSlack). The estimate does not charge them: a profile
+	// of the engine's heap is read against them, since the tables a map holds
+	// depend on how many entries it has held, which these two bound.
+	GraphMapEntries [GraphMapCount]int64
+	GraphMapRemoved [GraphMapCount]int64
 	EstimatedBytes  int64
 }
 
@@ -146,21 +279,88 @@ type CachePayloadSizer interface {
 }
 
 func cachePayloadBytes(val Typed) int64 {
+	n, _ := sizedCachePayloadBytes(val)
+	return n
+}
+
+// sizedCachePayloadBytes is cachePayloadBytes, and whether val reports a size
+// at all: a value that doesn't leaves whatever size its row had.
+func sizedCachePayloadBytes(val Typed) (int64, bool) {
 	if val == nil {
-		return 0
+		return 0, false
 	}
 	if nullable, ok := val.(Derefable); ok {
 		inner, valid := nullable.Deref()
 		if !valid {
-			return 0
+			return 0, false
 		}
 		val = inner
 	}
 	sizer, ok := UnwrapAs[CachePayloadSizer](val)
 	if !ok {
-		return 0
+		return 0, false
 	}
-	return max(sizer.CachePayloadBytes(), 0)
+	return max(sizer.CachePayloadBytes(), 0), true
+}
+
+// remeasurePayloadAfterLazy measures a result's value again once a group of its
+// lazy evaluation has completed: evaluation fills in what the recipe left out,
+// so the size taken at publication is a lower bound. It keeps the size the row
+// has when the value reports none, and when the row's payload changed after the
+// size was read, since that change measured it too. Callers hold no cache locks:
+// sizing may take the value's own lock.
+func (c *Cache) remeasurePayloadAfterLazy(shared *sharedResult, lz *resultLazy) {
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	// One remeasure of a result at a time. Two groups of a value update it in
+	// place, so a revision doesn't tell their sizes apart: the group that
+	// takes its size later publishes it later, and its size is the newer.
+	lz.sizeMu.Lock()
+	defer lz.sizeMu.Unlock()
+	shared.payloadMu.RLock()
+	self, revision := shared.self, shared.payloadRevision
+	shared.payloadMu.RUnlock()
+	n, sized := sizedCachePayloadBytes(self)
+	if !sized {
+		return
+	}
+	read := c.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	shared.payloadMu.RLock()
+	current := shared.payloadRevision == revision
+	shared.payloadMu.RUnlock()
+	if current {
+		c.setResultPayloadBytesLocked(shared, n)
+	}
+}
+
+// remeasurePayloadAfterPublication measures a result's value again once its
+// dependencies are attached and its lazy evaluation is registered: the hooks that
+// attach dependencies and the binding of the part host allocate what the value did
+// not hold when its size was first taken. Like remeasurePayloadAfterLazy it keeps
+// the size the row has when the value reports none, and when the row's payload
+// changed after the size was read. Callers hold no cache locks: sizing may take
+// the value's own lock.
+func (c *Cache) remeasurePayloadAfterPublication(shared *sharedResult) {
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	shared.payloadMu.RLock()
+	self, revision := shared.self, shared.payloadRevision
+	shared.payloadMu.RUnlock()
+	n, sized := sizedCachePayloadBytes(self)
+	if !sized {
+		return
+	}
+	read := c.readGraphAs(workUpkeep)
+	defer read.Unlock()
+	shared.payloadMu.RLock()
+	current := shared.payloadRevision == revision
+	shared.payloadMu.RUnlock()
+	if current {
+		c.setResultPayloadBytesLocked(shared, n)
+	}
 }
 
 // CacheMetadataPruneReport summarizes an automatic structural pruning pass.
@@ -179,6 +379,12 @@ type CacheMetadataPruneReport struct {
 	SimulatedStructuralBytes      int64
 	RemovedPersistedRootCount     int
 	CandidatesExhausted           bool
+	// RemovableBytes is what removing every candidate would free, set by a
+	// prune that counts only what it can remove (WithRemovableOnly).
+	RemovableBytes int64
+	// GraphRebuild is what the pass's rebuild of the graph's maps did, which
+	// follows a pass that removed roots (rebuildGraphMaps).
+	GraphRebuild GraphMapRebuild
 	// DroppedEdges are the retention edges the pass dropped, in order.
 	DroppedEdges []CacheRetentionDrop
 	// DroppedValues counts the values a blob-backed cache's pass dropped:
@@ -560,6 +766,7 @@ func NewCache(
 	for _, opt := range opts {
 		opt(c)
 	}
+	c.countsFrames = !c.blobBacked
 
 	if dbPath == "" {
 		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
@@ -711,6 +918,14 @@ func (c *Cache) countBootRestored() {
 
 // CacheOption configures a Cache at construction.
 type CacheOption func(*Cache)
+
+// WithExternalBytes sets the function that reports what the engine holds in
+// memory for the snapshots the cache's results own, which the estimate counts
+// (CacheMetadataEstimate.ExternalBytes). It must be cheap, and must not take
+// the cache's locks: the cache calls it before it locks.
+func WithExternalBytes(bytes func() int64) CacheOption {
+	return func(c *Cache) { c.externalBytes = bytes }
+}
 
 // WithEngineInstanceID names the engine instance that owns the cache. The
 // debug snapshot reports it as engine_instance.
@@ -2138,7 +2353,7 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 		c.unlockGraphAs(step)
 		return time.Time{}, false, 0, nil
 	}
-	delete(c.persistedEdgesByResult, resultID)
+	deleteCounted(c.persistedEdgesByResult, resultID, &c.graphSlack.persistedEdgesByResult)
 	c.noteSavedEntryLocked(resultID)
 	droppedAt = time.Now()
 	res = c.resultsByID[resultID]
@@ -2284,6 +2499,7 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 			onReleases = append(onReleases, res.onRelease)
 		}
 		res.deps = nil
+		c.dependencyEdges -= int64(len(res.depParents))
 		res.depParents = nil
 
 		for _, depID := range depIDs {
@@ -2394,7 +2610,7 @@ func (c *Cache) resultSnapshotLeaseCleanup(res *sharedResult) OnReleaseFunc {
 		}
 		res.payloadMu.RLock()
 		if s := res.snapshots.Load(); s != nil {
-			for key := range s.leaseCleanupRoles {
+			for _, key := range s.leaseCleanupRoles {
 				seen[key] = struct{}{}
 			}
 		}
@@ -2960,6 +3176,14 @@ type Cache struct {
 	// take it with wcprof.ReadLock and WriteLock, so a profile shows the time
 	// they wait for it (egraphLockIdent).
 	egraphMu wcprof.RWMutex
+	// graphSlack counts the keys deleted from the graph's plain maps since each
+	// was made (cache_graph_rebuild.go), and testGraphMapRebuilt, in tests, runs
+	// after a rebuild's hold of egraphMu for one map ends. Guarded by egraphMu.
+	graphSlack          graphMapSlack
+	testGraphMapRebuilt func(name string)
+	// graphMapsList is graphMaps, made once (graphMapList).
+	graphMapsOnce sync.Once
+	graphMapsList []graphMap
 
 	// engineInstanceID names the engine instance that owns the cache, for the
 	// debug snapshot. bootRestoredResults counts the entries the boot restore
@@ -3161,6 +3385,48 @@ type Cache struct {
 	// change under egraphMu held for reading (setResultPayloadBytesLocked):
 	// registration changes only under egraphMu held for writing.
 	resultPayloadBytes atomic.Int64
+	// resultFrameBytes is the bytes of the frames that a result of resultsByID
+	// holds, each once however many hold it (ResultCall.holders): it changes
+	// by a frame's bytes when the frame gets its first holder and when it
+	// loses its last. A cache that doesn't count frames (countsFrames) keeps it
+	// at 0.
+	resultFrameBytes atomic.Int64
+	// chargeMu guards every change to an entry's charge (sharedResult.charged),
+	// to the total of the charges and to what the last full pass found (state):
+	// the join, replacement and removal of an entry, a reset, the charging of an
+	// entry and a reading. It is a leaf: taken after egraphMu, held for reading
+	// or writing, and nothing else is taken under it.
+	chargeMu sync.Mutex
+	state    stateLedger
+	// chargeSnapMu lets one metadata prune snapshot at a time charge the entries
+	// it visits. Such a snapshot holds egraphMu for reading, so two can overlap,
+	// and each reads what the other has charged. It is taken before egraphMu.
+	// A pass that holds egraphMu for writing needs no other lock to charge.
+	chargeSnapMu sync.Mutex
+	// snapshotChargeStep, when set, runs in a metadata prune's snapshot after it
+	// charges an entry, with the entry and how many it has charged, and may
+	// return an error that ends the snapshot. Tests set it to stop or hold a
+	// snapshot where they want.
+	snapshotChargeStep func(res *sharedResult, visited int) error
+	// pruneBeforeSnapshot, when set, runs in a metadata prune between its first
+	// reading of the estimate and its snapshot, where the graph lock is
+	// released. Tests set it to change the cache there.
+	pruneBeforeSnapshot func()
+	// dependencyEdges is the number of dependency edges of the results of
+	// resultsByID, as the lists of parents of the results hold them
+	// (depParents): it changes where a result's edge to a dependency is made
+	// (rememberDependencyEdgeLocked) and forgotten (forgetDependencyEdgeLocked),
+	// and when a result leaves the cache with parents still listed. It changes
+	// under egraphMu held for writing.
+	dependencyEdges int64
+	// externalBytes reports the memory the engine holds for the snapshots the
+	// results own (WithExternalBytes), or is nil.
+	externalBytes func() int64
+	// countsFrames is whether the cache counts its results' frames in its
+	// estimate: an engine's does. A blob-backed cache measures its pool
+	// instead, and the private cache a merge prepares in holds frames it
+	// shares with the cache the merge lands them in.
+	countsFrames bool
 
 	// map of eq class -> all terms that have it as an input, needed during repair to
 	// figure out all the terms that need repair after eq class union
@@ -3266,6 +3532,11 @@ type Cache struct {
 	// resolved into the next one; see snapshotChains.
 	usageSnapshotChainsMu sync.Mutex
 	usageSnapshotChains   snapshotChainMemo
+	// usageChainBytes is what the memo above takes (snapshotChainBytes), as of the
+	// last pass that kept one. The estimate counts it as it stands: removing
+	// results does not free it, and the next usage pass keeps only the chains it
+	// visits.
+	usageChainBytes atomic.Int64
 
 	// Test hooks are nil in production. Tests use them to pause inside or
 	// between lifecycle critical sections without timing-based coordination.
@@ -3637,6 +3908,14 @@ type sharedResult struct {
 	// has room (TestAnEntryFitsGosSizeClassOf576Bytes); an atomic.Bool is four
 	// bytes and doesn't fit. See registeredFrameReplacements.
 	registered bool
+	// charged is what the entry was last charged for in the estimate's state
+	// term (stateCode): which of its snapshot, lazy and complete-part structures
+	// it had, and which of their optional parts. It sits in the byte that the small fields leave of the entry's
+	// last word, which a size class of 576 bytes has no other room for
+	// (TestAnEntryFitsGosSizeClassOf576Bytes). Guarded by Cache.chargeMu, which is
+	// taken with egraphMu held for reading or writing, and changes only with the
+	// ledger's total.
+	charged stateCode
 
 	onRelease OnReleaseFunc
 	// deps tracks exact materialized child-result dependencies used for
@@ -3702,8 +3981,12 @@ type sharedResult struct {
 	unavailableParts map[string]struct{}
 
 	// Prune-accounting metadata. Sizes are unknown until explicitly measured.
-	createdAtUnixNano        int64
-	lastUsedAtUnixNano       int64
+	createdAtUnixNano  int64
+	lastUsedAtUnixNano int64
+	// cacheUsageSizeByIdentity and cacheUsageRecordTypeByID are nil for an entry
+	// that owns no identity. Once registered they change only through
+	// setUsageMapsLocked, under egraphMu held for writing, which keeps the
+	// cache's charge for them (Cache.state.usage) exact.
 	cacheUsageSizeByIdentity map[string]int64
 	cacheUsageRecordTypeByID map[string]string
 	// description and recordType name the entry for prune accounting and
@@ -3763,9 +4046,13 @@ type resultSnapshots struct {
 	// derives links from the same object encode pass that produced the payload.
 	// They are not child-result deps. ownerLinks, linkIntent and
 	// leaseCleanupRoles are guarded by the entry's payloadMu.
-	ownerLinks        []PersistedSnapshotRefLink
-	linkIntent        *snapshotLinkIntent
-	leaseCleanupRoles map[snapshotOwnerKey]struct{}
+	ownerLinks []PersistedSnapshotRefLink
+	linkIntent *snapshotLinkIntent
+	// leaseCleanupRoles are the roles of the leases the entry may have, in the
+	// order they were added: a container adds one for its metadata, one for its root
+	// and one for each mount whose snapshot it does not borrow, and nothing else
+	// bounds them. Adding a role compares it with each one held.
+	leaseCleanupRoles []snapshotOwnerKey
 }
 
 // snapshotState returns res's snapshot state, making it if res has none.
@@ -3780,10 +4067,9 @@ func (res *sharedResult) snapshotState() *resultSnapshots {
 // addLeaseCleanupRoleLocked records that a lease of role key may need
 // removing when the entry leaves. Requires the entry's payloadMu.
 func (s *resultSnapshots) addLeaseCleanupRoleLocked(key snapshotOwnerKey) {
-	if s.leaseCleanupRoles == nil {
-		s.leaseCleanupRoles = map[snapshotOwnerKey]struct{}{}
+	if !slices.Contains(s.leaseCleanupRoles, key) {
+		s.leaseCleanupRoles = append(s.leaseCleanupRoles, key)
 	}
-	s.leaseCleanupRoles[key] = struct{}{}
 }
 
 // snapshotLinksLocked returns res's owner links and its link intent, or
@@ -3805,6 +4091,10 @@ func (res *sharedResult) snapshotLinksLocked() ([]PersistedSnapshotRefLink, *sna
 type resultLazy struct {
 	generation uint64 // mu; zero is never issued
 
+	// sizeMu orders the remeasures of the entry's value after its groups
+	// complete (remeasurePayloadAfterLazy).
+	sizeMu sync.Mutex
+
 	// mu guards whole, partGroups, and evalComplete.
 	mu sync.Mutex
 	// partGroups holds the named evaluation groups of a parts value
@@ -3820,6 +4110,12 @@ type resultLazy struct {
 	// deferred anywhere on this result is settled. It is the fast path;
 	// correctness derives from the group state.
 	evalComplete bool
+	// groupsMade is whether partGroups is made. It is set where the map is made
+	// and cleared where it is dropped, under mu, and read without it by the
+	// charge of the entry's state (stateCode), which must not wait for mu: see
+	// there. It sits in the bytes that evalComplete leaves of the last word, so
+	// the structure keeps its size (TestStateStructuresAreTheSizeClassesTheirWeightsAre).
+	groupsMade atomic.Bool
 }
 
 // lazyState returns res's lazy evaluation state, making it if res has
@@ -3863,6 +4159,7 @@ func (lz *resultLazy) groupStateLocked(group LazyGroupKey) *lazyGroupState {
 	if st == nil {
 		if lz.partGroups == nil {
 			lz.partGroups = make(map[LazyGroupKey]*lazyGroupState)
+			lz.groupsMade.Store(true)
 		}
 		st = &lazyGroupState{}
 		lz.partGroups[group] = st
@@ -4601,12 +4898,17 @@ func (oc *ongoingCall) releaseSharedWorkLeases(ctx context.Context) error {
 	return err
 }
 
-// newDetachedResult creates a non-cache-backed Result from an explicit call frame and value.
+// newDetachedResult creates a non-cache-backed Result from an explicit call
+// frame and value. The result holds a clone of the frame, which shares the
+// frame's strings: the frame is one the cache or another result holds, not
+// one built from a request (NewResultForCall detaches those).
 func newDetachedResult[T Typed](call *ResultCall, self T) Result[T] {
-	var resultCall *ResultCall
-	if call != nil {
-		resultCall = call.clone()
-	}
+	return newResultWithFrame(call.clone(), self)
+}
+
+// newResultWithFrame creates a non-cache-backed Result that holds resultCall
+// itself, which the caller must not use again.
+func newResultWithFrame[T Typed](resultCall *ResultCall, self T) Result[T] {
 	return Result[T]{
 		shared: &sharedResult{
 			self:       self,
@@ -4619,7 +4921,13 @@ func newDetachedResult[T Typed](call *ResultCall, self T) Result[T] {
 // normalizePendingResultCallRefs resolves each ref in frame given by its call
 // to the result sessionID would be served for that call (resultIDForCall).
 func (c *Cache) normalizePendingResultCallRefs(ctx context.Context, sessionID string, frame *ResultCall) error {
-	return c.normalizePendingResultCallRefsWithSeen(ctx, sessionID, frame, map[*ResultCall]struct{}{})
+	if err := c.normalizePendingResultCallRefsWithSeen(ctx, sessionID, frame, map[*ResultCall]struct{}{}); err != nil {
+		return err
+	}
+	// Resolving a ref drops the call it embedded, so the frame is measured
+	// again, once, before it is published.
+	frame.sealBytes()
+	return nil
 }
 
 // canonicalEquivalentSharedResultLocked picks the canonical equivalent of res
@@ -5014,7 +5322,9 @@ func (c *Cache) rememberDependencyEdgeLocked(parentRes *sharedResult, depRes *sh
 	if parentRes == nil || depRes == nil || parentRes.id == 0 || depRes.id == 0 || parentRes.id == depRes.id {
 		return
 	}
-	depRes.depParents.add(parentRes.id)
+	if depRes.depParents.add(parentRes.id) {
+		c.dependencyEdges++
+	}
 }
 
 // forgetDependencyEdgeLocked forgets that the entry numbered parentID
@@ -5027,7 +5337,9 @@ func (c *Cache) forgetDependencyEdgeLocked(parentID sharedResultID, depID shared
 	if depRes == nil {
 		return
 	}
-	depRes.depParents.remove(parentID)
+	if depRes.depParents.remove(parentID) {
+		c.dependencyEdges--
+	}
 }
 
 type Result[T Typed] struct {
@@ -6620,6 +6932,17 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			}
 			lz.mu.Unlock()
 			retireStep.End(nil)
+			if err == nil {
+				// The attempt and its bookkeeping are over, so the gate keeps no
+				// token of it or of the attempt that installed what it settled.
+				// The remeasurement that follows counts the gate without them.
+				if continuation != nil {
+					retirePartTasks(shared, token, installationToken, continuation.token)
+				} else {
+					retirePartTasks(shared, token, installationToken)
+				}
+				c.remeasurePayloadAfterLazy(shared, lz)
+			}
 			logProducerRemovedOutcome(attemptCtx, "lazy evaluation", fmt.Sprintf("%d/%s", shared.id, group), err)
 
 			// End lazySpan after retiring the attempt but before closing done. The
@@ -6886,28 +7209,62 @@ func (c *Cache) MetadataEstimate() CacheMetadataEstimate {
 	if c == nil {
 		return CacheMetadataEstimate{}
 	}
+	external := c.readExternalBytes()
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
-	return c.cacheMetadataEstimateLocked()
+	return c.cacheMetadataEstimateLocked(external)
 }
 
-// cacheMetadataEstimateLocked requires egraphMu for reading or writing.
-func (c *Cache) cacheMetadataEstimateLocked() CacheMetadataEstimate {
+// readExternalBytes returns what the engine reports it holds for the cache's
+// snapshots, or 0. Callers hold none of the cache's locks.
+func (c *Cache) readExternalBytes() int64 {
+	if c.externalBytes == nil {
+		return 0
+	}
+	return c.externalBytes()
+}
+
+// cacheMetadataEstimateLocked is the estimate with external as its external
+// bytes. It requires egraphMu for reading or writing.
+func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimate {
 	classSlots := c.eqClassSlotsLocked()
 	estimate := CacheMetadataEstimate{
 		ResultCount:     len(c.resultsByID),
 		TermCount:       len(c.egraphTerms),
 		ClassSlotCount:  classSlots,
+		DigestCount:     len(c.egraphDigestToClass),
+		EdgeCount:       int(c.dependencyEdges),
 		OfferOwnerCount: len(c.offerOwners),
 		PayloadBytes:    c.resultPayloadBytes.Load(),
+		FrameBytes:      c.resultFrameBytes.Load(),
+		ExternalBytes:   external,
 	}
 	for _, owner := range c.offerOwners {
 		estimate.OfferOwnerBytes += offerMetadataBytes(owner)
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes +
+	state := c.readState()
+	estimate.StateBytes = state.bytes
+	estimate.UsageBytes = state.usageBytes
+	if c.countsState() {
+		estimate.UsageChainBytes = c.usageChainBytes.Load()
+	}
+	estimate.StateByStructure = state.refreshBytes
+	for i, m := range c.graphMapList() {
+		if i >= GraphMapCount {
+			break
+		}
+		estimate.GraphMapEntries[i] = int64(m.entries())
+		estimate.GraphMapRemoved[i] = int64(m.removed())
+	}
+	if !state.refreshedAt.IsZero() {
+		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
+	}
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
-		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount) +
+		cacheMetadataEdgeEstimatedBytes*int64(estimate.EdgeCount)
 	return estimate
 }
 
@@ -6923,9 +7280,12 @@ func (c *Cache) putResultLocked(res *sharedResult) {
 	}
 	if old != nil {
 		c.resultPayloadBytes.Add(-old.payloadBytes.Load())
+		c.releaseFrameLocked(old.loadResultCall())
 	}
 	c.resultPayloadBytes.Add(res.payloadBytes.Load())
+	c.chargeFrameLocked(res.loadResultCall())
 	c.resultsByID[res.id] = res
+	c.chargeJoinedLocked(res, old)
 	c.markEntryClassLocked(res.id, StampValue)
 }
 
@@ -6939,11 +7299,62 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.forgetListItemLocked(res)
 	c.unindexKeptCallsLocked(res)
 	c.resultPayloadBytes.Add(-res.payloadBytes.Load())
-	delete(c.resultsByID, res.id)
+	// A frame the entry still holds, as the last entry does, is one holder
+	// fewer.
+	c.releaseFrameLocked(res.loadResultCall())
+	deleteCounted(c.resultsByID, res.id, &c.graphSlack.resultsByID)
+	c.chargeLeftLocked(res)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
 	// there.
 	c.poolSettleLocked(res)
+}
+
+// storeResultCallLocked stores frame as the call of res, which is in the cache,
+// and moves res's hold from the frame it held to the new one. A frame that is
+// the one res holds adds no holder. A result not yet in the cache holds
+// nothing, and putResultLocked makes it hold its frame. Requires egraphMu.
+func (c *Cache) storeResultCallLocked(res *sharedResult, frame *ResultCall) {
+	old := res.loadResultCall()
+	res.storeResultCall(frame)
+	if old == frame || c.resultsByID[res.id] != res {
+		return
+	}
+	c.releaseFrameLocked(old)
+	c.chargeFrameLocked(frame)
+}
+
+// chargeFrameLocked counts a result as one more holder of frame, and the
+// frame's bytes in the cache's total if it is the first. Requires egraphMu.
+func (c *Cache) chargeFrameLocked(frame *ResultCall) {
+	if c.countsFrames {
+		c.resultFrameBytes.Add(frame.hold())
+	}
+}
+
+// releaseFrameLocked counts a result as one holder fewer of frame, and takes
+// the frame's bytes out of the cache's total if it was the last. Requires
+// egraphMu.
+func (c *Cache) releaseFrameLocked(frame *ResultCall) {
+	if c.countsFrames {
+		c.resultFrameBytes.Add(-frame.unhold())
+	}
+}
+
+// paidFrameBytes is the bytes a prune that removes res frees of its frame: the
+// frame's spine when no other result holds the frame, and the bytes of its
+// nodes too when no other held frame points at them. A frame or nodes that
+// others hold is credited to none of them, and stays counted when one goes.
+func (res *sharedResult) paidFrameBytes() int64 {
+	frame := res.loadResultCall()
+	if frame == nil || frame.holders.Load() != 1 {
+		return 0
+	}
+	n := frame.ownBytes.Load()
+	if nodes := frame.nodes; nodes != nil && nodes.holders.Load() == 1 {
+		n += nodes.bytes
+	}
+	return n
 }
 
 // setResultPayloadBytesLocked replaces res's payload size, keeping the
@@ -7277,9 +7688,19 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 			}
 		}
 	}
+	// The write lock keeps every other pass out, so each entry is charged for the
+	// structures it has now as this loop reaches it, and the pass is complete when
+	// the loop is.
+	var refresh stateRefresh
+	var population usageMapPopulation
 	for id, res := range c.resultsByID {
-		sizes := make(map[string]int64)
-		recordTypes := make(map[string]string)
+		if c.countsState() {
+			refresh.add(c.chargeRow(res))
+		}
+		// An entry that owns no identity has no map, as one with no record type
+		// has no record type map.
+		var sizes map[string]int64
+		var recordTypes map[string]string
 		for _, identity := range identities[id] {
 			if owners[identity] != id {
 				continue
@@ -7288,18 +7709,65 @@ func (c *Cache) publishUsageMeasurementsLocked(snapshot *cacheUsageSnapshot, ide
 			if !ok {
 				continue
 			}
+			if sizes == nil {
+				sizes = make(map[string]int64)
+			}
 			sizes[identity] = measurement.sizeBytes
 			if measurement.recordType != "" {
+				if recordTypes == nil {
+					recordTypes = make(map[string]string)
+				}
 				recordTypes[identity] = measurement.recordType
 			}
 		}
-		res.cacheUsageSizeByIdentity = sizes
-		res.cacheUsageRecordTypeByID = recordTypes
+		c.setUsageMapsLocked(res, sizes, recordTypes)
+		if sizes != nil {
+			population.sizeMaps++
+			population.sizeEntries += len(sizes)
+			population.largest = largerOf(population.largest, len(sizes))
+		}
+		if recordTypes != nil {
+			population.recordTypeMaps++
+			population.recordTypeEntries += len(recordTypes)
+			population.largest = largerOf(population.largest, len(recordTypes))
+		}
 		if types := cacheUsageRecordTypesFromMap(recordTypes); len(types) > 0 {
 			res.recordType = internString(cacheUsagePrimaryRecordType(types, ""))
 			c.noteSavedEntryLocked(res.id)
 		}
 	}
+	if c.countsState() {
+		c.publishRefresh(&refresh)
+	}
+	population.log(len(c.resultsByID), c.readState().usageBytes)
+}
+
+// usageMapPopulation counts the usage maps that a publication made, so that the
+// weights of the usage term can be read from a log and not projected from a
+// profile.
+type usageMapPopulation struct {
+	sizeMaps, recordTypeMaps       int
+	sizeEntries, recordTypeEntries int
+	largest                        int
+}
+
+func largerOf(a, b int) int {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+func (p usageMapPopulation) log(results int, usageBytes int64) {
+	slog.Debug("published usage maps",
+		"results", results,
+		"sizeMaps", p.sizeMaps,
+		"sizeEntries", p.sizeEntries,
+		"recordTypeMaps", p.recordTypeMaps,
+		"recordTypeEntries", p.recordTypeEntries,
+		"largestMap", p.largest,
+		"usageBytes", usageBytes,
+	)
 }
 
 // Core cache lookup/insert flow is intentionally centralized here.
@@ -7558,7 +8026,7 @@ func (c *Cache) getOrInitCallInner(
 
 		detached := &sharedResult{
 			self:       val.Unwrap(),
-			resultCall: req.ResultCall.clone(),
+			resultCall: req.ResultCall.cloneDetached(),
 			hasValue:   true,
 		}
 		if shared := val.cacheSharedResult(); shared != nil {
@@ -8229,6 +8697,7 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	}
 	c.removeResultFromEgraphLocked(ctx, res)
 	res.deps = nil
+	c.dependencyEdges -= int64(len(res.depParents))
 	res.depParents = nil
 
 	var (
@@ -8320,7 +8789,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				}
 			}
 			if oc.res.loadResultCall() == nil {
-				oc.res.storeResultCall(req.ResultCall.clone())
+				oc.res.storeResultCall(req.ResultCall.cloneDetached())
 				c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_request_frame", nil, oc.res.loadResultCall())
 			}
 			oc.res.hasValue = true
@@ -8747,7 +9216,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			// edge, which kept the old value, goes with it, and so does the
 			// ownership its old value's dependency edges held.
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
-				delete(c.persistedEdgesByResult, oc.res.id)
+				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
 				c.poolRootLocked(oc.res, -1)
 			}
@@ -8849,7 +9318,7 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		)
 		if replacedInPlace {
 			if _, retained := c.persistedEdgesByResult[oc.res.id]; retained {
-				delete(c.persistedEdgesByResult, oc.res.id)
+				deleteCounted(c.persistedEdgesByResult, oc.res.id, &c.graphSlack.persistedEdgesByResult)
 				c.noteSavedEntryLocked(oc.res.id)
 				c.poolRootLocked(oc.res, -1)
 				queue, decErr = c.decrementIncomingOwnershipLocked(ctx, oc.res, queue)
@@ -8917,6 +9386,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if !adoptedCurrent {
 		// An adopted entry already carries its own value's registration.
 		c.registerLazyEvaluation(oc.res, oc.val)
+	}
+	if !resWasCacheBacked {
+		// The attachment hooks and the binding of the part host gave the value
+		// memory that it did not hold when it was measured above (a container's
+		// attachment gives each mount of files a source and an array of its own),
+		// so the row's size is read again.
+		c.remeasurePayloadAfterPublication(oc.res)
 	}
 	finishAttachDeps(nil)
 

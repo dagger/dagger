@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -408,18 +411,35 @@ func TestManualMetadataPruneBelowMaximumIsNoOp(t *testing.T) {
 	require.NoError(t, cache.ReleaseSession(ctx, "manual-metadata-below-maximum"))
 
 	before := cache.MetadataEstimate()
-	maximum := before.EstimatedBytes + 1
 	target := int64(1)
 	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
-	set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
-		MaxEstimatedBytes:    &maximum,
-		TargetEstimatedBytes: &target,
-	})
-	require.NoError(t, err)
-	require.Zero(t, set.EntryCount)
-	require.Zero(t, sizeCalls.Load(), "metadata-only pruning must not measure physical disk usage")
-	require.Equal(t, 1, cache.EntryStats().RetainedCalls, "an estimate below the maximum must not be pruned toward the target")
-	require.Equal(t, before, cache.MetadataEstimate())
+	// A maximum that the estimate is under, but within the room that the results'
+	// structures could still fill, makes the pass visit the results to charge
+	// them. It removes nothing, and the estimate stays what it was, as the visit
+	// finds the results have made no structures; the second pass visits, and so
+	// records the time of its visit. The first maximum is far above the estimate:
+	// four kilobytes for each result are several times all that a result could be
+	// charged for its structures and their parts (dagql tests the boundary itself).
+	for _, nearer := range []bool{false, true} {
+		maximum := before.EstimatedBytes + 1
+		if !nearer {
+			maximum += int64(before.ResultCount) * 4096
+		}
+		set, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+			MaxEstimatedBytes:    &maximum,
+			TargetEstimatedBytes: &target,
+		})
+		require.NoError(t, err)
+		require.Zero(t, set.EntryCount)
+		require.Zero(t, sizeCalls.Load(), "metadata-only pruning must not measure physical disk usage")
+		require.Equal(t, 1, cache.EntryStats().RetainedCalls, "an estimate below the maximum must not be pruned toward the target")
+		after := cache.MetadataEstimate()
+		if !nearer {
+			require.Equal(t, before, after, "an estimate that no structures could put over the maximum is not visited")
+		}
+		after.StateRefreshedUnixNano = 0
+		require.Equal(t, before, after)
+	}
 }
 
 func TestManualCombinedDiskAndMetadataPrune(t *testing.T) {
@@ -597,7 +617,7 @@ func TestLocalCacheDiskPressureGCNeeded(t *testing.T) {
 func TestResolveDagqlCacheGCConfig(t *testing.T) {
 	t.Parallel()
 
-	enabled, maximum, target, err := resolveDagqlCacheGCConfig(config.GCConfig{}, bkconfig.GCConfig{})
+	enabled, maximum, target, err := resolveDagqlCacheGCConfig(config.GCConfig{}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	require.Equal(t, int64(4<<30), maximum)
@@ -608,20 +628,20 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 			MaxEstimatedBytes:    1000,
 			TargetEstimatedBytes: 700,
 		},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	require.Equal(t, int64(1000), maximum)
 	require.Equal(t, int64(700), target)
 
 	disabled := false
-	enabled, _, _, err = resolveDagqlCacheGCConfig(config.GCConfig{Enabled: &disabled}, bkconfig.GCConfig{})
+	enabled, _, _, err = resolveDagqlCacheGCConfig(config.GCConfig{Enabled: &disabled}, bkconfig.GCConfig{}, 0)
 	require.NoError(t, err)
 	require.False(t, enabled)
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: -1},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "maxEstimatedBytes must be positive")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=-1, targetEstimatedBytes=3221225472")
 	require.False(t, enabled)
@@ -630,7 +650,7 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: 100, TargetEstimatedBytes: 100},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "targetEstimatedBytes must be positive and lower")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=100, targetEstimatedBytes=100")
 	require.False(t, enabled)
@@ -639,7 +659,7 @@ func TestResolveDagqlCacheGCConfig(t *testing.T) {
 
 	enabled, maximum, target, err = resolveDagqlCacheGCConfig(config.GCConfig{
 		DagqlCache: config.DagqlCacheGCConfig{MaxEstimatedBytes: 2 << 30},
-	}, bkconfig.GCConfig{})
+	}, bkconfig.GCConfig{}, 0)
 	require.ErrorContains(t, err, "targetEstimatedBytes must be positive and lower")
 	require.ErrorContains(t, err, "resolved maxEstimatedBytes=2147483648, targetEstimatedBytes=3221225472")
 	require.False(t, enabled)
@@ -664,6 +684,17 @@ func TestGCLockedPrunesMetadataWithoutWorkerDiskPolicies(t *testing.T) {
 	}
 	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
 	require.Zero(t, cache.EntryStats().RetainedCalls)
+}
+
+// withoutGraphMapLengths is the estimate without the length of each map of the
+// graph and the keys deleted from it, which the estimate reports and does not
+// charge. A cache that was restored holds them differently from the one it was
+// saved from: its maps are not the same lengths, though it holds the same
+// results and is charged the same bytes.
+func withoutGraphMapLengths(e dagql.CacheMetadataEstimate) dagql.CacheMetadataEstimate {
+	e.GraphMapEntries = [dagql.GraphMapCount]int64{}
+	e.GraphMapRemoved = [dagql.GraphMapCount]int64{}
+	return e
 }
 
 func TestScheduledGCTrimsImportedMetadataWithoutPersistenceReset(t *testing.T) {
@@ -692,7 +723,7 @@ func TestScheduledGCTrimsImportedMetadataWithoutPersistenceReset(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cacheAfterRestart.Close(context.Background())) })
 	require.Equal(t, dagql.CachePersistenceResetNone, cacheAfterRestart.PersistenceResetReason())
-	require.Equal(t, beforeRestart, cacheAfterRestart.MetadataEstimate())
+	require.Equal(t, withoutGraphMapLengths(beforeRestart), withoutGraphMapLengths(cacheAfterRestart.MetadataEstimate()))
 	require.Equal(t, 4, cacheAfterRestart.EntryStats().RetainedCalls)
 
 	// NewServer schedules this exact callback one second after startup. Calling
@@ -1122,4 +1153,332 @@ func mustParseDiskSpace(t *testing.T, value string, dstat disk.DiskStat) int64 {
 	var parsed bkconfig.DiskSpace
 	require.NoError(t, parsed.UnmarshalText([]byte(value)))
 	return parsed.AsBytes(dstat)
+}
+
+// countMemoryReturns makes srv count its returns of freed memory to the
+// operating system instead of making them.
+func countMemoryReturns(srv *Server) *atomic.Int32 {
+	var returns atomic.Int32
+	srv.memoryReturner.free = func() { returns.Add(1) }
+	return &returns
+}
+
+// newMetadataPressureServer is a server over a cache with coldRoots released
+// persisted roots and, if hold, one root a running session holds. The server's
+// maximum is a byte under the cache's estimate, so a pass is triggered, and
+// its target is 1.
+func newMetadataPressureServer(t *testing.T, coldRoots int, hold bool) (*Server, *dagql.Cache) {
+	t.Helper()
+	cache := newGCTestCache(t)
+	if hold {
+		heldCtx := addGCTestPersistable(t, cache, "pressure-held", "pressureHeld", dagql.NewInt(0))
+		t.Cleanup(func() { require.NoError(t, cache.ReleaseSession(heldCtx, "pressure-held")) })
+	}
+	for i := range coldRoots {
+		session := fmt.Sprintf("pressure-cold-%d", i)
+		ctx := addGCTestPersistable(t, cache, session, fmt.Sprintf("pressureCold%d", i), dagql.NewInt(i+1))
+		require.NoError(t, cache.ReleaseSession(ctx, session))
+	}
+	return &Server{
+		rootDir:                        t.TempDir(),
+		engineCache:                    cache,
+		localCacheGCEnabled:            true,
+		dagqlCacheMaxEstimatedBytes:    cache.MetadataEstimate().EstimatedBytes - 1,
+		dagqlCacheTargetEstimatedBytes: 1,
+	}, cache
+}
+
+// What a running session holds is in the estimate but can't be removed. When
+// the roots a pass could remove are under the maximum, the pass removes none
+// of them, returns no memory, and blocks the monitor until a session ends.
+func TestAutomaticMetadataPruneLeavesColdRootsThatFitUnderTheMaximum(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 4, true)
+	returns := countMemoryReturns(srv)
+
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCMonitor))
+	require.Equal(t, 5, cache.EntryStats().RetainedCalls, "the cold roots fit under the maximum, and must stay")
+	require.True(t, srv.metadataPruneMonitorBlocked.Load())
+	require.Zero(t, returns.Load())
+
+	// The post-session pass runs the same rule, and finds the same.
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+	require.Equal(t, 5, cache.EntryStats().RetainedCalls)
+	require.Zero(t, returns.Load())
+}
+
+// The same server with its maximum under what the cold roots alone weigh
+// prunes them, down to the target, and leaves the root a session holds.
+func TestAutomaticMetadataPruneRemovesColdRootsOverTheMaximumAndReturnsMemory(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 4, true)
+	returns := countMemoryReturns(srv)
+	// Under what the cold roots weigh, and over the target of 1.
+	srv.dagqlCacheMaxEstimatedBytes = 2
+
+	require.NoError(t, srv.gcLocked(t.Context(), localCacheGCMonitor))
+	require.Equal(t, 1, cache.EntryStats().RetainedCalls, "only the root a session holds remains")
+	require.False(t, srv.metadataPruneMonitorBlocked.Load())
+	require.Equal(t, int32(1), returns.Load())
+}
+
+func TestAutomaticMetadataPruneReturnsMemoryOnlyAfterRemovingRoots(t *testing.T) {
+	t.Parallel()
+
+	t.Run("under the maximum", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		srv.dagqlCacheMaxEstimatedBytes = cache.MetadataEstimate().EstimatedBytes
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+		require.Equal(t, 2, cache.EntryStats().RetainedCalls)
+		require.Zero(t, returns.Load())
+	})
+
+	t.Run("over the maximum", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCScheduled))
+		require.Zero(t, cache.EntryStats().RetainedCalls)
+		require.Equal(t, int32(1), returns.Load())
+	})
+
+	// The engine is about to exit.
+	t.Run("at graceful shutdown", func(t *testing.T) {
+		t.Parallel()
+		srv, cache := newMetadataPressureServer(t, 2, false)
+		returns := countMemoryReturns(srv)
+		require.NoError(t, srv.gcLocked(t.Context(), localCacheGCGracefulShutdown))
+		require.Zero(t, cache.EntryStats().RetainedCalls)
+		require.Zero(t, returns.Load())
+	})
+}
+
+// An explicit prune's caller doesn't wait for the return of memory, which
+// still happens. The prune runs on its own goroutine, so that a regression
+// that makes it wait fails the test at the timeout instead of hanging it: the
+// hook is released only by the test's own goroutine.
+func TestExplicitMetadataPruneDoesNotWaitForTheMemoryReturn(t *testing.T) {
+	t.Parallel()
+
+	srv, cache := newMetadataPressureServer(t, 2, false)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	srv.memoryReturner.free = func() {
+		close(started)
+		<-release
+		close(done)
+	}
+
+	maximum, target := int64(2), int64(1)
+	pruned := make(chan error, 1)
+	go func() {
+		_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+			MaxEstimatedBytes:    &maximum,
+			TargetEstimatedBytes: &target,
+		})
+		pruned <- err
+	}()
+	select {
+	case err := <-pruned:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the prune waited for the memory return")
+	}
+	require.Zero(t, cache.EntryStats().RetainedCalls)
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never started")
+	}
+	select {
+	case <-done:
+		t.Fatal("the memory return finished before it was released")
+	default:
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never finished")
+	}
+}
+
+// The memory return starts once the call is over, which includes the cleanup
+// of the snapshots the prune released, and also when the call ends in an error
+// after it removed roots: here the cleanup is what fails.
+func TestExplicitMetadataPruneReturnsMemoryAfterAPartialFailure(t *testing.T) {
+	t.Parallel()
+
+	var cleanups atomic.Int32
+	cache, err := dagql.NewCache(t.Context(), "", nil, func(context.Context) error {
+		cleanups.Add(1)
+		return errors.New("snapshot cleanup failed")
+	})
+	require.NoError(t, err)
+	for i := range 2 {
+		session := fmt.Sprintf("partial-%d", i)
+		ctx := addGCTestPersistable(t, cache, session, fmt.Sprintf("partial%d", i), dagql.NewInt(i))
+		require.NoError(t, cache.ReleaseSession(ctx, session))
+	}
+	srv := &Server{rootDir: t.TempDir(), engineCache: cache}
+	returned := make(chan struct{})
+	srv.memoryReturner.free = func() { close(returned) }
+
+	maximum, target := int64(2), int64(1)
+	_, err = srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+		MaxEstimatedBytes:    &maximum,
+		TargetEstimatedBytes: &target,
+	})
+	require.ErrorContains(t, err, "snapshot cleanup failed")
+	require.Greater(t, cleanups.Load(), int32(0), "the prune removed roots and ran the cleanup that failed")
+	require.Zero(t, cache.EntryStats().RetainedCalls)
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory return never ran after the failed call")
+	}
+}
+
+func TestExplicitMetadataPruneThatRemovesNothingReturnsNoMemory(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := newMetadataPressureServer(t, 2, false)
+	returns := countMemoryReturns(srv)
+
+	maximum, target := int64(1<<40), int64(1<<30)
+	_, err := srv.PruneEngineLocalCacheEntries(t.Context(), core.EngineCachePruneOptions{
+		MaxEstimatedBytes:    &maximum,
+		TargetEstimatedBytes: &target,
+	})
+	require.NoError(t, err)
+	require.Zero(t, returns.Load())
+}
+
+func TestMemoryReturnerCoalescesRequestsMadeWhileItRuns(t *testing.T) {
+	t.Parallel()
+
+	var (
+		runs    atomic.Int32
+		started = make(chan struct{}, 8)
+		release = make(chan struct{}, 8)
+		idle    = make(chan struct{})
+	)
+	returner := &memoryReturner{free: func() {
+		runs.Add(1)
+		started <- struct{}{}
+		<-release
+	}}
+
+	returner.returnLater()
+	<-started // the first run is in progress
+	for range 5 {
+		returner.returnLater()
+	}
+	require.Equal(t, int32(1), runs.Load(), "requests made while a run is in progress don't start another")
+
+	release <- struct{}{} // the first run ends, and the five requests are answered by one more
+	<-started
+	require.Equal(t, int32(2), runs.Load())
+	release <- struct{}{}
+
+	go func() {
+		// Wait for the runner to become idle: a fresh request then starts a
+		// third run, which means the second left it not running.
+		for {
+			returner.mu.Lock()
+			running := returner.running
+			returner.mu.Unlock()
+			if !running {
+				close(idle)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	select {
+	case <-idle:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the memory returner never went idle")
+	}
+	require.Equal(t, int32(2), runs.Load(), "five requests are one run")
+
+	returner.returnLater()
+	<-started
+	require.Equal(t, int32(3), runs.Load())
+	release <- struct{}{}
+}
+
+// The return of the memory copies the metadata databases that the prune left
+// holding a part of their entries before it frees the heap: the copy is what
+// lets the free return the spans that the survivors held.
+func TestMemoryReturnerCopiesTheDatabasesBeforeItFrees(t *testing.T) {
+	t.Parallel()
+
+	var order []string
+	returner := &memoryReturner{
+		copyDatabases: func() { order = append(order, "copy") },
+		free:          func() { order = append(order, "free") },
+	}
+	returner.returnNow()
+	require.Equal(t, []string{"copy", "free"}, order)
+}
+
+// openMetadataDBThatLostMostOfItsKeys opens a database like the engine's
+// metadata, as a prune that removed most of the results leaves it: of 2,000
+// keys, one in ten remains.
+func openMetadataDBThatLostMostOfItsKeys(t *testing.T) *bolt.DB {
+	t.Helper()
+	db, err := bolt.Open(filepath.Join(t.TempDir(), "meta.db"), 0o600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	key := func(i int) []byte { return []byte(fmt.Sprintf("snapshot-%04d", i)) }
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		snapshots, err := tx.CreateBucket([]byte("snapshots"))
+		if err != nil {
+			return err
+		}
+		for i := range 2000 {
+			if err := snapshots.Put(key(i), []byte("a value of a few dozen bytes, as a label is")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		snapshots := tx.Bucket([]byte("snapshots"))
+		for i := range 2000 {
+			if i%10 == 0 {
+				continue
+			}
+			if err := snapshots.Delete(key(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	return db
+}
+
+func copiesOf(copies []bolt.Compaction, db *bolt.DB) int {
+	return len(slices.DeleteFunc(slices.Clone(copies), func(c bolt.Compaction) bool { return c.Path != db.Path() }))
+}
+
+// Without a hook, the return copies the databases that are due, and leaves none
+// of them due.
+func TestMemoryReturnerCopiesAMetadataDatabaseThatLostMostOfItsKeys(t *testing.T) {
+	// Not parallel: bolt.CompactDue copies every database that is open and due, so
+	// the return of a parallel test could copy a database before this one looks.
+	first := openMetadataDBThatLostMostOfItsKeys(t)
+	require.Equal(t, 1, copiesOf(bolt.CompactDue(), first), "a database that lost nine tenths of its keys is due")
+
+	second := openMetadataDBThatLostMostOfItsKeys(t)
+	(&memoryReturner{free: func() {}}).returnNow()
+	require.Zero(t, copiesOf(bolt.CompactDue(), second), "the return left a database that was due")
 }

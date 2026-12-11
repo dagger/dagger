@@ -230,6 +230,8 @@ func (m *fakeSnapshotManager) PersistentMetadataRows() bkcache.PersistentMetadat
 	return m.persistentRows
 }
 
+func (*fakeSnapshotManager) MemoryBytes() int64 { return 0 }
+
 func (m *fakeSnapshotManager) DeleteStaleDaggerOwnerLeases(ctx context.Context, keep map[string]struct{}) error {
 	_ = ctx
 	m.deleteStaleCallSeen = true

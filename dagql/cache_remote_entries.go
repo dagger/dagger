@@ -770,7 +770,7 @@ func (c *Cache) indexRecipeLocked(recipe digest.Digest, res *sharedResult) {
 func (c *Cache) unindexRecipesLocked(res *sharedResult) {
 	for _, recipe := range res.recipeKeys {
 		if c.entriesByRecipe[recipe] == res.id {
-			delete(c.entriesByRecipe, recipe)
+			deleteCounted(c.entriesByRecipe, recipe, &c.graphSlack.entriesByRecipe)
 		}
 	}
 	res.recipeKeys = nil

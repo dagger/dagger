@@ -251,7 +251,7 @@ func (cr *cacheRecord) remove(ctx context.Context) (rerr error) {
 		}
 		l.Trace("removed cache record")
 	}()
-	delete(cr.cm.records, cr.md.ID())
+	cr.cm.deleteRecordLocked(cr.md.ID())
 	cr.cm.metadataStore.clear(cr.md.ID())
 	return nil
 }
@@ -761,7 +761,7 @@ func (sr *mutableRef) commit(ctx context.Context, usage *snapshots.Usage, opts .
 		return nil, err
 	}
 
-	sr.cm.records[id] = committed
+	sr.cm.setRecordLocked(id, committed)
 
 	if err := md.queueCommitted(true); err != nil {
 		return nil, err

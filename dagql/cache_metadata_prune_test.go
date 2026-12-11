@@ -33,7 +33,7 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 	t.Parallel()
 
 	c := &Cache{}
-	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(), CacheMetadataEstimate{})
+	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), CacheMetadataEstimate{})
 
 	c.resultsByID = map[sharedResultID]*sharedResult{
 		1: {id: 1},
@@ -46,14 +46,17 @@ func TestCacheMetadataEstimateFormula(t *testing.T) {
 	}
 	c.egraphParents = make([]eqClassID, 6)
 
-	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(), CacheMetadataEstimate{
+	want := CacheMetadataEstimate{
 		ResultCount:    2,
 		TermCount:      3,
 		ClassSlotCount: 5,
 		EstimatedBytes: 2*cacheMetadataResultEstimatedBytes +
 			3*cacheMetadataTermEstimatedBytes +
 			5*cacheMetadataClassSlotEstimatedBytes,
-	})
+	}
+	want.GraphMapEntries[graphMapIndexForTest(t, "resultsByID")] = 2
+	want.GraphMapEntries[graphMapIndexForTest(t, "egraphTerms")] = 3
+	assert.DeepEqual(t, c.cacheMetadataEstimateLocked(0), want)
 
 	base := CacheMetadataEstimate{ResultCount: 2, TermCount: 3, ClassSlotCount: 5}
 	baseBytes := cacheMetadataResultEstimatedBytes*2 + cacheMetadataTermEstimatedBytes*3 + cacheMetadataClassSlotEstimatedBytes*5
@@ -108,6 +111,43 @@ func TestCachePruneMetadataEstimateLogsOnlyAfterTrigger(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, report.Triggered)
 	assert.Equal(t, 1, strings.Count(logs.String(), "dagql metadata prune finished"))
+	// The record carries every term of the estimate, before the prune and after
+	// it, so that the estimate under any weights can be worked out from it.
+	for _, when := range []string{"before", "afterPrune"} {
+		for _, term := range []string{"Results", "Terms", "ClassSlots", "Digests", "OfferOwnerBytes", "PayloadBytes", "FrameBytes", "StateBytes", "UsageBytes", "UsageChainBytes", "ExternalBytes", "EstimatedBytes"} {
+			assert.Assert(t, strings.Contains(logs.String(), " "+when+term+"="), "the prune record has no %s%s", when, term)
+		}
+	}
+}
+
+// The digest count is the number of digests in the cache's digest index, and it
+// is in the estimate with a weight, which is 0 until the weights are fitted with
+// it: the estimate is what the other terms make it.
+func TestCacheMetadataEstimateCountsTheDigestsOfTheDigestIndex(t *testing.T) {
+	t.Parallel()
+
+	ctx := cacheTestContext(t.Context())
+	c, err := NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, 0, c.MetadataEstimate().DigestCount)
+	for i := range 5 {
+		call := cacheTestIntCall(fmt.Sprintf("digest-count-%d", i))
+		_, err := c.GetOrInitCall(ctx, cacheTestSessionID(t, ctx), noopTypeResolver{}, &CallRequest{ResultCall: call}, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(NewInt(int64(i)), call)
+		})
+		assert.NilError(t, err)
+	}
+	estimate := c.MetadataEstimate()
+	c.egraphMu.RLock()
+	indexed := len(c.egraphDigestToClass)
+	c.egraphMu.RUnlock()
+	assert.Assert(t, indexed >= 5)
+	assert.Equal(t, indexed, estimate.DigestCount)
+	assert.Equal(t, cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount)+
+		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount)+
+		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount)+
+		cacheMetadataDigestEstimatedBytes*int64(estimate.DigestCount)+
+		estimate.OfferOwnerBytes+estimate.PayloadBytes+estimate.FrameBytes+estimate.StateBytes+estimate.UsageBytes+estimate.UsageChainBytes+estimate.ExternalBytes, estimate.EstimatedBytes)
 }
 
 func TestCacheMetadataPruneCandidateOrder(t *testing.T) {
@@ -269,8 +309,10 @@ func TestCachePruneMetadataEstimateSkipsPhysicalMeasurementAndUsesColdOrder(t *t
 	before := c.MetadataEstimate()
 	directBytes := metadataDirectResultBytes(before)
 	snapshot := c.snapshotPruneState(pruneSnapshotMetadata, directBytes)
-	for _, res := range snapshot.results {
-		assert.Equal(t, directBytes, res.directResultBytes)
+	for id, res := range snapshot.results {
+		// Each result's share, the state it is charged, and the frame it pays for.
+		frame := c.resultsByID[id].paidFrameBytes()
+		assert.Equal(t, directBytes+c.resultsByID[id].charged.bytes()+frame, res.directResultBytes)
 		assert.Equal(t, "", res.entry.ID)
 		assert.Equal(t, "", res.entry.Description)
 		assert.Equal(t, "", res.entry.DagqlCall)
@@ -332,7 +374,11 @@ func TestCachePruneMetadataEstimateCreditsCollectedDependencyClosure(t *testing.
 	assert.Equal(t, 1, report.PlannedRootCount)
 	assert.Equal(t, 2, report.SimulatedCollectedResultCount)
 	assert.Equal(t, 1, report.RemovedPersistedRootCount)
-	assert.DeepEqual(t, report.AfterPrune, CacheMetadataEstimate{})
+	// Nothing is left but what the reset keeps: the count of the keys deleted from
+	// persistedEdgesByResult, whose map it leaves allocated.
+	var empty CacheMetadataEstimate
+	empty.GraphMapRemoved[graphMapIndexForTest(t, "persistedEdgesByResult")] = 1
+	assert.DeepEqual(t, report.AfterPrune, empty)
 }
 
 func TestCachePruneMetadataEstimateProtectsActiveAndUnpruneableResults(t *testing.T) {
@@ -382,6 +428,135 @@ func TestCachePruneMetadataEstimateProtectsActiveAndUnpruneableResults(t *testin
 	assert.NilError(t, c.ReleaseSession(activeCtx, "metadata-prune-active"))
 }
 
+// removableOnlyFixture is a cache with one persisted root held by a running
+// session and coldRoots released ones, which a prune can remove. Every root is
+// the same size, so the bytes freed are the same per root.
+func removableOnlyFixture(t *testing.T, coldRoots int) (c *Cache, coldIDs []sharedResultID) {
+	t.Helper()
+	baseCtx := t.Context()
+	c, err := NewCache(baseCtx, "", nil, nil)
+	assert.NilError(t, err)
+	newRoot := func(session, name string) (context.Context, AnyResult) {
+		ctx := engine.ContextWithClientMetadata(baseCtx, &engine.ClientMetadata{ClientID: session, SessionID: session})
+		call := cacheTestIntCall(name)
+		res, err := c.GetOrInitCall(ctx, session, noopTypeResolver{}, &CallRequest{ResultCall: call, IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return cacheTestIntResult(call, 1), nil
+		})
+		assert.NilError(t, err)
+		return ctx, res
+	}
+	activeCtx, _ := newRoot("removable-active", "removable-active")
+	t.Cleanup(func() { assert.NilError(t, c.ReleaseSession(activeCtx, "removable-active")) })
+	for i := range coldRoots {
+		session := fmt.Sprintf("removable-cold-%d", i)
+		ctx, res := newRoot(session, session)
+		assert.NilError(t, c.ReleaseSession(ctx, session))
+		coldIDs = append(coldIDs, res.cacheSharedResult().id)
+	}
+	return c, coldIDs
+}
+
+func retainedResultCount(c *Cache, ids []sharedResultID) int {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	var n int
+	for _, id := range ids {
+		if _, ok := c.resultsByID[id]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// A running session's results are in the estimate and can't be removed. A
+// prune that counts only what it can remove ignores them: with every cold root
+// under the maximum, it removes nothing, where one that counts the estimate
+// removes every cold root for bytes a session holds.
+func TestCachePruneMetadataEstimateRemovableOnlyLeavesColdRootsUnderTheMaximum(t *testing.T) {
+	t.Parallel()
+
+	const coldRoots = 8
+	c, coldIDs := removableOnlyFixture(t, coldRoots)
+	before := c.MetadataEstimate()
+	maximum := before.EstimatedBytes - 1
+
+	report, err := c.PruneMetadataEstimate(t.Context(), maximum, 1, WithRemovableOnly())
+	assert.NilError(t, err)
+	assert.Assert(t, report.Triggered)
+	assert.Equal(t, coldRoots, report.CandidateCount)
+	assert.Assert(t, report.RemovableBytes > 0)
+	assert.Assert(t, report.RemovableBytes <= maximum, "the cold roots (%d bytes) must be under the maximum (%d)", report.RemovableBytes, maximum)
+	assert.Equal(t, 0, report.PlannedRootCount)
+	assert.Equal(t, 0, report.RemovedPersistedRootCount)
+	assert.Equal(t, coldRoots, retainedResultCount(c, coldIDs))
+	// The report ends with the estimate as the snapshot left it, which charged
+	// the state term and recorded the pass.
+	assert.Equal(t, withoutRefreshTime(before), withoutRefreshTime(report.AfterPrune))
+	assert.Assert(t, report.AfterPrune.StateRefreshedUnixNano > 0)
+
+	report, err = c.PruneMetadataEstimate(t.Context(), maximum, 1)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(0), report.RemovableBytes, "a prune that counts the estimate does not simulate the removable bytes")
+	assert.Equal(t, coldRoots, report.RemovedPersistedRootCount)
+	assert.Equal(t, 0, retainedResultCount(c, coldIDs))
+}
+
+// Over the maximum, a removable-only prune plans the shortest run of cold roots
+// that brings the removable bytes to the target, and leaves the rest, whatever
+// a running session holds on top of them.
+func TestCachePruneMetadataEstimateRemovableOnlyPrunesTheRemovableBytesToTheTarget(t *testing.T) {
+	t.Parallel()
+
+	const coldRoots = 8
+	c, coldIDs := removableOnlyFixture(t, coldRoots)
+
+	probe, err := c.PruneMetadataEstimate(t.Context(), c.MetadataEstimate().EstimatedBytes-1, 1, WithRemovableOnly())
+	assert.NilError(t, err)
+	removable := probe.RemovableBytes
+	assert.Assert(t, removable > 0)
+
+	report, err := c.PruneMetadataEstimate(t.Context(), removable-1, removable/2, WithRemovableOnly())
+	assert.NilError(t, err)
+	assert.Equal(t, removable, report.RemovableBytes)
+	assert.Equal(t, coldRoots/2, report.PlannedRootCount)
+	assert.Equal(t, coldRoots/2, report.RemovedPersistedRootCount)
+	assert.Equal(t, coldRoots/2, report.SimulatedCollectedResultCount)
+	assert.Assert(t, report.SimulatedStructuralBytes >= removable-removable/2)
+	assert.Equal(t, coldRoots/2, retainedResultCount(c, coldIDs))
+	assert.Assert(t, report.AfterPrune.ResultCount == 1+coldRoots/2, "the running session's root and the cold roots left: %d", report.AfterPrune.ResultCount)
+}
+
+func TestPrunePlanPrefix(t *testing.T) {
+	t.Parallel()
+
+	plan := []prunePlanEntry{
+		{reclaimBytes: 10, collected: 1},
+		{reclaimBytes: 30, collected: 2},
+		{reclaimBytes: 20, collected: 3},
+	}
+	for _, tc := range []struct {
+		name      string
+		need      int64
+		entries   int
+		reclaimed int64
+		collected int
+	}{
+		{"nothing needed", 0, 0, 0, 0},
+		{"the first entry is enough", 10, 1, 10, 1},
+		{"one byte past an entry takes the next", 11, 2, 40, 3},
+		{"exactly the sum of a run", 40, 2, 40, 3},
+		{"all of it", 60, 3, 60, 6},
+		{"more than the plan frees takes the plan", 61, 3, 60, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reclaimed, collected := prunePlanPrefix(plan, tc.need)
+			assert.Equal(t, tc.entries, len(got))
+			assert.Equal(t, tc.reclaimed, reclaimed)
+			assert.Equal(t, tc.collected, collected)
+		})
+	}
+}
+
 // Classes that ended since the last collection hold no entry, and a metadata
 // prune frees them before its estimate counts them: freeing them alone can
 // bring the estimate to the maximum, and then nothing is evicted.
@@ -409,10 +584,17 @@ func TestCachePruneMetadataEstimateFreesEndedClassesBeforeEvicting(t *testing.T)
 	c.egraphMu.Unlock()
 
 	before := c.MetadataEstimate()
-	maximum := before.EstimatedBytes - 3*cacheMetadataClassSlotEstimatedBytes
+	// Freeing an ended class frees its slot and its digest's entries. The pass
+	// stops at the estimate only when the structures that the results could still
+	// make would not put it over the maximum, so the maximum has their room.
+	c.egraphMu.RLock()
+	stateRoom := c.stateUpperBoundLocked()
+	c.egraphMu.RUnlock()
+	freed := before.EstimatedBytes - 3*(cacheMetadataClassSlotEstimatedBytes+cacheMetadataDigestEstimatedBytes)
+	maximum := freed + stateRoom
 	report, err := c.PruneMetadataEstimate(ctx, maximum, maximum-1)
 	assert.NilError(t, err)
-	assert.Equal(t, maximum, report.Before.EstimatedBytes)
+	assert.Equal(t, freed, report.Before.EstimatedBytes)
 	assert.Assert(t, !report.Triggered)
 	assert.Equal(t, 0, report.CandidateCount)
 	assert.Equal(t, 0, report.PlannedRootCount)

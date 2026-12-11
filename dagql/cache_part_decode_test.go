@@ -78,7 +78,7 @@ func TestPartDecodeBeforeExternalFinish(t *testing.T) {
 	gate := row.writerGate()
 	key, _ := partAddressKey(address)
 	gate.mu.Lock()
-	output := gate.outputs[key]
+	output := gate.outputs.get(key)
 	gate.mu.Unlock()
 	require.Equal(t, PartOutputInstalled, output.phase)
 	require.Same(t, receipt.task, output.task)
@@ -86,7 +86,7 @@ func TestPartDecodeBeforeExternalFinish(t *testing.T) {
 	require.NoError(t, c.FinishReadyPart(ctx, receipt))
 	require.NoError(t, <-done)
 	gate.mu.Lock()
-	phase := gate.outputs[key].phase
+	phase := gate.outputs.get(key).phase
 	gate.mu.Unlock()
 	require.Equal(t, PartComplete, phase)
 	encoded, err := c.CapturePersistedRecord(ctx, loaded)

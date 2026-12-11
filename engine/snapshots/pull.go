@@ -273,10 +273,10 @@ func (cm *snapshotManager) reuseImportedLayer(ctx context.Context, blobKey Impor
 		}
 		wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
 		if cm.importedLayerByBlob[blobKey] == snapshotID {
-			delete(cm.importedLayerByBlob, blobKey)
+			cm.deleteImportedByBlobLocked(blobKey)
 		}
 		if cm.importedLayerByDiff[diffKey] == snapshotID {
-			delete(cm.importedLayerByDiff, diffKey)
+			cm.deleteImportedByDiffLocked(diffKey)
 		}
 		cm.mu.Unlock()
 	}
@@ -574,8 +574,8 @@ func (cm *snapshotManager) recordImportedLayer(ctx context.Context, ref Immutabl
 		return nil, err
 	}
 	wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
-	cm.importedLayerByBlob[blobKey] = ref.SnapshotID()
-	cm.importedLayerByDiff[diffKey] = ref.SnapshotID()
+	cm.setImportedByBlobLocked(blobKey, ref.SnapshotID())
+	cm.setImportedByDiffLocked(diffKey, ref.SnapshotID())
 	cm.layerImportedLocked()
 	cm.mu.Unlock()
 
@@ -612,10 +612,7 @@ func (cm *snapshotManager) recordSnapshotContent(ctx context.Context, snapshotID
 		return nil
 	}
 	wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
-	if cm.snapshotContentDigests[snapshotID] == nil {
-		cm.snapshotContentDigests[snapshotID] = make(map[digest.Digest]struct{})
-	}
-	cm.snapshotContentDigests[snapshotID][desc.Digest] = struct{}{}
+	cm.recordContentLocked(snapshotID, desc.Digest)
 	if _, owned := cm.snapshotContentOwned[snapshotID][desc.Digest]; owned {
 		cm.mu.Unlock()
 		return nil
@@ -638,10 +635,7 @@ func (cm *snapshotManager) recordSnapshotContent(ctx context.Context, snapshotID
 	// Every owner read above has the blob, and an owner added since had it
 	// attached before it became one.
 	wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
-	if cm.snapshotContentOwned[snapshotID] == nil {
-		cm.snapshotContentOwned[snapshotID] = make(map[digest.Digest]struct{})
-	}
-	cm.snapshotContentOwned[snapshotID][desc.Digest] = struct{}{}
+	cm.markContentOwnedLocked(snapshotID, desc.Digest)
 	cm.mu.Unlock()
 	return nil
 }

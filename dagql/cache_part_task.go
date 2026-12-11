@@ -26,12 +26,15 @@ type LazyTaskSpec struct {
 var ErrLazyTaskBusy = errors.New("lazy task already active or awaiting bookkeeping")
 
 type PartTaskToken struct {
-	row             *sharedResult
-	key             LazyGroupKey
-	generation      uint64
-	active          atomic.Bool
-	installed       atomic.Pointer[InstalledOutputs]
-	contentIdentity *lazyContentIdentity
+	row        *sharedResult
+	key        LazyGroupKey
+	generation uint64
+	active     atomic.Bool
+	installed  atomic.Pointer[InstalledOutputs]
+	// contentIdentity is set by the task's body while it runs, and read by the
+	// cleanup after it and by the sizer of the value, which holds no lock of the
+	// task.
+	contentIdentity atomic.Pointer[lazyContentIdentity]
 	ownerSync       chan struct{}
 	ownerSyncOnce   sync.Once
 	settled         atomic.Bool
@@ -83,7 +86,7 @@ func (t *PartTaskToken) SetContentDigestAfterEvaluation(contentDigest digest.Dig
 	if contentDigest == "" {
 		return fmt.Errorf("defer content digest: empty digest")
 	}
-	t.contentIdentity = &lazyContentIdentity{digest: contentDigest, labels: slices.Clone(labels)}
+	t.contentIdentity.Store(&lazyContentIdentity{digest: contentDigest, labels: slices.Clone(labels)})
 	return nil
 }
 
@@ -91,7 +94,7 @@ func (c *Cache) teachTaskContentIdentity(ctx context.Context, task *PartTaskToke
 	if task.installed.Load() == nil {
 		return nil
 	}
-	if identity := task.contentIdentity; identity != nil {
+	if identity := task.contentIdentity.Load(); identity != nil {
 		return c.TeachContentDigest(ctx, Result[Typed]{shared: task.row}, identity.digest, identity.labels...)
 	}
 	return nil

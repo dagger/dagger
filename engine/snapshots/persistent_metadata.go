@@ -73,40 +73,44 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	cm.snapshotContentDigests = make(map[string]map[digest.Digest]struct{}, len(rows.SnapshotContent))
+	// Each map starts again, and its counter with it.
+	// The maps are made with no size, and grow by the inserts, as the count of
+	// their bytes (heapmodel.MapLayout) assumes: a size from the number of rows
+	// would give a map the tables of every row, where the rows of a snapshot are
+	// one entry of this map, and the rows that no map keeps are none.
+	cm.snapshotContentDigests = make(map[string]map[digest.Digest]struct{})
+	cm.mem.content.Store(0)
 	// The loaded blobs are attached to the owners again as they are
 	// recorded, before any is known to be attached to every one.
 	cm.snapshotContentOwned = make(map[string]map[digest.Digest]struct{})
+	cm.mem.owned.Store(0)
 	for _, row := range rows.SnapshotContent {
 		if row.SnapshotID == "" || row.Digest == "" {
 			continue
 		}
-		if cm.snapshotContentDigests[row.SnapshotID] == nil {
-			cm.snapshotContentDigests[row.SnapshotID] = make(map[digest.Digest]struct{})
-		}
-		cm.snapshotContentDigests[row.SnapshotID][row.Digest] = struct{}{}
+		cm.recordContentLocked(row.SnapshotID, row.Digest)
 	}
 
-	cm.importedLayerByBlob = make(map[ImportedLayerBlobKey]string, len(rows.ImportedByBlob))
+	cm.importedLayerByBlob = make(map[ImportedLayerBlobKey]string)
+	cm.importedLayerByDiff = make(map[ImportedLayerDiffKey]string)
+	cm.mem.imported.Store(0)
 	for _, row := range rows.ImportedByBlob {
 		if row.SnapshotID == "" || row.BlobDigest == "" {
 			continue
 		}
-		cm.importedLayerByBlob[ImportedLayerBlobKey{
+		cm.setImportedByBlobLocked(ImportedLayerBlobKey{
 			ParentSnapshotID: row.ParentSnapshotID,
 			BlobDigest:       row.BlobDigest,
-		}] = row.SnapshotID
+		}, row.SnapshotID)
 	}
-
-	cm.importedLayerByDiff = make(map[ImportedLayerDiffKey]string, len(rows.ImportedByDiff))
 	for _, row := range rows.ImportedByDiff {
 		if row.SnapshotID == "" || row.DiffID == "" {
 			continue
 		}
-		cm.importedLayerByDiff[ImportedLayerDiffKey{
+		cm.setImportedByDiffLocked(ImportedLayerDiffKey{
 			ParentSnapshotID: row.ParentSnapshotID,
 			DiffID:           row.DiffID,
-		}] = row.SnapshotID
+		}, row.SnapshotID)
 	}
 
 	if cm.snapshotOwnerLeases == nil {
@@ -118,15 +122,18 @@ func (cm *snapshotManager) LoadPersistentMetadata(rows PersistentMetadataRows) e
 	}
 	cm.metadataStore.mu.Lock()
 	defer cm.metadataStore.mu.Unlock()
-	cm.metadataStore.pendingContentHashes = make(map[string][]byte, len(rows.ContentHashes))
+	cm.metadataStore.bytes.Add(-cm.metadataStore.pendingBytes)
+	cm.metadataStore.pendingBytes = 0
+	// No size, as above: a hash for metadata that exists is not kept here.
+	cm.metadataStore.pendingContentHashes = make(map[string][]byte)
 	for _, row := range rows.ContentHashes {
 		if row.SnapshotID == "" || len(row.Data) == 0 {
 			continue
 		}
 		if md, ok := cm.metadataStore.refs[row.SnapshotID]; ok {
-			md.external[ContentHashMetadataKey] = row.Data
+			md.setExternalLocked(ContentHashMetadataKey, row.Data)
 		} else {
-			cm.metadataStore.pendingContentHashes[row.SnapshotID] = row.Data
+			cm.metadataStore.setPendingLocked(row.SnapshotID, row.Data)
 		}
 	}
 
@@ -492,10 +499,7 @@ func (cm *snapshotManager) snapshotBlobs(ctx context.Context, snapshotIDs []stri
 		if dgst, ok := labeledBlobs[snapshotID]; ok {
 			// Recorded again in memory, so SnapshotSize sees the blob after a
 			// restart as it does within the process that wrote it.
-			if cm.snapshotContentDigests[snapshotID] == nil {
-				cm.snapshotContentDigests[snapshotID] = make(map[digest.Digest]struct{})
-			}
-			cm.snapshotContentDigests[snapshotID][dgst] = struct{}{}
+			cm.recordContentLocked(snapshotID, dgst)
 		}
 		for dgst := range cm.snapshotContentDigests[snapshotID] {
 			blobs[snapshotID] = append(blobs[snapshotID], dgst)
@@ -527,17 +531,7 @@ func (cm *snapshotManager) addSnapshotOwner(ctx context.Context, snapshotID, lea
 		return pending
 	}
 
-	if cm.snapshotOwnerLeases[snapshotID] == nil {
-		cm.snapshotOwnerLeases[snapshotID] = make(map[string]struct{})
-	}
-	cm.snapshotOwnerLeases[snapshotID][leaseID] = struct{}{}
-	if cm.leaseOwnedSnapshots == nil {
-		cm.leaseOwnedSnapshots = make(map[string]map[string]struct{})
-	}
-	if cm.leaseOwnedSnapshots[leaseID] == nil {
-		cm.leaseOwnedSnapshots[leaseID] = make(map[string]struct{})
-	}
-	cm.leaseOwnedSnapshots[leaseID][snapshotID] = struct{}{}
+	cm.addOwnerLocked(snapshotID, leaseID)
 	return nil
 }
 
@@ -560,14 +554,7 @@ func (cm *snapshotManager) RemoveLease(ctx context.Context, leaseID string) erro
 	}
 
 	wcprof.Lock(ctx, &cm.mu, managerMuProfIdent)
-	for snapshotID := range cm.leaseOwnedSnapshots[leaseID] {
-		leaseIDs := cm.snapshotOwnerLeases[snapshotID]
-		delete(leaseIDs, leaseID)
-		if len(leaseIDs) == 0 {
-			delete(cm.snapshotOwnerLeases, snapshotID)
-		}
-	}
-	delete(cm.leaseOwnedSnapshots, leaseID)
+	cm.removeOwnerLeaseLocked(leaseID)
 	cm.mu.Unlock()
 
 	return nil

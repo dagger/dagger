@@ -3562,7 +3562,7 @@ func (c *Cache) installMergedRecordLocked(res *sharedResult, row *mergeRow, orig
 	// egraphMu: on the Cloud an input's frame is held in its stored body,
 	// and the body worker derives the recipe of every frame it compresses.
 	rec.Call.knowRecipeDigest(row.plan.recipe)
-	res.storeResultCall(rec.Call)
+	c.storeResultCallLocked(res, rec.Call)
 	// The record's frame has taken none of the content digests spans taught
 	// the entry before it arrived (an entry known only through holdings,
 	// say): they go on it too. A prune took those taught for the value it
@@ -3883,7 +3883,7 @@ func (c *Cache) failMergedEntryLocked(ctx context.Context, res *sharedResult, qu
 	}
 	c.unindexRecipesLocked(res)
 	if _, retained := c.persistedEdgesByResult[res.id]; retained {
-		delete(c.persistedEdgesByResult, res.id)
+		deleteCounted(c.persistedEdgesByResult, res.id, &c.graphSlack.persistedEdgesByResult)
 		c.noteSavedEntryLocked(res.id)
 		c.poolRootLocked(res, -1)
 		queue, _ = c.decrementIncomingOwnershipLocked(ctx, res, queue)
@@ -3937,7 +3937,7 @@ func (c *Cache) bindMergedFrameLocked(res *sharedResult, published bool) error {
 		return nil
 	})
 	if published && frame != nil {
-		res.storeResultCall(frame)
+		c.storeResultCallLocked(res, frame)
 	}
 	return err
 }
