@@ -574,6 +574,31 @@ func (r ObjectResult[T]) Select(ctx context.Context, s *Server, sel Selector) (A
 	return result, nil
 }
 
+// SelectorCall returns the call that Select would make for sel on self,
+// without making it.
+func (s *Server) SelectorCall(ctx context.Context, self AnyObjectResult, sel Selector) (*ResultCall, error) {
+	receiver, ok := self.(interface {
+		selectorCall(context.Context, *Server, Selector) (*ResultCall, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("select on %T: not an object result", self)
+	}
+	return receiver.selectorCall(srvToContext(ctx, s), s, sel)
+}
+
+func (r ObjectResult[T]) selectorCall(ctx context.Context, s *Server, sel Selector) (*ResultCall, error) {
+	ctx = resultScopeFromReceiver(ctx, r)
+	scoped, err := scopeObject(ctx, s, r)
+	if err != nil {
+		return nil, err
+	}
+	_, selected, err := scoped.(ObjectResult[T]).preselect(ctx, s, sel)
+	if err != nil {
+		return nil, err
+	}
+	return selected.request.ResultCall, nil
+}
+
 type preselectResult struct {
 	inputArgs map[string]Input
 	request   *CallRequest

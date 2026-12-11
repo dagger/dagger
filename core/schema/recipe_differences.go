@@ -9,6 +9,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/recipediff"
+	"github.com/dagger/dagger/engine/slog"
 )
 
 type recipeDifferencesArgs struct {
@@ -26,11 +27,12 @@ type recipePair struct {
 // recipeDifferences answers where the recipes that made two objects part. Each
 // pair of IDs gets one answer, in the order given.
 //
-// It reads the calls the cache holds for the results and never evaluates
-// anything. The two IDs of a pair must be handles to results the caller's
-// session can load; they are loaded as any other ID is. The handles it returns
-// for the objects inside the recipes are not loaded or claimed: loading one
-// goes through the same checks when the caller does it.
+// It reads the calls the cache holds for the results and evaluates nothing,
+// but for the observed directories two checks differ in, to tell whether a
+// record of a run holds for both. The two IDs of a pair must be handles to
+// results the caller's session can load; they are loaded as any other ID is.
+// The handles it returns for the objects inside the recipes are not loaded or
+// claimed: loading one goes through the same checks when the caller does it.
 func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args recipeDifferencesArgs) (core.JSON, error) {
 	if len(args.A) != len(args.B) {
 		return nil, fmt.Errorf("a has %d IDs and b has %d: they are compared in pairs", len(args.A), len(args.B))
@@ -73,6 +75,7 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 
 func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, walker *recipediff.Walker, a, b dagql.AnyID) (*recipediff.Diff, error) {
 	resultIDs := [2]uint64{}
+	var checks []dagql.AnyResult
 	for i, any := range []dagql.AnyID{a, b} {
 		id, err := any.ID()
 		if err != nil {
@@ -88,8 +91,11 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 		// the workspace its caller planned the check in, and the label of a
 		// generator holds just that: two callers' labels differ by their
 		// workspaces, which the plan under each leaves out.
-		if check, ok := dagql.UnwrapAs[*core.Check](res); ok && check.Unaddressed.Self() != nil {
-			res = check.Unaddressed
+		if check, ok := dagql.UnwrapAs[*core.Check](res); ok {
+			if check.Unaddressed.Self() != nil {
+				res = check.Unaddressed
+			}
+			checks = append(checks, res)
 		} else if generator, ok := dagql.UnwrapAs[*core.Generator](res); ok && generator.Unlabelled.Self() != nil {
 			res = generator.Unlabelled
 		}
@@ -98,6 +104,16 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 			return nil, err
 		}
 		resultIDs[i] = loaded.EngineResultID()
+	}
+	// What a check's run leaves out of its identity, the cache's own lookup
+	// decides, before the walk, which only explains.
+	if len(checks) == 2 && resultIDs[0] != resultIDs[1] {
+		same, err := core.SameCheckRun(ctx, checks[0], checks[1])
+		if err != nil {
+			slog.WarnContext(ctx, "checks are compared by their recipes alone", "error", err)
+		} else if same {
+			return &recipediff.Diff{Same: true}, nil
+		}
 	}
 	return walker.Compare(resultIDs[0], resultIDs[1])
 }

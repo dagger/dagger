@@ -233,6 +233,18 @@ func (c *Cache) observedDirectories(ctx context.Context, ids []sharedResultID) (
 	return slices.Compact(digests), nil
 }
 
+// DependsOnObserved reports whether res is an observed directory or depends on
+// one.
+func (c *Cache) DependsOnObserved(ctx context.Context, res AnyResult) bool {
+	shared := res.cacheSharedResult()
+	if shared == nil {
+		return false
+	}
+	read := c.readLockGraphGathered(ctx, workOther)
+	defer read.Unlock()
+	return shared.observedBelow()
+}
+
 // ObservedInputs returns the content digests of the observed directories that
 // call's receiver and arguments are or depend on.
 func (c *Cache) ObservedInputs(ctx context.Context, call *ResultCall) ([]digest.Digest, error) {
