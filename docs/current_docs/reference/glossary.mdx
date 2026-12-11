@@ -74,7 +74,7 @@ Dagger's hosted service. It offers managed remote engines, with scale-out, distr
 
 ## `dagger-module.toml`
 
-The manifest of a [module](#module). It holds the module role of the Dagger 0.x [`dagger.json`](#daggerjson). See [Migrate from dagger.json](../config/migrate-dagger-json.mdx).
+The manifest of a [module](#module). It tells the engine how to load the module. See [`dagger-module.toml`](./config-files/dagger-module-toml.mdx).
 
 ## `dagger.toml`
 
@@ -160,7 +160,7 @@ A directory where an [SDK](#sdk) generates code: a module, [generated clients](#
 
 ## Secret
 
-A password, API key or token that a function receives as a `Secret`, sourced from a provider URI such as `env:DEPLOY_TOKEN`, `file:./token.txt`, or `vault://secret/foo/bar.token`. Secrets are never exposed in logs, written to container filesystems, or inserted into the cache. See [Secrets](../config/secrets.mdx).
+A password, API key or token that a function receives as a `Secret`, sourced from a provider URI such as `env://DEPLOY_TOKEN`, `file://./token.txt`, or `vault://secret/foo/bar.token`. Secrets are never exposed in logs, written to container filesystems, or inserted into the cache. See [Secrets](../config/secrets.mdx).
 
 ## Service
 
@@ -176,7 +176,7 @@ A value that a workspace sets for an installed module, stored under `[modules.<n
 
 ## Toolchain
 
-The compiler and tools of a language, such as the Go toolchain that a `go.mod` file asks for. Dagger detects a repository's toolchains and recommends [official modules](#official-module) for them. For the Dagger 0.x term, see [Toolchain (Dagger 0.x)](#toolchain-dagger-0x).
+The compiler and tools of a language, such as the Go toolchain that a `go.mod` file asks for. Dagger detects a repository's toolchains and recommends [official modules](#official-module) for them.
 
 ## Trace
 
@@ -197,19 +197,3 @@ The installed module marked `main = true` in `dagger.toml`. Its functions are ho
 ## Workspace root
 
 The root of the workspace's Git repository. A path that starts with `/` in a command or `dagger.toml` is relative to it.
-
-## Dagger 0.x terms
-
-These terms appear in `dagger.json` files from Dagger 0.x. See [Migrate from dagger.json](../config/migrate-dagger-json.mdx).
-
-### `dagger.json`
-
-The Dagger 0.x file that served two roles: a manifest for a module, and a configuration file for a workspace. [`dagger-module.toml`](#dagger-moduletoml) and [`dagger.toml`](#daggertoml) fill those roles in Dagger 1.0, which can still load `dagger.json`. `dagger workspace migrate` and `dagger module migrate` convert it.
-
-### Toolchain (Dagger 0.x)
-
-A Dagger module that provides ready-to-use functions and checks for common development workflows, installed in a Dagger 0.x `dagger.json`. `dagger workspace migrate` migrates each toolchain as a 1.0 module, installs it in `dagger.toml`, and converts its customizations to [settings](#setting).
-
-### Blueprint
-
-A module installed in a Dagger 0.x module with `dagger init --blueprint`, whose functions that module served as its own.
