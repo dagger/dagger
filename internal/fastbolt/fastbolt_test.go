@@ -15,6 +15,18 @@ import (
 
 func dump(t *testing.T, db *DB) string {
 	t.Helper()
+	var out string
+	if err := db.View(func(tx *Tx) error {
+		out = dumpTx(tx)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// dumpTx is what tx sees of the database, bucket by bucket and in key order.
+func dumpTx(tx *Tx) string {
 	var sb strings.Builder
 	var rec func(b *Bucket, indent string)
 	rec = func(b *Bucket, indent string) {
@@ -29,12 +41,7 @@ func dump(t *testing.T, db *DB) string {
 			return nil
 		})
 	}
-	if err := db.View(func(tx *Tx) error {
-		rec(&tx.root, "")
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	rec(&tx.root, "")
 	return sb.String()
 }
 
@@ -744,6 +751,15 @@ func TestMemoryBytesMatchesTheTreeThroughRandomWrites(t *testing.T) {
 		if got, walked := db.MemoryBytes(), treeBytes(db); got != walked {
 			t.Fatalf("step %d: counted %d, but the tree holds %d", step, got, walked)
 		}
+		// A copy of the database changes none of what it holds, and the writes
+		// that follow it are counted as they were before it.
+		if rng.IntN(6) == 0 {
+			was := dump(t, db)
+			db.compact(false)
+			if now := dump(t, db); now != was {
+				t.Fatalf("step %d: the copy changed what the database holds:\n%s\nbecame\n%s", step, was, now)
+			}
+		}
 	}
 }
 
@@ -756,21 +772,11 @@ func liveHeapBytes() uint64 {
 	return m.HeapAlloc
 }
 
-// A database with the layout of the engine's metadata counts about the heap it
-// takes. Each snapshot is a bucket of small values with a bucket of labels, and
-// each blob a bucket of three values under a digest's name; the counted bytes
-// are compared with the heap a collection finds live. The count is meant to sit
-// within a band of the heap, not to equal it.
-func TestMemoryBytesTracksTheHeapOfTheEnginesMetadata(t *testing.T) {
-	// Not parallel: it reads the whole process's heap.
-	const snapshots = 20000
-	db, err := Open(filepath.Join(t.TempDir(), "meta.db"), 0o600, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	base := liveHeapBytes()
-
+// loadEngineMetadata writes the metadata of snapshots snapshots into db, in
+// transactions of a thousand: each snapshot is a bucket of small values with a
+// bucket of labels, and each blob a bucket of three values under a digest's name.
+func loadEngineMetadata(t *testing.T, db *DB, snapshots int) {
+	t.Helper()
 	for from := 0; from < snapshots; from += 1000 {
 		if err := db.Update(func(tx *Tx) error {
 			snaps, err := tx.CreateBucketIfNotExists([]byte("snapshots"))
@@ -826,9 +832,13 @@ func TestMemoryBytesTracksTheHeapOfTheEnginesMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A read transaction leaves a handle on each bucket version it opens, which
-	// the bucket keeps as long as the version lives, so the heap is measured
-	// after one has read every bucket as the engine's reads do.
+}
+
+// readEngineMetadata reads every bucket loadEngineMetadata made, as the engine's
+// reads do. A read transaction leaves a handle on each bucket version it opens,
+// which the bucket keeps as long as the version lives.
+func readEngineMetadata(t *testing.T, db *DB, snapshots int) {
+	t.Helper()
 	if err := db.View(func(tx *Tx) error {
 		snaps, blobs := tx.Bucket([]byte("snapshots")), tx.Bucket([]byte("blobs"))
 		for i := range snapshots {
@@ -844,6 +854,27 @@ func TestMemoryBytesTracksTheHeapOfTheEnginesMetadata(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A database with the layout of the engine's metadata counts about the heap it
+// takes. Each snapshot is a bucket of small values with a bucket of labels, and
+// each blob a bucket of three values under a digest's name; the counted bytes
+// are compared with the heap a collection finds live. The count is meant to sit
+// within a band of the heap, not to equal it.
+func TestMemoryBytesTracksTheHeapOfTheEnginesMetadata(t *testing.T) {
+	// Not parallel: it reads the whole process's heap.
+	const snapshots = 20000
+	db, err := Open(filepath.Join(t.TempDir(), "meta.db"), 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := liveHeapBytes()
+
+	loadEngineMetadata(t, db, snapshots)
+	// The heap is measured after a read of every bucket, which leaves the
+	// handles the engine's reads leave.
+	readEngineMetadata(t, db, snapshots)
 	heap := liveHeapBytes() - base
 	counted := db.MemoryBytes()
 	runtime.KeepAlive(db)

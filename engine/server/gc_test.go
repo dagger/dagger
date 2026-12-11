@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -1410,4 +1413,72 @@ func TestMemoryReturnerCoalescesRequestsMadeWhileItRuns(t *testing.T) {
 	<-started
 	require.Equal(t, int32(3), runs.Load())
 	release <- struct{}{}
+}
+
+// The return of the memory copies the metadata databases that the prune left
+// holding a part of their entries before it frees the heap: the copy is what
+// lets the free return the spans that the survivors held.
+func TestMemoryReturnerCopiesTheDatabasesBeforeItFrees(t *testing.T) {
+	t.Parallel()
+
+	var order []string
+	returner := &memoryReturner{
+		copyDatabases: func() { order = append(order, "copy") },
+		free:          func() { order = append(order, "free") },
+	}
+	returner.returnNow()
+	require.Equal(t, []string{"copy", "free"}, order)
+}
+
+// openMetadataDBThatLostMostOfItsKeys opens a database like the engine's
+// metadata, as a prune that removed most of the results leaves it: of 2,000
+// keys, one in ten remains.
+func openMetadataDBThatLostMostOfItsKeys(t *testing.T) *bolt.DB {
+	t.Helper()
+	db, err := bolt.Open(filepath.Join(t.TempDir(), "meta.db"), 0o600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	key := func(i int) []byte { return []byte(fmt.Sprintf("snapshot-%04d", i)) }
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		snapshots, err := tx.CreateBucket([]byte("snapshots"))
+		if err != nil {
+			return err
+		}
+		for i := range 2000 {
+			if err := snapshots.Put(key(i), []byte("a value of a few dozen bytes, as a label is")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		snapshots := tx.Bucket([]byte("snapshots"))
+		for i := range 2000 {
+			if i%10 == 0 {
+				continue
+			}
+			if err := snapshots.Delete(key(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	return db
+}
+
+func copiesOf(copies []bolt.Compaction, db *bolt.DB) int {
+	return len(slices.DeleteFunc(slices.Clone(copies), func(c bolt.Compaction) bool { return c.Path != db.Path() }))
+}
+
+// Without a hook, the return copies the databases that are due, and leaves none
+// of them due.
+func TestMemoryReturnerCopiesAMetadataDatabaseThatLostMostOfItsKeys(t *testing.T) {
+	// Not parallel: bolt.CompactDue copies every database that is open and due, so
+	// the return of a parallel test could copy a database before this one looks.
+	first := openMetadataDBThatLostMostOfItsKeys(t)
+	require.Equal(t, 1, copiesOf(bolt.CompactDue(), first), "a database that lost nine tenths of its keys is due")
+
+	second := openMetadataDBThatLostMostOfItsKeys(t)
+	(&memoryReturner{free: func() {}}).returnNow()
+	require.Zero(t, copiesOf(bolt.CompactDue(), second), "the return left a database that was due")
 }

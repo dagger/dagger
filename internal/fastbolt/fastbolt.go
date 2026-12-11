@@ -16,6 +16,10 @@
 // every node it changes; nodes it created itself it changes in place. Commit
 // publishes the new root with one atomic store, so readers take no lock.
 //
+// A prune that deletes most of a database's entries leaves the survivors in the
+// spans they were made in, so the heap cannot give those spans back. The
+// engine then copies the database into new allocations (CompactDue).
+//
 // Allocation is kept low on the paths containerd runs most: a transaction and
 // its root bucket are one object; a read transaction's handles to a bucket are
 // one handle, shared by every reader of that version; a write transaction's
@@ -313,6 +317,12 @@ type DB struct {
 	gen    uint64 // guarded by wmu
 	ids    uint64 // the last bucket id given out; guarded by wmu
 	closed atomic.Bool
+	// freed is the bytes of entries that committed transactions have let go of
+	// since the database was opened or last copied, by deleting them or by
+	// replacing their value (see compact.go). Only a commit adds to it, while it
+	// holds wmu, and a copy resets it under wmu; it is atomic so that CompactDue
+	// can read it without waiting for the writer.
+	freed atomic.Int64
 }
 
 const (
@@ -488,6 +498,9 @@ type Tx struct {
 	// of a bucket its parent holds. A handle that saw an older count looks its
 	// bucket up again before use.
 	relinks uint64
+	// freed is the bytes of entries this write transaction has let go of
+	// (addBytes), which Commit adds to the database's own count.
+	freed int64
 }
 
 func (tx *Tx) ID() int        { return int(tx.gen) }
@@ -533,6 +546,7 @@ func (tx *Tx) Commit() error {
 		return errors.ErrTxNotWritable
 	}
 	tx.db.root.Store(tx.root.data)
+	tx.db.freed.Add(tx.freed)
 	tx.done = true
 	tx.db.wmu.Unlock()
 	for _, fn := range tx.commitHandlers {
@@ -608,14 +622,18 @@ func (b *Bucket) live() bool {
 // addBytes adds delta to the bytes of b's version and of each version above it,
 // for a write that b's mutable has just made to b's version. Mutable made every
 // one of those versions the transaction's own, so none is shared with a
-// committed version.
-func (b *Bucket) addBytes(delta int64) {
+// committed version. freed is the bytes of entries the write let go of, a deleted
+// entry or the old value of a replaced one, which the transaction counts for
+// Commit to add to the database's: the figure that says when a copy of the
+// database is due.
+func (b *Bucket) addBytes(delta, freed int64) {
 	if !b.live() {
 		return
 	}
 	for a := b; a != nil; a = a.parent {
 		a.data.bytes += delta
 	}
+	b.tx.freed += freed
 }
 
 // mutable makes b's data owned by the write transaction, linking the new
@@ -698,7 +716,7 @@ func (b *Bucket) create(key []byte) *Bucket {
 	nd := &bucketData{gen: b.tx.gen, id: b.tx.db.ids, bytes: bucketDataBytes}
 	k := bytes.Clone(key)
 	d.root = upsert(d.root, k, k, uint32(len(k)), nd, prio(k), b.tx.gen)
-	b.addBytes(nodeBytes + heapBytes(len(k)) + bucketDataBytes)
+	b.addBytes(nodeBytes+heapBytes(len(k))+bucketDataBytes, 0)
 	b.tx.relinks++
 	b.seen = b.tx.relinks
 	c := b.tx.handle()
@@ -735,7 +753,8 @@ func (b *Bucket) DeleteBucket(key []byte) error {
 	}
 	d := b.mutable()
 	d.root = remove(d.root, key, b.tx.gen)
-	b.addBytes(-(nodeBytes + heapBytes(len(n.kv)) + n.bkt.bytes))
+	freed := nodeBytes + heapBytes(len(n.kv)) + n.bkt.bytes
+	b.addBytes(-freed, freed)
 	b.tx.relinks++
 	b.seen = b.tx.relinks
 	return nil
@@ -784,9 +803,9 @@ func (b *Bucket) Put(key []byte, value []byte) error {
 	}
 	d.root = upsert(d.root, kv[:len(key)], kv, uint32(len(key)), nil, p, b.tx.gen)
 	if n != nil {
-		b.addBytes(heapBytes(len(kv)) - heapBytes(oldLen))
+		b.addBytes(heapBytes(len(kv))-heapBytes(oldLen), heapBytes(oldLen))
 	} else {
-		b.addBytes(nodeBytes + heapBytes(len(kv)))
+		b.addBytes(nodeBytes+heapBytes(len(kv)), 0)
 	}
 	return nil
 }
@@ -804,7 +823,8 @@ func (b *Bucket) Delete(key []byte) error {
 	}
 	d := b.mutable()
 	d.root = remove(d.root, key, b.tx.gen)
-	b.addBytes(-(nodeBytes + heapBytes(len(n.kv))))
+	freed := nodeBytes + heapBytes(len(n.kv))
+	b.addBytes(-freed, freed)
 	return nil
 }
 
