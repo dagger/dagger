@@ -93,6 +93,42 @@ Dagger rewrites it to `main` the next time it edits the configuration.
 
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
+## `[[modules.<name>.schema-overlay]]`
+
+Each entry gives one argument of a module's function a new default value. A call that passes the argument keeps the value it passes. A constructor argument takes a [module setting](#modulesname) instead.
+
+```toml
+[modules.greetings]
+source = "./greetings"
+
+[[modules.greetings.schema-overlay]]
+object = "Greetings"
+function = "hello"
+argument = "greeting"
+default-value = "Bonjour"
+
+[[modules.greetings.schema-overlay]]
+object = "Greetings"
+function = "publish"
+argument = "token"
+default-value = "env://REGISTRY_TOKEN"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `object` | string | Object that defines the function, spelled as in the module's code or as in the API. Required. |
+| `function` | string | Function that takes the argument. Required. |
+| `argument` | string | Argument to give a new default. It must be optional or have a default in the module's code. Required. |
+| `default-value` | any | New default value, of the argument's own type: an `Int` takes `8`, not `"8"`. Required. |
+
+A string, number, boolean, enum or list value becomes the argument's default in the module's schema, so `dagger call --help` shows it. Anyone who loads the schema can read it.
+
+An argument of an object type, such as `Directory` or `Secret`, takes the same strings as a module setting: a path such as `./src`, or `env://NAME` for a secret. A `Secret` takes a reference, never plain text. The schema shows the argument as optional, with no default. When a call omits it, the engine resolves the string in the workspace of the client that runs Dagger and passes the object to the function. The object is not an argument of the call, so the call's ID does not hold it. The function can still return what it receives.
+
+The overlay applies to the module as the workspace loads it, and to the [generated clients](../client-libraries/index.mdx) of the module that `dagger.toml` declares by a local path, such as `./greetings`. A module that depends on it keeps the defaults in its code.
+
+An entry fails the module's load when it omits a key, names a missing function or argument, names a required argument, or gives a value of another type. The error names the entry, such as `modules.greetings.schema-overlay[1]`.
+
 ## `[sdks.<name>]`
 
 ```toml
@@ -160,8 +196,11 @@ source = "github.com/acme/notify"
 | Key | Type | Description |
 | --- | --- | --- |
 | `modules.<name>.settings` | table | Settings that shadow the module's `[modules.<name>.settings]` key by key. |
+| `modules.<name>.schema-overlay` | array | Schema overlay entries. Each replaces the module's entry for the same argument, or adds one. |
 | `modules.<name>.source` | string | Installs a module only in this environment. |
 | `modules.<name>.pin` | string | Resolved version for `source`. |
+
+An environment's schema overlay entry replaces the module's entry only when it names the object the same way, apart from case, `-` and `_`. The API name of an object can carry the module's name, such as `GreetingsHelper` for `Helper`, and does not match the name in the code.
 
 An overlay that names a module missing from `[modules]` must give it a `source`. Write settings into an overlay with `dagger module settings --env <name>`.
 
