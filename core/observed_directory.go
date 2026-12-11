@@ -20,6 +20,8 @@ type ObservedDirectory struct {
 
 func init() {
 	dagql.ObservedType((&ObservedDirectory{}).Type().Name())
+	// An exec is what reads one, through its mount.
+	dagql.ObservedRun((&Container{}).Type().Name(), "withExec")
 }
 
 func (*ObservedDirectory) Type() *ast.Type {

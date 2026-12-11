@@ -29,8 +29,8 @@ type CollectedContent struct {
 	moduleDigests map[*Module]digest.Digest
 
 	// leaveOut, if set, takes each observed directory in the value, whose
-	// contents are then no part of the digest: only that one was here.
-	leaveOut func(context.Context, *call.ID) error
+	// contents are then no part of the digest, and returns what stands for it.
+	leaveOut func(context.Context, *call.ID) (digest.Digest, error)
 
 	digest digest.Digest
 }
@@ -127,10 +127,11 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 		}
 	}
 	if _, ok := dagql.UnwrapAs[*ObservedDirectory](res); ok && content.leaveOut != nil {
-		if err := content.leaveOut(ctx, idp); err != nil {
+		standIn, err := content.leaveOut(ctx, idp)
+		if err != nil {
 			return err
 		}
-		content.hasher.WithString(observedStandIn.String())
+		content.hasher.WithString(standIn.String())
 		return nil
 	}
 	call, err := res.ResultCall()
