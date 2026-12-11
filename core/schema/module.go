@@ -557,6 +557,9 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("ignore").Doc(`Patterns to ignore when loading the contextual argument value.`),
 				dagql.Arg("sourceMap").Doc(`The source map for the argument definition.`),
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
+				// Named so that batch comes after it, which keeps the position
+				// of each argument for SDKs that pass them by position.
+				dagql.Arg("defaultAddress"),
 				dagql.Arg("batch").View(AfterVersion(batchArgVersion)).
 					Doc(`Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.`),
 			),
@@ -1733,7 +1736,9 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
-	Batch          bool `default:"false"`
+	// Unset unless the caller sets it, so no client sends it to an engine
+	// without it.
+	Batch dagql.Optional[dagql.Boolean]
 }) (*core.Function, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1818,7 +1823,7 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 			{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(args.Ignore...))},
 			{Name: "sourceMap", Value: optID(sourceMap)},
 			{Name: "deprecated", Value: optString(args.Deprecated)},
-			{Name: "batch", Value: dagql.Boolean(args.Batch)},
+			{Name: "batch", Value: dagql.Boolean(args.Batch.Valid && args.Batch.Value.Bool())},
 		},
 	}); err != nil {
 		return nil, err

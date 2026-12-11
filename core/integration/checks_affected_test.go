@@ -971,6 +971,8 @@ source = "./shelves-module"
 		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \""+engineVersion+"\"\n[runtime]\nsource = \"dang\"\n").
 		WithNewFile("shelves-module/main.dang", `type Shelves {
   books(ws: Workspace!): Books! { Books(names: ["a", "b"], pages: ws.directory("books", include: ["**"])) }
+  """A collection the books are not in."""
+  notes: Notes! { Notes(names: ["n"]) }
   """Lists the checks that ran, one line each time."""
   runs(at: String!): String! {
     container.from("`+alpineImage+`").
@@ -979,6 +981,13 @@ source = "./shelves-module"
       withExec(["sh", "-c", "sort /runs/log"]).
       stdout
   }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
 }
 type Books @collection {
   pub names: [String!]! @keys
@@ -1083,12 +1092,18 @@ func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) 
 	checkShelves(ctx, t, base.WithNewFile("books/a/page.md", "edited"))
 	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
 
-	// Any other argument is part of what tells a run, so it takes no @batch.
-	out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", "(title: String! @batch)").
-		With(daggerNonNestedExecFail("--progress=report", "check")).
-		CombinedOutput(ctx)
-	require.NoError(t, err)
-	require.Contains(t, out, "@batch is only for a check's required argument of a collection")
+	// Any other argument is part of what tells a run, so it takes no @batch,
+	// and neither does a collection the check is not in.
+	for _, tc := range []struct{ args, err string }{
+		{"(title: String! @batch)", "@batch is only for a check's required argument of a collection"},
+		{"(notes: Notes! @batch)", "@batch takes a collection that encloses the check"},
+	} {
+		out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", tc.args).
+			With(daggerNonNestedExecFail("--progress=report", "check")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, tc.err)
+	}
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of

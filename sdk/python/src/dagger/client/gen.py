@@ -7369,7 +7369,7 @@ class Directory(Type):
     async def sync(
         self,
         *,
-        key_by_content: bool | None = False,
+        key_by_content: bool | None = None,
     ) -> Self:
         """Force evaluation in the engine.
 
@@ -7388,7 +7388,7 @@ class Directory(Type):
             If the API returns an error.
         """
         _args = [
-            Arg("keyByContent", key_by_content, False),
+            Arg("keyByContent", key_by_content, None),
         ]
         return await self._ctx.execute_sync(self, "sync", _args)
 
@@ -9822,8 +9822,8 @@ class Function(Type):
         ignore: list[str] | None = None,
         source_map: "SourceMap | None" = None,
         deprecated: str | None = None,
-        batch: bool | None = False,
         default_address: str | None = "",
+        batch: bool | None = None,
     ) -> Self:
         """Returns the function with the provided argument
 
@@ -9847,12 +9847,12 @@ class Function(Type):
             The source map for the argument definition.
         deprecated:
             If deprecated, the reason or migration path.
+        default_address:
         batch:
             Marks a check's required argument of an enclosing collection as
             one the check takes only to share work with its other items. It is
             left out of what identifies the check's run, so the result must
             not depend on which items it holds.
-        default_address:
         """
         _args = [
             Arg("name", name),
@@ -9863,8 +9863,8 @@ class Function(Type):
             Arg("ignore", [] if ignore is None else ignore, []),
             Arg("sourceMap", source_map, None),
             Arg("deprecated", deprecated, None),
-            Arg("batch", batch, False),
             Arg("defaultAddress", default_address, ""),
+            Arg("batch", batch, None),
         ]
         _ctx = self._select("withArg", _args)
         return Function(_ctx)

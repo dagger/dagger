@@ -10308,11 +10308,11 @@ impl Function {
         if let Some(deprecated) = opts.deprecated {
             query = query.arg("deprecated", deprecated);
         }
-        if let Some(batch) = opts.batch {
-            query = query.arg("batch", batch);
-        }
         if let Some(default_address) = opts.default_address {
             query = query.arg("defaultAddress", default_address);
+        }
+        if let Some(batch) = opts.batch {
+            query = query.arg("batch", batch);
         }
         Function {
             proc: self.proc.clone(),

@@ -3060,7 +3060,7 @@ type Directory implements Exportable & Node & Syncer {
     across any two recipes that produce the same directory. This hashes the
     directory unless it already has a content key.
     """
-    keyByContent: Boolean = false
+    keyByContent: Boolean
   ): ID! @expectedType(name: "Directory")
 
   """
@@ -4267,15 +4267,15 @@ type Function implements Node {
     """If deprecated, the reason or migration path."""
     deprecated: String
 
+    defaultAddress: String = ""
+
     """
     Marks a check's required argument of an enclosing collection as one the
     check takes only to share work with its other items. It is left out of what
     identifies the check's run, so the result must not depend on which items it
     holds.
     """
-    batch: Boolean = false
-
-    defaultAddress: String = ""
+    batch: Boolean
   ): Function!
 
   """Returns the function updated to use the provided cache policy."""

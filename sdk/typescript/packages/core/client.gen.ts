@@ -2498,12 +2498,12 @@ export type FunctionWithArgOpts = {
    * If deprecated, the reason or migration path.
    */
   deprecated?: string
+  defaultAddress?: string
 
   /**
    * Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
    */
   batch?: boolean
-  defaultAddress?: string
 }
 
 export type FunctionWithCachePolicyOpts = {
