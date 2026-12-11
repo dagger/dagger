@@ -2353,6 +2353,9 @@ func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedRes
 	if res == nil {
 		return
 	}
+	if c.resultsByID[res.id] == res {
+		c.noteRemovedLocked(ctx, res)
+	}
 	c.unindexRecipesLocked(res)
 	if len(c.egraphTerms) == 0 && len(c.resultsByID) == 1 && c.resultsByID[res.id] == res {
 		// The last entry, with no term left: the reset clears everything it

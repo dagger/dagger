@@ -332,6 +332,10 @@ type cacheSessionLifecycle struct {
 	// released closes when the session is marked released: before its
 	// in-flight operations finish, unlike releaseDone.
 	released chan struct{}
+
+	// stats counts what the session held at most, and what releasing its
+	// owner scopes freed, for the ownership snapshot.
+	stats cacheSessionStats
 }
 
 type cacheSessionReleasePlan struct {
@@ -374,7 +378,7 @@ func (c *Cache) sessionLifecycle(sessionID string) *cacheSessionLifecycle {
 	if state, ok := c.sessionLifecycles.Load(sessionID); ok {
 		return state.(*cacheSessionLifecycle)
 	}
-	state := &cacheSessionLifecycle{releaseDone: make(chan struct{}), released: make(chan struct{})}
+	state := &cacheSessionLifecycle{releaseDone: make(chan struct{}), released: make(chan struct{}), stats: cacheSessionStats{startedAt: time.Now()}}
 	actual, _ := c.sessionLifecycles.LoadOrStore(sessionID, state)
 	return actual.(*cacheSessionLifecycle)
 }
@@ -956,7 +960,8 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 
 	wcprof.Lock(ctx, &c.sessionMu, sessionsLockIdent)
 	defer c.sessionMu.Unlock()
-	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+	state := c.sessionLifecycle(sessionID)
+	if state.lifecycle.Load()&cacheSessionReleasedBit != 0 {
 		return false, 0, fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
 	if _, found := c.resultsByID[shared.id]; !found {
@@ -969,6 +974,7 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 		return true, len(edges), nil
 	}
 	edges[shared.id] = struct{}{}
+	state.stats.noteEdgeLocked()
 	c.recordClaimSite(ctx, shared)
 	if c.testAfterSessionResultRecord != nil {
 		c.testAfterSessionResultRecord()
@@ -1960,7 +1966,8 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	if plan == nil {
 		return nil
 	}
-	ctx := plan.ctx
+	ctx, _ := withCacheRemoval(plan.ctx, removalSessionEnd)
+	c.freed.sessionsEnded.Add(1)
 	var (
 		rerr       error
 		onReleases []OnReleaseFunc
@@ -2298,6 +2305,7 @@ func (c *Cache) ReleaseRetention(ctx context.Context, res AnyResult) (bool, erro
 	if shared == nil || shared.id == 0 {
 		return false, nil
 	}
+	ctx, _ = withCacheRemoval(ctx, removalRetentionRelease)
 	_, removed, err := c.removePersistedEdge(ctx, shared.id)
 	return removed, err
 }
@@ -3485,6 +3493,8 @@ type Cache struct {
 	// claimSites counts where sessions claim under their own scope, while
 	// the debug server asks for it (cache_debug_claims.go).
 	claimSites claimSites
+	// freed counts what left the cache, and why (cache_debug_freed.go).
+	freed cacheFreedStats
 
 	sqlDB *sql.DB
 	// persistent normalized cache store (disk persistence/import).
@@ -8534,6 +8544,10 @@ func (c *Cache) releaseOngoingCallHandoff(ctx context.Context, oc *ongoingCall) 
 		oc.pendingEdge.created = true
 	}
 	queue, decErr := c.decrementIncomingOwnershipLocked(ctx, oc.res, nil)
+	if len(queue) > 0 {
+		// Only then: a call's handoff is on every call's path.
+		ctx, _ = withCacheRemoval(ctx, removalCallHandoff)
+	}
 	collectReleases, collectErr := c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
 	c.egraphMu.Unlock()
 	oc.handoffHoldActive = false

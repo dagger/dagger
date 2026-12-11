@@ -220,7 +220,7 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 		return report, err
 	}
 
-	pruneCtx := withMetadataPruneContext(ctx)
+	pruneCtx, _ := withCacheRemoval(withMetadataPruneContext(ctx), removalMetadataPrune)
 	checker := newPruneCancellationChecker(pruneCtx)
 	activeRoots, err := c.snapshotSessionResultIDsCancelable(checker)
 	if err != nil {
@@ -398,6 +398,7 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 	if len(policies) == 0 {
 		return report, nil
 	}
+	ctx, _ = withCacheRemoval(ctx, removalDiskPrune)
 	// A blob-backed cache keeps the bytes its disk stage measures, the
 	// distinct blobs of its pool (cache_pool_measure.go): it measures only
 	// when a policy will act on them, to plan what to drop.
