@@ -1975,7 +1975,7 @@ export type DirectoryStatOpts = {
 
 export type DirectorySyncOpts = {
   /**
-   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.
+   * Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory that already has a content key, such as a copy keyed by its arguments, gets this key as well. A directory below the root of its filesystem is keyed by its path in that filesystem as well as its files.
    */
   keyByContent?: boolean
 }
@@ -10264,7 +10264,7 @@ export class Directory extends BaseClient {
 
   /**
    * Force evaluation in the engine.
-   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory.
+   * @param opts.keyByContent Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory. A directory that already has a content key, such as a copy keyed by its arguments, gets this key as well. A directory below the root of its filesystem is keyed by its path in that filesystem as well as its files.
    */
   sync = async (
     opts?: DirectorySyncOpts): Promise<Directory> => {
