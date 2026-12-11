@@ -1162,6 +1162,15 @@ const (
 	// since it got its snapshot; with cacheVolumes.dir, this engine already
 	// mounted the volume.
 	CacheVolumeStateReused = "reused"
+	// CacheVolumeStateFilled: with cacheVolumes.dir, the engine filled the
+	// directory from a copy of the volume that the remote cache service sent,
+	// before its first mount of it. CacheVolumeFromAttr says which run saved
+	// the copy.
+	CacheVolumeStateFilled = "filled"
+	// CacheVolumeFromAttr says which run saved the copy that the volume was
+	// filled from, as the remote cache service names it, on a mount that
+	// reports CacheVolumeStateFilled. (string)
+	CacheVolumeFromAttr = "dagger.io/cache_volume.from"
 )
 
 // Engine cache events (dagger.io/engine.cache).

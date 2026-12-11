@@ -174,6 +174,8 @@ type fakeAdapter struct {
 	ready      chan []uint64
 	readyEnded chan struct{}
 	readyOnce  sync.Once
+	// fillVolumes, if set, is called by FillVolumes.
+	fillVolumes func([]protocol.VolumeCopy, VolumeGetter)
 }
 
 type settledCall struct {
@@ -287,6 +289,12 @@ func (a *fakeAdapter) Settled(period uint64, sessions []protocol.SettleSession) 
 	}
 	a.settleMu.Unlock()
 	a.settled <- settledCall{period: period, sessions: sessions}
+}
+
+func (a *fakeAdapter) FillVolumes(copies []protocol.VolumeCopy, get VolumeGetter) {
+	if a.fillVolumes != nil {
+		a.fillVolumes(copies, get)
+	}
 }
 
 func (a *fakeAdapter) TakeReadyRoots(ctx context.Context) ([]uint64, error) {
@@ -1472,6 +1480,32 @@ func TestOffer(t *testing.T) {
 	reply = conn.next(t)
 	require.Equal(t, protocol.TypeError, reply.Type)
 	require.Equal(t, "no items", decode[protocol.Error](t, reply).Message)
+}
+
+// The copies of the cache volumes the service sends go to the adapter, with the
+// session's downloader, and the engine answers at once.
+func TestFillVolumes(t *testing.T) {
+	adapter := newFakeAdapter()
+	got := make(chan []protocol.VolumeCopy, 1)
+	adapter.fillVolumes = func(copies []protocol.VolumeCopy, get VolumeGetter) {
+		require.NotNil(t, get)
+		got <- copies
+	}
+	s, conn := testSession(t, adapter)
+	copies := []protocol.VolumeCopy{{
+		Volume:  protocol.VolumeName{Namespace: "ns", Key: "go-build", Sharing: "SHARED", Platform: "linux/amd64"},
+		Objects: []protocol.VolumeObject{{Digest: digest.FromString("manifest"), Size: 30, Address: &dagql.BlobAddress{URL: "https://store.example/manifest"}}},
+		From:    "a run",
+	}}
+	s.dispatch(request(t, 7, protocol.TypeFillVolumes, protocol.FillVolumes{Copies: copies}))
+	reply := conn.next(t)
+	require.Equal(t, protocol.TypeFillingVolumes, reply.Type)
+	require.Equal(t, uint64(7), reply.Re)
+	require.Equal(t, copies, <-got)
+
+	s.dispatch(protocol.Envelope{ID: 8, Type: protocol.TypeFillVolumes, Body: json.RawMessage(`{"copies": 3}`)})
+	reply = conn.next(t)
+	require.Equal(t, protocol.TypeError, reply.Type, "a request the engine can't read is answered with an error")
 }
 
 // A request the engine does not serve is answered with an error reply.

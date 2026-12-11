@@ -87,6 +87,79 @@ func TestCacheVolumeDirPressure(t *testing.T) {
 	require.False(t, srv.cacheVolumeDirPressure(t.Context()), "not with GC disabled")
 }
 
+// The cache volume directory is process-wide in core, so these tests do not
+// run in parallel with others that open one.
+func TestInitStateLocationsMakesTheCacheVolumeDirForTheRemoteCache(t *testing.T) {
+	root := t.TempDir()
+	srv := &Server{rootDir: root}
+	require.NoError(t, srv.initStateLocations(config.CacheVolumesConfig{}, false))
+	require.Nil(t, srv.cacheVolumeDir, "without the remote cache, cache volumes are snapshots unless a directory is configured")
+
+	srv = &Server{rootDir: root}
+	require.NoError(t, srv.initStateLocations(config.CacheVolumesConfig{}, true))
+	require.NotNil(t, srv.cacheVolumeDir)
+	resolved, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(resolved, "cache-volumes"), srv.cacheVolumeDir.Dir(), "in the state root, beside the worker state")
+	require.True(t, srv.cacheVolumeDirInState)
+	require.NoError(t, srv.closeCacheVolumeDir())
+
+	srv = &Server{rootDir: root}
+	configured := filepath.Join(t.TempDir(), "elsewhere")
+	require.NoError(t, srv.initStateLocations(config.CacheVolumesConfig{Dir: configured}, true))
+	require.NotNil(t, srv.cacheVolumeDir)
+	require.False(t, srv.cacheVolumeDirInState, "a configured directory is the deployment's")
+	require.NoError(t, srv.closeCacheVolumeDir())
+
+	// A directory the engine can't open does not stop it, unless it was
+	// configured.
+	blocked := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(blocked, "cache-volumes"), nil, 0o600))
+	srv = &Server{rootDir: blocked}
+	require.NoError(t, srv.initStateLocations(config.CacheVolumesConfig{}, true))
+	require.Nil(t, srv.cacheVolumeDir, "cache volumes stay snapshots")
+	require.False(t, srv.cacheVolumeDirInState)
+	srv = &Server{rootDir: blocked}
+	require.Error(t, srv.initStateLocations(config.CacheVolumesConfig{Dir: filepath.Join(blocked, "cache-volumes")}, true))
+}
+
+func TestShutdownCollectionSkipsTheCacheVolumeDirOfADiscardedState(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		inState, discarded bool
+		collected          bool
+	}{
+		{"configured, state discarded", false, true, true},
+		{"in the state, state kept", true, false, true},
+		{"in the state, state discarded", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &Server{rootDir: t.TempDir(), localCacheGCEnabled: true, stateDiscarded: tc.discarded}
+			cfg := config.CacheVolumesConfig{CapacityBytes: 1000}
+			if !tc.inState {
+				cfg.Dir = filepath.Join(t.TempDir(), "cache-volumes")
+			}
+			require.NoError(t, srv.initStateLocations(cfg, true))
+			t.Cleanup(func() { _ = srv.closeCacheVolumeDir() })
+			require.Equal(t, tc.inState, srv.cacheVolumeDirInState)
+
+			pin, err := srv.cacheVolumeDir.Acquire(t.Context(), cachevolumedir.Identity{Key: "k"}, true, nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(pin.Path(), "data"), make([]byte, 64<<10), 0o644))
+			pin.Release()
+
+			require.NoError(t, srv.collectCacheVolumeDirAtShutdown(t.Context()))
+			entries, _, err := srv.cacheVolumeDir.Usage(t.Context())
+			require.NoError(t, err)
+			if tc.collected {
+				require.Empty(t, entries, "a volume over the capacity is removed")
+			} else {
+				require.Len(t, entries, 1, "the stop does not measure and collect a directory that goes away with the state")
+			}
+		})
+	}
+}
+
 func TestInitCacheVolumeDirFallsBackWhenOwned(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "cache-volumes")

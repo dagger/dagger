@@ -142,9 +142,14 @@ type Server struct {
 	contentStore         *containerdsnapshot.Store
 
 	// cacheVolumeDir is the cache volume directory this engine owns, when
-	// cache volumes are directories (cacheVolumes.dir); nil otherwise.
+	// cache volumes are directories (cacheVolumes.dir, or the engine has the
+	// remote cache); nil otherwise.
 	cacheVolumeDir  *cachevolumedir.Store
 	cacheVolumesCfg config.CacheVolumesConfig
+	// cacheVolumeDirInState says the directory is the one the engine made in
+	// its state root, because it has the remote cache and no directory was
+	// configured.
+	cacheVolumeDirInState bool
 	// cacheVolumeDirDiskStat overrides disk.GetDiskStat for the cache volume
 	// directory when set, for tests.
 	cacheVolumeDirDiskStat func(string) (disk.DiskStat, error)
@@ -357,7 +362,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	// setup directories and paths
 	//
 
-	if err := srv.initStateLocations(cfg.CacheVolumes); err != nil {
+	if err := srv.initStateLocations(cfg.CacheVolumes, opts.RemoteCacheIntegration != nil); err != nil {
 		return nil, err
 	}
 
@@ -616,12 +621,18 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 }
 
 // initStateLocations sets up where the engine keeps its state: the state root
-// and its paths, and the cache volume directory when one is configured.
-func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig) error {
+// and its paths, and the cache volume directory when one is configured, or
+// when the engine has the remote cache, which fills the directory's volumes
+// from other engines' copies.
+func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig, remoteCache bool) error {
 	if err := srv.initRootPaths(); err != nil {
 		return err
 	}
 	logStateFilesystem(srv.rootDir)
+	if remoteCache && cacheVolumes.Dir == "" {
+		srv.initDefaultCacheVolumeDir(cacheVolumes)
+		return nil
+	}
 	return srv.initCacheVolumeDir(cacheVolumes)
 }
 
@@ -1318,7 +1329,7 @@ func (srv *Server) collectAtStop(ctx context.Context, stopPhase func(string, fun
 				err = fmt.Errorf("failed to prune local cache during graceful shutdown: %w", gcErr)
 			}
 		})
-	case srv.stateDiscarded && srv.cacheVolumeDir != nil:
+	case srv.stateDiscarded && srv.cacheVolumeDirOutlivesEngine():
 		stopPhase("collect cache volume directory", func() {
 			if gcErr := srv.collectCacheVolumeDirAtShutdown(ctx); gcErr != nil {
 				err = fmt.Errorf("failed to collect cache volume directory during graceful shutdown: %w", gcErr)
