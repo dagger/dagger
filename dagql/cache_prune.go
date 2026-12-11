@@ -113,6 +113,12 @@ func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry, c
 	read := c.readGraphAs(workUpkeep)
 	defer read.Unlock()
 	for id, frame := range frames {
+		// a label can decode its receiver's frame, so this loop checks too
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
 		labels[id] = c.cacheUsageDagqlCallOfLocked(frame)
 	}
 	return labels, nil
