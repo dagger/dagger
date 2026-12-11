@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -247,19 +249,32 @@ func percentOf(n, pct int64) int64 {
 }
 
 // memoryReturner hands the heap pages a prune freed back to the operating
-// system, since the Go runtime keeps them until its scavenger returns them.
-// The zero value is ready to use. free is debug.FreeOSMemory unless a test
-// sets it.
+// system, since the Go runtime keeps them until its scavenger returns them. A
+// prune that removed results also left the metadata databases of containerd
+// with a part of their entries, spread over the spans that those entries were
+// made in, so the pages cannot be returned while the survivors keep the spans:
+// the return begins by copying the databases that let go of enough into new
+// allocations, which can fill the holes of spans in use (bolt.CompactDue).
+//
+// The zero value is ready to use. free is debug.FreeOSMemory unless a test sets
+// it, and copyDatabases is copyMetadataDatabases unless a test sets it.
 type memoryReturner struct {
-	free func()
+	free          func()
+	copyDatabases func()
 
 	mu      sync.Mutex
 	running bool
 	again   bool
 }
 
-// returnNow returns the memory on the calling goroutine.
+// returnNow copies the databases that are due and returns the memory, on the
+// calling goroutine.
 func (r *memoryReturner) returnNow() {
+	copyDatabases := r.copyDatabases
+	if copyDatabases == nil {
+		copyDatabases = copyMetadataDatabases
+	}
+	copyDatabases()
 	free := r.free
 	if free == nil {
 		free = debug.FreeOSMemory
@@ -267,6 +282,25 @@ func (r *memoryReturner) returnNow() {
 	started := time.Now()
 	free()
 	slog.Info("returned freed memory to the operating system", "duration", time.Since(started))
+}
+
+// copyMetadataDatabases copies each metadata database that has let go of as many
+// bytes of entries as it holds (bolt.CompactDue), and logs each copy: the time its
+// writer lock was held, and copyBytes, the bytes the copy's objects take by the
+// count's model, which estimates what the heap holds twice while the old version
+// and the new one are both live.
+func copyMetadataDatabases() {
+	for _, c := range bolt.CompactDue() {
+		slog.Info("prune copied a metadata database",
+			"database", filepath.Base(c.Path),
+			"entries", c.Entries,
+			"buckets", c.Buckets,
+			"freedBytes", c.Freed,
+			"heldBytes", c.Held,
+			"copyBytes", c.Bytes,
+			"lockWait", c.Wait,
+			"lockHeld", c.Hold)
+	}
 }
 
 // returnLater returns the memory on another goroutine, and never makes its
