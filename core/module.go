@@ -1709,32 +1709,32 @@ func (mod *Module) ValidateBatchArgs() error {
 				if !arg.Batch {
 					continue
 				}
-				var problem string
-				switch {
-				case !fn.IsCheck || !argRequired(arg) || !mod.isCollectionType(arg.TypeDef.Self()):
-					problem = "@batch is only for a check's required argument of a collection"
-				case mod.reachedOutside(obj.Name, arg.TypeDef.Self().ToType().Name()):
-					problem = fmt.Sprintf("@batch takes a collection that encloses the check, and %s is reached outside %s",
-						obj.Name, arg.TypeDef.Self().ToType().Name())
-				default:
-					continue
+				collection := mod.collectionOf(arg.TypeDef.Self())
+				if !fn.IsCheck || !argRequired(arg) || collection == nil {
+					return batchArgError(obj, fn, arg, "@batch is only for a check's required argument of a collection")
 				}
-				return fmt.Errorf("object %q function %q arg %q: %s", obj.OriginalName, fn.OriginalName, arg.OriginalName, problem)
+				main, ok := mod.MainObject()
+				if !ok || !mod.reaches(main.Name, collection.Name, "") || !mod.reaches(collection.Name, obj.Name, "") {
+					return batchArgError(obj, fn, arg, fmt.Sprintf("@batch takes a collection that encloses the check, and %s is not reached through %s", obj.OriginalName, collection.OriginalName))
+				}
+				if mod.reaches(main.Name, obj.Name, collection.Name) {
+					return batchArgError(obj, fn, arg, fmt.Sprintf("@batch takes a collection that encloses the check, and %s is reached outside %s", obj.OriginalName, collection.OriginalName))
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// reachedOutside reports whether the module's artifacts reach its object named
-// target from its main object other than through the collection named
-// collection, by the fields and functions ModTreeNode.Children follows and by
-// the items of collections.
-func (mod *Module) reachedOutside(target, collection string) bool {
-	main, ok := mod.MainObject()
-	if !ok {
-		return false
-	}
+func batchArgError(obj *ObjectTypeDef, fn *Function, arg *FunctionArg, problem string) error {
+	return fmt.Errorf("object %q function %q arg %q: %s", obj.OriginalName, fn.OriginalName, arg.OriginalName, problem)
+}
+
+// reaches reports whether the module's artifacts reach its object named target
+// from the one named from, without entering the one named without, by the
+// fields and functions ModTreeNode.Children follows and by the items of
+// collections.
+func (mod *Module) reaches(from, target, without string) bool {
 	objects := make(map[string]*ObjectTypeDef, len(mod.ObjectDefs))
 	for _, def := range mod.ObjectDefs {
 		obj := def.Self().AsObject.Value.Self()
@@ -1746,8 +1746,8 @@ func (mod *Module) reachedOutside(target, collection string) bool {
 			queue = append(queue, self.ToType().Name())
 		}
 	}
-	queue = append(queue, main.Name)
-	seen := map[string]bool{collection: true}
+	queue = append(queue, from)
+	seen := map[string]bool{without: true}
 	for len(queue) > 0 {
 		name := queue[0]
 		queue = queue[1:]
@@ -1778,16 +1778,19 @@ func (mod *Module) reachedOutside(target, collection string) bool {
 	return false
 }
 
-// isCollectionType reports whether typeDef is one of the module's collections.
-func (mod *Module) isCollectionType(typeDef *TypeDef) bool {
+// collectionOf returns the module's collection that typeDef names, or nil.
+func (mod *Module) collectionOf(typeDef *TypeDef) *ObjectTypeDef {
 	if typeDef.Kind != TypeDefKindObject {
-		return false
+		return nil
 	}
 	name := typeDef.ToType().Name()
-	return slices.ContainsFunc(mod.ObjectDefs, func(def dagql.ObjectResult[*TypeDef]) bool {
+	for _, def := range mod.ObjectDefs {
 		obj := def.Self().AsObject.Value.Self()
-		return obj.Name == name && obj.Collection != nil && obj.Collection.Enabled
-	})
+		if obj.Name == name && obj.Collection != nil && obj.Collection.Enabled {
+			return obj
+		}
+	}
+	return nil
 }
 
 // externalTypeDep returns the name of the dependency module that owns the given
