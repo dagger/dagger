@@ -226,3 +226,14 @@ func TestServiceEndpointPayloadRoundTrip(t *testing.T) {
 	require.NotNil(t, backZero.TCPPort)
 	require.Equal(t, 0, *backZero.TCPPort)
 }
+
+func TestPortForwardFrontendZero(t *testing.T) {
+	t.Parallel()
+	zero, other := 0, 8000
+	// The Go SDK always sends a frontend: 0 is not set.
+	require.Equal(t, 9001, PortForward{Backend: 9001, Frontend: &zero}.FrontendOrBackendPort())
+	require.Equal(t, 9001, PortForward{Backend: 9001}.FrontendOrBackendPort())
+	require.Equal(t, 8000, PortForward{Backend: 9001, Frontend: &other}.FrontendOrBackendPort())
+	ep := NewServiceEndpoint(&Socket{Kind: SocketKindHostIP, PortForwardVal: PortForward{Backend: 9001, Frontend: &zero}})
+	require.Equal(t, 9001, *ep.EffectiveTCPPort())
+}

@@ -2,7 +2,7 @@ package core
 
 // These tests cover services as sets of named endpoints (dagger/dagger#15460):
 // default endpoints, endpoint settings and forward levels, composition,
-// bindings, Host.tunnel and the API views before v1.0.0-beta.32.
+// bindings, Host.tunnel and the API views before v1.0.0-beta.33.
 //
 // See also:
 // - services_test.go: service lifecycle and networking.
@@ -674,7 +674,7 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 		svc := one.WithEndpoint("count", q.Container().From(alpineImage).
 			AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"echo"}}).WithTCPPort(80))
 		_, err := bindingOutput(ctx, c, "app", svc, "true")
-		requireErrOut(t, err, "port 80")
+		requireErrOut(t, err, "same TCP port 80")
 	})
 
 	t.Run("unix path conflict fails", func(ctx context.Context, t *testctx.T) {
@@ -1007,6 +1007,14 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 			"{"+fmt.Sprintf(ctrQuery, `endpoint(port: 80)`)+"}", nil,
 			dagger.WithVersionOverride("v1.0.0-beta.32"))
 		require.NoError(t, err)
+	})
+
+	// v1.0.0-beta.33 is the first view with endpoint(name).
+	t.Run("v1.0.0-beta.33 has the new form", func(ctx context.Context, t *testctx.T) {
+		_, err := testutil.Query[oldEndpoint](t,
+			"{"+fmt.Sprintf(ctrQuery, `endpoint(port: 80)`)+"}", nil,
+			dagger.WithVersionOverride("v1.0.0-beta.33"))
+		requireErrOut(t, err, `Unknown argument "port"`)
 	})
 
 	t.Run("the new view has endpoint(name)", func(ctx context.Context, t *testctx.T) {

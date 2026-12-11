@@ -1,7 +1,7 @@
 package core
 
 // Helpers for tests that used Service.endpoint(port, scheme) and
-// Host.tunnel(service, native, ports), the forms before v1.0.0-beta.32.
+// Host.tunnel(service, native, ports), the forms before v1.0.0-beta.33.
 
 import (
 	"context"
