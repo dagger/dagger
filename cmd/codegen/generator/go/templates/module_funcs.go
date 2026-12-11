@@ -162,6 +162,27 @@ func (ps *parseState) parseGoFunc(parentType *types.Named, fn *types.Func) (*fun
 	return spec, nil
 }
 
+// defaultValueJSON is the argument's default value as the API takes it: an
+// enum's by the name of its member.
+func (spec paramSpec) defaultValueJSON() (string, error) {
+	if enumType, ok := spec.typeSpec.(*parsedEnumTypeReference); ok {
+		v, ok := spec.defaultValue.(string)
+		if !ok {
+			return "", fmt.Errorf("unknown enum value %v", spec.defaultValue)
+		}
+		res := enumType.lookup(v)
+		if res == nil {
+			return "", fmt.Errorf("unknown enum value %q", v)
+		}
+		return strconv.Quote(res.name), nil
+	}
+	v, err := json.Marshal(spec.defaultValue)
+	if err != nil {
+		return "", fmt.Errorf("could not encode default value %q: %w", spec.defaultValue, err)
+	}
+	return string(v), nil
+}
+
 type funcTypeSpec struct {
 	isCollectionGet bool
 	name            string
@@ -263,23 +284,9 @@ func (spec *funcTypeSpec) TypeDefCode() (*Statement, error) {
 			argOptsCode = append(argOptsCode, Id("SourceMap").Op(":").Add(argSpec.sourceMap.TypeDefCode()))
 		}
 		if argSpec.hasDefaultValue {
-			var defaultValue string
-			if enumType, ok := argSpec.typeSpec.(*parsedEnumTypeReference); ok {
-				v, ok := argSpec.defaultValue.(string)
-				if !ok {
-					return nil, fmt.Errorf("unknown enum value %v", argSpec.defaultValue)
-				}
-				res := enumType.lookup(v)
-				if res == nil {
-					return nil, fmt.Errorf("unknown enum value %q", v)
-				}
-				defaultValue = strconv.Quote(res.name)
-			} else {
-				v, err := json.Marshal(argSpec.defaultValue)
-				if err != nil {
-					return nil, fmt.Errorf("could not encode default value %q: %w", argSpec.defaultValue, err)
-				}
-				defaultValue = string(v)
+			defaultValue, err := argSpec.defaultValueJSON()
+			if err != nil {
+				return nil, err
 			}
 			argOptsCode = append(argOptsCode, Id("DefaultValue").Op(":").Id("dagger").Dot("JSON").Call(Lit(defaultValue)))
 		}
