@@ -639,11 +639,13 @@ func (lazy *MacWorkspaceLazy) runMacContainerAction(ctx context.Context, dir *Di
 	if err := state.stageCopies(ctx); err != nil {
 		return err
 	}
-	packed, err := packMacWorkspace(ctx, lazy.Parent)
-	if err != nil {
-		return err
-	}
-	defer packed.Close()
+	return withMacActionWorkspace(ctx, lazy.Parent, allowShared, func(packed *macexec.WorkspaceInput) error {
+		return lazy.runPreparedMacContainerAction(ctx, dir, &state, packed, allowShared)
+	})
+}
+
+func (lazy *MacWorkspaceLazy) runPreparedMacContainerAction(ctx context.Context, dir *Directory, state *resolvedMacState, packed *macexec.WorkspaceInput, allowShared bool) error {
+	lease := state.lease
 	ctx, bindings, detach, err := startMacServiceBindings(ctx, lazy.Services)
 	if err != nil {
 		return err

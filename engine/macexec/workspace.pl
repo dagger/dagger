@@ -32,6 +32,48 @@ sub reserve_input_paths {
     close $manifest or die "Close Mac input paths: $!\n";
 }
 
+sub extract_input_tree {
+    my ($control, @extract) = @_;
+    open my $headers, "<", "$control/input-headers" or die "Read Mac input headers: $!\n";
+    open my $digests, "<", "$control/input-digests" or die "Read Mac input digests: $!\n";
+    open my $archive, "|-", @extract or die "Start Mac workspace extraction: $!\n";
+    local $SIG{PIPE} = 'IGNORE';
+    my $pax_size;
+    while (my $header = read_tar_bytes($headers, 512)) {
+        print {$archive} $header or die "Write Mac workspace header: $!\n";
+        if ($header eq "\0" x 512) {
+            my $end = read_tar_bytes($headers, 512);
+            $end eq "\0" x 512 or die "Invalid Mac input archive end\n";
+            print {$archive} $end or die "Finish Mac workspace archive: $!\n";
+            last;
+        }
+        my ($kind, $size) = tar_header_entry($header);
+        if ($kind eq "0" || $kind eq "\0") {
+            $size = $pax_size if defined $pax_size;
+            $pax_size = undef;
+            my $digest = unpack("H*", read_tar_bytes($digests, 32));
+            my $file = "$control/input-blobs/" . substr($digest, 0, 2) . "/$digest";
+            open my $payload, "<", $file or die "Read Mac input payload $digest: $!\n";
+            -s $payload == $size or die "Invalid size for Mac input payload $digest\n";
+            copy_tar_bytes($payload, $archive, $size);
+            print {$archive} "\0" x ((512 - $size % 512) % 512) or die "Pad Mac input payload: $!\n";
+            close $payload or die "Close Mac input payload: $!\n";
+        } elsif ($kind eq "x") {
+            my $data = read_tar_bytes($headers, $size);
+            $pax_size = tar_pax_size($data);
+            my $padding = read_tar_bytes($headers, (512 - $size % 512) % 512);
+            print {$archive} $data, $padding or die "Write Mac input extended records: $!\n";
+        } else {
+            die "Unsupported Mac workspace file type $kind\n" unless $kind =~ /^[125]$/ && $size == 0;
+            $pax_size = undef;
+        }
+    }
+    read($digests, my $end, 1) == 0 or die "Unexpected Mac input digest data\n";
+    close $digests or die "Close Mac input digests: $!\n";
+    close $headers or die "Close Mac input headers: $!\n";
+    close $archive or die "Extract Mac workspace: $?\n";
+}
+
 sub exec_command {
     my ($secret_file, @args) = @_;
     if (length $secret_file) {
@@ -274,8 +316,12 @@ my @tar = ("/usr/bin/tar", "--xattrs", "--no-mac-metadata", "--no-acls", "--no-f
 mkdir $workspace or die "Create Mac workspace: $!\n";
 
 reserve_input_paths("$control/input.paths", $workspace);
-system(@tar, "-xp", "--no-same-owner", "-f", "$control/input.tar", "-C", $workspace) == 0
-    or die "Extract Mac workspace: $?\n";
+my @extract = (@tar, "-xp", "--no-same-owner", "-C", $workspace, "-f");
+if (-f "$control/input-headers") {
+    extract_input_tree($control, @extract, "-");
+} else {
+    system(@extract, "$control/input.tar") == 0 or die "Extract Mac workspace: $?\n";
+}
 exit 0 if @ARGV == 1 && $ARGV[0] eq "--stage-only";
 my $hold_failure = defined $container_root && @ARGV && $ARGV[0] eq "--hold-failure";
 shift @ARGV if $hold_failure;
@@ -369,44 +415,20 @@ sub capture_workspace_tree {
             print {$headers} $header, read_tar_bytes($stream, 512) or die "Write Mac workspace headers: $!\n";
             last;
         }
-        my $kind = substr($header, 156, 1);
-        my $octal_size = substr($header, 124, 12);
-        my $size;
-        if (ord(substr($octal_size, 0, 1)) & 0x80) {
-            die "Invalid Mac workspace size\n" if substr($octal_size, 0, 4) ne "\x80\0\0\0";
-            $size = unpack("Q>", substr($octal_size, 4));
-            die "Invalid Mac workspace size\n" if $size > 9223372036854775296;
-        } else {
-            $octal_size =~ /^ *([0-7]+)[\0 ]*$/ or die "Invalid Mac workspace size\n";
-            $size = oct($1);
-        }
+        my ($kind, $size) = tar_header_entry($header);
         print {$headers} $header or die "Write Mac workspace headers: $!\n";
         if ($kind eq "0" || $kind eq "\0") {
             $size = $pax_size if defined $pax_size;
             $pax_size = undef;
             my $name = "$blob_dir/" . $file++;
             open my $payload, ">", $name or die "Create Mac workspace payload: $!\n";
-            my $remaining = $size;
-            while ($remaining > 0) {
-                my $chunk = read_tar_bytes($stream, $remaining > 1048576 ? 1048576 : $remaining);
-                print {$payload} $chunk or die "Write Mac workspace payload: $!\n";
-                $remaining -= length $chunk;
-            }
+            copy_tar_bytes($stream, $payload, $size);
             close $payload or die "Close Mac workspace payload: $!\n";
             publish_control_file($name);
         } elsif ($kind eq "x") {
             my $data = read_tar_bytes($stream, $size);
             print {$headers} $data or die "Write Mac workspace headers: $!\n";
-            while (length $data) {
-                $data =~ /^([1-9][0-9]*) / or die "Invalid Mac workspace PAX record\n";
-                my $length = $1;
-                $length > length($1) + 1 && $length <= length($data)
-                    or die "Invalid Mac workspace PAX record size\n";
-                my $record = substr($data, 0, $length, "");
-                if ($record =~ /^[0-9]+ size=([0-9]+)\n$/) {
-                    $pax_size = 0 + $1;
-                }
-            }
+            $pax_size = tar_pax_size($data);
         } else {
             die "Unsupported Mac workspace file type $kind\n" unless $kind =~ /^[125]$/ && $size == 0;
             $pax_size = undef;
@@ -421,6 +443,45 @@ sub capture_workspace_tree {
     close $stream or die "Capture Mac workspace: $?\n";
     close $headers or die "Close Mac workspace headers: $!\n";
     publish_control_file($index);
+}
+
+sub tar_header_entry {
+    my ($header) = @_;
+    my $kind = substr($header, 156, 1);
+    my $octal_size = substr($header, 124, 12);
+    my $size;
+    if (ord(substr($octal_size, 0, 1)) & 0x80) {
+        die "Invalid Mac workspace size\n" if substr($octal_size, 0, 4) ne "\x80\0\0\0";
+        $size = unpack("Q>", substr($octal_size, 4));
+        die "Invalid Mac workspace size\n" if $size > 9223372036854775296;
+    } else {
+        $octal_size =~ /^ *([0-7]+)[\0 ]*$/ or die "Invalid Mac workspace size\n";
+        $size = oct($1);
+    }
+    return ($kind, $size);
+}
+
+sub tar_pax_size {
+    my ($data) = @_;
+    my $size;
+    while (length $data) {
+        $data =~ /^([1-9][0-9]*) / or die "Invalid Mac workspace PAX record\n";
+        my $length = $1;
+        $length > length($length) + 1 && $length <= length($data)
+            or die "Invalid Mac workspace PAX record size\n";
+        my $record = substr($data, 0, $length, "");
+        $size = 0 + $1 if $record =~ /^[0-9]+ size=([0-9]+)\n$/;
+    }
+    return $size;
+}
+
+sub copy_tar_bytes {
+    my ($source, $dest, $remaining) = @_;
+    while ($remaining > 0) {
+        my $chunk = read_tar_bytes($source, $remaining > 1048576 ? 1048576 : $remaining);
+        print {$dest} $chunk or die "Write Mac workspace payload: $!\n";
+        $remaining -= length $chunk;
+    }
 }
 
 sub read_tar_bytes {

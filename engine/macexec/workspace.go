@@ -43,6 +43,8 @@ type WorkspaceInput struct {
 	dir    string
 	// Byte offsets in input.tar for file contents already on the engine.
 	payloads map[digest.Digest]int64
+	// Native inputs refer to file bodies on an immutable snapshot mount.
+	nativePayloads map[digest.Digest]string
 }
 
 func (w *WorkspaceInput) Close() error { return os.RemoveAll(w.dir) }
@@ -56,27 +58,21 @@ func (w *WorkspaceInput) WriteArchive(dst io.Writer) error {
 func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr error) {
 	ctx, span := startMacSpan(ctx, "Pack Mac workspace")
 	defer endMacSpan(span, &rerr)
-	dir, err := os.MkdirTemp("", "dagger-mac-workspace-")
+	w, err := newWorkspaceInput()
 	if err != nil {
 		return nil, err
 	}
-	w := &WorkspaceInput{dir: dir, payloads: make(map[digest.Digest]int64)}
+	w.payloads = make(map[digest.Digest]int64)
 	defer func() {
 		if rerr != nil {
 			rerr = errors.Join(rerr, w.Close())
 		}
 	}()
-	if err := os.WriteFile(filepath.Join(dir, "workspace.pl"), workspaceScript, 0600); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "simulator.pl"), simulatorScript, 0600); err != nil {
-		return nil, err
-	}
-	f, err := os.Create(filepath.Join(dir, "input.tar"))
+	f, err := os.Create(filepath.Join(w.dir, "input.tar"))
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := os.Create(filepath.Join(dir, "input.paths"))
+	manifest, err := os.Create(filepath.Join(w.dir, "input.paths"))
 	if err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
@@ -106,6 +102,26 @@ func PrepareWorkspace(ctx context.Context, src string) (_ *WorkspaceInput, rerr 
 	return w, nil
 }
 
+func newWorkspaceInput() (_ *WorkspaceInput, rerr error) {
+	dir, err := os.MkdirTemp("", "dagger-mac-workspace-")
+	if err != nil {
+		return nil, err
+	}
+	w := &WorkspaceInput{dir: dir}
+	defer func() {
+		if rerr != nil {
+			rerr = errors.Join(rerr, w.Close())
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(dir, "workspace.pl"), workspaceScript, 0600); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "simulator.pl"), simulatorScript, 0600); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
 // WriteInputArchive writes a canonical tar archive of the files under root.
 func WriteInputArchive(ctx context.Context, root string, dst io.Writer) error {
 	_, _, err := writeWorkspace(ctx, root, dst, io.Discard, nil)
@@ -126,11 +142,43 @@ func (w *archiveWriter) Write(p []byte) (int, error) {
 func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer, payloads map[digest.Digest]int64) (int, int64, error) {
 	archive := &archiveWriter{Writer: dst}
 	tw := tar.NewWriter(archive)
-	links := make(map[fileIdentity]string)
 	copyBuffer := make([]byte, 32*1024)
 	var entries int
 	var bytes int64
-	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+	err := visitWorkspaceInputs(ctx, root, func(h *tar.Header, name string) error {
+		if err := writeWorkspacePath(paths, h); err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			return err
+		}
+		entries++
+		if h.Typeflag != tar.TypeReg {
+			return nil
+		}
+		f, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		var body io.Writer = tw
+		offset := archive.offset
+		hash := sha256.New()
+		if payloads != nil {
+			body = io.MultiWriter(tw, hash)
+		}
+		n, err := io.CopyBuffer(body, workspaceReader{ctx, f}, copyBuffer)
+		if payloads != nil && err == nil {
+			payloads[digest.Digest{Hash: fmt.Sprintf("%x", hash.Sum(nil)), Size: n}] = offset
+		}
+		bytes += n
+		return errors.Join(err, f.Close())
+	})
+	return entries, bytes, errors.Join(err, tw.Close())
+}
+
+func visitWorkspaceInputs(ctx context.Context, root string, visit func(*tar.Header, string) error) error {
+	links := make(map[fileIdentity]string)
+	return filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -161,19 +209,8 @@ func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer, payl
 		if err != nil {
 			return err
 		}
-		h.Format = tar.FormatPAX
 		h.Name = rel
-		if info.IsDir() {
-			h.Name += "/"
-		}
-		h.Uid, h.Gid, h.Uname, h.Gname = 0, 0, "", ""
-		h.Mode &= 01777
-		h.ChangeTime, h.AccessTime = time.Time{}, time.Time{}
-		if rel == "." {
-			// The managed root is synthesized by the Engine. Its mount time is
-			// not metadata supplied by the user.
-			h.ModTime = time.Unix(0, 0)
-		}
+		normalizeWorkspaceInputHeader(h)
 		if h.Typeflag == tar.TypeReg {
 			if id, ok := hardlinkIdentity(info); ok {
 				if first, exists := links[id]; exists {
@@ -187,40 +224,35 @@ func writeWorkspace(ctx context.Context, root string, dst, paths io.Writer, payl
 		if err != nil {
 			return err
 		}
-		if rel != "." {
-			kind := byte('F')
-			if h.Typeflag == tar.TypeDir {
-				kind = 'D'
-			}
-			if _, err := fmt.Fprintf(paths, "%c%s\x00", kind, rel); err != nil {
-				return err
-			}
-		}
-		if err := tw.WriteHeader(h); err != nil {
-			return err
-		}
-		entries++
-		if h.Typeflag != tar.TypeReg {
-			return nil
-		}
-		f, err := os.Open(name)
-		if err != nil {
-			return err
-		}
-		var body io.Writer = tw
-		offset := archive.offset
-		hash := sha256.New()
-		if payloads != nil {
-			body = io.MultiWriter(tw, hash)
-		}
-		n, err := io.CopyBuffer(body, workspaceReader{ctx, f}, copyBuffer)
-		if payloads != nil && err == nil {
-			payloads[digest.Digest{Hash: fmt.Sprintf("%x", hash.Sum(nil)), Size: n}] = offset
-		}
-		bytes += n
-		return errors.Join(err, f.Close())
+		return visit(h, name)
 	})
-	return entries, bytes, errors.Join(err, tw.Close())
+}
+
+func normalizeWorkspaceInputHeader(h *tar.Header) {
+	h.Format = tar.FormatPAX
+	h.Uid, h.Gid, h.Uname, h.Gname = 0, 0, "", ""
+	h.Mode &= 01777
+	h.ChangeTime, h.AccessTime = time.Time{}, time.Time{}
+	if h.Name == "." {
+		// The managed root's mount time is not supplied by the user.
+		h.ModTime = time.Unix(0, 0)
+	}
+	if h.Typeflag == tar.TypeDir {
+		h.Name += "/"
+	}
+}
+
+func writeWorkspacePath(dst io.Writer, h *tar.Header) error {
+	name := strings.TrimSuffix(h.Name, "/")
+	if name == "." {
+		return nil
+	}
+	kind := byte('F')
+	if h.Typeflag == tar.TypeDir {
+		kind = 'D'
+	}
+	_, err := fmt.Fprintf(dst, "%c%s\x00", kind, name)
+	return err
 }
 
 type workspaceReader struct {
@@ -285,12 +317,8 @@ func workspaceAttributes(name string) (map[string]string, error) {
 
 func restoreWorkspaceAttributes(name string, records map[string]string) error {
 	for key, value := range records {
-		encoded, ok := strings.CutPrefix(key, workspaceAttributePrefix)
+		attr, ok := workspaceAttributeName(key)
 		if !ok {
-			continue
-		}
-		attr, err := url.PathUnescape(encoded)
-		if err != nil || !safeWorkspaceAttribute(attr) {
 			continue
 		}
 		data, err := base64.RawStdEncoding.DecodeString(value)
@@ -305,6 +333,15 @@ func restoreWorkspaceAttributes(name string, records map[string]string) error {
 		}
 	}
 	return nil
+}
+
+func workspaceAttributeName(key string) (string, bool) {
+	encoded, ok := strings.CutPrefix(key, workspaceAttributePrefix)
+	if !ok {
+		return "", false
+	}
+	name, err := url.PathUnescape(encoded)
+	return name, err == nil && safeWorkspaceAttribute(name)
 }
 
 type directoryMetadata struct {
