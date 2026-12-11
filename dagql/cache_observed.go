@@ -750,10 +750,15 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 // LoadObserved loads for the session the result candidate was listed with, and
 // counts it used. It reports false when the result's value is no longer the
 // one the candidate's record is of, as after an expired value was replaced, or
-// the session lacks a resource the result requires.
+// the session lacks a resource the result requires, or while a service of the
+// session that reads for itself runs: it may answer this run otherwise than it
+// did the earlier one, or one that had none to ask.
 func (c *Cache) LoadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, fmt.Errorf("load observed result %d: no session to hold it", candidate.ResultID)
+	}
+	if c.MarkServiceReaders(sessionID).Overlapped() {
+		return nil, false, nil
 	}
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
