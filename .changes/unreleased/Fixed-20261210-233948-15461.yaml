@@ -1,0 +1,10 @@
+kind: Fixed
+body: |
+  `dagger module init --path DIR` works when DIR already exists without files
+  the SDK looks for, such as an empty directory, or one with only a README.
+  Reading such a directory with an include filter, on a workspace with
+  uncommitted edits, failed with "stat DIR: no such file or directory".
+time: 2026-12-11T02:39:48Z
+custom:
+  Author: marcosnils
+  PR: "15461"
