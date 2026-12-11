@@ -196,12 +196,25 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 				"watched", edge.Watched, "subscriber", edge.Subscriber, "reason", err)
 		}
 	}
+	// Adoption is best-effort too: a conversation the session cannot attach
+	// (e.g. a check's fixture agent whose model does not route) is skipped
+	// rather than costing the rest of the session. Its runtime stays
+	// re-hydrated, so a chief that binds it still reaches it.
+	adopted := make([]restoredAgent, 0, len(restored))
 	for _, r := range restored {
 		if err := dst.Adopt(ctx, r.entry, r.agentID); err != nil {
-			return fmt.Errorf("attach to restored agent %q (%s): %w", r.entry.Name, r.entry.ID, err)
+			err = fmt.Errorf("attach: %w", err)
+			skipped = append(skipped, fmt.Sprintf("%s: %v", restoreLabel(r.entry), err))
+			warnAgentNotRestored(r.entry, err)
+			continue
 		}
+		adopted = append(adopted, r)
 	}
-	focus, notice, err := selectFocus(restored, req.agent)
+	if len(adopted) == 0 {
+		return fmt.Errorf("no agent in trace %s could be restored:\n  %s",
+			req.traceID, strings.Join(skipped, "\n  "))
+	}
+	focus, notice, err := selectFocus(adopted, req.agent)
 	if err != nil {
 		return err
 	}

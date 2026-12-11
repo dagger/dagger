@@ -48,6 +48,7 @@ type fakeRestoreTarget struct {
 	focused  string
 	adopted  map[string]string // runtime handle -> encoded agent handle
 	failOn   string            // runtime handle whose Rehydrate fails
+	adoptErr string            // runtime handle whose Adopt fails
 	rehydrat map[string]string // runtime handle -> snapshot it was re-hydrated from
 }
 
@@ -76,6 +77,9 @@ func (f *fakeRestoreTarget) Subscribe(_ context.Context, watched, subscriber str
 
 func (f *fakeRestoreTarget) Adopt(_ context.Context, entry dagui.AgentRestore, agentID string) error {
 	f.calls = append(f.calls, "adopt:"+entry.ID)
+	if entry.ID == f.adoptErr {
+		return errors.New("illegal base64 data at input byte 2")
+	}
 	f.adopted[entry.ID] = agentID
 	return nil
 }
@@ -323,6 +327,38 @@ func TestRestoreSkipsARefusedRehydration(t *testing.T) {
 	require.Equal(t, "agent-tests", dst.focused)
 	require.Contains(t, warnings.String(), "interactive (agent-chief)")
 	require.Contains(t, warnings.String(), "already has a runtime entry")
+}
+
+// TestRestoreSkipsARefusedAttach: an agent the session cannot attach (a check's
+// fixture agent whose model does not route) is skipped like one the engine
+// refused to re-hydrate, and is never focused.
+func TestRestoreSkipsARefusedAttach(t *testing.T) {
+	warnings := captureRestoreWarnings(t)
+	src, dst := chiefAndWorkers(), newFakeRestoreTarget()
+	dst.adoptErr = "agent-chief"
+	require.NoError(t, executeRestorePlan(t.Context(), src, dst, restoreRequest()))
+	require.Equal(t, []string{
+		"rehydrate:agent-chief", "rehydrate:agent-scout", "rehydrate:agent-tests",
+		"adopt:agent-chief", "adopt:agent-scout", "adopt:agent-tests",
+		"focus:agent-tests",
+	}, dst.calls)
+	require.Contains(t, warnings.String(), "interactive (agent-chief)")
+	require.Contains(t, warnings.String(), "illegal base64 data")
+}
+
+// TestRestoreFailsWhenNothingCanBeAttached: skipping every attach is still a
+// failed restore, listing why.
+func TestRestoreFailsWhenNothingCanBeAttached(t *testing.T) {
+	src := &fakeRestorePlan{
+		plan:    chiefAndWorkers().plan[:1],
+		anchors: chiefAndWorkers().anchors,
+	}
+	dst := newFakeRestoreTarget()
+	dst.adoptErr = "agent-chief"
+	err := executeRestorePlan(t.Context(), src, dst, restoreRequest())
+	require.ErrorContains(t, err, "no agent in trace")
+	require.ErrorContains(t, err, "interactive (agent-chief): attach: illegal base64 data")
+	require.NotContains(t, dst.calls, "focus:agent-chief")
 }
 
 // TestRestoreFailsWhenNothingCanBeRestored: best-effort degrades a restore,
