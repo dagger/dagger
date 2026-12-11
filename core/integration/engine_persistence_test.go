@@ -386,7 +386,7 @@ func (CachePersistenceSuite) TestDiskPersistenceAcrossRestart(ctx context.Contex
 		upB, tunnelB, b := startEngineWithClientOpts(c, ctx, t, stateKey, clientOpts, engineWithPersistenceTestGC(ctx, t))
 		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
 		// Read the restored result by its handle. A fresh host import would
-		// recreate the XXH3 records and hide their loss across the restart.
+		// recreate the records and hide their loss across the restart.
 		restored := core.Ref[*core.Directory](core.NewQuery(b), hostID)
 		originalToken, err := action(b, restored.Directory("before"))
 		require.NoError(t, err)

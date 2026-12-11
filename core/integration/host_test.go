@@ -73,6 +73,30 @@ func (HostSuite) TestWorkdir(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// A synced directory has the digest of the same tree made in the engine.
+func (HostSuite) TestSyncedDigestMatchesEngineMade(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sub", "file"), []byte("one"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tool"), []byte("two"), 0o755))
+	require.NoError(t, os.Symlink("sub/file", filepath.Join(dir, "link")))
+	// whatever the umask left of the modes
+	for path, mode := range map[string]os.FileMode{"sub": 0o755, "sub/file": 0o644, "tool": 0o755} {
+		require.NoError(t, os.Chmod(filepath.Join(dir, path), mode))
+	}
+
+	want, err := core.NewQuery(c).Container().From(alpineImage).WithExec([]string{"sh", "-c", `
+		mkdir -p /made/sub &&
+		printf one >/made/sub/file && printf two >/made/tool &&
+		chmod 755 /made /made/sub /made/tool && chmod 644 /made/sub/file &&
+		ln -s sub/file /made/link`}).Directory("/made").Digest(ctx)
+	require.NoError(t, err)
+	got, err := core.NewQuery(c).Host().Directory(dir).Digest(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func (HostSuite) TestWorkdirExcludeInclude(ctx context.Context, t *testctx.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("1"), 0o600))
