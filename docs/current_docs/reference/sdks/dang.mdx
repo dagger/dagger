@@ -783,9 +783,12 @@ source = "./path/to/module"
 - `dang.toml` is required, and its Dagger import must declare a concrete version. Dagger refuses the module otherwise.
 - Each `modules` table is one dependency, named by its key. It takes the `source` and optional `pin` of a `[[dependencies]]` entry. Code calls a dependency by its name, as shown in [Module dependencies](#module-dependencies).
 - The `modules` tables belong under the import that declares the Dagger version.
+- A relative `source` is relative to the directory that holds `dang.toml`.
 - The manifest takes no `[[dependencies]]` and no `entrypoint.source`.
 - Engine commands never write `dang.toml`. Change the Dagger version and the dependencies in the file itself.
 - `dagger module client add` needs a Dang SDK release that supports the `native` kind.
+
+An entrypoint of kind `dang` can declare its dependencies the same way, in the `dang.toml` that governs the entrypoint directory. These dependencies feed the entrypoint only. The manifest's `[[dependencies]]` still apply, and Dagger refuses a name declared in both.
 
 ## Workspace inputs
 

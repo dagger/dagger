@@ -159,6 +159,18 @@ func TestModuleMigrationFollowsNativeDangDependencies(t *testing.T) {
 	require.Contains(t, p.writes, "dep/dagger-module.toml")
 }
 
+func TestModuleMigrationFollowsEntrypointDangDependencies(t *testing.T) {
+	p := testModuleMigrationPlanner(t, map[string]string{
+		"app/dagger-module.toml":   "name = \"app\"\n\n[entrypoint]\nkind = \"dang\"\nsource = \"./entrypoint\"\n",
+		"app/entrypoint/dang.toml": "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../../dep\"\n",
+		"dep/dagger.json":          `{"name":"dep","sdk":"go"}`,
+	})
+	p.configPath = ""
+	p.config = nil
+	require.NoError(t, p.requiredModules([]string{"app"}))
+	require.Contains(t, p.writes, "dep/dagger-module.toml")
+}
+
 func TestModuleMigrationConflictsPreserveFiles(t *testing.T) {
 	p := testModuleMigrationPlanner(t, map[string]string{
 		"app/dagger.json":        `{"name":"app","sdk":"go"}`,

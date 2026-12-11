@@ -541,6 +541,27 @@ func (p *moduleMigrationPlanner) inScope(dir string) bool {
 	return true
 }
 
+// dangDependencies reads the dependencies that a dang.toml declares for the
+// module in dir: a native module's, or its Dang entrypoint's.
+func (p *moduleMigrationPlanner) dangDependencies(dir string, cfg *modules.ModuleConfig) ([]*modules.ModuleConfigDependency, error) {
+	if cfg.NativeManifest {
+		dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
+		dangConfig, err := p.readFile(dangConfigPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", dangConfigPath, err)
+		}
+		deps, _, err := dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
+		return deps, err
+	}
+	deps, err := entrypointDangDependenciesFrom(cfg.Entrypoint,
+		func(file string) (bool, error) { return p.files[path.Join(dir, file)], nil },
+		func(file string) ([]byte, error) { return p.readFile(path.Join(dir, file)) })
+	if err != nil {
+		return nil, fmt.Errorf("read module %s: %w", dir, err)
+	}
+	return deps, nil
+}
+
 func (p *moduleMigrationPlanner) module(dir string, explicit, followDependencies bool) error {
 	legacyPath := path.Join(dir, workspace.LegacyModuleConfigFileName)
 	nativePath := path.Join(dir, workspace.ModuleConfigFileName)
@@ -590,17 +611,11 @@ func (p *moduleMigrationPlanner) module(dir string, explicit, followDependencies
 	if err != nil {
 		return fmt.Errorf("read %s: %w", readPath, err)
 	}
-	if cfg.NativeManifest {
-		dangConfigPath := path.Join(dir, dangv2.ConfigFilename)
-		dangConfig, err := p.readFile(dangConfigPath)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", dangConfigPath, err)
-		}
-		cfg.Dependencies, _, err = dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
-		if err != nil {
-			return err
-		}
+	dangDeps, err := p.dangDependencies(dir, cfg)
+	if err != nil {
+		return err
 	}
+	cfg.Dependencies = append(cfg.Dependencies, dangDeps...)
 	if err := p.checkModulePaths(dir, cfg.Source); err != nil {
 		return err
 	}

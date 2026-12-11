@@ -221,6 +221,19 @@ func gitWorkspaceModuleConfig(ctx context.Context, files *core.GitTreeFiles, dir
 				return nil, err
 			}
 		}
+		entrypointDeps, err := entrypointDangDependenciesFrom(src.Entrypoint,
+			func(p string) (bool, error) { return files.Has(path.Join(dir, p)), nil },
+			func(p string) ([]byte, error) {
+				p = path.Join(dir, p)
+				if err := files.Fetch(ctx, []string{p}); err != nil {
+					return nil, err
+				}
+				return files.Read(ctx, p)
+			})
+		if err != nil {
+			return nil, err
+		}
+		src.ConfigDependencies = append(src.ConfigDependencies, entrypointDeps...)
 		return src, nil
 	}
 	return nil, nil

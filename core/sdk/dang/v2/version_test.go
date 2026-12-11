@@ -526,6 +526,46 @@ source = "../prefs"
 	}
 }
 
+func TestModuleDependencies(t *testing.T) {
+	t.Parallel()
+
+	config := []byte(`[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+
+[imports.Dagger.modules.dep]
+source = "../../dep"
+
+[imports.Dagger.modules.sub]
+source = "./sub"
+
+[imports.Dagger.modules.go]
+source = "github.com/dagger/go@v1"
+`)
+	deps, err := ModuleDependencies("entrypoint/dang.toml", "entrypoint", config)
+	require.NoError(t, err)
+	require.Equal(t, []*modules.ModuleConfigDependency{
+		{Name: "dep", Source: "../dep"},
+		{Name: "go", Source: "github.com/dagger/go@v1"},
+		{Name: "sub", Source: "./entrypoint/sub"},
+	}, deps)
+
+	_, err = ModuleDependencies("dang.toml", "", config)
+	require.ErrorContains(t, err, `module "dep" has a relative source`)
+
+	_, err = ModuleDependencies("entrypoint/dang.toml", "entrypoint", []byte("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.dep]\nsource = \"/dep\"\n"))
+	require.ErrorContains(t, err, `module "dep" has an absolute source`)
+
+	deps, err = ModuleDependencies("dang.toml", "", []byte("[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n[imports.Dagger.modules.go]\nsource = \"github.com/dagger/go@v1\"\n"))
+	require.NoError(t, err)
+	require.Equal(t, []*modules.ModuleConfigDependency{{Name: "go", Source: "github.com/dagger/go@v1"}}, deps)
+
+	for _, config := range []string{`dang = "2.5"`, "[imports.Dagger]\ndagger = true\n"} {
+		deps, err := ModuleDependencies("dang.toml", ".", []byte(config))
+		require.NoError(t, err, "a dang.toml without modules needs no Dagger version")
+		require.Empty(t, deps)
+	}
+}
+
 func runEntrypointDirAt(t *testing.T, source, dangVersion string) (dang.ValueScope, error) {
 	t.Helper()
 	ctx := dang.ContextWithImportConfigs(context.Background(), dang.ImportConfig{
