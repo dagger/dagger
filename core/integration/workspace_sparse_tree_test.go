@@ -48,6 +48,11 @@ source = "./settings/base.toml"
 		WithNewFile(".dagger/modules/probe/run.sh", "#!/bin/sh\n", core.DirectoryWithNewFileOpts{Permissions: 0o755}).
 		WithSymlink("run.sh", ".dagger/modules/probe/link").
 		WithNewFile(".dagger/modules/probe/notes.crlf", "one\ntwo\n").
+		// An ordinary file in each directory the order test reads (here and
+		// in unplanned), so that no two repositories hold the same files there
+		// and a read of one is never answered from the cache by a read of
+		// another.
+		WithNewFile(".dagger/modules/probe/nonce.txt", nonce+"\n").
 		WithNewFile(".dagger/modules/probe/sub/keep.txt", "keep\n").
 		WithNewFile(".dagger/modules/probe/sub/other.txt", "other\n").
 		WithSymlink("../../../outside/also.txt", ".dagger/modules/probe/outward").
@@ -59,6 +64,7 @@ source = "./settings/base.toml"
 		// A directory no module reads, so the plan holds none of its files but
 		// its symlink, which leads out of it.
 		WithNewFile("unplanned/inner.txt", "inner\n").
+		WithNewFile("unplanned/nonce.txt", nonce+"\n").
 		WithNewFile("unplanned/sub/deep.txt", "deep\n").
 		WithNewFile("unplanned/dropped.skip", "dropped\n").
 		WithSymlink("../outside/also.txt", "unplanned/escape")

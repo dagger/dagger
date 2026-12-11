@@ -572,9 +572,11 @@ const (
 // otherwise one of the read's own. A filter that selects every file in dir is
 // no different. The copy is rooted at /, so a symlink in dir that leads out of
 // it is a link there from either tree. Its content digest is the hash of its
-// files, and that of a view of dir in the full tree also holds where dir is
-// rooted, so the two are never one result. A dir the commit doesn't have, which
-// fails the same way in both, is read from this one as well.
+// files. That of a view of a subdirectory in the full tree also holds where it
+// is rooted, so for a dir that isn't the repository's root the two are never
+// one result. A copy of the root and the full tree can be one, which is sound,
+// since both hold every file. A dir the commit doesn't have, which fails the
+// same way in both, is read from this one as well.
 //
 // It reads the tree's list, once a session. So a read that runs on an engine
 // holding the tree only as another engine's record unpacks the tree here,
