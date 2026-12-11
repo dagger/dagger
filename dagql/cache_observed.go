@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -17,21 +18,22 @@ import (
 // inputs are the same but for directories the run only read in part, where
 // what it read holds in the new ones too. The cache never takes the two calls
 // for each other, as equivalence is transitive and "one record holds for both"
-// is not. A caller finds the records of a key (ObservedCandidates), decides
-// whether one holds, and loads its result (LoadResultByResultID).
+// is not. A caller makes the key its call shares with such others
+// (ObservedKey), finds the records under it (ObservedCandidates), decides
+// whether one holds, and loads its result (LoadObserved).
 
-// maxObservedRecords bounds the distinct records a lookup finds under one key.
-// A run whose reads vary would otherwise add one each time, and a lookup tries
-// each.
+// maxObservedRecords bounds the results a lookup finds under one key, one for
+// each distinct record. A run whose reads vary would otherwise add one each
+// time, and a lookup tries each.
 const maxObservedRecords = 8
 
 // ObservedRecord is what the run behind a result read of the directories it
 // observed.
 type ObservedRecord struct {
-	// Key is the run's identity without the directories that Reads marks as
-	// replaced. Empty when no lookup may find the record: no directory is
-	// left out of the run's identity, or the run didn't see every read of one
-	// that is.
+	// Key is the run's identity without the directories it observed
+	// (ObservedKey). Empty when no lookup may find the record: no directory
+	// is left out of the run's identity, or the run didn't see every read of
+	// one.
 	Key digest.Digest `json:"key,omitempty"`
 	// Reads is what the run read of each directory it observed.
 	Reads []ObservedReads `json:"reads"`
@@ -43,9 +45,6 @@ type ObservedReads struct {
 	Mount string `json:"mount"`
 	// Source is the content digest of the directory.
 	Source digest.Digest `json:"source"`
-	// Replaced is set when the record's Key leaves this directory out, so that
-	// a lookup has to find that Digest holds in the one it has.
-	Replaced bool `json:"replaced,omitempty"`
 	// Complete is set when the run saw every read of the directory. Without
 	// it, the run may have read anything in it.
 	Complete bool `json:"complete,omitempty"`
@@ -61,14 +60,10 @@ type ObservedReads struct {
 }
 
 // identity is the same for two records that a lookup can't tell apart: they
-// read the same paths of the directories their key leaves out, where those
-// held the same.
+// read the same paths of their directories, where those held the same.
 func (record *ObservedRecord) identity() digest.Digest {
 	h := hashutil.NewHasher()
 	for _, reads := range record.Reads {
-		if !reads.Replaced {
-			continue
-		}
 		h = h.WithString(reads.Mount).WithDelim()
 		for _, paths := range [][]string{reads.Looked, reads.Listed, reads.Absent} {
 			for _, p := range paths {
@@ -102,6 +97,72 @@ func decodeObservedEntry(encoded []byte) (*observedEntry, error) {
 		return nil, err
 	}
 	return &observedEntry{record: record, identity: record.identity(), encoded: encoded}, nil
+}
+
+// observedArgDigest stands for a replaced argument in an ObservedKey.
+var observedArgDigest = digest.FromString("observed")
+
+// ObservedKey is call's identity without the directories that calls on its
+// chain of receivers were given for the run only to observe: runs under one
+// key differ at most in those. The chain is walked from call down to the first
+// receiver follow rejects, and replaced names the argument of a call on it
+// that takes such a directory, or is "". Everything else counts by its content
+// where that is known, so that an input made another way with the same content
+// keeps the key. It is "" when the chain has no replaced argument.
+func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, replaced func(*ResultCall) string) (digest.Digest, error) {
+	chain := []*ResultCall{call}
+	deepest := -1
+	for ref := call.Receiver; ref != nil; ref = chain[len(chain)-1].Receiver {
+		frame := ref.Call
+		if frame == nil {
+			frame = ref.loadSharedCall()
+		}
+		if frame == nil {
+			frame = c.resultCallByResultID(sharedResultID(ref.ResultID))
+		}
+		if frame == nil {
+			return "", fmt.Errorf("missing the call of result %d", ref.ResultID)
+		}
+		if !follow(frame) {
+			break
+		}
+		if replaced(frame) != "" {
+			deepest = len(chain)
+		}
+		chain = append(chain, frame)
+	}
+	if deepest < 0 {
+		return "", nil
+	}
+
+	// A walk of its own, with no frame's memo, sees one state of the inputs.
+	walk := &contentPreferredDigestTraversal{cache: c, noMemos: true}
+	var below digest.Digest
+	for i := deepest; i >= 0; i-- {
+		frame := chain[i]
+		var swapped *ResultCallRef
+		if name := replaced(frame); name != "" {
+			for _, arg := range frame.Args {
+				if arg.Name == name && arg.Value != nil {
+					swapped = arg.Value.ResultRef
+				}
+			}
+		}
+		next, err := frame.digestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+			switch {
+			case ref == swapped:
+				return observedArgDigest, nil
+			case i < deepest && ref == frame.Receiver:
+				return below, nil
+			}
+			return walk.refDigest(ref)
+		})
+		if err != nil {
+			return "", fmt.Errorf("observed key of %s: %w", frame.Field, err)
+		}
+		below = next
+	}
+	return below, nil
 }
 
 type observedSinkKey struct{}
@@ -163,8 +224,9 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord) {
 }
 
 // holdObservedLocked keeps the entry's record and, when it has a key, indexes
-// it, taking from the index the records least recently used past the key's
-// bound. The entries keep those: what their runs read is still true.
+// it. The index holds, under a key, one result for each distinct record, the
+// one used last, and at most maxObservedRecords of them. A result left out of
+// it keeps its record: what its run read is still true.
 func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 	if c.observedByResult == nil {
 		c.observedByResult = make(map[sharedResultID]*observedEntry)
@@ -177,26 +239,28 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 	if c.observedByKey == nil {
 		c.observedByKey = make(map[digest.Digest][]*sharedResult)
 	}
-	c.observedByKey[key] = append(c.observedByKey[key], res)
-	for {
-		used := map[digest.Digest]int64{}
-		for _, other := range c.observedByKey[key] {
-			identity := c.observedByResult[other.id].identity
-			used[identity] = max(used[identity], other.loadPayloadState().lastUsedAtUnixNano)
-		}
-		if len(used) <= maxObservedRecords {
+	lastUsed := func(res *sharedResult) int64 { return res.loadPayloadState().lastUsedAtUnixNano }
+	indexed := c.observedByKey[key]
+	same := slices.IndexFunc(indexed, func(other *sharedResult) bool {
+		return c.observedByResult[other.id].identity == entry.identity
+	})
+	if same >= 0 {
+		if lastUsed(indexed[same]) > lastUsed(res) {
 			return
 		}
-		var oldest digest.Digest
-		for identity, at := range used {
-			if oldest == "" || at < used[oldest] || at == used[oldest] && identity < oldest {
-				oldest = identity
+		indexed = slices.Delete(indexed, same, same+1)
+	}
+	indexed = append(indexed, res)
+	if len(indexed) > maxObservedRecords {
+		oldest := 0
+		for i, other := range indexed {
+			if lastUsed(other) < lastUsed(indexed[oldest]) {
+				oldest = i
 			}
 		}
-		c.observedByKey[key] = slices.DeleteFunc(c.observedByKey[key], func(other *sharedResult) bool {
-			return c.observedByResult[other.id].identity == oldest
-		})
+		indexed = slices.Delete(indexed, oldest, oldest+1)
 	}
+	c.observedByKey[key] = indexed
 }
 
 // dropObservedLocked takes res's record, as when its value goes. Requires
@@ -219,53 +283,97 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	}
 }
 
-// ObservedCandidate is an entry whose record a lookup may find holds.
+// ObservedCandidate is a result whose record a lookup may find holds.
 type ObservedCandidate struct {
 	ResultID uint64
 	Record   *ObservedRecord
+	// entry is the record as it was listed.
+	entry *observedEntry
 }
 
-// ObservedCandidates returns the distinct records under key, each with the
-// entry that used it last, the most recently used first.
+// eligibleObservedLocked reports whether res holds a value a lookup may take.
+// Requires egraphMu.
+func eligibleObservedLocked(res *sharedResult, now int64) bool {
+	return !res.noValueLocked() && (res.expiresAtUnix == 0 || res.expiresAtUnix > now)
+}
+
+// ObservedCandidates returns the results under key, one for each distinct
+// record, the most recently used first.
 func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []ObservedCandidate {
 	now := time.Now().Unix()
 	read := c.readLockGraphGathered(ctx, workOther)
 	defer read.Unlock()
-	type held struct {
-		res  *sharedResult
-		used int64
-	}
-	var entries []held
+	var results []*sharedResult
 	for _, res := range c.observedByKey[key] {
-		if res.noValueLocked() || res.expiresAtUnix != 0 && res.expiresAtUnix <= now {
-			continue
+		if eligibleObservedLocked(res, now) {
+			results = append(results, res)
 		}
-		entries = append(entries, held{res: res, used: res.loadPayloadState().lastUsedAtUnixNano})
 	}
-	slices.SortFunc(entries, func(a, b held) int {
-		return cmp.Or(cmp.Compare(b.used, a.used), cmp.Compare(b.res.id, a.res.id))
+	slices.SortFunc(results, func(a, b *sharedResult) int {
+		return cmp.Or(
+			cmp.Compare(b.loadPayloadState().lastUsedAtUnixNano, a.loadPayloadState().lastUsedAtUnixNano),
+			cmp.Compare(b.id, a.id),
+		)
 	})
-	seen := map[digest.Digest]bool{}
-	var out []ObservedCandidate
-	for _, entry := range entries {
-		observed := c.observedByResult[entry.res.id]
-		if seen[observed.identity] {
-			continue
-		}
-		seen[observed.identity] = true
-		out = append(out, ObservedCandidate{ResultID: uint64(entry.res.id), Record: observed.record})
+	out := make([]ObservedCandidate, 0, len(results))
+	for _, res := range results {
+		entry := c.observedByResult[res.id]
+		out = append(out, ObservedCandidate{ResultID: uint64(res.id), Record: entry.record, entry: entry})
 	}
 	return out
 }
 
-// UseObserved counts the entry numbered resultID used by a lookup that found
-// its record holds, so the key's bound keeps it.
-func (c *Cache) UseObserved(ctx context.Context, resultID uint64) {
+// LoadObserved loads for the session the result candidate was listed with, and
+// counts it used. It reports false when the result's value is no longer the
+// one the candidate's record is of, as after an expired value was replaced, or
+// the session lacks a resource the result requires.
+func (c *Cache) LoadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, bool, error) {
+	if sessionID == "" {
+		return nil, false, fmt.Errorf("load observed result %d: no session to hold it", candidate.ResultID)
+	}
+	op, err := c.beginSessionOperation(sessionID)
+	if err != nil {
+		return nil, false, fmt.Errorf("load observed result %d: %w", candidate.ResultID, err)
+	}
+	res, loadErr := c.loadObserved(ctx, sessionID, dag, candidate)
+	if op.finish(loadErr == nil && res != nil) {
+		return nil, false, fmt.Errorf("load observed result %d: %w: %q", candidate.ResultID, ErrCacheSessionReleased, sessionID)
+	}
+	return res, res != nil, loadErr
+}
+
+func (c *Cache) loadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, error) {
+	lookup, err := c.holdObservedCandidate(ctx, sessionID, candidate)
+	if err != nil || lookup.res == nil {
+		return nil, err
+	}
+	touchSharedResultLastUsed(lookup.res, time.Now().UnixNano())
+	return c.loadSelectedResultByResultID(ctx, sessionID, dag, candidate.ResultID, lookup)
+}
+
+// holdObservedCandidate gives the session the candidate's result, when it is
+// still the one listed. A result a session holds keeps its value, so the check
+// and the hold share one critical section.
+func (c *Cache) holdObservedCandidate(ctx context.Context, sessionID string, candidate ObservedCandidate) (sharedResultLookup, error) {
 	read := c.readLockGraphGathered(ctx, workOther)
 	defer read.Unlock()
-	if res := c.resultsByID[sharedResultID(resultID)]; res != nil {
-		touchSharedResultLastUsed(res, time.Now().UnixNano())
+	res := c.resultsByID[sharedResultID(candidate.ResultID)]
+	if res == nil || c.observedByResult[res.id] != candidate.entry ||
+		!eligibleObservedLocked(res, time.Now().Unix()) ||
+		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
+		return sharedResultLookup{}, nil
 	}
+	requiredGenAtCheck := res.requiredSessionResourcesGen.Load()
+	alreadyTracked, trackedCount, err := c.acquireSessionResultLocked(ctx, sessionID, res)
+	if err != nil {
+		return sharedResultLookup{}, err
+	}
+	return sharedResultLookup{
+		res:                res,
+		requiredGenAtCheck: requiredGenAtCheck,
+		alreadyTracked:     alreadyTracked,
+		trackedCount:       trackedCount,
+	}, nil
 }
 
 // ObservedRecordOf returns the record of res's entry, if it has one.

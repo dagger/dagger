@@ -4783,7 +4783,7 @@ type ongoingCall struct {
 	expiryLimit *expiryLimit
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
-	borrowed                *borrowedResults
+	borrowed *borrowedResults
 	// observed takes the record the resolver gives its result
 	// (SetObservedRecord).
 	observed                *observedSink
