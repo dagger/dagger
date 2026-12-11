@@ -2089,13 +2089,37 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		}
 		runSpec.Args = runSpec.Args.WithVolatile(batch...)
 		authoredFunc := field.Func
+		// A check that returns nothing says all it says by passing, so a pass
+		// can stand for a later run whose observed directories hold what this
+		// one read of them.
+		passes := fun.AuthoredReturnType.Self().Kind == TypeDefKindVoid
+		mod := obj.Module
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &runSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, view call.View) (dagql.AnyResult, error) {
-				result, err := authoredFunc(ctx, receiver, args, view)
+				var observed *checkObservation
+				if passes {
+					var err error
+					observed, err = observeCheck(ctx, mod)
+					if err != nil {
+						slog.WarnContext(ctx, "check's observed inputs are compared in full", "error", err)
+					}
+				}
+				if observed.reuse(ctx) {
+					returnType, ok, err := NewUserMod(mod).ModTypeFor(ctx, authored.ReturnType.Self(), true)
+					if err != nil {
+						return nil, err
+					}
+					if !ok {
+						return nil, fmt.Errorf("check %q: return type not found", fun.Name)
+					}
+					return returnType.ConvertFromSDKResult(ctx, nil)
+				}
+				result, err := authoredFunc(observed.collect(ctx), receiver, args, view)
 				if err != nil {
 					return nil, err
 				}
+				observed.record(ctx)
 				obj, ok := result.(dagql.AnyObjectResult)
 				if !ok {
 					return result, nil

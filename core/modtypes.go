@@ -28,6 +28,10 @@ type CollectedContent struct {
 	// object types were collected, so that each is scoped once.
 	moduleDigests map[*Module]digest.Digest
 
+	// leaveOut, if set, takes each observed directory in the value, whose
+	// contents are then no part of the digest: only that one was here.
+	leaveOut func(context.Context, *call.ID) error
+
 	digest digest.Digest
 }
 
@@ -121,6 +125,13 @@ func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, un
 			typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
 			return typ.CollectContent(ctx, loaded, content)
 		}
+	}
+	if _, ok := dagql.UnwrapAs[*ObservedDirectory](res); ok && content.leaveOut != nil {
+		if err := content.leaveOut(ctx, idp); err != nil {
+			return err
+		}
+		content.hasher.WithString(observedStandIn.String())
+		return nil
 	}
 	call, err := res.ResultCall()
 	if err != nil {

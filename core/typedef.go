@@ -2634,6 +2634,11 @@ type FunctionCall struct {
 	// requests under it, to find a cycle between sessions.
 	waitNode dagql.WaitNode
 
+	// observed collects what the call's work is handed, when its inputs hold
+	// observed directories (dagql.ObservedCollector), carried engine-side
+	// only like readScope, for the same reason.
+	observed *dagql.ObservedCollector
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2848,14 +2853,16 @@ func (fnCall *FunctionCall) WaitNode() dagql.WaitNode {
 
 // ContextForRequests returns ctx carrying what the requests this function
 // call's module makes are made under: the function call as their caller, what
-// their part reads count as, and the run whose work the function call is. A
-// function call that has none of them, such as the nil one of an ordinary exec's
-// client, leaves ctx as it is, so what the exec's own requests carry stays.
+// their part reads count as, what it is handed (dagql.WithObservedCollector),
+// and the run whose work the function call is. A function call that has none of
+// them, such as the nil one of an ordinary exec's client, leaves ctx as it is,
+// so what the exec's own requests carry stays.
 func (fnCall *FunctionCall) ContextForRequests(ctx context.Context) context.Context {
 	if caller := fnCall.CallerRecipe(); caller != "" {
 		ctx = dagql.ContextWithCallerRecipe(ctx, caller)
 	}
 	ctx = dagql.ContextWithReadScope(ctx, fnCall.ReadScope())
+	ctx = dagql.WithObservedCollector(ctx, fnCall.ObservedCollector())
 	return dagql.ContextWithWaitNode(ctx, fnCall.WaitNode())
 }
 
@@ -2927,6 +2934,16 @@ func (fnCall *FunctionCall) declineReuseWhenPrompted(ctx context.Context) {
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
 	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.marked.Load()
+}
+
+// ObservedCollector returns what collects the gets of this function call's
+// work, or nil, for the requests its module makes to carry
+// (dagql.WithObservedCollector).
+func (fnCall *FunctionCall) ObservedCollector() *dagql.ObservedCollector {
+	if fnCall == nil {
+		return nil
+	}
+	return fnCall.observed
 }
 
 // EngineWork reports whether the call was made as the engine's own work

@@ -39,12 +39,17 @@ type execObservation struct {
 type observedExecMount struct {
 	target string
 	source digest.Digest
-	// ref holds the mounted directory at selector, which the run leaves as it
-	// is.
-	ref      bkcache.ImmutableRef
-	selector string
+	// observedTree is the mounted directory, which the run leaves as it is.
+	observedTree
 	// reads takes what the run reads of the mount.
 	reads executor.Observation
+}
+
+// observedTree is the filesystem of an observed directory: the one at selector
+// in ref.
+type observedTree struct {
+	ref      bkcache.ImmutableRef
+	selector string
 }
 
 // observeExec returns what the exec running in ctx observes of its mounts, or
@@ -68,10 +73,9 @@ func observeExec(ctx context.Context, cache *dagql.Cache, inputMounts ContainerM
 			o = &execObservation{}
 		}
 		o.mounts = append(o.mounts, &observedExecMount{
-			target:   mnt.Target,
-			source:   mnt.ObservedSource,
-			ref:      ref,
-			selector: selector,
+			target:       mnt.Target,
+			source:       mnt.ObservedSource,
+			observedTree: observedTree{ref: ref, selector: selector},
 		})
 	}
 	if o == nil {
@@ -188,17 +192,18 @@ func (o *execObservation) check(ctx context.Context, record *dagql.ObservedRecor
 		if reads.Source == mnt.source {
 			continue
 		}
-		var held digest.Digest
-		err := mnt.onDisk(ctx, func(root, at string) (err error) {
-			held, err = mnt.digestIn(ctx, root, at, observer.Paths{Looked: reads.Looked, Listed: reads.Listed, Absent: reads.Absent})
-			return err
-		})
+		held, err := mnt.digest(ctx, observedPaths(*reads))
 		if err != nil || held != reads.Digest {
 			return nil, false, err
 		}
 		reads.Source = mnt.source
 	}
 	return out, true, nil
+}
+
+// observedPaths are the paths of reads.
+func observedPaths(reads dagql.ObservedReads) observer.Paths {
+	return observer.Paths{Looked: reads.Looked, Listed: reads.Listed, Absent: reads.Absent}
 }
 
 // record gives the exec's result what its run read of the observed
@@ -266,9 +271,9 @@ func (mnt *observedExecMount) fill(ctx context.Context, reads *dagql.ObservedRea
 // at root, which is at the path at in its filesystem. A mount follows the
 // symlinks on the way to the selected directory, and what is read of it is
 // named by where they lead, so at is that and not the selector.
-func (mnt *observedExecMount) onDisk(ctx context.Context, fn func(root, at string) error) error {
-	return MountRef(ctx, mnt.ref, func(dir string, _ *ctrdmount.Mount) error {
-		root, err := containerdfs.RootPath(dir, mnt.selector)
+func (tree observedTree) onDisk(ctx context.Context, fn func(root, at string) error) error {
+	return MountRef(ctx, tree.ref, func(dir string, _ *ctrdmount.Mount) error {
+		root, err := containerdfs.RootPath(dir, tree.selector)
 		if err != nil {
 			return err
 		}
@@ -280,9 +285,18 @@ func (mnt *observedExecMount) onDisk(ctx context.Context, fn func(root, at strin
 	})
 }
 
-// digestIn is what paths hold in the mounted directory (see onDisk).
-func (mnt *observedExecMount) digestIn(ctx context.Context, root, at string, paths observer.Paths) (digest.Digest, error) {
+// digestIn is what paths hold in the directory (see onDisk).
+func (tree observedTree) digestIn(ctx context.Context, root, at string, paths observer.Paths) (digest.Digest, error) {
 	return observer.Digest(root, func(p string) (digest.Digest, error) {
-		return contenthash.Checksum(ctx, mnt.ref, path.Join("/", at, p), contenthash.ChecksumOpts{})
+		return contenthash.Checksum(ctx, tree.ref, path.Join("/", at, p), contenthash.ChecksumOpts{})
 	}, paths)
+}
+
+// digest is what paths hold in the directory.
+func (tree observedTree) digest(ctx context.Context, paths observer.Paths) (held digest.Digest, err error) {
+	err = tree.onDisk(ctx, func(root, at string) (err error) {
+		held, err = tree.digestIn(ctx, root, at, paths)
+		return err
+	})
+	return held, err
 }
