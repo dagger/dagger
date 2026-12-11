@@ -401,7 +401,7 @@ func (fn *Function) WithArg(arg dagql.ObjectResult[*FunctionArg]) *Function {
 	return fn
 }
 
-const GeneratorProjectionVersion = "v1.0.0-beta.32"
+const GeneratorProjectionVersion = "v1.0.0-beta.33"
 
 func (fn *Function) ProjectionVersion() string {
 	if fn.IsGenerator {
