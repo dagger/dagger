@@ -940,7 +940,16 @@ func (obj *ModuleObject) AttachDependencyResults(
 		return owned, nil
 	}
 
-	fieldsOwned, err := obj.attachFields(ctx, attach)
+	// An object kept in a field of a content-keyed object is keyed by what it
+	// holds, as reading the field keys it (objField).
+	keyed := false
+	if self != nil && obj.Module.Self() != nil && obj.TypeDef != nil {
+		keyed, err = isContentKeyed(ctx, self)
+		if err != nil {
+			return nil, fmt.Errorf("module object attach owned results: %w", err)
+		}
+	}
+	fieldsOwned, err := obj.attachFields(ctx, attach, keyed)
 	if err != nil {
 		return nil, err
 	}
@@ -972,10 +981,12 @@ func (obj *ModuleObject) HeldResults() []dagql.AnyResult {
 // attachFields attaches the results that obj's fields hold, replacing each in
 // place with its attached form, and returns the attached results. Inline
 // objects among the fields are not published: only the results inside them are
-// attached, and the object keeps its fields as a map.
+// attached, and the object keeps its fields as a map. When keyed, obj is keyed
+// by what it holds, and so are the objects its fields keep (see keyMemberByContent).
 func (obj *ModuleObject) attachFields(
 	ctx context.Context,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) ([]dagql.AnyResult, error) {
 	var owned []dagql.AnyResult
 	if obj.Module.Self() == nil || obj.TypeDef == nil {
@@ -1011,7 +1022,21 @@ func (obj *ModuleObject) attachFields(
 			return nil, fmt.Errorf("attach module object field %q: missing mod type", name)
 		}
 
-		updated, deps, err := attachTypedModuleObjectValue(ctx, modType, obj.Fields[name], attach)
+		// An object kept in a field is attached here as what reading the field
+		// returns, so it is keyed here as the field keys it (objField). An inline
+		// object is not attached as a result: what it holds is, keyed the same way.
+		fieldAttach := attach
+		if _, inline := obj.Fields[name].(map[string]any); keyed && !inline && isModuleObjectType(modType) {
+			fieldAttach = func(value dagql.AnyResult) (dagql.AnyResult, error) {
+				value, err := keyMemberByContent(ctx, modType, value)
+				if err != nil {
+					return nil, err
+				}
+				return attach(value)
+			}
+		}
+
+		updated, deps, err := attachTypedModuleObjectValue(ctx, modType, obj.Fields[name], fieldAttach, keyed && isModuleObjectType(modType))
 		if err != nil {
 			return nil, fmt.Errorf("attach module object field %q: %w", name, err)
 		}
@@ -1021,18 +1046,22 @@ func (obj *ModuleObject) attachFields(
 	return owned, nil
 }
 
+// attachTypedModuleObjectValue attaches the results val holds, as a value of
+// modType. When keyed, val is the value of a field of a content-keyed object
+// and keeps its inline object keyed too.
 func attachTypedModuleObjectValue(
 	ctx context.Context,
 	modType ModType,
 	val any,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) (any, []dagql.AnyResult, error) {
 	switch x := modType.(type) {
 	case *NullableType:
 		if val == nil {
 			return nil, nil, nil
 		}
-		return attachTypedModuleObjectValue(ctx, x.Inner, val, attach)
+		return attachTypedModuleObjectValue(ctx, x.Inner, val, attach, keyed)
 	case *ListType:
 		if val == nil {
 			return nil, nil, nil
@@ -1044,7 +1073,7 @@ func attachTypedModuleObjectValue(
 		updatedItems := make([]any, 0, len(items))
 		owned := make([]dagql.AnyResult, 0)
 		for i, item := range items {
-			updated, deps, err := attachTypedModuleObjectValue(ctx, x.Underlying, item, attach)
+			updated, deps, err := attachTypedModuleObjectValue(ctx, x.Underlying, item, attach, false)
 			if err != nil {
 				return nil, nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -1060,7 +1089,7 @@ func attachTypedModuleObjectValue(
 		// own: attach what its fields hold and keep it as a map.
 		if inline, ok := val.(map[string]any); ok {
 			if objType, ok := modType.(*ModuleObjectType); ok {
-				return attachInlineModuleObject(ctx, objType, inline, attach)
+				return attachInlineModuleObject(ctx, objType, inline, attach, keyed)
 			}
 		}
 		typed, err := modType.ConvertFromSDKResult(ctx, val)
@@ -1098,6 +1127,7 @@ func attachInlineModuleObject(
 	t *ModuleObjectType,
 	val map[string]any,
 	attach func(dagql.AnyResult) (dagql.AnyResult, error),
+	keyed bool,
 ) (any, []dagql.AnyResult, error) {
 	obj := &ModuleObject{
 		Module:  t.mod,
@@ -1107,7 +1137,7 @@ func attachInlineModuleObject(
 	if err := obj.restoreCollectionBase(ctx); err != nil {
 		return nil, nil, err
 	}
-	if _, err := obj.attachFields(ctx, attach); err != nil {
+	if _, err := obj.attachFields(ctx, attach, keyed); err != nil {
 		return nil, nil, err
 	}
 	fields := maps.Clone(obj.Fields)
