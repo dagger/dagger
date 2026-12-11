@@ -14,7 +14,7 @@ import (
 const observedTestKey = digest.Digest("observed-test-key")
 
 func observedTestRecord(read string) *ObservedRecord {
-	return &ObservedRecord{Key: observedTestKey, Ran: true, Reads: []ObservedReads{{
+	return &ObservedRecord{Key: observedTestKey, Reads: []ObservedReads{{
 		Mount: "/src", Source: "source", Complete: true,
 		Looked: []string{read}, Digest: digest.FromString(read),
 	}}}
@@ -280,7 +280,9 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	// A run that left no record, as of a value from the remote cache, may have
 	// read anything.
 	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes an unrecorded run", func(ctx context.Context) error {
-		_, err := get(ctx, frameOn("observedTestUnrecorded", source), nil)
+		other := frameOn("observedTestUnrecorded", source)
+		other.Args = []*ResultCallArg{{Name: "other", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindBool, BoolValue: true}}}
+		_, err := get(ctx, other, nil)
 		return err
 	}))
 	// A function can return a result that depends on no observed directory, such
@@ -305,6 +307,14 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	require.NoError(t, chooses(session))
 	require.Equal(t, read, function("takes what chooses returned", func(ctx context.Context) error {
 		_, err := get(ctx, frameOn("sync", plain), nil)
+		return err
+	}))
+	// A call can be answered with a result another call made, with no record of
+	// what it read itself, as from the remote cache.
+	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("answered without its reads", func(ctx context.Context) error {
+		_, err := c.GetOrInitCall(ctx, "session", srv, &CallRequest{ResultCall: frameOn("observedTestUnrecorded", source), IsPersistable: true}, func(context.Context) (AnyResult, error) {
+			return plain, nil
+		})
 		return err
 	}))
 	// A call that fails may have run an exec whose reads no record holds, and
