@@ -7,41 +7,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Work overlaps a service that reads for itself when one of its session's ran
-// at any point of it, and not otherwise.
-func TestCacheServiceReadersOverlap(t *testing.T) {
+// Work overlaps a service when one of its session's ran at any point of it, and
+// not otherwise.
+func TestCacheSessionServicesOverlap(t *testing.T) {
 	c := &Cache{}
-	quiet := c.NewServiceReader("session")
-	before := c.MarkServiceReaders("session")
-	require.False(t, before.Overlapped(), "a service that never read")
+	before := c.MarkServices("session")
+	require.False(t, before.Overlapped(), "no service yet")
 
-	reader := c.NewServiceReader("session")
-	reader.Reads()
-	reader.Reads()
+	exited := c.ServiceStarted("session")
 	require.True(t, before.Overlapped(), "started since")
-	during := c.MarkServiceReaders("session")
+	during := c.MarkServices("session")
 	require.True(t, during.Overlapped(), "running")
-	require.False(t, c.MarkServiceReaders("another").Overlapped(), "another session's")
+	require.False(t, c.MarkServices("another").Overlapped(), "another session's")
 
-	reader.Close()
-	reader.Close()
+	other := c.ServiceStarted("session")
+	exited()
+	exited()
+	require.True(t, c.MarkServices("session").Overlapped(), "the other still runs")
+	other()
 	require.True(t, during.Overlapped(), "ran at the start")
 	require.True(t, before.Overlapped(), "ran and exited since")
-	after := c.MarkServiceReaders("session")
-	require.False(t, after.Overlapped(), "exited before")
+	require.False(t, c.MarkServices("session").Overlapped(), "exited before")
 
-	quiet.Close()
-	quiet.Reads()
-	require.False(t, after.Overlapped(), "read after it exited")
-
-	c.releaseServiceReaders("session")
-	c.releaseServiceReaders("another")
-	require.Empty(t, c.serviceReaders)
+	c.releaseSessionServices("session")
+	c.releaseSessionServices("another")
+	require.Empty(t, c.sessionServices)
 }
 
-// No run takes an earlier one's record beside a service that reads for itself,
-// which may answer it otherwise.
-func TestCacheObservedNotTakenBesideAServiceReader(t *testing.T) {
+// No run takes an earlier one's record beside a service, which may answer it
+// otherwise.
+func TestCacheObservedNotTakenBesideAService(t *testing.T) {
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
 	ctx = currentEntryTestSession(ctx, c, "session")
 	observedTestRun(t, ctx, c, srv, "session", "first", observedTestRecord("go.mod"))
@@ -53,9 +48,8 @@ func TestCacheObservedNotTakenBesideAServiceReader(t *testing.T) {
 		return ok
 	}
 	require.True(t, taken())
-	reader := c.NewServiceReader("session")
-	reader.Reads()
+	exited := c.ServiceStarted("session")
 	require.False(t, taken())
-	reader.Close()
+	exited()
 	require.True(t, taken())
 }
