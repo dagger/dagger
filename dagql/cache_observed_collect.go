@@ -127,6 +127,18 @@ type ObservedCollector struct {
 	// answers are the calls that may read and the results they were answered
 	// with, which another call may have made.
 	answers []observedAnswer
+	// untracked is set on the collector of UntrackedObservedCollector, which
+	// lives as long as the cache and so keeps only what it is handed that is
+	// observedBelow, which says all that is asked of it.
+	untracked bool
+}
+
+// UntrackedObservedCollector returns the collector for the clients whose reads
+// no call's work can be told to have made: a service's, which read at any time
+// for whoever asks the service. Every call's work counts as having read all of
+// every observed directory they were handed.
+func (c *Cache) UntrackedObservedCollector() *ObservedCollector {
+	return &c.untrackedObserved
 }
 
 type observedAnswer struct {
@@ -145,7 +157,7 @@ func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
 	if shared == nil || shared.id == 0 {
 		return
 	}
-	for ; col != nil; col = col.parent {
+	for ; col != nil && !col.untracked; col = col.parent {
 		col.mu.Lock()
 		col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
 		col.mu.Unlock()
@@ -153,6 +165,17 @@ func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
 }
 
 type observedCollectorKey struct{}
+
+// underUntracked reports whether what col is handed reaches an untracked
+// collector.
+func (col *ObservedCollector) underUntracked() bool {
+	for ; col != nil; col = col.parent {
+		if col.untracked {
+			return true
+		}
+	}
+	return false
+}
 
 // NewObservedCollector returns a collector, whose gets also reach the one ctx
 // collects into, if any.
@@ -174,13 +197,14 @@ func observedCollectorFrom(ctx context.Context) *ObservedCollector {
 	return collector
 }
 
-func (col *ObservedCollector) hand(id sharedResultID) {
-	for ; col != nil; col = col.parent {
+// hand records that the work was handed res. Requires egraphMu.
+func (col *ObservedCollector) hand(res *sharedResult) {
+	for ; col != nil && (!col.untracked || res.observedBelow()); col = col.parent {
 		col.mu.Lock()
 		if col.handed == nil {
 			col.handed = map[sharedResultID]struct{}{}
 		}
-		col.handed[id] = struct{}{}
+		col.handed[res.id] = struct{}{}
 		col.mu.Unlock()
 	}
 }
@@ -188,7 +212,8 @@ func (col *ObservedCollector) hand(id sharedResultID) {
 // fail records that call failed.
 func (col *ObservedCollector) fail(call *ResultCall) {
 	ids := call.inputResultIDs()
-	for ; col != nil; col = col.parent {
+	// What the call took, an untracked client was handed.
+	for ; col != nil && !col.untracked; col = col.parent {
 		col.mu.Lock()
 		if col.failed == nil {
 			col.failed = map[sharedResultID]struct{}{}
@@ -306,7 +331,7 @@ func ReadAllObserved(ctx context.Context, results ...AnyResult) {
 			ids = append(ids, shared.id)
 		}
 	}
-	for col := observedCollectorFrom(ctx); col != nil; col = col.parent {
+	for col := observedCollectorFrom(ctx); col != nil && !col.untracked; col = col.parent {
 		col.mu.Lock()
 		if col.failed == nil {
 			col.failed = map[sharedResultID]struct{}{}
@@ -318,9 +343,10 @@ func ReadAllObserved(ctx context.Context, results ...AnyResult) {
 	}
 }
 
-// HandedObservedReads is CollectObservedReads of the directories in sources and
-// of every observed directory the work was handed besides, as a client that
-// loads one by its ID is.
+// HandedObservedReads is CollectObservedReads of the directories in sources, the
+// work's inputs, and of every other observed directory that the work was
+// handed, as a client that loads one by its ID is, or that a record of what it
+// was handed or answered with says was read. Those are marked ByID.
 func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) ([]ObservedReads, error) {
 	handed, failed, answers := collector.collected()
 	ids := slices.Concat(handed, failed)
@@ -331,12 +357,28 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 	if err != nil {
 		return nil, err
 	}
+	read := c.readLockGraphGathered(ctx, workOther)
+	c.walkObservedLocked(ids, func(res *sharedResult) {
+		if entry := c.observedByResult[res.id]; entry != nil {
+			for _, reads := range slices.Concat(entry.record.Reads, entry.record.Also) {
+				found = append(found, reads.Source)
+			}
+		}
+	})
+	read.Unlock()
 	all := slices.Concat(sources, found)
 	slices.Sort(all)
 	if all = slices.Compact(all); len(all) == 0 {
 		return nil, nil
 	}
-	return c.CollectObservedReads(ctx, collector, all)
+	out, err := c.CollectObservedReads(ctx, collector, all)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].ByID = !slices.Contains(sources, out[i].Source)
+	}
+	return out, nil
 }
 
 // CollectObservedReads returns what the work handed to collector read of each
@@ -377,8 +419,10 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 	}
 	read.Unlock()
 
-	// What a failed call took may all have been read.
-	unknown, err := c.observedDirectories(ctx, failed)
+	// What a failed call took may all have been read, and so may what a
+	// service's client was handed.
+	served, _, _ := c.untrackedObserved.collected()
+	unknown, err := c.observedDirectories(ctx, slices.Concat(failed, served))
 	if err != nil {
 		return nil, err
 	}
@@ -417,8 +461,9 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 
 // add makes reads the union of itself and other, which are of one directory.
 func (reads *ObservedReads) add(other ObservedReads) {
+	reads.ByID = reads.ByID || other.ByID
 	if !reads.Complete || !other.Complete {
-		*reads = ObservedReads{Mount: reads.Mount, Source: reads.Source}
+		*reads = ObservedReads{Mount: reads.Mount, Source: reads.Source, ByID: reads.ByID}
 		return
 	}
 	union := func(a, b []string) []string {
