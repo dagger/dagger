@@ -948,7 +948,8 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 
 // shelvesWorkspace is affectedWorkspace with a module whose collection of books
 // holds one directory of pages for all of them, and whose books each keep only
-// their own: a book has a check, and so does the chapter it keeps in a field.
+// their own: a book has a check, and so does the chapter it keeps in a field,
+// which keeps only the chapter's pages.
 // Each check records its runs, in a cache volume of the test's own. The pages
 // are a filtered read, which an edited workspace tells by its files too.
 func shelvesWorkspace(t testing.TB, c *dagger.Client) *core.Container {
@@ -981,7 +982,7 @@ type Books @collection {
   pub names: [String!]! @keys
   pub pages: Directory!
   book(name: String!): Book! @get {
-    Book(name: name, pages: pages.directory(name), chapter: Chapter(name: name, pages: pages.directory(name)))
+    Book(name: name, pages: pages.directory(name), chapter: Chapter(name: name, pages: pages.directory(name + "/chapter")))
   }
 }
 type Book {
@@ -1006,27 +1007,38 @@ type Chapter {
   }
 }`).
 		WithNewFile("books/a/page.md", "a").
+		WithNewFile("books/a/chapter/page.md", "a1").
 		WithNewFile("books/b/page.md", "b").
+		WithNewFile("books/b/chapter/page.md", "b1").
 		WithExec([]string{"git", "add", "."}).
 		WithExec([]string{"git", "commit", "-m", "shelves"})
 }
 
 // A collection's item, and an object the item keeps, are told by what they hold:
-// an edit of what one item holds affects its checks, and not another item's, and
-// only its checks run again.
+// an edit affects the checks of those that hold what it edits, not another
+// item's, nor those of a kept object that holds none of it, and only the
+// affected checks run again.
 func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	base := shelvesWorkspace(t, c)
-	edited := base.WithNewFile("books/a/page.md", "edited")
+	chapterEdited := base.WithNewFile("books/a/chapter/page.md", "edited")
+	bookEdited := base.WithNewFile("books/a/page.md", "edited")
 
-	out, info := affectedList(ctx, t, edited, "--uncommitted", "--shelves-book=a", "--shelves-book=b")
+	// The book keeps its chapter's pages too, so both of its checks are
+	// affected by an edit of those, and neither of the other book's.
+	out, info := affectedList(ctx, t, chapterEdited, "--uncommitted", "--shelves-book=a", "--shelves-book=b")
 	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
 	require.Contains(t, out, "shelves-book=a")
 	require.NotContains(t, out, "shelves-book=b")
 
-	// Without picks, the same two are affected.
-	_, info = affectedList(ctx, t, edited, "--uncommitted")
-	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
+	// The chapter keeps nothing of the book's own page. Without picks, the
+	// same holds.
+	for _, picks := range [][]string{{"--shelves-book=a", "--shelves-book=b"}, nil} {
+		out, info = affectedList(ctx, t, bookEdited, append([]string{"--uncommitted"}, picks...)...)
+		require.Contains(t, info, "1 of 4 checks are affected by 1 changed file")
+		require.NotContains(t, out, "chapter.verifyChapter")
+		require.NotContains(t, out, "shelves-book=b")
+	}
 
 	run := func(ctr *core.Container) {
 		t.Helper()
@@ -1049,8 +1061,8 @@ func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testc
 
 	run(base)
 	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, runs())
-	run(edited)
-	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-a", "chapter-b"}, runs())
+	run(bookEdited)
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, runs())
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of
