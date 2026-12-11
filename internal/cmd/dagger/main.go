@@ -214,6 +214,7 @@ func init() {
 		installAliasCmd,
 		uninstallAliasCmd,
 		updateAliasCmd,
+		developAliasCmd,
 		settingsAliasCmd,
 		initCmd,
 		setupCmd,
