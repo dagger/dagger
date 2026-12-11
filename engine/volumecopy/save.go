@@ -1,0 +1,812 @@
+package volumecopy
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/opencontainers/go-digest"
+	"github.com/zeebo/xxh3"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
+)
+
+// SaveOptions configures Save.
+type SaveOptions struct {
+	// Name goes in the manifest, to name the volume.
+	Name string
+	// Dir is where Save writes the objects it makes, as files named by their
+	// digests. It exists, and belongs to this save.
+	Dir string
+	// Workers is how many files are read and packs compressed at once; the
+	// number of CPUs when zero.
+	Workers int
+	// Level is the zstd level of the packs; 3 when zero.
+	Level int
+
+	// objectMax and smallObject replace ObjectMax and SmallObject when set; a
+	// test sets them to make objects with little data.
+	objectMax   int64
+	smallObject int64
+}
+
+// NewObject is an object a save wrote.
+type NewObject struct {
+	Object
+	// Path is its file, in SaveOptions.Dir.
+	Path string
+}
+
+// SaveStats says what a save did.
+type SaveStats struct {
+	// Entries counts the volume's entries, and Files the regular files
+	// among them, a hard link to a file counting once. Changed is the files
+	// whose contents the save had to find out, because they are new or their
+	// stat differs from the state's, and Unchanged the others. Touched counts
+	// the changed files that turned out to have the contents they had, and
+	// Deduped those that share contents with another file.
+	Entries, Files, Changed, Unchanged, Touched, Deduped int
+	// Skipped counts the sockets, pipes and devices the copy leaves out.
+	Skipped int
+	// HashedBytes and PackedRawBytes are the bytes the save read to hash
+	// files and to pack them; PackedBytes is what the new packs came to
+	// compressed.
+	HashedBytes, PackedRawBytes, PackedBytes int64
+	// NewPacks and NewObjects count what the save wrote, and Dropped the
+	// objects of the copy before that this copy does not keep: it packed
+	// their live contents again, or they had none.
+	NewPacks, NewObjects, Dropped int
+	// Scan, Hash and Pack are the time each stage took.
+	Scan, Hash, Pack time.Duration
+}
+
+// Saved is a save's result.
+type Saved struct {
+	// Objects are all the objects of the copy, the manifest first: the ones
+	// the copy before it has that this one keeps, and the new ones.
+	Objects []Object
+	// New are the objects the save wrote, the manifest first. It is empty
+	// when Unchanged.
+	New []NewObject
+	// Unchanged says the copy is the one before it.
+	Unchanged bool
+	// State is what the next save builds on, once the copy is stored.
+	State *State
+	Stats SaveStats
+}
+
+// Save makes a copy of the volume at root, which nothing may write while it
+// runs. It builds on prev, the state of the copy before it, when prev is not
+// nil: it reads only the files that differ from what prev describes, and keeps
+// the packs of prev that still hold live contents.
+//
+// A save packs again, from the volume's files, the live contents of an object
+// of prev when more than DeadNumerator/DeadDenominator of its bytes are dead,
+// and those of all the small objects of prev when there are more than
+// MaxSmallObjects. So a copy's objects never hold more dead bytes than live
+// ones, and it has few small objects.
+func Save(ctx context.Context, root string, prev *State, opts SaveOptions) (_ *Saved, rerr error) {
+	if opts.Dir == "" {
+		return nil, errors.New("save a volume copy: no directory for its objects")
+	}
+	if opts.Workers <= 0 {
+		opts.Workers = runtime.NumCPU()
+	}
+	if opts.Level == 0 {
+		opts.Level = 3
+	}
+	if opts.objectMax == 0 {
+		opts.objectMax = ObjectMax
+	}
+	if opts.smallObject == 0 {
+		opts.smallObject = SmallObject
+	}
+	t0 := time.Now()
+	sc, err := scan(ctx, root, opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	sv := &saver{root: root, opts: opts, prev: prev, scanStart: t0.UnixNano(), dev: sc.dev}
+	if prev != nil && prev.Dev != sc.dev {
+		// Another device: its inode numbers say nothing here.
+		sv.prev = nil
+	}
+	sv.stats.Scan = time.Since(t0)
+	sv.stats.Skipped = sc.skipped
+	defer func() {
+		if rerr != nil {
+			sv.cleanup()
+		}
+	}()
+	if err := sv.classify(ctx, sc.nodes); err != nil {
+		return nil, err
+	}
+	return sv.finish(ctx)
+}
+
+type saver struct {
+	root      string
+	opts      SaveOptions
+	prev      *State
+	scanStart int64
+	dev       uint64
+	stats     SaveStats
+
+	entries []Entry
+	fstats  []FileStat
+	// prevIdx are the indexes of the previous copy's entries, by path.
+	prevIdx map[string]int
+	// hashed says which entries have their hash: the unchanged ones and those
+	// the hash pass read. The others get theirs as they are packed.
+	hashed []bool
+
+	// Where the save's changed files are: indexes into entries. A file of
+	// toHash is read first, to learn whether its contents are held already;
+	// one of toPack that is not in toHash is hashed as it is packed.
+	toHash []int
+	toPack []int
+	// waiters are files with the same contents as an earlier one of toPack,
+	// by that file's index; they take its extents once it has them.
+	waiters map[int][]int
+
+	written []string
+}
+
+func abs(root, path string) string {
+	if path == "" {
+		return root
+	}
+	return root + "/" + path
+}
+
+// classify makes the entries from what the walk found, and sorts the files
+// into those the state says are unchanged and those to read.
+func (sv *saver) classify(ctx context.Context, nodes []node) error {
+	sv.entries = make([]Entry, len(nodes))
+	sv.fstats = make([]FileStat, len(nodes))
+	sv.hashed = make([]bool, len(nodes))
+	racy := int64(0)
+	if sv.prev != nil {
+		sv.prevIdx = make(map[string]int, len(sv.prev.Manifest.Entries))
+		for i := range sv.prev.Manifest.Entries {
+			sv.prevIdx[sv.prev.Manifest.Entries[i].Path] = i
+		}
+		racy = sv.prev.ScanStart - racyWindow
+	}
+	firstLink := map[[2]uint64]string{}
+	var needXattrs []int
+	for i := range nodes {
+		n := &nodes[i]
+		e := &sv.entries[i]
+		*e = Entry{Path: n.path, Kind: n.kind, Mode: n.mode, UID: n.uid, GID: n.gid, Mtime: n.mtime}
+		sv.stats.Entries++
+		switch n.kind {
+		case KindDir:
+			needXattrs = append(needXattrs, i)
+		case KindSymlink:
+			e.Target = n.target
+			needXattrs = append(needXattrs, i)
+		case KindFile:
+			e.Size = n.size
+			if n.nlink > 1 {
+				k := [2]uint64{n.dev, n.ino}
+				if first, ok := firstLink[k]; ok {
+					e.Kind, e.Size, e.Target = KindHardlink, 0, first
+					continue
+				}
+				firstLink[k] = n.path
+			}
+			sv.stats.Files++
+			sv.fstats[i] = FileStat{Ino: n.ino, Ctime: n.ctime}
+			// A file that has the size its entry in the copy before has may
+			// have its contents, whatever else changed: many tools touch the
+			// files they use.
+			var sameSize bool
+			if pi, ok := sv.prevIdx[n.path]; ok {
+				pe, ps := &sv.prev.Manifest.Entries[pi], sv.prev.Stats[pi]
+				if pe.Kind == KindFile && ps.Ino == n.ino && pe.Size == n.size && pe.Mtime == n.mtime && ps.Ctime == n.ctime && n.ctime < racy {
+					e.Xattrs = pe.Xattrs
+					e.Hash = pe.Hash
+					sv.hashed[i] = true
+					e.Extents = slices.Clone(pe.Extents)
+					sv.stats.Unchanged++
+					continue
+				}
+				sameSize = pe.Kind == KindFile && pe.Size == n.size
+			}
+			sv.stats.Changed++
+			needXattrs = append(needXattrs, i)
+			switch {
+			case n.size == 0:
+			case n.size >= DedupMin || sameSize:
+				sv.toHash = append(sv.toHash, i)
+			default:
+				sv.toPack = append(sv.toPack, i)
+			}
+		}
+	}
+	// The extended attributes of what could have changed.
+	err := forEach(ctx, len(needXattrs), sv.opts.Workers, func(k int) error {
+		i := needXattrs[k]
+		x, err := readXattrs(abs(sv.root, sv.entries[i].Path))
+		sv.entries[i].Xattrs = x
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return sv.hash(ctx)
+}
+
+// hash reads the changed files that may have contents the copy holds already:
+// those of DedupMin bytes or more, and those that have the size they had. A
+// file that has the contents it had keeps its extents, and one that has the
+// contents of another file takes that file's. The others are packed.
+func (sv *saver) hash(ctx context.Context) error {
+	t0 := time.Now()
+	defer func() { sv.stats.Hash = time.Since(t0) }()
+	var hashed atomic.Int64
+	bufs := sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
+	err := forEach(ctx, len(sv.toHash), sv.opts.Workers, func(k int) error {
+		e := &sv.entries[sv.toHash[k]]
+		bp := bufs.Get().(*[]byte)
+		defer bufs.Put(bp)
+		sum, err := hashFile(abs(sv.root, e.Path), e.Size, *bp)
+		if err != nil {
+			return err
+		}
+		e.Hash = sum
+		sv.hashed[sv.toHash[k]] = true
+		hashed.Add(e.Size)
+		return nil
+	})
+	sv.stats.HashedBytes = hashed.Load()
+	if err != nil {
+		return err
+	}
+
+	type key struct {
+		hash [16]byte
+		size int64
+	}
+	known := map[key][]Extent{}
+	if sv.prev != nil {
+		for i := range sv.prev.Manifest.Entries {
+			pe := &sv.prev.Manifest.Entries[i]
+			if pe.Kind == KindFile && pe.Size > 0 {
+				if _, ok := known[key{pe.Hash, pe.Size}]; !ok {
+					known[key{pe.Hash, pe.Size}] = pe.Extents
+				}
+			}
+		}
+	}
+	owners := map[key]int{}
+	sv.waiters = map[int][]int{}
+	for _, i := range sv.toHash {
+		e := &sv.entries[i]
+		k := key{e.Hash, e.Size}
+		if pi, ok := sv.prevIdx[e.Path]; ok {
+			if pe := &sv.prev.Manifest.Entries[pi]; pe.Kind == KindFile && pe.Size == e.Size && pe.Hash == e.Hash {
+				e.Extents = slices.Clone(pe.Extents)
+				sv.stats.Touched++
+				continue
+			}
+		}
+		switch owner, ok := owners[k]; {
+		case ok:
+			sv.waiters[owner] = append(sv.waiters[owner], i)
+			sv.stats.Deduped++
+		case known[k] != nil:
+			e.Extents = slices.Clone(known[k])
+			sv.stats.Deduped++
+		default:
+			owners[k] = i
+			sv.toPack = append(sv.toPack, i)
+		}
+	}
+	slices.Sort(sv.toPack)
+	return nil
+}
+
+func hashFile(path string, size int64, buf []byte) ([16]byte, error) {
+	var sum [16]byte
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return sum, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	h := xxh3.New128()
+	n, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf)
+	if err != nil {
+		return sum, fmt.Errorf("read %s: %w", path, err)
+	}
+	if n != size {
+		return sum, fmt.Errorf("%s changed while it was read: it has %d bytes, and it had %d", path, n, size)
+	}
+	return h.Sum128().Bytes(), nil
+}
+
+// forEach calls fn for each index below n, workers at once, and stops at the
+// first error.
+func forEach(ctx context.Context, n, workers int, fn func(i int) error) error {
+	eg, ctx := errgroup.WithContext(ctx)
+	eg.SetLimit(max(workers, 1))
+	for i := range n {
+		eg.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return context.Cause(ctx)
+			}
+			return fn(i)
+		})
+	}
+	return eg.Wait()
+}
+
+// seg is a stretch of a file, to go in a pack: a chunk of a changed file, or
+// the extent of a copy's object that the save packs again.
+type seg struct {
+	entry int
+	off   int64
+	n     uint32
+	// chunk is the index in the entry's extents, for a changed file's.
+	chunk int
+	// sum says the entry has no hash yet: the file is in this one segment, and
+	// the pack sets its hash from what it reads.
+	sum bool
+	// old is the extent this replaces, when rewrite.
+	old     Extent
+	rewrite bool
+	// ext is where the pack put it.
+	ext Extent
+}
+
+type packPlan struct {
+	first, end int // the segs
+	raw        int
+}
+
+type packed struct {
+	comp []byte
+	raw  int
+	sum  [32]byte
+}
+
+func (sv *saver) finish(ctx context.Context) (*Saved, error) {
+	var prevM *Manifest
+	if sv.prev != nil {
+		prevM = sv.prev.Manifest
+	}
+
+	// What of the copy before is still live, and which of its objects to
+	// keep: an object is kept when it is mostly live.
+	var (
+		keepObject []bool
+		keepPack   []bool
+		rewritten  map[Extent]bool
+		srcs       []seg
+	)
+	if prevM != nil {
+		keepObject, keepPack, rewritten, srcs = sv.planKeep(prevM)
+	}
+
+	// The segments to pack: the changed files' chunks, and the live extents of
+	// the objects that aren't kept, in the order of the files they are in.
+	segs := srcs
+	for _, i := range sv.toPack {
+		e := &sv.entries[i]
+		chunks := 0
+		for off := int64(0); off < e.Size; off += PackRawMax {
+			// A file the hash pass did not read is smaller than DedupMin, so
+			// it is a single segment.
+			segs = append(segs, seg{entry: i, off: off, n: uint32(min(PackRawMax, e.Size-off)), chunk: chunks, sum: !sv.hashed[i]})
+			chunks++
+		}
+	}
+	slices.SortStableFunc(segs, func(a, b seg) int {
+		if a.entry != b.entry {
+			return a.entry - b.entry
+		}
+		if a.off != b.off {
+			if a.off < b.off {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	plans := planPacks(segs)
+
+	// The kept objects and packs come first in the new manifest.
+	m := &Manifest{Name: sv.opts.Name}
+	var oldObj, oldPack []int
+	if prevM != nil {
+		oldObj = make([]int, len(prevM.Objects))
+		for i, o := range prevM.Objects {
+			oldObj[i] = -1
+			if keepObject[i] {
+				oldObj[i] = len(m.Objects)
+				m.Objects = append(m.Objects, o)
+			}
+		}
+		oldPack = make([]int, len(prevM.Packs))
+		for i, p := range prevM.Packs {
+			oldPack[i] = -1
+			if keepPack[i] {
+				oldPack[i] = len(m.Packs)
+				p.Object = uint32(oldObj[p.Object])
+				m.Packs = append(m.Packs, p)
+			}
+		}
+		for i := range prevM.Objects {
+			if !keepObject[i] {
+				sv.stats.Dropped++
+			}
+		}
+	}
+	packBase, objBase := len(m.Packs), len(m.Objects)
+
+	t0 := time.Now()
+	newPacks, newObjs, err := sv.pack(ctx, segs, plans, packBase, objBase)
+	sv.stats.Pack = time.Since(t0)
+	if err != nil {
+		return nil, err
+	}
+	// An object the save made is the same as one the copy has when the bytes
+	// are: it names that one, and is not new.
+	have := map[digest.Digest]int{}
+	for i, o := range m.Objects {
+		have[o.Digest] = i
+	}
+	objAt := make([]int, len(newObjs))
+	var fresh []NewObject
+	for i, o := range newObjs {
+		j, ok := have[o.Digest]
+		if !ok {
+			j = len(m.Objects)
+			have[o.Digest] = j
+			m.Objects = append(m.Objects, o.Object)
+			fresh = append(fresh, o)
+		}
+		objAt[i] = j
+	}
+	newObjs = fresh
+	for _, p := range newPacks {
+		p.Object = uint32(objAt[int(p.Object)-objBase])
+		m.Packs = append(m.Packs, p)
+	}
+	sv.stats.NewPacks, sv.stats.NewObjects = len(newPacks), len(newObjs)
+	for _, p := range newPacks {
+		sv.stats.PackedBytes += p.Size
+		sv.stats.PackedRawBytes += p.Raw
+	}
+
+	// The extents of the entries: the old ones where their packs are now, the
+	// new ones where the save put them.
+	rewrittenTo := map[Extent]Extent{}
+	for i := range segs {
+		if segs[i].rewrite {
+			rewrittenTo[segs[i].old] = segs[i].ext
+		}
+	}
+	for i := range sv.entries {
+		xs := sv.entries[i].Extents
+		for j, x := range xs {
+			if rewritten[x] {
+				xs[j] = rewrittenTo[x]
+				continue
+			}
+			if oldPack[x.Pack] < 0 {
+				return nil, fmt.Errorf("volume copy of %s: the packs of %s were dropped while a file still has them", sv.opts.Name, sv.entries[i].Path)
+			}
+			xs[j].Pack = uint32(oldPack[x.Pack])
+		}
+	}
+	for i := range segs {
+		if s := &segs[i]; !s.rewrite {
+			e := &sv.entries[s.entry]
+			if e.Extents == nil {
+				e.Extents = make([]Extent, (e.Size+PackRawMax-1)/PackRawMax)
+			}
+			e.Extents[s.chunk] = s.ext
+		}
+	}
+	for owner, ws := range sv.waiters {
+		for _, w := range ws {
+			sv.entries[w].Extents = slices.Clone(sv.entries[owner].Extents)
+		}
+	}
+	m.Entries = sv.entries
+
+	body := m.Marshal()
+	dgst := digest.FromBytes(body)
+	st := &State{Manifest: m, ManifestDigest: dgst, Stats: sv.fstats, Dev: sv.dev, ScanStart: sv.scanStart}
+	res := &Saved{State: st, Stats: sv.stats}
+	res.Objects = append(res.Objects, Object{Digest: dgst, Size: int64(len(body))})
+	res.Objects = append(res.Objects, m.Objects...)
+	if sv.prev != nil && sv.prev.ManifestDigest == dgst {
+		res.Unchanged = true
+		sv.cleanup()
+		return res, nil
+	}
+	path := filepath.Join(sv.opts.Dir, dgst.Encoded())
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return nil, fmt.Errorf("write the manifest of a volume copy: %w", err)
+	}
+	sv.written = append(sv.written, path)
+	res.New = append(res.New, NewObject{Object: Object{Digest: dgst, Size: int64(len(body))}, Path: path})
+	res.New = append(res.New, newObjs...)
+	return res, nil
+}
+
+// cleanup removes the objects a save wrote.
+func (sv *saver) cleanup() {
+	for _, p := range sv.written {
+		os.Remove(p)
+	}
+	sv.written = nil
+}
+
+// planKeep decides which objects and packs of the copy before this one keeps.
+// It returns, for each object and pack, whether it stays; the extents of the
+// objects that don't, which are live, as segments to pack again, and a set of
+// them.
+func (sv *saver) planKeep(prev *Manifest) (keepObject, keepPack []bool, rewritten map[Extent]bool, srcs []seg) {
+	// The live bytes of each pack: its distinct extents that a file has.
+	liveRaw := make([]int64, len(prev.Packs))
+	seen := map[Extent]struct{}{}
+	for i := range sv.entries {
+		for _, x := range sv.entries[i].Extents {
+			if _, ok := seen[x]; !ok {
+				seen[x] = struct{}{}
+				liveRaw[x.Pack] += int64(x.Len)
+			}
+		}
+	}
+	// An object's live bytes, as the share of each pack's compressed bytes that
+	// is live.
+	live := make([]int64, len(prev.Objects))
+	for i, p := range prev.Packs {
+		if liveRaw[i] > 0 {
+			live[p.Object] += p.Size * liveRaw[i] / max(p.Raw, 1)
+		}
+	}
+	keepObject = make([]bool, len(prev.Objects))
+	var small []int
+	for i, o := range prev.Objects {
+		dead := o.Size - live[i]
+		keepObject[i] = live[i] > 0 && dead*DeadDenominator <= o.Size*DeadNumerator
+		if keepObject[i] && o.Size < sv.opts.smallObject {
+			small = append(small, i)
+		}
+	}
+	if len(small) > MaxSmallObjects {
+		for _, i := range small {
+			keepObject[i] = false
+		}
+	}
+	keepPack = make([]bool, len(prev.Packs))
+	for i, p := range prev.Packs {
+		keepPack[i] = keepObject[p.Object] && liveRaw[i] > 0
+	}
+
+	rewritten = map[Extent]bool{}
+	for i := range sv.entries {
+		off := int64(0)
+		for _, x := range sv.entries[i].Extents {
+			if !keepPack[x.Pack] && !rewritten[x] {
+				rewritten[x] = true
+				srcs = append(srcs, seg{entry: i, off: off, n: x.Len, rewrite: true, old: x})
+			}
+			off += int64(x.Len)
+		}
+	}
+	return keepObject, keepPack, rewritten, srcs
+}
+
+// planPacks groups the segments, in order, in packs of up to PackRawMax bytes.
+func planPacks(segs []seg) []packPlan {
+	var plans []packPlan
+	cur := packPlan{}
+	for i := range segs {
+		n := int(segs[i].n)
+		if cur.end > cur.first && cur.raw+n > PackRawMax {
+			plans = append(plans, cur)
+			cur = packPlan{first: cur.end, end: cur.end}
+		}
+		cur.end = i + 1
+		cur.raw += n
+	}
+	if cur.end > cur.first {
+		plans = append(plans, cur)
+	}
+	return plans
+}
+
+// pack reads the segments' bytes from the volume's files, compresses them in
+// packs as planned, and writes the packs, in order, into objects of up to
+// ObjectMax. packBase and objBase are the numbers the first new pack and the
+// first new object have in the manifest.
+func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBase, objBase int) ([]Pack, []NewObject, error) {
+	if len(plans) == 0 {
+		return nil, nil, nil
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	workers := min(sv.opts.Workers, len(plans))
+	// results[i] is plan i's pack. A worker takes a slot before it takes a
+	// plan, and the writer gives the slot back once it has written the pack, so
+	// no more than 2*workers packs wait to be written.
+	results := make([]chan packed, len(plans))
+	for i := range results {
+		results[i] = make(chan packed, 1)
+	}
+	slots := make(chan struct{}, 2*workers)
+	var next atomic.Int64
+	eg, ectx := errgroup.WithContext(ctx)
+	for w := 0; w < workers; w++ {
+		eg.Go(func() error {
+			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(sv.opts.Level)),
+				zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false))
+			if err != nil {
+				return err
+			}
+			defer enc.Close()
+			raw := make([]byte, 0, PackRawMax)
+			for {
+				select {
+				case slots <- struct{}{}:
+				case <-ectx.Done():
+					return context.Cause(ectx)
+				}
+				i := int(next.Add(1) - 1)
+				if i >= len(plans) {
+					<-slots
+					return nil
+				}
+				p := plans[i]
+				raw = raw[:0]
+				for j := p.first; j < p.end; j++ {
+					s := &segs[j]
+					pos := len(raw)
+					raw = raw[:pos+int(s.n)]
+					if err := readSeg(sv.root, sv.entries[s.entry].Path, s.off, raw[pos:]); err != nil {
+						return err
+					}
+					if s.sum {
+						sv.entries[s.entry].Hash = xxh3.Hash128(raw[pos:]).Bytes()
+					}
+					s.ext = Extent{Pack: uint32(packBase + i), Off: uint32(pos), Len: s.n}
+				}
+				comp := enc.EncodeAll(raw, nil)
+				results[i] <- packed{comp: comp, raw: len(raw), sum: sha256.Sum256(comp)}
+			}
+		})
+	}
+
+	w := &objectWriter{dir: sv.opts.Dir, max: sv.opts.objectMax}
+	var packs []Pack
+	eg.Go(func() error {
+		for i := range plans {
+			var r packed
+			select {
+			case r = <-results[i]:
+			case <-ectx.Done():
+				return context.Cause(ectx)
+			}
+			obj, off, err := w.add(r.comp)
+			if err != nil {
+				return err
+			}
+			packs = append(packs, Pack{Object: uint32(objBase + obj), Off: off, Size: int64(len(r.comp)), Raw: int64(r.raw), Sum: r.sum})
+			<-slots
+		}
+		return w.finish()
+	})
+	err := eg.Wait()
+	sv.written = append(sv.written, w.paths()...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return packs, w.out, nil
+}
+
+// readSeg reads len(buf) bytes of the file at off.
+func readSeg(root, path string, off int64, buf []byte) error {
+	fd, err := unix.Open(abs(root, path), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer unix.Close(fd)
+	for done := 0; done < len(buf); {
+		n, err := unix.Pread(fd, buf[done:], off+int64(done))
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s changed while it was read: it ends at %d, and the save needs %d", path, off+int64(done), off+int64(len(buf)))
+		}
+		done += n
+	}
+	return nil
+}
+
+// objectWriter appends packs to objects, one after another, and starts a new
+// object once one has ObjectMax bytes.
+type objectWriter struct {
+	dir  string
+	max  int64
+	f    *os.File
+	h    hash.Hash
+	size int64
+	out  []NewObject
+	tmps []string
+}
+
+// add appends a pack, and returns the index of its object among the objects
+// this writer makes, and its offset in it.
+func (w *objectWriter) add(pack []byte) (obj int, off int64, _ error) {
+	if w.f != nil && w.size >= w.max {
+		if err := w.finish(); err != nil {
+			return 0, 0, err
+		}
+	}
+	if w.f == nil {
+		f, err := os.CreateTemp(w.dir, "object-*")
+		if err != nil {
+			return 0, 0, fmt.Errorf("create an object of a volume copy: %w", err)
+		}
+		w.f, w.h, w.size = f, sha256.New(), 0
+		w.tmps = append(w.tmps, f.Name())
+	}
+	off = w.size
+	if _, err := w.f.Write(pack); err != nil {
+		return 0, 0, fmt.Errorf("write an object of a volume copy: %w", err)
+	}
+	w.h.Write(pack)
+	w.size += int64(len(pack))
+	return len(w.out), off, nil
+}
+
+// finish ends the object being written, and names its file by its digest.
+func (w *objectWriter) finish() error {
+	if w.f == nil {
+		return nil
+	}
+	tmp := w.f.Name()
+	err := w.f.Close()
+	w.f = nil
+	if err != nil {
+		return fmt.Errorf("write an object of a volume copy: %w", err)
+	}
+	dgst := digest.NewDigestFromBytes(digest.SHA256, w.h.Sum(nil))
+	path := filepath.Join(w.dir, dgst.Encoded())
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("name an object of a volume copy: %w", err)
+	}
+	w.tmps[len(w.tmps)-1] = path
+	w.out = append(w.out, NewObject{Object: Object{Digest: dgst, Size: w.size}, Path: path})
+	return nil
+}
+
+// paths returns the files the writer made, finished or not.
+func (w *objectWriter) paths() []string {
+	if w.f != nil {
+		w.f.Close()
+		w.f = nil
+	}
+	return w.tmps
+}
