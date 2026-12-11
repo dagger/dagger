@@ -2119,6 +2119,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				if err != nil {
 					return nil, err
 				}
+				defer observed.release()
 				result, err := authoredFunc(runCtx, receiver, args, view)
 				if err != nil {
 					return nil, err

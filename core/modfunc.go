@@ -1311,6 +1311,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if err != nil {
 		return nil, err
 	}
+	defer observation.release()
 
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
