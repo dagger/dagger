@@ -193,7 +193,7 @@ func (srv *Server) collectCacheVolumeDir(ctx context.Context, all bool) (cachevo
 // state when the state is discarded, and collecting it at the stop would
 // measure every volume for nothing.
 func (srv *Server) cacheVolumeDirOutlivesEngine() bool {
-	return srv.cacheVolumeDir != nil && !(srv.stateDiscarded && srv.cacheVolumeDirInState)
+	return srv.cacheVolumeDir != nil && (!srv.stateDiscarded || !srv.cacheVolumeDirInState)
 }
 
 // collectCacheVolumeDirAtShutdown collects the directory within its

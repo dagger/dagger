@@ -382,6 +382,7 @@ type packed struct {
 	sum  [32]byte
 }
 
+//nolint:gocyclo // builds the new manifest in steps that each use the one before, from the kept objects to the write
 func (sv *saver) finish(ctx context.Context) (*Saved, error) {
 	var prevM *Manifest
 	if sv.prev != nil {

@@ -341,7 +341,7 @@ func (fl *fill) run(ctx context.Context, copies [][]Object) (*Filled, error) {
 	for _, st := range fl.fstats {
 		latest = max(latest, st.Ctime)
 	}
-	st := &State{Manifest: m, ManifestDigest: manifestDigest, Stats: fl.fstats, Dev: uint64(rst.Dev), ScanStart: fileClockAfter(latest) + racyWindow}
+	st := &State{Manifest: m, ManifestDigest: manifestDigest, Stats: fl.fstats, Dev: uint64(rst.Dev), ScanStart: fileClockAfter(latest) + racyWindow} //nolint:unconvert // types differ by platform
 	return &Filled{State: st, Stats: stats, Unmerged: unmerged}, nil
 }
 

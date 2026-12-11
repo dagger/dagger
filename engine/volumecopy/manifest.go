@@ -355,6 +355,8 @@ func validPath(p string) bool {
 // decodeManifest parses what encode wrote, and checks that it is consistent:
 // entries sorted by unique, safe paths from the root, and each file's extents
 // in packs and adding up to its size.
+//
+//nolint:gocyclo // reads each field in the order encode writes it, and checks it where it is read
 func decodeManifest(data []byte) (*Manifest, error) {
 	r := &reader{b: data}
 	if !bytes.HasPrefix(r.b, []byte(manifestMagic)) {

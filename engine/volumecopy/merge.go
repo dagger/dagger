@@ -33,6 +33,8 @@ type MergeStats struct {
 // The result names the objects and packs of base, and those of the others that
 // an added file needs. It shares what it does not change with its arguments,
 // which it does not modify.
+//
+//nolint:gocyclo // one pass in path order that decides each added path, with the state its cases share
 func Merge(base *Manifest, others ...*Manifest) (*Manifest, MergeStats) {
 	var stats MergeStats
 	m := &Manifest{
