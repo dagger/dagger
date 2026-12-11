@@ -2492,8 +2492,10 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.graphSlack = graphMapSlack{persistedEdgesByResult: c.graphSlack.persistedEdgesByResult}
 	c.observedByResult = nil
 	c.observedByKey = nil
-	for name := range c.observedLists {
-		c.dropObservedListLocked(name)
+	for name, list := range c.observedLists {
+		if list.captured.Load() {
+			c.dropObservedListLocked(name)
+		}
 	}
 	c.observedLists = nil
 	c.resultPayloadBytes.Store(0)

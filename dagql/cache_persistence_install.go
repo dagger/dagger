@@ -255,9 +255,13 @@ func (c *Cache) installObservedLocked(listRows []persistdb.MirrorObservedList, r
 		}
 		c.holdObservedLocked(res, entry)
 	}
-	// A list no record names goes with the next save.
+	// The store holds every list read. One no record names goes with the next
+	// save.
 	for _, row := range listRows {
-		if name := digest.Digest(row.Digest); c.observedLists[name] == nil {
+		name := digest.Digest(row.Digest)
+		if list := c.observedLists[name]; list != nil {
+			list.captured.Store(true)
+		} else {
 			c.dropObservedListLocked(name)
 		}
 	}

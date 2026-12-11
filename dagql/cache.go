@@ -778,6 +778,7 @@ func NewCache(
 		partContentSource: NewPartContentSource(nil),
 		partPrefetchRoom:  func(int64) bool { return true },
 		storedLayers:      &storedLayers{},
+		untrackedObserved: ObservedCollector{untracked: true},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -869,7 +870,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, untrackedObserved: ObservedCollector{untracked: true}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -1205,7 +1206,7 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
 	if collector := observedCollectorFrom(ctx); collector != nil {
-		collector.hand(shared.id)
+		collector.hand(shared)
 	}
 	if c.sessionResultIDsBySession == nil {
 		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
@@ -3745,6 +3746,8 @@ type Cache struct {
 	observedLists        map[digest.Digest]*observedList
 	observedListsDropped map[digest.Digest]uint64
 	observedListDrops    uint64
+	// untrackedObserved is what UntrackedObservedCollector returns.
+	untrackedObserved ObservedCollector
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed

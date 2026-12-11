@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/opencontainers/go-digest"
@@ -70,6 +71,10 @@ type ObservedReads struct {
 	// Complete is set when the run saw every read of the directory. Without
 	// it, the run may have read anything in it.
 	Complete bool `json:"complete,omitempty"`
+	// ByID is set where the work read a directory none of its inputs hold, as
+	// one it was given the ID of in a string. Nothing else tells of such a
+	// read, so the record keeps it past maxObservedCalls.
+	ByID bool `json:"byID,omitempty"`
 	// Looked are the paths found: files and symlinks read or looked up, and
 	// directories looked up.
 	Looked []string `json:"looked,omitempty"`
@@ -118,12 +123,17 @@ type observedList struct {
 	saved []byte
 	// records counts the records of entries that name the list.
 	records int
+	// captured is set when the database may hold the list: it was read from
+	// it, or a save has taken it. The save sets it, holding egraphMu only for
+	// reading.
+	captured atomic.Bool
 }
 
 type savedObservedReads struct {
 	Mount    string        `json:"mount"`
 	Source   digest.Digest `json:"source"`
 	Complete bool          `json:"complete,omitempty"`
+	ByID     bool          `json:"byID,omitempty"`
 	List     digest.Digest `json:"list,omitempty"`
 	Digest   digest.Digest `json:"digest,omitempty"`
 }
@@ -159,7 +169,7 @@ func newObservedEntry(record *ObservedRecord) (*observedEntry, error) {
 	name := func(all []ObservedReads) ([]savedObservedReads, error) {
 		var named []savedObservedReads
 		for _, reads := range all {
-			saved := savedObservedReads{Mount: reads.Mount, Source: reads.Source, Complete: reads.Complete, Digest: reads.Digest}
+			saved := savedObservedReads{Mount: reads.Mount, Source: reads.Source, Complete: reads.Complete, ByID: reads.ByID, Digest: reads.Digest}
 			if paths := (observedPaths{reads.Looked, reads.Listed, reads.Absent}); !paths.empty() {
 				list, err := json.Marshal(paths)
 				if err != nil {
@@ -198,7 +208,7 @@ func decodeObservedEntry(encoded []byte, lists map[digest.Digest]*observedList) 
 	read := func(named []savedObservedReads) ([]ObservedReads, error) {
 		var all []ObservedReads
 		for _, saved := range named {
-			reads := ObservedReads{Mount: saved.Mount, Source: saved.Source, Complete: saved.Complete, Digest: saved.Digest}
+			reads := ObservedReads{Mount: saved.Mount, Source: saved.Source, Complete: saved.Complete, ByID: saved.ByID, Digest: saved.Digest}
 			if saved.List != "" {
 				list := lists[saved.List]
 				if list == nil {
@@ -263,7 +273,12 @@ func (c *Cache) holdObservedListsLocked(entry *observedEntry) {
 			if list == nil {
 				list = &observedList{paths: paths, saved: entry.saved[n]}
 				c.observedLists[name] = list
-				delete(c.observedListsDropped, name)
+				// The database still holds a list the cache dropped since the
+				// last save.
+				if _, ok := c.observedListsDropped[name]; ok {
+					list.captured.Store(true)
+					delete(c.observedListsDropped, name)
+				}
 			}
 			list.records++
 			reads.Looked, reads.Listed, reads.Absent = list.paths.Looked, list.paths.Listed, list.paths.Absent
@@ -283,16 +298,17 @@ func (c *Cache) observedListRowsLocked(id sharedResultID) []persistdb.MirrorObse
 	var rows []persistdb.MirrorObservedList
 	for _, name := range entry.lists {
 		if list := c.observedLists[name]; list != nil {
+			list.captured.Store(true)
 			rows = append(rows, persistdb.MirrorObservedList{Digest: name.String(), Paths: list.saved})
 		}
 	}
 	return rows
 }
 
-// dropObservedListLocked lets the cache's list go. The database may still hold
-// it, which the next save sees to. Requires egraphMu for writing.
+// dropObservedListLocked has the next save delete the list named name, which
+// the database may hold and the cache no longer does. Requires egraphMu for
+// writing.
 func (c *Cache) dropObservedListLocked(name digest.Digest) {
-	delete(c.observedLists, name)
 	if c.observedListsDropped == nil {
 		c.observedListsDropped = make(map[digest.Digest]uint64)
 	}
@@ -518,8 +534,8 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 // setObservedLocked gives res the record, or keeps the one it has when record
 // is nil, and adds also to it, with the calls of that were read by. Past
 // maxObservedCalls the record starts over from the new ones: a call it no
-// longer names counts as having read all it took. Requires egraphMu for
-// writing.
+// longer names counts as having read all it took. What was read by ID, which no
+// call took, stays. Requires egraphMu for writing.
 func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest) {
 	if (record == nil && len(also) == 0 && len(of) == 0) || c.resultsByID[res.id] != res {
 		return
@@ -536,7 +552,7 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, als
 	all := slices.Concat(held.Of, of)
 	slices.Sort(all)
 	if all = slices.Compact(all); len(all) > maxObservedCalls {
-		held = ObservedRecord{}
+		held = ObservedRecord{Also: slices.DeleteFunc(slices.Clone(held.Also), func(reads ObservedReads) bool { return !reads.ByID })}
 		slices.Sort(of)
 		all = slices.Compact(of)
 	}
@@ -604,7 +620,10 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	for _, name := range entry.lists {
 		if list := c.observedLists[name]; list != nil {
 			if list.records--; list.records == 0 {
-				c.dropObservedListLocked(name)
+				delete(c.observedLists, name)
+				if list.captured.Load() {
+					c.dropObservedListLocked(name)
+				}
 			}
 		}
 	}
@@ -696,6 +715,11 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 // one the candidate's record is of, as after an expired value was replaced, or
 // the session lacks a resource the result requires.
 func (c *Cache) LoadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, bool, error) {
+	// An untracked client asked for what the earlier run made, not for the
+	// directories that run was of, which are other ones.
+	if observedCollectorFrom(ctx).underUntracked() {
+		ctx = context.WithValue(ctx, observedCollectorKey{}, (*ObservedCollector)(nil))
+	}
 	if sessionID == "" {
 		return nil, false, fmt.Errorf("load observed result %d: no session to hold it", candidate.ResultID)
 	}
