@@ -1695,25 +1695,87 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 }
 
 // ValidateBatchArgs checks that every argument marked @batch is a check's
-// required argument of one of the module's collections. It needs every object
-// of the module: an argument's collection may be added after its function.
+// required argument of one of the module's collections that encloses the
+// check. The engine binds such an argument from where the check is in the
+// module's artifacts, and leaves out a check reached outside the collection.
+// It needs every object of the module: an argument's collection may be added
+// after its function.
 func (mod *Module) ValidateBatchArgs() error {
 	for _, def := range mod.ObjectDefs {
 		obj := def.Self().AsObject.Value.Self()
 		for fn := range obj.functions() {
 			for _, argRes := range fn.Args {
 				arg := argRes.Self()
-				if arg.Batch && !(fn.IsCheck && argRequired(arg) && mod.isCollectionType(arg.TypeDef.Self())) {
-					return fmt.Errorf("object %q function %q arg %q: @batch is only for a check's required argument of a collection",
-						obj.OriginalName,
-						fn.OriginalName,
-						arg.OriginalName,
-					)
+				if !arg.Batch {
+					continue
 				}
+				var problem string
+				switch {
+				case !fn.IsCheck || !argRequired(arg) || !mod.isCollectionType(arg.TypeDef.Self()):
+					problem = "@batch is only for a check's required argument of a collection"
+				case mod.reachedOutside(obj.Name, arg.TypeDef.Self().ToType().Name()):
+					problem = fmt.Sprintf("@batch takes a collection that encloses the check, and %s is reached outside %s",
+						obj.Name, arg.TypeDef.Self().ToType().Name())
+				default:
+					continue
+				}
+				return fmt.Errorf("object %q function %q arg %q: %s", obj.OriginalName, fn.OriginalName, arg.OriginalName, problem)
 			}
 		}
 	}
 	return nil
+}
+
+// reachedOutside reports whether the module's artifacts reach its object named
+// target from its main object other than through the collection named
+// collection, by the fields and functions ModTreeNode.Children follows and by
+// the items of collections.
+func (mod *Module) reachedOutside(target, collection string) bool {
+	main, ok := mod.MainObject()
+	if !ok {
+		return false
+	}
+	objects := make(map[string]*ObjectTypeDef, len(mod.ObjectDefs))
+	for _, def := range mod.ObjectDefs {
+		obj := def.Self().AsObject.Value.Self()
+		objects[obj.Name] = obj
+	}
+	var queue []string
+	follow := func(typ dagql.ObjectResult[*TypeDef]) {
+		if self := typ.Self(); self.Kind == TypeDefKindObject && !self.Optional {
+			queue = append(queue, self.ToType().Name())
+		}
+	}
+	queue = append(queue, main.Name)
+	seen := map[string]bool{collection: true}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if name == target {
+			return true
+		}
+		obj := objects[name]
+		if obj == nil {
+			continue
+		}
+		for _, fn := range obj.Functions {
+			if !functionRequiresCallerArgs(fn.Self()) {
+				follow(fn.Self().ReturnType)
+			}
+		}
+		for _, field := range obj.Fields {
+			follow(field.Self().TypeDef)
+		}
+		// A malformed collection is reported where it is added.
+		if members, err := obj.CollectionMembers(); err == nil && members != nil {
+			follow(members.Get.ReturnType)
+		}
+	}
+	return false
 }
 
 // isCollectionType reports whether typeDef is one of the module's collections.

@@ -2344,7 +2344,9 @@ func maintainContentHashing[A any](
 const directoryKeyByContentVersion = "v1.0.0-beta.34"
 
 type directorySyncArgs struct {
-	KeyByContent bool `default:"false"`
+	// Unset unless the caller sets it, so no client sends it to an engine
+	// without it.
+	KeyByContent dagql.Optional[dagql.Boolean]
 	Recipe       bool `default:"false" internal:"true"`
 }
 
@@ -2352,7 +2354,7 @@ func (s *directorySchema) sync(ctx context.Context, parent dagql.ObjectResult[*c
 	if err := syncEvaluate(ctx, parent); err != nil {
 		return res, err
 	}
-	if args.KeyByContent {
+	if args.KeyByContent.Valid && args.KeyByContent.Value.Bool() {
 		if _, err := core.KeyDirectoryOnSync(ctx, parent); err != nil {
 			return res, err
 		}

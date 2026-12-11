@@ -10589,10 +10589,10 @@ type FunctionWithArgOpts struct {
 	SourceMap *SourceMap
 	// If deprecated, the reason or migration path.
 	Deprecated string
-	// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
-	Batch bool
 
 	DefaultAddress string
+	// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+	Batch bool
 }
 
 // Returns the function with the provided argument
@@ -10624,13 +10624,13 @@ func (r *Function) WithArg(name string, typeDef *TypeDef, opts ...FunctionWithAr
 		if !querybuilder.IsZeroValue(opts[i].Deprecated) {
 			q = q.Arg("deprecated", opts[i].Deprecated)
 		}
-		// `batch` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Batch) {
-			q = q.Arg("batch", opts[i].Batch)
-		}
 		// `defaultAddress` optional argument
 		if !querybuilder.IsZeroValue(opts[i].DefaultAddress) {
 			q = q.Arg("defaultAddress", opts[i].DefaultAddress)
+		}
+		// `batch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Batch) {
+			q = q.Arg("batch", opts[i].Batch)
 		}
 	}
 	q = q.Arg("name", name)
