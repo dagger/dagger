@@ -293,6 +293,12 @@ func (repo *LocalGitRepository) File(ctx context.Context, filename string) (*Fil
 	return repo.Directory.Self().Subfile(ctx, repo.Directory, filepath.Join(gitDir, filename))
 }
 
+// newLocalGitCLI runs Git on a local repository. What it checks out has the
+// modes of a remote clone's checkout, whatever the engine's own umask.
+func newLocalGitCLI(opts ...gitutil.Option) *gitutil.GitCLI {
+	return gitutil.NewGitCLI(append(opts, gitutil.WithExec(runWithStandardUmask))...)
+}
+
 func (repo *LocalGitRepository) Dirty(ctx context.Context) (inst dagql.ObjectResult[*Directory], rerr error) {
 	return repo.Directory, nil
 }
@@ -356,7 +362,7 @@ func (repo *LocalGitRepository) cleanedInto(ctx context.Context, dst *Directory)
 			return err
 		}
 
-		git := gitutil.NewGitCLI(gitutil.WithDir(src))
+		git := newLocalGitCLI(gitutil.WithDir(src))
 		worktree, err := git.WorkTree(ctx)
 		if err != nil {
 			return err
@@ -482,7 +488,7 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 			return err
 		}
 
-		git := gitutil.NewGitCLI(gitutil.WithDir(src))
+		git := newLocalGitCLI(gitutil.WithDir(src))
 		return fn(ctx, git)
 	}, mountRefAsReadOnly)
 }

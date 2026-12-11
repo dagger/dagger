@@ -275,7 +275,7 @@ func (ref *LocalGitRef) cowWipeTree(ctx context.Context, remotes []GitRemote, up
 		if err != nil {
 			return err
 		}
-		return cowGitCheckout(ctx, root, gitutil.NewGitCLI(gitutil.WithDir(src)), remotes, upstreamRemote, ref.Ref, nil)
+		return cowGitCheckout(ctx, root, newLocalGitCLI(gitutil.WithDir(src)), remotes, upstreamRemote, ref.Ref, nil)
 	}, trace.SpanFromContext(ctx))
 }
 

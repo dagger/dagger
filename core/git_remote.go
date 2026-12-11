@@ -1479,6 +1479,27 @@ func mergeResolv(dst *os.File, src io.Reader, dns *oci.DNSConfig) error {
 	return nil
 }
 
+// runWithStandardUmask runs cmd with umask 022, where the engine's is 0.
+func runWithStandardUmask(ctx context.Context, cmd *exec.Cmd) error {
+	errCh := make(chan error)
+
+	go func() {
+		defer close(errCh)
+		// the thread's umask is its own once unshared, and the thread ends with
+		// this goroutine
+		runtime.LockOSThread()
+
+		if err := unix.Unshare(unix.CLONE_FS); err != nil {
+			errCh <- fmt.Errorf("unshare fs attrs: %w", err)
+			return
+		}
+		syscall.Umask(0022)
+		errCh <- runProcessGroup(ctx, cmd)
+	}()
+
+	return <-errCh
+}
+
 func runWithStandardUmaskAndNetOverride(ctx context.Context, cmd *exec.Cmd, hosts, resolv string, cleanMntNS *os.File) error {
 	errCh := make(chan error)
 
