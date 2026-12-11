@@ -11,6 +11,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -32,8 +33,8 @@ const maxObservedRecords = 8
 type ObservedRecord struct {
 	// Key is the run's identity without the directories it observed
 	// (ObservedKey). Empty when no lookup may find the record: no directory
-	// is left out of the run's identity, or the run didn't see every read of
-	// one.
+	// is left out of the run's identity, the run didn't see every read of
+	// one, or the call declined reuse of its result (DeclineReuse).
 	Key digest.Digest `json:"key,omitempty"`
 	// Reads is what the run read of each directory it observed.
 	Reads []ObservedReads `json:"reads,omitempty"`
@@ -41,9 +42,17 @@ type ObservedRecord struct {
 	// observed directories they took (CollectObservedReads). A lookup doesn't
 	// go by it.
 	Also []ObservedReads `json:"also,omitempty"`
-	// Ran is set once the run of the result's own call, one that may read
-	// (ObservedRun), has recorded: what it read is in Reads and Also.
-	Ran bool `json:"ran,omitempty"`
+	// Run names the call whose own run Reads is of, and Of the calls whose reads
+	// Also holds, each by its field and its inputs' content (observedRun). A
+	// call that may read (ObservedRun), answered with a result that names it in
+	// neither, may have read anything it took (covers).
+	Run digest.Digest   `json:"run,omitempty"`
+	Of  []digest.Digest `json:"of,omitempty"`
+}
+
+// covers reports whether record holds what the call named call read.
+func (record *ObservedRecord) covers(call digest.Digest) bool {
+	return record != nil && (record.Run == call || slices.Contains(record.Of, call))
 }
 
 // ObservedReads is what a run read of one directory, as paths in it.
@@ -194,15 +203,52 @@ type observedSink struct {
 	mu     sync.Mutex
 	record *ObservedRecord
 	also   []ObservedReads
+	// ran names the call that ran, when the record of what it read has to
+	// (noteObservedRun).
+	ran digest.Digest
 }
 
-func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads) {
+func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest) {
 	if s == nil {
-		return nil, nil
+		return nil, nil, ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.record, s.also
+	return s.record, s.also, s.ran
+}
+
+// noteObservedRun records, for the publication of its result, that call ran:
+// the record the result gets names it, if it may read and took an observed
+// directory. Called with no lock held.
+func (c *Cache) noteObservedRun(ctx context.Context, sink *observedSink, call *ResultCall) {
+	if !isObservedRun(call) {
+		return
+	}
+	ran, took, err := c.observedRun(ctx, call)
+	if err != nil {
+		slog.WarnContext(ctx, "call's reads of observed directories are not known", "field", call.Field, "error", err)
+		return
+	}
+	if len(took) > 0 {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		sink.ran = ran
+	}
+}
+
+// observedRun returns the observed directories call took and, if it took any,
+// the name records know it by: a digest of the call over its inputs' content.
+// Not the call's content-preferred digest, which is its result's where it has
+// one, and so the same for two calls that read differently.
+func (c *Cache) observedRun(ctx context.Context, call *ResultCall) (digest.Digest, []digest.Digest, error) {
+	took, err := c.ObservedInputs(ctx, call)
+	if err != nil || len(took) == 0 {
+		return "", nil, err
+	}
+	run, err := c.CallDigestReplacing(call, func(*ResultCallRef) (digest.Digest, bool, error) {
+		return "", false, nil
+	})
+	return run, took, err
 }
 
 func withObservedSink(ctx context.Context) (context.Context, *observedSink) {
@@ -233,33 +279,44 @@ func AddObservedReads(ctx context.Context, reads []ObservedReads) {
 	}
 }
 
-// setObserved gives res the record, if any.
+// setObserved gives res the record of its own call's run, if any.
 func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *ObservedRecord) {
 	if res == nil || record == nil {
 		return
 	}
+	named := *record
+	if call := res.loadResultCall(); call != nil {
+		run, _, err := c.observedRun(ctx, call)
+		if err != nil {
+			slog.WarnContext(ctx, "run's reads are not kept as its call's", "field", call.Field, "error", err)
+		}
+		named.Run = run
+	}
 	c.lockGraphForCtx(ctx, workPublication)
 	defer c.egraphMu.Unlock()
-	c.setObservedLocked(res, record, nil)
+	c.setObservedLocked(res, &named, nil, nil)
 }
 
 // setObservedLocked gives res the record, or keeps the one it has when record
-// is nil, and adds also to it. Requires egraphMu for writing.
-func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads) {
-	if (record == nil && len(also) == 0) || c.resultsByID[res.id] != res {
+// is nil, and adds also to it, with the calls of that were read by. Requires
+// egraphMu for writing.
+func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest) {
+	if (record == nil && len(also) == 0 && len(of) == 0) || c.resultsByID[res.id] != res {
 		return
 	}
 	next := ObservedRecord{}
 	if prior := c.observedByResult[res.id]; prior != nil {
 		next = *prior.record
 		also = mergeObservedReads(prior.record.Also, also)
+		of = slices.Concat(prior.record.Of, of)
 	}
 	if record != nil {
 		next = *record
-		next.Ran = true
 		also = mergeObservedReads(record.Also, also)
+		of = slices.Concat(record.Of, of)
 	}
-	next.Also = also
+	slices.Sort(of)
+	next.Also, next.Of = also, slices.Compact(of)
 	entry, err := newObservedEntry(&next)
 	if err != nil {
 		return
@@ -340,10 +397,10 @@ func (c *Cache) dropObservedRunLocked(res *sharedResult) {
 		return
 	}
 	c.dropObservedLocked(res)
-	if len(entry.record.Also) == 0 {
+	if len(entry.record.Of) == 0 {
 		return
 	}
-	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also}); err == nil {
+	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also, Of: entry.record.Of}); err == nil {
 		c.holdObservedLocked(res, left)
 	}
 }

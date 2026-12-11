@@ -7093,7 +7093,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeStep.End(err)
 			}
 			if err == nil {
-				record, _ := observed.load()
+				record, _, _ := observed.load()
 				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
@@ -8011,9 +8011,13 @@ func (c *Cache) GetOrInitCall(
 		// the service keeps nothing of it.
 		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
 	}
-	if callErr != nil && req != nil {
+	if req != nil {
 		if collector := observedCollectorFrom(ctx); collector != nil {
-			collector.fail(req.ResultCall)
+			if callErr != nil {
+				collector.fail(req.ResultCall)
+			} else {
+				collector.answered(req.ResultCall, res)
+			}
 		}
 	}
 	var hit *CacheDecision
@@ -8745,6 +8749,11 @@ func (c *Cache) runCall(
 			fnCtx = ContextWithReadCollector(fnCtx, oc.readCollector)
 		}
 		val, err = fn(fnCtx)
+		// Only a run of the function is a run that read what its inputs hold: a
+		// call it was served from the reads of one at another commit ran nothing.
+		if err == nil {
+			c.noteObservedRun(oc.sharedWorkCtx, oc.observed, oc.producerReq.ResultCall)
+		}
 	}
 	oc.err = err
 	oc.val = val
@@ -10197,15 +10206,26 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(err)
 	}
 	// A result the call took from the cache keeps its own run's record.
-	record, also := oc.observed.load()
-	switch {
-	case resWasCacheBacked:
+	record, also, ran := oc.observed.load()
+	if resWasCacheBacked {
 		record = nil
-	case record == nil && oc.res.observedBelow() && req.ResultCall.Module != nil:
-		// A module's field has run once it returns: what it read is in also.
-		record = &ObservedRecord{}
+	} else if record != nil {
+		named := *record
+		named.Run = ran
+		if reuseDeclined {
+			// No other call may be answered with the result, so no lookup may
+			// find its record. What the run read stays with the result, for the
+			// work that is handed it.
+			named.Key = ""
+		}
+		record = &named
 	}
-	c.setObservedLocked(oc.res, record, also)
+	// A module's field has run once it returns: what it read is in also.
+	var of []digest.Digest
+	if ran != "" && req.ResultCall.Module != nil {
+		of = []digest.Digest{ran}
+	}
+	c.setObservedLocked(oc.res, record, also, of)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {

@@ -16,9 +16,10 @@ import (
 // handed, and gives its own result what their records say was read of those
 // directories (CollectObservedReads).
 //
-// Only a record says what was not read. A result of a call that may read, with
-// no record of its run, such as one from the remote cache, counts as having
-// read all of every observed directory the call took.
+// Only a record says what was not read. A call that may read, answered with a
+// result whose record doesn't name it, as one from the remote cache, counts as
+// having read all of every observed directory it took. So does the call that
+// made a result the work depends on.
 
 // observedTypes names the types of the results that are observed directories.
 var observedTypes sync.Map
@@ -108,6 +109,32 @@ type ObservedCollector struct {
 	// failed are the inputs of the calls that failed. What such a call's runs
 	// read is in no record the work can find, and the work may carry on.
 	failed map[sharedResultID]struct{}
+	// answers are the calls that may read and the results they were answered
+	// with, which another call may have made.
+	answers []observedAnswer
+}
+
+type observedAnswer struct {
+	call   *ResultCall
+	result sharedResultID
+}
+
+// answered records that call was answered with res.
+func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
+	if !isObservedRun(call) || res == nil {
+		return
+	}
+	// A result the cache doesn't hold was made just now, for this call alone:
+	// what its run was handed, the work was handed.
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	for ; col != nil; col = col.parent {
+		col.mu.Lock()
+		col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
+		col.mu.Unlock()
+	}
 }
 
 type observedCollectorKey struct{}
@@ -158,7 +185,7 @@ func (col *ObservedCollector) fail(call *ResultCall) {
 	}
 }
 
-func (col *ObservedCollector) ids() (handed, failed []sharedResultID) {
+func (col *ObservedCollector) collected() (handed, failed []sharedResultID, answers []observedAnswer) {
 	col.mu.Lock()
 	defer col.mu.Unlock()
 	for id := range col.handed {
@@ -167,7 +194,7 @@ func (col *ObservedCollector) ids() (handed, failed []sharedResultID) {
 	for id := range col.failed {
 		failed = append(failed, id)
 	}
-	return handed, failed
+	return handed, failed, slices.Clone(col.answers)
 }
 
 // inputResultIDs returns the results call takes: its receiver and arguments.
@@ -254,28 +281,53 @@ func (c *Cache) ObservedInputs(ctx context.Context, call *ResultCall) ([]digest.
 // CollectObservedReads returns what the work handed to collector read of each
 // of the observed directories in sources: the union of what the records of
 // those results, and of what they depend on, say. A directory's reads are not
-// complete if any run that observed it didn't see them all, a run that took it
-// left no record, or a call that took it failed.
+// complete if any run that observed it didn't see them all, a call that took
+// it has no record, or a call that took it failed.
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) ([]ObservedReads, error) {
-	handed, failed := collector.ids()
+	handed, failed, answers := collector.collected()
 	var found []ObservedReads
+	// ran are the calls that may read, each with the record that has to name it.
+	type run struct {
+		call   *ResultCall
+		record *ObservedRecord
+	}
+	var ran []run
 	read := c.readLockGraphGathered(ctx, workOther)
-	c.walkObservedLocked(handed, func(res *sharedResult) {
-		entry := c.observedByResult[res.id]
-		if entry != nil {
-			found = append(found, entry.record.Reads...)
-			found = append(found, entry.record.Also...)
+	recordOf := func(id sharedResultID) *ObservedRecord {
+		if entry := c.observedByResult[id]; entry != nil {
+			return entry.record
 		}
-		if call := res.loadResultCall(); isObservedRun(call) && (entry == nil || !entry.record.Ran) {
-			failed = append(failed, call.inputResultIDs()...)
+		return nil
+	}
+	c.walkObservedLocked(handed, func(res *sharedResult) {
+		record := recordOf(res.id)
+		if record != nil {
+			found = append(found, record.Reads...)
+			found = append(found, record.Also...)
+		}
+		if call := res.loadResultCall(); isObservedRun(call) {
+			ran = append(ran, run{call: call, record: record})
 		}
 	})
+	for _, answer := range answers {
+		ran = append(ran, run{call: answer.call, record: recordOf(answer.result)})
+	}
 	read.Unlock()
 
-	// What a failed call, or a run with no record, took may all have been read.
+	// What a failed call took may all have been read.
 	unknown, err := c.observedDirectories(ctx, failed)
 	if err != nil {
 		return nil, err
+	}
+	// So may what a call with no record of it took.
+	for _, run := range ran {
+		call, took, err := c.observedRun(ctx, run.call)
+		if err != nil {
+			return nil, err
+		}
+		if len(took) > 0 && !run.record.covers(call) {
+			unknown = append(unknown, took...)
+		}
 	}
 	for _, source := range unknown {
 		found = append(found, ObservedReads{Source: source})
