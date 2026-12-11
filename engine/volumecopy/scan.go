@@ -55,7 +55,7 @@ func scan(ctx context.Context, root string, workers int) (*scanned, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil, fmt.Errorf("%s is not a directory", root)
 	}
-	res := &scanned{dev: uint64(st.Dev)}
+	res := &scanned{dev: uint64(st.Dev)} //nolint:unconvert // types differ by platform
 	res.nodes = append(res.nodes, nodeOf("", &st, ""))
 
 	var mu sync.Mutex
@@ -147,15 +147,15 @@ func listDir(root, rel string) (nodes []node, subdirs []string, skipped int, _ e
 func nodeOf(path string, st *unix.Stat_t, target string) node {
 	n := node{
 		path:   path,
-		mode:   uint32(st.Mode) & 0o7777,
+		mode:   st.Mode & 0o7777,
 		uid:    st.Uid,
 		gid:    st.Gid,
 		mtime:  st.Mtim.Nano(),
 		ctime:  st.Ctim.Nano(),
 		size:   st.Size,
-		dev:    uint64(st.Dev),
+		dev:    uint64(st.Dev), //nolint:unconvert // types differ by platform
 		ino:    st.Ino,
-		nlink:  uint64(st.Nlink),
+		nlink:  uint64(st.Nlink), //nolint:unconvert // types differ by platform
 		target: target,
 	}
 	switch st.Mode & unix.S_IFMT {

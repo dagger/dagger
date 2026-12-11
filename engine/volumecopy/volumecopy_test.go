@@ -29,13 +29,12 @@ import (
 // read-only files and directories, links, other owners and extended
 // attributes.
 type fixture struct {
-	t       *testing.T
-	root    string
-	rng     *rand.ChaCha8
-	xattrs  bool
-	asRoot  bool
-	medium  []byte
-	written int
+	t      *testing.T
+	root   string
+	rng    *rand.ChaCha8
+	xattrs bool
+	asRoot bool
+	medium []byte
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -194,7 +193,7 @@ func snapshot(t *testing.T, root string) (map[string]entryInfo, []string) {
 		if err := unix.Lstat(p, &st); err != nil {
 			return err
 		}
-		info := entryInfo{Mode: uint32(st.Mode) & 0o7777, UID: st.Uid, GID: st.Gid, Mtime: st.Mtim.Nano()}
+		info := entryInfo{Mode: st.Mode & 0o7777, UID: st.Uid, GID: st.Gid, Mtime: st.Mtim.Nano()}
 		switch st.Mode & unix.S_IFMT {
 		case unix.S_IFDIR:
 			info.Kind = "dir"
@@ -661,7 +660,7 @@ func TestFillStallsAndStops(t *testing.T) {
 	fx.build()
 	pass()
 	res, dir := saveTree(t, fx.root, nil, nil)
-	hang := func(ctx context.Context, obj Object, off int64) error {
+	hang := func(ctx context.Context, obj Object, _ int64) error {
 		if obj.Digest == res.Objects[0].Digest {
 			return nil
 		}
