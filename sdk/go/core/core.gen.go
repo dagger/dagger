@@ -10577,6 +10577,8 @@ type FunctionWithArgOpts struct {
 	SourceMap *SourceMap
 	// If deprecated, the reason or migration path.
 	Deprecated string
+	// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+	Batch bool
 
 	DefaultAddress string
 }
@@ -10609,6 +10611,10 @@ func (r *Function) WithArg(name string, typeDef *TypeDef, opts ...FunctionWithAr
 		// `deprecated` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Deprecated) {
 			q = q.Arg("deprecated", opts[i].Deprecated)
+		}
+		// `batch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Batch) {
+			q = q.Arg("batch", opts[i].Batch)
 		}
 		// `defaultAddress` optional argument
 		if !querybuilder.IsZeroValue(opts[i].DefaultAddress) {
@@ -10741,6 +10747,7 @@ type FunctionArg struct {
 	// field again.
 	refetchID bool
 
+	batch          *bool
 	defaultAddress *string
 	defaultPath    *string
 	defaultValue   *JSON
@@ -10763,6 +10770,19 @@ func (r *FunctionArg) WithGraphQLQuery(q *querybuilder.Selection) *FunctionArg {
 // ID is id, selects, knowing that ID (Loaded).
 func (r *FunctionArg) withLoadedID(q *querybuilder.Selection, id ID) *FunctionArg {
 	return &FunctionArg{query: q, id: &id}
+}
+
+// Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+func (r *FunctionArg) Batch(ctx context.Context) (bool, error) {
+	if r.batch != nil {
+		return *r.batch, nil
+	}
+	q := r.query.Select("batch")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // Only applies to arguments of type Container. If the argument is not set, load it from the given address (e.g. alpine:latest)

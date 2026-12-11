@@ -10058,6 +10058,9 @@ pub struct FunctionWithDeprecatedOpts<'a> {
 }
 #[derive(Builder, Debug, PartialEq)]
 pub struct FunctionWithArgOpts<'a> {
+    /// Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+    #[builder(setter(into, strip_option), default)]
+    pub batch: Option<bool>,
     #[builder(setter(into, strip_option), default)]
     pub default_address: Option<&'a str>,
     /// If the argument is a Directory or File type, default to load path from context directory, relative to root directory.
@@ -10276,6 +10279,9 @@ impl Function {
         if let Some(deprecated) = opts.deprecated {
             query = query.arg("deprecated", deprecated);
         }
+        if let Some(batch) = opts.batch {
+            query = query.arg("batch", batch);
+        }
         if let Some(default_address) = opts.default_address {
             query = query.arg("defaultAddress", default_address);
         }
@@ -10484,6 +10490,11 @@ impl FunctionArg {
             selection: query,
             graphql_client: self.graphql_client.clone(),
         }
+    }
+    /// Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+    pub async fn batch(&self) -> Result<bool, DaggerError> {
+        let query = self.selection.select("batch");
+        query.execute(self.graphql_client.clone()).await
     }
 }
 impl Node for FunctionArg {

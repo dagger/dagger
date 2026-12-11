@@ -576,6 +576,10 @@ type FunctionArg struct {
 
 	// The original name of the argument as provided by the SDK that defined it.
 	OriginalName string
+
+	// Batch marks a check's argument of an enclosing collection that is left
+	// out of what identifies the check's run (@batch).
+	Batch bool
 }
 
 var _ dagql.PersistedObject = (*FunctionArg)(nil)
@@ -754,6 +758,9 @@ func (arg *FunctionArg) isCoreObjectType(name string) bool {
 
 func (arg FunctionArg) Directives() []*ast.Directive {
 	var directives []*ast.Directive
+	if arg.Batch {
+		directives = append(directives, &ast.Directive{Name: "batch"})
+	}
 	if arg.DefaultPath != "" {
 		directives = append(directives, &ast.Directive{
 			Name: "defaultPath",
@@ -3303,6 +3310,7 @@ type persistedFunctionArg struct {
 	Ignore            []string `json:"ignore,omitempty"`
 	Deprecated        *string  `json:"deprecated,omitempty"`
 	OriginalName      string   `json:"originalName,omitempty"`
+	Batch             bool     `json:"batch,omitempty"`
 }
 
 type persistedFunction struct {
@@ -3440,6 +3448,7 @@ func encodePersistedFunctionArg(enc *dagql.PersistEncodeContext, arg *FunctionAr
 		Ignore:         append([]string(nil), arg.Ignore...),
 		Deprecated:     arg.Deprecated,
 		OriginalName:   arg.OriginalName,
+		Batch:          arg.Batch,
 	}
 	typeDefID, err := encodePersistedObjectRef(enc, arg.TypeDef, "function arg type def")
 	if err != nil {
@@ -3474,6 +3483,7 @@ func decodePersistedFunctionArg(ctx context.Context, dec *dagql.PersistDecodeCon
 		Ignore:         append([]string(nil), arg.Ignore...),
 		Deprecated:     arg.Deprecated,
 		OriginalName:   arg.OriginalName,
+		Batch:          arg.Batch,
 	}
 	if arg.SourceMapResultID != 0 {
 		sourceMap, err := loadPersistedObjectResultByResultID[*SourceMap](ctx, dec, arg.SourceMapResultID, "function arg source map")

@@ -2078,6 +2078,16 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// its SDK's spans belong on the check's span, not on this one, which
 		// no frontend renders.
 		runSpec.CallerAttributedTelemetry = true
+		// An argument marked @batch is only for sharing work with the other
+		// checks of its collection's items, so it isn't part of the run's
+		// identity: the check runs with it when it runs.
+		var batch []string
+		for _, arg := range fun.Args {
+			if arg.Self().Batch {
+				batch = append(batch, arg.Self().Name)
+			}
+		}
+		runSpec.Args = runSpec.Args.WithVolatile(batch...)
 		authoredFunc := field.Func
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &runSpec,

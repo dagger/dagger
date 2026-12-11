@@ -104,6 +104,7 @@ class Function_ extends Client\AbstractObject implements Client\IdAble, Node
         ?array $ignore = [],
         ?SourceMap $sourceMap = null,
         ?string $deprecated = null,
+        ?bool $batch = false,
         ?string $defaultAddress = '',
     ): Function_ {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withArg');
@@ -126,6 +127,9 @@ class Function_ extends Client\AbstractObject implements Client\IdAble, Node
         }
         if (null !== $deprecated) {
         $innerQueryBuilder->setArgument('deprecated', $deprecated);
+        }
+        if (null !== $batch) {
+        $innerQueryBuilder->setArgument('batch', $batch);
         }
         if (null !== $defaultAddress) {
         $innerQueryBuilder->setArgument('defaultAddress', $defaultAddress);

@@ -1694,6 +1694,40 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 	return nil
 }
 
+// ValidateBatchArgs checks that every argument marked @batch is a check's
+// required argument of one of the module's collections. It needs every object
+// of the module: an argument's collection may be added after its function.
+func (mod *Module) ValidateBatchArgs() error {
+	for _, def := range mod.ObjectDefs {
+		obj := def.Self().AsObject.Value.Self()
+		for fn := range obj.functions() {
+			for _, argRes := range fn.Args {
+				arg := argRes.Self()
+				if arg.Batch && !(fn.IsCheck && argRequired(arg) && mod.isCollectionType(arg.TypeDef.Self())) {
+					return fmt.Errorf("object %q function %q arg %q: @batch is only for a check's required argument of a collection",
+						obj.OriginalName,
+						fn.OriginalName,
+						arg.OriginalName,
+					)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// isCollectionType reports whether typeDef is one of the module's collections.
+func (mod *Module) isCollectionType(typeDef *TypeDef) bool {
+	if typeDef.Kind != TypeDefKindObject {
+		return false
+	}
+	name := typeDef.ToType().Name()
+	return slices.ContainsFunc(mod.ObjectDefs, func(def dagql.ObjectResult[*TypeDef]) bool {
+		obj := def.Self().AsObject.Value.Self()
+		return obj.Name == name && obj.Collection != nil && obj.Collection.Enabled
+	})
+}
+
 // externalTypeDep returns the name of the dependency module that owns the given
 // type def, or "" if it's a core type, a local type, or not resolvable yet.
 func (mod *Module) externalTypeDep(ctx context.Context, typeDef dagql.ObjectResult[*TypeDef], state *moduleValidationState) (string, error) {

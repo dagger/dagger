@@ -2496,6 +2496,11 @@ export type FunctionWithArgOpts = {
    * If deprecated, the reason or migration path.
    */
   deprecated?: string
+
+  /**
+   * Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
+   */
+  batch?: boolean
   defaultAddress?: string
 }
 
@@ -11609,6 +11614,7 @@ export class Function_ extends BaseClient {
    * @param opts.ignore Patterns to ignore when loading the contextual argument value.
    * @param opts.sourceMap The source map for the argument definition.
    * @param opts.deprecated If deprecated, the reason or migration path.
+   * @param opts.batch Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.
    */
   withArg = (
     name: string,
@@ -11708,6 +11714,7 @@ export class Function_ extends BaseClient {
  */
 export class FunctionArg extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _batch?: boolean = undefined
   private readonly _defaultAddress?: string = undefined
   private readonly _defaultPath?: string = undefined
   private readonly _defaultValue?: JSON = undefined
@@ -11721,6 +11728,7 @@ export class FunctionArg extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _batch?: boolean,
     _defaultAddress?: string,
     _defaultPath?: string,
     _defaultValue?: JSON,
@@ -11731,6 +11739,7 @@ export class FunctionArg extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._batch = _batch
     this._defaultAddress = _defaultAddress
     this._defaultPath = _defaultPath
     this._defaultValue = _defaultValue
@@ -11750,6 +11759,21 @@ export class FunctionArg extends BaseClient {
     const ctx = this._ctx.select("id")
 
     const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+   */
+  batch = async (): Promise<boolean> => {
+    if (this._batch) {
+      return this._batch
+    }
+
+    const ctx = this._ctx.select("batch")
+
+    const response: Awaited<boolean> = await ctx.execute()
 
     return response
   }

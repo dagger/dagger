@@ -292,6 +292,10 @@ func (spec *funcTypeSpec) TypeDefCode() (*Statement, error) {
 			argOptsCode = append(argOptsCode, Id("DefaultAddress").Op(":").Lit(argSpec.defaultAddress))
 		}
 
+		if argSpec.batch {
+			argOptsCode = append(argOptsCode, Id("Batch").Op(":").Lit(true))
+		}
+
 		if argSpec.deprecated != nil {
 			argOptsCode = append(argOptsCode, Id("Deprecated").Op(":").Lit(*argSpec.deprecated))
 		}
@@ -461,6 +465,14 @@ func (ps *parseState) parseParamSpecVar(field *types.Var, astField *ast.Field, d
 		}
 		optional = true // If defaultAddress is set, the argument becomes optional
 	}
+	batch := false
+	if v, ok := pragmas["batch"]; ok {
+		if v == nil {
+			batch = true
+		} else if batch, ok = v.(bool); !ok {
+			return paramSpec{}, fmt.Errorf("batch pragma %q, must be a valid boolean", v)
+		}
+	}
 	var deprecated *string
 	if v, ok := pragmas["deprecated"]; ok {
 		reason := ""
@@ -514,6 +526,7 @@ func (ps *parseState) parseParamSpecVar(field *types.Var, astField *ast.Field, d
 		defaultAddress:  defaultAddress,
 		deprecated:      deprecated,
 		ignore:          ignore,
+		batch:           batch,
 	}, nil
 }
 
@@ -556,6 +569,9 @@ type paramSpec struct {
 	// The ignore patterns are applied to the input directory, and
 	// matching entries are filtered out, in a cache-efficient manner.
 	ignore []string
+
+	// batch marks a check's argument of an enclosing collection (+batch).
+	batch bool
 }
 
 func (spec paramSpec) isOptional() bool {

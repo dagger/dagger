@@ -9810,6 +9810,7 @@ class Function(Type):
         ignore: list[str] | None = None,
         source_map: "SourceMap | None" = None,
         deprecated: str | None = None,
+        batch: bool | None = False,
         default_address: str | None = "",
     ) -> Self:
         """Returns the function with the provided argument
@@ -9834,6 +9835,11 @@ class Function(Type):
             The source map for the argument definition.
         deprecated:
             If deprecated, the reason or migration path.
+        batch:
+            Marks a check's required argument of an enclosing collection as
+            one the check takes only to share work with its other items. It is
+            left out of what identifies the check's run, so the result must
+            not depend on which items it holds.
         default_address:
         """
         _args = [
@@ -9845,6 +9851,7 @@ class Function(Type):
             Arg("ignore", [] if ignore is None else ignore, []),
             Arg("sourceMap", source_map, None),
             Arg("deprecated", deprecated, None),
+            Arg("batch", batch, False),
             Arg("defaultAddress", default_address, ""),
         ]
         _ctx = self._select("withArg", _args)
@@ -9948,6 +9955,26 @@ class FunctionArg(Type):
     """An argument accepted by a function.  This is a specification for an
     argument at function definition time, not an argument passed at
     function call time."""
+
+    async def batch(self) -> bool:
+        """Whether the argument is left out of what identifies a check's run,
+        which takes it only to share work.
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("batch", _args)
+        return await _ctx.execute(bool)
 
     async def default_address(self) -> str:
         """Only applies to arguments of type Container. If the argument is not
