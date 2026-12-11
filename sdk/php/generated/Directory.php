@@ -25,9 +25,12 @@ class Directory extends Client\AbstractObject implements Client\IdAble, Exportab
     /**
      * Force evaluation in the engine.
      */
-    public function sync(): Directory
+    public function sync(?bool $keyByContent = false): Directory
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('sync');
+        if (null !== $keyByContent) {
+        $leafQueryBuilder->setArgument('keyByContent', $keyByContent);
+        }
         $id = $this->queryLeaf($leafQueryBuilder, 'sync');
         return $this->client->loadObjectFromId(\Dagger\Directory::class, new \Dagger\Id((string)$id), 'Directory');
     }

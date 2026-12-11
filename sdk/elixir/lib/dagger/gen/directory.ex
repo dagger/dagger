@@ -422,10 +422,13 @@ defmodule Dagger.Directory do
   @doc """
   Force evaluation in the engine.
   """
-  @spec sync(t()) :: {:ok, Dagger.Directory.t()} | {:error, term()}
-  def sync(%__MODULE__{} = directory) do
+  @spec sync(t(), [{:key_by_content, boolean() | nil}]) ::
+          {:ok, Dagger.Directory.t()} | {:error, term()}
+  def sync(%__MODULE__{} = directory, optional_args \\ []) do
     query_builder =
-      directory.query_builder |> QB.select("sync")
+      directory.query_builder
+      |> QB.select("sync")
+      |> QB.maybe_put_arg("keyByContent", optional_args[:key_by_content])
 
     with {:ok, id} <- Client.execute(directory.client, query_builder) do
       {:ok,
