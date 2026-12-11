@@ -1330,7 +1330,7 @@ defmodule Dagger.Container do
   @doc """
   Retrieves this container plus an observed directory mounted at the given path.
 
-  Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.
+  Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
 
   The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
 
@@ -1338,7 +1338,7 @@ defmodule Dagger.Container do
 
   - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
 
-  - a service holding data copied out of the directory, reached by its hostname without a service binding. Bind the service instead.
+  - a service holding data copied out of the directory, started outside the check and reached by its hostname without a service binding. Bind the service instead.
 
   - a service of another session, reached by its full domain name or through the host.
   """

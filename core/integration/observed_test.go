@@ -140,7 +140,10 @@ func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *
 	require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
 
 	// While a service whose Dagger client has queried the engine runs, a run
-	// may be told what it didn't read, so its result is not taken for another.
+	// may be told what it didn't read, so its result is not taken for another,
+	// and neither is that of a run from before it.
+	quiet := src.WithNewFile("stdin", "quiet")
+	before := run(quiet, 0)
 	asking, err := query.Container().From(alpineImage).
 		WithEnvVariable("ONCE", rand.Text()).
 		WithExposedPort(8080).
@@ -150,6 +153,7 @@ wget -qO- --header "Authorization: Basic $auth" --header 'Content-Type: applicat
 while true; do nc -l -p 8080 </dev/null; done`}}).
 		Start(ctx)
 	require.NoError(t, err)
+	require.NotEqual(t, before, run(quiet.WithNewFile("unread", "two"), 0), "a run from before the service")
 	third := src.WithNewFile("stdin", "three")
 	beside := run(third, 0)
 	require.NotEqual(t, beside, run(third.WithNewFile("unread", "two"), 0), "beside a service that queries")
