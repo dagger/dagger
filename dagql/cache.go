@@ -10238,9 +10238,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		}
 		record = &named
 	}
-	// A module's field has run once it returns: what it read is in also.
+	// A module's field has run once it returns: what it read is in also. A call
+	// that reads nothing has read all it will.
 	var of []digest.Digest
-	if ran != "" && req.ResultCall.Module != nil {
+	if ran != "" && (req.ResultCall.Module != nil || oc.observed.readsNone()) {
 		of = []digest.Digest{ran}
 	}
 	c.setObservedLocked(oc.res, record, also, of)

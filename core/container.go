@@ -7166,6 +7166,12 @@ func (mnt *ContainerMount) observed() bool {
 	return mnt.ObservedSource != ""
 }
 
+// MountsObserved reports whether the container mounts an observed directory,
+// which an exec of it reads.
+func (container *Container) MountsObserved() bool {
+	return slices.ContainsFunc(container.Mounts, func(mnt ContainerMount) bool { return mnt.observed() })
+}
+
 // unchangedByExec reports whether an exec leaves the mount as it found it.
 func (mnt *ContainerMount) unchangedByExec() bool {
 	return mnt.Readonly || mnt.observed()
