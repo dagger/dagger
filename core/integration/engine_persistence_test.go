@@ -1052,6 +1052,44 @@ COPY src /app/src
 		}
 	})
 
+	t.Run("an observed exec's result is reused after restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		opts := engineWithPersistenceTestGC(ctx, t)
+		stateKey := "observed-" + rand.Text()
+		// The outputs are random, so two equal ones are one run's: its stdout,
+		// a file of its root filesystem and one of a mount it wrote to.
+		const script = `random() { head -c 16 /dev/urandom | od -An -tx1; }; cat /src/read; random; random >/in-rootfs; random >/work/in-mount`
+		run := func(client *dagger.Client, read, unread string) []string {
+			query := core.NewQuery(client)
+			src := query.Directory().WithNewFile("read", read).WithNewFile("unread", unread)
+			ctr := query.Container().From(alpineImage).
+				WithMountedDirectory("/work", query.Directory()).
+				WithMountedObservedDirectory("/src", src.Observed()).
+				WithExec([]string{"sh", "-c", script})
+			stdout, err := ctr.Stdout(ctx)
+			require.NoError(t, err)
+			rootfs, err := ctr.File("/in-rootfs").Contents(ctx)
+			require.NoError(t, err)
+			mount, err := ctr.File("/work/in-mount").Contents(ctx)
+			require.NoError(t, err)
+			return []string{stdout, rootfs, mount}
+		}
+
+		upA, tunnelA, a := startEngine(c, ctx, t, stateKey, opts)
+		t.Cleanup(func() { stopEngine(ctx, t, upA, tunnelA, a) })
+		first := run(a, "one", "one")
+		stopEngine(ctx, t, upA, tunnelA, a)
+		upA, tunnelA, a = nil, nil, nil
+
+		upB, tunnelB, b := startEngine(c, ctx, t, stateKey, opts)
+		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
+		require.Equal(t, first, run(b, "one", "two"))
+		changed := run(b, "two", "two")
+		for i := range first {
+			require.NotEqual(t, first[i], changed[i])
+		}
+	})
+
 	t.Run("local cache survives restart", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		stateKey := "persist-local-cache-state-" + rand.Text()

@@ -2919,7 +2919,7 @@ func containerWithDirectoryMount(parent dagql.ObjectResult[*core.Container], laz
 	ctr.Mounts = ctr.Mounts.With(core.ContainerMount{
 		Target:          lazy.Target,
 		Readonly:        lazy.Readonly,
-		Observed:        lazy.Observed,
+		ObservedSource:  lazy.ObservedSource,
 		DirectorySource: new(core.LazyAccessor[*core.Directory, *core.Container]),
 	})
 	return ctr
@@ -2954,11 +2954,15 @@ func (s *containerSchema) withMountedObservedDirectory(ctx context.Context, pare
 	if target == "/" {
 		return nil, fmt.Errorf("container withMountedObservedDirectory: cannot mount an observed directory at the container's root")
 	}
+	observedDigest, err := observed.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("observed directory digest: %w", err)
+	}
 	return containerWithDirectoryMount(parent, &core.ContainerWithMountedDirectoryLazy{
-		Target:   target,
-		Source:   observed.Self().Directory,
-		Owner:    args.Owner,
-		Observed: true,
+		Target:         target,
+		Source:         observed.Self().Directory,
+		Owner:          args.Owner,
+		ObservedSource: observedDigest,
 	}), nil
 }
 
@@ -3161,7 +3165,6 @@ type containerWithMountedFileArgs struct {
 	ReadOnly     bool   `default:"false"`
 }
 
-//nolint:dupl // symmetric with withMountedDirectory; sharing hides the File vs Directory source and lazy types
 func (s *containerSchema) withMountedFile(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithMountedFileArgs) (_ *core.Container, rerr error) {
 	if err := evaluateContainerMetadata(ctx, parent); err != nil {
 		return nil, err

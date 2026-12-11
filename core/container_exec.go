@@ -769,6 +769,8 @@ type execMountState struct {
 	Files     *execFilesMountConfig
 	// CacheDir is the pinned directory of a directory-backed cache volume.
 	CacheDir string
+	// Observation takes what the run reads of an observed mount.
+	Observation *executor.Observation
 
 	ApplyOutput func(bkcache.ImmutableRef) error
 	// OutputKind is the kind of mount whose output ApplyOutput installs, when
@@ -1582,6 +1584,16 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if err != nil {
 			return fmt.Errorf("get current client metadata: %w", err)
 		}
+		// An exec of observed directories takes the result of an earlier run
+		// when what that run read holds in them.
+		observed, err := observeExec(ctx, dagCache, inputMounts)
+		if err != nil {
+			return err
+		}
+		if observed.reuse(ctx, dagCache, container) {
+			return nil
+		}
+
 		releaseLockedCaches, err := lockMountedCaches(ctx, inputMounts, false)
 		if err != nil {
 			return err
@@ -1965,6 +1977,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				mount.Dest = dest
 				mount.Readonly = state.Readonly
 				mount.Selector = state.Selector
+				mount.Observation = state.Observation
 				execMounts = append(execMounts, mount)
 			}
 
@@ -2105,6 +2118,9 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 				case ctrMount.FileSource != nil:
 					mountState.OutputKind = execOutputFile
 				}
+			}
+			if ctrMount.observed() {
+				mountState.Observation = observed.readsOf(ctrMount.Target)
 			}
 			if err := materializeState(mountState); err != nil {
 				return failPrepare(err)
@@ -2593,6 +2609,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if applyErr != nil {
 			return applyErr
 		}
+		observed.record(ctx, container)
 		return nil
 	})
 }
@@ -2753,7 +2770,11 @@ func (container *Container) metaFileContents(ctx context.Context, filePath strin
 	if !ok || metaSnapshot == nil {
 		return "", ErrNoCommand
 	}
+	return readMetaFile(ctx, metaSnapshot, filePath)
+}
 
+// readMetaFile reads a file of an exec's metadata snapshot.
+func readMetaFile(ctx context.Context, metaSnapshot bkcache.ImmutableRef, filePath string) (string, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return "", err
