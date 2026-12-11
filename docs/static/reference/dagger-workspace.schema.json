@@ -66,6 +66,12 @@
         },
         "settings": {
           "type": "object"
+        },
+        "schema-overlay": {
+          "items": {
+            "$ref": "#/$defs/SchemaOverlayEntry"
+          },
+          "type": "array"
         }
       },
       "additionalProperties": false,
@@ -123,6 +129,12 @@
         },
         "check": {
           "$ref": "#/$defs/ModuleSkip"
+        },
+        "schema-overlay": {
+          "items": {
+            "$ref": "#/$defs/SchemaOverlayEntry"
+          },
+          "type": "array"
         },
         "entrypoint": {
           "type": "boolean",
@@ -204,6 +216,29 @@
       "additionalProperties": false,
       "type": "object",
       "description": "SDKScope records one project root that an SDK module manages."
+    },
+    "SchemaOverlayEntry": {
+      "properties": {
+        "object": {
+          "type": "string"
+        },
+        "function": {
+          "type": "string"
+        },
+        "argument": {
+          "type": "string"
+        },
+        "default-value": true
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "object",
+        "function",
+        "argument",
+        "default-value"
+      ],
+      "description": "SchemaOverlayEntry gives an optional argument of one of the module's functions a new default value."
     }
   }
 }
