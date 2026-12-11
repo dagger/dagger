@@ -771,6 +771,9 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 		// Fetch bookkeeping for the client driving the incremental stream,
 		// not span state.
 
+	case telemetryattrs.QueryRequestSpanAttr:
+		// Tells the engine how to deliver the span, not span state.
+
 	case telemetry.ContentTypeAttr:
 		snapshot.ContentType = val.(string)
 
