@@ -67,7 +67,7 @@ source = "dang"
 }
 
 // recipeChecks plans the checks of a workspace and returns the handle of each
-// check's value by the check's address. No check runs.
+// module's check value. Each fixture module has one check.
 func recipeChecks(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.Workspace) map[string]string {
 	t.Helper()
 	id, err := ws.ID(ctx)
@@ -77,21 +77,22 @@ func recipeChecks(ctx context.Context, t *testctx.T, c *dagger.Client, ws *core.
 			Artifacts struct {
 				FilterTypes struct {
 					Items []struct {
-						URI   string
-						Value struct{ ID string }
+						ModuleName string
+						Value      struct{ ID string }
 					}
 				}
 			}
 		}
 	}](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Check"]) {
-    items { uri value { id } }
+    items { moduleName value { id } }
   } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": id}})
 	require.NoError(t, err)
 	checks := map[string]string{}
 	for _, item := range res.Node.Artifacts.FilterTypes.Items {
-		checks[item.URI] = item.Value.ID
+		require.NotContains(t, checks, item.ModuleName)
+		checks[item.ModuleName] = item.Value.ID
 	}
 	return checks
 }
@@ -111,19 +112,6 @@ func recipeDifferences(t *testctx.T, c *dagger.Client, a, b []string) (pairs []r
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal([]byte(res.Differences), &pairs))
 	return pairs, res.Differences
-}
-
-// recipeCheck returns the address and handle of the one check whose address has
-// the module's name in it.
-func recipeCheck(t *testctx.T, checks map[string]string, module string) (string, string) {
-	t.Helper()
-	for uri, id := range checks {
-		if strings.Contains(uri, "module="+module) || strings.Contains(uri, "/"+module+"/") || strings.Contains(uri, "//"+module) {
-			return uri, id
-		}
-	}
-	t.Fatalf("no check of module %q among %v", module, checks)
-	return "", ""
 }
 
 // moduleNameOf loads a module from the handle of a difference and gives its
@@ -167,11 +155,9 @@ func (RecipeDifferencesSuite) TestFilteredDirectoryEdit(ctx context.Context, t *
 	checksBefore := recipeChecks(ctx, t, c, before)
 	checksAfter := recipeChecks(ctx, t, c, after)
 
-	appURI, appBefore := recipeCheck(t, checksBefore, "app")
-	_, appAfter := recipeCheck(t, checksAfter, "app")
-	docsURI, docsBefore := recipeCheck(t, checksBefore, "docs")
-	_, docsAfter := recipeCheck(t, checksAfter, "docs")
-	require.NotEqual(t, appURI, docsURI)
+	appBefore, appAfter := checksBefore["app"], checksAfter["app"]
+	docsBefore, docsAfter := checksBefore["docs"], checksAfter["docs"]
+	require.NotEqual(t, appBefore, docsBefore)
 	require.NotEqual(t, appBefore, appAfter)
 
 	pairs, raw := recipeDifferences(t, c, []string{appBefore, docsBefore}, []string{appAfter, docsAfter})
@@ -208,8 +194,8 @@ settings.greeting = "goodbye"
 [modules.docs]
 source = "./docs-module"
 `).AsWorkspace()
-	_, appBefore := recipeCheck(t, recipeChecks(ctx, t, c, before), "app")
-	_, appAfter := recipeCheck(t, recipeChecks(ctx, t, c, after), "app")
+	appBefore := recipeChecks(ctx, t, c, before)["app"]
+	appAfter := recipeChecks(ctx, t, c, after)["app"]
 
 	pairs, raw := recipeDifferences(t, c, []string{appBefore}, []string{appAfter})
 	t.Logf("a change of app's greeting setting:\n%s", raw)
@@ -238,8 +224,8 @@ func (RecipeDifferencesSuite) TestModuleCodeChange(ctx context.Context, t *testc
   pub source: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: ["*", "!src"])
   pub verify: Void @check { source.file("src/b.txt").contents; null }
 }`).AsWorkspace()
-	_, appBefore := recipeCheck(t, recipeChecks(ctx, t, c, before), "app")
-	_, appAfter := recipeCheck(t, recipeChecks(ctx, t, c, after), "app")
+	appBefore := recipeChecks(ctx, t, c, before)["app"]
+	appAfter := recipeChecks(ctx, t, c, after)["app"]
 
 	pairs, raw := recipeDifferences(t, c, []string{appBefore}, []string{appAfter})
 	t.Logf("a change of app's code:\n%s", raw)
@@ -282,8 +268,8 @@ source = "dang"
 }`)
 	before := src.AsWorkspace()
 	after := before.WithNewFile("src/a.txt", "changed").WithNewFile("docs/readme.md", "changed")
-	_, beforeID := recipeCheck(t, recipeChecks(ctx, t, c, before), "both")
-	_, afterID := recipeCheck(t, recipeChecks(ctx, t, c, after), "both")
+	beforeID := recipeChecks(ctx, t, c, before)["both"]
+	afterID := recipeChecks(ctx, t, c, after)["both"]
 
 	pairs, raw := recipeDifferences(t, c, []string{beforeID}, []string{afterID})
 	t.Logf("edits to two filtered directories of one check:\n%s", raw)

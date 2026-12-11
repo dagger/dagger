@@ -1718,10 +1718,10 @@ func TestRerunSectionCloudAndLocalForNativeCI(t *testing.T) {
 	if !strings.Contains(joined, "RE-RUN IN CI") || !strings.Contains(joined, "RUN LOCALLY") {
 		t.Fatalf("missing one of the two section headings:\n%s", joined)
 	}
-	if !strings.Contains(joined, `dagger cloud checks rerun --commit abc123 --check "ci:bootstrap"`) {
+	if !strings.Contains(joined, `dagger cloud checks rerun --commit abc123 --check ci:bootstrap`) {
 		t.Fatalf("missing cloud checks rerun line:\n%s", joined)
 	}
-	if !strings.Contains(joined, `dagger check "ci:bootstrap"`) {
+	if !strings.Contains(joined, `dagger check ci:bootstrap`) {
 		t.Fatalf("missing local check line:\n%s", joined)
 	}
 	// The CI re-run section leads; the local reproduce section follows.
@@ -1741,7 +1741,7 @@ func TestRerunSectionLocalOnlyWithoutNativeCI(t *testing.T) {
 	if strings.Contains(joined, "cloud checks rerun") || strings.Contains(joined, "RE-RUN IN CI") {
 		t.Fatalf("did not expect a CI re-run section without native CI:\n%s", joined)
 	}
-	if !strings.Contains(joined, "RUN LOCALLY") || !strings.Contains(joined, `dagger check "ci:bootstrap"`) {
+	if !strings.Contains(joined, "RUN LOCALLY") || !strings.Contains(joined, `dagger check ci:bootstrap`) {
 		t.Fatalf("missing local reproduce section:\n%s", joined)
 	}
 	if strings.Contains(joined, "REGENERATE") || strings.Contains(joined, "dagger generate") {
@@ -1759,10 +1759,10 @@ func TestRerunSectionSuggestsGenerateForStaleCheck(t *testing.T) {
 
 	lines := fe.renderRerunSection(nil)
 	joined := strings.Join(lines, "\n")
-	if !strings.Contains(joined, `dagger check "ci:bootstrap"`) {
+	if !strings.Contains(joined, `dagger check ci:bootstrap`) {
 		t.Fatalf("missing local check line:\n%s", joined)
 	}
-	if !strings.Contains(joined, `dagger generate "dag://?generator=go/generate"`) {
+	if !strings.Contains(joined, `dagger generate 'dag://?generator=go/generate'`) {
 		t.Fatalf("missing generate line:\n%s", joined)
 	}
 	if localIdx, genIdx := indexOfLine(lines, "RUN LOCALLY"), indexOfLine(lines, "REGENERATE"); localIdx < 0 || genIdx <= localIdx {
@@ -1772,7 +1772,7 @@ func TestRerunSectionSuggestsGenerateForStaleCheck(t *testing.T) {
 	// An agent can't answer generate's apply prompt, so it must be told to apply.
 	fe.FrontendOpts.AgentStyle = true
 	joined = strings.Join(fe.renderRerunSection(nil), "\n")
-	if !strings.Contains(joined, `dagger generate -y "dag://?generator=go/generate"`) {
+	if !strings.Contains(joined, `dagger generate -y 'dag://?generator=go/generate'`) {
 		t.Fatalf("agent-style generate line missing -y:\n%s", joined)
 	}
 	fe.FrontendOpts.AgentStyle = false
@@ -1813,7 +1813,7 @@ func TestRerunSuggestionHookReplacesRunLocally(t *testing.T) {
 		!strings.Contains(got, `call the check tool with name="ci:bootstrap"`) {
 		t.Fatalf("final render missing injected rerun suggestion:\n%s", got)
 	}
-	if strings.Contains(got, `dagger check "ci:bootstrap"`) || strings.Contains(got, "RUN LOCALLY") {
+	if strings.Contains(got, `dagger check ci:bootstrap`) || strings.Contains(got, "RUN LOCALLY") {
 		t.Fatalf("final render still suggests the CLI command:\n%s", got)
 	}
 }
@@ -1915,14 +1915,14 @@ func TestRerunSectionNamesFailedCollectionItems(t *testing.T) {
 	joined := strings.Join(lines, "\n")
 	local := localSection(lines)
 	for _, item := range []string{bar, baz} {
-		if !strings.Contains(local, fmt.Sprintf("dagger check %q", item)) {
+		if !strings.Contains(local, fmt.Sprintf("dagger check '%s'", item)) {
 			t.Fatalf("missing local command for failed item %s:\n%s", item, joined)
 		}
 	}
-	if strings.Contains(local, fmt.Sprintf("dagger check %q", group)) || strings.Contains(local, passed) {
+	if strings.Contains(local, fmt.Sprintf("dagger check %s", group)) || strings.Contains(local, passed) {
 		t.Fatalf("local commands should name only the failed items:\n%s", joined)
 	}
-	if !strings.Contains(joined, fmt.Sprintf("dagger cloud checks rerun --commit abc123 --check %q", group)) ||
+	if !strings.Contains(joined, fmt.Sprintf("dagger cloud checks rerun --commit abc123 --check %s", group)) ||
 		strings.Count(joined, "dagger cloud checks rerun") != 1 {
 		t.Fatalf("CI re-run should target the collection group once:\n%s", joined)
 	}
@@ -1945,13 +1945,43 @@ func TestRerunSectionNamesFailedCollectionItems(t *testing.T) {
 			t.Fatalf("zoomed to %s: want %d local commands, got %d:\n%s", zoom.id, len(zoom.want), got, joined)
 		}
 		for _, item := range zoom.want {
-			if !strings.Contains(local, fmt.Sprintf("dagger check %q", item)) {
+			if !strings.Contains(local, fmt.Sprintf("dagger check '%s'", item)) {
 				t.Fatalf("zoomed to %s: missing local command for %s:\n%s", zoom.id, item, joined)
 			}
 		}
-		if !strings.Contains(joined, fmt.Sprintf("dagger cloud checks rerun --commit abc123 --check %q", group)) ||
+		if !strings.Contains(joined, fmt.Sprintf("dagger cloud checks rerun --commit abc123 --check %s", group)) ||
 			strings.Count(joined, "dagger cloud checks rerun") != 1 {
 			t.Fatalf("zoomed to %s: CI re-run should target the collection group once:\n%s", zoom.id, joined)
+		}
+	}
+}
+
+func TestCancelledMatrixRerunsOnlyRecordedRows(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	const group = "dag://#Cases.test"
+	const row = group + "&case=$(whoami)`date`"
+	for _, withRow := range []bool{false, true} {
+		spans := collectionCheckSpans(dagui.SpanID{})
+		spans[0].Name, spans[0].CheckName = group, group
+		if withRow {
+			spans = spans[:2]
+			spans[1].Name, spans[1].CheckName = row, row
+			spans[1].CheckPassed, spans[1].Status = true, sdktrace.Status{Code: codes.Ok}
+		} else {
+			spans = spans[:1]
+		}
+		db := dagui.NewDB()
+		db.ImportSnapshots(spans)
+		db.SetPrimarySpan(spans[0].ID)
+		fe := NewWithDB(io.Discard, db)
+		fe.recalculateViewLocked()
+		fe.traceID = "7df40cd39009ea74e0ae5c74cc7c3911"
+		fe.ciMeta = &ciContext{commit: "abc123", isNativeCI: true}
+		out := strings.Join(fe.renderRerunSection(nil), "\n")
+		if !strings.Contains(out, "dagger cloud checks rerun --commit abc123 --check "+fe.traceID) ||
+			strings.Contains(out, fmt.Sprintf("dagger check '%s'", group)) ||
+			strings.Contains(out, fmt.Sprintf("dagger check '%s'", row)) != withRow {
+			t.Fatalf("unexpected rerun commands for recorded row %v:\n%s", withRow, out)
 		}
 	}
 }

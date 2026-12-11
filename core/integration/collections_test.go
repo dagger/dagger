@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -334,9 +335,9 @@ func (CollectionsSuite) TestCLI(ctx context.Context, t *testctx.T) {
 		args []string
 		want string
 	}{
-		{[]string{"list", "-a", "-f", "link", "items/file", "--collections-item=items.a"}, "dag+file://?collections-item=items.a\n"},
-		{[]string{"list", "-a", "-f", "link", "items/file?collections-item=items.a", "--collections-item=items.c"}, "dag+file://?collections-item=items.a\ndag+file://?collections-item=items.c\n"},
-		{[]string{"list", "collections-items", "items", "-a", "-f", "link"}, "dag+collections-item://?collections-item=items.a\ndag+collections-item://?collections-item=items.b\ndag+collections-item://?collections-item=items.c\n"},
+		{[]string{"list", "-a", "-f", "link", "items/file", "--collections-item=items.a"}, "dag://#CollectionsItem.file&collections-item=items.a\n"},
+		{[]string{"list", "-a", "-f", "link", "items/file?collections-item=items.a", "--collections-item=items.c"}, "dag://#CollectionsItem.file&collections-item=items.a\ndag://#CollectionsItem.file&collections-item=items.c\n"},
+		{[]string{"list", "collections-items", "items", "-a", "-f", "link"}, "dag://#CollectionsItem&collections-item=items.a\ndag://#CollectionsItem&collections-item=items.b\ndag://#CollectionsItem&collections-item=items.c\n"},
 	} {
 		out, err := base.With(daggerExec(tc.args...)).Stdout(ctx)
 		require.NoError(t, err)
@@ -348,9 +349,9 @@ func (CollectionsSuite) TestCLI(ctx context.Context, t *testctx.T) {
 	requireErrOut(t, err, "unknown flag: --item")
 }
 
-// prunedLinksModule has static artifacts, a collection's items as
+// matrixLinksModule has static artifacts, a collection's items as
 // artifacts, and nested collections whose keys repeat across parents.
-const prunedLinksModule = `type Selectors {
+const matrixLinksModule = `type Selectors {
   pub projects: Projects! { Projects(paths: ["./api", "./web"]) }
   pub qualityTools: QualityTools! { QualityTools() }
   pub otherContainer: Container! { raise "metadata evaluated a leaf" }
@@ -380,10 +381,6 @@ type Suite {
 }
 `
 
-func prunedLinksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
-	return selectorsWorkspace(t, c, prunedLinksModule)
-}
-
 func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Container {
 	return workspaceBase(t, c).
 		WithNewFile("dagger.toml", "[modules.selectors]\nsource = \"./selectors\"\nmain = true\n").
@@ -391,38 +388,38 @@ func selectorsWorkspace(t testing.TB, c *dagger.Client, source string) *core.Con
 		WithNewFile("selectors/main.dang", source)
 }
 
-func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
+func (CollectionsSuite) TestMatrixRowLinks(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	base := prunedLinksWorkspace(t, c)
-	const link = "dag+check://?selectors-project=./api&selectors-suite=unit.test.ts"
+	base := selectorsWorkspace(t, c, matrixLinksModule)
+	const link = "dag://#SelectorsSuite.run&selectors-project=./api&selectors-suite=unit.test.ts"
 	out, err := base.With(daggerExec("check", "--list", "--all", "--format=link", "--selectors-project=./api", "--selectors-suite=unit.test.ts")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, link+"\n", out)
 
 	out, err = base.With(daggerQueryAt("core", `{
-  currentWorkspace { artifacts { filterUri(uri: %q) { one { path uri(typeAssertion: true) } } } }
+  currentWorkspace { artifacts { filterUri(uri: %q) { one { path uri } } } }
 }`, link)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["projects","suites","run"],"uri":%q}}}}}`, link), out)
 
 	out, err = base.With(daggerExec("check", "--list", "--all", "--format=link", "dag+check://?selectors-suite=unit.test.ts")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, link+"\ndag+check://?selectors-project=./web&selectors-suite=unit.test.ts\n", out)
+	require.Equal(t, link+"\ndag://#SelectorsSuite.run&selectors-project=./web&selectors-suite=unit.test.ts\n", out)
 
-	const unique = "dag+check://?selectors-suite=api.test.ts"
+	const unique = "dag://#SelectorsSuite.run&selectors-project=./api&selectors-suite=api.test.ts"
 	out, err = base.With(daggerExec("check", "--list", "--all", "--format=link", "--selectors-project=./api", "--selectors-suite=api.test.ts")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, unique+"\n", out)
 
 	out, err = base.With(daggerQueryAt("core", `{
   currentWorkspace { artifacts { filterUri(uri: %q) { one {
-    path dimensionKeys(all: true) { dimension key } uri(typeAssertion: true)
+    path dimensionKeys { dimension key } uri
   } } } }
 }`, unique)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{
   "path":["projects","suites","run"],
-  "dimensionKeys":[{"dimension":"module","key":"selectors"},{"dimension":"SelectorsProjects","key":"./api"},{"dimension":"SelectorsSuites","key":"api.test.ts"},{"dimension":"name","key":"run"}],
+  "dimensionKeys":[{"dimension":"SelectorsProjects","key":"./api"},{"dimension":"SelectorsSuites","key":"api.test.ts"}],
   "uri":%q
 }}}}}`, unique), out)
 
@@ -430,16 +427,16 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
   currentWorkspace {
     artifacts {
       named: filterDimensionKeys(dimension: "name", keys: ["qualityTools.healthCheck"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       stale: filterDimensionKeys(dimension: "name", keys: ["generateClient.stale"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       generator: filterDimensionKeys(dimension: "name", keys: ["generateClient"]) {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
       item: filterUri(uri: "dag+selectors-suite://?selectors-suite=api.test.ts&name=.") {
-        one { path dimensionKeys(all: true) { dimension key } }
+        one { path dimensionKeys { dimension key } }
       }
     }
     resolve(value: "dag+container://?name=qualityTools.healthCheck") {
@@ -450,23 +447,20 @@ func (CollectionsSuite) TestPrunedLinks(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{"currentWorkspace":{
   "artifacts":{
-    "named":{"one":{"path":["quality-tools","health-check"],"dimensionKeys":[{"dimension":"module","key":"selectors"},{"dimension":"name","key":"qualityTools.healthCheck"}]}},
-    "stale":{"one":{"path":["generate-client","stale"],"dimensionKeys":[{"dimension":"module","key":"selectors"},{"dimension":"name","key":"generateClient.stale"}]}},
-    "generator":{"one":{"path":["generate-client"],"dimensionKeys":[{"dimension":"module","key":"selectors"},{"dimension":"name","key":"generateClient"}]}},
-    "item":{"one":{"path":["projects","suites"],"dimensionKeys":[{"dimension":"module","key":"selectors"},{"dimension":"SelectorsProjects","key":"./api"},{"dimension":"SelectorsSuites","key":"api.test.ts"},{"dimension":"name","key":"."}]}}
+    "named":{"one":{"path":["quality-tools","health-check"],"dimensionKeys":[]}},
+    "stale":{"one":{"path":["generate-client","stale"],"dimensionKeys":[]}},
+    "generator":{"one":{"path":["generate-client"],"dimensionKeys":[]}},
+    "item":{"one":{"path":["projects","suites"],"dimensionKeys":[{"dimension":"SelectorsProjects","key":"./api"},{"dimension":"SelectorsSuites","key":"api.test.ts"}]}}
   },
   "resolve":{"container":{"file":{"contents":"literal field names"}}}
 }}`, out)
 }
 
-// An artifact addressed on its own gets the link a listing of the whole
-// workspace gives it, untyped and typed: addressing it expands only the
-// collections its link depends on.
 func (CollectionsSuite) TestLinksMatchWorkspaceListing(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	// The Projects collection also has suites of its own, so projects/suites/run
 	// is two artifacts that differ only in their collections.
-	source := strings.Replace(prunedLinksModule, `  get(path: String!): Project! @get { Project(path: path) }
+	source := strings.Replace(matrixLinksModule, `  get(path: String!): Project! @get { Project(path: path) }
 }`, `  get(path: String!): Project! @get { Project(path: path) }
   pub suites: SharedSuites! { SharedSuites(names: ["unit.test.ts", "lint"]) }
 }
@@ -478,18 +472,18 @@ type SharedSuite {
   pub name: String!
   pub run: Void @check { null }
 }`, 1)
-	require.NotEqual(t, prunedLinksModule, source)
+	require.NotEqual(t, matrixLinksModule, source)
 	base := selectorsWorkspace(t, c, source)
 	out, err := base.With(daggerQueryAt("core", `{
-  currentWorkspace { artifacts { items { path untyped: uri typed: uri(typeAssertion: true) } } }
+  currentWorkspace { artifacts { items { path uri } } }
 }`)).Stdout(ctx)
 	require.NoError(t, err)
 	var listing struct {
 		CurrentWorkspace struct {
 			Artifacts struct {
 				Items []struct {
-					Path           []string
-					Untyped, Typed string
+					Path []string
+					URI  string
 				}
 			}
 		}
@@ -500,8 +494,7 @@ type SharedSuite {
 	var query strings.Builder
 	query.WriteString("{ currentWorkspace { artifacts {\n")
 	for i, item := range items {
-		fmt.Fprintf(&query, "  untyped%d: filterUri(uri: %q) { one { uri } }\n", i, item.Untyped)
-		fmt.Fprintf(&query, "  typed%d: filterUri(uri: %q) { one { uri(typeAssertion: true) } }\n", i, item.Typed)
+		fmt.Fprintf(&query, "  row%d: filterUri(uri: %q) { one { uri } }\n", i, item.URI)
 	}
 	query.WriteString("} } }")
 	out, err = base.With(daggerQueryAt("core", "%s", query.String())).Stdout(ctx)
@@ -513,8 +506,7 @@ type SharedSuite {
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &addressed))
 	for i, item := range items {
-		require.Equal(t, item.Untyped, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("untyped%d", i)].One.URI, "untyped link of %v", item.Path)
-		require.Equal(t, item.Typed, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("typed%d", i)].One.URI, "typed link of %v", item.Path)
+		require.Equal(t, item.URI, addressed.CurrentWorkspace.Artifacts[fmt.Sprintf("row%d", i)].One.URI, "link of %v", item.Path)
 	}
 }
 
@@ -524,34 +516,34 @@ func (CollectionsSuite) TestListFormats(ctx context.Context, t *testctx.T) {
 		`if item.Name != "item:a" { panic("excluded parent must stay deferred") }`,
 		`if item.Name == "item:c" { panic("excluded parent must stay deferred") }`, 1)
 	base := goGitBase(t, c).WithDirectory("/work", collectionSource(c).WithNewFile("collections/main.go", source)).WithWorkdir("/work")
-	t.Run("table hides constant child keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("table includes constant child keys", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "collections-parts", "-a", "items/parts?collections-item=items.a&collections-item=items.b&collections-part=x")).Stdout(ctx)
 		require.NoError(t, err)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		require.Len(t, lines, 3)
-		require.Equal(t, []string{"COLLECTIONS-ITEM", "LINK"}, strings.Fields(lines[0]))
-		require.Equal(t, []string{"items.a", "dag+collections-part://items/parts?collections-item=items.a&collections-part=x"}, strings.Fields(lines[1]))
-		require.Equal(t, []string{"items.b", "dag+collections-part://items/parts?collections-item=items.b&collections-part=x"}, strings.Fields(lines[2]))
+		require.Len(t, lines, 7)
+		require.Equal(t, []string{"CollectionsPart", "2"}, strings.Fields(lines[0]))
+		require.Equal(t, lines[0], lines[6])
+		require.Equal(t, []string{"COLLECTIONS-ITEM", "COLLECTIONS-PART"}, strings.Fields(lines[1]))
+		require.Equal(t, []string{"items.a", "x"}, strings.Fields(lines[3]))
+		require.Equal(t, []string{"items.b", "x"}, strings.Fields(lines[4]))
 	})
-	t.Run("parent listing honors child filters", func(ctx context.Context, t *testctx.T) {
-		out, err := base.With(daggerExec("list", "collections-items", "-a", "items?collections-item=items.a&collections-item=items.b&collections-part=x", "-f=link")).Stdout(ctx)
+	t.Run("child rows do not select their parents", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("list", "collections-items", "-a", "dag://#CollectionsPart&collections-item=items.a&collections-part=x", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+collections-item://?collections-item=items.a\ndag+collections-item://?collections-item=items.b\n", out)
+		require.Empty(t, out)
 	})
 	t.Run("type table does not evaluate leaf values", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "containers", "-a", "items/broken?collections-item=items.a&collections-item=items.b")).Stdout(ctx)
 		require.NoError(t, err)
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		require.Len(t, lines, 3)
-		require.Equal(t, []string{"COLLECTIONS-ITEM", "LINK"}, strings.Fields(lines[0]))
-		require.Equal(t, []string{"items.a", "dag+container://?collections-item=items.a"}, strings.Fields(lines[1]))
-		require.Equal(t, []string{"items.b", "dag+container://?collections-item=items.b"}, strings.Fields(lines[2]))
+		require.Len(t, lines, 7)
+		require.Equal(t, "CollectionsItem.broken  2", lines[0])
+		require.Equal(t, []string{"items.a", "items.b"}, lines[3:5])
 	})
 	t.Run("collection cli filters remain unambiguous without a path", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "collections-items", "items?collections-item=items.b", "-f=cli")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "--collections-item=items.b")
-		require.Contains(t, out, "--name=.")
+		require.Contains(t, out, "dag://#CollectionsItem&collections-item=items.b")
 		replayed, err := base.With(daggerExec(append([]string{"list", "collections-items", "-f=link"}, collectionCLIFields(t, out, "dagger list collections-items")...)...)).Stdout(ctx)
 		require.NoError(t, err)
 		direct, err := base.With(daggerExec("list", "collections-items", "items?CollectionsItems=items.b", "-f=link")).Stdout(ctx)
@@ -562,8 +554,7 @@ func (CollectionsSuite) TestListFormats(ctx context.Context, t *testctx.T) {
 	t.Run("cli output can select the same container", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("list", "containers", "items/broken?collections-item=items.b", "-f=cli")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "--collections-item=items.b")
-		require.Contains(t, out, "--name=broken")
+		require.Contains(t, out, "dag://#CollectionsItem.broken&collections-item=items.b")
 		replayed, err := base.With(daggerExec(append([]string{"list", "containers", "-f=link"}, collectionCLIFields(t, out, "dagger list containers")...)...)).Stdout(ctx)
 		require.NoError(t, err)
 		direct, err := base.With(daggerExec("list", "containers", "items/broken?CollectionsItems=items.b", "-f=link")).Stdout(ctx)
@@ -585,16 +576,15 @@ func (item *Item) Verify() error {
 	for _, tc := range []struct {
 		name string
 		args []string
-		want string
 	}{
-		{"query", []string{"dag://items/verify?collections-item=items.a&collections-item=items.b"}, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.a --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.b --name=verify\n"},
-		{"dimension flag", []string{"items/verify", "--collections-item=items.a", "--collections-item=items.b"}, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.a --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.b --name=verify\n"},
-		{"query and flag", []string{"items/verify?collections-item=items.a", "--collections-item=items.b"}, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.a --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.b --name=verify\n"},
+		{"query", []string{"dag://items/verify?collections-item=items.a&collections-item=items.b"}},
+		{"dimension flag", []string{"items/verify", "--collections-item=items.a", "--collections-item=items.b"}},
+		{"query and flag", []string{"items/verify?collections-item=items.a", "--collections-item=items.b"}},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
 			out, err := base.With(daggerExec(append([]string{"check", "-l", "--all", "-f=cli"}, tc.args...)...)).Stdout(ctx)
 			require.NoError(t, err)
-			require.ElementsMatch(t, strings.Fields(tc.want), strings.Fields(out))
+			require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\n", out)
 			out, err = base.With(daggerExec(append([]string{"check"}, tc.args...)...)).CombinedOutput(ctx)
 			require.NoError(t, err, out)
 			require.NotContains(t, out, "unselected item c ran")
@@ -655,7 +645,7 @@ func (item *Item) Verify() error {
 	t.Run("shell flags leave unrelated collections deferred", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("shell", "-l", "-a", "-f=cli", "items/broken?collections-item=items.a")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger shell 'dag+container://items/broken?type:Container=/items/broken' --collections --collections-item=items.a --name=broken\n", out)
+		require.Equal(t, "dagger shell 'dag://#CollectionsItem.broken&collections-item=items.a'\n", out)
 		replay, err := base.With(daggerExec(append([]string{"shell", "-l", "-a", "-f=cli"}, collectionCLIFields(t, out, "dagger shell")...)...)).Stdout(ctx)
 		require.NoError(t, err)
 		require.Equal(t, out, replay)
@@ -663,16 +653,16 @@ func (item *Item) Verify() error {
 	t.Run("grouped", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "-f=cli", "items/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-items --name=verify\n", out)
-		combined, err := base.With(daggerExec("check", "-l", "-f=cli", "items/verify")).CombinedOutput(ctx)
+		require.Len(t, strings.Split(strings.TrimSpace(out), "\n"), 3)
+		table, err := base.With(daggerExec("check", "-l", "items/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 1, strings.Count(combined, "# Use --all to expand collections and list each item."))
+		require.Regexp(t, `^MATRIX +ITEMS +DESCRIPTION\nCollectionsItem\.verify +\*(?: +[^\n]+)?\n$`, table)
 		out, err = base.With(daggerExec("check", "-l", "-f=cli", "items/verify?collections-item=items.a&collections-item=items.b&collections-item=items.c")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.a --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.b --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.c --name=verify\n", out)
+		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.c'\n", out)
 		out, err = base.With(daggerExec("check", "-l", "-f=cli", "items/verify?collections-item=items.a&collections-item=items.b")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.a --name=verify\ndagger check 'dag+check://items/verify?type:Check=/items/verify' --collections --collections-item=items.b --name=verify\n", out)
+		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\ndagger check 'dag://#CollectionsItem.verify&collections-item=items.b'\n", out)
 		// Replay each printed row. Item c fails if grouping loses the filter.
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			if strings.HasPrefix(line, "#") {
@@ -709,16 +699,16 @@ func (*Part) Verify() error { return nil }
 `
 	source = strings.Replace(source, `if item.Name != "item:a" { panic("excluded parent must stay deferred") }`, "", 1)
 	base := goGitBase(t, c).WithDirectory("/work", collectionSource(c).WithNewFile("collections/main.go", source)).WithWorkdir("/work")
-	for _, tc := range []struct{ command, path, typ, typeName string }{
-		{"shell", "items/broken", "container", "Container"}, {"start", "items/serve", "service", "Service"}, {"generate", "items/write", "generator", "Generator"}, {"agent", "items/assistant", "expertise", "Expertise"},
+	for _, tc := range []struct{ command, field string }{
+		{"shell", "broken"}, {"start", "serve"}, {"generate", "write"}, {"agent", "assistant"},
 	} {
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
-			out, err := base.With(daggerExec(tc.command, "-l", tc.path)).Stdout(ctx)
+			out, err := base.With(daggerExec(tc.command, "-l", "items/"+tc.field)).Stdout(ctx)
 			require.NoError(t, err)
-			require.Equal(t, []string{"LINK", "dag+" + tc.typ + "://" + tc.path}, strings.Fields(out))
-			out, err = base.With(daggerExec(tc.command, "-l", "-a", "-f=cli", tc.path, "--collections-item=items.a")).Stdout(ctx)
+			require.Regexp(t, `^MATRIX +ITEMS +DESCRIPTION\nCollectionsItem\.`+tc.field+` +\*(?: +[^\n]+)?\n$`, out)
+			out, err = base.With(daggerExec(tc.command, "-l", "-a", "-f=cli", "items/"+tc.field, "--collections-item=items.a")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dagger "+tc.command+" 'dag+"+tc.typ+"://"+tc.path+"?type:"+tc.typeName+"=/"+tc.path+"' --collections --collections-item=items.a --name="+strings.TrimPrefix(tc.path, "items/")+"\n", out)
+			require.Equal(t, []string{"dag://#CollectionsItem." + tc.field + "&collections-item=items.a"}, collectionCLIFields(t, out, "dagger "+tc.command))
 			replay, err := base.With(daggerExec(append([]string{tc.command, "-l", "-a", "-f=cli"}, collectionCLIFields(t, out, "dagger "+tc.command)...)...)).Stdout(ctx)
 			require.NoError(t, err)
 			require.Equal(t, out, replay)
@@ -758,26 +748,42 @@ func (*Part) Verify() error { return nil }
 	})
 
 	t.Run("type dimensions and formats", func(ctx context.Context, t *testctx.T) {
-		out, err := base.With(daggerExec("check", "-l", "--collections-items", "--check=items/verify", "--generated=false", "-f=link")).Stdout(ctx)
+		out, err := base.With(daggerExec("check", "-l", "--collections-items", "--check=items/verify", "--generated=false", "-a", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://items/verify\n", out)
+		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\ndag://#CollectionsItem.verify&collections-item=items.b\ndag://#CollectionsItem.verify&collections-item=items.c\n", out)
 		out, err = base.With(daggerExec("check", "-la", "--collections-item=items.a", "--check=items/verify", "--generated=false")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, []string{"LINK", "dag+check://?collections-item=items.a&name=verify&!collections-part"}, strings.Fields(out))
+		require.Equal(t, "CollectionsItem.verify\n", out)
 		// Only siblings with items produce rows.
-		out, err = base.With(daggerExec("check", "-l", "--check=verify", "-f=link")).Stdout(ctx)
+		out, err = base.With(daggerExec("check", "-l", "--check=verify", "-a", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Contains(t, out, "dag+check://items/verify\n")
-		require.Contains(t, out, "dag+check://other/verify\n")
-		require.NotContains(t, out, "dag+check://empty/verify\n")
-		out, err = base.With(daggerExec("check", "-l", "--check=/items/verify", "-f=link")).Stdout(ctx)
+		require.Contains(t, out, "dag://#CollectionsItem.verify&collections-item=items.a\n")
+		require.Contains(t, out, "dag://#CollectionsItem.verify&collections-item=other.a\n")
+		require.NotContains(t, out, "collections-item=empty.")
+		out, err = base.With(daggerExec("check", "-l", "--check=/items/verify", "-a", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://items/verify\n", out)
+		require.Equal(t, "dag://#CollectionsItem.verify&collections-item=items.a\ndag://#CollectionsItem.verify&collections-item=items.b\ndag://#CollectionsItem.verify&collections-item=items.c\n", out)
+	})
+	t.Run("a skip keeps other matrices grouped", func(ctx context.Context, t *testctx.T) {
+		const verify = "dag://#CollectionsItem.verify"
+		const other = "dag://#CollectionsItem.otherCheck"
+		const skipped = verify + "&collections-item=items.a"
+		list := func(args ...string) []string {
+			t.Helper()
+			out, err := base.With(daggerExec(append([]string{"check", "-l", "-f=link"}, args...)...)).Stdout(ctx)
+			require.NoError(t, err)
+			return strings.Fields(out)
+		}
+		require.ElementsMatch(t, []string{verify, other}, list(verify, other))
+		require.ElementsMatch(t, []string{verify, other}, list("--skip="+skipped, verify, other))
+		rows := list("-a", verify, other)
+		require.Contains(t, rows, skipped)
+		require.ElementsMatch(t, slices.DeleteFunc(rows, func(row string) bool { return row == skipped }), list("-a", "--skip="+skipped, verify, other))
 	})
 	t.Run("name distinguishes checks on the same item", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "-a", "-f=cli", "items/verify", "--collections-item=items.a")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dagger check 'dag+check://items/verify?type:Check=/items/verify&!collections-part' --collections --collections-item=items.a --name=verify\n", out)
+		require.Equal(t, "dagger check 'dag://#CollectionsItem.verify&collections-item=items.a'\n", out)
 	})
 	t.Run("keep correlated keys separate", func(ctx context.Context, t *testctx.T) {
 		addresses := []string{"items/parts/verify?collections-item=items.a&collections-part=x", "items/parts/verify?collections-item=items.b&collections-part="}
@@ -819,21 +825,24 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	} {
 		t.Run(tc.command, func(ctx context.Context, t *testctx.T) {
 			path := "deferred/" + tc.field
-			for _, flags := range [][]string{nil, {"--all"}} {
-				args := append([]string{tc.command, "-l", "--collections", path}, flags...)
-				_, err := base.With(daggerExec(args...)).Stdout(ctx)
-				requireErrOut(t, err, "collection keys evaluated")
-			}
+			args := []string{tc.command, "-l", "--collections", path}
+			out, err := base.With(daggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "CollectionsItem."+tc.field)
+			_, err = base.With(daggerExec(append(args, "--all")...)).Stdout(ctx)
+			requireErrOut(t, err, "collection keys evaluated")
 		})
 	}
-	t.Run("list discovers collection keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("list reads matrix dimensions", func(ctx context.Context, t *testctx.T) {
 		for _, args := range [][]string{
+			{"list"},
 			{"list", "deferred/verify"},
 			{"list", "--type=Check", "deferred/verify"},
 			{"list", "checks", "deferred/verify"},
 		} {
-			_, err := base.With(daggerExec(args...)).Stdout(ctx)
-			requireErrOut(t, err, "collection keys evaluated")
+			out, err := base.With(daggerExec(args...)).Stdout(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "CollectionsItem.verify")
 		}
 	})
 	t.Run("collection listing enumerates its items", func(ctx context.Context, t *testctx.T) {
@@ -844,7 +853,10 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 	t.Run("empty collection", func(ctx context.Context, t *testctx.T) {
 		out, err := base.With(daggerExec("check", "-l", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
-		require.Empty(t, out)
+		require.Regexp(t, `CollectionsItem\.verify +\*`, out)
+		out, err = base.With(workspaceSelectionDaggerQuery(`{currentWorkspace {artifacts {filterPathPattern(pattern:"empty/verify") {matrices {name dimensions count}}}}}`, "-m", "core")).Stdout(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterPathPattern":{"matrices":[{"name":"CollectionsItem.verify","dimensions":["CollectionsItems"],"count":0}]}}}}`, out)
 		out, err = base.With(daggerExec("check", "-l", "--all", "empty/verify")).Stdout(ctx)
 		require.NoError(t, err)
 		require.Empty(t, out)
@@ -858,7 +870,9 @@ func (*Item) Assistant(base *dagger.LLM) *dagger.LLM { panic("agent evaluated") 
 		// Keys that match none of a check's items still match nothing.
 		_, err = base.With(daggerExec("check", "items/verify", "--collections-item=missing")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/verify"`)
-		// A module-keyed skip removes items, not the check's path.
+		out, err = base.With(daggerExec("check", "-l", "items/verify", "--skip=dag://?module=collections")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Empty(t, out)
 		_, err = base.With(daggerExec("check", "items/verify", "--skip=dag://?module=collections")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/verify"`)
 	})
@@ -872,9 +886,10 @@ func (*Part) Verify() error { return nil }
 		_, err := nested.With(daggerExec("check", "items/parts/verify?collections-item=items.a&collections-part=missing")).Sync(ctx)
 		requireErrOut(t, err, `no checks matched pattern "items/parts/verify?`)
 	})
-	t.Run("key filters still resolve keys", func(ctx context.Context, t *testctx.T) {
-		_, err := base.With(daggerExec("check", "-l", "deferred/verify", "--collections-item=deferred.a")).Stdout(ctx)
-		requireErrOut(t, err, "collection keys evaluated")
+	t.Run("key filters keep the matrix in the summary", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerExec("check", "-l", "deferred/verify", "--collections-item=deferred.a")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, `CollectionsItem\.verify +\*`, out)
 	})
 	t.Run("skipped collections stay deferred", func(ctx context.Context, t *testctx.T) {
 		out, err := base.WithNewFile("dagger.toml", `[modules.collections]
@@ -884,67 +899,8 @@ check.skip = ["deferred/**"]
 `).With(daggerExec("check", "-l", "-f=link")).Stdout(ctx)
 		require.NoError(t, err)
 		require.NotContains(t, out, "deferred")
-		require.Contains(t, out, "dag+check://items/load\n")
+		require.Contains(t, out, "dag://#CollectionsItem.load\n")
 	})
-}
-
-func (CollectionsSuite) TestArtifactsLegacyView(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t, dagger.WithVersionOverride("v1.0.0-beta.28"))
-	ws, err := goGitBase(t, c).
-		WithDirectory("/work", collectionSource(c)).
-		WithWorkdir("/work").
-		Directory("/work").AsWorkspace().ID(ctx)
-	require.NoError(t, err)
-	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts {
-    dimensionDefinitions { identifier name }
-    collection: filterUri(uri: "items") { items { uri dimensionKeys { dimension key } } }
-    selected: filterUri(uri: "items?collections-items-item=a") { items { uri dimensionKeys { dimension key } } }
-    files: filterUri(uri: "items/file?collections-items-item=a") { items { uri value { ... on File { contents } } } }
-    evaluated: filterUri(uri: "items/file?collections-items-item=a") { items { uri value { ... on File { contents } } } }
-    excluded: filterUri(uri: "items/file?collections-items-item=a&collections-items-item=b") { withoutUri(uri: "items/file?collections-items-item=a") { items { uri } } }
-    lazy: filterUri(uri: "items/broken?collections-items-item=b") { items { uri } }
-    nested: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part=x") { items { uri dimensionKeys { dimension key } } }
-    emptyKey: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part=") { items { uri } }
-    childKeys: filterUri(uri: "items/parts?collections-items-item=a&collections-items-part") { dimensionKeys(dimension: "collections-items-part") }
-    first: filterDimensionKeys(dimension: "collections-items-item", keys: ["c"]) {
-      filterPath(path: ["items", "file"]) { uri items { uri } }
-    }
-    second: filterPath(path: ["items", "file"]) {
-      filterDimensionKeys(dimension: "collections-items-item", keys: ["c"]) { uri items { uri } }
-    }
-  } } }
-}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"node":{"artifacts":{
-  "dimensionDefinitions":[
-    {"identifier":"/collections/empty","name":"collections-item"},
-    {"identifier":"/collections/empty/parts","name":"collections-part"},
-    {"identifier":"/collections/items","name":"collections-item"},
-    {"identifier":"/collections/items/parts","name":"collections-part"},
-    {"identifier":"/collections/other","name":"collections-item"},
-    {"identifier":"/collections/other/parts","name":"collections-part"},
-    {"identifier":"module","name":"module"},
-    {"identifier":"type:Check","name":"check"},
-    {"identifier":"type:CollectionsItem","name":"collections-item"},
-    {"identifier":"type:CollectionsItems","name":"collections-items"},
-    {"identifier":"type:CollectionsPart","name":"collections-part"},
-    {"identifier":"type:CollectionsParts","name":"collections-parts"},
-    {"identifier":"type:Container","name":"container"},
-    {"identifier":"type:File","name":"file"}
-  ],
-  "collection":{"items":[{"uri":"dag://?artifact-collections-items=items","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"type:CollectionsItems","key":"items"}]}]},
-  "selected":{"items":[{"uri":"dag://?artifact-collections-item=items&collections-items-item=a","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"/collections/items","key":"a"},{"dimension":"type:CollectionsItem","key":"items"}]}]},
-  "files":{"items":[{"uri":"dag://?file=file&collections-items-item=a","value":{"contents":"item:a"}}]},
-  "evaluated":{"items":[{"uri":"dag://?file=file&collections-items-item=a","value":{"contents":"item:a"}}]},
-  "excluded":{"withoutUri":{"items":[{"uri":"dag://?file=file&collections-items-item=b"}]}},
-  "lazy":{"items":[{"uri":"dag://?container=broken&collections-items-item=b"}]},
-  "nested":{"items":[{"uri":"dag://?artifact-collections-part=parts&collections-items-item=a&collections-items-part=x","dimensionKeys":[{"dimension":"module","key":"collections"},{"dimension":"/collections/items","key":"a"},{"dimension":"/collections/items/parts","key":"x"},{"dimension":"type:CollectionsPart","key":"items/parts"}]}]},
-  "emptyKey":{"items":[{"uri":"dag://?artifact-collections-part=parts&collections-items-item=a&collections-items-part="}]},
-  "childKeys":{"dimensionKeys":["","x"]},
-  "first":{"filterPath":{"uri":"dag://items/file?/collections/items=c","items":[{"uri":"dag://?file=file&collections-items-item=c"}]}},
-  "second":{"filterDimensionKeys":{"uri":"dag://items/file?/collections/items=c","items":[{"uri":"dag://?file=file&collections-items-item=c"}]}}
-}}}`, string(*got))
 }
 
 func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
@@ -957,13 +913,13 @@ func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
   node(id: $ws) { ... on Workspace { artifacts {
     dimensionDefinitions { identifier name kind }
     exact: filterUri(uri: "dag+file://?CollectionsItems=items.a&name=file") {
-      one { uri dimensionKeys(all: true) { dimension key } value { ... on File { contents } } }
+      one { uri dimensionKeys { dimension key } value { ... on File { contents } } }
     }
     alias: filterUri(uri: "dag+file://?collections-item=items.a&name=file") {
-      one { uri dimensionKeys(all: true) { dimension key } value { ... on File { contents } } }
+      one { uri dimensionKeys { dimension key } value { ... on File { contents } } }
     }
     emptyKey: filterUri(uri: "dag+collections-part://?CollectionsItems=items.a&CollectionsParts=&name=.") {
-      one { dimensionKeys(all: true) { dimension key } }
+      one { dimensionKeys { dimension key } }
     }
   } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
@@ -995,8 +951,8 @@ func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	emptyKeys, err := json.Marshal(artifacts.EmptyKey.One.DimensionKeys)
 	require.NoError(t, err)
-	require.JSONEq(t, `[{"Dimension":"module","Key":"collections"},{"Dimension":"CollectionsItems","Key":"items.a"},{"Dimension":"name","Key":"file"}]`, string(exactKeys))
-	require.JSONEq(t, `[{"Dimension":"module","Key":"collections"},{"Dimension":"CollectionsItems","Key":"items.a"},{"Dimension":"CollectionsParts","Key":""},{"Dimension":"name","Key":"."}]`, string(emptyKeys))
+	require.JSONEq(t, `[{"Dimension":"CollectionsItems","Key":"items.a"}]`, string(exactKeys))
+	require.JSONEq(t, `[{"Dimension":"CollectionsItems","Key":"items.a"},{"Dimension":"CollectionsParts","Key":""}]`, string(emptyKeys))
 	byID := map[string]string{}
 	for _, dimension := range artifacts.DimensionDefinitions {
 		require.False(t, strings.HasPrefix(dimension.Identifier, "/"), dimension.Identifier)
@@ -1004,113 +960,13 @@ func (CollectionsSuite) TestArtifacts(ctx context.Context, t *testctx.T) {
 	}
 	require.Equal(t, "collections-item", byID["CollectionsItems"])
 	require.Equal(t, "collections-part", byID["CollectionsParts"])
-	require.Equal(t, "name", byID["name"])
+	require.NotContains(t, byID, "name")
 
 	replay, err := testutil.QueryWithClient[json.RawMessage](c, t, fmt.Sprintf(`query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: %q) { one { value { ... on File { contents } } } } } } }
  }`, artifacts.Exact.One.URI), &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"node":{"artifacts":{"filterUri":{"one":{"value":{"contents":"item:a"}}}}}}`, string(*replay))
-}
-
-func (CollectionsSuite) TestDimensionItems(ctx context.Context, t *testctx.T) {
-	c := connect(ctx, t)
-
-	// evaluates its value, and unrelated parent c must remain deferred.
-
-	source := strings.Replace(collectionGoSource,
-		`if item.Name != "item:a" { panic("excluded parent must stay deferred") }`,
-		`if item.Name == "item:c" { panic("excluded parent must stay deferred") }`, 1)
-	source = strings.Replace(source, "// +get", "// Look up one item.\n// +get", 1)
-	ws, err := goGitBase(t, c).
-		WithDirectory("/work", collectionSource(c).WithNewFile("collections/main.go", source)).
-		WithWorkdir("/work").Directory("/work").AsWorkspace().ID(ctx)
-	require.NoError(t, err)
-	got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts {
-    selected: filterUri(uri: "items/parts?collections-item=items.a&collections-item=items.b&collections-part=x") {
-      parents: dimensionItems(dimension: "collections-item") { uri(typeAssertion: true) description path dimensionKeys(all: true) { dimension key } }
-      children: dimensionItems(dimension: "collections-part") { uri dimensionKeys(all: true) { dimension key } }
-      keys: dimensionKeys(dimension: "collections-part")
-    }
-    lazy: filterUri(uri: "items/broken?collections-item=items.b") { dimensionItems(dimension: "collections-item") { uri value { __typename } } }
-    collectionMethod: filterUri(uri: "items/delta-check?collections-item=items.b") { dimensionItems(dimension: "collections-item") { uri value { __typename } } }
-    fields: filterUri(uri: "other") {
-      dimensionItems(dimension: "CollectionsItems") { uri }
-    }
-    direct: filterUri(uri: "items?collections-item=items.a") { filterTypes(types: ["CollectionsItem"]) { items { description } } }
-    unknown: dimensionItems(dimension: "missing") { uri }
-  } } }
-}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-	require.NoError(t, err)
-	type listedItem struct {
-		URI, Description string
-		Path             []string
-		DimensionKeys    []struct{ Dimension, Key string }
-		Value            struct {
-			Typename string `json:"__typename"`
-		}
-	}
-	var result struct {
-		Node struct {
-			Artifacts struct {
-				Selected struct {
-					Parents, Children []listedItem
-					Keys              []string
-				}
-				Lazy, CollectionMethod, Fields struct{ DimensionItems []listedItem }
-				Direct                         struct{ FilterTypes struct{ Items []listedItem } }
-				Unknown                        []listedItem
-			}
-		}
-	}
-	require.NoError(t, json.Unmarshal(*got, &result))
-	artifacts := result.Node.Artifacts
-	require.Equal(t, []string{"x"}, artifacts.Selected.Keys)
-	require.Len(t, artifacts.Selected.Parents, 2)
-	require.Len(t, artifacts.Selected.Children, 2)
-	for index, key := range []string{"b", "a"} {
-		parent := artifacts.Selected.Parents[index]
-		child := artifacts.Selected.Children[index]
-		require.Equal(t, "Look up one item.", parent.Description)
-		require.Equal(t, []string{"items"}, parent.Path)
-		for _, tc := range []struct {
-			row    listedItem
-			name   string
-			nested bool
-		}{
-			{parent, ".", false}, {child, ".", true},
-		} {
-			coordinates := map[string]string{}
-			for _, coordinate := range tc.row.DimensionKeys {
-				coordinates[coordinate.Dimension] = coordinate.Key
-			}
-			expected := map[string]string{"module": "collections", "CollectionsItems": "items." + key, "name": tc.name}
-			if tc.nested {
-				expected["CollectionsParts"] = "x"
-			}
-			require.Equal(t, expected, coordinates)
-
-			replay, err := testutil.QueryWithClient[json.RawMessage](c, t, fmt.Sprintf(`query($ws: ID!) {
-    node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: %q) { one { dimensionKeys(all: true) { dimension key } } } } } }
-   }`, tc.row.URI), &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
-			require.NoError(t, err)
-			var decoded struct {
-				Node struct {
-					Artifacts struct{ FilterURI struct{ One listedItem } }
-				}
-			}
-			require.NoError(t, json.Unmarshal(*replay, &decoded))
-			require.Equal(t, tc.row.DimensionKeys, decoded.Node.Artifacts.FilterURI.One.DimensionKeys)
-		}
-	}
-	require.Len(t, artifacts.Lazy.DimensionItems, 1)
-	require.Equal(t, "CollectionsItem", artifacts.Lazy.DimensionItems[0].Value.Typename)
-	require.Empty(t, artifacts.CollectionMethod.DimensionItems)
-	require.Len(t, artifacts.Fields.DimensionItems, 3)
-	require.Len(t, artifacts.Direct.FilterTypes.Items, 1)
-	require.Equal(t, "Look up one item.", artifacts.Direct.FilterTypes.Items[0].Description)
-	require.Empty(t, artifacts.Unknown)
 }
 
 func (CollectionsSuite) TestNestedItemsFromListedReceiver(ctx context.Context, t *testctx.T) {
@@ -1146,18 +1002,19 @@ type Part struct { Name string }
 	got, err := testutil.QueryWithClient[struct {
 		Node struct {
 			Artifacts struct {
-				DimensionItems []struct {
-					DimensionKeys []struct{ Dimension, Key string }
+				FilterURI struct {
+					One struct {
+						DimensionKeys []struct{ Dimension, Key string }
+					}
 				}
 			}
 		}
 	}](c, t, `query($ws: ID!) {
-  node(id: $ws) { ... on Workspace { artifacts { dimensionItems(dimension: "ProbeParts") { dimensionKeys(all: true) { dimension key } } } } }
+  node(id: $ws) { ... on Workspace { artifacts { filterUri(uri: "dag://#ProbePart") { one { dimensionKeys { dimension key } } } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 	require.NoError(t, err)
-	require.Len(t, got.Node.Artifacts.DimensionItems, 1)
 	keys := map[string]string{}
-	for _, key := range got.Node.Artifacts.DimensionItems[0].DimensionKeys {
+	for _, key := range got.Node.Artifacts.FilterURI.One.DimensionKeys {
 		keys[key.Dimension] = key.Key
 	}
 	require.NotEmpty(t, keys["ProbeGroups"])
@@ -1375,8 +1232,8 @@ source = "dang"
 		args := []string{tc.command, "-l", "--playwright", "-f=link"}
 		out, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err, tc.command)
-		require.Contains(t, out, "module=playwright")
-		require.NotContains(t, out, "module=format")
+		require.Contains(t, out, "dag://#Playwright.")
+		require.NotContains(t, out, "dag://#Format.")
 		args[2] = "--module=playwright"
 		canonical, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err)
@@ -1392,13 +1249,16 @@ source = "dang"
 	} {
 		out, err := base.With(daggerExec(args...)).Stdout(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "dag+check://?module=format&name=files.stale\ndag+check://?module=go&name=files.stale\ndag+check://?module=playwright&name=files.stale\n", out)
+		require.Equal(t, "dag://#Format.files.stale\ndag://#Go.files.stale\ndag://#Playwright.files.stale\n", out)
 	}
 	_, err := base.With(daggerExec("check", "--check=test", "--check=stale")).Sync(ctx)
 	require.NoError(t, err)
 	out, err := base.With(daggerExec("check", "-l", "--check=test", "--check=missing", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://?module=format&name=test\ndag+check://?module=go&name=test\ndag+check://?module=playwright&name=test\n", out)
+	require.Equal(t, "dag://#Format.test\ndag://#Go.test\ndag://#Playwright.test\n", out)
+	out, err = base.With(daggerExec("check", "-l", "--check=test", "--skip=test", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#Format.test\ndag://#Playwright.test\n", out)
 	for _, args := range [][]string{{"check", "-l"}, {"list", "checks"}} {
 		out, err := base.With(daggerExec(append(args, "--check=missing")...)).Stdout(ctx)
 		require.NoError(t, err)
@@ -1410,18 +1270,23 @@ source = "dang"
 	requireErrOut(t, err, "shell selection matched 2 targets")
 	out, err = base.With(daggerExec("check", "-l", "--go", "--check=test", "-f=link")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dag+check://?module=go&name=test\n", out)
+	require.Equal(t, "dag://#Go.test\n", out)
 	out, err = base.With(daggerExec("check", "-l", "--by-format", "--check=test", "-f=cli")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dagger check --by-format --name=test\n", out)
+	require.Equal(t, []string{"dag://#Format.test"}, collectionCLIFields(t, out, "dagger check"))
 	out, err = base.With(daggerExec("list", "checks", "--playwright", "--check=test", "-f=cli")).Stdout(ctx)
 	require.NoError(t, err)
-	require.Equal(t, "dagger list checks --playwright --name=test\n", out)
-	_, err = base.With(daggerExec(append([]string{"check"}, strings.Fields(collectionCLIArguments(t, out, "dagger list checks"))...)...)).Sync(ctx)
+	require.Equal(t, []string{"dag://#Playwright.test"}, collectionCLIFields(t, out, "dagger list checks"))
+	_, err = base.With(daggerExec(append([]string{"check"}, collectionCLIFields(t, out, "dagger list checks")...)...)).Sync(ctx)
 	require.NoError(t, err)
-	out, err = base.With(daggerExec("check", "-l", "--go", "--playwright", "--generated=false", "-f=link")).Stdout(ctx)
-	require.NoError(t, err)
-	require.Equal(t, "dag+check://?module=go&name=test\ndag+check://?module=playwright&name=test\n", out)
+	for _, args := range [][]string{
+		{"--go", "--playwright", "--generated=false"},
+		{"dag://#Go.test", "dag://#Playwright.test"},
+	} {
+		out, err := base.With(daggerExec(append([]string{"check", "-l", "-f=link"}, args...)...)).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "dag://#Go.test\ndag://#Playwright.test\n", out)
+	}
 	_, err = base.With(daggerExec("check", "--module=missing")).Stdout(ctx)
 	requireErrOut(t, err, "no checks selected")
 }

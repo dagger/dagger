@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/dagger/util/lockfile"
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -238,7 +239,7 @@ func (GeneratorsSuite) TestGeneratorsDirectSDK(ctx context.Context, t *testctx.T
 					}).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Regexp(t, `dag://\?name=changesetFailure.*ERROR`, out)
+				require.Regexp(t, strcase.ToCamel(tc.path)+`\.changesetFailure.*ERROR`, out)
 				require.Contains(t, out, "could not generate the changeset")
 			})
 		})
@@ -441,8 +442,9 @@ func (GeneratorsSuite) TestGeneratorsInstalledInWorkspace(ctx context.Context, t
 					With(daggerExec("generate", "-l", "-f=link")).
 					CombinedOutput(ctx)
 				require.NoError(t, err)
-				require.Contains(t, out, "dag+generator://?name=generateFiles")
-				require.Contains(t, out, "dag+generator://?name=generateOtherFiles")
+				prefix := "dag://#" + strcase.ToCamel(tc.path) + "."
+				require.Contains(t, out, prefix+"generateFiles")
+				require.Contains(t, out, prefix+"generateOtherFiles")
 			})
 
 			t.Run("generate", func(ctx context.Context, t *testctx.T) {
@@ -1260,7 +1262,14 @@ module = "bad"
 		With(daggerNonNestedExec("generate", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err, out)
-	require.Contains(t, strings.Fields(out), "dag+generator://bad/generate?module=bad")
+	require.Contains(t, strings.Fields(out), "dag://#WorkspaceSDK.generate")
+
+	out, err = workspace.
+		WithNewFile(".dagger/modules/bad/main.dang", `type Bad { pub info: String! { "healthy provider" } }`).
+		With(daggerNonNestedExec("generate", "-l", "-f=link", "--by-bad")).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "dag://#WorkspaceSDK.generate\n", out)
 }
 
 func (GeneratorsSuite) TestWorkspaceGenerateNarrowsToRequestedModule(ctx context.Context, t *testctx.T) {
@@ -1433,7 +1442,7 @@ func (GeneratorsSuite) TestWorkspaceGenerateReportsLoadFailureDetail(ctx context
 			With(daggerExec("generate", "--no-apply")).
 			CombinedOutput(ctx)
 		require.NoError(t, err, out)
-		require.Contains(t, out, "good/generate")
+		require.Contains(t, out, "Good.generate")
 		require.Contains(t, out, "SKIPPED MODULES")
 		requireSkipDetail(t, out)
 		// Only the skipped-module rows describe the failures, and they never
@@ -1740,6 +1749,37 @@ func (GeneratorsSuite) TestGeneratorArtifactEvaluation(ctx context.Context, t *t
 	require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[{"value":{"changeset":{"isEmpty":false}}}]}}}}`, out)
 }
 
+func (GeneratorsSuite) TestCollectionAndItemGenerators(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := artifactViewWorkspace(t, c, `type View {
+  packages: Pkgs! { Pkgs(names: ["a", "b", "c"]) }
+}
+type Pkgs @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Pkg! @get { Pkg(name: name) }
+  generate: Changeset! @generate {
+    directory.withNewFile("batch-" + names.join("-") + ".txt", "x").changes(directory)
+  }
+}
+type Pkg {
+  pub name: String!
+  generate: Changeset! @generate {
+    directory.withNewFile("item-" + name + ".txt", "x").changes(directory)
+  }
+}`).WithNewFile("view/dagger-module.toml", `name = "view"
+engineVersion = "v1.0.0-beta.21"
+[runtime]
+source = "dang"
+`)
+	files, err := base.With(daggerExec("generate", "-y")).Directory(".").Entries(ctx)
+	require.NoError(t, err)
+	require.Subset(t, files, []string{"batch-a-b-c.txt", "item-a.txt", "item-b.txt", "item-c.txt"})
+
+	checks, err := base.Directory(".").AsWorkspace().Artifacts().FilterTypes([]string{"Check"}).AsChecks(ctx)
+	require.NoError(t, err)
+	require.Len(t, checks, 4)
+}
+
 func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *testctx.T) {
 	c, sink := connectWithTrace(ctx, t)
 	fixture := artifactViewWorkspace(t, c, `type View {
@@ -1783,7 +1823,7 @@ func (GeneratorsSuite) TestGeneratorCollectionField(ctx context.Context, t *test
 		})
 		return fix != ""
 	}, time.Minute, 100*time.Millisecond)
-	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri(typeAssertion:true)}}}}}`, fix)).Stdout(ctx)
+	out, err = fixture.With(daggerQuery(`{currentWorkspace{artifacts{filterUri(uri:%q){one{path uri}}}}}`, fix)).Stdout(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"path":["packages","generate"],"uri":%q}}}}}`, fix), out)
 

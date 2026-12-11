@@ -46,9 +46,9 @@ func TestArtifactCanonicalLocalPath(t *testing.T) {
 func TestArtifactCanonicalLoadFailure(t *testing.T) {
 	entry := &Artifact{ModuleName: "app", TypeName: "Check", Path: []string{"app", "load"},
 		LoadFailure: &ModuleLoadFailure{Name: "app", Message: "module unavailable"}}
-	require.Equal(t, []*ArtifactDimensionKey{
+	require.Equal(t, []flattening.Coordinate{
 		{Dimension: "module", Key: "app"}, {Dimension: "name", Key: "load"},
-	}, entry.CanonicalDimensionKeys())
+	}, entry.CanonicalCoordinates())
 }
 
 func TestArtifactCanonicalNameFilters(t *testing.T) {
@@ -60,10 +60,7 @@ func TestArtifactCanonicalNameFilters(t *testing.T) {
 	selected, err := all.FilterDimensionKeys("name", []string{"unit.check"}).SchemaSelection()
 	require.NoError(t, err)
 	require.Len(t, selected.Entries, 1)
-	require.Equal(t, []string{"unit.check"}, selected.DimensionKeys("name"))
-	require.Equal(t, []string{"name"}, all.Dimensions())
-	require.Empty(t, selected.Dimensions())
-	require.Equal(t, []string{"module", "name"}, selected.SchemaDimensions())
+	require.Equal(t, []string{"app", "unit", "check"}, selected.Entries[0].Path)
 	require.Empty(t, collectionDimensions(selected.Entries[0]))
 	require.True(t, artifact.IsStaticDimension("name"))
 	union, err := all.FilterDimensions([]string{"name", "unknown"}).SchemaSelection()
@@ -71,7 +68,7 @@ func TestArtifactCanonicalNameFilters(t *testing.T) {
 	require.Len(t, union.Entries, 2)
 	keys, err := all.ExpandDimensionKeys(t.Context(), "name")
 	require.NoError(t, err)
-	require.Equal(t, []string{"slow.check", "unit.check"}, keys)
+	require.Empty(t, keys)
 }
 
 func TestArtifactCanonicalNameFiltersKeepLoadFailures(t *testing.T) {
@@ -148,10 +145,31 @@ func TestArtifactNameEntriesRejectsUnresolvedColumnName(t *testing.T) {
 	require.ErrorContains(t, all.NameEntries(), "conflicting dimension names")
 }
 
-// An item's canonical coordinates are computed for every row of every template
-// an address plan reads, so their cost is paid by the thousand.
+func benchmarkCollectionArtifact(module, test string, fields ...string) *Artifact {
+	root := &ModTreeNode{Name: "go", Parent: &ModTreeNode{}}
+	modules := &ModTreeNode{Name: "modules", Parent: root}
+	item := &ModTreeNode{Name: "get", Parent: modules, CollectionKey: &module,
+		CollectionDimension: &ArtifactDimension{Identifier: "GoModules", CollectionType: "GoModules", ItemType: "GoModule"}}
+	tests := &ModTreeNode{Name: "tests", Parent: item}
+	node := &ModTreeNode{Name: "get", Parent: tests, CollectionKey: &test,
+		CollectionDimension: &ArtifactDimension{Identifier: "GoTests", CollectionType: "GoTests", ItemType: "GoTest"}}
+	for _, field := range fields {
+		node = &ModTreeNode{Name: field, Parent: node}
+	}
+	return &Artifact{
+		ModuleName: "go", TypeName: "Check", Node: node,
+		Path: append([]string{"go", "modules", "tests"}, fields...),
+		DimensionKeys: []*ArtifactDimensionKey{
+			{Dimension: "GoModules", Key: module},
+			{Dimension: "GoTests", Key: test},
+		},
+		DimensionNames: map[string]string{"GoModules": "go-module", "GoTests": "go-test"},
+	}
+}
+
+// Benchmark canonical coordinates for an item in two collections.
 func BenchmarkArtifactCanonicalCoordinates(b *testing.B) {
-	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	item := benchmarkCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = item.CanonicalCoordinates()
@@ -159,7 +177,7 @@ func BenchmarkArtifactCanonicalCoordinates(b *testing.B) {
 }
 
 func BenchmarkModTreeNodePath(b *testing.B) {
-	item := addressPlanCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
+	item := benchmarkCollectionArtifact("api", "unit", "healthCheck", "runAll", "checkEverything")
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = item.Node.Path()

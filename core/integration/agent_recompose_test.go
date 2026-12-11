@@ -1420,7 +1420,7 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	_, defaultLLM := composeRecomposeFixture(ctx, t, c, ws, nil)
 	defaults := recordedExpertise(ctx, t, c, defaultLLM)
 	require.Len(t, defaults, 1)
-	require.Equal(t, "dag://?name=agent", defaults[0].Artifact.URI)
+	require.Equal(t, "dag://#Staff.agent", defaults[0].Artifact.URI)
 	chiefModel := cannedRecordingModel(ctx, t, c, recomposeRecordingTurn(core.NewQuery(c).LLM(), "hire child", "hire"))
 	chiefEntries, err := uriExpertiseIDs(ctx, c, ws, "staff/agent")
 	require.NoError(t, err)
@@ -1441,7 +1441,7 @@ func (LLMSuite) TestRecomposeWorkerIdentity(ctx context.Context, t *testctx.T) {
 	llm := core.Ref[*core.LLM](core.NewQuery(c), core.ID(worker.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()))
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=worker", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Staff.worker", entries[0].Artifact.URI)
 	require.Equal(t, []string{"Worker role: helper"}, recomposeSystemPrompts(ctx, t, c, llm))
 	_, _, err = worker.sendAndWait(ctx, t, "inspect worker")
 	require.NoError(t, err)
@@ -1573,7 +1573,7 @@ type Swapper {
 	require.NoError(t, err)
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=first", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.first", entries[0].Artifact.URI)
 	// Composing a recorded entry again, by its full URI or twice in one
 	// batch, refreshes it in place instead of failing as a duplicate.
 	again, err := composeURI(ctx, c, ws, llm, entries[0].Artifact.URI)
@@ -1599,8 +1599,8 @@ type Swapper {
 	require.NoError(t, err)
 	entries = recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 2)
-	require.Equal(t, "dag://?name=first", entries[0].Artifact.URI)
-	require.Equal(t, "dag://?name=second", entries[1].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.first", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.second", entries[1].Artifact.URI)
 
 	// Composing refreshes only the given entry, in place, and runs it as
 	// given: here, as converted from the original workspace. Other recorded
@@ -1745,7 +1745,6 @@ type Member {
 	ws = ws.WithNewFile(recomposeModulePath, strings.NewReplacer(`["one", "two"]`, `["one"]`, "original member", "renamed member").Replace(source))
 	llm, err = refreshLLM(ctx, c, ws, llm)
 	require.NoError(t, err)
-	entries[0].Artifact.URI = "dag://?name=transform"
 	require.Equal(t, entries, recordedExpertise(ctx, t, c, llm))
 	require.ElementsMatch(t, []string{"renamed member: one", "updated member: two"}, recomposeSystemPrompts(ctx, t, c, llm))
 }
@@ -1835,7 +1834,7 @@ type Swapper {
 		childSnapshot := core.Ref[*core.LLM](core.NewQuery(c), core.ID(child.mustRun(ctx, t, "snapshot { id }").Get("snapshot.id").String()))
 		entries := recordedExpertise(ctx, t, c, childSnapshot)
 		require.Len(t, entries, 1)
-		require.Equal(t, "dag://?name=ready", entries[0].Artifact.URI)
+		require.Equal(t, "dag://#Swapper.ready", entries[0].Artifact.URI)
 		require.Contains(t, recomposeSystemPrompts(ctx, t, c, childSnapshot), "ready: nested-child")
 		require.Equal(t, "family", child.mustRun(ctx, t, "parent { name }").Get("parent.name").String())
 	})
@@ -1964,7 +1963,7 @@ type Swapper {
 	require.Equal(t, []string{"optional: no agent"}, recomposeSystemPrompts(ctx, t, c, llm))
 	entries := recordedExpertise(ctx, t, c, llm)
 	require.Len(t, entries, 1)
-	require.Equal(t, "dag://?name=optional", entries[0].Artifact.URI)
+	require.Equal(t, "dag://#Swapper.optional", entries[0].Artifact.URI)
 	llm, err = reloadConversation(ctx, c, llm)
 	require.NoError(t, err)
 	require.Equal(t, []string{"optional: no agent"}, recomposeSystemPrompts(ctx, t, c, llm))

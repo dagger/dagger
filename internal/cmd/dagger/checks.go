@@ -137,20 +137,25 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 		return err
 	}
 	if len(results) == 0 {
-		// A check whose collection has no items runs nothing, but it was
-		// still selected.
-		empty, err := emptyCheckPaths(ctx, dag, ws, checks, cmd, include)
+		keyed, err := selectsItemKeys(ctx, dag, ws, cmd, include)
 		if err != nil {
 			return err
 		}
-		if len(empty) > 0 {
-			// The checks span is primary: the frontend prints its output.
-			stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
-			defer stdio.Close()
-			for _, path := range empty {
-				fmt.Fprintf(stdio.Stderr, "check %q has no items to check\n", path)
+		if !keyed {
+			types, err := checks.Types(ctx)
+			if err != nil {
+				return err
 			}
-			return nil
+			if len(types) > 0 {
+				stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+				defer stdio.Close()
+				if len(include) == 1 {
+					fmt.Fprintf(stdio.Stderr, "check %q has no items to check\n", include[0])
+				} else {
+					fmt.Fprintln(stdio.Stderr, "no items to check")
+				}
+				return nil
+			}
 		}
 	}
 	if err := validateCheckSelection(include, len(results)); err != nil {
@@ -185,30 +190,6 @@ func validateCheckSelection(include []string, selected int) error {
 		patterns = append(patterns, fmt.Sprintf("%q", pattern))
 	}
 	return fmt.Errorf("no checks matched any of the patterns: %s", strings.Join(patterns, ", "))
-}
-
-// emptyCheckPaths returns the selected check paths after a run that produced
-// no results. Without item keys, the run expanded every selected collection,
-// so each selected check has no items. With item keys, the keys may have left
-// out every item, so it returns nothing: those still match nothing.
-func emptyCheckPaths(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, addresses []string) ([]string, error) {
-	keyed, err := selectsItemKeys(ctx, dag, ws, cmd, addresses)
-	if err != nil || keyed {
-		return nil, err
-	}
-	paths, err := readArtifactListPaths(ctx, dag, checks)
-	if err != nil {
-		return nil, err
-	}
-	empty := make([]string, 0, len(paths))
-	for _, path := range paths {
-		addr, err := dagaddress.Parse(path.URI)
-		if err != nil {
-			return nil, err
-		}
-		empty = append(empty, addr.ArtifactPath("check"))
-	}
-	return empty, nil
 }
 
 // selectsItemKeys reports whether an address, a dimension flag or a --skip

@@ -1,51 +1,25 @@
 package daggercmd
 
 import (
-	"context"
 	"slices"
 	"strings"
 
-	"dagger.io/dagger/core"
-
-	"dagger.io/dagger"
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/spf13/cobra"
 )
 
-func prepareArtifactOutput(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, items []listedArtifact) (map[string]string, error) {
-	format, _ := cmd.Flags().GetString("format")
-	if len(items) == 0 || format == "link" {
-		return nil, nil
+func artifactTableNames(cmd *cobra.Command, definitions artifact.Dimensions) map[string]string {
+	names := map[string]string{}
+	for id, allocated := range artifactDimensionFlagNames(cmd, definitions) {
+		names[id] = allocated.Key
 	}
-	// All naming queries must reuse this discovery result. currentWorkspace
-	// creates a new workspace on each call.
-	workspaceID, err := ws.ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ws = core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
-	include, err := artifactOutputModules(ctx, ws, items)
-	if err != nil {
-		return nil, err
-	}
-	id, err := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include}).ID(ctx)
-	if err != nil {
-		return nil, err
-	}
-	all := core.Ref[*core.Artifacts](core.NewQuery(dag), id)
-	definitions, err := artifactDimensions(ctx, dag, all)
-	if err != nil {
-		return nil, err
-	}
-	var paths []artifactListPath
-	if format == "cli" {
-		paths, err = readArtifactListPaths(ctx, dag, all)
-		if err != nil {
-			return nil, err
+	for _, dimension := range definitions {
+		if dimension.Kind == "COLLECTION" && dimension.Identifier == dimension.CollectionType {
+			names[dimension.Identifier] = dimension.Name
 		}
 	}
-	return prepareArtifactOutputWithSchema(cmd, items, definitions, paths)
+	return names
 }
 
 func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact, definitions artifact.Dimensions, paths []artifactListPath) (map[string]string, error) {
@@ -53,18 +27,13 @@ func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact,
 	if len(items) == 0 || format == "link" {
 		return nil, nil
 	}
+	if format != "cli" {
+		return artifactTableNames(cmd, definitions), nil
+	}
 	names := map[string]string{}
 	presence := map[string]string{}
 	for id, allocated := range artifactDimensionFlagNames(cmd, definitions) {
 		names[id], presence[id] = allocated.Key, allocated.Presence
-	}
-	if format != "cli" {
-		for _, dimension := range definitions {
-			if dimension.Kind == "COLLECTION" && dimension.Identifier == dimension.CollectionType {
-				names[dimension.Identifier] = dimension.Name
-			}
-		}
-		return names, nil
 	}
 	index, err := newArtifactNameIndex(paths)
 	if err != nil {
@@ -79,7 +48,7 @@ func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact,
 		return nil, err
 	}
 
-	moduleFlags := artifactModuleFlagNames(cmd, definitions, paths)
+	moduleFlags := artifactModuleFlagNames(cmd, definitions, artifactPathModules(paths))
 	shortNames := map[string]string{}
 	for i := range items {
 		item := &items[i]
@@ -108,32 +77,6 @@ func prepareArtifactOutputWithSchema(cmd *cobra.Command, items []listedArtifact,
 	return names, nil
 }
 
-// artifactOutputModules returns the modules whose artifacts name the items'
-// flags: the items' modules, and the modules that can take a name from them.
-// It returns nil, for every module, when an item has no module.
-func artifactOutputModules(ctx context.Context, ws *core.Workspace, items []listedArtifact) ([]string, error) {
-	var modules []string
-	for _, item := range items {
-		i := slices.IndexFunc(item.DimensionKeys, func(key struct{ Dimension, Key string }) bool {
-			return key.Dimension == artifact.ModuleDimension
-		})
-		if i < 0 {
-			return nil, nil
-		}
-		modules = append(modules, item.DimensionKeys[i].Key)
-	}
-	all, err := workspaceModuleNames(ctx, ws)
-	if err != nil {
-		return nil, err
-	}
-	slices.Sort(modules)
-	modules = slices.Compact(modules)
-	if slices.ContainsFunc(modules, func(module string) bool { return !slices.Contains(all, module) }) {
-		return nil, nil
-	}
-	return artifactNamingModules(modules, all), nil
-}
-
 func itemDimensionFilters(item listedArtifact) []dagaddress.Pair {
 	var filters []dagaddress.Pair
 	for _, key := range item.DimensionKeys {
@@ -156,7 +99,7 @@ func artifactCLIOutputTypes(cmd *cobra.Command, definitions artifact.Dimensions)
 	if typ := cmd.Annotations[artifactListType]; typ != "" {
 		return []string{typ}
 	}
-	if collection := cmd.Annotations[artifactListCollection]; collection != "" {
+	if collection := cmd.Annotations[artifactPreviewCollection]; collection != "" {
 		var types []string
 		for _, definition := range definitions {
 			if definition.CollectionType == collection && definition.ItemType != "" && !slices.Contains(types, definition.ItemType) {

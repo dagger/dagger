@@ -41,6 +41,7 @@ func artifactViewSourceCall(ctx context.Context, frame *dagql.ResultCall) (*dagq
 }
 
 type artifactViewRule struct {
+	MatrixKeys bool `json:",omitempty"`
 	Dimension  string
 	Type       string
 	Keys       []string
@@ -219,6 +220,7 @@ type artifactViewPath struct {
 	Dimension      string
 	Root           string
 	Fields         []artifactViewPathField
+	Install        string   `json:",omitempty"`
 	Route          []string `json:",omitempty"`
 }
 
@@ -245,7 +247,7 @@ func (p artifactViewPath) matches(id *call.ID) bool {
 
 func (v *ArtifactView) addPaths(ctx context.Context, origins *artifactViewOrigins, roots []*Artifact) error {
 	for _, root := range roots {
-		path := artifactViewPath{Dimension: root.Node.CollectionDimension.Identifier, CollectionType: root.Node.CollectionDimension.CollectionType, Route: root.Node.CollectionRoute}
+		path := artifactViewPath{Dimension: root.Node.CollectionDimension.Identifier, CollectionType: root.Node.CollectionDimension.CollectionType, Route: root.Node.CollectionRoute, Install: root.Node.CollectionInstall}
 		for node := root.Node.Parent; node != nil; node = node.Parent {
 			if node.RootValue != nil {
 				origin, err := origins.of(ctx, node.RootValue)
@@ -528,7 +530,8 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 		if err != nil {
 			return nil, err
 		}
-		var route []string
+		var matchingRules []artifactViewRule
+		var route artifactViewPath
 		if !bound {
 			recipe, err := self.RecipeID(ctx)
 			if err != nil {
@@ -541,8 +544,8 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 				// Known unfiltered paths must not use another dimension's rule.
 				for _, rule := range view.state.Rules {
 					if rule.Dimension == path.Dimension || rule.Dimension == path.CollectionType {
-						selected, route, bound = rule.Keys, path.Route, true
-						break
+						route, bound = path, true
+						matchingRules = append(matchingRules, rule)
 					}
 				}
 				if !bound {
@@ -567,8 +570,8 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 				if !rule.UniqueType {
 					return nil, fmt.Errorf("cannot map new collection %s to a dimension: its type occurs on multiple paths", copy.TypeDef.Name)
 				}
-				selected, bound = rule.Keys, true
-				break
+				matchingRules = append(matchingRules, rule)
+				bound = true
 			}
 		}
 		if bound {
@@ -576,7 +579,18 @@ func applyModuleObjectView(ctx context.Context, self dagql.ObjectResult[*ModuleO
 			if err != nil {
 				return nil, err
 			}
-			keys = slices.DeleteFunc(keys, func(key collectionKey) bool { return !slices.Contains(selected, flattening.RoutedKey(route, key.text)) })
+			keys = slices.DeleteFunc(keys, func(key collectionKey) bool {
+				if len(matchingRules) == 0 {
+					return !slices.Contains(selected, key.text)
+				}
+				return slices.ContainsFunc(matchingRules, func(rule artifactViewRule) bool {
+					coordinate := flattening.RoutedKey(route.Route, key.text)
+					if rule.MatrixKeys && route.Install != "" {
+						coordinate = route.Install + "." + coordinate
+					}
+					return !slices.Contains(rule.Keys, coordinate)
+				})
+			})
 			subset, err := copy.collectionSubset(ctx, keys)
 			if err != nil {
 				return nil, err
@@ -629,19 +643,21 @@ type artifactViewSource struct {
 // keys that any of them selects. Different rules for one value intersect.
 func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObjectResult, node *ModTreeNode, keys []collectionKey) error {
 	var selected []string
-	var dimension string
-	filtered := false
+	var matching []artifactViewRule
 	for _, rule := range d.rules {
 		if dimensionMatches(node.CollectionDimension, rule.Dimension) {
-			filtered, dimension = true, rule.Dimension
-			for _, key := range keys {
-				if slices.Contains(rule.Keys, node.coordinateKey(key.text)) {
-					selected = append(selected, key.text)
-				}
-			}
-			break
+			matching = append(matching, rule)
 		}
 	}
+	for _, key := range keys {
+		if len(matching) > 0 && !slices.ContainsFunc(matching, func(rule artifactViewRule) bool {
+			return !slices.Contains(rule.Keys, node.filterKey(key.text, rule.MatrixKeys))
+		}) {
+			selected = append(selected, key.text)
+		}
+	}
+
+	filtered := len(matching) > 0
 	value := result
 	sourceRecipe, err := result.RecipeDigest(ctx)
 	if err != nil {
@@ -689,6 +705,7 @@ func (d *artifactViewDiscovery) record(ctx context.Context, result dagql.AnyObje
 		return err
 	}
 	if filtered {
+		dimension := matching[0].Dimension
 		artifactViewAddSelection(source.selected, dimension, selected)
 		artifactViewAddSelection(source.required, dimension, selected)
 		source.origins = append(source.origins, origin)
@@ -808,7 +825,7 @@ func (a *Artifacts) viewDiscovery() (*artifactViewDiscovery, error) {
 					}
 				}
 				d.rules = append(d.rules, artifactViewRule{
-					Dimension: filter.Dimension, Type: dimension.CollectionType,
+					Dimension: filter.Dimension, Type: dimension.CollectionType, MatrixKeys: filter.MatrixKeys,
 					Keys: slices.Compact(keys), UniqueType: filter.Dimension == dimension.CollectionType || sameType == 1,
 				})
 				break

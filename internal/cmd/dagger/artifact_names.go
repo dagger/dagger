@@ -1,11 +1,8 @@
 package daggercmd
 
 import (
-	"maps"
 	"slices"
 	"strings"
-
-	"dagger.io/dagger/core"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/core/dagaddress"
@@ -87,34 +84,4 @@ func (index artifactNameIndex) candidatePaths(dimension string, filters []dagadd
 
 func (index artifactNameIndex) short(dimension, key string, filters []dagaddress.Pair) string {
 	return artifact.ShortTypeKey(index.candidates(dimension, filters), key)
-}
-
-// Apply type-key filters through the API so an empty match stays an empty
-// filter, which a link query cannot represent.
-func filterArtifactTypeKeys(artifacts *core.Artifacts, paths []artifactListPath, filter *dagaddress.Address) (*core.Artifacts, error) {
-	index, err := newArtifactNameIndex(paths)
-	if err != nil {
-		return nil, err
-	}
-	keys := map[string][]string{}
-	for _, pair := range filter.Query {
-		if !pair.HasKey || !strings.HasPrefix(pair.Dimension, "type:") {
-			continue
-		}
-		matches := artifact.ResolveTypeKey(index.candidatePaths(pair.Dimension, filter.Query), pair.Key)
-		// A key that names nothing leaves the filter empty.
-		keys[pair.Dimension] = append(keys[pair.Dimension], matches...)
-		if keys[pair.Dimension] == nil {
-			keys[pair.Dimension] = []string{}
-		}
-	}
-	for _, dimension := range slices.Sorted(maps.Keys(keys)) {
-		values := append([]string{}, keys[dimension]...)
-		slices.Sort(values)
-		artifacts = artifacts.FilterDimensionKeys(dimension, slices.Compact(values))
-	}
-	filter.Query = slices.DeleteFunc(filter.Query, func(pair dagaddress.Pair) bool {
-		return pair.HasKey && strings.HasPrefix(pair.Dimension, "type:")
-	})
-	return artifacts, nil
 }

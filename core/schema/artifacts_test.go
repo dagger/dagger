@@ -151,8 +151,8 @@ func TestArtifactScopeMixesWorkspaceAndBoundArtifacts(t *testing.T) {
 }
 
 // checkOrderFixture serves `selection`, an Artifacts of entries, whose
-// __evaluationItems are its entries as listed, with asChecks and
-// __evaluationOrder, and an Artifact.value that makes a Check addressed by the
+// items are its entries as listed, with asChecks and an Artifact.value that
+// makes a Check addressed by the
 // artifact's path, or fails with value's error for that path.
 func checkOrderFixture(t *testing.T, entries []*core.Artifact, value func(path string) error) (context.Context, *dagql.Server) {
 	t.Helper()
@@ -162,11 +162,10 @@ func checkOrderFixture(t *testing.T, entries []*core.Artifact, value func(path s
 	srv.InstallObject(dagql.NewClass[*core.Check](srv))
 	schema := &artifactsSchema{}
 	dagql.Fields[*core.Artifacts]{
-		dagql.Func("__evaluationItems", func(_ context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {
+		dagql.Func("items", func(_ context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {
 			return core.ArtifactItems{Array: parent.Entries}, nil
 		}),
 		dagql.NodeFunc("asChecks", schema.asChecks).DoNotCache("test"),
-		dagql.NodeFunc("__evaluationOrder", schema.evaluationOrder).DoNotCache("test"),
 	}.Install(srv)
 	dagql.Fields[*core.Artifact]{dagql.Func("value", func(_ context.Context, a *core.Artifact, _ struct{}) (*core.Check, error) {
 		path := strings.Join(a.Path, "/")
@@ -251,17 +250,18 @@ func TestAsChecksFirstErrorInListOrder(t *testing.T) {
 	require.NotContains(t, err.Error(), "first to fail")
 }
 
-func TestEvaluationOrderIndexesEvaluationItems(t *testing.T) {
-	// __evaluationOrder indexes the list __evaluationItems returns, load
-	// failures included, in the order asChecks starts its checks.
+func TestAsChecksOrderIndexesItems(t *testing.T) {
 	ctx, srv := checkOrderFixture(t, checkOrderEntries(), func(string) error { return nil })
-	var order dagql.AnyResult
-	require.NoError(t, srv.Select(ctx, srv.Root(), &order, dagql.Selector{Field: "selection"}, dagql.Selector{Field: "__evaluationOrder"}))
+	selection := dagql.Selector{Field: "selection"}
+	var result dagql.AnyResult
+	require.NoError(t, srv.Select(ctx, srv.Root(), &result, selection, dagql.Selector{Field: "asChecks"}))
+	checks, ok := result.Unwrap().(dagql.ScheduledObjectResultArray[*core.Check])
+	require.True(t, ok, "asChecks returns %T", result.Unwrap())
 	var items dagql.ObjectResultArray[*core.Artifact]
-	require.NoError(t, srv.Select(ctx, srv.Root(), &items, dagql.Selector{Field: "selection"}, dagql.Selector{Field: "__evaluationItems"}))
+	require.NoError(t, srv.Select(ctx, srv.Root(), &items, selection, dagql.Selector{Field: "items"}))
 	var paths []string
-	for _, i := range order.Unwrap().(dagql.Array[dagql.Int]) {
-		paths = append(paths, strings.Join(items[i.Int()].Self().Path, "/"))
+	for _, i := range checks.ResolveStartOrder() {
+		paths = append(paths, strings.Join(items[i].Self().Path, "/"))
 	}
 	require.Equal(t, []string{"a/tests/1", "b/tests/1", "broken", "a/tests/2", "a/tests/3"}, paths)
 }

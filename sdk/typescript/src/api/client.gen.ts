@@ -280,28 +280,11 @@ export function AgentStateNameToValue(name: string): AgentState {
       return name as AgentState
   }
 }
-export type ArtifactDimensionKeysOpts = {
-  /**
-   * Return all artifact coordinates, including constant dimensions.
-   */
-  all?: boolean
-}
-
 export type ArtifactUriOpts = {
   /**
-   * Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
+   * Include the workspace Git address and commit.
    */
   absolute?: boolean
-
-  /**
-   * Include the dimension keys as a query. Without them, the address is a path selector.
-   */
-  dimensionKeys?: boolean
-
-  /**
-   * Include the artifact type in the scheme: dag+container://.
-   */
-  typeAssertion?: boolean
 }
 
 export type ArtifactValueOpts = {
@@ -361,7 +344,7 @@ export function ArtifactDimensionKindNameToValue(
 }
 export type ArtifactsDimensionsOpts = {
   /**
-   * List all workspace schema dimensions without runtime discovery.
+   * Include dimensions of selected matrices with no rows.
    */
   all?: boolean
 }
@@ -399,23 +382,6 @@ export type ArtifactsFilterTypesOpts = {
    * Remove the matching artifacts instead.
    */
   exclude?: boolean
-}
-
-export type ArtifactsPathDefinitionsOpts = {
-  /**
-   * Prefix each address with the workspace's Git address and commit.
-   */
-  absolute?: boolean
-
-  /**
-   * Include the artifact type in each address scheme.
-   */
-  typeAssertion?: boolean
-
-  /**
-   * Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  dimension?: string
 }
 
 export type BuildArg = {
@@ -2945,7 +2911,7 @@ export type JSONValueContentsOpts = {
 
 export type LLMArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    */
   include?: string[]
 }
@@ -4268,7 +4234,7 @@ export type Void = string & { __Void: never }
 
 export type WorkspaceArtifactsOpts = {
   /**
-   * Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   include?: string[]
 }
@@ -5371,6 +5337,7 @@ export class Artifact extends BaseClient {
   private readonly _description?: string = undefined
   private readonly _loadError?: string = undefined
   private readonly _moduleName?: string = undefined
+  private readonly _typeName?: string = undefined
   private readonly _uri?: string = undefined
 
   /**
@@ -5382,6 +5349,7 @@ export class Artifact extends BaseClient {
     _description?: string,
     _loadError?: string,
     _moduleName?: string,
+    _typeName?: string,
     _uri?: string,
   ) {
     super(ctx)
@@ -5390,6 +5358,7 @@ export class Artifact extends BaseClient {
     this._description = _description
     this._loadError = _loadError
     this._moduleName = _moduleName
+    this._typeName = _typeName
     this._uri = _uri
   }
 
@@ -5441,17 +5410,14 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact coordinates in its source selection's visible dimensions. Without a source selection, return all coordinates.
-   * @param opts.all Return all artifact coordinates, including constant dimensions.
+   * The keys that select this row in its matrix.
    */
-  dimensionKeys = async (
-    opts?: ArtifactDimensionKeysOpts,
-  ): Promise<ArtifactDimensionKey[]> => {
+  dimensionKeys = async (): Promise<ArtifactDimensionKey[]> => {
     type dimensionKeys = {
       id: ID
     }
 
-    const ctx = this._ctx.select("dimensionKeys", { ...opts }).select("id")
+    const ctx = this._ctx.select("dimensionKeys").select("id")
 
     const response: Awaited<dimensionKeys[]> = await ctx.execute()
 
@@ -5516,10 +5482,23 @@ export class Artifact extends BaseClient {
   }
 
   /**
-   * The artifact's DAG address, such as dag://engine-dev/playground.
-   * @param opts.absolute Prefix the workspace's Git address and commit: dag://<workspace>@<commit>:<path>. Fails if the artifact has no workspace, or its workspace has no Git address.
-   * @param opts.dimensionKeys Include the dimension keys as a query. Without them, the address is a path selector.
-   * @param opts.typeAssertion Include the artifact type in the scheme: dag+container://.
+   * The GraphQL type name of the artifact value.
+   */
+  typeName = async (): Promise<string> => {
+    if (this._typeName) {
+      return this._typeName
+    }
+
+    const ctx = this._ctx.select("typeName")
+
+    const response: Awaited<string> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The DAG address of this matrix row, such as dag://#GolangTest.test&golang-test=TestFoo.
+   * @param opts.absolute Include the workspace Git address and commit.
    */
   uri = async (opts?: ArtifactUriOpts): Promise<string> => {
     if (this._uri) {
@@ -5627,7 +5606,7 @@ export class ArtifactDimension extends BaseClient {
   }
 
   /**
-   * Collection schema type name, module, name, or a legacy selector identifier.
+   * The identifier of this matrix dimension.
    */
   identifier = async (): Promise<string> => {
     if (this._identifier) {
@@ -5795,14 +5774,13 @@ export class ArtifactDimensionKey extends BaseClient {
 }
 
 /**
- * A schema path and its dimensions. The path can exist even when its collections have no runtime items.
+ * Artifacts from the same field of a collection item or module.
  */
-export class ArtifactPath extends BaseClient {
+export class ArtifactMatrix extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _count?: number = undefined
   private readonly _description?: string = undefined
-  private readonly _loadError?: string = undefined
-  private readonly _moduleName?: string = undefined
-  private readonly _uri?: string = undefined
+  private readonly _name?: string = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
@@ -5810,22 +5788,20 @@ export class ArtifactPath extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _count?: number,
     _description?: string,
-    _loadError?: string,
-    _moduleName?: string,
-    _uri?: string,
+    _name?: string,
   ) {
     super(ctx)
 
     this._id = _id
+    this._count = _count
     this._description = _description
-    this._loadError = _loadError
-    this._moduleName = _moduleName
-    this._uri = _uri
+    this._name = _name
   }
 
   /**
-   * A unique identifier for this ArtifactPath.
+   * A unique identifier for this ArtifactMatrix.
    */
   id = async (): Promise<ID> => {
     if (this._id) {
@@ -5840,7 +5816,22 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * The description of the field at this path.
+   * The exact number of selected artifacts in this matrix. Resolves collection keys.
+   */
+  count = async (): Promise<number> => {
+    if (this._count) {
+      return this._count
+    }
+
+    const ctx = this._ctx.select("count")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * The shared description of the selected schema fields, or an empty string if their descriptions differ.
    */
   description = async (): Promise<string> => {
     if (this._description) {
@@ -5855,7 +5846,7 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * The dimension identifiers required by this path.
+   * The sorted dimension identifiers for this matrix, including dimensions of empty collections.
    */
   dimensions = async (): Promise<string[]> => {
     const ctx = this._ctx.select("dimensions")
@@ -5866,44 +5857,14 @@ export class ArtifactPath extends BaseClient {
   }
 
   /**
-   * A module load failure for this path, or an empty string.
+   * The full matrix name.
    */
-  loadError = async (): Promise<string> => {
-    if (this._loadError) {
-      return this._loadError
+  name = async (): Promise<string> => {
+    if (this._name) {
+      return this._name
     }
 
-    const ctx = this._ctx.select("loadError")
-
-    const response: Awaited<string> = await ctx.execute()
-
-    return response
-  }
-
-  /**
-   * The installed module name.
-   */
-  moduleName = async (): Promise<string> => {
-    if (this._moduleName) {
-      return this._moduleName
-    }
-
-    const ctx = this._ctx.select("moduleName")
-
-    const response: Awaited<string> = await ctx.execute()
-
-    return response
-  }
-
-  /**
-   * The DAG address of this path, without dimension keys.
-   */
-  uri = async (): Promise<string> => {
-    if (this._uri) {
-      return this._uri
-    }
-
-    const ctx = this._ctx.select("uri")
+    const ctx = this._ctx.select("name")
 
     const response: Awaited<string> = await ctx.execute()
 
@@ -6045,23 +6006,6 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * List collection items represented in this selection. Retain the source selection's visible dimensions without evaluating item values.
-   */
-  dimensionItems = async (dimension: string): Promise<Artifact[]> => {
-    type dimensionItems = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select("dimensionItems", { dimension }).select("id")
-
-    const response: Awaited<dimensionItems[]> = await ctx.execute()
-
-    return response.map(
-      (r) => new Artifact(ctx.copy().selectNode(r.id, "Artifact")),
-    )
-  }
-
-  /**
    * List keys represented in this selection for the given dimension, sorted with no duplicates.
    */
   dimensionKeys = async (dimension: string): Promise<string[]> => {
@@ -6073,8 +6017,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * List dimensions whose cells differ across selected rows. Missing cells differ from present keys.
-   * @param opts.all List all workspace schema dimensions without runtime discovery.
+   * List the dimensions of the selected matrix rows.
+   * @param opts.all Include dimensions of selected matrices with no rows.
    */
   dimensions = async (opts?: ArtifactsDimensionsOpts): Promise<string[]> => {
     const ctx = this._ctx.select("dimensions", { ...opts })
@@ -6172,12 +6116,8 @@ export class Artifacts extends BaseClient {
   }
 
   /**
-   * Apply a DAG address as one filter: the chain of path, type, and dimension-key filters it encodes.
-   *
-   * The scheme is optional. The path may be a pattern; an empty path selects all artifacts.
-   *
-   * A module that failed to load keeps its load failure when the module could hold what the address selects, as with every filter (see Artifacts).
-   * @param uri A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+   * Select artifacts by matrix, field path, type, and dimension keys.
+   * @param uri A matrix link or a path selector.
    */
   filterUri = (uri: string): Artifacts => {
     const ctx = this._ctx.select("filterUri", { uri })
@@ -6198,6 +6138,23 @@ export class Artifacts extends BaseClient {
 
     return response.map(
       (r) => new Artifact(ctx.copy().selectNode(r.id, "Artifact")),
+    )
+  }
+
+  /**
+   * List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix.
+   */
+  matrices = async (): Promise<ArtifactMatrix[]> => {
+    type matrices = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select("matrices").select("id")
+
+    const response: Awaited<matrices[]> = await ctx.execute()
+
+    return response.map(
+      (r) => new ArtifactMatrix(ctx.copy().selectNode(r.id, "ArtifactMatrix")),
     )
   }
 
@@ -6224,28 +6181,6 @@ export class Artifacts extends BaseClient {
   one = (): Artifact => {
     const ctx = this._ctx.select("one")
     return new Artifact(ctx)
-  }
-
-  /**
-   * List selected schema paths, including empty collections. Does not read runtime values. Applies type keys and collection presence; collection key values require items.
-   * @param opts.absolute Prefix each address with the workspace's Git address and commit.
-   * @param opts.typeAssertion Include the artifact type in each address scheme.
-   * @param opts.dimension Project paths to the items of this collection dimension. Preserve parent dimensions and remove descendant dimensions.
-   */
-  pathDefinitions = async (
-    opts?: ArtifactsPathDefinitionsOpts,
-  ): Promise<ArtifactPath[]> => {
-    type pathDefinitions = {
-      id: ID
-    }
-
-    const ctx = this._ctx.select("pathDefinitions", { ...opts }).select("id")
-
-    const response: Awaited<pathDefinitions[]> = await ctx.execute()
-
-    return response.map(
-      (r) => new ArtifactPath(ctx.copy().selectNode(r.id, "ArtifactPath")),
-    )
   }
 
   /**
@@ -13991,7 +13926,7 @@ export class LLM extends BaseClient {
    * The workspace part is the artifacts of the workspace bound with withWorkspace, as returned by Workspace.artifacts; an LLM with no bound workspace has none. A workspace module with the same name as a module with bound tool objects is omitted: the bound tools shadow it. Unless they are only a plain construction of the module, which has no state of its own: then the workspace module's artifacts are kept instead.
    *
    * Tool arguments that take an address resolve it here: a DAG address to one object, or, for Artifacts and Artifact arguments, a selection filtered like filterUri.
-   * @param opts.include Only include artifacts matching these path patterns, as with Workspace.artifacts. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns, as with Workspace.artifacts.
    * @experimental
    */
   artifacts = (opts?: LLMArtifactsOpts): Artifacts => {
@@ -19123,7 +19058,7 @@ export class Workspace extends BaseClient {
    * Discover static object artifacts from workspace modules without evaluating their values.
    *
    * Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.
-   * @param opts.include Only include artifacts matching these path patterns, as with checks and services. A path selects that path and its children.
+   * @param opts.include Include whole matrix addresses or path patterns. A path selects itself and its children.
    */
   artifacts = (opts?: WorkspaceArtifactsOpts): Artifacts => {
     const ctx = this._ctx.select("artifacts", { ...opts })

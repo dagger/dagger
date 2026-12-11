@@ -421,7 +421,7 @@ func TestExplain(t *testing.T) {
 			answer: recipeAnswer{Differences: []recipeDifference{
 				{Kind: "objects", Type: "Module!", A: "m1", B: "m2"},
 				{Kind: "value", Arg: "cachePerCall", KindA: "bool", KindB: "bool", Path: []recipeStep{{Call: "Query.currentWorkspace"}}},
-				{Kind: "call", CallA: "Artifact.__evaluationItems[975]", CallB: "Artifact.__evaluationItems[967]"},
+				{Kind: "call", CallA: "Artifact.items[975]", CallB: "Artifact.items[967]"},
 			}},
 			facts:   map[handlePair]objectFacts{{"m1", "m2"}: {Module: "golang", Sources: []string{"golang"}}},
 			changed: []string{"dagger.toml"},
@@ -507,7 +507,7 @@ func TestExplain(t *testing.T) {
 		{
 			name: "an item at another position of a list",
 			answer: recipeAnswer{Differences: []recipeDifference{{
-				Kind: "call", CallA: "Artifact.__evaluationItems[975]", CallB: "Artifact.__evaluationItems[967]",
+				Kind: "call", CallA: "Artifact.items[975]", CallB: "Artifact.items[967]",
 				Path: []recipeStep{{Call: "Query.checks"}},
 			}}},
 			want: "depends on something that changed",

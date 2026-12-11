@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
@@ -141,7 +142,7 @@ func (c *Check) runRemote(ctx context.Context) error {
 	if err := queryArtifactCloud(ctx, c.RemoteArtifact, c.RemoteArguments, `... on Check { sync { pass error { message values { name value } } } }`, &outcome); err != nil {
 		// The remote engine reports the check's span. When the request
 		// fails, it may never run, so report the failed check here.
-		_, span := Tracer(ctx).Start(ctx, c.Address, trace.WithAttributes(
+		_, span := Tracer(ctx).Start(ctx, dagaddress.SpanLabel(c.Address), trace.WithAttributes(
 			attribute.String(telemetry.CheckNameAttr, c.Address),
 			attribute.Bool(telemetryattrs.CheckCollectionItemAttr, c.RemoteArtifact.Self().IsCollectionItem()),
 			attribute.Bool(telemetry.CheckPassedAttr, false),

@@ -7,6 +7,7 @@ import (
 
 // Path records a full schema path in a type dimension and its collection dimensions in parent order.
 type Path struct {
+	Matrix     string `json:",omitempty"`
 	Type       string
 	Key        string
 	Module     string
@@ -22,7 +23,7 @@ func UnionPaths(sets ...Paths) Paths {
 	seen := map[string]bool{}
 	for _, set := range sets {
 		for _, path := range set {
-			key := path.Type + "\x00" + path.Key + "\x00" + path.Module + "\x00" + strings.Join(path.Dimensions, "\x00")
+			key := path.Matrix + "\x00" + path.Type + "\x00" + path.Key + "\x00" + path.Module + "\x00" + strings.Join(path.Dimensions, "\x00")
 			if !seen[key] {
 				seen[key] = true
 				result = append(result, path)

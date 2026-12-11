@@ -21,6 +21,7 @@ import (
 
 	"dagger.io/dagger"
 	"github.com/dagger/testctx"
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,11 +84,13 @@ func (UpSuite) TestUpEnvServices(ctx context.Context, t *testctx.T) {
 	// services are visible from within the module execution context.
 	out, err := modGen.
 		With(daggerExec("call", "workspace-services")).
-		CombinedOutput(ctx)
+		Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "web")
-	require.Contains(t, out, "redis")
-	require.Contains(t, out, "infra/database")
+	require.ElementsMatch(t, []string{
+		"dag://#HelloWithServices.web",
+		"dag://#HelloWithServices.redis",
+		"dag://#HelloWithServices.infra.database",
+	}, strings.Fields(out))
 }
 
 func (UpSuite) TestUpNoServices(ctx context.Context, t *testctx.T) {
@@ -291,7 +294,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `dag\+check:// .*OK`, out)
+		require.Regexp(t, `ServiceRefConsumer\.checkService .*OK`, out)
 	})
 
 	t.Run("short-form main ref via settings", func(ctx context.Context, t *testctx.T) {
@@ -457,7 +460,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `dag\+check:// .*OK`, out)
+		require.Regexp(t, `ServiceRefConsumer\.checkService .*OK`, out)
 
 		// Filtered: only the named module loads up front; the referenced
 		// module (hello-with-services) must be loaded when the wiring
@@ -466,7 +469,7 @@ settings.app = "dag://hello-with-services/web"
 			With(daggerExec("check", "service-ref-consumer:check-service")).
 			CombinedOutput(ctx)
 		require.NoError(t, err)
-		require.Regexp(t, `dag\+check:// .*OK`, out)
+		require.Regexp(t, `ServiceRefConsumer\.checkService .*OK`, out)
 	})
 
 	t.Run("dag address is a hard error", func(ctx context.Context, t *testctx.T) {
@@ -736,9 +739,10 @@ source = "../%s"
 				With(daggerExec("start", "-l", "-f=link")).
 				CombinedOutput(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "dag+service://?name=web")
-			require.Contains(t, out, "dag+service://?name=redis")
-			require.Contains(t, out, "dag+service://?name=infra.database")
+			prefix := "dag://#" + strcase.ToCamel(tc.path) + "."
+			require.Contains(t, out, prefix+"web")
+			require.Contains(t, out, prefix+"redis")
+			require.Contains(t, out, prefix+"infra.database")
 		})
 	}
 }

@@ -67,9 +67,11 @@ type coordinate = struct{ Dimension, Key string }
 // change adds a check by the same name, and two checks have one address when
 // a change removes one and adds the other.
 func checkKey(module string, path []string, coordinates []coordinate) string {
-	keys := make([]string, len(coordinates))
-	for i, c := range coordinates {
-		keys[i] = c.Dimension + "=" + c.Key
+	keys := make([]string, 0, len(coordinates))
+	for _, c := range coordinates {
+		if !artifact.IsStaticDimension(c.Dimension) {
+			keys = append(keys, c.Dimension+"="+c.Key)
+		}
 	}
 	slices.Sort(keys)
 	return strings.Join(append([]string{module, strings.Join(path, "/")}, keys...), "\x00")
@@ -78,22 +80,31 @@ func checkKey(module string, path []string, coordinates []coordinate) string {
 // keyedCheck is a check as a plan reads it, by what makes its key.
 type keyedCheck struct {
 	ID          string
+	URI         string
 	ModuleName  string
 	Path        []string
 	Coordinates []coordinate
 	LoadError   string
-	// StartRank is the check's place in the engine's start order for its
+	// StartRank is the check's place in the start order for its
 	// side's list (see artifactExecutionItem.StartRank).
 	StartRank int `json:"-"`
 }
 
 func (k keyedCheck) key() string { return checkKey(k.ModuleName, k.Path, k.Coordinates) }
 
+func checkMatrix(uri string) string {
+	address, err := dagaddress.Parse(uri)
+	if err != nil {
+		return ""
+	}
+	return address.Matrix
+}
+
 // byCollections groups the checks by the collections they are in.
 func byCollections(verdicts []verdict) [][]verdict {
 	groups := map[string][]verdict{}
 	for _, v := range verdicts {
-		var dimensions []string
+		dimensions := []string{checkMatrix(v.Item.URI)}
 		for _, filter := range collectionKeys([]verdict{v}) {
 			dimensions = append(dimensions, filter.Dimension)
 		}
@@ -143,11 +154,6 @@ func liveChecks(items []artifactExecutionItem) []liveCheck {
 
 // affectedRows are the rows of a listing that are those of the affected checks,
 // each with why its check is. A check has the row with its key.
-//
-// Older modules run the checks of a collection as one batch, whose key is that
-// of the collection's own check. A pick by key leaves that row out of the
-// listing: the batch then has the rows of its items, which are at its path and
-// have its collection keys among their own. Their names are the items' own.
 func affectedRows(listed []listedArtifact, affected []verdict) ([]listedArtifact, error) {
 	byKey := make(map[string]listedArtifact, len(listed))
 	for _, item := range listed {
@@ -155,24 +161,12 @@ func affectedRows(listed []listedArtifact, affected []verdict) ([]listedArtifact
 	}
 	var rows []listedArtifact
 	for _, v := range affected {
-		var own []listedArtifact
-		if row, ok := byKey[v.Key]; ok {
-			own = []listedArtifact{row}
-		} else {
-			own = slices.DeleteFunc(slices.Clone(listed), func(row listedArtifact) bool {
-				return row.ModuleName != v.Item.ModuleName || !slices.Equal(row.Path, v.Item.Path) ||
-					slices.ContainsFunc(v.Item.Coordinates, func(c struct{ Dimension, Key string }) bool {
-						return !artifact.IsStaticDimension(c.Dimension) && !slices.Contains(row.Coordinates, c)
-					})
-			})
-		}
-		if len(own) == 0 {
+		row, ok := byKey[v.Key]
+		if !ok {
 			return nil, fmt.Errorf("check %q is not in this workspace", strings.Join(v.Item.Path, "/"))
 		}
-		for _, row := range own {
-			row.Reason = v.Reason
-			rows = append(rows, row)
-		}
+		row.Reason = v.Reason
+		rows = append(rows, row)
 	}
 	return rows, nil
 }

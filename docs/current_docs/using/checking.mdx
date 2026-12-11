@@ -18,44 +18,24 @@ Runs all checks in your workspace in parallel. Exits non-zero if any check fails
 dagger check -l
 ```
 
+The summary shows one row per matrix. The `ITEMS` column shows `1` for a singleton and `*` for a matrix with dimensions. The summary includes empty collections. For example, the Dagger repository lists these two matrices among its checks.
+
 ```text
-MODULE         GO-GENERATOR  GO-PACKAGE  GO-TEST  GOLANGCI-LINT-PROJECT  CHECK  DESCRIPTION
-dang-sdk                                                                 stale  staleness check: re-generate modules and clients managed by the Dang SDK
-go             *                                                         stale  staleness check: run go generate in this directory
-go                           *           *                               test   Run this test.
-golangci-lint                                     *                      lint   Run golangci-lint in this project.
-# Use --all to expand collections and list each item.
+MATRIX                        ITEMS  DESCRIPTION
+GolangPackage.generate.stale  *      staleness check: run go generate in this package
+GolangTest.test               *      Run go tests
 ```
 
-Most modules discover the units of a project at run time, such as Go packages, test files, or directories that hold a linter config. Each kind of unit is a collection, and each collection adds a column. A `*` stands for every item in the collection. Use `--all` to list one row per item:
+With `--all`, matrices with one selected check appear first by name. Each larger matrix has a table of collection keys, with one row per check.
 
 ```shell
 dagger check -l --all
 ```
 
-```text
-MODULE         GOLANGCI-LINT-PROJECT  GO-GENERATOR  GO-PACKAGE  GO-TEST       CHECK  DESCRIPTION
-dang-sdk                                                                      stale  staleness check: re-generate modules and clients managed by the Dang SDK
-golangci-lint  .                                                              lint   Run golangci-lint in this project.
-go                                    .                                       stale  staleness check: run go generate in this directory
-go                                    store                                   stale  staleness check: run go generate in this directory
-go                                    version                                 stale  staleness check: run go generate in this directory
-go                                                  .           TestHello     test   Run this test.
-go                                                  store       TestDatabase  test   Run this test.
-go                                                  store       TestFixture   test   Run this test.
-```
-
-A row with `*` is listed even when the module found no items. If a module's rows disappear with `--all`, it found nothing to check, which usually means the project lacks the config file the module looks for, such as `.golangci.yml`.
-
-`--format=cli` prints each row as the flags that select it, and `--format=link` prints its DAG link. Add `dagger check` before a row to run it:
+Use `dagger check -l --format=link` to print one DAG link per matrix. Add `--all` to print one link per selected check. Use `--format=cli` to print commands.
 
 ```shell
 dagger check -l --all --format=cli --go-package=store
-```
-
-```text
---go --go-package=store --go-test=TestDatabase   # Run this test.
---go --go-package=store --go-test=TestFixture    # Run this test.
 ```
 
 ## Filter checks
@@ -86,13 +66,6 @@ Each collection adds a flag named after its items, such as `--go-package` and `-
 dagger list go-packages -a
 ```
 
-```text
-MODULE  GO-PACKAGE  DESCRIPTION
-go      .           The package in this directory.
-go      store       The package in this directory.
-go      version     The package in this directory.
-```
-
 A nested collection lists the keys of every parent item. Narrow it with the parent's flag, as in `dagger list go-tests -a --go-package=store`.
 
 Pass a key to run only the checks for that item:
@@ -114,11 +87,7 @@ The same selection works as query parameters on a DAG link. Each parameter is a 
 dagger check 'dag://go/packages/tests/test?go-package=store&go-test=TestFixture'
 ```
 
-A module can run a selection together instead of one item at a time. The Go module runs the selected tests of one package with a single `go test` command, for example. The report names each run by a link. Its `check` parameter holds the shortest path that identifies the check, and the other parameters hold the keys that select the run. A run over every test in `store` names only the package. Pass the link to `dagger check` to run that selection again:
-
-```text
-✔ dag://?check=test&go-package=store 5.3s OK
-```
+A module can run several selected items together. For example, the Go module runs the selected tests of a package with one `go test` command.
 
 ### Select a workspace
 
@@ -159,9 +128,9 @@ dagger check -l --changed src/a.txt --changed docs/readme.md
 ```text
 2 of 2 checks are affected by 2 named paths
 
-NAME                          REASON                       LINK
-verifyApp, app.verify-app     depends on `src/a.txt`       dag://?name=verifyApp
-verifyDocs, docs.verify-docs  depends on `docs/readme.md`  dag://?name=verifyDocs
+NAME             REASON                       LINK
+App.verifyApp    depends on `src/a.txt`        dag://#App.verifyApp
+Docs.verifyDocs  depends on `docs/readme.md`   dag://#Docs.verifyDocs
 ```
 
 The first line says how many of the selected checks are affected. When a single check is listed, the table has no `NAME` column, because there is nothing to tell apart:
@@ -175,7 +144,7 @@ dagger check -l --since=main
 Edits to files Git ignores are not changes here.
 
 REASON                       LINK
-depends on `docs/readme.md`  dag://?name=verifyDocs
+depends on `docs/readme.md`  dag://#Docs.verifyDocs
 ```
 
 Without `-l`, the same checks run, and nothing else does. When nothing is affected, the command says so and exits successfully.

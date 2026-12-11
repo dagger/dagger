@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"net/url"
 	"strings"
 
 	"github.com/dagger/dagger/internal/testutil"
@@ -49,7 +48,7 @@ func (*Probe) Run() error { panic("check evaluated") }
 		WithNewFile("/work/tools/main.go", source).
 		WithWorkdir("/work")
 
-	t.Run("schema paths stay distinct without reading keys", func(ctx context.Context, t *testctx.T) {
+	t.Run("dimension definitions do not read keys", func(ctx context.Context, t *testctx.T) {
 		ctr := base.WithNewFile("tools/main.go", strings.Replace(source,
 			`return &Modules{Names: []string{"api", "worker"}}`,
 			`panic("collection evaluated")`, 1))
@@ -57,8 +56,7 @@ func (*Probe) Run() error { panic("check evaluated") }
 		require.NoError(t, err)
 		got, err := testutil.QueryWithClient[json.RawMessage](c, t, `query($ws: ID!) {
   node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Check"]) {
-    dimensionDefinitions { identifier name kind }
-    pathDefinitions { uri dimensions }
+    dimensionDefinitions { identifier name }
   } } } }
 }`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
 		require.NoError(t, err)
@@ -66,11 +64,7 @@ func (*Probe) Run() error { panic("check evaluated") }
 			Node struct {
 				Artifacts struct {
 					FilterTypes struct {
-						DimensionDefinitions []struct{ Identifier, Name, Kind string }
-						PathDefinitions      []struct {
-							URI        string
-							Dimensions []string
-						}
+						DimensionDefinitions []struct{ Identifier, Name string }
 					}
 				}
 			}
@@ -79,27 +73,18 @@ func (*Probe) Run() error { panic("check evaluated") }
 		selection := result.Node.Artifacts.FilterTypes
 		dimensions := map[string]string{}
 		for _, dimension := range selection.DimensionDefinitions {
-			if dimension.Identifier == "name" {
-				require.Equal(t, "NAME", dimension.Kind)
-			}
-			if dimension.Identifier != "module" && !strings.HasPrefix(dimension.Identifier, "type:") {
-				dimensions[dimension.Identifier] = dimension.Name
-			}
+			dimensions[dimension.Identifier] = dimension.Name
 		}
 		require.Equal(t, map[string]string{
-			"name":         "name",
 			"ToolsModules": "tools-module",
 			"ToolsCases":   "tools-probe",
 		}, dimensions)
-		require.Len(t, selection.PathDefinitions, 4)
-		for _, path := range selection.PathDefinitions {
-			require.Contains(t, path.Dimensions, "ToolsModules")
-			for _, dimension := range path.Dimensions {
-				require.False(t, strings.HasPrefix(dimension, "/"), dimension)
-			}
-		}
 		for _, platform := range []string{"linux", "windows"} {
-			_, err := ctr.With(daggerExec("check", "-l", "tools/"+platform+"/modules/cases/run", "-f=link")).Stdout(ctx)
+			path := "tools/" + platform + "/modules/cases/run"
+			out, err := ctr.With(daggerExec("check", "-l", path, "-f=link")).Stdout(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "dag://#ToolsProbe.run\n", out)
+			_, err = ctr.With(daggerExec("check", "-la", path, "-f=link")).Stdout(ctx)
 			requireErrOut(t, err, "collection evaluated")
 		}
 	})
@@ -109,33 +94,23 @@ func (*Probe) Run() error { panic("check evaluated") }
 			out, err := base.With(daggerExec("check", "-la", "-f=cli",
 				"--tools-module="+platform+".modules.api", "--tools-probe=first")).Stdout(ctx)
 			require.NoError(t, err)
-			require.Contains(t, out, "--tools-module="+platform+".modules.api")
-			require.Contains(t, out, "--tools-probe=first")
-			require.Contains(t, out, "--name=run")
-			selectors, _, _ := strings.Cut(out, "#")
-			replay := append([]string{"check", "-la", "-f=link"}, collectionCLIFields(t, selectors, "dagger check")...)
+			link := "dag://#ToolsProbe.run&tools-module=" + platform + ".modules.api&tools-probe=first"
+			fields := collectionCLIFields(t, out, "dagger check")
+			require.Equal(t, []string{link}, fields)
+			replay := append([]string{"check", "-la", "-f=link"}, fields...)
 			links, err := base.With(daggerExec(replay...)).Stdout(ctx)
 			require.NoError(t, err)
-			link := strings.TrimSpace(links)
-			require.Len(t, strings.Split(link, "\n"), 1)
-			address, err := url.Parse(link)
-			require.NoError(t, err)
-			require.Equal(t, "dag+check", address.Scheme)
-			selected, err := base.With(daggerExec("check", "-la", "-f=link", link)).Stdout(ctx)
-			require.NoError(t, err)
-			require.Equal(t, links, selected)
+			require.Equal(t, link+"\n", links)
 
 			metadata, err := base.With(daggerQueryAt("core", `{
     currentWorkspace { artifacts { filterUri(uri: %q) { one {
-     dimensionKeys(all: true) { dimension key }
+     dimensionKeys { dimension key }
     } } } }
    }`, link)).Stdout(ctx)
 			require.NoError(t, err)
 			require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterUri":{"one":{"dimensionKeys":[
-    {"dimension":"module","key":"tools"},
     {"dimension":"ToolsModules","key":"`+platform+`.modules.api"},
-    {"dimension":"ToolsCases","key":"first"},
-    {"dimension":"name","key":"run"}
+    {"dimension":"ToolsCases","key":"first"}
    ]}}}}}`, metadata)
 		}
 	})

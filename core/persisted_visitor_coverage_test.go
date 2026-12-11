@@ -37,6 +37,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.Workspace":              persistedWorkspacePayload{},
 	"core.WorkspaceGit":           persistedWorkspaceGitPayload{},
 	"core.Artifact":               persistedArtifacts{},
+	"core.ArtifactMatrix":         persistedArtifactMatrix{},
 	"core.Artifacts":              persistedArtifacts{},
 	"core.Expertise":              persistedArtifacts{},
 	"core.Address":                persistedAddressPayload{},

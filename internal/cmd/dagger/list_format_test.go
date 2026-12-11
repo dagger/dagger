@@ -186,7 +186,7 @@ dev   dag+container://?name=dev
 func TestArtifactListCLICommand(t *testing.T) {
 	root := &cobra.Command{Use: "dagger"}
 	list := &cobra.Command{Use: "list"}
-	collection := &cobra.Command{Use: "go-modules", Annotations: map[string]string{artifactListCollection: "GoModules"}}
+	collection := &cobra.Command{Use: "go-modules", Annotations: map[string]string{artifactPreviewCollection: "GoModules"}}
 	root.AddCommand(list)
 	list.AddCommand(collection)
 	collection.Flags().String("format", "cli", "")
