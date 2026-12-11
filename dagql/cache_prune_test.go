@@ -142,3 +142,23 @@ func TestCachePruneCancelled(t *testing.T) {
 		})
 	}
 }
+
+// The metadata pass plans with gcmu held, so each step that visits every
+// result or every planned entry ends with the pass's context.
+func TestMetadataPrunePlanningStepsEndWhenCancelled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// a checker reads its context on its first check and then only at intervals,
+	// so each step gets its own
+	snapshot := pruneSnapshot{results: map[sharedResultID]pruneSnapshotResult{
+		1: {resultID: 1, ownsSnapshots: true},
+		2: {resultID: 2, ownsSnapshots: true},
+	}}
+	require.ErrorIs(t, snapshot.prorateExternalBytesCancelable(1000, newPruneCancellationChecker(ctx)), context.Canceled)
+
+	_, _, _, err := prunePlanPrefixCancelable([]prunePlanEntry{{reclaimBytes: 1}}, 1, newPruneCancellationChecker(ctx))
+	require.ErrorIs(t, err, context.Canceled)
+}

@@ -289,7 +289,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	if err != nil {
 		return report, err
 	}
-	snapshot.prorateExternalBytes(report.Before.ExternalBytes)
+	if err := snapshot.prorateExternalBytesCancelable(report.Before.ExternalBytes, checker); err != nil {
+		return report, err
+	}
 	activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
 	if err != nil {
 		return report, err
@@ -345,7 +347,10 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			return report, nil
 		}
 		reclaimTarget = report.RemovableBytes - targetBytes
-		plan, simulatedReclaimed, simulatedCollected = prunePlanPrefix(everything, reclaimTarget)
+		plan, simulatedReclaimed, simulatedCollected, err = prunePlanPrefixCancelable(everything, reclaimTarget, checker)
+		if err != nil {
+			return report, err
+		}
 	} else {
 		if plannedBytes <= maximumBytes {
 			// The state charges, as the snapshot made them, put the estimate
@@ -439,11 +444,23 @@ func (c *Cache) measurePrunedEstimate(ctx context.Context) CacheMetadataEstimate
 // session keeps frees less than its share, which the pass's last measure
 // shows.
 func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
+	_ = snapshot.prorateExternalBytesCancelable(external, nil)
+}
+
+// prorateExternalBytesCancelable is prorateExternalBytes that stops, with the
+// error, once checker's context ends. The snapshot is then partly prorated, and
+// the pass that asked abandons it.
+func (snapshot *pruneSnapshot) prorateExternalBytesCancelable(external int64, checker *pruneCancellationChecker) error {
 	if external <= 0 || len(snapshot.results) == 0 {
-		return
+		return nil
 	}
 	holders := 0
 	for _, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		if res.ownsSnapshots {
 			holders++
 		}
@@ -457,13 +474,25 @@ func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
 	// every pass the same shares.
 	ids := make([]sharedResultID, 0, sharers)
 	for id, res := range snapshot.results {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		if holders == 0 || res.ownsSnapshots {
 			ids = append(ids, id)
 		}
 	}
-	slices.Sort(ids)
+	if err := sortPruneResultIDsCancelable(ids, checker); err != nil {
+		return err
+	}
 	share, remainder := external/int64(sharers), external%int64(sharers)
 	for _, id := range ids {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return err
+			}
+		}
 		res := snapshot.results[id]
 		credit := share
 		if remainder > 0 {
@@ -474,6 +503,7 @@ func (snapshot *pruneSnapshot) prorateExternalBytes(external int64) {
 		res.entry.SizeBytes += credit
 		snapshot.results[id] = res
 	}
+	return nil
 }
 
 // metadataPruneEstimateLocked is what the memory stage measures: an engine's
@@ -1349,16 +1379,28 @@ func buildPrunePlan(snapshot pruneSnapshot, candidates []pruneCandidate, targetB
 // frees needBytes, with what it frees and the results it collects, or the
 // whole plan when that is not enough.
 func prunePlanPrefix(plan []prunePlanEntry, needBytes int64) ([]prunePlanEntry, int64, int) {
+	prefix, reclaimed, collected, _ := prunePlanPrefixCancelable(plan, needBytes, nil)
+	return prefix, reclaimed, collected
+}
+
+// prunePlanPrefixCancelable is prunePlanPrefix that stops, with the error,
+// once checker's context ends.
+func prunePlanPrefixCancelable(plan []prunePlanEntry, needBytes int64, checker *pruneCancellationChecker) ([]prunePlanEntry, int64, int, error) {
 	var reclaimed int64
 	var collected int
 	for i, entry := range plan {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, 0, 0, err
+			}
+		}
 		if reclaimed >= needBytes {
-			return plan[:i], reclaimed, collected
+			return plan[:i], reclaimed, collected, nil
 		}
 		reclaimed += entry.reclaimBytes
 		collected += entry.collected
 	}
-	return plan, reclaimed, collected
+	return plan, reclaimed, collected, nil
 }
 
 // buildPrunePlanWithAllowanceCancelable plans like buildPrunePlanCancelable,
