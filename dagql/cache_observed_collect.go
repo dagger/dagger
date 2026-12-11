@@ -20,6 +20,11 @@ import (
 // result whose record doesn't name it, as one from the remote cache, counts as
 // having read all of every observed directory it took. So does the call that
 // made a result the work depends on.
+//
+// The cache can answer a call with a result that an equal call made from other
+// results, which the work then borrows: another package's empty file, say. The
+// value is what the work's own call makes of what it took, so that stands for
+// what the result's own call took, which the work never depended on.
 
 // observedTypes names the types of the results that are observed directories.
 var observedTypes sync.Map
@@ -130,6 +135,13 @@ type ObservedCollector struct {
 	// answers are the calls that may read and the results they were answered
 	// with, which another call may have made.
 	answers []observedAnswer
+	// given are the receiver and arguments of the call whose work this is.
+	given []sharedResultID
+	// borrowed are the results that calls of the work were answered with and an
+	// equal call made from other results. own are those that a call of the work
+	// made from the same results, which it so doesn't only borrow.
+	borrowed map[sharedResultID]observedBorrowed
+	own      map[sharedResultID]struct{}
 	// released is set once the collector holds nothing (Release).
 	released bool
 }
@@ -145,6 +157,7 @@ func (col *ObservedCollector) Release() {
 	defer col.mu.Unlock()
 	col.released = true
 	col.handed, col.failed, col.answers = nil, nil, nil
+	col.given, col.borrowed, col.own = nil, nil, nil
 }
 
 // collect calls add, with col locked, unless col keeps nothing.
@@ -161,9 +174,15 @@ type observedAnswer struct {
 	result sharedResultID
 }
 
+// observedBorrowed is a borrowed result: made is what its own call took, and
+// took what the work's calls it answered took.
+type observedBorrowed struct {
+	made, took []sharedResultID
+}
+
 // answered records that call was answered with res.
 func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
-	if !isObservedRun(call) || res == nil {
+	if call == nil || res == nil {
 		return
 	}
 	// A result the cache doesn't hold was made just now, for this call alone:
@@ -172,19 +191,45 @@ func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
 	if shared == nil || shared.id == 0 {
 		return
 	}
+	run := isObservedRun(call)
+	// Whether the result is one that an equal call made, and from what.
+	var op, madeOp digest.Digest
+	var took, made []sharedResultID
+	if madeBy := shared.loadResultCall(); madeBy != nil {
+		op, took = call.operation()
+		madeOp, made = madeBy.operation()
+	}
+	equal := op != "" && op == madeOp
 	for ; col != nil; col = col.parent {
 		col.collect(func() {
-			col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
+			if run {
+				col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
+			}
+			switch {
+			case !equal:
+			case slices.Equal(took, made):
+				if col.own == nil {
+					col.own = map[sharedResultID]struct{}{}
+				}
+				col.own[shared.id] = struct{}{}
+			default:
+				if col.borrowed == nil {
+					col.borrowed = map[sharedResultID]observedBorrowed{}
+				}
+				all := slices.Concat(col.borrowed[shared.id].took, took)
+				slices.Sort(all)
+				col.borrowed[shared.id] = observedBorrowed{made: made, took: slices.Compact(all)}
+			}
 		})
 	}
 }
 
 type observedCollectorKey struct{}
 
-// NewObservedCollector returns a collector, whose gets also reach the one ctx
-// collects into, if any.
-func NewObservedCollector(ctx context.Context) *ObservedCollector {
-	return &ObservedCollector{parent: observedCollectorFrom(ctx)}
+// NewObservedCollector returns a collector for the work of call, if it is that
+// of one call, whose gets also reach the one ctx collects into, if any.
+func NewObservedCollector(ctx context.Context, call *ResultCall) *ObservedCollector {
+	return &ObservedCollector{parent: observedCollectorFrom(ctx), given: call.inputResultIDs()}
 }
 
 // WithObservedCollector returns ctx with what its work is handed collected
@@ -233,16 +278,41 @@ func (col *ObservedCollector) readAll(ids []sharedResultID) {
 	}
 }
 
-func (col *ObservedCollector) collected() (handed, failed []sharedResultID, answers []observedAnswer) {
+// observedWork is what a collector has collected.
+type observedWork struct {
+	handed, failed []sharedResultID
+	answers        []observedAnswer
+	// given are those of the work's receiver and arguments that it was handed.
+	given []sharedResultID
+	// borrowed are the results that the work only borrowed.
+	borrowed map[sharedResultID]observedBorrowed
+}
+
+func (col *ObservedCollector) collected() (work observedWork) {
 	col.mu.Lock()
 	defer col.mu.Unlock()
 	for id := range col.handed {
-		handed = append(handed, id)
+		work.handed = append(work.handed, id)
 	}
 	for id := range col.failed {
-		failed = append(failed, id)
+		work.failed = append(work.failed, id)
 	}
-	return handed, failed, slices.Clone(col.answers)
+	work.answers = slices.Clone(col.answers)
+	for _, id := range col.given {
+		if _, ok := col.handed[id]; ok {
+			work.given = append(work.given, id)
+		}
+	}
+	for id, borrowed := range col.borrowed {
+		if _, ok := col.own[id]; ok {
+			continue
+		}
+		if work.borrowed == nil {
+			work.borrowed = map[sharedResultID]observedBorrowed{}
+		}
+		work.borrowed[id] = borrowed
+	}
+	return work
 }
 
 // inputResultIDs returns the results call takes: its receiver and arguments.
@@ -250,23 +320,37 @@ func (frame *ResultCall) inputResultIDs() []sharedResultID {
 	if frame == nil {
 		return nil
 	}
+	_, ids := frame.operation()
+	return ids
+}
+
+// operation returns what call does apart from which results it takes, and those
+// results, sorted: its receiver, its arguments and its module. The digest is
+// empty if the call can't be told.
+func (frame *ResultCall) operation() (digest.Digest, []sharedResultID) {
 	var ids []sharedResultID
-	// The digest visits each input once. Its value is not used.
-	_, _ = frame.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+	op, err := frame.DigestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
 		switch {
 		case ref.ResultID != 0:
 			ids = append(ids, sharedResultID(ref.ResultID))
 		case ref.Call != nil:
-			ids = append(ids, ref.Call.inputResultIDs()...)
+			inner, took := ref.Call.operation()
+			ids = append(ids, took...)
+			return inner, nil
 		}
 		return observedArgDigest, nil
 	})
-	return ids
+	if err != nil {
+		op = ""
+	}
+	slices.Sort(ids)
+	return op, slices.Compact(ids)
 }
 
 // walkObservedLocked calls visit once for each result among ids and what they
-// depend on that is observedBelow. Requires egraphMu.
-func (c *Cache) walkObservedLocked(ids []sharedResultID, visit func(*sharedResult)) {
+// depend on that is observedBelow. For a result in borrowed, what the work's
+// calls took stands for what the result's own call took. Requires egraphMu.
+func (c *Cache) walkObservedLocked(ids []sharedResultID, borrowed map[sharedResultID]observedBorrowed, visit func(*sharedResult)) {
 	seen := map[sharedResultID]struct{}{}
 	for queue := slices.Clone(ids); len(queue) > 0; {
 		id := queue[len(queue)-1]
@@ -276,12 +360,38 @@ func (c *Cache) walkObservedLocked(ids []sharedResultID, visit func(*sharedResul
 		}
 		seen[id] = struct{}{}
 		res := c.resultsByID[id]
-		if res == nil || !res.observedBelow() {
+		if res == nil {
+			continue
+		}
+		instead, isBorrowed := borrowed[id]
+		queue = append(queue, instead.took...)
+		if !res.observedBelow() {
 			continue
 		}
 		visit(res)
-		queue = append(queue, res.deps...)
+		for _, dep := range res.deps {
+			// The value may hold what its own call took, as a File holds its
+			// directory, which says nothing of what the work depends on.
+			if !isBorrowed || !slices.Contains(instead.made, dep) {
+				queue = append(queue, dep)
+			}
+		}
 	}
+}
+
+// walkWorkLocked calls visit once for each result among ids, and what they
+// depend on, that work depends on. What the work was given came with its own
+// history, so all that it depends on is walked as well. Requires egraphMu.
+func (c *Cache) walkWorkLocked(work observedWork, ids []sharedResultID, visit func(*sharedResult)) {
+	seen := map[sharedResultID]struct{}{}
+	once := func(res *sharedResult) {
+		if _, ok := seen[res.id]; !ok {
+			seen[res.id] = struct{}{}
+			visit(res)
+		}
+	}
+	c.walkObservedLocked(ids, work.borrowed, once)
+	c.walkObservedLocked(work.given, nil, once)
 }
 
 // observedDirectories returns the content digests of the observed directories
@@ -289,7 +399,7 @@ func (c *Cache) walkObservedLocked(ids []sharedResultID, visit func(*sharedResul
 func (c *Cache) observedDirectories(ctx context.Context, ids []sharedResultID) ([]digest.Digest, error) {
 	var found []*sharedResult
 	read := c.readLockGraphGathered(ctx, workOther)
-	c.walkObservedLocked(ids, func(res *sharedResult) {
+	c.walkObservedLocked(ids, nil, func(res *sharedResult) {
 		if isObservedDirectory(res) {
 			found = append(found, res)
 		}
@@ -347,9 +457,9 @@ func ReadAllObserved(ctx context.Context, results ...AnyResult) {
 // handed, as a client that loads one by its ID is, or that a record of what it
 // was handed or answered with says was read. Those are marked ByID.
 func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) (_ []ObservedReads, unknown bool, _ error) {
-	handed, failed, answers := collector.collected()
-	ids := slices.Concat(handed, failed)
-	for _, answer := range answers {
+	work := collector.collected()
+	ids := slices.Concat(work.handed, work.failed)
+	for _, answer := range work.answers {
 		ids = append(ids, answer.result)
 	}
 	found, err := c.observedDirectories(ctx, ids)
@@ -357,7 +467,7 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 		return nil, false, err
 	}
 	read := c.readLockGraphGathered(ctx, workOther)
-	c.walkObservedLocked(ids, func(res *sharedResult) {
+	c.walkWorkLocked(work, ids, func(res *sharedResult) {
 		if entry := c.observedByResult[res.id]; entry != nil {
 			unknown = unknown || entry.record.ReadsUnknown
 			for _, reads := range slices.Concat(entry.record.Reads, entry.record.Also) {
@@ -388,7 +498,7 @@ func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedColl
 // it has no record, or a call that took it failed. None are, and unknown is
 // set, if one of those results says reads are unknown.
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) (_ []ObservedReads, unknown bool, _ error) {
-	handed, failed, answers := collector.collected()
+	work := collector.collected()
 	var found []ObservedReads
 	// ran are the calls that may read, each with its result and the record that
 	// has to name it.
@@ -405,7 +515,7 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 		}
 		return nil
 	}
-	c.walkObservedLocked(handed, func(res *sharedResult) {
+	c.walkWorkLocked(work, work.handed, func(res *sharedResult) {
 		record := recordOf(res.id)
 		if record != nil {
 			found = append(found, record.Reads...)
@@ -415,12 +525,12 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 			ran = append(ran, run{call: call, result: res, record: record})
 		}
 	})
-	reached := slices.Concat(handed, failed)
-	for _, answer := range answers {
+	reached := slices.Concat(work.handed, work.failed)
+	for _, answer := range work.answers {
 		ran = append(ran, run{call: answer.call, result: c.resultsByID[answer.result], record: recordOf(answer.result)})
 		reached = append(reached, answer.result)
 	}
-	c.walkObservedLocked(reached, func(res *sharedResult) {
+	c.walkWorkLocked(work, reached, func(res *sharedResult) {
 		if record := recordOf(res.id); record != nil {
 			unknown = unknown || record.ReadsUnknown
 		}
@@ -428,7 +538,7 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 	read.Unlock()
 
 	// What a failed call took may all have been read.
-	all, err := c.observedDirectories(ctx, failed)
+	all, err := c.observedDirectories(ctx, work.failed)
 	if err != nil {
 		return nil, false, err
 	}

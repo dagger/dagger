@@ -38,7 +38,7 @@ func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *Fu
 	if err != nil {
 		return ctx, nil, err
 	}
-	collector := dagql.NewObservedCollector(ctx)
+	collector := dagql.NewObservedCollector(ctx, call)
 	fnCall.observed = collector
 	return dagql.WithObservedCollector(ctx, collector), &functionObservation{
 		cache:     cache,

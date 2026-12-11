@@ -10,6 +10,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 const observedTestKey = digest.Digest("observed-test-key")
@@ -261,7 +262,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	// does, doing work, and returns what was read.
 	function := func(field string, work func(context.Context) error) []ObservedReads {
 		res, err := get(session, frameOn(field, source), func(ctx context.Context) error {
-			collector := NewObservedCollector(ctx)
+			collector := NewObservedCollector(ctx, nil)
 			if err := work(WithObservedCollector(ctx, collector)); err != nil {
 				return err
 			}
@@ -324,7 +325,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	require.NoError(t, err)
 	otherSources, err := c.ObservedInputs(session, frameOn("function", other))
 	require.NoError(t, err)
-	both := NewObservedCollector(session)
+	both := NewObservedCollector(session, nil)
 	mixed := WithObservedCollector(session, both)
 	for _, frame := range []*ResultCall{
 		frameOn("observedTestExec", source),
@@ -348,7 +349,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	require.NoError(t, err)
 	chooses := func(ctx context.Context) error {
 		_, err := c.GetOrInitCall(ctx, "session", srv, &CallRequest{ResultCall: frameOn("chooses", source), IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
-			collector := NewObservedCollector(ctx)
+			collector := NewObservedCollector(ctx, nil)
 			if _, err := get(WithObservedCollector(ctx, collector), frameOn("observedTestExec", source), nil); err != nil {
 				return nil, err
 			}
@@ -392,7 +393,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, answered)
-	collector := NewObservedCollector(session)
+	collector := NewObservedCollector(session, nil)
 	_, err = get(WithObservedCollector(session, collector), frameOn("reads by a name", nil), nil)
 	require.NoError(t, err)
 	handed, unknown, err := c.HandedObservedReads(session, collector, nil)
@@ -412,7 +413,7 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 		return err
 	}
 	require.Equal(t, []ObservedReads{{Source: sources[0]}}, function("takes what asked", asked))
-	collector = NewObservedCollector(session)
+	collector = NewObservedCollector(session, nil)
 	require.NoError(t, asked(WithObservedCollector(session, collector)))
 	handed, unknown, err = c.HandedObservedReads(session, collector, nil)
 	require.NoError(t, err)
@@ -517,11 +518,189 @@ func TestCacheObservedCollectorRelease(t *testing.T) {
 	inner.readAll([]sharedResultID{2})
 	inner.Release()
 	inner.hand(&sharedResult{id: 3})
-	handed, failed, answers := inner.collected()
-	require.Empty(t, handed)
-	require.Empty(t, failed)
-	require.Empty(t, answers)
-	handed, failed, _ = outer.collected()
-	require.ElementsMatch(t, []sharedResultID{1, 3}, handed)
-	require.Equal(t, []sharedResultID{2}, failed)
+	require.Equal(t, observedWork{}, inner.collected())
+	work := outer.collected()
+	require.ElementsMatch(t, []sharedResultID{1, 3}, work.handed)
+	require.Equal(t, []sharedResultID{2}, work.failed)
+}
+
+const observedTestFileType = "ObservedTestFile"
+
+// observedTestFile holds the result it was taken from through an edge that is
+// not part of its value, as a File that Directory.file returns holds its
+// directory.
+type observedTestFile struct{ from AnyResult }
+
+func (*observedTestFile) Type() *ast.Type {
+	return &ast.Type{NamedType: observedTestFileType, NonNull: true}
+}
+
+func (f *observedTestFile) AttachDependencyResultsKinds(_ context.Context, _ AnyResult, attach func(AnyResult) (AnyResult, error)) ([]DependencyResult, error) {
+	from, err := attach(f.from)
+	if err != nil {
+		return nil, err
+	}
+	f.from = from
+	return []DependencyResult{{Result: from}}, nil
+}
+
+// The cache answers a call with the result of an equal one made from other
+// results. The work it answers read what its own calls took, and nothing of what
+// made the other's.
+func TestCacheObservedBorrowedResult(t *testing.T) {
+	ObservedType(observedTestType)
+	ObservedRun("String", "observedTestExec", nil)
+	reads := func(source digest.Digest, looked ...string) ObservedReads {
+		return ObservedReads{Source: source, Complete: true, Looked: looked}
+	}
+	for name, other := range map[string]func(source digest.Digest) ObservedReads{
+		"another's failed run": func(source digest.Digest) ObservedReads { return ObservedReads{Source: source} },
+		"another's passed run": func(source digest.Digest) ObservedReads { return reads(source, "a") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newObservedTestWork(t)
+			source, sources := w.source("source")
+
+			// Another's work makes an empty file, and takes its contents.
+			execA := w.exec(w.session, source, "a", other(sources))
+			contentsA := w.contents(w.session, w.emptyFile(w.session, execA))
+
+			collector := NewObservedCollector(w.session, nil)
+			work := WithObservedCollector(w.session, collector)
+			execB := w.exec(work, source, "b", reads(sources, "b"))
+			contentsB := w.contents(work, w.emptyFile(work, execB))
+			require.Equal(t, contentsA.cacheSharedResult().id, contentsB.cacheSharedResult().id,
+				"the work was not answered with the other's contents")
+
+			got, unknown, err := w.cache.CollectObservedReads(w.session, collector, []digest.Digest{sources})
+			require.NoError(t, err)
+			require.False(t, unknown)
+			require.Equal(t, []ObservedReads{reads(sources, "b")}, got)
+		})
+	}
+
+	// What the work was given came with its history, which a borrow of a part of
+	// that history does not take away.
+	t.Run("given", func(t *testing.T) {
+		w := newObservedTestWork(t)
+		source, sources := w.source("source")
+		execA := w.exec(w.session, source, "a", reads(sources, "a"))
+		contentsA := w.contents(w.session, w.emptyFile(w.session, execA))
+		uses := observedTestFrame("uses", "String", contentsA)
+		given := w.get(w.session, uses, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(String("uses"), uses)
+		})
+
+		collector := NewObservedCollector(w.session, observedTestFrame("check", "String", given))
+		work := WithObservedCollector(w.session, collector)
+		w.get(work, observedTestFrame("uses", "String", contentsA), func(context.Context) (AnyResult, error) {
+			return nil, errors.New("made what the work was given again")
+		})
+		execB := w.exec(work, source, "b", reads(sources, "b"))
+		contentsB := w.contents(work, w.emptyFile(work, execB))
+		require.Equal(t, contentsA.cacheSharedResult().id, contentsB.cacheSharedResult().id)
+
+		got, _, err := w.cache.CollectObservedReads(w.session, collector, []digest.Digest{sources})
+		require.NoError(t, err)
+		require.Equal(t, []ObservedReads{reads(sources, "a", "b")}, got)
+	})
+
+	// An exec or a function answered with another's run never ran for this work,
+	// and its record does not name this call: all of what the call took may have
+	// been read.
+	t.Run("another's run answers", func(t *testing.T) {
+		w := newObservedTestWork(t)
+		source, sources := w.source("source")
+		otherSource, otherSources := w.source("other")
+		execA := w.exec(w.session, source, "a", reads(sources, "a"))
+
+		collector := NewObservedCollector(w.session, nil)
+		answered := w.get(WithObservedCollector(w.session, collector), w.execFrame(otherSource, "a"), func(context.Context) (AnyResult, error) {
+			return execA, nil
+		})
+		require.Equal(t, execA.cacheSharedResult().id, answered.cacheSharedResult().id)
+
+		got, _, err := w.cache.CollectObservedReads(w.session, collector, []digest.Digest{sources, otherSources})
+		require.NoError(t, err)
+		require.Equal(t, []ObservedReads{reads(sources, "a"), {Source: otherSources}}, got)
+	})
+}
+
+// observedTestWork makes the calls of one session.
+type observedTestWork struct {
+	t       *testing.T
+	cache   *Cache
+	session context.Context
+}
+
+func newObservedTestWork(t *testing.T) observedTestWork {
+	ctx := cacheTestContext(t.Context())
+	c, err := NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	return observedTestWork{t: t, cache: c, session: currentEntryTestSession(ctx, c, "session")}
+}
+
+func (w observedTestWork) get(ctx context.Context, frame *ResultCall, resolve func(context.Context) (AnyResult, error)) AnyResult {
+	w.t.Helper()
+	res, err := w.cache.GetOrInitCall(ctx, "session", noopTypeResolver{}, &CallRequest{ResultCall: frame}, resolve)
+	require.NoError(w.t, err)
+	return res
+}
+
+func observedTestFrame(field, typeName string, receiver AnyResult) *ResultCall {
+	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: &ResultCallType{NamedType: typeName, NonNull: true}}
+	if receiver != nil {
+		frame.Receiver = &ResultCallRef{ResultID: uint64(receiver.cacheSharedResult().id)}
+	}
+	return frame
+}
+
+// source returns an observed directory and its content digest.
+func (w observedTestWork) source(name string) (AnyResult, digest.Digest) {
+	w.t.Helper()
+	frame := observedTestFrame(name, observedTestType, nil)
+	res := w.get(w.session, frame, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(String(name), frame)
+	})
+	sources, err := w.cache.ObservedInputs(w.session, observedTestFrame("function", "String", res))
+	require.NoError(w.t, err)
+	require.Len(w.t, sources, 1)
+	return res, sources[0]
+}
+
+func (w observedTestWork) execFrame(source AnyResult, pkg string) *ResultCall {
+	frame := observedTestFrame("observedTestExec", "String", source)
+	frame.Args = []*ResultCallArg{{Name: "pkg", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: pkg}}}
+	return frame
+}
+
+// exec runs the package's tests over source, which read read of it.
+func (w observedTestWork) exec(ctx context.Context, source AnyResult, pkg string, read ObservedReads) AnyResult {
+	w.t.Helper()
+	frame := w.execFrame(source, pkg)
+	return w.get(ctx, frame, func(ctx context.Context) (AnyResult, error) {
+		SetObservedRecord(ctx, &ObservedRecord{Reads: []ObservedReads{read}})
+		return NewResultForCall(String(pkg), frame)
+	})
+}
+
+// emptyFile takes a file of from whose content any other empty one has too.
+func (w observedTestWork) emptyFile(ctx context.Context, from AnyResult) AnyResult {
+	w.t.Helper()
+	frame := observedTestFrame("file", observedTestFileType, from)
+	return w.get(ctx, frame, func(ctx context.Context) (AnyResult, error) {
+		res, err := NewResultForCall(&observedTestFile{from: from}, frame)
+		if err != nil {
+			return nil, err
+		}
+		return res.WithContentDigest(ctx, digest.FromString("empty file"))
+	})
+}
+
+func (w observedTestWork) contents(ctx context.Context, file AnyResult) AnyResult {
+	w.t.Helper()
+	frame := observedTestFrame("contents", "String", file)
+	return w.get(ctx, frame, func(context.Context) (AnyResult, error) {
+		return NewResultForCall(String(""), frame)
+	})
 }
