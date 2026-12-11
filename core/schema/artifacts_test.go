@@ -265,3 +265,50 @@ func TestAsChecksOrderIndexesItems(t *testing.T) {
 	}
 	require.Equal(t, []string{"a/tests/1", "b/tests/1", "broken", "a/tests/2", "a/tests/3"}, paths)
 }
+
+// A listing reads these of every artifact. They only read it, so the engine
+// caches nothing for them, and its telemetry still shows each call once.
+func TestArtifactGettersAreNotCached(t *testing.T) {
+	ctx, srv, cache, _ := resolverOutputFixture(t)
+	srv.InstallObject(dagql.NewClass[*core.Workspace](srv))
+	(&artifactsSchema{}).Install(srv)
+	workspace := resolverAttach(t, ctx, srv, cache, "testWorkspace", &core.Workspace{})
+	artifact := resolverAttach(t, ctx, srv, cache, "testArtifact", &core.Artifact{
+		Path: []string{"lint"}, TypeName: "Check", Directives: []string{"check"}, Workspace: workspace,
+	})
+	deduplicated := map[string]bool{}
+	srv.Around(func(ctx context.Context, req *dagql.CallRequest) (context.Context, func(dagql.AnyResult, bool, *error)) {
+		deduplicated[req.Field] = req.DoNotCache && req.DeduplicateTelemetry
+		return ctx, dagql.NoopDone
+	})
+
+	before := cache.EntryStats()
+	for _, sel := range []dagql.Selector{
+		{Field: "uri"},
+		{Field: "path"},
+		{Field: "directives"},
+		{Field: "loadError"},
+		{Field: "typeName"},
+		{Field: "workspace"},
+	} {
+		first, err := artifact.Select(ctx, srv, sel)
+		require.NoError(t, err, sel.Field)
+		again, err := artifact.Select(ctx, srv, sel)
+		require.NoError(t, err, sel.Field)
+		require.False(t, again.HitCache(), sel.Field)
+		require.True(t, deduplicated[sel.Field], sel.Field)
+		if sel.Field != "workspace" {
+			require.Equal(t, first.Unwrap(), again.Unwrap(), sel.Field)
+			continue
+		}
+		// An object is the artifact's own workspace, not a copy of it.
+		for _, got := range []dagql.AnyResult{first, again} {
+			id, err := got.ID()
+			require.NoError(t, err)
+			want, err := workspace.ID()
+			require.NoError(t, err)
+			require.Equal(t, want.EngineResultID(), id.EngineResultID())
+		}
+	}
+	require.Equal(t, before, cache.EntryStats(), "nothing was added to the cache")
+}
