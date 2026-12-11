@@ -1104,6 +1104,29 @@ func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) 
 		require.NoError(t, err)
 		require.Contains(t, out, tc.err)
 	}
+	// Nor is it enough that the check's object is reached nowhere else: here it
+	// takes a name to reach at all, so Notes does not enclose it.
+	out, err := shelvesWorkspace(t, c, "v1.0.0-beta.34", "").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  book(title: String!): Book! { Book(name: title) }
+  notes: Notes! { Notes(names: ["n"]) }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
+}
+type Book {
+  pub name: String!
+  """Reads a book."""
+  pub verifyBook(notes: Notes! @batch): Void @check { null }
+}`).
+		With(daggerNonNestedExecFail("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "Book is not reached through Notes")
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of
