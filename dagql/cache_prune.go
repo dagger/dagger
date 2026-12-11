@@ -93,9 +93,14 @@ type prunePlanEntry struct {
 // removes is labelled with its receiver's type, as before. Only the entries
 // a pass removes are labelled, since only they are reported and logged. A
 // frame held compressed is decoded first, outside egraphMu.
-func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry) map[sharedResultID]string {
+func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry, checker *pruneCancellationChecker) (map[sharedResultID]string, error) {
 	frames := make(map[sharedResultID]*ResultCall, len(plan))
 	for _, planEntry := range plan {
+		if checker != nil {
+			if err := checker.check(); err != nil {
+				return nil, err
+			}
+		}
 		snapRes, ok := snapshot.results[planEntry.candidate.resultID]
 		if !ok {
 			continue
@@ -110,7 +115,7 @@ func (c *Cache) prunePlanLabels(snapshot pruneSnapshot, plan []prunePlanEntry) m
 	for id, frame := range frames {
 		labels[id] = c.cacheUsageDagqlCallOfLocked(frame)
 	}
-	return labels
+	return labels, nil
 }
 
 type pruneSimulationState struct {
@@ -663,18 +668,31 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 			continue
 		}
 
-		activeClosure := pruneActiveClosure(snapshot, activeRoots)
-		candidates := c.collectPruneCandidates(ctx, policyIdx, snapshot, activeClosure, policy, now)
+		checker := newPruneCancellationChecker(ctx)
+		activeClosure, err := pruneActiveClosureCancelable(snapshot, activeRoots, checker)
+		if err != nil {
+			return report, err
+		}
+		candidates, err := c.collectPruneCandidatesCancelable(ctx, policyIdx, snapshot, activeClosure, policy, now, checker)
+		if err != nil {
+			return report, err
+		}
 		if len(candidates) == 0 {
 			continue
 		}
 
-		plan, plannedReclaim, _, _ := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, targetBytes, pruneRequiredBytes(policy, snapshot.usedBytes), policy.OvershootAllowance, nil)
+		plan, plannedReclaim, _, err := buildPrunePlanWithAllowanceCancelable(snapshot, candidates, targetBytes, pruneRequiredBytes(policy, snapshot.usedBytes), policy.OvershootAllowance, checker)
+		if err != nil {
+			return report, err
+		}
 		if len(plan) == 0 {
 			continue
 		}
 
-		labels := c.prunePlanLabels(snapshot, plan)
+		labels, err := c.prunePlanLabels(snapshot, plan, checker)
+		if err != nil {
+			return report, err
+		}
 		policyReclaimed := int64(0)
 		policyApplied := 0
 		for _, planEntry := range plan {

@@ -1091,7 +1091,9 @@ func (srv *Server) Clients() []string {
 // stop does not sync them either; see the comment at the end.
 //
 // The stop abandons a garbage collection that's running
-// (backgroundGCContext).
+// (backgroundGCContext). The exception is one already removing snapshot
+// directories: containerd finishes those whatever the context, and a stop
+// that keeps its state waits for them.
 //
 // When the state directory is discarded (stateDiscarded), nothing reads it
 // again, so the stop does only what outlives the engine: the remote cache
