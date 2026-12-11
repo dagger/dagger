@@ -207,6 +207,8 @@ func (s *session) dispatchBody(env protocol.Envelope, body any) {
 	case protocol.TypeRestore:
 		// Queued here, in the order restores arrive.
 		s.restorer.handleRestore(env)
+	case protocol.TypeFillVolumes:
+		s.go_(func() { s.handleFillVolumes(env) })
 	default:
 		s.go_(func() { s.replyError(env, fmt.Errorf("unexpected request %q", env.Type)) })
 	}

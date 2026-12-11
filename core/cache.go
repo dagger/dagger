@@ -774,33 +774,39 @@ func mountCacheVolume(ctx context.Context, vol dagql.ObjectResult[*CacheVolume],
 
 // reportCacheVolumeDirMount reports a mount at target of a directory-backed
 // cache volume, as pinned for it (see reportCacheVolumeMount). The first pin
-// this engine takes on the volume reports how the engine got it: created, or
-// found in the directory.
+// this engine takes on the volume reports how the engine got it: created,
+// filled from a copy, or found in the directory.
 func reportCacheVolumeDirMount(ctx context.Context, cache *CacheVolume, target, dirID string, pin *cachevolumedir.Pin) {
 	state := telemetryattrs.CacheVolumeStateReused
+	var extra []attribute.KeyValue
+	from, filled := pin.FilledFrom()
 	switch {
 	case pin.Created() && cache.Source.Valid:
 		state = telemetryattrs.CacheVolumeStateSeeded
 	case pin.Created():
 		state = telemetryattrs.CacheVolumeStateNew
+	case filled:
+		state = telemetryattrs.CacheVolumeStateFilled
+		extra = append(extra, attribute.String(telemetryattrs.CacheVolumeFromAttr, from))
 	case pin.FirstPin():
 		state = telemetryattrs.CacheVolumeStateReopened
 	}
-	reportCacheVolumeMount(ctx, cache, target, state, telemetryattrs.CacheVolumeDirAttr, dirID)
+	reportCacheVolumeMount(ctx, cache, target, state, telemetryattrs.CacheVolumeDirAttr, dirID, extra...)
 }
 
 // reportCacheVolumeMount reports a prepared mount of a cache volume at target
 // as an event on the current span (see telemetryattrs.CacheVolumeMountEvent),
-// with the volume's storage as idAttr: its snapshot or its directory.
-func reportCacheVolumeMount(ctx context.Context, cache *CacheVolume, target, state, idAttr, id string) {
-	trace.SpanFromContext(ctx).AddEvent(telemetryattrs.CacheVolumeMountEvent, trace.WithAttributes(
+// with the volume's storage as idAttr: its snapshot or its directory, and any
+// attributes the state adds.
+func reportCacheVolumeMount(ctx context.Context, cache *CacheVolume, target, state, idAttr, id string, extra ...attribute.KeyValue) {
+	trace.SpanFromContext(ctx).AddEvent(telemetryattrs.CacheVolumeMountEvent, trace.WithAttributes(append([]attribute.KeyValue{
 		attribute.String(telemetryattrs.CacheVolumeKeyAttr, cache.Key),
 		attribute.String(telemetryattrs.CacheVolumeNamespaceAttr, cache.Namespace),
 		attribute.String(telemetryattrs.CacheVolumeSharingAttr, string(cache.Sharing)),
 		attribute.String(telemetryattrs.CacheVolumeTargetAttr, target),
 		attribute.String(idAttr, id),
 		attribute.String(telemetryattrs.CacheVolumeStateAttr, state),
-	))
+	}, extra...)...))
 }
 
 type CacheSharingMode string

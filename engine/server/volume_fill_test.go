@@ -1,0 +1,349 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/cachevolumedir"
+	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/volumecopy"
+)
+
+// savedCopy saves a small tree and returns the copy the service would send for
+// it, with the tree. The addresses of its objects are paths of files.
+func savedCopy(t *testing.T, name protocol.VolumeName) (protocol.VolumeCopy, string) {
+	t.Helper()
+	src := t.TempDir()
+	for i := range 20 {
+		require.NoError(t, os.WriteFile(filepath.Join(src, fmt.Sprintf("file%d", i)), bytes.Repeat([]byte{byte(i)}, 1000*(i+1)), 0o644))
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(src, "dir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "dir", "nested"), []byte("nested"), 0o600))
+	objects := t.TempDir()
+	res, err := volumecopy.Save(t.Context(), src, nil, volumecopy.SaveOptions{Name: name.Key, Dir: objects})
+	require.NoError(t, err)
+	c := protocol.VolumeCopy{Volume: name, From: "run 7"}
+	for _, o := range res.Objects {
+		c.Objects = append(c.Objects, protocol.VolumeObject{Digest: o.Digest, Size: o.Size, Address: &dagql.BlobAddress{URL: filepath.Join(objects, o.Digest.Encoded())}})
+	}
+	return c, src
+}
+
+// fileGetter reads an object from the file its address names, once gate, if
+// there is one, is closed, unless down is set. It counts the reads of each
+// object.
+type fileGetter struct {
+	gate  chan struct{}
+	down  atomic.Bool
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (g *fileGetter) get(ctx context.Context, address dagql.BlobAddress, off int64, p []byte) error {
+	g.mu.Lock()
+	if g.reads == nil {
+		g.reads = map[string]int{}
+	}
+	g.reads[address.URL]++
+	g.mu.Unlock()
+	if g.gate != nil {
+		select {
+		case <-g.gate:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	if g.down.Load() {
+		return errors.New("the blob store is down")
+	}
+	f, err := os.Open(address.URL)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.ReadAt(p, off)
+	return err
+}
+
+func (g *fileGetter) readsOf(address string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reads[address]
+}
+
+type fillerEnv struct {
+	store  *cachevolumedir.Store
+	filler *volumeFiller
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newFillerEnv(t *testing.T) *fillerEnv {
+	t.Helper()
+	store, err := cachevolumedir.Open(t.TempDir(), cachevolumedir.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	pool := volumecopy.NewPool(volumecopy.PoolOptions{Connections: 4, Workers: 2, Idle: 10 * time.Second})
+	return &fillerEnv{store: store, filler: newVolumeFiller(ctx, store, "linux/amd64", pool), ctx: ctx, cancel: cancel}
+}
+
+type stepResult struct {
+	pin *cachevolumedir.Pin
+	err error
+}
+
+// step mounts the volume as a step does, in the background.
+func (e *fillerEnv) step(name protocol.VolumeName, populated *atomic.Bool) chan stepResult {
+	ch := make(chan stepResult, 1)
+	go func() {
+		pin, err := e.store.Acquire(e.ctx, volumeIdentity(name), true, func(context.Context, string) error {
+			if populated != nil {
+				populated.Store(true)
+			}
+			return nil
+		})
+		ch <- stepResult{pin, err}
+	}()
+	return ch
+}
+
+func requireSameFiles(t *testing.T, want, got string) {
+	t.Helper()
+	require.NoError(t, filepath.WalkDir(want, func(p string, d fs.DirEntry, err error) error {
+		require.NoError(t, err)
+		rel, err := filepath.Rel(want, p)
+		require.NoError(t, err)
+		if d.IsDir() {
+			require.DirExists(t, filepath.Join(got, rel))
+			return nil
+		}
+		a, err := os.ReadFile(p)
+		require.NoError(t, err)
+		b, err := os.ReadFile(filepath.Join(got, rel))
+		require.NoError(t, err)
+		require.Equal(t, a, b, rel)
+		return nil
+	}))
+}
+
+func TestCacheVolumeFillerFillsAndTheStepWaits(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Sharing: "SHARED", Platform: "linux/amd64"}
+	c, src := savedCopy(t, name)
+	e := newFillerEnv(t)
+	g := &fileGetter{gate: make(chan struct{})}
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+
+	step := e.step(name, nil)
+	select {
+	case r := <-step:
+		t.Fatalf("a step mounted the volume while it was being filled: %v", r.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(g.gate)
+	r := <-step
+	require.NoError(t, r.err)
+	defer r.pin.Release()
+	require.False(t, r.pin.Created())
+	from, filled := r.pin.FilledFrom()
+	require.True(t, filled)
+	require.Equal(t, "run 7", from)
+	requireSameFiles(t, src, r.pin.Path())
+
+	require.NoError(t, e.filler.wait(e.ctx))
+	state, err := e.store.ReadState(volumeIdentity(name))
+	require.NoError(t, err)
+	st, err := volumecopy.ParseState(state)
+	require.NoError(t, err)
+	require.Equal(t, c.Objects[0].Digest, st.ManifestDigest, "the volume keeps the state a save builds on")
+}
+
+func TestCacheVolumeFillerFailureStartsTheVolumeEmpty(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	e := newFillerEnv(t)
+	g := &fileGetter{}
+	g.down.Store(true)
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+
+	var populated atomic.Bool
+	r := <-e.step(name, &populated)
+	require.NoError(t, r.err, "a failed fill fails no step")
+	defer r.pin.Release()
+	require.True(t, r.pin.Created(), "the step makes the volume as it would have")
+	require.True(t, populated.Load())
+	_, filled := r.pin.FilledFrom()
+	require.False(t, filled)
+	ents, err := os.ReadDir(r.pin.Path())
+	require.NoError(t, err)
+	require.Empty(t, ents)
+	require.NoError(t, e.filler.wait(e.ctx))
+}
+
+func TestCacheVolumeFillerLeavesWhatItShouldNot(t *testing.T) {
+	t.Parallel()
+	e := newFillerEnv(t)
+	g := &fileGetter{}
+
+	// A copy for another platform.
+	other := protocol.VolumeName{Key: "arm", Platform: "linux/arm64"}
+	c, _ := savedCopy(t, other)
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+	var populated atomic.Bool
+	r := <-e.step(other, &populated)
+	require.NoError(t, r.err)
+	r.pin.Release()
+	require.True(t, populated.Load(), "a volume of another platform is not filled")
+
+	// A volume that is there.
+	there := protocol.VolumeName{Key: "there", Platform: "linux/amd64"}
+	c, _ = savedCopy(t, there)
+	r = <-e.step(there, nil)
+	require.NoError(t, r.err)
+	r.pin.Release()
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	require.Zero(t, g.readsOf(c.Objects[0].Address.URL), "a volume that is there is not filled")
+
+	// A volume twice in a message is filled once.
+	twice := protocol.VolumeName{Key: "twice", Platform: "linux/amd64"}
+	c, src := savedCopy(t, twice)
+	e.filler.fill([]protocol.VolumeCopy{c, c}, g.get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	require.Equal(t, 1, g.readsOf(c.Objects[0].Address.URL), "its manifest was downloaded once")
+	r = <-e.step(twice, nil)
+	require.NoError(t, r.err)
+	defer r.pin.Release()
+	requireSameFiles(t, src, r.pin.Path())
+
+	// A copy with an object that has no address fails, and the volume starts empty.
+	missing := protocol.VolumeName{Key: "missing", Platform: "linux/amd64"}
+	c, _ = savedCopy(t, missing)
+	c.Objects[0].Address = nil
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+	populated.Store(false)
+	r2 := <-e.step(missing, &populated)
+	require.NoError(t, r2.err)
+	defer r2.pin.Release()
+	require.True(t, populated.Load())
+}
+
+func TestCacheVolumeFillerStopsWithTheEngine(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	e := newFillerEnv(t)
+	g := &fileGetter{gate: make(chan struct{})}
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+	require.ErrorIs(t, e.filler.wait(shortContext(t, 100*time.Millisecond)), context.DeadlineExceeded, "the fill goes on")
+
+	e.cancel()
+	require.NoError(t, e.filler.wait(shortContext(t, 10*time.Second)), "and ends with the engine's context")
+	require.NoError(t, e.store.Close(), "leaving nothing that keeps the directory owned")
+	require.NoDirExists(t, filepath.Join(e.store.Dir(), "v1", "volumes", volumeIdentity(name).ID()))
+}
+
+// A copy that arrives after the filler stopped reserves nothing: a reservation
+// made after the stop waited for the fills would keep the directory from being
+// given up.
+func TestCacheVolumeFillerRefusesCopiesOnceStopped(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	e := newFillerEnv(t)
+	require.NoError(t, e.filler.stop(t.Context()))
+
+	// A fill that began would wait on the gate, holding its reservation.
+	g := &fileGetter{gate: make(chan struct{})}
+	e.filler.fill([]protocol.VolumeCopy{c}, g.get)
+	require.NoError(t, e.store.Close(), "nothing is reserved")
+	require.Zero(t, g.readsOf(c.Objects[0].Address.URL))
+}
+
+// The integration's stop ends the fills, so that the directory can be given up,
+// and a step that waited for one goes on.
+func TestCacheVolumeFillsEndWhenTheIntegrationStops(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	store, err := cachevolumedir.Open(t.TempDir(), cachevolumedir.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	shutdownCtx, shutdown := context.WithCancelCause(t.Context())
+	defer shutdown(nil)
+	srv := &Server{engineCache: newGCTestCache(t), shutdownCtx: shutdownCtx, cacheVolumeDir: store,
+		defaultPlatform: ocispecs.Platform{OS: "linux", Architecture: "amd64"}}
+	adapters := make(chan *RemoteCacheAdapter, 1)
+	require.NoError(t, srv.startRemoteCacheIntegration(&RemoteCacheIntegrationConfig{Run: func(ctx context.Context, adapter *RemoteCacheAdapter) error {
+		adapters <- adapter
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}}))
+	adapter := <-adapters
+	require.NotNil(t, adapter.fills, "an engine with the directory fills it")
+
+	g := &fileGetter{gate: make(chan struct{})}
+	adapter.FillVolumes([]protocol.VolumeCopy{c}, g.get)
+	step := make(chan stepResult, 1)
+	go func() {
+		pin, err := store.Acquire(t.Context(), volumeIdentity(name), true, nil)
+		step <- stepResult{pin, err}
+	}()
+	select {
+	case <-step:
+		t.Fatal("a step mounted the volume while it was being filled")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, srv.stopRemoteCacheIntegration(boundedContext(t)))
+	r := <-step
+	require.NoError(t, r.err)
+	defer r.pin.Release()
+	require.True(t, r.pin.Created(), "the fill ended without the volume, and the step made it")
+}
+
+func shortContext(t *testing.T, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestAdapterFillsCacheVolumesOnlyWithTheDirectory(t *testing.T) {
+	t.Parallel()
+	a := &RemoteCacheAdapter{}
+	name := protocol.VolumeName{Key: "k", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	a.FillVolumes([]protocol.VolumeCopy{c}, (&fileGetter{}).get)
+
+	e := newFillerEnv(t)
+	a.fills = e.filler
+	g := &fileGetter{}
+	a.FillVolumes([]protocol.VolumeCopy{c}, g.get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	require.Equal(t, 1, g.readsOf(c.Objects[0].Address.URL))
+
+	a.stopped.Store(true)
+	other := protocol.VolumeName{Key: "other", Platform: "linux/amd64"}
+	c, _ = savedCopy(t, other)
+	a.FillVolumes([]protocol.VolumeCopy{c}, g.get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	require.Zero(t, g.readsOf(c.Objects[0].Address.URL), "a stopped adapter fills nothing")
+}
