@@ -121,6 +121,42 @@ func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagq
 	return file.WithContentDigest(ctx, dgst)
 }
 
+// KeyDirectoryByContent keys dir on its content, evaluating it, unless it
+// already has a content key.
+func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
+	frame, err := dir.ResultCall()
+	if err != nil {
+		return dir, err
+	}
+	if frame.ContentDigest() != "" {
+		return dir, nil
+	}
+	// A sync can leave a result completed on another engine to its reader, so
+	// bring the content here to hash it.
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return dir, err
+	}
+	if err := cache.Evaluate(ctx, dir); err != nil {
+		return dir, err
+	}
+	snapshot, ok := dir.Self().Snapshot.Peek()
+	if !ok {
+		return dir, fmt.Errorf("directory snapshot not set after evaluation")
+	}
+	dirPath, ok := dir.Self().Dir.Peek()
+	if !ok {
+		return dir, fmt.Errorf("directory path not set after evaluation")
+	}
+	// The directory is a published result, which others read, so its hash of
+	// its files alone is left unset.
+	dgst, _, err := GetContentHashFromDirectory(ctx, snapshot, dirPath)
+	if err != nil {
+		return dir, err
+	}
+	return dir.WithContentDigest(ctx, dgst)
+}
+
 // GetContentHashFromCopySources returns the content hash of what an unfiltered
 // Dockerfile COPY of srcPath out of srcDir in snapshot copies: each path that
 // srcPath resolves to, resolving wildcards as the copy does, hashed whole

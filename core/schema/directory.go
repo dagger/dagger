@@ -43,8 +43,12 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.ObservedDirectory](srv).View(AfterVersion(observedDirectoryVersion)))
 
 	identifyWorkspaceResults(dagql.Fields[*core.Directory]{
-		Syncer[*core.Directory]().
-			Doc(`Force evaluation in the engine.`),
+		dagql.NodeFunc("sync", s.sync).
+			DoNotCache(syncDoNotCacheReason).
+			Doc(`Force evaluation in the engine.`).
+			Args(
+				dagql.Arg("keyByContent").View(AfterVersion(directoryKeyByContentVersion)).Doc(`Also key the directory by its content, so that what consumes it is cached across any two recipes that produce the same directory. This hashes the directory unless it already has a content key.`),
+			),
 		dagql.NodeFunc("observed", s.observed).FollowsFromInputs().
 			View(AfterVersion(observedDirectoryVersion)).
 			Doc(`Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.`,
@@ -2312,6 +2316,27 @@ func maintainContentHashing[A any](
 		}
 		return res, nil
 	}
+}
+
+// directoryKeyByContentVersion is the first version where Directory.sync can
+// key a directory by its content.
+const directoryKeyByContentVersion = "v1.0.0-beta.34"
+
+type directorySyncArgs struct {
+	KeyByContent bool `default:"false"`
+	Recipe       bool `default:"false" internal:"true"`
+}
+
+func (s *directorySchema) sync(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args directorySyncArgs) (res dagql.Result[dagql.ID[*core.Directory]], _ error) {
+	if err := syncEvaluate(ctx, parent); err != nil {
+		return res, err
+	}
+	if args.KeyByContent {
+		if _, err := core.KeyDirectoryByContent(ctx, parent); err != nil {
+			return res, err
+		}
+	}
+	return syncedID(ctx, parent, args.Recipe)
 }
 
 // observedDirectoryVersion is the first version with ObservedDirectory.
