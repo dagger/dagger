@@ -154,9 +154,46 @@ dagger -m ./examples/native-mac api call service-bindings
 
 The example binds two Linux HTTP services to one Mac command. Both services listen on TCP port 4242. The provider allocates a VM port for each binding. `withServiceEndpointVariable` gives each URL to the command. The command verifies that each VM port differs from 4242 and from the other VM port. It prints each URL with the response it received.
 
-## Build and test with Xcode
+## Run iOS checks
 
-Install and select Xcode in the base VM image. Complete its initial setup and install the simulator runtime you need. Set `xcodeVersion` and `xcodeBuild` in its VM entry to match `xcodebuild -version`. Change the entry's `revision` to identify the new environment.
+The [Counter app](fixtures/ios) has four UI tests. Its shared Xcode scheme selects [one test plan](fixtures/ios/Counter.xctestplan). Each test saves a screenshot.
+
+[Configure the Mac provider](../../docs/design/native-macos.md#xcode-setup) with Xcode 16.4 and a compatible iOS simulator runtime. The [example settings](fixtures/ios/dagger.toml) select macOS 15 and Xcode 16.4. Run these commands from the repository root.
+
+```sh
+cd examples/native-mac/fixtures/ios
+dagger check
+dagger api call batches get --key=1 identifiers
+dagger -i check --xcode-batch=1
+```
+
+Dagger runs `xcodebuild build-for-testing` once. It caches the build products and asks Xcode to [list the tests](https://developer.apple.com/documentation/xcode-release-notes/xcode-15-release-notes). It sorts the identifiers and divides them into two batches. Each batch runs `test-without-building` on a new iPhone simulator. Batches run in parallel when the provider has capacity. A second check can reuse the build products. It always runs the selected tests again.
+
+A failed batch fails the check. With `-i`, inspect `products/` and `report/` in the shell before you exit. The VM discards the files when the shell closes.
+
+### Save the results
+
+Run the tests with `reports` to keep the files, even when a test fails. This command starts a new run. It returns one directory per batch. Use `dagger check` for a failing exit status.
+
+```sh
+results=$(mktemp -d)
+dagger api call reports --output="$results"
+cat "$results"/*/cases.jsonl
+dagger api call read-test-run --artifacts="$results/1" cases keys
+open "$results/1/Tests.xcresult"
+```
+
+Each report includes `exit-code` and `xcodebuild.log`. When Xcode writes a result bundle, the runner keeps it and uses [xcresulttool](https://keith.github.io/xcode-man-pages/xcresulttool.1.html) to extract test outcomes and attachments. Each line of `cases.jsonl` contains the test identifier followed by all its outcomes. Use `attachments/manifest.json` to find the screenshot for a test. Check `xcresulttool.log` if extraction fails.
+
+### Use your own project
+
+Install the [Xcode module](xcode) as `xcode` in your project. Set `xcodeVersion` to a version available from your provider. Run `dagger check --xcode` from the directory that contains your project or workspace. Commit the shared scheme and its test plan.
+
+The module prefers a single workspace over a project. If there are several choices, set `project` to the relative path of the `.xcworkspace` or `.xcodeproj` and `scheme` to the shared scheme name. Set `testPlan` to select a plan by name without the extension. Set `parallelism` to change the maximum number of batches. These optional settings belong in `[modules.xcode.settings]`. The simulator runner selects an iPhone from the latest available iOS runtime. It requires Xcode 16 or later.
+
+## Call individual Xcode operations
+
+Run these commands from the repository root. For a VM with Xcode already installed, set `xcodeVersion` and `xcodeBuild` in its VM entry to match `xcodebuild -version`. Change its `revision` when you change the environment.
 
 The [Xcode module](xcode/main.dang) uses the project or workspace, shared scheme, and chosen destination. The scheme defines the tests. Use this example with projects that can run without signing credentials. Keep the `.xctestrun` file with its build products. Use a compatible Mac and destination for all test calls.
 

@@ -5,6 +5,10 @@ type NativeXcode {
   let xcodeVersion: String!
   let arch: String! = ""
   let macOSVersion: String! = ""
+  let project: String! = ""
+  let scheme: String! = ""
+  let testPlan: String! = ""
+  let parallelism: Int! = 2
 
   new(
     """
@@ -19,10 +23,30 @@ type NativeXcode {
     VM macOS version. Leave empty to accept any version.
     """
     macOSVersion: String! = "",
+    """
+    Project or workspace path for iOS checks. Defaults to the workspace or project at the source root.
+    """
+    project: String! = "",
+    """
+    Shared scheme for iOS checks. Set this when the source contains several shared schemes.
+    """
+    scheme: String! = "",
+    """
+    Test plan name without its extension. Defaults to the plan selected in the scheme.
+    """
+    testPlan: String! = "",
+    """
+    Maximum number of parallel iPhone simulators.
+    """
+    parallelism: Int! = 2,
   ) {
     self.xcodeVersion = xcodeVersion
     self.arch = arch
     self.macOSVersion = macOSVersion
+    self.project = project
+    self.scheme = scheme
+    self.testPlan = testPlan
+    self.parallelism = parallelism
     self
   }
 
@@ -31,9 +55,74 @@ type NativeXcode {
   }
 
   """
-Build the shared scheme and return its build products.
+  Compile the shared scheme for iOS Simulator and return its test products.
   """
-  pub build(
+  products(ws: Workspace!): Directory! {
+    let source = ws.directory(".", gitignore: true, exclude: [
+      ".git", ".native-mac-build", "**/xcuserdata", "**/DerivedData", "**/*.xcresult",
+      "dagger.toml", "dagger.lock",
+    ])
+    let path = if (project != "") { project } else {
+      let workspaces = source.glob("*.xcworkspace/contents.xcworkspacedata")
+      if (workspaces.length > 0) {
+        single(workspaces, "workspace", "project").trimSuffix("/contents.xcworkspacedata")
+      } else {
+        single(source.glob("*.xcodeproj/project.pbxproj"), "project", "project").trimSuffix("/project.pbxproj")
+      }
+    }
+    let name = if (scheme != "") { scheme } else {
+      let schemes = source.glob("**/xcshareddata/xcschemes/*.xcscheme")
+      single(schemes, "shared scheme", "scheme").split("/").takeLast(1)[0]!.trimSuffix(".xcscheme")
+    }
+    let plan = if (testPlan == "") { [] } else { ["-testPlan", testPlan] }
+    buildProducts(
+      source,
+      path,
+      name,
+      "generic/platform=iOS Simulator",
+      "build-for-testing",
+      plan,
+    )
+  }
+
+  """
+  Discover tests in the compiled scheme. Each batch runs on a fresh simulator.
+  """
+  batches(ws: Workspace!): NativeXcodeBatches! {
+    if (parallelism < 1) { raise "Set parallelism to a positive number." }
+    let compiled = products(ws)
+    let spec = single(compiled.glob("*.xctestrun"), "test run", "testPlan")
+    let runner = testWorkspace(compiled)
+      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
+    let ids = runner
+      .withExec(["/usr/bin/python3", "run_tests.py", "discover", spec])
+      .file("tests.txt")
+      .contents
+      .split("\n")
+      .map { line => line.trimSpace }
+      .filter { line => line != "" }
+      .uniq
+      .sort
+    if (ids.length == 0) { raise "Xcode found no tests in the selected scheme and test plan." }
+    NativeXcodeBatches(runner, spec, ids, parallelism)
+  }
+
+  """
+  Run every iOS batch and return its report, including reports from failed tests.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  reports(ws: Workspace!): Directory! {
+    let groups = batches(ws)
+    let jobs = groups.names.map { name => groups.batch(name) }
+    jobs.{{name, report}}.reduce(Dagger.directory) { output, job =>
+      output.withDirectory(job.name, job.report)
+    }
+  }
+
+  """
+  Build the shared scheme and return its build products.
+  """
+  build(
     """
     Source directory with the Xcode project or workspace.
     """
@@ -55,9 +144,9 @@ Build the shared scheme and return its build products.
   }
 
   """
-Compile tests and return the products with the .xctestrun file.
+  Compile tests and return the products with the .xctestrun file.
   """
-  pub buildForTesting(
+  buildForTesting(
     """
     Source directory with the Xcode project or workspace.
     """
@@ -82,7 +171,7 @@ Compile tests and return the products with the .xctestrun file.
   List the tests in the compiled products as JSON.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
-  pub enumerateTests(
+  enumerateTests(
     """
     Build products from buildForTesting.
     """
@@ -97,10 +186,13 @@ Compile tests and return the products with the .xctestrun file.
     destination: String!,
   ): File! {
     testWorkspace(products)
-      .withExec(testCommand(xctestrun, destination) + [
-        "-enumerate-tests", "-test-enumeration-format", "json",
-        "-test-enumeration-output-path", "tests.json",
-      ], noCache: true)
+      .withExec(
+        testCommand(xctestrun, destination) + [
+          "-enumerate-tests", "-test-enumeration-format", "json",
+          "-test-enumeration-output-path", "tests.json",
+        ],
+        noCache: true,
+      )
       .file("tests.json")
   }
 
@@ -109,7 +201,7 @@ Compile tests and return the products with the .xctestrun file.
   Fail the call if any test fails. Use testRun to keep the report after a failure.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
-  pub test(
+  test(
     """
     Build products from buildForTesting.
     """
@@ -138,7 +230,7 @@ Compile tests and return the products with the .xctestrun file.
   Use cases to inspect individual test outcomes when they are available.
   """
   @cache(policy: FunctionCachePolicy.NEVER)
-  pub testRun(
+  testRun(
     """
     Build products from buildForTesting.
     """
@@ -158,9 +250,9 @@ Compile tests and return the products with the .xctestrun file.
   ): NativeXcodeTestRun! {
     let filters = onlyTesting.map { testID => "-only-testing:" + testID }
     let report = testWorkspace(products)
-      .withFile("run-tests.py", Dagger.currentModule.source.file("run-tests.py"))
+      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
       .withExec(
-        ["/usr/bin/python3", "run-tests.py"] + testCommand(xctestrun, destination) + filters,
+        ["/usr/bin/python3", "run_tests.py"] + testCommand(xctestrun, destination) + filters,
         noCache: true,
       )
       .directory("report")
@@ -170,7 +262,7 @@ Compile tests and return the products with the .xctestrun file.
   """
   Read a report saved from testRun.artifacts without running Xcode again.
   """
-  pub readTestRun(
+  readTestRun(
     """
     Directory exported from testRun.artifacts.
     """
@@ -179,7 +271,14 @@ Compile tests and return the products with the .xctestrun file.
     NativeXcodeTestRun(artifacts)
   }
 
-  let buildProducts(source: Directory!, project: String!, scheme: String!, destination: String!, action: String!): Directory! {
+  let buildProducts(
+    source: Directory!,
+    project: String!,
+    scheme: String!,
+    destination: String!,
+    action: String!,
+    options: [String!]! = ["CODE_SIGNING_ALLOWED=NO"],
+  ): Directory! {
     let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
     machine
       .withDirectory("src", source)
@@ -187,8 +286,7 @@ Compile tests and return the products with the .xctestrun file.
       .withExec([
         "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
         "-destination", destination, "-derivedDataPath", ".native-mac-build",
-        "CODE_SIGNING_ALLOWED=NO",
-      ])
+      ] + options)
       .directory(".native-mac-build/Build/Products")
   }
 
@@ -227,10 +325,12 @@ type NativeXcodeTestRun {
   Exit status from xcodebuild. Zero indicates success.
   """
   exitCode: Int! { artifacts.file("exit-code").contents.trimSpace.toInt }
+
   """
   Read the Xcode result bundle. Fails if Xcode did not write a bundle.
   """
   bundle: Directory! { artifacts.directory("Tests.xcresult") }
+
   """
   Combined output from xcodebuild. It can also contain errors from xcresulttool.
   """
@@ -259,6 +359,7 @@ Test identifiers and outcomes from xcresulttool. Use keys to list the identifier
 """
 type NativeXcodeCases @collection {
   let rows: [[String!]!]!
+
   """
   Test identifiers recorded in this run.
   """
