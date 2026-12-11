@@ -182,6 +182,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 			c.egraphMu.Unlock()
 		}
 		report.Duration = time.Since(started)
+		if c != nil {
+			c.noteMetadataPrune(started, report, rerr)
+		}
 		if report.Triggered && c != nil {
 			c.traceMetadataPruneFinished(ctx, report, rerr)
 			metadataPruneLog(ctx, report, rerr)

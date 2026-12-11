@@ -335,6 +335,13 @@ type CacheDebugOwnership struct {
 	// removed it. A session that ended is in it, and no longer in
 	// Sessions.
 	Freed CacheDebugFreed `json:"freed"`
+	// MetadataEstimate is the cache's estimate of its memory now, and
+	// MetadataPrunes what the prunes of that estimate did.
+	MetadataEstimate CacheDebugMetadataEstimate `json:"metadata_estimate"`
+	MetadataPrunes   CacheDebugMetadataPrunes   `json:"metadata_prunes"`
+	// RetainedSaves is what the retained store's saves did, absent for a
+	// cache without one (WithCrashRecovery).
+	RetainedSaves *CacheDebugRetainedSaves `json:"retained_saves,omitempty"`
 	// ClaimSites is where sessions claimed under their own scope while
 	// counting is on (SetClaimSites), and absent while it is off.
 	ClaimSites *CacheDebugClaimSites `json:"session_claim_sites,omitempty"`
@@ -514,6 +521,7 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 	}
 	read := c.readGraphAs(workOther)
 	total := len(c.resultsByID)
+	estimate := c.cacheMetadataEstimateLocked()
 	// Each entry's frame is read here and walked once the lock is let go:
 	// a frame is replaced, never changed in place (entryFrame).
 	type decodedFrame struct {
@@ -622,8 +630,11 @@ func (c *Cache) DebugOwnership() CacheDebugOwnership {
 		Results:     total,
 		InlineCalls: walk.counts,
 		Sessions:    make([]CacheDebugSessionOwnership, 0, len(bySession)),
-		Freed:       c.debugFreed(),
-		ClaimSites:  c.debugClaimSites(),
+		Freed:            c.debugFreed(),
+		MetadataEstimate: debugMetadataEstimate(estimate),
+		MetadataPrunes:   c.debugMetadataPrunes(),
+		RetainedSaves:    c.debugRetainedSaves(),
+		ClaimSites:       c.debugClaimSites(),
 	}
 	for _, sessionID := range slices.Sorted(maps.Keys(bySession)) {
 		out.Sessions = append(out.Sessions, *bySession[sessionID])

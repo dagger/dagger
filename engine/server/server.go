@@ -1482,11 +1482,25 @@ type DagqlOwnershipDebugSnapshot struct {
 	// ConversationDetach says whether an agent's committed conversation
 	// lets go of the conversations it came from.
 	ConversationDetach bool `json:"conversation_detach"`
+	// LocalCacheGC says whether the engine prunes its cache by itself, and
+	// MetadataPruneMaximumEstimatedBytes and
+	// MetadataPruneTargetEstimatedBytes are the bounds its metadata prunes
+	// run with: above the maximum the estimate (metadata_estimate) is
+	// pruned down to the target.
+	LocalCacheGC                       bool  `json:"local_cache_gc"`
+	MetadataPruneMaximumEstimatedBytes int64 `json:"metadata_prune_maximum_estimated_bytes"`
+	MetadataPruneTargetEstimatedBytes  int64 `json:"metadata_prune_target_estimated_bytes"`
 	dagql.CacheDebugOwnership
 }
 
 func (srv *Server) DagqlOwnershipDebugSnapshot() DagqlOwnershipDebugSnapshot {
-	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease(), ConversationDetach: ConversationDetach()}
+	out := DagqlOwnershipDebugSnapshot{
+		ScopedResultRelease:                ScopedResultRelease(),
+		ConversationDetach:                 ConversationDetach(),
+		LocalCacheGC:                       srv.localCacheGCEnabled,
+		MetadataPruneMaximumEstimatedBytes: srv.dagqlCacheMaxEstimatedBytes,
+		MetadataPruneTargetEstimatedBytes:  srv.dagqlCacheTargetEstimatedBytes,
+	}
 	if srv.engineCache != nil {
 		out.CacheDebugOwnership = srv.engineCache.DebugOwnership()
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/dagql/persistdb"
@@ -87,6 +88,11 @@ type retainedStore struct {
 	quitOnce  sync.Once
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// requests counts the saves asked for (SaveRetained), and stats what
+	// the saves did, for the ownership snapshot.
+	requests atomic.Int64
+	stats    retainedSaveStats
 }
 
 // RecoveredRetained reports whether this start found the store unclean and
@@ -242,6 +248,7 @@ func (c *Cache) SaveRetained() {
 	if c == nil || c.retained == nil {
 		return
 	}
+	c.retained.requests.Add(1)
 	select {
 	case c.retained.wake <- struct{}{}:
 	default:
@@ -347,7 +354,7 @@ func (c *Cache) runRetainedSaves(ctx context.Context, rs *retainedStore) {
 // the last save left it: leaving the root out would drop what the store
 // holds of it, and what the store holds is still what a start can restore,
 // the root's older state.
-func (c *Cache) saveRetained(ctx context.Context) error {
+func (c *Cache) saveRetained(ctx context.Context) (rerr error) {
 	rs := c.retained
 	if rs == nil {
 		return nil
@@ -362,6 +369,9 @@ func (c *Cache) saveRetained(ctx context.Context) error {
 	if rs.db == nil {
 		return nil
 	}
+	began := time.Now()
+	var saved *persistStateSnapshot
+	defer func() { rs.noteSave(began, saved, rerr) }()
 	ctx = context.WithValue(ctx, runningSaveKey{}, true)
 	var (
 		snapshot persistStateSnapshot
@@ -416,6 +426,7 @@ func (c *Cache) saveRetained(ctx context.Context) error {
 		}
 	}
 	slog.Debug("dagql retained store saved", "roots", len(snapshot.retainedRoots), "entries", len(snapshot.next.entries), "written", snapshot.written)
+	saved = &snapshot
 	return nil
 }
 

@@ -3495,6 +3495,8 @@ type Cache struct {
 	claimSites claimSites
 	// freed counts what left the cache, and why (cache_debug_freed.go).
 	freed cacheFreedStats
+	// upkeep keeps what the metadata prunes did (cache_debug_upkeep.go).
+	upkeep cacheUpkeepStats
 
 	sqlDB *sql.DB
 	// persistent normalized cache store (disk persistence/import).
