@@ -1750,6 +1750,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 			spec.Type = &Generator{}
 			spec.ViewFilter = AfterVersion(fun.ProjectionVersion())
 			spec.IsPersistable = false
+			spec.GetDynamicInput = withoutResolverInputs(spec.GetDynamicInput)
 			fields = append(fields, dagql.Field[*ModuleObject]{
 				Spec: &spec,
 				Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -1803,6 +1804,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// must run fresh gets a new Check object, and every read of one
 		// object shares its run.
 		projectionSpec.TTL = 0
+		projectionSpec.GetDynamicInput = withoutResolverInputs(projectionSpec.GetDynamicInput)
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -1824,6 +1826,17 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		})
 	}
 	return fields, nil
+}
+
+// withoutResolverInputs keeps the objects that hook resolves for the schema
+// overlay out of a projection's inputs, which the projection passes back to the
+// function as explicit arguments: the function's own call resolves them again.
+func withoutResolverInputs(hook dagql.GenericDynamicInputFunc) dagql.GenericDynamicInputFunc {
+	return func(ctx context.Context, self dagql.AnyResult, args map[string]dagql.Input, view call.View, req *dagql.CallRequest) error {
+		err := hook(ctx, self, args, view, req)
+		req.ResolverInputs = nil
+		return err
+	}
 }
 
 func callInputs(args map[string]dagql.Input) []CallInput {

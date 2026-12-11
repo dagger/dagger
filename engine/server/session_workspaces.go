@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -409,6 +410,7 @@ type pendingModule struct {
 	ConfigDefaults     map[string]any
 	DefaultsFromDotEnv bool
 	ArgCustomizations  []*modules.ModuleConfigArgument
+	SchemaOverlay      []workspace.SchemaOverlayEntry
 
 	// If set, load this module's implementation from Ref but resolve
 	// +defaultPath inputs from this source ref instead.
@@ -532,6 +534,7 @@ func workspaceConfigPendingModules(
 			DisableFindUp:      true,
 			ConfigDefaults:     entry.Settings,
 			DefaultsFromDotEnv: cfg.DefaultsFromDotEnv,
+			SchemaOverlay:      entry.SchemaOverlay,
 			legacyFieldPolicy:  legacyWorkspaceFieldPolicyRejectAsWorkspace,
 		}
 
@@ -2133,10 +2136,17 @@ func mainNominationIdentity(load moduleLoadRequest, resolved resolvedModuleLoad)
 	if err != nil {
 		return "", false
 	}
-	parts := make([]string, 0, len(args)+2)
+	parts := make([]string, 0, len(args)+3)
 	parts = append(parts, canonicalModuleReference(self.GetSource()), self.GetSource().Pin())
 	for _, arg := range args {
 		parts = append(parts, arg.String())
+	}
+	if len(mod.SchemaOverlay) > 0 {
+		overlay, err := json.Marshal(mod.SchemaOverlay)
+		if err != nil {
+			return "", false
+		}
+		parts = append(parts, string(overlay))
 	}
 	return strings.Join(parts, "|"), true
 }
@@ -2318,6 +2328,11 @@ func (srv *Server) resolveModuleSourceAsModule(
 	if err != nil {
 		return dagql.ObjectResult[*core.Module]{}, err
 	}
+	defaultsArgs, err := schema.ModuleDefaultsAsModuleArgs(ctx, srv.SecretSalt(), src, workspace.ModuleDefaults{Name: mod.Name, SchemaOverlay: mod.SchemaOverlay})
+	if err != nil {
+		return dagql.ObjectResult[*core.Module]{}, fmt.Errorf("build asModule args for %q: %w", mod.Ref, err)
+	}
+	asModuleArgs = append(asModuleArgs, defaultsArgs...)
 	if contextSource.Valid {
 		asModuleArgs = append(asModuleArgs, dagql.NamedInput{Name: "defaultPathContextSource", Value: contextSource})
 	}

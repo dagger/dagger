@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4682,6 +4685,16 @@ type moduleSourceAsModuleArgs struct {
 	// also load .env defaults for args not found in WorkspaceConfig.
 	LegacyDefaultsFromDotEnv bool `internal:"true" default:"false"`
 
+	// ModuleDefaultsJSON is a JSON-encoded workspace.ModuleDefaults: what the
+	// dagger.toml entry that installs the module gives it.
+	ModuleDefaultsJSON string `internal:"true" default:""`
+
+	// ModuleDefaultsSignature signs ModuleDefaultsJSON for the receiver's code
+	// with the engine's secret salt: the defaults read the main client's
+	// secrets and files, so defaults that a client forges, or takes from
+	// another module's load, must not load.
+	ModuleDefaultsSignature string `internal:"true" default:""`
+
 	// DefaultPathContextSourceRef, when set, loads implementation code from
 	// the receiver but resolves +defaultPath inputs from this source ref.
 	DefaultPathContextSourceRef string `internal:"true" default:""`
@@ -4824,7 +4837,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 	}
 	// Keep the per-session content cache distinct for module variants produced
 	// from the same source with different internal asModule options.
-	mod.AsModuleVariantDigest = hashutil.HashStrings(
+	mod.AsModuleVariantDigest = withModuleDefaultsVariant(hashutil.HashStrings(
 		"asModuleVariant",
 		defaultPathContextSourceVariant,
 		fmt.Sprintf("%t", args.ForceDefaultFunctionCaching),
@@ -4833,7 +4846,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		args.LegacyWorkspaceConfigJSON,
 		fmt.Sprintf("%t", args.LegacyDefaultsFromDotEnv),
 		args.LegacyArgCustomizationsJSON,
-	).String()
+	).String(), args.ModuleDefaultsJSON)
 
 	// Apply legacy settings that must be set before Install runs.
 	if args.LegacyNameOverride != "" {
@@ -4863,6 +4876,10 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		if err != nil {
 			return inst, err
 		}
+	}
+
+	if err := applyModuleDefaults(ctx, dag, src, mod, args.ModuleDefaultsJSON, args.ModuleDefaultsSignature); err != nil {
+		return inst, err
 	}
 
 	// Apply legacy arg customizations and workspace defaults after type defs
@@ -5027,6 +5044,87 @@ func BuildLegacyAsModuleArgs(
 		})
 	}
 	return args, nil
+}
+
+// ModuleDefaultsAsModuleArgs returns the asModule args that give src's module
+// the defaults of the dagger.toml entry that installs it, if it has any.
+func ModuleDefaultsAsModuleArgs(ctx context.Context, salt []byte, src dagql.ObjectResult[*core.ModuleSource], defaults workspace.ModuleDefaults) ([]dagql.NamedInput, error) {
+	if len(defaults.SchemaOverlay) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(defaults)
+	if err != nil {
+		return nil, fmt.Errorf("encoding module defaults: %w", err)
+	}
+	binding, err := moduleDefaultsBinding(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	return []dagql.NamedInput{
+		{Name: "moduleDefaultsJson", Value: dagql.String(encoded)},
+		{Name: "moduleDefaultsSignature", Value: dagql.String(moduleDefaultsSignature(salt, binding, string(encoded)))},
+	}, nil
+}
+
+// withModuleDefaultsVariant salts a module variant's digest with its module
+// defaults, if it has any, so that a module without them keeps its digest.
+func withModuleDefaultsVariant(variant, encoded string) string {
+	if encoded == "" {
+		return variant
+	}
+	return hashutil.HashStrings(variant, encoded).String()
+}
+
+// moduleDefaultsBinding names the code of src, which the module defaults
+// signed for it apply to.
+func moduleDefaultsBinding(ctx context.Context, src dagql.ObjectResult[*core.ModuleSource]) (string, error) {
+	dgst, err := src.Self().ContextDirectory.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", fmt.Errorf("module defaults: module source context: %w", err)
+	}
+	return dgst.String() + "\x00" + src.Self().SourceRootSubpath, nil
+}
+
+func moduleDefaultsSignature(salt []byte, binding, encoded string) string {
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(binding + "\x00" + encoded))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// decodeModuleDefaults returns the module defaults that encoded holds, if
+// signature signs them for the code that binding names.
+func decodeModuleDefaults(salt []byte, binding, encoded, signature string) (workspace.ModuleDefaults, error) {
+	var defaults workspace.ModuleDefaults
+	if !hmac.Equal([]byte(signature), []byte(moduleDefaultsSignature(salt, binding, encoded))) {
+		return defaults, errors.New("module defaults: invalid signature")
+	}
+	dec := json.NewDecoder(strings.NewReader(encoded))
+	dec.UseNumber()
+	if err := dec.Decode(&defaults); err != nil {
+		return defaults, fmt.Errorf("decoding module defaults: %w", err)
+	}
+	return defaults, nil
+}
+
+// applyModuleDefaults gives mod the defaults that ModuleDefaultsAsModuleArgs
+// signed for src.
+func applyModuleDefaults(ctx context.Context, dag *dagql.Server, src dagql.ObjectResult[*core.ModuleSource], mod *core.Module, encoded, signature string) error {
+	if encoded == "" {
+		return nil
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	binding, err := moduleDefaultsBinding(ctx, src)
+	if err != nil {
+		return err
+	}
+	defaults, err := decodeModuleDefaults(query.SecretSalt(), binding, encoded, signature)
+	if err != nil {
+		return err
+	}
+	return mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay)
 }
 
 // loadDependencyModules loads src's dependencies as modules, into the
