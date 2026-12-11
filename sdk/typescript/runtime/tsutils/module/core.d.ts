@@ -20,6 +20,7 @@ export class BaseClient {}
 export type ArgumentOptions = {
   defaultPath?: string
   ignore?: string[]
+  batch?: boolean
 }
 
 export function func(alias?: string): MethodDecorator

@@ -16,6 +16,7 @@ import (
 	"github.com/dagger/dagger/internal/testutil"
 	"github.com/dagger/testctx"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"mvdan.cc/sh/v3/shell"
 )
 
@@ -1196,6 +1197,120 @@ func (CollectionsSuite) TestSDKs(ctx context.Context, t *testctx.T) {
 			out, err = ctr.With(daggerQuery(collectionDeltaQuery)).Stdout(ctx)
 			require.NoError(t, err)
 			require.JSONEq(t, collectionDeltaExpected, out)
+		})
+	}
+}
+
+// Each SDK registers an argument its source marks as @batch as one.
+func (CollectionsSuite) TestBatchArgSDKs(ctx context.Context, t *testctx.T) {
+	for _, tc := range []struct{ sdk, source string }{
+		{"go", `package main
+
+type Test struct{}
+
+func (*Test) Items() *Items { return &Items{Names: []string{"a"}} }
+
+// +collection
+type Items struct {
+	// +keys
+	Names []string
+}
+
+// +get
+func (*Items) Lookup(name string) *Item { return &Item{Name: name} }
+
+type Item struct{ Name string }
+
+// +check
+func (*Item) Verify(
+	// +batch
+	items *Items,
+) error {
+	return nil
+}
+`},
+		{"python", `from typing import Annotated
+
+from dagger import Batch, check, collection, field, function, get, keys, object_type
+
+
+@object_type
+class Item:
+    name: str = field()
+
+    @function
+    @check
+    def verify(self, items: Annotated["Items", Batch()]) -> None:
+        pass
+
+
+@object_type
+@collection
+class Items:
+    names: list[str] = keys()
+
+    @function
+    @get
+    def lookup(self, name: str) -> Item:
+        return Item(name=name)
+
+
+@object_type
+class Test:
+    @function
+    def items(self) -> Items:
+        return Items(names=["a"])
+`},
+		{"typescript", `import { argument, check, collection, field, func, get, keys, object } from "@dagger.io/dagger"
+
+@object()
+export class Item {
+  @field() name: string
+  constructor(name: string) { this.name = name }
+  @func() @check() async verify(@argument({ batch: true }) items: Items): Promise<void> {}
+}
+
+@collection()
+export class Items {
+  @keys() names: string[] = ["a"]
+  @get() lookup(name: string): Item { return new Item(name) }
+}
+
+@object()
+export class Test {
+  @func() items(): Items { return new Items() }
+}
+`},
+		{"dang", `type Test {
+  items: Items! { Items(names: ["a"]) }
+}
+type Items @collection {
+  pub names: [String!]! @keys
+  lookup(name: String!): Item! @get { Item(name: name) }
+}
+type Item {
+  pub name: String!
+  pub verify(items: Items! @batch): Void @check { null }
+}
+`},
+	} {
+		t.Run(tc.sdk, func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			ctr := goGitBase(t, c)
+			switch tc.sdk {
+			case "go":
+				ctr = ctr.WithNewFile("go.mod", "module dagger/test\n\ngo 1.26.6\n")
+			case "python", "typescript":
+				ctr = ctr.With(withModuleFixture(t, c, ".", tc.sdk+"/constructor-fields-only"))
+			}
+			out, err := ctr.
+				WithNewFile("dagger.json", fmt.Sprintf(`{"name":"test","engineVersion":"v1.0.0-beta.34","sdk":{"source":%q},"source":"."}`, tc.sdk)).
+				WithNewFile(sdkSourceFile(tc.sdk), tc.source).
+				With(daggerQuery(`{ moduleSource(refString: ".") { asModule { objects { asObject { functions { name args { name batch } } } } } } }`)).
+				Stdout(ctx)
+			require.NoError(t, err)
+			require.JSONEq(t, `[{"name":"items","batch":true}]`,
+				gjson.Get(out, `moduleSource.asModule.objects.#.asObject.functions.#(name=="verify").args|0`).Raw, out)
 		})
 	}
 }

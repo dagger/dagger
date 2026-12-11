@@ -109,4 +109,13 @@ class FunctionArg extends Client\AbstractObject implements Client\IdAble, Node
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('typeDef');
         return new \Dagger\TypeDef($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
+
+    /**
+     * Whether the argument is left out of what identifies a check's run, which takes it only to share work.
+     */
+    public function batch(): bool
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('batch');
+        return (bool)$this->queryLeaf($leafQueryBuilder, 'batch');
+    }
 }
