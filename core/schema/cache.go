@@ -32,6 +32,12 @@ func (s *cacheSchema) Install(srv *dagql.Server) {
 					`The user and group can either be an ID (1000:1000) or a name (foo:bar).`,
 					`If the group is omitted, it defaults to the same as the user.`).
 					View(AfterVersion("v0.21.0")),
+				dagql.Arg("mergeable").Doc(`Whether a file of one copy of this volume may be added to a copy that lacks it.`,
+					`When Dagger Cloud starts a check on a new engine, it fills the volume from the copies that earlier runs saved. If this is true and several copies are available, as when a check was split over several engines, the volume gets the files of all of them. A file that several copies have stays as the first copy has it.`,
+					`Set it for volumes whose files stand alone: downloads, and caches that store each entry under a hash.`,
+					`Do not set it for volumes whose files have to match each other, such as the incremental build state of tsc.`,
+					`It is part of the volume's identity, as sharing and owner are: the volume with this set and the volume with the same key without it are two volumes. Adding it to a volume that has been used starts a new, empty volume.`).
+					View(AfterVersion("v1.0.0-beta.33")),
 			),
 	}.Install(srv)
 
@@ -52,6 +58,7 @@ type cacheArgs struct {
 	Source    dagql.Optional[core.DirectoryID]
 	Sharing   core.CacheSharingMode `default:"SHARED"`
 	Owner     string                `default:""`
+	Mergeable bool                  `default:"false"`
 }
 
 func (s *cacheSchema) cacheVolumeCacheKey(
@@ -102,6 +109,7 @@ func (s *cacheSchema) cacheVolume(ctx context.Context, parent dagql.ObjectResult
 		args.Sharing,
 		args.Owner,
 	)
+	cache.Mergeable = args.Mergeable
 	if err := cache.InitializeSnapshot(ctx); err != nil {
 		return dagql.Result[*core.CacheVolume]{}, err
 	}
