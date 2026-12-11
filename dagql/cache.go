@@ -3540,6 +3540,13 @@ type Cache struct {
 	// testAfterRetentionDrop runs after a retention edge is dropped, with no
 	// lock held.
 	testAfterRetentionDrop func(sharedResultID)
+	// testRetainedSaveWindow, when set, is the window the retained store's
+	// saves leave between them in place of retainedSaveWindow, and
+	// testRetainedSaved runs after each save they make, with when it began
+	// and ended. Both are set before the cache is opened: the saves'
+	// goroutine reads them.
+	testRetainedSaveWindow time.Duration
+	testRetainedSaved      func(began, ended time.Time)
 	// persisted-decode singleflight hooks (ensurePersistedHitValueLoaded):
 	// before acquiring the decode state's mu in the join-or-lead region, after a
 	// joiner captured the published channel, and after a leader published
