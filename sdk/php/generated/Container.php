@@ -480,6 +480,31 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Retrieves this container plus an observed directory mounted at the given path.
+     *
+     * Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.
+     *
+     * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there.
+     */
+    public function withMountedObservedDirectory(
+        string $path,
+        ObservedDirectory $source,
+        ?string $owner = '',
+        ?bool $expand = false,
+    ): Container {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withMountedObservedDirectory');
+        $innerQueryBuilder->setArgument('path', $path);
+        $innerQueryBuilder->setArgument('source', $source);
+        if (null !== $owner) {
+        $innerQueryBuilder->setArgument('owner', $owner);
+        }
+        if (null !== $expand) {
+        $innerQueryBuilder->setArgument('expand', $expand);
+        }
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Retrieves this container plus a file mounted at the given path.
      */
     public function withMountedFile(

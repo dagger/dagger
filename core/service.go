@@ -700,6 +700,11 @@ func (svc *Service) startContainer(
 	if ctr == nil {
 		return fmt.Errorf("service container is nil")
 	}
+	// What a service reads reaches its clients, whose records would not hold
+	// it. A terminal serves no client.
+	if mnt := ctr.observedMount(); mnt != nil && running.Key.Kind != ServiceRuntimeInteractive {
+		return fmt.Errorf("%s: a service cannot run with an observed directory mount", mnt.Target)
+	}
 
 	if svc.NoInit && len(ctr.ExposedUnixSockets()) > 0 {
 		// The injected init checks and dials exposed unix sockets.
