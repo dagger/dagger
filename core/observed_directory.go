@@ -29,7 +29,8 @@ func (*ObservedDirectory) Type() *ast.Type {
 }
 
 func (*ObservedDirectory) TypeDescription() string {
-	return "A directory that can only be mounted, so that the engine can record what is read of it."
+	return "A directory that can only be mounted, so that the engine can record what is read of it. " +
+		"Its ID is opaque: don't make what a check does depend on its value."
 }
 
 func (dir *ObservedDirectory) AttachDependencyResults(_ context.Context, _ dagql.AnyResult, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
