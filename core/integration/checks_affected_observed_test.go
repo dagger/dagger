@@ -44,37 +44,20 @@ source = "./reader-module"
 		WithExec([]string{"git", "commit", "-m", "reader"})
 }
 
-// requireAffectedByReadsOnly requires that of the edits to ran's workspace only
-// the one to what the check read selects it.
-func requireAffectedByReadsOnly(ctx context.Context, t *testctx.T, ran *core.Container) {
-	t.Helper()
-	_, info := affectedList(ctx, t, ran.WithNewFile("data/unread", "two"), "--uncommitted")
-	require.Contains(t, info, "0 of 1 check is affected")
-	_, info = affectedList(ctx, t, ran.WithNewFile("data/read", "two"), "--uncommitted")
-	require.Contains(t, info, "1 of 1 check is affected")
-}
-
 // A check over an observed directory is affected only by what a run of it read.
+// The run is `dagger check` of the synced checkout, and --uncommitted compares
+// two checkouts the engine makes.
 func (ChecksAffectedSuite) TestObservedReads(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	// The run is of the engine's checkout of head, as --uncommitted's two sides
-	// are.
-	ran := observedReaderWorkspace(t, c).
-		WithNewFile("/run.graphql", `{ currentWorkspace { git { head { asWorkspace {
-  artifacts { filterTypes(types: ["Check"]) { asChecks { sync { pass } } } }
-} } } } }`).
-		With(daggerNonNestedExec("query", "--doc", "/run.graphql"))
-	out, err := ran.Stdout(ctx)
-	require.NoError(t, err)
-	require.Contains(t, out, `"pass": true`)
-	requireAffectedByReadsOnly(ctx, t, ran)
-}
+	ran := observedReaderWorkspace(t, c).With(daggerNonNestedExec("check"))
 
-// A `dagger check` of the checkout itself leaves such a record too.
-func (ChecksAffectedSuite) TestObservedReadsOfPlainRun(ctx context.Context, t *testctx.T) {
-	t.Skip("`dagger check` runs on the synced checkout, whose file digests and modes differ from those of the engine's checkouts that --uncommitted compares")
-	c := connect(ctx, t)
-	requireAffectedByReadsOnly(ctx, t, observedReaderWorkspace(t, c).With(daggerNonNestedExec("check")))
+	_, info := affectedList(ctx, t, ran.WithNewFile("data/unread", "two"), "--uncommitted")
+	require.Contains(t, info, "0 of 1 check is affected")
+	// The reason names what the run read, and not what else changed.
+	out, info := affectedList(ctx, t, ran.WithNewFile("data/read", "two").WithNewFile("data/unread", "two"), "--uncommitted")
+	require.Contains(t, info, "1 of 1 check is affected")
+	require.Contains(t, out, "depends on `data/read`")
+	require.NotContains(t, out, "unread")
 }
 
 // A check is not affected by an edit that changes only a collection it takes as

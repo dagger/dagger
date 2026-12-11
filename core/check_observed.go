@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/opencontainers/go-digest"
 
@@ -72,14 +74,16 @@ func keyCheckRun(ctx context.Context, cache *dagql.Cache, mod dagql.ObjectResult
 	return o, nil
 }
 
-// SameCheckRun reports whether running a would do what running b does, where
-// the two differ only in what a check's run leaves out of its identity: @batch
-// arguments, and observed directories where a run's record holds for both. It
-// is false for checks that have neither, which the cache compares as they are.
-func SameCheckRun(ctx context.Context, a, b dagql.AnyResult) (bool, error) {
+// CompareCheckRuns reports whether running a would do what running b does,
+// where the two differ only in what a check's run leaves out of its identity:
+// @batch arguments, and observed directories where a run's record holds for
+// both. It is false for checks that have neither, which the cache compares as
+// they are. When it is false, read is what a run whose record holds for a's
+// observed directories read of each of them, if one does.
+func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, read []dagql.ObservedReads, _ error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	var checks [2]*Check
 	// Whether either has anything to leave out, before the work of keying.
@@ -87,74 +91,136 @@ func SameCheckRun(ctx context.Context, a, b dagql.AnyResult) (bool, error) {
 	for i, res := range []dagql.AnyResult{a, b} {
 		check, ok := dagql.UnwrapAs[*Check](res)
 		if !ok || check.Receiver.Self() == nil {
-			return false, nil
+			return false, nil, nil
 		}
 		fn, ok := check.Receiver.Self().TypeDef.FunctionByName(check.Function)
 		if !ok {
-			return false, nil
+			return false, nil, nil
 		}
 		checks[i] = check
 		leavesOut = leavesOut || cache.DependsOnObserved(ctx, res) ||
 			slices.ContainsFunc(fn.Args, func(arg dagql.ObjectResult[*FunctionArg]) bool { return arg.Self().Batch })
 	}
 	if !leavesOut {
-		return false, nil
+		return false, nil, nil
 	}
 	var runs [2]*checkObservation
 	for i, check := range checks {
 		runCtx, srv, selector, err := check.runSelection(ctx)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		// The receiver's objects load from its module's server.
 		runCtx = dagql.ContextWithServer(runCtx, srv)
 		run, err := srv.SelectorCall(runCtx, check.Receiver, selector)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		runs[i], err = keyCheckRun(runCtx, cache, check.Receiver.Self().Module, run)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
-	}
-	if runs[0].key != runs[1].key || len(runs[0].inputs) != len(runs[1].inputs) {
-		return false, nil
-	}
-	if slices.EqualFunc(runs[0].inputs, runs[1].inputs, func(a, b checkObservedInput) bool {
-		return a.source == b.source
-	}) {
-		return true, nil
 	}
 	metadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	// One record has to hold for both: two that each hold for one side say
-	// nothing about the other.
+	comparable := runs[0].key == runs[1].key && len(runs[0].inputs) == len(runs[1].inputs)
+	if comparable && slices.EqualFunc(runs[0].inputs, runs[1].inputs, func(a, b checkObservedInput) bool {
+		return a.source == b.source
+	}) {
+		return true, nil, nil
+	}
 	for _, candidate := range cache.ObservedCandidates(ctx, runs[0].key) {
-		holds := true
-		for _, run := range runs {
-			_, ok, err := run.check(ctx, candidate.Record)
-			if err != nil {
-				return false, err
-			}
-			holds = holds && ok
+		held, ok, err := runs[0].check(ctx, candidate.Record)
+		if err != nil {
+			return false, nil, err
 		}
-		if !holds {
+		if !ok {
 			continue
 		}
 		// Only a pass a run in this session could take counts, as such a run
 		// reads what this session's resources let it.
-		_, ok, err := cache.LoadObserved(ctx, metadata.SessionID, srv, candidate)
-		if err != nil || ok {
-			return ok, err
+		if _, ok, err = cache.LoadObserved(ctx, metadata.SessionID, srv, candidate); err != nil {
+			return false, nil, err
+		} else if !ok {
+			continue
+		}
+		if read == nil {
+			read = held.Reads
+		}
+		if !comparable {
+			break
+		}
+		// One record has to hold for both: two that each hold for one side say
+		// nothing about the other.
+		if _, ok, err = runs[1].check(ctx, candidate.Record); err != nil || ok {
+			return ok, nil, err
 		}
 	}
-	return false, nil
+	return false, read, nil
+}
+
+// ObservedChanges lists the paths that differ between the observed directories
+// the handles a and b load, which a client can't read of them: where read has
+// what a run read of a's, those of them it read, and otherwise all of them.
+func ObservedChanges(ctx context.Context, srv *dagql.Server, a, b string, read []dagql.ObservedReads) ([]string, error) {
+	var dirs [2]dagql.ObjectResult[*ObservedDirectory]
+	for i, handle := range []string{a, b} {
+		var id call.ID
+		if err := id.Decode(handle); err != nil {
+			return nil, err
+		}
+		res, err := srv.Load(ctx, &id)
+		if err != nil {
+			return nil, err
+		}
+		dir, ok := res.(dagql.ObjectResult[*ObservedDirectory])
+		if !ok {
+			return nil, fmt.Errorf("observed directory is a %T", res)
+		}
+		dirs[i] = dir
+	}
+	source, err := dirs[0].ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	before, err := dirs[0].Self().Directory.ID()
+	if err != nil {
+		return nil, err
+	}
+	changes := dagql.Selector{Field: "changes", Args: []dagql.NamedInput{{Name: "from", Value: dagql.NewID[*Directory](before)}}}
+	var all, touched []string
+	i := slices.IndexFunc(read, func(reads dagql.ObservedReads) bool { return reads.Source == source })
+	for _, field := range []string{"addedPaths", "removedPaths", "modifiedPaths"} {
+		var paths dagql.Array[dagql.String]
+		if err := srv.Select(ctx, dirs[1].Self().Directory, &paths, changes, dagql.Selector{Field: field}); err != nil {
+			return nil, fmt.Errorf("%s of observed directories: %w", field, err)
+		}
+		for _, p := range paths {
+			all = append(all, string(p))
+			if i >= 0 && readsTouch(read[i], string(p), field != "modifiedPaths") {
+				touched = append(touched, string(p))
+			}
+		}
+	}
+	if i < 0 {
+		return all, nil
+	}
+	return touched, nil
+}
+
+// readsTouch reports whether a change of p is a change to what reads saw: p is
+// an entry that came or went when entry is set.
+func readsTouch(reads dagql.ObservedReads, p string, entry bool) bool {
+	p = path.Clean(p)
+	atOrUnder := func(read string) bool { return read == p || strings.HasPrefix(read, p+"/") }
+	return slices.ContainsFunc(reads.Looked, atOrUnder) || slices.ContainsFunc(reads.Absent, atOrUnder) ||
+		entry && slices.Contains(reads.Listed, path.Dir(p))
 }
 
 // standIn is the digest the key counts an input by, when that is not the
