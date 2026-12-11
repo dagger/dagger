@@ -725,15 +725,10 @@ func (svc *Service) startContainer(
 		cloned.ExtraSearchDomains = slices.Clone(execMD.ExtraSearchDomains)
 		execMD = &cloned
 	}
-	if svc.ExperimentalPrivilegedNesting {
-		// A service's Dagger client reads for whoever asks the service, so
-		// what it is handed counts as read by every call.
-		cache, err := dagql.EngineCache(ctx)
-		if err != nil {
-			return err
-		}
-		execMD.ObservedCollector = cache.UntrackedObservedCollector()
-	}
+	// A service's Dagger client reads for whoever asks the service, at any
+	// time, so from its first query the service reads for itself.
+	reader := cacheCtr.NewServiceReader(clientMetadata.SessionID)
+	execMD.OnQuery = reader.Reads
 	if opts.IO != nil && opts.IO.Interactive {
 		// Interactive services ignore dependency exits (see
 		// propagateDependencyExits below), so a bound service that has already
@@ -995,6 +990,10 @@ func (svc *Service) startContainer(
 		logTargetCtx = span.SpanContext()
 	}
 	runErr := make(chan error)
+	// An interactive service may mount an observed directory, and so serve it.
+	if ctr.observedMount() != nil {
+		reader.Reads()
+	}
 	go func() {
 		err := bk.Run(
 			ctx,
@@ -1019,6 +1018,7 @@ func (svc *Service) startContainer(
 			moduleContext,
 			nil,
 		)
+		reader.Close()
 		runErr <- err
 	}()
 	select {

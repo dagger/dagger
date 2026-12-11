@@ -31,6 +31,7 @@ type checkObservation struct {
 	// inputs are those, in the order the key stands in for them.
 	inputs    []checkObservedInput
 	collector *dagql.ObservedCollector
+	services  dagql.ServiceReadersMark
 }
 
 type checkObservedInput struct {
@@ -373,7 +374,7 @@ func (o *checkObservation) check(ctx context.Context, record *dagql.ObservedReco
 	if len(record.Reads) != len(o.inputs) {
 		return nil, false, nil
 	}
-	out := &dagql.ObservedRecord{Key: o.key, Reads: slices.Clone(record.Reads)}
+	out := &dagql.ObservedRecord{Key: o.key, Reads: slices.Clone(record.Reads), ReadsUnknown: record.ReadsUnknown}
 	for i, input := range o.inputs {
 		reads := &out.Reads[i]
 		if reads.Mount != strconv.Itoa(i) {
@@ -421,12 +422,17 @@ func (input checkObservedInput) tree(ctx context.Context) (observedTree, error) 
 
 // collect returns ctx for the check's function, collecting what its work is
 // handed.
-func (o *checkObservation) collect(ctx context.Context) context.Context {
+func (o *checkObservation) collect(ctx context.Context) (context.Context, error) {
 	if o == nil {
-		return ctx
+		return ctx, nil
 	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	o.services = o.cache.MarkServiceReaders(metadata.SessionID)
 	o.collector = dagql.NewObservedCollector(ctx)
-	return dagql.WithObservedCollector(ctx, o.collector)
+	return dagql.WithObservedCollector(ctx, o.collector), nil
 }
 
 // record gives the result of a check that passed what its work read of its
@@ -440,15 +446,20 @@ func (o *checkObservation) record(ctx context.Context) {
 		sources = append(sources, input.source)
 	}
 	slices.Sort(sources)
-	collected, err := o.cache.CollectObservedReads(ctx, o.collector, slices.Compact(sources))
+	collected, unknown, err := o.cache.CollectObservedReads(ctx, o.collector, slices.Compact(sources))
 	if err != nil {
 		slog.WarnContext(ctx, "check's reads are not recorded", "error", err)
 		return
 	}
-	record := &dagql.ObservedRecord{Key: o.key}
+	// A service may have told the check's function what it read itself.
+	served := o.services.Overlapped()
+	record := &dagql.ObservedRecord{Key: o.key, ReadsUnknown: unknown || served}
 	for i, input := range o.inputs {
 		j := slices.IndexFunc(collected, func(reads dagql.ObservedReads) bool { return reads.Source == input.source })
 		reads := collected[j]
+		if served {
+			reads = dagql.ObservedReads{Source: input.source}
+		}
 		reads.Mount = strconv.Itoa(i)
 		if reads.Complete && len(reads.Looked)+len(reads.Listed)+len(reads.Absent) > 0 {
 			held, err := func() (digest.Digest, error) {

@@ -218,12 +218,14 @@ func observedPaths(reads dagql.ObservedReads) observer.Paths {
 
 // record gives the exec's result what its run read of the observed
 // directories, and nested, what a Dagger client in it read of those it was
-// handed. A run that failed, whose reads weren't all seen, or with such a client
-// that was handed one leaves a record that no lookup finds.
-func (o *execObservation) record(ctx context.Context, container *Container, nested []dagql.ObservedReads) {
+// handed. unknown says that the run may have learned more than its record can
+// hold. A run that failed, whose reads weren't all seen, that may have learned
+// more, or with such a client that was handed a directory leaves a record that
+// no lookup finds.
+func (o *execObservation) record(ctx context.Context, container *Container, nested []dagql.ObservedReads, unknown bool) {
 	if o == nil {
-		if len(nested) > 0 {
-			dagql.SetObservedRecord(ctx, &dagql.ObservedRecord{Also: nested})
+		if len(nested) > 0 || unknown {
+			dagql.SetObservedRecord(ctx, &dagql.ObservedRecord{Also: nested, ReadsUnknown: unknown})
 		}
 		return
 	}
@@ -246,6 +248,9 @@ func (o *execObservation) record(ctx context.Context, container *Container, nest
 	}
 	if len(nested) > 0 {
 		record.Also, record.Key = nested, ""
+	}
+	if unknown {
+		record.ReadsUnknown, record.Key = true, ""
 	}
 	dagql.SetObservedRecord(ctx, record)
 }
