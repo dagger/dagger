@@ -337,7 +337,7 @@ func (router *partRouter) writeSetError() error {
 func containerRoutingMetadata(p persistedContainerMetadataValue) (*Container, error) {
 	ctr := &Container{Config: p.Config, Platform: p.Platform}
 	for _, m := range p.Mounts {
-		mount := ContainerMount{Target: m.Target, Readonly: m.Readonly, Observed: m.Observed}
+		mount := ContainerMount{Target: m.Target, Readonly: m.Readonly, ObservedSource: m.ObservedSource}
 		switch m.Kind {
 		case persistedContainerMountKindDirectory:
 			mount.DirectorySource = new(LazyAccessor[*Directory, *Container])

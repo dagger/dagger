@@ -408,9 +408,9 @@ type ContainerWithMountedDirectoryLazy struct {
 	Source   dagql.ObjectResult[*Directory]
 	Owner    string
 	Readonly bool
-	// Observed makes the mount an observed one: Source is the directory of
-	// an ObservedDirectory.
-	Observed bool
+	// ObservedSource makes the mount an observed one: Source is the directory
+	// of an ObservedDirectory, which has this content digest.
+	ObservedSource digest.Digest
 }
 
 type ContainerWithMountedFileLazy struct {
@@ -545,11 +545,11 @@ type ContainerMount struct {
 	// sits beside Readonly, in the padding, so it adds no bytes to the mount.
 	filesShared mountedFilesShare
 
-	// Observed marks the directory mount of an ObservedDirectory. Only the
-	// processes of an exec read it, so that what they read can be recorded:
-	// everything else that would read a path in it fails. What they write to it
-	// is discarded.
-	Observed bool
+	// ObservedSource marks the directory mount of an ObservedDirectory, with
+	// that directory's content digest. Only the processes of an exec read it,
+	// so that what they read can be recorded: everything else that would read a
+	// path in it fails. What they write to it is discarded.
+	ObservedSource digest.Digest
 
 	// The following fields are mutually exclusive, only one of them should be set.
 
@@ -639,14 +639,14 @@ type TmpfsMountSource struct {
 type ContainerMounts []ContainerMount
 
 type persistedContainerMountPayload struct {
-	Target               string `json:"target"`
-	Readonly             bool   `json:"readonly,omitempty"`
-	Observed             bool   `json:"observed,omitempty"`
-	Kind                 string `json:"kind"`
-	CacheSourceResultID  uint64 `json:"cacheSourceResultID,omitempty"`
-	VolumeSourceResultID uint64 `json:"volumeSourceResultID,omitempty"`
-	TmpfsSize            int    `json:"tmpfsSize,omitempty"`
-	TmpfsDisk            bool   `json:"tmpfsDisk,omitempty"`
+	Target               string        `json:"target"`
+	Readonly             bool          `json:"readonly,omitempty"`
+	ObservedSource       digest.Digest `json:"observedSource,omitempty"`
+	Kind                 string        `json:"kind"`
+	CacheSourceResultID  uint64        `json:"cacheSourceResultID,omitempty"`
+	VolumeSourceResultID uint64        `json:"volumeSourceResultID,omitempty"`
+	TmpfsSize            int           `json:"tmpfsSize,omitempty"`
+	TmpfsDisk            bool          `json:"tmpfsDisk,omitempty"`
 	// FilesSourceResultIDs and FilesSourceNames pair up, one per file.
 	FilesSourceResultIDs []uint64 `json:"filesSourceResultIDs,omitempty"`
 	FilesSourceNames     []string `json:"filesSourceNames,omitempty"`
@@ -929,12 +929,12 @@ type persistedContainerFileLazy struct {
 }
 
 type persistedContainerWithMountedDirectoryLazy struct {
-	ParentResultID uint64 `json:"parentResultID"`
-	Target         string `json:"target"`
-	SourceResultID uint64 `json:"sourceResultID"`
-	Owner          string `json:"owner,omitempty"`
-	Readonly       bool   `json:"readonly,omitempty"`
-	Observed       bool   `json:"observed,omitempty"`
+	ParentResultID uint64        `json:"parentResultID"`
+	Target         string        `json:"target"`
+	SourceResultID uint64        `json:"sourceResultID"`
+	Owner          string        `json:"owner,omitempty"`
+	Readonly       bool          `json:"readonly,omitempty"`
+	ObservedSource digest.Digest `json:"observedSource,omitempty"`
 }
 
 type persistedContainerWithMountedFileLazy struct {
@@ -1805,9 +1805,9 @@ func (container *Container) encodeContainerMetadata(enc *dagql.PersistEncodeCont
 
 	for _, mnt := range container.Mounts {
 		encoded := persistedContainerMountPayload{
-			Target:   mnt.Target,
-			Readonly: mnt.Readonly,
-			Observed: mnt.Observed,
+			Target:         mnt.Target,
+			Readonly:       mnt.Readonly,
+			ObservedSource: mnt.ObservedSource,
 		}
 		switch {
 		case mnt.DirectorySource != nil:
@@ -1882,9 +1882,9 @@ func decodePersistedContainerResources(ctx context.Context, dec *dagql.PersistDe
 	mounts := make(ContainerMounts, 0, len(persisted.Mounts))
 	for _, persistedMount := range persisted.Mounts {
 		mnt := ContainerMount{
-			Target:   persistedMount.Target,
-			Readonly: persistedMount.Readonly,
-			Observed: persistedMount.Observed,
+			Target:         persistedMount.Target,
+			Readonly:       persistedMount.Readonly,
+			ObservedSource: persistedMount.ObservedSource,
 		}
 		switch persistedMount.Kind {
 		case persistedContainerMountKindDirectory:
@@ -4232,7 +4232,7 @@ func (lazy *ContainerWithMountedDirectoryLazy) EvaluateContainerGroup(ctx contex
 			container.Mounts = container.Mounts.With(ContainerMount{
 				Target:          target,
 				Readonly:        lazy.Readonly,
-				Observed:        lazy.Observed,
+				ObservedSource:  lazy.ObservedSource,
 				DirectorySource: source,
 			})
 			container.ImageRef = ""
@@ -4314,7 +4314,7 @@ func (lazy *ContainerWithMountedDirectoryLazy) EncodePersisted(ctx context.Conte
 		SourceResultID: sourceID,
 		Owner:          lazy.Owner,
 		Readonly:       lazy.Readonly,
-		Observed:       lazy.Observed,
+		ObservedSource: lazy.ObservedSource,
 	})
 }
 
@@ -5594,13 +5594,13 @@ func decodePersistedContainerRecipe(
 			return nil, err
 		}
 		return &ContainerWithMountedDirectoryLazy{
-			LazyState: NewLazyState(),
-			Parent:    parent,
-			Target:    persisted.Target,
-			Source:    source,
-			Owner:     persisted.Owner,
-			Readonly:  persisted.Readonly,
-			Observed:  persisted.Observed,
+			LazyState:      NewLazyState(),
+			Parent:         parent,
+			Target:         persisted.Target,
+			Source:         source,
+			Owner:          persisted.Owner,
+			Readonly:       persisted.Readonly,
+			ObservedSource: persisted.ObservedSource,
 		}, nil
 	case "withMountedFile":
 		var persisted persistedContainerWithMountedFileLazy
@@ -7134,15 +7134,20 @@ func observedMountError(containerPath string) error {
 	return fmt.Errorf("%s: cannot retrieve path from an observed directory mount", containerPath)
 }
 
+// observed reports whether the mount is that of an ObservedDirectory.
+func (mnt *ContainerMount) observed() bool {
+	return mnt.ObservedSource != ""
+}
+
 // unchangedByExec reports whether an exec leaves the mount as it found it.
 func (mnt *ContainerMount) unchangedByExec() bool {
-	return mnt.Readonly || mnt.Observed
+	return mnt.Readonly || mnt.observed()
 }
 
 // observedMount returns one of the container's observed mounts, if it has any.
 func (container *Container) observedMount() *ContainerMount {
 	for i := range container.Mounts {
-		if container.Mounts[i].Observed {
+		if container.Mounts[i].observed() {
 			return &container.Mounts[i]
 		}
 	}
@@ -7177,7 +7182,7 @@ func locatePath(
 
 		if rest, ok := strings.CutPrefix(containerPath, target); ok && (rest == "" || rest[0] == '/') {
 			// No record would hold a read of an observed mount.
-			if mnt.Observed {
+			if mnt.observed() {
 				return nil, "", observedMountError(containerPath)
 			}
 

@@ -69,6 +69,7 @@ import (
 	"github.com/dagger/dagger/engine/clientdb"
 	"github.com/dagger/dagger/engine/distconsts"
 	"github.com/dagger/dagger/engine/ebpf/nettracer"
+	"github.com/dagger/dagger/engine/ebpf/readtracer"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/server/resolver"
 	"github.com/dagger/dagger/engine/slog"
@@ -587,6 +588,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 
 		HostMntNS:  hostMntNS,
 		CleanMntNS: srv.cleanMntNS,
+
+		Observer: &readtracer.Lazy{},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize engine util opts: %w", err)

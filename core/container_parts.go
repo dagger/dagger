@@ -946,26 +946,35 @@ func delegateContainerPart(ctx context.Context, dst *Container, parent dagql.Obj
 		return fmt.Errorf("delegate container part %q: nil parent container", part)
 	}
 	parent = containerPartSource(ctx, parent, part)
-	parentCtr := parent.Self()
+	if err := copyContainerPart(ctx, cache, dst, parent, part); err != nil {
+		return err
+	}
+	dst.markBorrowed(part)
+	return nil
+}
+
+// copyContainerPart evaluates src's part and copies its value into dst's
+// accessor for the same part.
+func copyContainerPart(ctx context.Context, cache *dagql.Cache, dst *Container, src dagql.ObjectResult[*Container], part dagql.PartKey) error {
+	srcCtr := src.Self()
 
 	switch {
 	case part == ContainerPartFS:
-		if err := cache.EvaluateParts(ctx, parent, part); err != nil {
+		if err := cache.EvaluateParts(ctx, src, part); err != nil {
 			return err
 		}
-		cloned, err := CloneContainerDirectoryAccessor(ctx, parentCtr.FS)
+		cloned, err := CloneContainerDirectoryAccessor(ctx, srcCtr.FS)
 		if err != nil {
 			return err
 		}
 		copyContainerDirectoryAccessorValue(dst.ensureFSAccessor(), cloned)
-		dst.markBorrowed(part)
 		return nil
 
 	case part == ContainerPartExecMeta:
-		if err := cache.EvaluateParts(ctx, parent, part); err != nil {
+		if err := cache.EvaluateParts(ctx, src, part); err != nil {
 			return err
 		}
-		cloned, err := CloneContainerMetaSnapshot(ctx, parentCtr.MetaSnapshot)
+		cloned, err := CloneContainerMetaSnapshot(ctx, srcCtr.MetaSnapshot)
 		if err != nil {
 			return err
 		}
@@ -974,34 +983,33 @@ func delegateContainerPart(ctx context.Context, dst *Container, parent dagql.Obj
 				dst.ensureMetaSnapshotAccessor().SetValue(snapshot)
 			}
 		}
-		dst.markBorrowed(part)
 		return nil
 
 	case strings.HasPrefix(string(part), containerPartMountPrefix):
 		target := strings.TrimPrefix(string(part), containerPartMountPrefix)
 		dstMnt := dst.mountAt(target)
 		if dstMnt == nil {
-			return fmt.Errorf("delegate container part %q: no mount at target", part)
+			return fmt.Errorf("copy container part %q: no mount at target", part)
 		}
 		if dstMnt.DirectorySource == nil && dstMnt.FileSource == nil {
-			return fmt.Errorf("delegate container part %q: mount has no snapshot source", part)
+			return fmt.Errorf("copy container part %q: mount has no snapshot source", part)
 		}
-		if err := cache.EvaluateParts(ctx, parent, part); err != nil {
+		if err := cache.EvaluateParts(ctx, src, part); err != nil {
 			return err
 		}
-		parentMnt := parentCtr.mountAt(target)
-		if parentMnt == nil {
-			return fmt.Errorf("delegate container part %q: no parent mount at target", part)
+		srcMnt := srcCtr.mountAt(target)
+		if srcMnt == nil {
+			return fmt.Errorf("copy container part %q: no source mount at target", part)
 		}
 		switch {
 		case dstMnt.DirectorySource != nil:
-			cloned, err := CloneContainerDirectoryAccessor(ctx, parentMnt.DirectorySource)
+			cloned, err := CloneContainerDirectoryAccessor(ctx, srcMnt.DirectorySource)
 			if err != nil {
 				return err
 			}
 			copyContainerDirectoryAccessorValue(dstMnt.DirectorySource, cloned)
 		case dstMnt.FileSource != nil:
-			cloned, err := CloneContainerFileAccessor(ctx, parentMnt.FileSource)
+			cloned, err := CloneContainerFileAccessor(ctx, srcMnt.FileSource)
 			if err != nil {
 				return err
 			}
@@ -1011,11 +1019,10 @@ func delegateContainerPart(ctx context.Context, dst *Container, parent dagql.Obj
 				}
 			}
 		}
-		dst.markBorrowed(part)
 		return nil
 
 	default:
-		return fmt.Errorf("delegate container part %q: unknown part", part)
+		return fmt.Errorf("copy container part %q: unknown part", part)
 	}
 }
 
