@@ -2488,6 +2488,8 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		if execMD != nil && opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
 			nested = dagql.NewObservedCollector(ctx)
 			execMD.ObservedCollector = nested
+			// What it collected is dropped once the evaluation is done.
+			defer nested.Release()
 		}
 		if emu != nil {
 			metaSpec.Args = append([]string{engineutil.DaggerQemuEmulatorMountPoint}, metaSpec.Args...)

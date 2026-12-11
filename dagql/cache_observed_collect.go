@@ -127,6 +127,30 @@ type ObservedCollector struct {
 	// answers are the calls that may read and the results they were answered
 	// with, which another call may have made.
 	answers []observedAnswer
+	// released is set once the collector holds nothing (Release).
+	released bool
+}
+
+// Release drops what col collected, and has it keep nothing more. Its owner
+// calls it once done with it: what holds a collector, such as the metadata of
+// an exec, may live as long as a cached result.
+func (col *ObservedCollector) Release() {
+	if col == nil {
+		return
+	}
+	col.mu.Lock()
+	defer col.mu.Unlock()
+	col.released = true
+	col.handed, col.failed, col.answers = nil, nil, nil
+}
+
+// collect calls add, with col locked, unless col keeps nothing.
+func (col *ObservedCollector) collect(add func()) {
+	col.mu.Lock()
+	defer col.mu.Unlock()
+	if !col.released {
+		add()
+	}
 }
 
 type observedAnswer struct {
@@ -146,9 +170,9 @@ func (col *ObservedCollector) answered(call *ResultCall, res AnyResult) {
 		return
 	}
 	for ; col != nil; col = col.parent {
-		col.mu.Lock()
-		col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
-		col.mu.Unlock()
+		col.collect(func() {
+			col.answers = append(col.answers, observedAnswer{call: call, result: shared.id})
+		})
 	}
 }
 
@@ -177,27 +201,32 @@ func observedCollectorFrom(ctx context.Context) *ObservedCollector {
 // hand records that the work was handed res. Requires egraphMu.
 func (col *ObservedCollector) hand(res *sharedResult) {
 	for ; col != nil; col = col.parent {
-		col.mu.Lock()
-		if col.handed == nil {
-			col.handed = map[sharedResultID]struct{}{}
-		}
-		col.handed[res.id] = struct{}{}
-		col.mu.Unlock()
+		col.collect(func() {
+			if col.handed == nil {
+				col.handed = map[sharedResultID]struct{}{}
+			}
+			col.handed[res.id] = struct{}{}
+		})
 	}
 }
 
 // fail records that call failed.
 func (col *ObservedCollector) fail(call *ResultCall) {
-	ids := call.inputResultIDs()
+	col.readAll(call.inputResultIDs())
+}
+
+// readAll records that all of every observed directory that the results ids
+// are or depend on may have been read.
+func (col *ObservedCollector) readAll(ids []sharedResultID) {
 	for ; col != nil; col = col.parent {
-		col.mu.Lock()
-		if col.failed == nil {
-			col.failed = map[sharedResultID]struct{}{}
-		}
-		for _, id := range ids {
-			col.failed[id] = struct{}{}
-		}
-		col.mu.Unlock()
+		col.collect(func() {
+			if col.failed == nil {
+				col.failed = map[sharedResultID]struct{}{}
+			}
+			for _, id := range ids {
+				col.failed[id] = struct{}{}
+			}
+		})
 	}
 }
 
@@ -307,16 +336,7 @@ func ReadAllObserved(ctx context.Context, results ...AnyResult) {
 			ids = append(ids, shared.id)
 		}
 	}
-	for col := observedCollectorFrom(ctx); col != nil; col = col.parent {
-		col.mu.Lock()
-		if col.failed == nil {
-			col.failed = map[sharedResultID]struct{}{}
-		}
-		for _, id := range ids {
-			col.failed[id] = struct{}{}
-		}
-		col.mu.Unlock()
-	}
+	observedCollectorFrom(ctx).readAll(ids)
 }
 
 // HandedObservedReads is CollectObservedReads of the directories in sources, the

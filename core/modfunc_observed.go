@@ -48,6 +48,14 @@ func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *Fu
 	}, nil
 }
 
+// release drops what the call collected. The function call that holds the
+// collector may live as long as a cached result.
+func (o *functionObservation) release() {
+	if o != nil {
+		o.collector.Release()
+	}
+}
+
 // record keeps with the call's result what its work read of its observed
 // inputs, which a caller of it reads too. If that can't be told, it says each
 // may have been read anywhere. If a service may have told the work what it read
