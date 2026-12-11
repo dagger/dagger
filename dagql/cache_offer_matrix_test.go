@@ -262,7 +262,7 @@ func (f *settlementFixture) requireSettled(t *testing.T, firstBase, secondBase i
 	key, _ := partAddressKey(f.address)
 	gate := row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
-	phase := gate.outputs[key].phase
+	phase := gate.outputs.get(key).phase
 	gate.mu.Unlock()
 	require.Equal(t, PartComplete, phase)
 	out, err := f.cache.testOfferParts(f.ctx, f.receiver, []PersistedPartOffer{f.replacement()})
@@ -367,7 +367,7 @@ func TestOfferSettlementReplacement(t *testing.T) {
 			require.Equal(t, OfferExecutionStarted, out[0].Outcome, "the retained output is not complete until a retry settles it")
 			gate := row.partGateCell().loadOrCreate()
 			gate.mu.Lock()
-			state := gate.outputs[key]
+			state := gate.outputs.get(key)
 			gate.mu.Unlock()
 			require.Equal(t, PartOutputInstalled, state.phase)
 			// A later demand retries bookkeeping only; settlement then retires

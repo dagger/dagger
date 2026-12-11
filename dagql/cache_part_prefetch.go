@@ -1209,7 +1209,7 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 	if current {
 		if gate := row.writerGate(); gate != nil {
 			gate.mu.Lock()
-			installed = gate.outputs[job.key].phase != PartPending
+			installed = gate.outputs.get(job.key).phase != PartPending
 			gate.mu.Unlock()
 		}
 	}

@@ -53,8 +53,6 @@ var (
 	// the manager's records, a metadata's values, and the map of each map of
 	// sets.
 	pointerMapLayout = heapmodel.MapLayout{SlotBytes: stringHeaderBytes + pointerBytes}
-	// stringMapLayout is a map of a string to a string: a metadata's indexes.
-	stringMapLayout = heapmodel.MapLayout{SlotBytes: 2 * stringHeaderBytes}
 	// bytesMapLayout is a map of a string to a slice of bytes: a metadata's
 	// external values, the content-hash trees that wait for their metadata, and
 	// those kept in memory.
@@ -79,15 +77,17 @@ func structBytes(size uintptr) int64 { return heapmodel.AllocBytes(int64(size), 
 func stringBytes(n int) int64 { return heapmodel.AllocBytes(int64(n), false) }
 
 // metadataBaseBytes is what a snapshot's metadata takes before it holds any
-// value: its struct, the empty maps it makes and its ID. Its entry in the
-// store's map of them is counted where the store makes it (getOrCreate).
+// value: its struct, the empty map of its values and its ID. Its external map
+// is made with its first external value (setExternalLocked), which counts the
+// header. Its entry in the store's map of metadata is counted where the store
+// makes it (getOrCreate).
 func metadataBaseBytes(id string) int64 {
-	return structBytes(unsafe.Sizeof(cacheMetadata{})) + 3*mapHeaderBytes + stringBytes(len(id))
+	return structBytes(unsafe.Sizeof(cacheMetadata{})) + mapHeaderBytes + stringBytes(len(id))
 }
 
-// valueBytes is what a value takes in its metadata besides its entries in the
-// values and the indexes maps (valueEntryBytes): the Value, its bytes and its
-// index. The keys are constants, so they count nothing.
+// valueBytes is what a value takes in its metadata besides its entry in the
+// values map (valueEntryBytes): the Value, its bytes and its index. The keys are
+// constants, so they count nothing.
 func valueBytes(v *Value) int64 {
 	if v == nil {
 		return 0
@@ -95,10 +95,10 @@ func valueBytes(v *Value) int64 {
 	return structBytes(unsafe.Sizeof(Value{})) + heapmodel.AllocBytes(int64(cap(v.Value)), false) + stringBytes(len(v.Index))
 }
 
-// valueEntryBytes is what the entry of a value takes in the values map and in
-// the indexes map when they hold n entries each.
+// valueEntryBytes is what the entry of a value takes in the values map when it
+// holds n entries.
 func valueEntryBytes(n int) int64 {
-	return pointerMapLayout.Step(n) + stringMapLayout.Step(n)
+	return pointerMapLayout.Step(n)
 }
 
 // externalBytes is what an in-memory external value takes in its metadata

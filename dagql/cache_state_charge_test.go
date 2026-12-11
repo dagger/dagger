@@ -282,7 +282,7 @@ func TestEntryChargeFitsInTheByteTheSmallFieldsLeave(t *testing.T) {
 func TestStateStructuresAreTheSizeClassesTheirWeightsAre(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, int64(48), stateStructureBytes[stateSnapshots])
+	assert.Equal(t, int64(64), stateStructureBytes[stateSnapshots])
 	assert.Equal(t, int64(96), stateStructureBytes[stateLazy])
 	assert.Equal(t, int64(96), stateStructureBytes[stateCompleteParts])
 	// The flag of resultLazy's groups sits in the padding of its last word.
@@ -429,7 +429,7 @@ func TestStateChargeReadsTheSnapshotExtrasUnderPayloadMu(t *testing.T) {
 			s := res.snapshots.Load()
 			if i%2 == 0 {
 				s.ownerLinks = []PersistedSnapshotRefLink{{RefKey: "ref"}}
-				s.leaseCleanupRoles = map[snapshotOwnerKey]struct{}{{Path: "p"}: {}}
+				s.leaseCleanupRoles = []snapshotOwnerKey{{Path: "p"}}
 			} else {
 				s.ownerLinks, s.leaseCleanupRoles = nil, nil
 			}

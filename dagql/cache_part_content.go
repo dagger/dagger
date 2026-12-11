@@ -1019,8 +1019,8 @@ func (c *Cache) installChainPart(ctx context.Context, receiver AnyResult, source
 			gate := permit.gate
 			gate.mu.Lock()
 			var drain *DrainTicket
-			for _, group := range gate.groups {
-				if group.task == task && group.phase == LazyEvaluationPreparing && containsPart(group.writeSet, source.target) {
+			for _, entry := range gate.groups {
+				if group := entry.state; group.task == task && group.phase == LazyEvaluationPreparing && containsPart(group.writeSet, source.target) {
 					drain = group.drain
 					break
 				}
@@ -1050,7 +1050,7 @@ func (c *Cache) settlePart(ctx context.Context, row *sharedResult, address Persi
 	gate := row.partGateCell().loadOrCreate()
 	gate.mu.Lock()
 	key, _ := partAddressKey(address)
-	state := gate.outputs[key]
+	state := gate.outputs.get(key)
 	if state.task != ownerTask || state.installation != generation {
 		gate.mu.Unlock()
 		c.egraphMu.Unlock()
@@ -1064,7 +1064,7 @@ func (c *Cache) settlePart(ctx context.Context, row *sharedResult, address Persi
 	queue, err := c.retireFinalPartOffersLocked(ctx, row, address)
 	if err == nil {
 		state.phase = PartComplete
-		gate.outputs[key] = state
+		gate.outputs.set(key, state)
 		gate.revision++
 	}
 	gate.mu.Unlock()

@@ -2610,7 +2610,7 @@ func (c *Cache) resultSnapshotLeaseCleanup(res *sharedResult) OnReleaseFunc {
 		}
 		res.payloadMu.RLock()
 		if s := res.snapshots.Load(); s != nil {
-			for key := range s.leaseCleanupRoles {
+			for _, key := range s.leaseCleanupRoles {
 				seen[key] = struct{}{}
 			}
 		}
@@ -4046,9 +4046,13 @@ type resultSnapshots struct {
 	// derives links from the same object encode pass that produced the payload.
 	// They are not child-result deps. ownerLinks, linkIntent and
 	// leaseCleanupRoles are guarded by the entry's payloadMu.
-	ownerLinks        []PersistedSnapshotRefLink
-	linkIntent        *snapshotLinkIntent
-	leaseCleanupRoles map[snapshotOwnerKey]struct{}
+	ownerLinks []PersistedSnapshotRefLink
+	linkIntent *snapshotLinkIntent
+	// leaseCleanupRoles are the roles of the leases the entry may have, in the
+	// order they were added: a container adds one for its metadata, one for its root
+	// and one for each mount whose snapshot it does not borrow, and nothing else
+	// bounds them. Adding a role compares it with each one held.
+	leaseCleanupRoles []snapshotOwnerKey
 }
 
 // snapshotState returns res's snapshot state, making it if res has none.
@@ -4063,10 +4067,9 @@ func (res *sharedResult) snapshotState() *resultSnapshots {
 // addLeaseCleanupRoleLocked records that a lease of role key may need
 // removing when the entry leaves. Requires the entry's payloadMu.
 func (s *resultSnapshots) addLeaseCleanupRoleLocked(key snapshotOwnerKey) {
-	if s.leaseCleanupRoles == nil {
-		s.leaseCleanupRoles = map[snapshotOwnerKey]struct{}{}
+	if !slices.Contains(s.leaseCleanupRoles, key) {
+		s.leaseCleanupRoles = append(s.leaseCleanupRoles, key)
 	}
-	s.leaseCleanupRoles[key] = struct{}{}
 }
 
 // snapshotLinksLocked returns res's owner links and its link intent, or

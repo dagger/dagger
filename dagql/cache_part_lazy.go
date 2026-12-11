@@ -92,14 +92,14 @@ func (c *Cache) prepareEvaluatedParts(ctx context.Context, res AnyResult, demand
 	c.incrementIncomingOwnershipLocked(ctx, row)
 	p.receiver = row
 	original.gate.mu.Lock()
-	group := original.gate.groups[lazyGroupAddressKey(original.group)]
+	group := original.gate.groups.get(lazyGroupAddressKey(original.group))
 	if group == nil || group.phase != LazyEvaluationRunning || group.task != original.task {
 		// The evaluation this original began has ended, so no retry here can
 		// publish under it. When what it was to produce is installed, the part
 		// is there and there is nothing to publish. Otherwise the decision
 		// that began it selects again: from a source, or by evaluating anew.
 		key, _ := partAddressKey(demanded)
-		installed := key != "" && original.gate.outputs[key].phase != PartPending
+		installed := key != "" && original.gate.outputs.get(key).phase != PartPending
 		state := ownGroupState(group, original)
 		original.gate.mu.Unlock()
 		c.egraphMu.Unlock()

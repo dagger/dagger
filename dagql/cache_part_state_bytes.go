@@ -19,25 +19,13 @@ import (
 // the gate's own lock, and a group that runs later is counted by the measurement
 // that follows it (Cache.remeasurePayloadAfterLazy).
 
-// The slots of the gate's maps: a key and an element laid out as a struct.
-var (
-	gateOutputsLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
-		key   string
-		state partOutputState
-	}{}))}
-	gateGroupsLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
-		key   string
-		state *partLazyEvaluationState
-	}{}))}
-	gateWritersLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
-		key    *writerTicket
-		permit *PartPermit
-	}{}))}
-	gateReusableLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
-		key  string
-		seen partReuse
-	}{}))}
-)
+// The slots of the gate's map of reusable scopes: a key and an element laid out
+// as a struct. The outputs, groups and writers are slices, which take what their
+// capacity takes.
+var gateReusableLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
+	key  string
+	seen partReuse
+}{}))}
 
 // chanHeaderBytes is what the runtime allocates for a channel that carries no
 // elements, such as a writerTicket's or a task token's: its header (hchan).
@@ -75,8 +63,8 @@ func (host *PartHost) StateBytes() int64 {
 	return n
 }
 
-// stateBytes is the memory of the gate: its struct, its maps, and what its
-// entries keep alive.
+// stateBytes is the memory of the gate: its struct, its slices and its map of
+// reusable scopes, and what its entries keep alive.
 func (gate *PartWriterGate) stateBytes() int64 {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
@@ -91,14 +79,15 @@ func (gate *PartWriterGate) stateBytes() int64 {
 		}
 	}
 
-	n += gateOutputsLayout.Bytes(len(gate.outputs))
-	for key, state := range gate.outputs {
-		n += heapmodel.AllocBytes(int64(len(key)), false)
-		note(state.task)
+	n += heapmodel.AllocBytes(int64(cap(gate.outputs))*int64(unsafe.Sizeof(gateOutputEntry{})), true)
+	for _, entry := range gate.outputs {
+		n += heapmodel.AllocBytes(int64(len(entry.key)), false)
+		note(entry.state.task)
 	}
-	n += gateGroupsLayout.Bytes(len(gate.groups))
-	for key, state := range gate.groups {
-		n += heapmodel.AllocBytes(int64(len(key)), false)
+	n += heapmodel.AllocBytes(int64(cap(gate.groups))*int64(unsafe.Sizeof(gateGroupEntry{})), true)
+	for _, entry := range gate.groups {
+		n += heapmodel.AllocBytes(int64(len(entry.key)), false)
+		state := entry.state
 		if state == nil {
 			continue
 		}
@@ -113,17 +102,14 @@ func (gate *PartWriterGate) stateBytes() int64 {
 		}
 		note(state.task)
 	}
-	// The map of writers is made with the gate, and is a header while no writer
-	// holds a permit.
-	if gate.writers != nil {
-		n += gateWritersLayout.Bytes(len(gate.writers))
-		for _, permit := range gate.writers {
-			n += heapmodel.AllocBytes(int64(unsafe.Sizeof(writerTicket{})), true) + chanHeaderBytes
-			if permit != nil {
-				n += heapmodel.AllocBytes(int64(unsafe.Sizeof(PartPermit{})), true)
-				n += heapmodel.AllocBytes(int64(cap(permit.address.OutputPath))*int64(unsafe.Sizeof(PersistedRefPathElem{})), true)
-				note(permit.task)
-			}
+	// The writers are nil while no writer holds a permit.
+	n += heapmodel.AllocBytes(int64(cap(gate.writers))*int64(unsafe.Sizeof((*PartPermit)(nil))), true)
+	for _, permit := range gate.writers {
+		n += heapmodel.AllocBytes(int64(unsafe.Sizeof(writerTicket{})), true) + chanHeaderBytes
+		if permit != nil {
+			n += heapmodel.AllocBytes(int64(unsafe.Sizeof(PartPermit{})), true)
+			n += heapmodel.AllocBytes(int64(cap(permit.address.OutputPath))*int64(unsafe.Sizeof(PersistedRefPathElem{})), true)
+			note(permit.task)
 		}
 	}
 	if gate.reusable != nil {

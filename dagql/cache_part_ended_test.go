@@ -42,12 +42,12 @@ func endedGroupPublish(t *testing.T, installed bool) error {
 		}
 		gate := original.gate
 		gate.mu.Lock()
-		group := gate.groups[lazyGroupAddressKey(original.group)]
+		group := gate.groups.get(lazyGroupAddressKey(original.group))
 		if installed {
 			group.phase = LazyEvaluationEvaluated
 			key, err := partAddressKey(address)
 			require.NoError(t, err)
-			gate.outputs[key] = partOutputState{phase: PartOutputInstalled, task: original.task}
+			gate.outputs.set(key, partOutputState{phase: PartOutputInstalled, task: original.task})
 		} else {
 			group.phase = LazyEvaluationOpen
 		}

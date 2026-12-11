@@ -209,17 +209,17 @@ func TestAcquiredPartReuseConditions(t *testing.T) {
 
 	gate := row.writerGate()
 	gate.mu.Lock()
-	gate.outputs[key] = partOutputState{phase: PartOutputInstalled}
+	gate.outputs.set(key, partOutputState{phase: PartOutputInstalled})
 	gate.mu.Unlock()
 	require.False(t, reusable(), "an installed part that hasn't settled is joined, not reused")
 	gate.mu.Lock()
-	delete(gate.outputs, key)
-	gate.groups["whole"] = &partLazyEvaluationState{phase: LazyEvaluationRunning}
+	gate.outputs = nil
+	gate.groups.set("whole", &partLazyEvaluationState{phase: LazyEvaluationRunning})
 	gate.mu.Unlock()
 	require.False(t, reusable(), "nothing is reused while an evaluation of the row runs")
 	gate.mu.Lock()
-	delete(gate.groups, "whole")
-	gate.writers[&writerTicket{done: make(chan struct{})}] = &PartPermit{address: PersistedPartAddress{Part: "snapshot"}}
+	gate.groups = nil
+	gate.writers = gateWriters{&PartPermit{address: PersistedPartAddress{Part: "snapshot"}, ticket: &writerTicket{done: make(chan struct{})}}}
 	gate.mu.Unlock()
 	require.False(t, reusable(), "a part with a writer isn't reused")
 }
