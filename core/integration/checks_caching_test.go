@@ -16,6 +16,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -340,38 +341,127 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 	})
 }
 
-// A check over observed directories passes without running while what its work
-// read of them holds, however the work reached what read it.
+// observedChecksWorkspace is a workspace of a module whose checks use the
+// observed directory input in different ways, each recording that its body ran.
+// One reads it only through a function of the module reader.
+func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.34\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	exec := `container.from("` + alpineImage + `").withMountedObservedDirectory("/src", `
+	// The nonce keeps this test's runs, and its record of them, apart from any
+	// other's.
+	nonce := rand.Text()
+	runs := `container.from("` + alpineImage + `").withMountedCache("/runs", cacheVolume("observed-` + nonce + `"))`
+	return gitRepoBase(t, c).
+		WithEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", testCLIBinPath).
+		With(nonNestedDevEngine(c)).
+		WithNewFile("dagger.toml", "[modules.observed]\nsource = \"./observed\"\n").
+		WithNewFile("reader/dagger-module.toml", toml("reader")).
+		WithNewFile("reader/main.dang", "# "+nonce+"\n"+`type Reader {
+  """Returns a directory it chooses by what it reads of src."""
+  pub choose(src: ObservedDirectory!): Directory! {
+    let read = `+exec+`src).withExec(["cat", "/src/read"]).stdout
+    if (read == "one") { directory } else { directory.withNewFile("other", "") }
+  }
+}`).
+		WithNewFile("observed/dagger-module.toml", toml("observed")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
+		WithNewFile("observed/main.dang", "# "+nonce+"\n"+`type Observed {
+  let data: ObservedDirectory!
+  let again: ObservedDirectory!
+
+  new(ws: Workspace!) {
+    self.data = ws.directory("input").observed
+    self.again = ws.directory(ws.file("which").contents).observed
+    self
+  }
+
+  """Its exec reaches it only as a string."""
+  pub scalar: Void @check {
+    record("scalar")
+    run("cat /src/read").stdout
+    null
+  }
+
+  """Reads the data only through another module's function."""
+  pub inner(other: Directory! @defaultPath(path: "/other")): Void @check {
+    record("inner")
+    reader.choose(data).entries
+    other.file("value").contents
+    null
+  }
+
+  """Passes though an exec of it failed."""
+  pub rescued: Void @check {
+    record("rescued")
+    let failure: String = { run("cat /src/read; exit 1").sync; "" } rescue { err: Error! => err.message }
+    null
+  }
+
+  """Passes only while the two observed directories are one."""
+  pub twins: Void @check {
+    record("twins")
+    if (data.id != again.id) { raise "twins differ" }
+    null
+  }
+
+  """Lists the checks that ran, one line each time."""
+  pub runs(at: String!): String! {
+    `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
+  }
+
+  let run(script: String!): Container! {
+    `+exec+`data).withExec(["sh", "-c", script])
+  }
+
+  let record(name: String!): Void {
+    `+runs+`.withEnvVariable("AT", currentTimestamp).withExec(["sh", "-c", "echo " + name + " >> /runs/log"]).sync
+    null
+  }
+}`)
+}
+
+// A check over an observed directory passes without running while what its work
+// read of the directory holds.
 func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
-	env, err := checksTestEnv(t, c)
-	require.NoError(t, err)
-	mod := checkCachingModule(env, "check-observed")
-	// The module's data is "read" and "unread"; other is an ordinary input.
-	with := func(read, unread, other string) *core.Container {
-		return mod.
-			WithNewFile("/work/input/read", read).
-			WithNewFile("/work/input/unread", unread).
-			WithNewFile("/work/other/value", other)
+	base := observedChecksWorkspace(t, c)
+	// ran runs every check in a new session and returns those whose bodies ran,
+	// once for each time. input holds the files read and unread, and copy only
+	// the one read.
+	seen := 0
+	ran := func(read, unread, other, which string) []string {
+		out, err := base.
+			WithNewFile("input/read", read).
+			WithNewFile("input/unread", unread).
+			WithNewFile("copy/read", read).
+			WithNewFile("other/value", other).
+			WithNewFile("which", which).
+			WithEnvVariable("XDG_STATE_HOME", "/tmp").
+			WithMountedTemp("/tmp").
+			WithEnvVariable("CACHE_BUST", rand.Text()).
+			// A check that fails doesn't stop the count.
+			WithExec([]string{"sh", "-c", "dagger --progress=report check >&2; dagger call observed runs --at=" + rand.Text()}, core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+			}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		all := strings.Fields(out)
+		require.GreaterOrEqual(t, len(all), seen)
+		names := slices.Sorted(slices.Values(all[seen:]))
+		seen = len(all)
+		return names
 	}
-	// check runs the check in a new session and returns how often its body has
-	// run by then.
-	check := func(name string, ctr *core.Container) string {
-		checkCachingRun(ctx, t, ctr, core.ReturnTypeSuccess, "check", name)
-		return checkCachingRuns(ctx, t, ctr, "--name", name)
-	}
 
-	require.Equal(t, "1", check("scalar", with("one", "one", "a")))
-	require.Equal(t, "1", check("scalar", with("one", "two", "a")), "an unread file changed")
-	require.Equal(t, "2", check("scalar", with("two", "two", "a")), "the file its exec read changed")
-
-	require.Equal(t, "1", check("inner", with("one", "one", "a")))
-	// The check runs again for its other input, and the function it calls
-	// doesn't: the check keeps what that function's exec read.
-	require.Equal(t, "2", check("inner", with("one", "one", "b")))
-	require.Equal(t, "2", check("inner", with("one", "two", "b")), "an unread file changed")
-	require.Equal(t, "3", check("inner", with("two", "two", "b")), "the file the function's exec read changed")
-
-	require.Equal(t, "1", check("rescue", with("one", "one", "a")))
-	require.Equal(t, "2", check("rescue", with("one", "two", "a")), "a failed exec may have read anything")
+	require.Equal(t, []string{"inner", "rescued", "scalar", "twins"}, ran("one", "one", "a", "input"))
+	// Only inner takes other. The function it calls takes the same data, so it
+	// doesn't run again, and inner keeps what it had read.
+	require.Equal(t, []string{"inner"}, ran("one", "one", "b", "input"))
+	// A failed exec may have read anything.
+	require.Equal(t, []string{"rescued"}, ran("one", "two", "b", "input"), "an unread file changed")
+	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("two", "two", "b", "input"), "the file read changed")
+	// copy has no unread file, so the two are no longer one, which twins tells
+	// without reading either.
+	require.Contains(t, ran("two", "two", "b", "copy"), "twins")
 }

@@ -15,6 +15,10 @@ import (
 // hold observed directories therefore collects the results its work is
 // handed, and gives its own result what their records say was read of those
 // directories (CollectObservedReads).
+//
+// Only a record says what was not read. A result of a call that may read, with
+// no record of its run, such as one from the remote cache, counts as having
+// read all of every observed directory the call took.
 
 // observedTypes names the types of the results that are observed directories.
 var observedTypes sync.Map
@@ -23,6 +27,33 @@ var observedTypes sync.Map
 // directories that only runs which record what they read may read.
 func ObservedType(name string) {
 	observedTypes.Store(name, struct{}{})
+}
+
+// observedRuns names the fields, as "Type.field", whose runs may read observed
+// directories their calls take.
+var observedRuns sync.Map
+
+// ObservedRun declares that the run of the field named field that returns the
+// type named typeName records what it reads of observed directories. A module's
+// functions always may read.
+func ObservedRun(typeName, field string) {
+	observedRuns.Store(typeName+"."+field, struct{}{})
+}
+
+// isObservedRun reports whether running call may read an observed directory it
+// takes.
+func isObservedRun(call *ResultCall) bool {
+	if call == nil || call.Kind != ResultCallKindField {
+		return false
+	}
+	if call.Module != nil {
+		return true
+	}
+	if call.Type == nil {
+		return false
+	}
+	_, ok := observedRuns.Load(call.Type.NamedType + "." + call.Field)
+	return ok
 }
 
 // isObservedDirectory reports whether res is an observed directory.
@@ -35,11 +66,12 @@ func isObservedDirectory(res *sharedResult) bool {
 	return ok
 }
 
-// setObservedBelowLocked records whether res is an observed directory or
-// depends on one, from its deps, and reports whether that changed. Walks for
-// observed records follow only such results. Requires egraphMu for writing.
+// setObservedBelowLocked records whether a walk for observed records goes
+// through res: it is an observed directory, has a record, or depends on a
+// result of which that is so. It reports whether that changed. Requires egraphMu
+// for writing.
 func (c *Cache) setObservedBelowLocked(res *sharedResult) bool {
-	below := isObservedDirectory(res) || slices.ContainsFunc(res.deps, func(id sharedResultID) bool {
+	below := isObservedDirectory(res) || c.observedByResult[res.id] != nil || slices.ContainsFunc(res.deps, func(id sharedResultID) bool {
 		dep := c.resultsByID[id]
 		return dep != nil && dep.observedBelow()
 	})
@@ -158,7 +190,7 @@ func (frame *ResultCall) inputResultIDs() []sharedResultID {
 }
 
 // walkObservedLocked calls visit once for each result among ids and what they
-// depend on that is an observed directory or depends on one. Requires egraphMu.
+// depend on that is observedBelow. Requires egraphMu.
 func (c *Cache) walkObservedLocked(ids []sharedResultID, visit func(*sharedResult)) {
 	seen := map[sharedResultID]struct{}{}
 	for queue := slices.Clone(ids); len(queue) > 0; {
@@ -210,25 +242,30 @@ func (c *Cache) ObservedInputs(ctx context.Context, call *ResultCall) ([]digest.
 // CollectObservedReads returns what the work handed to collector read of each
 // of the observed directories in sources: the union of what the records of
 // those results, and of what they depend on, say. A directory's reads are not
-// complete if any run that observed it didn't see them all, or a call that
-// took it failed.
+// complete if any run that observed it didn't see them all, a run that took it
+// left no record, or a call that took it failed.
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) ([]ObservedReads, error) {
 	handed, failed := collector.ids()
 	var found []ObservedReads
 	read := c.readLockGraphGathered(ctx, workOther)
 	c.walkObservedLocked(handed, func(res *sharedResult) {
-		if entry := c.observedByResult[res.id]; entry != nil {
+		entry := c.observedByResult[res.id]
+		if entry != nil {
 			found = append(found, entry.record.Reads...)
 			found = append(found, entry.record.Also...)
+		}
+		if call := res.loadResultCall(); isObservedRun(call) && (entry == nil || !entry.record.Ran) {
+			failed = append(failed, call.inputResultIDs()...)
 		}
 	})
 	read.Unlock()
 
-	failedSources, err := c.observedDirectories(ctx, failed)
+	// What a failed call, or a run with no record, took may all have been read.
+	unknown, err := c.observedDirectories(ctx, failed)
 	if err != nil {
 		return nil, err
 	}
-	for _, source := range failedSources {
+	for _, source := range unknown {
 		found = append(found, ObservedReads{Source: source})
 	}
 

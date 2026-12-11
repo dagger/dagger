@@ -41,6 +41,9 @@ type ObservedRecord struct {
 	// observed directories they took (CollectObservedReads). A lookup doesn't
 	// go by it.
 	Also []ObservedReads `json:"also,omitempty"`
+	// Ran is set once the run of the result's own call, one that may read
+	// (ObservedRun), has recorded: what it read is in Reads and Also.
+	Ran bool `json:"ran,omitempty"`
 }
 
 // ObservedReads is what a run read of one directory, as paths in it.
@@ -253,6 +256,7 @@ func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, als
 	}
 	if record != nil {
 		next = *record
+		next.Ran = true
 		also = mergeObservedReads(record.Also, also)
 	}
 	next.Also = also
@@ -274,6 +278,8 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 		c.observedByResult = make(map[sharedResultID]*observedEntry)
 	}
 	c.observedByResult[res.id] = entry
+	// A walk for records goes through every result that has one.
+	c.cascadeObservedBelowLocked(res)
 	key := entry.record.Key
 	if key == "" {
 		return
@@ -322,6 +328,23 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 		delete(c.observedByKey, key)
 	} else {
 		c.observedByKey[key] = left
+	}
+}
+
+// dropObservedRunLocked takes what the run of res's value recorded, as when the
+// value goes and the entry stays. What the calls that returned the entry read
+// stays: they still find it. Requires egraphMu for writing.
+func (c *Cache) dropObservedRunLocked(res *sharedResult) {
+	entry := c.observedByResult[res.id]
+	if entry == nil {
+		return
+	}
+	c.dropObservedLocked(res)
+	if len(entry.record.Also) == 0 {
+		return
+	}
+	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also}); err == nil {
+		c.holdObservedLocked(res, left)
 	}
 }
 
