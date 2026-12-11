@@ -278,11 +278,27 @@ type daggerSession struct {
 
 	lockFiles  map[workspaceLockKey]*workspaceLockState
 	lockFileMu sync.RWMutex
+	// remoteLocks is guarded by lockFileMu.
+	remoteLocks map[remoteLockKey]*remoteLockState
 }
 
 type workspaceLockKey struct {
 	ownerClientID string
 	lockPath      string
+}
+
+// remoteLockKey names the lock of a remote Git workspace.
+type remoteLockKey struct {
+	// root is the result ID of the tree that holds the lock.
+	root     uint64
+	lockPath string
+}
+
+type remoteLockState struct {
+	// mu is held while the lock is read, so lookups made at once read it once.
+	mu sync.Mutex
+	// lock is nil until it has been read, and is not changed after that.
+	lock *workspace.Lock
 }
 
 type workspaceLockState struct {
@@ -3678,7 +3694,7 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 		return nil, false, err
 	}
 	if !requireWritable {
-		lock, ok, err := readRemoteWorkspaceLock(ctx, client.workspace)
+		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
 			return lock, ok, err
 		}
@@ -3890,12 +3906,13 @@ func readWorkspaceLockState(ctx context.Context, bk interface {
 	return lock, nil
 }
 
-// readRemoteWorkspaceLock reads the lock committed with a remote Git
+// remoteWorkspaceLock returns a copy of the lock committed with a remote Git
 // workspace. The workspace's tree, config and lock all come from the one
 // commit its selector resolved to when the session loaded it, so the lock
 // applies whether the selector named that commit or a branch or tag. Nothing
-// writes back to it.
-func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspace.Lock, bool, error) {
+// writes back to it, so the session reads it once for each tree. ok is false
+// for any other workspace.
+func (sess *daggerSession) remoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (_ *workspace.Lock, ok bool, _ error) {
 	if ws == nil || ws.LockFile == "" {
 		return nil, false, nil
 	}
@@ -3907,6 +3924,50 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if root.Self() == nil {
 		return nil, true, fmt.Errorf("remote Git workspace has no root filesystem")
 	}
+	rootID, err := root.ID()
+	if err != nil {
+		return nil, true, fmt.Errorf("remote Git workspace root filesystem: %w", err)
+	}
+	key := remoteLockKey{root: rootID.EngineResultID(), lockPath: ws.LockFile}
+	lock, err := sess.keptRemoteLock(key, func() (*workspace.Lock, error) {
+		return readRemoteWorkspaceLock(ctx, ws, root)
+	})
+	return lock, true, err
+}
+
+// keptRemoteLock returns a copy of the session's lock for key, loading it if
+// the session has none. A failed load keeps nothing: the next lookup loads
+// again. load reads the tree through dagql, so it runs without lockFileMu,
+// which a lookup made on the way would take again.
+func (sess *daggerSession) keptRemoteLock(key remoteLockKey, load func() (*workspace.Lock, error)) (*workspace.Lock, error) {
+	sess.lockFileMu.Lock()
+	state := sess.remoteLocks[key]
+	if state == nil {
+		state = &remoteLockState{}
+		if sess.remoteLocks == nil {
+			sess.remoteLocks = make(map[remoteLockKey]*remoteLockState)
+		}
+		sess.remoteLocks[key] = state
+	}
+	sess.lockFileMu.Unlock()
+
+	state.mu.Lock()
+	lock := state.lock
+	if lock == nil {
+		var err error
+		if lock, err = load(); err != nil {
+			state.mu.Unlock()
+			return nil, err
+		}
+		state.lock = lock
+	}
+	state.mu.Unlock()
+	return lock.Clone()
+}
+
+// readRemoteWorkspaceLock reads the lock from the tree of a remote Git
+// workspace, root.
+func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace, root dagql.ObjectResult[*core.Directory]) (*workspace.Lock, error) {
 	var statFS core.StatFS = &core.DirectoryStatFS{Dir: root}
 	readFile := func(ctx context.Context, path string) ([]byte, error) {
 		return core.DirectoryReadFile(ctx, root, path)
@@ -3914,8 +3975,7 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if fs, ok := ws.GitSparseTreeFS(); ok {
 		statFS, readFile = fs, fs.ReadFile
 	}
-	lock, err := readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
-	return lock, true, err
+	return readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
 }
 
 func readWorkspaceLockFromTree(
