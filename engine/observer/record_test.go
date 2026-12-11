@@ -127,3 +127,16 @@ func TestDigestFailsRatherThanGuess(t *testing.T) {
 	}, Paths{Looked: []string{"go.mod"}})
 	require.ErrorIs(t, err, os.ErrPermission)
 }
+
+// A record can't keep a name that is not UTF-8, so it keeps none of the run's.
+func TestClassifyRefusesNamesNotUTF8(t *testing.T) {
+	root := testTree(t)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "pkg", "\xfe"), nil, 0o644))
+	for _, reads := range []Reads{
+		{Looked: []string{"sub/pkg/\xfe"}},
+		{Looked: []string{"sub/pkg/\xff"}},
+	} {
+		_, err := Classify(root, "sub", reads)
+		require.ErrorContains(t, err, "not UTF-8")
+	}
+}
