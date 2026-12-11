@@ -303,11 +303,10 @@ func (files *GitTreeFiles) writeSparseDirs(snapshotRoot string) error {
 // snapshot, fetching only them. It holds the blobless mirror for all of it,
 // since reading the mirror is all it does, and for few files.
 //
-// The result has no content digest. A subdirectory of a tree with one is hashed
-// by its own files, so a view into this tree would count as the same as a view
-// into the full tree, while a symlink in it can't reach what the full tree's
-// can. Only what's copied out of it, which holds its whole selection, is
-// identified by content.
+// The result has no content digest, since it holds only part of the commit's
+// files: what a view into it holds, and what a symlink in it leads to, isn't
+// what the same view into the full tree does. Only what's copied out of it,
+// which holds its whole selection, is identified by content.
 func (ref *RemoteGitRef) SparseTree(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -568,11 +567,14 @@ const (
 
 // ReadSource picks where a copy of the directory dir with this filter gets
 // exactly what it gets from the full tree. A sparse tree serves it when dir is
-// a real directory of the tree, reached through no symlink, and the filter
-// selects less than all that dir holds: this one if it holds every selected
-// file and every .gitignore a gitignore filter reads, and otherwise one of the
-// read's own. A dir the commit doesn't have, which fails the same way in both,
-// is read from this one as well.
+// a real directory of the tree, reached through no symlink: this one if it
+// holds every selected file and every .gitignore a gitignore filter reads, and
+// otherwise one of the read's own. A filter that selects every file in dir is
+// no different. The copy is rooted at /, so a symlink in dir that leads out of
+// it is a link there from either tree. Its content digest is the hash of its
+// files, and that of a view of dir in the full tree also holds where dir is
+// rooted, so the two are never one result. A dir the commit doesn't have, which
+// fails the same way in both, is read from this one as well.
 //
 // It reads the tree's list, once a session. So a read that runs on an engine
 // holding the tree only as another engine's record unpacks the tree here,
@@ -603,12 +605,6 @@ func (m *gitSparseManifest) readSource(dir string, filter CopyFilter) (GitSparse
 	selected, err := m.tree.SelectedFiles(dir, layercopy.Filter{Include: filter.Include, Exclude: filter.Exclude})
 	if err != nil {
 		return GitSparseReadFull, err
-	}
-	// A copy of everything in dir has the content digest of dir itself, so one
-	// can stand in for the other. A view of dir in the full tree can follow a
-	// symlink out of it, which a copy can't, so the view must exist first.
-	if len(selected) == m.tree.FileCount(dir) {
-		return GitSparseReadFull, nil
 	}
 	if filter.Gitignore {
 		ignoresHeld, ok := m.gitignoresHeld(dir)
