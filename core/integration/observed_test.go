@@ -40,6 +40,13 @@ func (ObservedSuite) TestOnlyAnExecReadsTheMount(ctx context.Context, t *testctx
 	require.NoError(t, err)
 	require.Equal(t, "go.mod\nsub\n", out)
 
+	// A mount nested in an observed one is read as usual, however the path to
+	// it is spelled.
+	nested := mounted.WithMountedDirectory("/src/sub", query.Directory().WithNewFile("file", "nested"))
+	out, err = nested.File("/src/./sub/file").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "nested", out)
+
 	_, err = query.Container().From(alpineImage).WithMountedObservedDirectory("/", src.Observed()).Sync(ctx)
 	requireErrOut(t, err, "cannot mount an observed directory at the container's root")
 

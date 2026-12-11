@@ -7166,23 +7166,6 @@ func (mnt *ContainerMount) unchangedByExec() bool {
 	return mnt.Readonly || mnt.Observed
 }
 
-// inObservedMount reports whether containerPath is at or under an observed
-// mount, with no other mount between. The path counts as what it names, as
-// whatever reads it resolves it.
-func (container *Container) inObservedMount(containerPath string) bool {
-	if container.observedMount() == nil {
-		return false
-	}
-	containerPath = path.Clean(containerPath)
-	for i := len(container.Mounts) - 1; i >= 0; i-- {
-		mnt := &container.Mounts[i]
-		if rest, ok := strings.CutPrefix(containerPath, path.Clean(mnt.Target)); ok && (rest == "" || rest[0] == '/') {
-			return mnt.Observed
-		}
-	}
-	return false
-}
-
 // observedMount returns one of the container's observed mounts, if it has any.
 func (container *Container) observedMount() *ContainerMount {
 	for i := range container.Mounts {
@@ -7201,8 +7184,12 @@ func locatePath(
 ) (*ContainerMount, string, error) {
 	containerPath = absPath(container.Config.WorkingDir, containerPath)
 
-	if container.inObservedMount(containerPath) {
-		return nil, "", observedMountError(containerPath)
+	// With an observed mount, a path counts as what it names, as whatever
+	// reads it resolves it: another spelling of a path in the mount must not
+	// pass for one outside it.
+	observed := container.observedMount() != nil
+	if observed {
+		containerPath = path.Clean(containerPath)
 	}
 
 	// NB(vito): iterate in reverse order so we'll find deeper mounts first
@@ -7210,8 +7197,17 @@ func locatePath(
 		// Look at each mount in place: only the match is copied, so a
 		// container with many mounts costs no allocation per mount passed.
 		mnt := &container.Mounts[i]
+		target := mnt.Target
+		if observed {
+			target = path.Clean(target)
+		}
 
-		if rest, ok := strings.CutPrefix(containerPath, mnt.Target); ok && (rest == "" || rest[0] == '/') {
+		if rest, ok := strings.CutPrefix(containerPath, target); ok && (rest == "" || rest[0] == '/') {
+			// No record would hold a read of an observed mount.
+			if mnt.Observed {
+				return nil, "", observedMountError(containerPath)
+			}
+
 			if mnt.TmpfsSource != nil {
 				return nil, "", fmt.Errorf("%s: cannot retrieve path from tmpfs", containerPath)
 			}
