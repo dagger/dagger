@@ -8541,6 +8541,22 @@ func (fe *frontendPretty) EncodedIDForCallDigest(digest string) (string, error) 
 	return encoded, err
 }
 
+// AgentHandlesNamedBy lists the agent handles a call's recipe names, on the
+// event loop for the same reason AgentRestorePlan is.
+func (fe *frontendPretty) AgentHandlesNamedBy(digest string) ([]string, error) {
+	var (
+		handles []string
+		err     error
+	)
+	done := make(chan struct{})
+	fe.dispatch(func() {
+		defer close(done)
+		handles, err = fe.db.AgentHandlesNamedBy(digest)
+	})
+	<-done
+	return handles, err
+}
+
 func loadIDFromSpan(span *dagui.Span) (string, error) {
 	callID, err := span.CallID()
 	if err != nil {

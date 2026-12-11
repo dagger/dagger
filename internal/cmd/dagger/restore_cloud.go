@@ -275,7 +275,7 @@ func observedRestorePlan(fe archiveFrontend, req traceRestore, calls map[string]
 			return "", err
 		}
 		return fe.EncodedIDForCallDigest(digest)
-	}}
+	}, named: fe.AgentHandlesNamedBy}
 	agents, edges, err := fe.AgentControl()
 	if err != nil {
 		return plan, nil, err

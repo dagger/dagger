@@ -44,16 +44,23 @@ type archiveFrontend interface {
 type appliedRestorePlan struct {
 	plan    []dagui.AgentRestore
 	rebuild func(string) (string, error)
+	named   func(string) ([]string, error)
 }
 
 func (p appliedRestorePlan) AgentRestorePlan() []dagui.AgentRestore          { return p.plan }
 func (p appliedRestorePlan) EncodedIDForCallDigest(d string) (string, error) { return p.rebuild(d) }
+func (p appliedRestorePlan) AgentHandlesNamedBy(d string) ([]string, error) {
+	if p.named == nil {
+		return nil, errors.New("this restore source cannot read recipes")
+	}
+	return p.named(d)
+}
 
 // appliedArchivePlan selects the sealed roster from the applied bootstrap. The
 // engine verified the roster against its producer witness when it sealed the
 // archive.
 func appliedArchivePlan(fe idtui.AgentRestorer, completion archive.Completion) (appliedRestorePlan, []agentcontrol.Subscription, error) {
-	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
+	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest, named: fe.AgentHandlesNamedBy}
 	agents, edges, err := fe.AgentControl()
 	if err != nil {
 		return plan, nil, err
