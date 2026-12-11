@@ -605,6 +605,56 @@ func TestCacheObservedBorrowedResult(t *testing.T) {
 		require.Equal(t, []ObservedReads{reads(sources, "a", "b")}, got)
 	})
 
+	// What the work gets by the handle of a result, with no call of its own that
+	// made it, as a client in an exec does, came with its own history as well.
+	t.Run("loaded by its handle", func(t *testing.T) {
+		w := newObservedTestWork(t)
+		source, sources := w.source("source")
+		execA := w.exec(w.session, source, "a", reads(sources, "a"))
+		contentsA := w.contents(w.session, w.emptyFile(w.session, execA))
+		uses := observedTestFrame("uses", "String", contentsA)
+		wrapper := w.get(w.session, uses, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(String("uses"), uses)
+		})
+
+		collector := NewObservedCollector(w.session, nil)
+		work := WithObservedCollector(w.session, collector)
+		loaded, err := w.cache.LoadResultByResultID(work, "session", w.srv, uint64(wrapper.cacheSharedResult().id))
+		require.NoError(t, err)
+		require.Equal(t, wrapper.cacheSharedResult().id, loaded.cacheSharedResult().id)
+		execB := w.exec(work, source, "b", reads(sources, "b"))
+		contentsB := w.contents(work, w.emptyFile(work, execB))
+		require.Equal(t, contentsA.cacheSharedResult().id, contentsB.cacheSharedResult().id)
+
+		got, _, err := w.cache.CollectObservedReads(w.session, collector, []digest.Digest{sources})
+		require.NoError(t, err)
+		require.Equal(t, []ObservedReads{reads(sources, "a", "b")}, got)
+	})
+
+	// A client in an exec that is answered with a result another made from an
+	// observed directory, and took nothing of one itself, has read none: the exec
+	// that it is in keeps its identity, with no directory it names.
+	t.Run("borrowed from an observed directory", func(t *testing.T) {
+		w := newObservedTestWork(t)
+		source, sources := w.source("source")
+		execA := w.exec(w.session, source, "a", reads(sources, "a"))
+		contentsA := w.contents(w.session, w.emptyFile(w.session, execA))
+
+		collector := NewObservedCollector(w.session, nil)
+		work := WithObservedCollector(w.session, collector)
+		plain := observedTestFrame("plain", "String", nil)
+		ordinary := w.get(work, plain, func(context.Context) (AnyResult, error) {
+			return NewResultForCall(String("plain"), plain)
+		})
+		contents := w.contents(work, w.emptyFile(work, ordinary))
+		require.Equal(t, contentsA.cacheSharedResult().id, contents.cacheSharedResult().id)
+
+		got, unknown, err := w.cache.HandedObservedReads(w.session, collector, nil)
+		require.NoError(t, err)
+		require.False(t, unknown)
+		require.Empty(t, got)
+	})
+
 	// An exec or a function answered with another's run never ran for this work,
 	// and its record does not name this call: all of what the call took may have
 	// been read.
@@ -630,6 +680,7 @@ func TestCacheObservedBorrowedResult(t *testing.T) {
 type observedTestWork struct {
 	t       *testing.T
 	cache   *Cache
+	srv     *Server
 	session context.Context
 }
 
@@ -637,7 +688,8 @@ func newObservedTestWork(t *testing.T) observedTestWork {
 	ctx := cacheTestContext(t.Context())
 	c, err := NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
-	return observedTestWork{t: t, cache: c, session: currentEntryTestSession(ctx, c, "session")}
+	srv := newDagqlServerForTest(t, &persistCodecRoot{})
+	return observedTestWork{t: t, cache: c, srv: srv, session: currentEntryTestSession(ctx, c, "session")}
 }
 
 func (w observedTestWork) get(ctx context.Context, frame *ResultCall, resolve func(context.Context) (AnyResult, error)) AnyResult {
