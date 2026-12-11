@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
@@ -73,6 +74,9 @@ func Load() (*Tracer, error) {
 	if err := ebpfutil.Prepare(); err != nil {
 		return nil, err
 	}
+	// Loading reads the kernel's type information, which the library then keeps,
+	// about 12 MB. Nothing here reads it again.
+	defer btf.FlushKernelSpec()
 	nonce := make([]byte, 8)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
