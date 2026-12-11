@@ -12,8 +12,9 @@ import (
 )
 
 func TestMountedLazyRepresentations(t *testing.T) {
-	for _, file := range []bool{false, true} {
-		t.Run(map[bool]string{false: "Directory", true: "File"}[file], func(t *testing.T) {
+	for _, kind := range []string{"Directory", "ObservedDirectory", "File"} {
+		file, observed := kind == "File", kind == "ObservedDirectory"
+		t.Run(kind, func(t *testing.T) {
 			ctx, store, cache, srv, _ := executionFixture(t)
 			ref, _ := store.Build(t, nil, "selected/payload", "mount bytes")
 			parent := attachTransferObject(t, ctx, cache, srv, "operation-execution", "parent", NewContainer(Platform{OS: "linux", Architecture: "amd64"}))
@@ -34,9 +35,12 @@ func TestMountedLazyRepresentations(t *testing.T) {
 					ctr.Mounts = ctr.Mounts.With(ContainerMount{Target: "/target", FileSource: new(LazyAccessor[*File, *Container])})
 					return ctr, op, "withMountedFile"
 				}
-				op := &ContainerWithMountedDirectoryLazy{LazyState: NewLazyState(), Parent: parent, Source: sourceDir, Target: "/target", Readonly: true}
+				op := &ContainerWithMountedDirectoryLazy{LazyState: NewLazyState(), Parent: parent, Source: sourceDir, Target: "/target", Readonly: !observed, Observed: observed}
 				ctr.Lazy = op
-				ctr.Mounts = ctr.Mounts.With(ContainerMount{Target: "/target", Readonly: true, DirectorySource: new(LazyAccessor[*Directory, *Container])})
+				ctr.Mounts = ctr.Mounts.With(ContainerMount{Target: "/target", Readonly: !observed, Observed: observed, DirectorySource: new(LazyAccessor[*Directory, *Container])})
+				if observed {
+					return ctr, op, "withMountedObservedDirectory"
+				}
 				return ctr, op, "withMountedDirectory"
 			}
 			for _, mode := range []string{"pending", "evaluated"} {
@@ -57,7 +61,8 @@ func TestMountedLazyRepresentations(t *testing.T) {
 					var saved persistedContainerWithMountedDirectoryLazy
 					require.NoError(t, json.Unmarshal(payload.LazyJSON, &saved))
 					require.Equal(t, "/target", saved.Target)
-					require.Equal(t, !file, saved.Readonly)
+					require.Equal(t, !file && !observed, saved.Readonly)
+					require.Equal(t, observed, saved.Observed)
 					parentID, _ := cache.PersistedResultID(parent)
 					sourceID, _ := cache.PersistedResultID(sourceDir)
 					if file {
@@ -79,7 +84,8 @@ func TestMountedLazyRepresentations(t *testing.T) {
 						require.NoError(t, private.runLazyGroup(ctx, fresh.(LazyContainerParts), ContainerLazyGroupWrite))
 						mount := private.mountAt("/target")
 						require.NotNil(t, mount)
-						require.Equal(t, !file, mount.Readonly)
+						require.Equal(t, !file && !observed, mount.Readonly)
+						require.Equal(t, observed, mount.Observed)
 						var snapshot bkcache.ImmutableRef
 						if file {
 							value, _ := mount.FileSource.Peek()

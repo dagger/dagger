@@ -163,7 +163,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`The path of the directory to retrieve (e.g., "./src").`),
 				dagql.Arg("expand").Doc(`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
-				dagql.Arg("resolveBrokenSymlinks").Doc(`Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, socket, and observed directory mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.`).View(AfterVersion("v1.0.0-beta.26")),
+				dagql.Arg("resolveBrokenSymlinks").Doc(`Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.`).View(AfterVersion("v1.0.0-beta.26")),
 			),
 
 		dagql.NodeFunc("file", s.file).FollowsFromInputs().
@@ -2944,12 +2944,18 @@ func (s *containerSchema) withMountedObservedDirectory(ctx context.Context, pare
 	if err != nil {
 		return nil, err
 	}
-	path, err := expandEnvVar(ctx, parent.Self(), args.Path, args.Expand)
+	expanded, err := expandEnvVar(ctx, parent.Self(), args.Path, args.Expand)
 	if err != nil {
 		return nil, err
 	}
+	// Reads of the mount are refused by its path, so it is kept in the one
+	// form a path under it begins with.
+	target := path.Clean(absPath(parent.Self().Config.WorkingDir, expanded))
+	if target == "/" {
+		return nil, fmt.Errorf("container withMountedObservedDirectory: cannot mount an observed directory at the container's root")
+	}
 	return containerWithDirectoryMount(parent, &core.ContainerWithMountedDirectoryLazy{
-		Target:   absPath(parent.Self().Config.WorkingDir, path),
+		Target:   target,
 		Source:   observed.Self().Directory,
 		Owner:    args.Owner,
 		Observed: true,

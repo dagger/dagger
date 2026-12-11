@@ -178,6 +178,10 @@ func followsResults(t *testing.T, e *followsTestEngine) map[string]string {
 	out["Container.withoutWorkdir"] = e.ctrState(e.ctr(c, "withoutWorkdir"))
 	mounted := e.ctr(c, "withMountedDirectory", followsArg("path", str("/m")), followsArg("source", followsID(t, base)))
 	out["Container.withMountedDirectory"] = e.ctrState(mounted) + " /m=" + e.digest(e.dir(mounted, "directory", followsArg("path", str("/m"))))
+	var observed dagql.ObjectResult[*core.ObservedDirectory]
+	require.NoError(t, e.srv.Select(e.ctx, base, &observed, dagql.Selector{Field: "observed"}))
+	out["Directory.observed"] = e.digest(observed.Self().Directory)
+	out["Container.withMountedObservedDirectory"] = e.ctrState(e.ctr(c, "withMountedObservedDirectory", followsArg("path", str("/o")), followsArg("source", followsID(t, observed))))
 	mountedFile := e.ctr(c, "withMountedFile", followsArg("path", str("/mf.txt")), followsArg("source", followsID(t, a)))
 	out["Container.withMountedFile"] = e.ctrState(mountedFile) + " /mf.txt=" + e.digest(e.file(mountedFile, "file", followsArg("path", str("/mf.txt"))))
 	mountedFiles := e.ctr(c, "withMountedFiles", followsArg("path", str("/mfs")), followsArg("sources", dagql.ArrayInput[dagql.ID[*core.File]]{followsID(t, a)}))

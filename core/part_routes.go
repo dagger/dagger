@@ -381,7 +381,7 @@ func decodeContainerRecipeRoute(field string, raw json.RawMessage) (containerRec
 			return route, err
 		}
 		route.volatileCacheHit = p.VolatileCacheHitParentResultID != 0
-	case "withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
+	case "withMountedDirectory", "withMountedObservedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
 		var p struct {
 			Target string `json:"target"`
 		}
@@ -417,7 +417,7 @@ func containerRecipeGroups(field string, route containerRecipeRoute, ctr *Contai
 		return (&ContainerExecLazy{}).ContainerLazyGroups(context.Background(), ctr, parts)
 	case "from", "withRootfs":
 		return (&ContainerFromImageRefLazy{}).ContainerLazyGroups(context.Background(), ctr, parts)
-	case "withMountedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
+	case "withMountedDirectory", "withMountedObservedDirectory", "withMountedFile", "__withMountedPathDockerfileCompat":
 		return containerMountWriterGroups(ctr, route.target, parts)
 	case "withDirectory", "withFile", "withNewFile", "withoutDirectory", "withoutFile", "withoutFiles", "withSymlink":
 		return containerPathWriterGroups(ctr, []string{route.path}, parts)
