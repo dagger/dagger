@@ -126,8 +126,9 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
 	}))
 	// What each live session holds in the dagql cache, as counts, and the
 	// frames its entries hold for the calls their frames name inline
-	// (inline_calls), counted as it is read; and what the cache freed since
-	// the engine started, by cause (freed). With
+	// (inline_calls), counted as it is read; what the cache freed since the
+	// engine started, by cause (freed); its metadata estimate and prunes,
+	// and its retained store's saves. With
 	// ?scoped_release=off (or on), it first turns off (or on) the release of
 	// a function call client's results when the client is reclaimed, for the
 	// clients started from then on: for measuring one engine both ways.
