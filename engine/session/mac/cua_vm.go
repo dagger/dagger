@@ -37,7 +37,7 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 	if !supportsCuaHost() {
 		return machine{}, status.Error(codes.FailedPrecondition, "the managed Mac VM provider requires Apple silicon macOS")
 	}
-	if m.Image != "" || m.Revision != "" || m.MacOSBuild != "" || m.XcodeBuild != "" {
+	if m.Image != "" || m.Revision != "" || m.MacOSBuild != "" || (m.XcodeBuild != "" && m.Xcode == nil) {
 		return machine{}, status.Error(codes.InvalidArgument, "use macOS and Xcode versions to select a managed macOS image")
 	}
 	hostVersion, err := run(ctx, nil, "/usr/bin/sw_vers", "-productVersion")
@@ -55,13 +55,28 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 	if !image.MatchesOSVersion(m.MacOSVersion) {
 		return machine{}, status.Errorf(codes.NotFound, "managed macOS image %q does not match the configured version %q", image.OSVersion, m.MacOSVersion)
 	}
+	m.Image, m.Revision = image.Reference, cuaPreparationRevision
+	if m.Xcode != nil && req.GetXcodeVersion() == "" {
+		// An ordinary mac() call should still use the plain, shareable VM.
+		m.Xcode, m.XcodeVersion, m.XcodeBuild = nil, "", ""
+	}
+	if x := m.Xcode; x != nil {
+		if !req.GetPrivateMachine() || m.XcodeVersion == "" {
+			return machine{}, status.Error(codes.InvalidArgument, "Xcode setup requires a private Mac VM and a configured xcodeVersion")
+		}
+		if err := x.validate(); err != nil {
+			return machine{}, status.Error(codes.InvalidArgument, err.Error())
+		}
+		image.XcodeVersion, image.XcodeBuild = m.XcodeVersion, m.XcodeBuild
+		m.Revision = actionStateHash(m.Revision, installXcodeScript, x.ArchiveSHA256, x.SimulatorRuntimeSHA256)
+	}
 	for _, version := range []string{req.GetXcodeVersion(), m.XcodeVersion} {
 		if version != "" && version != image.XcodeVersion {
 			available := image.XcodeVersion
 			if available == "" {
 				available = "none verified"
 			}
-			return machine{}, status.Errorf(codes.NotFound, "managed macOS image %s does not provide Xcode %q (available Xcode: %s)", image.OSVersion, version, available)
+			return machine{}, status.Errorf(codes.NotFound, "managed macOS image %s does not provide Xcode %q (available Xcode: %s). Configure machines.xcode on the VM host or select a prepared VM", image.OSVersion, version, available)
 		}
 	}
 	if m.Memory != "" {
@@ -72,7 +87,6 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 		}
 		m.Memory, m.MemoryMiB = "", uint64(bytes/mib)
 	}
-	m.Image, m.Revision = image.Reference, cuaPreparationRevision
 	m.MacOSVersion, m.MacOSBuild = image.OSVersion, image.OSBuild
 	m.XcodeVersion, m.XcodeBuild = image.XcodeVersion, image.XcodeBuild
 	return m, nil
@@ -135,7 +149,14 @@ func (c *cuaMachines) acquireWhenAvailable(ctx context.Context, acquire func(con
 	}, c.capacityOccupied)
 }
 
-func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, dedicated bool) (_ *guest, rerr error) {
+func (c *cuaMachines) bootNamed(ctx context.Context, m machine, name string, dedicated bool) (*guest, error) {
+	if m.Xcode != nil {
+		return c.bootXcode(ctx, m, name, dedicated)
+	}
+	return c.bootBase(ctx, m, name, dedicated)
+}
+
+func (c *cuaMachines) bootBase(ctx context.Context, m machine, name string, dedicated bool) (_ *guest, rerr error) {
 	defer sanitizeMacVMError(&rerr)
 	host, dir, err := c.init()
 	if err != nil {
@@ -222,6 +243,11 @@ func (g *guest) bootCua(ctx context.Context, host *cuaBootstrap, dir string) (re
 		return err
 	}
 	a.proxy = g.cuaSSH
+	if m.Xcode != nil {
+		if err := g.installXcode(ctx, host); err != nil {
+			return err
+		}
+	}
 	if err := g.verify(ctx); err != nil {
 		return err
 	}

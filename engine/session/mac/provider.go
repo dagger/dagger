@@ -47,6 +47,7 @@ var startWorker string
 var cluster string
 
 type machine struct {
+	Xcode                                                             *xcodeSetup `json:"-"`
 	OS, Provider, Arch, Flavor, MacOSVersion, XcodeVersion            string
 	Revision, Image, User, IdentityFile, KnownHostsFile, HostKeyAlias string
 	MacOSBuild, XcodeBuild, TrustDomain, Network                      string
@@ -977,6 +978,11 @@ func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine,
 	}
 	m, _, err := p.lookup(r.Environment, r.State)
 	if r.PrivateMachine {
+		// CoreSimulator writes per-user state outside the workspace. Run
+		// simulator jobs in independent forks of the prepared image.
+		if m.Xcode != nil && m.Xcode.SimulatorRuntime != "" {
+			return machine{}, false
+		}
 		if err != nil || m.Provider != "cua" || (r.State != "" && p.snapshotRecord(r.State).Environment != "") ||
 			sharedContainerRequestRoot(ctx) == "" ||
 			len(metadata.ValueFromIncomingContext(ctx, DebugWorkspaceHeader)) != 0 {
