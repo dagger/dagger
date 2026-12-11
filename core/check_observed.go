@@ -167,7 +167,8 @@ func CompareCheckRuns(ctx context.Context, a, b dagql.AnyResult) (same bool, rea
 
 // ObservedChanges lists the paths that differ between the observed directories
 // the handles a and b load, which a client can't read of them: where read has
-// what a run read of a's, those of them it read, and otherwise all of them.
+// every path a run read of a's, those of them it read, and otherwise all of
+// them.
 func ObservedChanges(ctx context.Context, srv *dagql.Server, a, b string, read []dagql.ObservedReads) ([]string, error) {
 	var dirs [2]dagql.ObjectResult[*ObservedDirectory]
 	for i, handle := range []string{a, b} {
@@ -195,7 +196,7 @@ func ObservedChanges(ctx context.Context, srv *dagql.Server, a, b string, read [
 	}
 	changes := dagql.Selector{Field: "changes", Args: []dagql.NamedInput{{Name: "from", Value: dagql.NewID[*Directory](before)}}}
 	var all, touched []string
-	i := slices.IndexFunc(read, func(reads dagql.ObservedReads) bool { return reads.Source == source })
+	i := slices.IndexFunc(read, func(reads dagql.ObservedReads) bool { return reads.Source == source && reads.Complete })
 	for _, field := range []string{"addedPaths", "removedPaths", "modifiedPaths"} {
 		var paths dagql.Array[dagql.String]
 		if err := srv.Select(ctx, dirs[1].Self().Directory, &paths, changes, dagql.Selector{Field: field}); err != nil {
@@ -203,7 +204,17 @@ func ObservedChanges(ctx context.Context, srv *dagql.Server, a, b string, read [
 		}
 		for _, p := range paths {
 			all = append(all, string(p))
-			if i >= 0 && readsTouch(read[i], string(p), field != "modifiedPaths") {
+			if i < 0 {
+				continue
+			}
+			// A listing sees an entry come, go or change its type.
+			entry := field != "modifiedPaths"
+			if !entry && !readsTouch(read[i], string(p), false) && readsTouch(read[i], string(p), true) {
+				if entry, err = typeChanged(ctx, srv, dirs[0], dirs[1], string(p)); err != nil {
+					return nil, err
+				}
+			}
+			if readsTouch(read[i], string(p), entry) {
 				touched = append(touched, string(p))
 			}
 		}
@@ -212,6 +223,24 @@ func ObservedChanges(ctx context.Context, srv *dagql.Server, a, b string, read [
 		return all, nil
 	}
 	return touched, nil
+}
+
+// typeChanged reports whether p, which both a and b have, is another kind of
+// file in b than in a.
+func typeChanged(ctx context.Context, srv *dagql.Server, a, b dagql.ObjectResult[*ObservedDirectory], p string) (bool, error) {
+	var kinds [2]FileType
+	for i, dir := range []dagql.ObjectResult[*ObservedDirectory]{a, b} {
+		if err := srv.Select(ctx, dir.Self().Directory, &kinds[i],
+			dagql.Selector{Field: "stat", Args: []dagql.NamedInput{
+				{Name: "path", Value: dagql.NewString(path.Clean(p))},
+				{Name: "doNotFollowSymlinks", Value: dagql.NewBoolean(true)},
+			}},
+			dagql.Selector{Field: "fileType"},
+		); err != nil {
+			return false, fmt.Errorf("type of %s: %w", p, err)
+		}
+	}
+	return kinds[0] != kinds[1], nil
 }
 
 // readsTouch reports whether a change of p is a change to what reads saw: p is

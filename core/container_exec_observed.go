@@ -52,6 +52,16 @@ type observedTree struct {
 	selector string
 }
 
+// execNotRun reports whether res is a container whose exec has yet to run.
+func execNotRun(res dagql.AnyResult) bool {
+	container, ok := dagql.UnwrapAs[*Container](res)
+	if !ok || container.acquiredOutput.Load() != nil {
+		return false
+	}
+	lazy := container.lazyOpForRouting()
+	return lazy != nil && !container.containerPartComputed(context.Background(), lazy, ContainerPartExecMeta)
+}
+
 // observeExec returns what the exec running in ctx observes of its mounts, or
 // nil if none of them is observed.
 func observeExec(ctx context.Context, cache *dagql.Cache, inputMounts ContainerMounts) (*execObservation, error) {
@@ -207,10 +217,14 @@ func observedPaths(reads dagql.ObservedReads) observer.Paths {
 }
 
 // record gives the exec's result what its run read of the observed
-// directories. A run that failed, or whose reads weren't all seen, leaves a
-// record that no lookup finds.
-func (o *execObservation) record(ctx context.Context, container *Container) {
+// directories, and nested, what a Dagger client in it read of those it was
+// handed. A run that failed, whose reads weren't all seen, or with such a client
+// that was handed one leaves a record that no lookup finds.
+func (o *execObservation) record(ctx context.Context, container *Container, nested []dagql.ObservedReads) {
 	if o == nil {
+		if len(nested) > 0 {
+			dagql.SetObservedRecord(ctx, &dagql.ObservedRecord{Also: nested})
+		}
 		return
 	}
 	succeeded, err := execSucceeded(ctx, container)
@@ -229,6 +243,9 @@ func (o *execObservation) record(ctx context.Context, container *Container) {
 			record.Key = ""
 		}
 		record.Reads = append(record.Reads, reads)
+	}
+	if len(nested) > 0 {
+		record.Also, record.Key = nested, ""
 	}
 	dagql.SetObservedRecord(ctx, record)
 }

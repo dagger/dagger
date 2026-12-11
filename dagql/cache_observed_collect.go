@@ -31,14 +31,16 @@ func ObservedType(name string) {
 }
 
 // observedRuns names the fields, as "Type.field", whose runs may read observed
-// directories their calls take.
+// directories their calls take, each with how to tell that a result of one is
+// still to be made by its run, or nil.
 var observedRuns sync.Map
 
 // ObservedRun declares that the run of the field named field that returns the
-// type named typeName records what it reads of observed directories. A module's
-// functions always may read.
-func ObservedRun(typeName, field string) {
-	observedRuns.Store(typeName+"."+field, struct{}{})
+// type named typeName records what it reads of observed directories. notRun, if
+// not nil, reports whether a result's run has yet to happen, which has then read
+// nothing. A module's functions always may read.
+func ObservedRun(typeName, field string, notRun func(AnyResult) bool) {
+	observedRuns.Store(typeName+"."+field, notRun)
 }
 
 // isObservedRun reports whether running call may read an observed directory it
@@ -55,6 +57,18 @@ func isObservedRun(call *ResultCall) bool {
 	}
 	_, ok := observedRuns.Load(call.Type.NamedType + "." + call.Field)
 	return ok
+}
+
+// stillToRun reports whether the run of call that makes res has yet to happen.
+// A module function has run once it is answered, so only a field that says how
+// to tell can be.
+func stillToRun(call *ResultCall, res *sharedResult) bool {
+	if res == nil || call.Module != nil || call.Type == nil {
+		return false
+	}
+	declared, _ := observedRuns.Load(call.Type.NamedType + "." + call.Field)
+	notRun, _ := declared.(func(AnyResult) bool)
+	return notRun != nil && notRun(Result[Typed]{shared: res})
 }
 
 // isObservedDirectory reports whether res is an observed directory.
@@ -106,7 +120,8 @@ type ObservedCollector struct {
 
 	mu     sync.Mutex
 	handed map[sharedResultID]struct{}
-	// failed are the inputs of the calls that failed. What such a call's runs
+	// failed are the inputs of the calls that failed, and what else was read in a
+	// way no record tells of (ReadAllObserved). What the runs of a failed call
 	// read is in no record the work can find, and the work may carry on.
 	failed map[sharedResultID]struct{}
 	// answers are the calls that may read and the results they were answered
@@ -278,6 +293,52 @@ func (c *Cache) ObservedInputs(ctx context.Context, call *ResultCall) ([]digest.
 	return c.observedDirectories(ctx, call.inputResultIDs())
 }
 
+// ReadAllObserved records that the work of ctx may have read all of every
+// observed directory that results are or depend on, as a field does that reads
+// them in a way no record tells of.
+func ReadAllObserved(ctx context.Context, results ...AnyResult) {
+	var ids []sharedResultID
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		if shared := res.cacheSharedResult(); shared != nil && shared.id != 0 {
+			ids = append(ids, shared.id)
+		}
+	}
+	for col := observedCollectorFrom(ctx); col != nil; col = col.parent {
+		col.mu.Lock()
+		if col.failed == nil {
+			col.failed = map[sharedResultID]struct{}{}
+		}
+		for _, id := range ids {
+			col.failed[id] = struct{}{}
+		}
+		col.mu.Unlock()
+	}
+}
+
+// HandedObservedReads is CollectObservedReads of the directories in sources and
+// of every observed directory the work was handed besides, as a client that
+// loads one by its ID is.
+func (c *Cache) HandedObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) ([]ObservedReads, error) {
+	handed, failed, answers := collector.collected()
+	ids := slices.Concat(handed, failed)
+	for _, answer := range answers {
+		ids = append(ids, answer.result)
+	}
+	found, err := c.observedDirectories(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	all := slices.Concat(sources, found)
+	slices.Sort(all)
+	if all = slices.Compact(all); len(all) == 0 {
+		return nil, nil
+	}
+	return c.CollectObservedReads(ctx, collector, all)
+}
+
 // CollectObservedReads returns what the work handed to collector read of each
 // of the observed directories in sources: the union of what the records of
 // those results, and of what they depend on, say. A directory's reads are not
@@ -332,7 +393,7 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 		}
 		// A run still to come has read nothing: its record is found by whatever
 		// is handed what it makes. A run that failed is among failed.
-		if run.result != nil && HasPendingLazyComputation(Result[Typed]{shared: run.result}) {
+		if stillToRun(run.call, run.result) {
 			continue
 		}
 		unknown = append(unknown, took...)

@@ -341,9 +341,20 @@ func (ChecksSuite) TestCheckPlanningFromGitAcrossSessions(ctx context.Context, t
 	})
 }
 
+// observedQueryScript reads the file read of the observed directory whose ID is
+// in DATA, as a Dagger client in an exec does.
+const observedQueryScript = `set -e
+auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
+query='{ container { from(address: \"` + alpineImage + `\") { withMountedObservedDirectory(path: \"/src\", source: \"'"$DATA"'\") { withExec(args: [\"cat\", \"/src/read\"]) { stdout } } } } }'
+wget -qO /out --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
+	--post-data "{\"query\": \"$query\"}" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
+grep -q '"stdout"' /out || { cat /out; exit 1; }
+`
+
 // observedChecksWorkspace is a workspace of a module whose checks use the
 // observed directory input in different ways, each recording that its body ran.
-// One reads it only through a function of the module reader.
+// One reads it only through a function of the module reader, and two pass only
+// its ID on: to that module, and to a Dagger client in an exec.
 func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 	t.Helper()
 	toml := func(name string) string {
@@ -365,14 +376,41 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
     let read = `+exec+`src).withExec(["cat", "/src/read"]).stdout
     if (read == "one") { directory } else { directory.withNewFile("other", "") }
   }
+
+  """Reads the observed directory it is given the ID of."""
+  pub readById(id: String!): String! {
+    let src = node(id: id :: ID!).{{ ... on ObservedDirectory! }}
+    `+exec+`src).withExec(["cat", "/src/read"]).stdout
+  }
 }`).
 		WithNewFile("observed/dagger-module.toml", toml("observed")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
+		WithNewFile("observed/query.sh", observedQueryScript).
 		WithNewFile("observed/main.dang", "# "+nonce+"\n"+`type Observed {
   let data: ObservedDirectory!
+  let query: File!
 
   new(ws: Workspace!) {
     self.data = ws.directory("input").observed
+    self.query = ws.file("observed/query.sh")
     self
+  }
+
+  """Gives another module's function only the data's ID."""
+  pub byId: Void @check {
+    record("byid")
+    reader.readById(toString(data.id))
+    null
+  }
+
+  """A Dagger client in its exec is given the data's ID."""
+  pub nested: Void @check {
+    record("nested")
+    container.from("`+alpineImage+`").
+      withFile("/query.sh", query).
+      withEnvVariable("DATA", toString(data.id)).
+      withExec(["sh", "/query.sh"]).
+      sync
+    null
   }
 
   """Its exec reaches it only as a string."""
@@ -442,11 +480,11 @@ func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t
 		return names
 	}
 
-	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("one", "one", "a"))
+	require.Equal(t, []string{"byid", "inner", "nested", "rescued", "scalar"}, ran("one", "one", "a"))
 	// Only inner takes other. The function it calls takes the same data, so it
 	// doesn't run again, and inner keeps what it had read.
 	require.Equal(t, []string{"inner"}, ran("one", "one", "b"))
 	// A failed exec may have read anything.
 	require.Equal(t, []string{"rescued"}, ran("one", "two", "b"), "an unread file changed")
-	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("two", "two", "b"), "the file read changed")
+	require.Equal(t, []string{"byid", "inner", "nested", "rescued", "scalar"}, ran("two", "two", "b"), "the file read changed")
 }
