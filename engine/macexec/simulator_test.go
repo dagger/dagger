@@ -88,7 +88,7 @@ func TestSimulatorUsesDistinctWorkloadMetrics(t *testing.T) {
 				command.EventExecuteRemotely:       {From: now, To: now.Add(time.Second)},
 				command.EventServerWorkerExecution: {From: now, To: now.Add(time.Second)},
 			}}
-			recordActionMetadata(ctx, md, tc.result, false, &simulatorUsage{cpuUS: 1230, peakRSS: 1234, samples: 2}, nil)
+			recordActionMetadata(ctx, md, tc.result, false, &simulatorUsage{cpuUS: 1230, peakRSS: 1234, samples: 2}, nil, command.TimeInterval{})
 			metrics, err := readings.Produce(ctx)
 			require.NoError(t, err)
 			if tc.want == nil {

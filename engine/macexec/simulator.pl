@@ -103,17 +103,17 @@ sub write_usage {
 }
 
 sub wait_command {
-    my ($s, $pid, $dest) = @_;
-    my $status;
+    my ($s, $pid, $dest, $timestamp) = @_;
+    my ($status, $ended);
     while (1) {
         my $result = waitpid($pid, WNOHANG);
-        $status = $? if $result != 0;
+        ($status, $ended) = ($?, $timestamp->()) if $result != 0;
         update($s, sample_processes(), $pid);
         last if $result != 0;
         sleep 0.25;
     }
     write_usage($s, $dest);
-    return $status;
+    return ($status, $ended);
 }
 
 1;

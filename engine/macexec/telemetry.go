@@ -87,8 +87,9 @@ func recordMacDispatch(span trace.Span, header metadata.MD) {
 	}
 }
 
-func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage, cpu *macLiveCPU) {
-	if cpu != nil && cpu.run != nil {
+func recordActionMetadata(ctx context.Context, md *command.Metadata, result *command.Result, skipCache bool, simulator *simulatorUsage, cpu *macLiveCPU, timing command.TimeInterval) {
+	live := cpu != nil && cpu.run != nil
+	if live {
 		defer func() {
 			if cpu.run != nil {
 				cpu.run.End(trace.WithTimestamp(cpu.last))
@@ -120,20 +121,44 @@ func recordActionMetadata(ctx context.Context, md *command.Metadata, result *com
 		return
 	}
 	if result.Status == command.RemoteErrorResultStatus {
-		if cpu != nil && cpu.run != nil {
+		if live {
 			cpu.run.SetStatus(codes.Error, "Mac command failed")
 		}
 		return
 	}
+	var shift time.Duration
+	if live {
+		shift = cpu.shift
+	}
+	actual := md.EventTimes[command.EventServerWorkerExecution]
 	worker := placeWorkerPhases(request, workerPhases{
 		queue:  md.EventTimes[command.EventServerQueued],
 		fetch:  md.EventTimes[command.EventServerWorkerInputFetch],
-		exec:   md.EventTimes[command.EventServerWorkerExecution],
+		exec:   actual,
 		upload: md.EventTimes[command.EventServerWorkerOutputUpload],
-	})
+	}, shift)
 	emitMacPhase(ctx, "Queue Mac command", worker.queue, telemetry.Reveal())
 	emitMacPhase(ctx, "Fetch Mac worker inputs", worker.fetch, telemetry.Reveal())
-	recordRemoteCommand(ctx, worker.exec, md, result, cpu)
+	commandRun := worker.exec
+	if worker.exec != nil {
+		if timing.From.IsZero() && live {
+			// If the output is unavailable, the startup sample still marks
+			// the end of preparation.
+			timing = command.TimeInterval{From: cpu.start.Add(-cpu.shift), To: actual.To}
+		}
+		if validInterval(&timing) && !timing.From.Before(actual.From) && !timing.To.After(actual.To) {
+			shift = worker.exec.From.Sub(actual.From)
+			commandRun = &command.TimeInterval{From: timing.From.Add(shift), To: timing.To.Add(shift)}
+			const minWorkspacePhase = 250 * time.Millisecond
+			if commandRun.From.Sub(worker.exec.From) >= minWorkspacePhase {
+				emitMacPhase(ctx, "Prepare Mac workspace", &command.TimeInterval{From: worker.exec.From, To: commandRun.From}, telemetry.Reveal())
+			}
+			if result.IsOk() && worker.exec.To.Sub(commandRun.To) >= minWorkspacePhase {
+				emitMacPhase(ctx, "Save Mac workspace", &command.TimeInterval{From: commandRun.To, To: worker.exec.To}, telemetry.Reveal())
+			}
+		}
+	}
+	recordRemoteCommand(ctx, worker.exec, commandRun, md, result, cpu)
 	if simulator != nil && worker.exec != nil {
 		recordSimulatorUsage(ctx, simulator, worker.exec)
 	}
@@ -159,32 +184,30 @@ func startRemoteCommand(ctx context.Context, at time.Time) (context.Context, tra
 	)
 }
 
-func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md *command.Metadata, result *command.Result, cpu *macLiveCPU) {
+func recordRemoteCommand(ctx context.Context, wrapper, commandRun *command.TimeInterval, md *command.Metadata, result *command.Result, cpu *macLiveCPU) {
 	var run trace.Span
-	var baseline time.Time
+	var baseline, end time.Time
 	if cpu != nil && cpu.run != nil {
 		ctx, run = cpu.runCtx, cpu.run
 		cpu.run = nil
-		// Use the same worker clock offset for the final total and live
-		// readings. The reported execution time also includes wrapper setup.
-		var end time.Time
-		if actual := md.EventTimes[command.EventServerWorkerExecution]; validInterval(actual) {
-			end = actual.To.Add(cpu.shift)
+		end = cpu.last
+		if validInterval(wrapper) && wrapper.To.After(end) {
+			end = wrapper.To
 		}
-		if !end.After(cpu.last) {
-			end = time.Now()
+		if !validInterval(commandRun) {
+			commandRun = &command.TimeInterval{From: cpu.start, To: end}
 		}
-		interval = &command.TimeInterval{From: cpu.start, To: end}
 	} else {
-		if !validInterval(interval) {
+		if !validInterval(wrapper) {
 			return
 		}
-		ctx, run = startRemoteCommand(ctx, interval.From)
-		if interval.From.Before(interval.To) {
-			baseline = interval.From
+		ctx, run = startRemoteCommand(ctx, wrapper.From)
+		end = wrapper.To
+		if wrapper.From.Before(end) {
+			baseline = wrapper.From
 		}
 	}
-	_, commandSpan := startMacSpan(ctx, "Run Mac command", telemetry.Reveal(), trace.WithTimestamp(interval.From),
+	_, commandSpan := startMacSpan(ctx, "Run Mac command", telemetry.Reveal(), trace.WithTimestamp(commandRun.From),
 		trace.WithAttributes(
 			attribute.String(telemetryattrs.WcprofOpKindAttr, wcprof.OpKindExecPhase.String()),
 			attribute.String(telemetryattrs.WcprofWorkTypeAttr, wcprof.WorkTypeUser.String()),
@@ -196,10 +219,11 @@ func recordRemoteCommand(ctx context.Context, interval *command.TimeInterval, md
 		commandSpan.SetStatus(codes.Error, "Mac command failed")
 	}
 	if usage, ok := buildbarnResourceUsage(md.AuxiliaryMetadata); ok {
-		recordResources(ctx, run, usage, interval.To, baseline, "final")
+		// The final totals cover the worker's wrapper as well as the command.
+		recordResources(ctx, run, usage, end, baseline, "final")
 	}
-	commandSpan.End(trace.WithTimestamp(interval.To))
-	run.End(trace.WithTimestamp(interval.To))
+	commandSpan.End(trace.WithTimestamp(commandRun.To))
+	run.End(trace.WithTimestamp(end))
 }
 
 func recordResources(ctx context.Context, span trace.Span, usage processUsage, at, baseline time.Time, phase string) {

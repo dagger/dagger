@@ -138,11 +138,15 @@ sub command_process_status {
     return;
 }
 
-sub write_command_cpu {
-    my ($cpu, $user, $system, $resident) = @_;
-    my ($file, $scale) = @$cpu;
+sub command_timestamp {
     my ($seconds, $microseconds) = gettimeofday();
-    my $timestamp = $seconds * 1_000_000_000 + $microseconds * 1000;
+    return $seconds * 1_000_000_000 + $microseconds * 1000;
+}
+
+sub write_command_cpu {
+    my ($cpu, $user, $system, $resident, $timestamp) = @_;
+    my ($file, $scale) = @$cpu;
+    $timestamp //= command_timestamp();
     my $line = sprintf("{\"time_unix_nano\":%d,\"user_us\":%d,\"system_us\":%d",
         $timestamp, $user * $scale, $system * $scale);
     $line .= sprintf(',"rss_bytes":%d', $resident) if defined $resident;
@@ -219,8 +223,9 @@ sub run_shared_command {
     if ($leader == 0) {
         close $status_pipe;
         defined setpgid(0, 0) or die "Set Mac action process group: $!\n";
-        write_command_cpu($cpu, 0, 0) if $cpu;
         my $cpu_next = time() + 5;
+        my $started = command_timestamp();
+        write_command_cpu($cpu, 0, 0, undef, $started) if $cpu;
         my $command = fork();
         defined $command or die "Start shared Mac action: $!\n";
         if ($command == 0) {
@@ -234,6 +239,7 @@ sub run_shared_command {
             if ($command) {
                 my $ready = waitpid($command, WNOHANG);
                 my $status = $?;
+                my $ended = $ready == $command ? command_timestamp() : undef;
                 last if $ready == -1 && $! != EINTR;
                 if ($cpu && $ready == 0 && time() >= $cpu_next) {
                     sample_command_cpu($cpu, $command);
@@ -245,7 +251,7 @@ sub run_shared_command {
                 }
                 if ($ready == $command) {
                     DaggerMacSimulator::write_usage($sampler, $sample_dest) if $sampler;
-                    last if !(print {$result} "$status\n") || !close $result;
+                    last if !(print {$result} "$status $started $ended\n") || !close $result;
                     $command = 0;
                 }
             }
@@ -268,8 +274,8 @@ sub run_shared_command {
     }
     die "Shared Mac action processes did not stop\n" if $live;
     waitpid($leader, 0) == $leader or die "Reap shared Mac action supervisor: $!\n";
-    defined $status && $status =~ /^\d+\n$/ or die "Missing shared Mac action exit status\n";
-    return 0 + $status;
+    defined $status && $status =~ /^(\d+) (\d+) (\d+)\n$/ or die "Missing shared Mac action exit status\n";
+    return (0 + $1, 0 + $2, 0 + $3);
 }
 return 1 if caller;
 
@@ -352,13 +358,14 @@ if ($mode eq "1" || $mode eq "private") {
     my $baseline = DaggerMacSimulator::sample_processes();
     $sampler = DaggerMacSimulator::new_sampler($baseline) if $baseline;
 }
-my $status;
+my ($status, $started, $ended);
 if ($mode eq "shared" || $mode eq "private") {
     my $cpu = $sample_cpu ? open_command_cpu($control, $worker_uid, $worker_gid) : undef;
-    $status = run_shared_command($sampler, $sample_dest, $cpu, $secret_file, @ARGV);
+    ($status, $started, $ended) = run_shared_command($sampler, $sample_dest, $cpu, $secret_file, @ARGV);
 } else {
     # The watcher kills the command group if Buildbarn kills this launcher.
     my $launcher = $$;
+    $started = command_timestamp();
     my $pid = fork();
     defined $pid or die "Start Mac command: $!\n";
     if ($pid == 0) {
@@ -381,17 +388,27 @@ if ($mode eq "shared" || $mode eq "private") {
         _exit(0);
     }
     if ($sampler) {
-        $status = DaggerMacSimulator::wait_command($sampler, $pid, $sample_dest);
+        ($status, $ended) = DaggerMacSimulator::wait_command($sampler, $pid, $sample_dest, \&command_timestamp);
     } else {
         waitpid($pid, 0);
         $status = $?;
+        $ended = command_timestamp();
     }
     kill 'KILL', $watcher;
     waitpid($watcher, 0);
 }
 publish_control_file($sample_dest) if $sampler && -f $sample_dest;
+# Store command times with the workspace headers so the engine needs no
+# separate request. A failed command has no workspace headers.
+my $timing = pack("a8Q>Q>", "DMacTime", $started, $ended);
 if ($status != 0) {
     my $exit_code = $status & 127 ? 128 + ($status & 127) : $status >> 8;
+    my $report_path = "$control/command-timing";
+    if (sysopen(my $report, $report_path, O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+        print {$report} $timing;
+        chown($worker_uid, $worker_gid, $report) if $> == 0 && defined $worker_uid;
+        close $report;
+    }
     if ($hold_failure && open(my $marker, ">", "$control/failure-shell-exit")) {
         print {$marker} "$exit_code\n";
         close $marker;
@@ -402,6 +419,7 @@ if ($status != 0) {
 # Keep all tar headers and extended records, but publish each regular file
 # body as a separate CAS output. The engine can skip any body it already has.
 sub capture_workspace_tree {
+    my ($timing) = @_;
     my $blob_dir = "$control/workspace-blobs";
     my $index = "$control/workspace-headers";
     mkdir $blob_dir, 0755 or die "Create Mac workspace payload directory: $!\n";
@@ -441,6 +459,7 @@ sub capture_workspace_tree {
     # Some tar versions pad the archive to their full record length.
     1 while read($stream, my $padding, 8192);
     close $stream or die "Capture Mac workspace: $?\n";
+    print {$headers} $timing or die "Write Mac command timing: $!\n";
     close $headers or die "Close Mac workspace headers: $!\n";
     publish_control_file($index);
 }
@@ -496,5 +515,5 @@ sub read_tar_bytes {
 }
 
 lstat($workspace) && -d _ && !-l _ or die "Invalid Mac container workspace\n";
-capture_workspace_tree();
+capture_workspace_tree($timing);
 remove_container_workspace();

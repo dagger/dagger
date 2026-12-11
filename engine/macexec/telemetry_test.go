@@ -125,9 +125,9 @@ func TestMacCommandResourceMetricsUseWorkerTimes(t *testing.T) {
 		},
 		AuxiliaryMetadata: []*anypb.Any{{TypeUrl: "type.googleapis.com/buildbarn.resourceusage.POSIXResourceUsage", Value: usage}},
 	}
-	recordActionMetadata(ctx, md, &command.Result{Status: command.CacheHitResultStatus}, false, nil, nil)
+	recordActionMetadata(ctx, md, &command.Result{Status: command.CacheHitResultStatus}, false, nil, nil, command.TimeInterval{})
 	require.Empty(t, exports)
-	recordActionMetadata(ctx, md, command.NewResultFromExitCode(0), false, nil, nil)
+	recordActionMetadata(ctx, md, command.NewResultFromExitCode(0), false, nil, nil, command.TimeInterval{})
 	require.Len(t, exports, 1)
 	require.Len(t, exports[0].ScopeMetrics, 1)
 	scope := exports[0].ScopeMetrics[0]
