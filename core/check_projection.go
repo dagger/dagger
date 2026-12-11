@@ -17,28 +17,36 @@ import (
 // the function itself, so an unchanged check is a cache hit. It runs in ctx as
 // it is: Check.sync binds the caller's workspace first.
 func (c *Check) runFunction(ctx context.Context) error {
+	ctx, srv, run, err := c.runSelection(ctx)
+	if err != nil {
+		return err
+	}
+	var result dagql.AnyResult
+	return srv.Select(ctx, c.Receiver, &result, run)
+}
+
+// runSelection is the selection on the check's receiver that runs its
+// function, with the context and server it is made in.
+func (c *Check) runSelection(ctx context.Context) (context.Context, *dagql.Server, dagql.Selector, error) {
+	var none dagql.Selector
 	ctx = dagql.WithResultScope(ctx, c.ResultScope())
 	receiver := c.Receiver.Self()
 	srv, err := dagqlServerForModule(ctx, receiver.Module)
 	if err != nil {
-		return err
+		return nil, nil, none, err
 	}
 	if _, ok := receiver.TypeDef.FunctionByName(c.Function); !ok {
-		return fmt.Errorf("check function %q is missing", c.Function)
+		return nil, nil, none, fmt.Errorf("check function %q is missing", c.Function)
 	}
 	args := make([]dagql.NamedInput, 0, len(c.Inputs))
 	for _, input := range c.Inputs {
 		value, ok := input.Value.(dagql.Input)
 		if !ok {
-			return fmt.Errorf("check %q argument %q is %T, not an input", c.Function, input.Name, input.Value)
+			return nil, nil, none, fmt.Errorf("check %q argument %q is %T, not an input", c.Function, input.Name, input.Value)
 		}
 		args = append(args, dagql.NamedInput{Name: input.Name, Value: value})
 	}
-	var result dagql.AnyResult
-	return srv.Select(ctx, c.Receiver, &result, dagql.Selector{
-		Field: checkRunFieldName(c.Function),
-		Args:  args,
-	})
+	return ctx, srv, dagql.Selector{Field: checkRunFieldName(c.Function), Args: args}, nil
 }
 
 // FunctionBodyFields are the fields of mod's API that run fn's body as it is
