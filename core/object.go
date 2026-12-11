@@ -740,6 +740,73 @@ func (t *ModuleObjectType) CollectContent(ctx context.Context, value dagql.AnyRe
 	return nil
 }
 
+// isModuleObjectType reports whether modType is a module's object type,
+// optional or not.
+func isModuleObjectType(modType ModType) bool {
+	for nullable, ok := modType.(*NullableType); ok; nullable, ok = modType.(*NullableType) {
+		modType = nullable.Inner
+	}
+	_, ok := modType.(*ModuleObjectType)
+	return ok
+}
+
+// withModuleObjectContent keys value, a module object of modType, on what it
+// holds, so that two calls that make the same object are one to everything that
+// uses it.
+func withModuleObjectContent(ctx context.Context, modType ModType, value dagql.AnyResult) (dagql.AnyResult, error) {
+	content := NewCollectedContent()
+	if err := modType.CollectContent(ctx, value, content); err != nil {
+		return nil, fmt.Errorf("collect content: %w", err)
+	}
+	keyed, err := value.WithContentDigestAny(ctx, content.Digest())
+	if err != nil {
+		return nil, fmt.Errorf("set content digest: %w", err)
+	}
+	return keyed, nil
+}
+
+// keyMemberByContent keys a member of a content-identified value, such as a
+// collection's item or a field of a keyed object, on what the member holds, so
+// that an edit of what another member holds doesn't change it. Any other value
+// is returned as it is. A member whose content can't be collected keeps the
+// identity of the calls that made it, which only costs reruns.
+func keyMemberByContent(ctx context.Context, modType ModType, value dagql.AnyResult) (dagql.AnyResult, error) {
+	if value == nil || !isModuleObjectType(modType) {
+		return value, nil
+	}
+	// A null has no content, and one digest for every null would make them
+	// all one value.
+	if _, present := value.DerefValue(); !present {
+		return value, nil
+	}
+	keyed, err := withModuleObjectContent(ctx, modType, value)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		slog.Warn("could not key a module object by its content", "type", value.Type().Name(), "err", err)
+		return value, nil
+	}
+	return keyed, nil
+}
+
+// isContentKeyed reports whether result is keyed by what it holds. A view of
+// an object (ArtifactView) holds what the object does, so it is when the
+// object is.
+func isContentKeyed(ctx context.Context, result dagql.AnyResult) (bool, error) {
+	frame, err := result.ResultCall()
+	if err != nil {
+		return false, err
+	}
+	for frame != nil && frame.Field == artifactViewField {
+		frame, err = frame.ReceiverCall(ctx)
+		if err != nil {
+			return false, err
+		}
+	}
+	return frame.ContentDigest() != "", nil
+}
+
 func (t *ModuleObjectType) Kind() TypeDefKind {
 	return TypeDefKindObject
 }
@@ -2081,7 +2148,18 @@ func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field
 				// though the typedef has it) - so just pick a suitable zero value
 				fieldVal = nil
 			}
-			return modType.ConvertFromSDKResult(ctx, fieldVal)
+			value, err := modType.ConvertFromSDKResult(ctx, fieldVal)
+			if err != nil || !isModuleObjectType(modType) {
+				return value, err
+			}
+			keyed, err := isContentKeyed(ctx, obj)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", field.Name, err)
+			}
+			if !keyed {
+				return value, nil
+			}
+			return keyMemberByContent(ctx, modType, value)
 		},
 	}, nil
 }
