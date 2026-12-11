@@ -1587,7 +1587,7 @@ func TestPlanWorkspaceInstallConfigSDKNames(t *testing.T) {
 	}
 
 	_, err := planWorkspaceInstallConfig(cfg, workspaceInstallArgs{AsSdk: true}, "go-sdk", "github.com/acme/go-sdk")
-	require.EqualError(t, err, `SDK "go" is already provided by module "dagger-go-sdk"`)
+	require.EqualError(t, err, `SDK "go" is already provided by module "dagger-go-sdk"; use dagger mod update dagger-go-sdk to change its version or source`)
 	require.NotContains(t, cfg.Modules, "go-sdk")
 
 	plan, err := planWorkspaceInstallConfig(cfg, workspaceInstallArgs{AsSdk: true, AsSdkName: "custom-go"}, "go-sdk", "github.com/acme/go-sdk")

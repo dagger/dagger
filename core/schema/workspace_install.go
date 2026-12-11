@@ -125,7 +125,7 @@ func planWorkspaceInstallConfig(
 			cfg.SDKs = map[string]workspace.SDKEntry{}
 		}
 		if sdk, exists := cfg.SDKs[sdkName]; exists {
-			return plan, fmt.Errorf("SDK %q is already provided by module %q", sdkName, sdk.Module)
+			return plan, fmt.Errorf("SDK %q is already provided by module %q; use dagger mod update %s to change its version or source", sdkName, sdk.Module, sdk.Module)
 		}
 		cfg.Modules[name] = entry
 		cfg.SDKs[sdkName] = workspace.SDKEntry{Module: name}
