@@ -432,6 +432,10 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		p += "/"
 	}
 	cr.Digest = h.Digest()
+	// A sync hashes the content of a file it writes. A hard link has none of
+	// its own: the digest it comes with is of its attributes, until the source's
+	// record is found.
+	cr.ContentHashed = cr.Type == CacheRecordTypeFile && stat.Linkname == ""
 
 	// if we receive a hardlink just use the digest of the source
 	// note that the source may be called later because data writing is async
@@ -979,9 +983,10 @@ func (cc *cacheContext) checksum(ctx context.Context, root *iradix.Node[*CacheRe
 	}
 
 	cr2 := &CacheRecord{
-		Digest:   dgst,
-		Type:     cr.Type,
-		Linkname: cr.Linkname,
+		Digest:        dgst,
+		Type:          cr.Type,
+		Linkname:      cr.Linkname,
+		ContentHashed: cr.Type == CacheRecordTypeFile,
 	}
 
 	txn.Insert(k, cr2)

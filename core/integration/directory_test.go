@@ -284,6 +284,76 @@ func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *tes
 	require.Equal(t, 2, copies(), "the copy was not made when its files were read")
 }
 
+// A hard link in a directory imported with .gitignore rules is a file with the
+// content of the file it links to, whichever of the two the import copies. When
+// the sync does not find the link's source, it gives the link a digest of its
+// attributes alone, so two checkouts' links with the same attributes have one
+// digest. A filter keyed by the files it selects must still give the bytes of
+// its own import's link.
+func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
+	// 16 bytes, so two checkouts differ in the content of their files and in no
+	// other attribute.
+	text := func() string { return rand.Text()[:16] }
+	checkout := func(t *testctx.T) (root, sub string) {
+		root = t.TempDir()
+		sub = filepath.Join(root, "sub")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		return root, sub
+	}
+	write := func(t *testctx.T, path, content string) {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	// check reads the link b of imported as a filter selects it and as a copy of
+	// it, and compares what each holds with want. The import is synced first:
+	// an eager copy of it makes the digest of b from its content, which hides
+	// the link's.
+	check := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, want string) {
+		imported, err := imported.Sync(ctx)
+		require.NoError(t, err)
+		filter := imported.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"b"}})
+		got, err := filter.File("b").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "the filter")
+		copied := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", imported, sdkcore.DirectoryWithDirectoryOpts{Include: []string{"b"}})
+		got, err = copied.File("b").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "the copy")
+	}
+
+	t.Run("a link to a file the import copies", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for range 2 {
+			_, sub := checkout(t)
+			content := text()
+			write(t, filepath.Join(sub, "a"), content)
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+
+	t.Run("a link to a file the import leaves out", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root, sub := checkout(t)
+			content := text()
+			write(t, filepath.Join(sub, "a"), content)
+			// The first import takes a into the mirror of the directory.
+			_, err := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true}).Sync(ctx)
+			require.NoError(t, err)
+			// The second leaves a out, and takes b, a link to it. A file of its
+			// own tells the two checkouts' imports apart.
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			write(t, filepath.Join(root, ".gitignore"), "sub/a\n")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true, NoCache: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+}
+
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	seed := rand.Text()
 	// A command's output. salt changes its recipe and nothing it writes.
