@@ -169,6 +169,10 @@ type cacheContext struct {
 	// no save of its own.
 	saving bool
 
+	// xattrs is whether each path has an extended attribute the digest counts,
+	// for the paths ChecksumFiltered asked about, until the tree changes.
+	xattrs map[string]bool
+
 	// used in HandleChange
 	txn      *iradix.Txn[*CacheRecord]
 	node     *iradix.Node[*CacheRecord]
@@ -357,6 +361,7 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	cc.xattrs = nil
 	if cc.txn == nil {
 		cc.txn = cc.tree.Txn()
 		cc.node = cc.tree.Root()

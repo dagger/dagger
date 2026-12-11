@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	cache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/util/layercopy"
+	iradix "github.com/hashicorp/go-immutable-radix/v2"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 )
@@ -24,7 +26,17 @@ import (
 // empty directory the copy is made in (RootHeaderDigest), which the copy
 // leaves as it is.
 //
-// A filter that reads files, as one with .gitignore rules does, is an error.
+// It answers only where the copy is known to have the digests ref has for what
+// it selects, and is an error otherwise, for the caller to make the copy and
+// hash it. That is the case for
+//   - a filter that reads files, as one with .gitignore rules does;
+//   - a selected entry with an extended attribute the digest counts, which the
+//     copy may not keep: it leaves out the opaque markers of overlay layers, and
+//     ignores an attribute it can't set;
+//   - a selected name with a byte 0xff, which the checksum of a directory
+//     mishandles when it skips what is below a directory;
+//   - a selected entry whose digest is not a SHA-256, as a snapshot saved before
+//     the engine's digests were so has them, which the copy would hash again.
 func ChecksumFiltered(ctx context.Context, ref cache.ImmutableRef, root string, filter layercopy.Filter, rootHeader digest.Digest) (digest.Digest, error) {
 	if ref == nil {
 		return "", errors.New("checksum filtered: nil snapshot")
@@ -73,36 +85,50 @@ func (cc *cacheContext) checksumFiltered(ctx context.Context, mountable cache.Mo
 	m := &mount{mountable: mountable}
 	defer m.clean()
 
+	// The selection is most of the work, and it needs no lock: what it reads is
+	// the tree as it was when the directory was scanned, which is not changed,
+	// only replaced.
+	tree, prefix, err := cc.scannedDirectory(ctx, m, root)
+	if err != nil {
+		return "", err
+	}
+	selected, err := selection(tree, prefix, filter)
+	if err != nil {
+		return "", err
+	}
+
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if cc.txn != nil {
-		cc.commitActiveTransaction()
-	}
 	defer cc.saveInBackground()
 
-	prefix, err := cc.scannedDirectory(ctx, m, root)
-	if err != nil {
-		return "", err
-	}
-	selected, err := cc.selection(prefix, filter)
-	if err != nil {
-		return "", err
-	}
-
 	txn := cc.tree.Txn()
-	tree := txn.Root()
+	records := txn.Root()
 	var updated bool
-	record := func(k []byte) (digest.Digest, error) {
-		cr, upt, err := cc.checksum(ctx, tree, txn, m, k, false)
+	record := func(key []byte) (digest.Digest, error) {
+		cr, upt, err := cc.checksum(ctx, records, txn, m, key, false)
 		if err != nil {
 			return "", err
 		}
 		if upt {
 			updated = true
 		}
+		if cr.Digest.Algorithm() != digest.SHA256 {
+			return "", errors.Errorf("checksum filtered: the digest of %q is a %s", convertKeyToPath(key), cr.Digest.Algorithm())
+		}
 		return cr.Digest, nil
 	}
-	dgst, err := selected.digest(slices.Clone(prefix), rootHeader, record)
+	check := func(key []byte) error {
+		path := convertKeyToPath(key)
+		counted, err := cc.hasCountedXattr(ctx, m, path)
+		if err != nil {
+			return err
+		}
+		if counted {
+			return errors.Errorf("checksum filtered: %q has an extended attribute the digest counts", path)
+		}
+		return nil
+	}
+	dgst, err := selected.digest(slices.Clone(prefix), rootHeader, record, check)
 	if err != nil {
 		return "", err
 	}
@@ -112,32 +138,39 @@ func (cc *cacheContext) checksumFiltered(ctx context.Context, mountable cache.Mo
 }
 
 // scannedDirectory scans the directory at root, if it was not scanned yet, and
-// returns its key. The lock is held.
-func (cc *cacheContext) scannedDirectory(ctx context.Context, m *mount, root string) ([]byte, error) {
+// returns the tree of records, and the key of the directory in it.
+func (cc *cacheContext) scannedDirectory(ctx context.Context, m *mount, root string) (*iradix.Node[*CacheRecord], []byte, error) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.txn != nil {
+		cc.commitActiveTransaction()
+	}
+	defer cc.saveInBackground()
+
 	p := keyPath(root)
 	scan, err := cc.needsScan(cc.tree.Root(), p, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if scan {
 		if err := cc.scanPath(ctx, m, p, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	prefix := convertPathToKey(p)
 	if cr, ok := cc.tree.Root().Get(prefix); !ok || cr.Type != CacheRecordTypeDir {
-		return nil, errors.Errorf("checksum filtered: %q is not a directory", root)
+		return nil, nil, errors.Errorf("checksum filtered: %q is not a directory", root)
 	}
-	return prefix, nil
+	return cc.tree.Root(), prefix, nil
 }
 
-// selection returns what the filter selects of the scanned directory at
-// prefix, by the copy's own matcher. The lock is held.
-func (cc *cacheContext) selection(prefix []byte, filter layercopy.Filter) (*filteredEntry, error) {
+// selection returns what the filter selects of the directory at prefix in
+// tree, by the copy's own matcher.
+func selection(tree *iradix.Node[*CacheRecord], prefix []byte, filter layercopy.Filter) (*filteredEntry, error) {
 	// What the directory holds, as the copy sees it: its files and links by
 	// path, and its directories by path with a slash after it.
 	var entries []string
-	iter := cc.tree.Root().Iterator()
+	iter := tree.Iterator()
 	if len(prefix) > 0 {
 		iter.SeekPrefix(prefix)
 	}
@@ -166,16 +199,26 @@ func (cc *cacheContext) selection(prefix []byte, filter layercopy.Filter) (*filt
 
 	selected := &filteredEntry{dir: true, children: map[string]*filteredEntry{}}
 	for _, f := range files {
-		selected.add(f, false)
+		if err := selected.add(f, false); err != nil {
+			return nil, err
+		}
 	}
 	for _, d := range dirs {
-		selected.add(d, true)
+		if err := selected.add(d, true); err != nil {
+			return nil, err
+		}
 	}
 	return selected, nil
 }
 
 // add puts the file or directory at rel in the tree, with the directories above it.
-func (e *filteredEntry) add(rel string, dir bool) {
+func (e *filteredEntry) add(rel string, dir bool) error {
+	if strings.IndexByte(rel, 0xff) >= 0 {
+		// The checksum of a directory skips what is below it by seeking past
+		// the keys it starts with, up to the first with an 0xff after them,
+		// which a name that starts with that byte is one of.
+		return errors.Errorf("checksum filtered: %q has a byte 0xff", rel)
+	}
 	node := e
 	parts := strings.Split(rel, "/")
 	for i, part := range parts {
@@ -190,14 +233,16 @@ func (e *filteredEntry) add(rel string, dir bool) {
 		}
 		node = child
 	}
+	return nil
 }
 
 // digest is what Checksum gives the entry at key, when the tree has only the
 // entries of e: a file's is its record's, and a directory's is that of its
 // header followed by its entries, each by its name and digest, in the order of
 // their names. header is the digest of the directory's header, which is read
-// from the tree when it is empty.
-func (e *filteredEntry) digest(key []byte, header digest.Digest, record func(key []byte) (digest.Digest, error)) (digest.Digest, error) {
+// from the tree when it is empty. check is asked about each entry below the
+// first, and its error is returned.
+func (e *filteredEntry) digest(key []byte, header digest.Digest, record func(key []byte) (digest.Digest, error), check func(key []byte) error) (digest.Digest, error) {
 	if !e.dir {
 		return record(key)
 	}
@@ -219,7 +264,10 @@ func (e *filteredEntry) digest(key []byte, header digest.Digest, record func(key
 	for _, name := range names {
 		childKey := append(slices.Clone(key), 0)
 		childKey = append(childKey, name...)
-		dgst, err := e.children[name].digest(childKey, "", record)
+		if err := check(childKey); err != nil {
+			return "", err
+		}
+		dgst, err := e.children[name].digest(childKey, "", record, check)
 		if err != nil {
 			return "", err
 		}
@@ -228,4 +276,26 @@ func (e *filteredEntry) digest(key []byte, header digest.Digest, record func(key
 		h.Write([]byte(dgst))
 	}
 	return digest.NewDigest(digest.SHA256, h), nil
+}
+
+// hasCountedXattr reports whether the entry at path, from the root of the
+// snapshot, has an extended attribute the digest of its header counts. It is
+// answered once for each path, until the tree changes.
+func (cc *cacheContext) hasCountedXattr(ctx context.Context, m *mount, path string) (bool, error) {
+	if counted, ok := cc.xattrs[path]; ok {
+		return counted, nil
+	}
+	mp, err := m.mount(ctx)
+	if err != nil {
+		return false, err
+	}
+	counted, err := pathHasCountedXattr(filepath.Join(mp, filepath.FromSlash(path)))
+	if err != nil {
+		return false, err
+	}
+	if cc.xattrs == nil {
+		cc.xattrs = map[string]bool{}
+	}
+	cc.xattrs[path] = counted
+	return counted, nil
 }

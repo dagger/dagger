@@ -51,7 +51,7 @@ func v1TarHeaderSelect(h *tar.Header) [][2]string {
 	for k := range pax {
 		if strings.HasPrefix(k, "SCHILY.xattr.") {
 			k = strings.TrimPrefix(k, "SCHILY.xattr.")
-			if k == "security.capability" || !strings.HasPrefix(k, "security.") && !strings.HasPrefix(k, "system.") {
+			if xattrCounted(k) {
 				xAttrKeys = append(xAttrKeys, k)
 			}
 		}
@@ -73,4 +73,10 @@ func v1TarHeaderSelect(h *tar.Header) [][2]string {
 	}
 
 	return orderedHeaders
+}
+
+// xattrCounted reports whether the digest of a header counts the extended
+// attribute of this name.
+func xattrCounted(name string) bool {
+	return name == "security.capability" || !strings.HasPrefix(name, "security.") && !strings.HasPrefix(name, "system.")
 }
