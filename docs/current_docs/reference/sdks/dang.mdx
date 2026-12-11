@@ -1132,7 +1132,7 @@ They can then call its functions by its install name (`dagger api call <name> ..
 - **`no common type between Severity! and String!`.** An enum value is not a string. Convert it with a template string, such as `` `${severity}` ``.
 - **`"NAME" not found` in a string, or a string that fails to parse.** A `${...}` in a backtick string is a Dang expression, and double quotes hold one line. See [Strings](#strings).
 - **A `Void` function must end in `null`.** A `Void` function usually calls `.sync` on a container or service to force evaluation, then returns `null` as its final expression.
-- **Changeset not written.** `dagger module init`, module client commands, and `dagger generate` present a [changeset](../../using/generating.mdx). Review and apply it to write the files, or pass `-y` to apply it without the prompt. A headless run fails with `interactive prompts are unavailable in report mode` until it does.
+- **Changeset not written.** `dagger module init`, module client commands, and `dagger generate` present a [changeset](../../using/generating.mdx). Review and apply it to write the files, or pass `-y` to apply it without the prompt. A headless run fails with `interactive prompts are unavailable in this session` until it does.
 - **Stale generation expectations.** Dang has no client codegen, so there are no generated bindings to regenerate. If a tutorial tells you to commit generated SDK files, skip that step.
 
 ## Next steps
