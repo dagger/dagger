@@ -36,7 +36,11 @@ type ObservedRecord struct {
 	// one.
 	Key digest.Digest `json:"key,omitempty"`
 	// Reads is what the run read of each directory it observed.
-	Reads []ObservedReads `json:"reads"`
+	Reads []ObservedReads `json:"reads,omitempty"`
+	// Also is what the work of the calls that returned the result read of the
+	// observed directories they took (CollectObservedReads). A lookup doesn't
+	// go by it.
+	Also []ObservedReads `json:"also,omitempty"`
 }
 
 // ObservedReads is what a run read of one directory, as paths in it.
@@ -165,6 +169,20 @@ func (c *Cache) ObservedKey(call *ResultCall, follow func(*ResultCall) bool, rep
 	return below, nil
 }
 
+// CallDigestReplacing is call's identity with each input counted by its
+// content where that is known, but for those replace gives a digest for: what
+// a caller keys a record by when it leaves out more than a whole argument
+// (see ObservedKey).
+func (c *Cache) CallDigestReplacing(call *ResultCall, replace func(*ResultCallRef) (digest.Digest, bool, error)) (digest.Digest, error) {
+	walk := &contentPreferredDigestTraversal{cache: c, noMemos: true}
+	return call.digestWithInputs(func(ref *ResultCallRef) (digest.Digest, error) {
+		if d, ok, err := replace(ref); ok || err != nil {
+			return d, err
+		}
+		return walk.refDigest(ref)
+	})
+}
+
 type observedSinkKey struct{}
 
 // observedSink takes the record of the resolver or lazy body that runs under
@@ -172,15 +190,16 @@ type observedSinkKey struct{}
 type observedSink struct {
 	mu     sync.Mutex
 	record *ObservedRecord
+	also   []ObservedReads
 }
 
-func (s *observedSink) load() *ObservedRecord {
+func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.record
+	return s.record, s.also
 }
 
 func withObservedSink(ctx context.Context) (context.Context, *observedSink) {
@@ -199,6 +218,18 @@ func SetObservedRecord(ctx context.Context, record *ObservedRecord) {
 	}
 }
 
+// AddObservedReads adds to what is kept with the result of the call whose
+// resolver runs under ctx, once it succeeds: what the call's work read, which
+// holds of a result the call took from the cache too. Outside a resolver, it
+// does nothing.
+func AddObservedReads(ctx context.Context, reads []ObservedReads) {
+	if sink, _ := ctx.Value(observedSinkKey{}).(*observedSink); sink != nil {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		sink.also = mergeObservedReads(sink.also, reads)
+	}
+}
+
 // setObserved gives res the record, if any.
 func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *ObservedRecord) {
 	if res == nil || record == nil {
@@ -206,15 +237,26 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 	}
 	c.lockGraphForCtx(ctx, workPublication)
 	defer c.egraphMu.Unlock()
-	c.setObservedLocked(res, record)
+	c.setObservedLocked(res, record, nil)
 }
 
-// setObservedLocked gives res the record. Requires egraphMu for writing.
-func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord) {
-	if record == nil || c.resultsByID[res.id] != res {
+// setObservedLocked gives res the record, or keeps the one it has when record
+// is nil, and adds also to it. Requires egraphMu for writing.
+func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads) {
+	if (record == nil && len(also) == 0) || c.resultsByID[res.id] != res {
 		return
 	}
-	entry, err := newObservedEntry(record)
+	next := ObservedRecord{}
+	if prior := c.observedByResult[res.id]; prior != nil {
+		next = *prior.record
+		also = mergeObservedReads(prior.record.Also, also)
+	}
+	if record != nil {
+		next = *record
+		also = mergeObservedReads(record.Also, also)
+	}
+	next.Also = also
+	entry, err := newObservedEntry(&next)
 	if err != nil {
 		return
 	}
@@ -287,6 +329,11 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 type ObservedCandidate struct {
 	ResultID uint64
 	Record   *ObservedRecord
+	// ExpiresAtUnix is when the result expires, or 0, and PersistDeclined
+	// whether the call that computed it declined to persist it. A result that
+	// stands for it keeps to both (ExpireBy, DeclinePersistence).
+	ExpiresAtUnix   int64
+	PersistDeclined bool
 	// entry is the record as it was listed.
 	entry *observedEntry
 }
@@ -318,7 +365,13 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 	out := make([]ObservedCandidate, 0, len(results))
 	for _, res := range results {
 		entry := c.observedByResult[res.id]
-		out = append(out, ObservedCandidate{ResultID: uint64(res.id), Record: entry.record, entry: entry})
+		out = append(out, ObservedCandidate{
+			ResultID:        uint64(res.id),
+			Record:          entry.record,
+			ExpiresAtUnix:   res.expiresAtUnix,
+			PersistDeclined: res.persistDeclined,
+			entry:           entry,
+		})
 	}
 	return out
 }

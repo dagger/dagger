@@ -1299,6 +1299,11 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// are, down through any module it calls in turn.
 	fnCall.engineWork = IsEngineWork(ctx)
 
+	ctx, observation, err := observeFunctionCall(ctx, curCall, fnCall)
+	if err != nil {
+		return nil, err
+	}
+
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
 
@@ -1352,6 +1357,8 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
+	observation.record(ctx)
+
 	return returnValue, nil
 }
 

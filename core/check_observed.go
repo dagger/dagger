@@ -1,0 +1,277 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/opencontainers/go-digest"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/slog"
+)
+
+// A check whose inputs hold observed directories is reused as an exec over
+// them is. Its run keeps with its result what its work read of each, and a
+// later run that differs only in those directories takes the earlier one's
+// pass, without running, when what was read holds in its own.
+
+// observedStandIn stands for an observed directory in a check run's key.
+var observedStandIn = digest.FromString("observed directory")
+
+// checkObservation is what one run of a check's function observes. A nil one
+// observes nothing.
+type checkObservation struct {
+	cache *dagql.Cache
+	// key is the run's identity without the observed directories its inputs
+	// hold.
+	key digest.Digest
+	// inputs are those, in the order the key stands in for them.
+	inputs    []checkObservedInput
+	collector *dagql.ObservedCollector
+}
+
+type checkObservedInput struct {
+	dir    dagql.ObjectResult[*ObservedDirectory]
+	source digest.Digest
+}
+
+// observeCheck returns what the run of a check function of mod under ctx
+// observes: nil unless the objects given to it hold observed directories.
+func observeCheck(ctx context.Context, mod dagql.ObjectResult[*Module]) (*checkObservation, error) {
+	current := dagql.CurrentCall(ctx)
+	if current == nil {
+		return nil, nil
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sources, err := cache.ObservedInputs(ctx, current); err != nil || len(sources) == 0 {
+		return nil, err
+	}
+	o := &checkObservation{cache: cache}
+	o.key, err = cache.CallDigestReplacing(current, func(ref *dagql.ResultCallRef) (digest.Digest, bool, error) {
+		return o.standIn(ctx, mod, ref)
+	})
+	if err != nil || len(o.inputs) == 0 {
+		return nil, err
+	}
+	return o, nil
+}
+
+// standIn is the digest the key counts an input by, when that is not the
+// input's own: an observed directory is only there, and an object of the
+// module counts by its fields, with the same for those they hold.
+func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*Module], ref *dagql.ResultCallRef) (digest.Digest, bool, error) {
+	if ref.ResultID == 0 {
+		return "", false, nil
+	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	res, err := o.cache.LoadResultByResultID(ctx, metadata.SessionID, srv, ref.ResultID)
+	if err != nil {
+		return "", false, fmt.Errorf("load input %d: %w", ref.ResultID, err)
+	}
+	if dir, ok := res.(dagql.ObjectResult[*ObservedDirectory]); ok {
+		if err := o.add(ctx, dir); err != nil {
+			return "", false, err
+		}
+		return observedStandIn, true, nil
+	}
+	obj, ok := dagql.UnwrapAs[*ModuleObject](res)
+	if !ok {
+		return "", false, nil
+	}
+	if own, err := isModuleObjectOf(ctx, obj, mod); err != nil || !own {
+		return "", false, err
+	}
+	content := NewCollectedContent()
+	content.leaveOut = func(ctx context.Context, id *call.ID) error {
+		loaded, err := srv.Load(ctx, id)
+		if err != nil {
+			return fmt.Errorf("load observed directory: %w", err)
+		}
+		dir, ok := loaded.(dagql.ObjectResult[*ObservedDirectory])
+		if !ok {
+			return fmt.Errorf("observed directory is a %T", loaded)
+		}
+		return o.add(ctx, dir)
+	}
+	typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+	if err := typ.CollectContent(ctx, res, content); err != nil {
+		return "", false, fmt.Errorf("collect content: %w", err)
+	}
+	return content.Digest(), true, nil
+}
+
+func (o *checkObservation) add(ctx context.Context, dir dagql.ObjectResult[*ObservedDirectory]) error {
+	source, err := dir.ContentPreferredDigest(ctx)
+	if err != nil {
+		return fmt.Errorf("observed directory digest: %w", err)
+	}
+	o.inputs = append(o.inputs, checkObservedInput{dir: dir, source: source})
+	return nil
+}
+
+// reuse reports whether an earlier run's record holds in the run's observed
+// directories, and gives the run's result that record. Whatever goes wrong
+// leaves the check to run.
+func (o *checkObservation) reuse(ctx context.Context) bool {
+	if o == nil {
+		return false
+	}
+	for _, candidate := range o.cache.ObservedCandidates(ctx, o.key) {
+		taken, err := o.take(ctx, candidate)
+		if err != nil {
+			slog.WarnContext(ctx, "check can't reuse an observed pass", "result", candidate.ResultID, "error", err)
+			continue
+		}
+		if taken {
+			slog.DebugContext(ctx, "check reuses an observed pass", "result", candidate.ResultID)
+			return true
+		}
+	}
+	return false
+}
+
+func (o *checkObservation) take(ctx context.Context, candidate dagql.ObservedCandidate) (bool, error) {
+	record, holds, err := o.check(ctx, candidate.Record)
+	if err != nil || !holds {
+		return false, err
+	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return false, err
+	}
+	// The pass is the run's own result, so only what binds the earlier one is
+	// taken from it, and nothing makes the two calls one.
+	prior, ok, err := o.cache.LoadObserved(ctx, metadata.SessionID, srv, candidate)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := dagql.RequireSessionResourcesOf(ctx, prior); err != nil {
+		return false, err
+	}
+	dagql.ExpireBy(ctx, candidate.ExpiresAtUnix)
+	if candidate.PersistDeclined {
+		dagql.DeclinePersistence(ctx)
+	}
+	dagql.SetObservedRecord(ctx, record)
+	return true, nil
+}
+
+// check reports whether what record's run read holds in this run's observed
+// directories, and returns the record as it is of them.
+func (o *checkObservation) check(ctx context.Context, record *dagql.ObservedRecord) (*dagql.ObservedRecord, bool, error) {
+	if len(record.Reads) != len(o.inputs) {
+		return nil, false, nil
+	}
+	out := &dagql.ObservedRecord{Key: o.key, Reads: slices.Clone(record.Reads)}
+	for i, input := range o.inputs {
+		reads := &out.Reads[i]
+		if reads.Mount != strconv.Itoa(i) {
+			return nil, false, nil
+		}
+		if reads.Source == input.source {
+			continue
+		}
+		if !reads.Complete {
+			return nil, false, nil
+		}
+		// A directory nothing read is not looked at.
+		if reads.Digest != "" {
+			tree, err := input.tree(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			held, err := tree.digest(ctx, observedPaths(*reads))
+			if err != nil || held != reads.Digest {
+				return nil, false, err
+			}
+		}
+		reads.Source = input.source
+	}
+	return out, true, nil
+}
+
+// tree evaluates the observed directory and returns its filesystem.
+func (input checkObservedInput) tree(ctx context.Context) (observedTree, error) {
+	dir := input.dir.Self().Directory
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return observedTree{}, err
+	}
+	if err := cache.Evaluate(ctx, dir); err != nil {
+		return observedTree{}, fmt.Errorf("evaluate observed directory: %w", err)
+	}
+	ref, ok := dir.Self().Snapshot.Peek()
+	if !ok || ref == nil {
+		return observedTree{}, fmt.Errorf("observed directory has no snapshot")
+	}
+	selector, _ := dir.Self().Dir.Peek()
+	return observedTree{ref: ref, selector: selector}, nil
+}
+
+// collect returns ctx for the check's function, collecting what its work is
+// handed.
+func (o *checkObservation) collect(ctx context.Context) context.Context {
+	if o == nil {
+		return ctx
+	}
+	o.collector = dagql.NewObservedCollector(ctx)
+	return dagql.WithObservedCollector(ctx, o.collector)
+}
+
+// record gives the result of a check that passed what its work read of its
+// observed directories. One whose reads aren't known is compared in full.
+func (o *checkObservation) record(ctx context.Context) {
+	if o == nil {
+		return
+	}
+	sources := make([]digest.Digest, 0, len(o.inputs))
+	for _, input := range o.inputs {
+		sources = append(sources, input.source)
+	}
+	slices.Sort(sources)
+	collected, err := o.cache.CollectObservedReads(ctx, o.collector, slices.Compact(sources))
+	if err != nil {
+		slog.WarnContext(ctx, "check's reads are not recorded", "error", err)
+		return
+	}
+	record := &dagql.ObservedRecord{Key: o.key}
+	for i, input := range o.inputs {
+		j := slices.IndexFunc(collected, func(reads dagql.ObservedReads) bool { return reads.Source == input.source })
+		reads := collected[j]
+		reads.Mount = strconv.Itoa(i)
+		if reads.Complete && len(reads.Looked)+len(reads.Listed)+len(reads.Absent) > 0 {
+			held, err := func() (digest.Digest, error) {
+				tree, err := input.tree(ctx)
+				if err != nil {
+					return "", err
+				}
+				return tree.digest(ctx, observedPaths(reads))
+			}()
+			if err != nil {
+				slog.WarnContext(ctx, "check's reads of a directory are not recorded", "error", err)
+				reads = dagql.ObservedReads{Mount: reads.Mount, Source: reads.Source}
+			}
+			reads.Digest = held
+		}
+		record.Reads = append(record.Reads, reads)
+	}
+	dagql.SetObservedRecord(ctx, record)
+}

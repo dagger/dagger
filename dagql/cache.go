@@ -1165,6 +1165,9 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
+	if collector := observedCollectorFrom(ctx); collector != nil {
+		collector.hand(shared.id)
+	}
 	if c.sessionResultIDsBySession == nil {
 		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
 	}
@@ -1214,6 +1217,8 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 	if res == nil {
 		return false, nil
 	}
+	// What else follows from deps and cascades to their parents with them.
+	observedChanged := c.setObservedBelowLocked(res)
 
 	var reqs *set.TreeSet[SessionResourceHandle]
 	for _, handle := range []SessionResourceHandle{res.sessionResourceHandle, res.boundSession} {
@@ -1243,7 +1248,7 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		reqs = nil
 	}
 	if sessionResourceSetsEqual(res.requiredSessionResources, reqs) {
-		return false, nil
+		return observedChanged, nil
 	}
 	res.requiredSessionResources = reqs
 	res.requiredSessionResourcesGen.Add(1)
@@ -3931,10 +3936,11 @@ type sharedResult struct {
 	// it has a value of its own and poolRefs is above 0
 	// (cache_pool_measure.go). Both guarded by egraphMu.
 	poolRefs int32
-	// recipeRunLogged is set once the entry's value, a record from another
-	// engine with no download address for any part, has been logged as run
-	// again (logRecordRunForWantOfOffers).
-	recipeRunLogged atomic.Bool
+	// flags holds the entry's recipeRunLogged and observedBelow, each a bit
+	// that its methods set and read by atomic operations, so that both take
+	// the four bytes one atomic.Bool did: the entry has no byte to spare for
+	// another bool (TestAnEntryFitsGosSizeClassOf576Bytes).
+	flags atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
 	// persistDeclined records that the call that computed the entry's value
@@ -4093,6 +4099,40 @@ type sharedResult struct {
 	// value is registered as lazy or an evaluation of it starts
 	// (lazyState), as on every entry whose value is never lazy.
 	lazy atomic.Pointer[resultLazy]
+}
+
+// The bits of sharedResult.flags.
+const (
+	entryRecipeRunLogged uint32 = 1 << iota
+	entryObservedBelow
+)
+
+// recipeRunLogged is whether the entry's value, a record from another engine
+// with no download address for any part, has been logged as run again
+// (logRecordRunForWantOfOffers).
+func (res *sharedResult) recipeRunLogged() bool {
+	return res.flags.Load()&entryRecipeRunLogged != 0
+}
+
+// markRecipeRunLogged sets recipeRunLogged, and reports whether this call did,
+// and not another.
+func (res *sharedResult) markRecipeRunLogged() bool {
+	return res.flags.Or(entryRecipeRunLogged)&entryRecipeRunLogged == 0
+}
+
+// observedBelow is whether a walk for observed records goes through the entry
+// (setObservedBelowLocked). It is set with egraphMu held for writing, and read
+// with it held for reading.
+func (res *sharedResult) observedBelow() bool {
+	return res.flags.Load()&entryObservedBelow != 0
+}
+
+func (res *sharedResult) setObservedBelow(below bool) {
+	if below {
+		res.flags.Or(entryObservedBelow)
+	} else {
+		res.flags.And(^entryObservedBelow)
+	}
 }
 
 // resultSnapshots are the snapshots an entry's value owns, and the leases
@@ -6976,7 +7016,8 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 				completeStep.End(err)
 			}
 			if err == nil {
-				c.setObserved(context.WithoutCancel(callbackCtx), shared, observed.load())
+				record, _ := observed.load()
+				c.setObserved(context.WithoutCancel(callbackCtx), shared, record)
 			}
 
 			retireCtx, retireStep := BeginStep(evalCtx, "lazy.retire")
@@ -7892,6 +7933,11 @@ func (c *Cache) GetOrInitCall(
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn)
+	if callErr != nil && req != nil {
+		if collector := observedCollectorFrom(ctx); collector != nil {
+			collector.fail(req.ResultCall)
+		}
+	}
 	var hit *CacheDecision
 	if callErr == nil {
 		if ev := req.CacheEvidence; ev != nil && ev.Outcome == CacheOutcomeHit && ev.hitLoad != nil {
@@ -9471,9 +9517,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		return failPartialPublication(err)
 	}
 	// A result the call took from the cache keeps its own run's record.
-	if !resWasCacheBacked {
-		c.setObservedLocked(oc.res, oc.observed.load())
+	record, also := oc.observed.load()
+	if resWasCacheBacked {
+		record = nil
 	}
+	c.setObservedLocked(oc.res, record, also)
 	// The cache-backed path already took the handoff hold when it adopted the
 	// canonical result above; only fresh results take it here.
 	if !oc.handoffHoldActive {
