@@ -138,6 +138,31 @@ func TestVolumeSaverSavesTheVolumesASessionMounted(t *testing.T) {
 	require.Empty(t, scratch, "what the save wrote is deleted once it has ended")
 }
 
+// A copy of a volume that is marked mergeable is named so, and the name makes
+// the same volume when it comes back: a marked volume and an unmarked one with
+// the same key are two names.
+func TestVolumeSaverNamesAMergeableVolumeSo(t *testing.T) {
+	t.Parallel()
+	e := newSaverEnv(t)
+	marked := cachevolumedir.Identity{Namespace: "ns", Key: "downloads", Sharing: "SHARED", Mergeable: true}
+	unmarked := marked
+	unmarked.Mergeable = false
+	e.mount(t, "s1", marked, map[string]string{"a": "1"})
+	e.mount(t, "s1", unmarked, map[string]string{"b": "2"})
+	e.saver.sessionEnded("s1", "claim-1")
+
+	names := map[bool]protocol.VolumeName{}
+	for range 2 {
+		save := e.take(t)
+		names[save.Copy.Volume.Mergeable] = save.Copy.Volume
+		save.Done(nil)
+	}
+	e.idle(t)
+	require.Len(t, names, 2, "one save for each of the two volumes")
+	require.Equal(t, marked, volumeIdentity(names[true]))
+	require.Equal(t, unmarked, volumeIdentity(names[false]))
+}
+
 // A session that mounted nothing for writing, or has no claim, saves nothing.
 func TestVolumeSaverSavesNothingForASessionWithoutAClaimOrVolumes(t *testing.T) {
 	t.Parallel()

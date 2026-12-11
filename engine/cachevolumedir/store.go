@@ -78,13 +78,19 @@ type Identity struct {
 	// The recipe includes which subdirectory of its parent the source is, so
 	// the identity needs no separate selector.
 	Source string `json:"source,omitempty"`
+	// Mergeable is whether the pipeline marked the volume mergeable. It names
+	// the volume as Sharing and Owner do: the volume marked and the volume with
+	// the same key without the mark are two directories.
+	Mergeable bool `json:"mergeable,omitempty"`
 }
 
 // ID is the volume's directory name: the hex SHA-256 of the identity's
 // canonical JSON, versioned.
 func (id Identity) ID() string {
-	// A fixed field order, every field present, and JSON string escaping
-	// keep the encoding canonical.
+	// A fixed field order, every field present but Mergeable, and JSON string
+	// escaping keep the encoding canonical. Mergeable is present only when
+	// true, so that a volume that is not marked keeps the ID it had before the
+	// mark existed.
 	payload, err := json.Marshal(struct {
 		V         int    `json:"v"`
 		Namespace string `json:"namespace"`
@@ -92,7 +98,8 @@ func (id Identity) ID() string {
 		Sharing   string `json:"sharing"`
 		Owner     string `json:"owner"`
 		Source    string `json:"source"`
-	}{FormatVersion, id.Namespace, id.Key, id.Sharing, id.Owner, id.Source})
+		Mergeable bool   `json:"mergeable,omitempty"`
+	}{FormatVersion, id.Namespace, id.Key, id.Sharing, id.Owner, id.Source, id.Mergeable})
 	if err != nil {
 		// Marshaling a struct of strings can't fail.
 		panic(err)

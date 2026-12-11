@@ -98,9 +98,14 @@ func TestIdentityID(t *testing.T) {
 		"sharing":   {Namespace: base.Namespace, Key: base.Key, Sharing: "LOCKED", Owner: base.Owner, Source: base.Source},
 		"owner":     {Namespace: base.Namespace, Key: base.Key, Sharing: base.Sharing, Owner: "0:0", Source: base.Source},
 		"source":    {Namespace: base.Namespace, Key: base.Key, Sharing: base.Sharing, Owner: base.Owner, Source: "sha256:def"},
+		"mergeable": {Namespace: base.Namespace, Key: base.Key, Sharing: base.Sharing, Owner: base.Owner, Source: base.Source, Mergeable: true},
 	} {
 		require.NotEqual(t, id, changed.ID(), name)
 	}
+	// A volume that is not marked mergeable keeps the ID it had before the mark
+	// existed, which is the hash of this encoding, so that no volume of an
+	// engine that is upgraded is lost.
+	require.Equal(t, "1746970e5618b22924e7f8f91d828de4a9ee588a916c560ad698652579ffa0f7", id)
 	// Field boundaries matter: moving text between fields changes the ID.
 	require.NotEqual(t,
 		Identity{Namespace: "ab", Key: "c"}.ID(),

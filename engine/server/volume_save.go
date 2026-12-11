@@ -62,6 +62,7 @@ func volumeName(ident cachevolumedir.Identity, platform string) protocol.VolumeN
 		Sharing:   ident.Sharing,
 		Owner:     ident.Owner,
 		Source:    ident.Source,
+		Mergeable: ident.Mergeable,
 		Platform:  platform,
 	}
 }
