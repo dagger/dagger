@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  Applying a changeset to the host, as `dagger generate -y` and `Changeset.export` do, gives the files it writes the current time, so that a regenerated file of the same size is not taken for unchanged at the next read of the host.
+time: 2026-12-12T14:07:03.000000000Z
+custom:
+    Author: Neirda24
+    PR: "15484"

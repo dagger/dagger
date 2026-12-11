@@ -8,6 +8,8 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -847,6 +849,32 @@ func (s ChangesetSuite) TestExport(ctx context.Context, t *testctx.T) {
 		require.NoError(t, err)
 		require.Contains(t, out, "no changes to apply")
 	})
+}
+
+// A same-size edit of a file with a fixed time, as Git checkouts give, must reach the next read of the host.
+func (ChangesetSuite) TestExportStampsCurrentTime(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "version.txt")
+	gitTime := time.Date(1980, time.January, 2, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, os.WriteFile(path, []byte("AAAA\n"), 0o644))
+	require.NoError(t, os.Chtimes(path, gitTime, gitTime))
+
+	before := core.NewQuery(c).Host().Directory(dir)
+	contents, err := before.File("version.txt").Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "AAAA\n", contents)
+
+	after := before.WithNewFile("version.txt", "BBBB\n").WithTimestamps(int(gitTime.Unix()))
+	_, err = after.Changes(before).Export(ctx, dir)
+	require.NoError(t, err)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NotEqual(t, gitTime.Unix(), info.ModTime().Unix())
+	contents, err = core.NewQuery(c).Host().File(path, core.HostFileOpts{NoCache: true}).Contents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "BBBB\n", contents)
 }
 
 func (s ChangesetSuite) TestWithChanges(ctx context.Context, t *testctx.T) {
