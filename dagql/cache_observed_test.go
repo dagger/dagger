@@ -14,7 +14,7 @@ const observedTestKey = digest.Digest("observed-test-key")
 
 func observedTestRecord(read string) *ObservedRecord {
 	return &ObservedRecord{Key: observedTestKey, Reads: []ObservedReads{{
-		Mount: "/src", Source: "source", Replaced: true, Complete: true,
+		Mount: "/src", Source: "source", Complete: true,
 		Looked: []string{read}, Digest: digest.FromString(read),
 	}}}
 }
@@ -60,8 +60,9 @@ func TestCacheObservedRecordSurvivesRestart(t *testing.T) {
 	require.Equal(t, uint64(id), candidates[0].ResultID)
 	require.Equal(t, record, candidates[0].Record)
 	s2 := currentEntryTestSession(ctx, c, "session-2")
-	loaded, err := c.LoadResultByResultID(s2, "session-2", srv, candidates[0].ResultID)
+	loaded, ok, err := c.LoadObserved(s2, "session-2", srv, candidates[0])
 	require.NoError(t, err)
+	require.True(t, ok)
 	require.Equal(t, String("observed"), loaded.Unwrap())
 	require.Equal(t, record, c.ObservedRecordOf(s2, loaded))
 	require.NoError(t, c.ReleaseSession(s2, "session-2"))
@@ -73,9 +74,10 @@ func TestCacheObservedRecordSurvivesRestart(t *testing.T) {
 	require.Empty(t, observedTestIDs(ctx, c))
 }
 
-// A lookup finds each distinct record once, in at most maxObservedRecords of
-// them, and the ones least recently used drop out of it. Their results keep
-// them: what their runs read stays true.
+// A lookup finds one result for each distinct record, in at most
+// maxObservedRecords of them, and the ones least recently used drop out of it,
+// however many results share one. Every result keeps its record: what its run
+// read stays true.
 func TestCacheObservedRecordsPerKeyAreBounded(t *testing.T) {
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
 	ctx = currentEntryTestSession(ctx, c, "session")
@@ -97,11 +99,90 @@ func TestCacheObservedRecordsPerKeyAreBounded(t *testing.T) {
 	require.NotContains(t, found, ids[0])
 
 	// file1 was used since file2 was, so one more record takes file2's place.
-	c.UseObserved(ctx, ids[1])
+	for _, candidate := range c.ObservedCandidates(ctx, observedTestKey) {
+		if candidate.ResultID == ids[1] {
+			_, ok, err := c.LoadObserved(ctx, "session", srv, candidate)
+			require.NoError(t, err)
+			require.True(t, ok)
+		}
+	}
 	run("more", "another")
 	found = observedTestIDs(ctx, c)
 	require.Len(t, found, maxObservedRecords)
 	require.Contains(t, found, ids[1])
 	require.NotContains(t, found, ids[2])
 	require.Equal(t, observedTestRecord("file2"), c.ObservedRecordOf(ctx, results[2]))
+
+	for i := range 3 * maxObservedRecords {
+		run(fmt.Sprintf("same%d", i), "another")
+	}
+	require.Len(t, c.observedByKey[observedTestKey], maxObservedRecords)
+	require.Equal(t, ids[len(ids)-1], observedTestIDs(ctx, c)[0])
+}
+
+// A candidate loads only while its result holds the value its record is of.
+func TestCacheObservedCandidateReplacedBeforeItsLoad(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	s1 := currentEntryTestSession(ctx, c, "session-1")
+	res := observedTestRun(t, s1, c, srv, "session-1", "observed", observedTestRecord("go.mod"))
+	require.NoError(t, c.ReleaseSession(s1, "session-1"))
+	require.NoError(t, c.WaitSessionRelease(s1, "session-1"))
+	listed := c.ObservedCandidates(ctx, observedTestKey)
+	require.Len(t, listed, 1)
+
+	// The idle result expires, and the call's next run replaces its value.
+	currentEntryTestExpire(c, res)
+	s2 := currentEntryTestSession(ctx, c, "session-2")
+	again := observedTestRun(t, s2, c, srv, "session-2", "observed", observedTestRecord("go.sum"))
+	require.Equal(t, res.cacheSharedResult().id, again.cacheSharedResult().id)
+
+	_, ok, err := c.LoadObserved(s2, "session-2", srv, listed[0])
+	require.NoError(t, err)
+	require.False(t, ok)
+	listed = c.ObservedCandidates(ctx, observedTestKey)
+	require.Len(t, listed, 1)
+	_, ok, err = c.LoadObserved(s2, "session-2", srv, listed[0])
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+// The key of a call leaves out only what replaced names: another directory
+// there keeps the key, and anything else different on the chain changes it.
+func TestCacheObservedKey(t *testing.T) {
+	c := &Cache{}
+	typ := NewResultCallType(String("").Type())
+	field := func(name string, receiver *ResultCall, args ...*ResultCallArg) *ResultCall {
+		frame := &ResultCall{Kind: ResultCallKindField, Field: name, Type: typ, Args: args}
+		if receiver != nil {
+			frame.Receiver = &ResultCallRef{Call: receiver}
+		}
+		return frame
+	}
+	arg := func(name, value string) *ResultCallArg {
+		return &ResultCallArg{Name: name, Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: field(value, nil)}}}
+	}
+	follow := func(frame *ResultCall) bool { return frame.Field != "exec" }
+	replaced := func(frame *ResultCall) string {
+		if frame.Field == "observe" {
+			return "source"
+		}
+		return ""
+	}
+	key := func(base, source, other string) digest.Digest {
+		observed := field("observe", field(base, nil), arg("source", source), arg("owner", "someone"))
+		got, err := c.ObservedKey(field("exec", field("env", observed, arg("value", other))), follow, replaced)
+		require.NoError(t, err)
+		require.NotEmpty(t, got)
+		return got
+	}
+	want := key("base", "one", "x")
+	require.Equal(t, want, key("base", "two", "x"))
+	require.NotEqual(t, want, key("another", "one", "x"))
+	require.NotEqual(t, want, key("base", "one", "y"))
+
+	// An observe below an exec is not on the chain.
+	below := field("exec", field("observe", nil, arg("source", "one")))
+	got, err := c.ObservedKey(field("exec", below), follow, replaced)
+	require.NoError(t, err)
+	require.Empty(t, got)
 }
