@@ -3471,6 +3471,13 @@ type Cache struct {
 	// their record's key (cache_observed.go). Guarded by egraphMu.
 	observedByResult map[sharedResultID]*observedEntry
 	observedByKey    map[digest.Digest][]*sharedResult
+	// observedLists holds the paths those records name, each list once.
+	// observedListsDropped are the lists no record names any more, which the
+	// database may still hold, each by the number of its drop
+	// (observedListDrops). Guarded by egraphMu.
+	observedLists        map[digest.Digest]*observedList
+	observedListsDropped map[digest.Digest]uint64
+	observedListDrops    uint64
 
 	// in-progress and completed opaque in-memory calls, keyed by call key
 	ongoingArbitraryCalls   map[string]*sharedArbitraryResult

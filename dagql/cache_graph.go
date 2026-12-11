@@ -208,6 +208,10 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.awaitingFiles = nil
 	c.observedByResult = nil
 	c.observedByKey = nil
+	for name := range c.observedLists {
+		c.dropObservedListLocked(name)
+	}
+	c.observedLists = nil
 	// persistedEdgesByResult is not released here, so it keeps its count: the
 	// edges of the results that left are deleted from it, and the map still
 	// holds the tables it grew to.

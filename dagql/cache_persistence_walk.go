@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"slices"
 	"time"
+
+	"github.com/opencontainers/go-digest"
 
 	"github.com/dagger/dagger/dagql/egraph"
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
@@ -168,6 +171,8 @@ type persistRead struct {
 	// read's class and each term's and read term's input classes.
 	edges []sharedResultID
 	ids   []eqClassID
+	// goneObservedLists are the lists the cache had dropped at the last hold.
+	goneObservedLists map[digest.Digest]uint64
 	// units counts the units read.
 	units int
 	// prints are, in tests that note always, each unit's fingerprint of
@@ -450,6 +455,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		}
 		if writes&persistWriteObserved != 0 {
 			result.observed = observed
+			result.observedLists = c.observedListRowsLocked(id)
 		}
 		if writes&persistWriteEdge != 0 {
 			result.edge = edge
@@ -711,6 +717,7 @@ func (c *Cache) readStore() (rd *persistRead, nextResultID sharedResultID, full 
 	// Every entry the save keeps was installed under egraphMu, so its number
 	// is below this, whatever a merge reserves meanwhile (takeResultIDs).
 	nextResultID = sharedResultID(c.nextSharedResultID.Load())
+	rd.goneObservedLists = maps.Clone(c.observedListsDropped)
 	// A save into a database that holds nothing writes everything, as a full
 	// save does: only one that could leave something out is checked.
 	if testPersistFullSave != nil && !c.persistKept.empty() {
@@ -856,6 +863,7 @@ const noEntry = ^sharedResultID(0)
 func (rd *persistRead) assemble(nextResultID sharedResultID) (persistStateSnapshot, error) {
 	var snapshot persistStateSnapshot
 	snapshot.nextResultID = nextResultID
+	snapshot.goneObservedLists = rd.goneObservedLists
 
 	rd.entries = readAgain(rd.entries, rd.again.entries, func(e *persistEntryRead) uint64 { return uint64(e.id) })
 	rd.terms = readAgain(rd.terms, rd.again.terms, func(t *persistTermRead) uint64 { return uint64(t.id) })
