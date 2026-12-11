@@ -2,106 +2,74 @@ package dagql
 
 import "sync"
 
-// A service that reads observed directories for itself, as one whose Dagger
-// client queries the engine, does so for whoever asks it, at any time: no
-// record tells what a caller learned from it, and a caller needs no result
-// that depends on it to reach it. Work that ran while such a service of its
-// session did therefore keeps no claim of what it didn't read
-// (ObservedRecord.ReadsUnknown). The engine need not know who asked what.
+// A service of a session may tell the session's runs anything: data it copied
+// out of an observed directory, or what it reads of one as it is asked. A run
+// needs no result that depends on the service to reach it, by its address. So
+// work that ran while a service of its session did keeps no claim of what it
+// didn't read (ObservedRecord.ReadsUnknown), and no earlier run's record is
+// taken while one runs. The engine need not know who asked what.
 
-// serviceReaders counts the services of one session that read for themselves.
-// Guarded by Cache.serviceReadersMu.
-type serviceReaders struct {
+// sessionServices counts the services of one session. Guarded by
+// Cache.sessionServicesMu.
+type sessionServices struct {
 	running int
 	started uint64
 }
 
-// ServiceReader is how one service says that it reads for itself.
-type ServiceReader struct {
-	c         *Cache
-	sessionID string
-
-	mu      sync.Mutex
-	counted *serviceReaders
-	closed  bool
+// ServiceStarted counts a service of the session as running until the returned
+// func is called.
+func (c *Cache) ServiceStarted(sessionID string) (exited func()) {
+	c.sessionServicesMu.Lock()
+	defer c.sessionServicesMu.Unlock()
+	services := c.sessionServicesLocked(sessionID)
+	services.running++
+	services.started++
+	return sync.OnceFunc(func() {
+		c.sessionServicesMu.Lock()
+		defer c.sessionServicesMu.Unlock()
+		services.running--
+	})
 }
 
-// NewServiceReader returns the ServiceReader of a service of the session.
-func (c *Cache) NewServiceReader(sessionID string) *ServiceReader {
-	return &ServiceReader{c: c, sessionID: sessionID}
+// ServicesMark is what a session's services were when some work began.
+type ServicesMark struct {
+	c        *Cache
+	services *sessionServices
+	running  bool
+	started  uint64
 }
 
-// Reads says that the service reads for itself from here until Close. It must
-// be called before the service can pass on anything it read.
-func (r *ServiceReader) Reads() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || r.counted != nil {
-		return
-	}
-	r.c.serviceReadersMu.Lock()
-	defer r.c.serviceReadersMu.Unlock()
-	r.counted = r.c.serviceReadersLocked(r.sessionID)
-	r.counted.running++
-	r.counted.started++
+// MarkServices is called as work of the session begins.
+func (c *Cache) MarkServices(sessionID string) ServicesMark {
+	c.sessionServicesMu.Lock()
+	defer c.sessionServicesMu.Unlock()
+	services := c.sessionServicesLocked(sessionID)
+	return ServicesMark{c: c, services: services, running: services.running > 0, started: services.started}
 }
 
-// Close says that the service has exited.
-func (r *ServiceReader) Close() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return
-	}
-	r.closed = true
-	if r.counted == nil {
-		return
-	}
-	r.c.serviceReadersMu.Lock()
-	defer r.c.serviceReadersMu.Unlock()
-	r.counted.running--
+// Overlapped reports whether a service of the session ran at some point since
+// the mark.
+func (m ServicesMark) Overlapped() bool {
+	m.c.sessionServicesMu.Lock()
+	defer m.c.sessionServicesMu.Unlock()
+	return m.running || m.services.running > 0 || m.services.started != m.started
 }
 
-// ServiceReadersMark is what a session's ServiceReaders were when some work
-// began.
-type ServiceReadersMark struct {
-	c       *Cache
-	readers *serviceReaders
-	running bool
-	started uint64
-}
-
-// MarkServiceReaders is called as work of the session begins.
-func (c *Cache) MarkServiceReaders(sessionID string) ServiceReadersMark {
-	c.serviceReadersMu.Lock()
-	defer c.serviceReadersMu.Unlock()
-	readers := c.serviceReadersLocked(sessionID)
-	return ServiceReadersMark{c: c, readers: readers, running: readers.running > 0, started: readers.started}
-}
-
-// Overlapped reports whether a service that reads for itself ran at some point
-// since the mark.
-func (m ServiceReadersMark) Overlapped() bool {
-	m.c.serviceReadersMu.Lock()
-	defer m.c.serviceReadersMu.Unlock()
-	return m.running || m.readers.running > 0 || m.readers.started != m.started
-}
-
-func (c *Cache) serviceReadersLocked(sessionID string) *serviceReaders {
-	readers := c.serviceReaders[sessionID]
-	if readers == nil {
-		if c.serviceReaders == nil {
-			c.serviceReaders = make(map[string]*serviceReaders)
+func (c *Cache) sessionServicesLocked(sessionID string) *sessionServices {
+	services := c.sessionServices[sessionID]
+	if services == nil {
+		if c.sessionServices == nil {
+			c.sessionServices = make(map[string]*sessionServices)
 		}
-		readers = &serviceReaders{}
-		c.serviceReaders[sessionID] = readers
+		services = &sessionServices{}
+		c.sessionServices[sessionID] = services
 	}
-	return readers
+	return services
 }
 
-// releaseServiceReaders forgets a released session's services.
-func (c *Cache) releaseServiceReaders(sessionID string) {
-	c.serviceReadersMu.Lock()
-	defer c.serviceReadersMu.Unlock()
-	delete(c.serviceReaders, sessionID)
+// releaseSessionServices forgets a released session's services.
+func (c *Cache) releaseSessionServices(sessionID string) {
+	c.sessionServicesMu.Lock()
+	defer c.sessionServicesMu.Unlock()
+	delete(c.sessionServices, sessionID)
 }

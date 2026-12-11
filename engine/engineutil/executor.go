@@ -166,10 +166,6 @@ type ExecutionMetadata struct {
 	// (dagql.ObservedCollector), handed over like CallerRecipe.
 	ObservedCollector *dagql.ObservedCollector `json:"-"`
 
-	// OnQuery, if set, is called for each query a Dagger client in the exec
-	// makes, before it is served. Handed over like CallerRecipe.
-	OnQuery func() `json:"-"`
-
 	// ServiceAliases groups binding aliases by the address the running
 	// service registered. These names contain session and module domains
 	// and must never enter an exec cache key.
