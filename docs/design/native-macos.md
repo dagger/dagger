@@ -324,11 +324,13 @@ Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it 
 
 ### 8.1 Cache and telemetry
 
-Set `DAGGER_EXPERIMENTAL_MAC_HOST_BLOBS=1` on the provider host to test workspace data reuse between managed VMs. The engine packs the input workspace into an archive and splits it into chunks. Each chunk has a SHA-256 digest. On a fresh VM, the provider copies the chunks it already has through the active worker connection. The engine supplies any missing data. Buildbarn checks the digest of the assembled archive before use. The command receives no host cache address or credentials.
+For commands eligible for a shared VM, the engine sends Buildbarn one file per distinct content digest. A separate index preserves file names, metadata and links. The worker requests missing files and reconstructs a writable workspace. A command that follows another command directly can reuse the saved file digests. A change to one file can still require a new index and a full workspace on disk. Terminals and private system actions use archives.
+
+Set `DAGGER_EXPERIMENTAL_MAC_HOST_BLOBS=1` on the provider host to test reuse across VMs. For large files missing from the worker, the provider restores verified chunks from its local cache. The engine supplies missing data. Files smaller than the worker’s minimum chunk size use normal batch uploads. The command receives no host cache address or credentials.
 
 The engine enables this path for `withExec` when its inputs qualify for persistent reuse and the command gets a shared VM. With `disableDaggerInDagger: true`, the provider can also copy output chunks to the host before releasing the worker. Each chunk is verified before it becomes available to another VM. An interrupted copy can leave complete chunks for the next run. The cache is private to the provider's OS user and holds up to 1 GiB or 4,096 chunks. Each provider process copies up to eight chunks at a time. DagQL still owns action results and VM snapshots.
 
-A benchmark on macOS 15.3.1 ran the same CLI and engine with the host cache off and on. Each command read 24 MiB, wrote a transformed copy and returned the full workspace. A unique argument forced each command to execute. Both warm runs with the cache enabled reused all 68 archive chunks. The engine still downloaded about 50 MB of output per run.
+An earlier archive benchmark on macOS 15.3.1 ran the same CLI and engine with the host cache off and on. Each command read 24 MiB, wrote a transformed copy and returned the full workspace. A unique argument forced each command to execute. Both warm runs with the cache enabled reused all 68 archive chunks. The engine still downloaded about 50 MB of output per run.
 
 | Measurement | Cache off | Cache on |
 | --- | ---: | ---: |
@@ -352,7 +354,7 @@ Hardware-dependent tests and commands that observe mutable external state need a
 
 Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, VM startup, worker setup, data transfer and execution separately.
 
-To group commands by VM, read `dagger.mac.vm` on the `Start Mac worker` span. For a managed VM this is the VM name, including when another command already started it. A command served from the Dagger cache has no allocation span.
+The `Acquire Mac worker` span shows the VM name, whether it was new or reused, and the runner slot when available. Group commands by `dagger.mac.vm`. The display counts slots from one. The `dagger.mac.worker.slot` attribute counts from zero. A command served from the Dagger cache has no allocation span.
 
 Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private VM.
 
@@ -544,6 +546,33 @@ Use a native configuration extension only for requirements that Xcode cannot exp
 DAG links let modules consume artifacts from other modules. Explicit contextual arguments carry the effective target platform where necessary. The module maps native configuration to Core requirements. The provider does not interpret Xcode configuration or DAG links.
 
 Granular Swift Build integration is a later optimization. It is not a requirement for the initial Xcode module.
+
+### Xcode setup
+
+For the [iOS example](../../examples/native-mac/fixtures/ios), supply the Xcode 16.4 archive and an iOS 18.5 simulator disk image on the physical Mac that runs the VMs. Use [Apple’s Xcode downloads](https://developer.apple.com/download/all/) and [simulator download instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components). An existing Xcode installation can export the runtime with `xcodebuild -downloadPlatform iOS -buildVersion 18.5 -exportPath /path/to/downloads`.
+
+Add this entry to the VM host’s Dagger user configuration. Replace the paths and SHA-256 values. Use `shasum -a 256` on the trusted installers. Set `licenseAccepted` to true only if you have reviewed and accepted the applicable Xcode license and authorize Dagger to record that acceptance in the VM.
+
+```toml
+[[machines]]
+os = "macos"
+provider = "cua"
+macOSVersion = "15"
+xcodeVersion = "16.4"
+allowTerminal = true
+memory = "16GiB"
+
+[machines.xcode]
+archive = "/path/to/Xcode_16.4.xip"
+archiveSHA256 = "<64 lowercase hex digits>"
+simulatorRuntime = "/path/to/iOS_18.5_Simulator_Runtime.dmg"
+simulatorRuntimeSHA256 = "<64 lowercase hex digits>"
+licenseAccepted = false
+```
+
+The first command that requests this Xcode version checks the installer hashes, installs Xcode and the runtime inside a private VM, and saves a stopped VM snapshot. The installers stay on the VM host. Changing an installer digest selects a new snapshot. Omit both runtime settings for macOS builds that do not need a simulator.
+
+A command that selects an environment with a simulator runtime gets its own VM fork. CoreSimulator writes outside the workspace. Concurrent batches use separate VM slots. A plain `mac()` call skips Xcode setup and can share its VM.
 
 ## 13. Prototype plan
 
