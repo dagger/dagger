@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/opencontainers/go-digest"
 
@@ -94,6 +95,13 @@ func Classify(root, selector string, reads Reads) (Paths, error) {
 	slices.Sort(out.Looked)
 	slices.Sort(out.Listed)
 	slices.Sort(out.Absent)
+	// Records are saved as JSON, which would save two names that are not UTF-8
+	// as one.
+	for _, p := range slices.Concat(out.Looked, out.Listed, out.Absent) {
+		if !utf8.ValidString(p) {
+			return Paths{}, fmt.Errorf("read %q: not UTF-8", p)
+		}
+	}
 	return out, nil
 }
 
