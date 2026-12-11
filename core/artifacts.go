@@ -42,10 +42,10 @@ type Artifact struct {
 	View           *ArtifactView
 	ModuleName     string `field:"true" doc:"The installed module name."`
 	DimensionNames map[string]string
-	Path           []string `field:"true" doc:"Ordered, literal fields to follow. Workspace main targets use their shorthand."`
+	Path           []string `field:"true" doc:"Ordered, literal fields to follow. Workspace main targets use their shorthand." doNotCache:"simple field selection"`
 	DimensionKeys  []*ArtifactDimensionKey
 	TypeName       string
-	Directives     []string `field:"true" doc:"The directives carried by this artifact."`
+	Directives     []string `field:"true" doc:"The directives carried by this artifact." doNotCache:"simple field selection"`
 	LoadFailure    *ModuleLoadFailure
 	Node           *ModTreeNode
 	// Workspace is the workspace that supplied the artifact: its address is

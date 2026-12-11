@@ -1698,9 +1698,10 @@ func (fields Fields[T]) Install(server *Server) {
 		case String, Int, Float, Boolean:
 			if spec.DoNotCache == "" {
 				spec.DoNotCache = "Scalar getters only read their receiver"
-				spec.DeduplicateTelemetry = true
 			}
 		}
+		// As in DoNotCacheRead: a reflected field only reads its receiver.
+		spec.DeduplicateTelemetry = spec.DoNotCache != ""
 
 		fields = append(fields, Field[T]{
 			Spec: spec,
@@ -1780,6 +1781,16 @@ func (field Field[T]) DoNotCache(reason string, paras ...string) Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.DoNotCache = FormatDescription(append([]string{reason}, paras...)...)
+	return field
+}
+
+// DoNotCacheRead marks a field that only reads its receiver as not to be
+// stored in the cache, for the given reason why. A DoNotCache field may do
+// something new on every call, so each call shows; a read does not, and still
+// shows once per session.
+func (field Field[T]) DoNotCacheRead(reason string) Field[T] {
+	field = field.DoNotCache(reason)
+	field.Spec.DeduplicateTelemetry = true
 	return field
 }
 
