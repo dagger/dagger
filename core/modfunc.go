@@ -1340,26 +1340,14 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		return nil, fmt.Errorf("convert return value: %w", err)
 	}
 
-	if returnValue != nil && fn.hasWorkspaceArgs() {
-		returnType := fn.returnType
-		for nullable, ok := returnType.(*NullableType); ok; nullable, ok = returnType.(*NullableType) {
-			returnType = nullable.Inner
-		}
-		if _, ok := returnType.(*ModuleObjectType); ok {
-			returnedContent := NewCollectedContent()
-			if err := fn.returnType.CollectContent(ctx, returnValue, returnedContent); err != nil {
-				return nil, fmt.Errorf("collect content: %w", err)
-			}
-
-			// If this function accepts Workspace args and returns a user module
-			// object, set a content digest on the result derived from all content
-			// it returned. This ensures downstream calls that reference this
-			// result get a different cache key when the underlying content
-			// changes.
-			returnValue, err = returnValue.WithContentDigestAny(ctx, returnedContent.Digest())
-			if err != nil {
-				return nil, fmt.Errorf("set content digest on module function return value: %w", err)
-			}
+	// If this function accepts Workspace args and returns a user module object,
+	// key the result on all the content it returned. This ensures downstream
+	// calls that reference this result get a different cache key when the
+	// underlying content changes.
+	if returnValue != nil && fn.hasWorkspaceArgs() && isModuleObjectType(fn.returnType) {
+		returnValue, err = withModuleObjectContent(ctx, fn.returnType, returnValue)
+		if err != nil {
+			return nil, fmt.Errorf("module function return value: %w", err)
 		}
 	}
 

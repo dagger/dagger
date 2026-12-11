@@ -11,6 +11,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"testing"
@@ -943,6 +944,113 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		require.Regexp(t, `verifyReader.*OK`, run)
 		require.NotContains(t, run, "verifyApp")
 	})
+}
+
+// shelvesWorkspace is affectedWorkspace with a module whose collection of books
+// holds one directory of pages for all of them, and whose books each keep only
+// their own: a book has a check, and so does the chapter it keeps in a field.
+// Each check records its runs, in a cache volume of the test's own. The pages
+// are a filtered read, which an edited workspace tells by its files too.
+func shelvesWorkspace(t testing.TB, c *dagger.Client) *core.Container {
+	t.Helper()
+	nonce := rand.Text()
+	record := func(line string) string {
+		return fmt.Sprintf(`container.from(%q).
+      withMountedCache("/runs", cacheVolume(%q)).
+      withEnvVariable("AT", currentTimestamp).
+      withExec(["sh", "-c", "echo " + %s + " >> /runs/log"]).
+      sync`, alpineImage, "shelves-"+nonce, line)
+	}
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.shelves]
+source = "./shelves-module"
+`).
+		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  books(ws: Workspace!): Books! { Books(names: ["a", "b"], pages: ws.directory("books", include: ["**"])) }
+  """Lists the checks that ran, one line each time."""
+  runs: String! @cache(policy: FunctionCachePolicy.Never) {
+    container.from("`+alpineImage+`").
+      withMountedCache("/runs", cacheVolume("shelves-`+nonce+`")).
+      withEnvVariable("AT", currentTimestamp).
+      withExec(["sh", "-c", "sort /runs/log"]).
+      stdout
+  }
+}
+type Books @collection {
+  pub names: [String!]! @keys
+  pub pages: Directory!
+  book(name: String!): Book! @get {
+    Book(name: name, pages: pages.directory(name), chapter: Chapter(name: name, pages: pages.directory(name)))
+  }
+}
+type Book {
+  pub name: String!
+  pub pages: Directory!
+  pub chapter: Chapter!
+  """Reads a book."""
+  pub verifyBook: Void @check {
+    pages.file("page.md").contents
+    `+record(`"book-" + name`)+`
+    null
+  }
+}
+type Chapter {
+  pub name: String!
+  pub pages: Directory!
+  """Reads a chapter."""
+  pub verifyChapter: Void @check {
+    pages.file("page.md").contents
+    `+record(`"chapter-" + name`)+`
+    null
+  }
+}`).
+		WithNewFile("books/a/page.md", "a").
+		WithNewFile("books/b/page.md", "b").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "shelves"})
+}
+
+// A collection's item, and an object the item keeps, are told by what they hold:
+// an edit of what one item holds affects its checks, and not another item's, and
+// only its checks run again.
+func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c)
+	edited := base.WithNewFile("books/a/page.md", "edited")
+
+	out, info := affectedList(ctx, t, edited, "--uncommitted", "--shelves-book=a", "--shelves-book=b")
+	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
+	require.Contains(t, out, "shelves-book=a")
+	require.NotContains(t, out, "shelves-book=b")
+
+	// Without picks, the same two are affected.
+	_, info = affectedList(ctx, t, edited, "--uncommitted")
+	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
+
+	run := func(ctr *core.Container) {
+		t.Helper()
+		out, err := ctr.
+			WithEnvVariable("CACHE_BUST", rand.Text()).
+			With(daggerNonNestedExec("--progress=report", "check")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check\n%s", out)
+	}
+	runs := func() []string {
+		t.Helper()
+		out, err := base.
+			WithEnvVariable("CACHE_BUST", rand.Text()).
+			With(daggerNonNestedExec("call", "shelves", "runs")).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return strings.Fields(out)
+	}
+
+	run(base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, runs())
+	run(edited)
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-a", "chapter-b"}, runs())
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of
