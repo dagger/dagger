@@ -125,6 +125,14 @@ func SameCheckRun(ctx context.Context, a, b dagql.AnyResult) (bool, error) {
 	}) {
 		return true, nil
 	}
+	metadata, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return false, err
+	}
 	// One record has to hold for both: two that each hold for one side say
 	// nothing about the other.
 	for _, candidate := range cache.ObservedCandidates(ctx, runs[0].key) {
@@ -136,8 +144,14 @@ func SameCheckRun(ctx context.Context, a, b dagql.AnyResult) (bool, error) {
 			}
 			holds = holds && ok
 		}
-		if holds {
-			return true, nil
+		if !holds {
+			continue
+		}
+		// Only a pass a run in this session could take counts, as such a run
+		// reads what this session's resources let it.
+		_, ok, err := cache.LoadObserved(ctx, metadata.SessionID, srv, candidate)
+		if err != nil || ok {
+			return ok, err
 		}
 	}
 	return false, nil
