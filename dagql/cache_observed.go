@@ -211,6 +211,8 @@ type observedSink struct {
 	// ran names the call that ran, when the record of what it read has to
 	// (noteObservedRun).
 	ran digest.Digest
+	// none says that the call reads no observed directory (ReadsNoObserved).
+	none bool
 }
 
 func (s *observedSink) load() (record *ObservedRecord, also []ObservedReads, ran digest.Digest) {
@@ -270,6 +272,26 @@ func SetObservedRecord(ctx context.Context, record *ObservedRecord) {
 		defer sink.mu.Unlock()
 		sink.record = record
 	}
+}
+
+// ReadsNoObserved says that the call whose resolver runs under ctx reads no
+// observed directory, now or when its result is evaluated, though it takes
+// results that depend on one. Outside a resolver, it does nothing.
+func ReadsNoObserved(ctx context.Context) {
+	if sink, _ := ctx.Value(observedSinkKey{}).(*observedSink); sink != nil {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		sink.none = true
+	}
+}
+
+func (s *observedSink) readsNone() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.none
 }
 
 // AddObservedReads adds to what is kept with the result of the call whose

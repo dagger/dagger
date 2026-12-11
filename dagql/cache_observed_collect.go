@@ -286,9 +286,11 @@ func (c *Cache) ObservedInputs(ctx context.Context, call *ResultCall) ([]digest.
 func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCollector, sources []digest.Digest) ([]ObservedReads, error) {
 	handed, failed, answers := collector.collected()
 	var found []ObservedReads
-	// ran are the calls that may read, each with the record that has to name it.
+	// ran are the calls that may read, each with its result and the record that
+	// has to name it.
 	type run struct {
 		call   *ResultCall
+		result *sharedResult
 		record *ObservedRecord
 	}
 	var ran []run
@@ -306,11 +308,11 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 			found = append(found, record.Also...)
 		}
 		if call := res.loadResultCall(); isObservedRun(call) {
-			ran = append(ran, run{call: call, record: record})
+			ran = append(ran, run{call: call, result: res, record: record})
 		}
 	})
 	for _, answer := range answers {
-		ran = append(ran, run{call: answer.call, record: recordOf(answer.result)})
+		ran = append(ran, run{call: answer.call, result: c.resultsByID[answer.result], record: recordOf(answer.result)})
 	}
 	read.Unlock()
 
@@ -325,9 +327,15 @@ func (c *Cache) CollectObservedReads(ctx context.Context, collector *ObservedCol
 		if err != nil {
 			return nil, err
 		}
-		if len(took) > 0 && !run.record.covers(call) {
-			unknown = append(unknown, took...)
+		if len(took) == 0 || run.record.covers(call) {
+			continue
 		}
+		// A run still to come has read nothing: its record is found by whatever
+		// is handed what it makes. A run that failed is among failed.
+		if run.result != nil && HasPendingLazyComputation(Result[Typed]{shared: run.result}) {
+			continue
+		}
+		unknown = append(unknown, took...)
 	}
 	for _, source := range unknown {
 		found = append(found, ObservedReads{Source: source})
