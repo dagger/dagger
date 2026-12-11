@@ -127,8 +127,12 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			return err
 		}
 		for _, ep := range eps {
-			// A host tunnel forwards only TCP.
-			if ep.TCPPort == nil || ep.ForwardLevel == "IP" {
+			// A host tunnel forwards only TCP, and refuses IP endpoints.
+			if ep.ForwardLevel == "IP" && ep.TCPPort != nil {
+				service = service.WithoutEndpoint(ep.Name)
+				continue
+			}
+			if ep.TCPPort == nil {
 				continue
 			}
 			port := *ep.TCPPort
