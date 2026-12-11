@@ -250,6 +250,21 @@ func (ServiceEndpointSuite) TestExposedUnixSocket(ctx context.Context, t *testct
 		require.Equal(t, "late\n", string(out))
 	})
 
+	t.Run("a socket path that cannot exist fails at once", func(ctx context.Context, t *testctx.T) {
+		// /etc/passwd is a file, so a connection to /etc/passwd/x.sock fails
+		// with ENOTDIR. The health check does not retry this error.
+		svc := socatContainer(c).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExposedUnixSocket("/etc/passwd/x.sock").
+			AsService(core.ContainerAsServiceOpts{Args: []string{"sleep", "300"}})
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		begin := time.Now()
+		_, err := svc.Start(ctx)
+		requireErrOut(t, err, "/etc/passwd/x.sock")
+		require.Less(t, time.Since(begin), 2*time.Minute)
+	})
+
 	t.Run("noInit fails", func(ctx context.Context, t *testctx.T) {
 		svc := socatContainer(c).WithExposedUnixSocket("/run/x.sock").
 			AsService(core.ContainerAsServiceOpts{Args: []string{"sleep", "100"}, NoInit: true})
@@ -583,8 +598,8 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 	})
 
 	t.Run("a changed port in one container", func(ctx context.Context, t *testctx.T) {
-		// One container: the service has its address, and port 8080 is a
-		// listener in it.
+		// The container does not serve port 8080: the service gets a new
+		// address, with a listener on port 8080.
 		svc := one.WithEndpoint("tcp-80", one.Endpoint("tcp-80").WithTCPPort(8080))
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:app:8080 -; socat -u TCP:tcp-80.app:8080 -")
 		require.NoError(t, err, out)
@@ -660,6 +675,119 @@ func (ServiceEndpointSuite) TestBindings(ctx context.Context, t *testctx.T) {
 		out, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:api.app:8000 -; test -e /run/api.sock || echo none")
 		require.NoError(t, err, out)
 		require.Equal(t, "unix\nnone\n", out)
+	})
+
+	// Placement. A service uses the address of a container only if that
+	// container serves every endpoint at its own port. Otherwise the
+	// service gets a new address, with listeners. Listeners never go in the
+	// network namespace of a container.
+	newWeb := func() *core.Service {
+		return socatContainer(c).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExposedPort(80).
+			AsService(core.ContainerAsServiceOpts{Args: []string{
+				"socat", "TCP-LISTEN:80,fork,reuseaddr", "SYSTEM:echo web",
+			}})
+	}
+	echo := func(text string) *core.ServiceEndpoint {
+		return q.Container().From(alpineImage).
+			AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"echo", text}})
+	}
+
+	t.Run("two services over one container use the same extra port", func(ctx context.Context, t *testctx.T) {
+		web := newWeb()
+		a := web.WithEndpoint("extra", echo("a").WithTCPPort(7000))
+		b := web.WithEndpoint("extra", echo("b").WithTCPPort(7000))
+		out, err := socatContainer(c).
+			WithServiceBinding("a", a).
+			WithServiceBinding("b", b).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", `
+				socat -u TCP:a:7000 -
+				socat -u TCP:b:7000 -
+				socat -u TCP:a:80 -
+				socat -u TCP:b:80 -`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Equal(t, "a\nb\nweb\nweb\n", out)
+	})
+
+	t.Run("a plain binding of the container does not have the extra port", func(ctx context.Context, t *testctx.T) {
+		web := newWeb()
+		svc := web.WithEndpoint("extra", echo("extra").WithTCPPort(7000))
+		out, err := socatContainer(c).
+			WithServiceBinding("app", svc).
+			WithServiceBinding("web", web).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", `
+				socat -u TCP:app:7000 -
+				socat -u TCP:web:80 -
+				socat -u TCP:web:7000 - 2>/dev/null || echo "web:7000 refused"`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Equal(t, "extra\nweb\nweb:7000 refused\n", out)
+	})
+
+	t.Run("a direct service has the host name of its container", func(ctx context.Context, t *testctx.T) {
+		web := newWeb()
+		// The container serves every endpoint at its own port.
+		svc := web.WithEndpoint("http", web.Endpoint("tcp-80").WithAppProtocol("http"))
+		hn, err := svc.Hostname(ctx)
+		require.NoError(t, err)
+		webHn, err := web.Hostname(ctx)
+		require.NoError(t, err)
+		require.Equal(t, webHn, hn)
+		out, err := socatContainer(c).
+			WithServiceBinding("app", svc).
+			WithEnvVariable("HN", hn).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", `socat -u TCP:$HN:80 -; socat -u TCP:http.app:80 -`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Equal(t, "web\nweb\n", out)
+	})
+
+	t.Run("a service with listeners has a new host name", func(ctx context.Context, t *testctx.T) {
+		web := newWeb()
+		svc := web.WithEndpoint("extra", echo("extra").WithTCPPort(7000))
+		hn, err := svc.Hostname(ctx)
+		require.NoError(t, err)
+		webHn, err := web.Hostname(ctx)
+		require.NoError(t, err)
+		require.NotEqual(t, webHn, hn)
+		out, err := socatContainer(c).
+			WithServiceBinding("app", svc).
+			WithEnvVariable("HN", hn).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", `socat -u TCP:$HN:7000 -; socat -u TCP:$HN:80 -`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Equal(t, "extra\nweb\n", out)
+	})
+
+	t.Run("a service does not copy the host name of a container", func(ctx context.Context, t *testctx.T) {
+		named := newWeb().WithHostname("named-web")
+		svc := named.WithEndpoint("extra", echo("extra").WithTCPPort(7000))
+		hn, err := svc.Hostname(ctx)
+		require.NoError(t, err)
+		require.NotEqual(t, "named-web", hn)
+		out, err := socatContainer(c).
+			WithServiceBinding("app", svc).
+			WithServiceBinding("named", named).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", `
+				socat -u TCP:app:7000 -
+				socat -u TCP:named-web:80 -
+				socat -u TCP:named-web:7000 - 2>/dev/null || echo "named-web:7000 refused"`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err, out)
+		require.Equal(t, "extra\nweb\nnamed-web:7000 refused\n", out)
+
+		// A direct service of the container has the name of the container.
+		direct := named.WithEndpoint("http", named.Endpoint("tcp-80").WithAppProtocol("http"))
+		hn, err = direct.Hostname(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "named-web", hn)
 	})
 
 	t.Run("port conflict fails", func(ctx context.Context, t *testctx.T) {
@@ -1001,6 +1129,28 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 		require.Equal(t, "web\n", string(out))
 	})
 
+	t.Run("v1.0.0-beta.31 endpoint(port) works on a direct service", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		web := textService(c, 80, "web")
+		svc := web.WithEndpoint("http", web.Endpoint("tcp-80").WithAppProtocol("http"))
+		id, err := svc.ID(ctx)
+		require.NoError(t, err)
+		hn, err := web.Hostname(ctx)
+		require.NoError(t, err)
+		old := connect(ctx, t, dagger.WithVersionOverride("v1.0.0-beta.31"))
+		var res struct {
+			Node struct {
+				Endpoint string
+			}
+		}
+		err = old.Do(ctx, &dagger.Request{
+			Query:     `query($id: ID!) { node(id: $id) { ... on Service { endpoint(port: 80, scheme: "http") } } }`,
+			Variables: map[string]any{"id": id},
+		}, &dagger.Response{Data: &res})
+		require.NoError(t, err)
+		require.Equal(t, "http://"+hn+":80", res.Node.Endpoint)
+	})
+
 	// v1.0.0-beta.32 is a release: its clients and modules know the old form.
 	t.Run("v1.0.0-beta.32 has the old form", func(ctx context.Context, t *testctx.T) {
 		_, err := testutil.Query[oldEndpoint](t,
@@ -1038,6 +1188,54 @@ func (ServiceEndpointSuite) TestOldAPIView(ctx context.Context, t *testctx.T) {
 			"{"+fmt.Sprintf(ctrQuery, `endpoint(name: "tcp-80") { tcpPort }`)+"}", nil)
 		require.NoError(t, err)
 		require.Equal(t, 80, res.Container.From.WithExposedPort.AsService.Endpoint.TCPPort)
+	})
+}
+
+// A service made of endpoints, and a host tunnel, exit when a backend exits.
+
+func (ServiceEndpointSuite) TestBackendExit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	q := core.NewQuery(c)
+	// exiting is a TCP server on port 80 that exits after secs seconds.
+	exiting := func(secs int) *core.Service {
+		return socatContainer(c).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExposedPort(80).
+			AsService(core.ContainerAsServiceOpts{Args: []string{"sh", "-c", fmt.Sprintf(
+				"timeout %d socat TCP-LISTEN:80,fork,reuseaddr 'SYSTEM:echo bye'; exit 3", secs)}})
+	}
+
+	t.Run("a service exits when a backend exits", func(ctx context.Context, t *testctx.T) {
+		count := q.Container().From(alpineImage).
+			AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"echo", "count"}})
+		svc := exiting(10).WithEndpoint("count", count.WithTCPPort(7000))
+		// The client exec stops when its bound service exits.
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		_, err := bindingOutput(ctx, c, "app", svc, "socat -u TCP:app:7000 -; sleep 120")
+		requireErrOut(t, err, "(aliased as app) exited: endpoint backend")
+	})
+
+	t.Run("a host tunnel exits when a backend exits", func(ctx context.Context, t *testctx.T) {
+		tunnel, addrs, err := startTunnel(ctx, q, exiting(10))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tunnel.Stop(ctx) })
+		require.Len(t, addrs, 1)
+		conn, err := net.DialTimeout("tcp", addrs[0], 5*time.Second)
+		require.NoError(t, err)
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		out, err := io.ReadAll(conn)
+		conn.Close()
+		require.NoError(t, err)
+		require.Equal(t, "bye\n", string(out))
+		require.Eventually(t, func() bool {
+			conn, err := net.DialTimeout("tcp", addrs[0], time.Second)
+			if err != nil {
+				return true
+			}
+			conn.Close()
+			return false
+		}, time.Minute, time.Second, "the tunnel stops listening")
 	})
 }
 

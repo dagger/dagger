@@ -136,6 +136,62 @@ wait $PID 2>/dev/null
 	require.Equal(t, 2, strings.Count(out, "URL http://localhost:"), out)
 }
 
+func (UpSuite) TestUpEndpoints(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	modGen, err := upTestEnv(t, c)
+	require.NoError(t, err)
+
+	t.Run("IP endpoints are skipped", func(ctx context.Context, t *testctx.T) {
+		// The service has a TCP endpoint and an IP endpoint. A host tunnel
+		// forwards only TCP: dagger start forwards the TCP endpoint.
+		out, err := modGen.
+			WithWorkdir("endpoints-start").
+			WithExec([]string{"sh", "-c", `
+dagger --progress=plain start > /tmp/start.log 2>&1 &
+PID=$!
+i=0
+while ! grep -q 'ready http://' /tmp/start.log && kill -0 $PID 2>/dev/null && [ $i -lt 150 ]; do sleep 2; i=$((i+1)); done
+READY=$(grep -o 'ready http://.*' /tmp/start.log | head -n1)
+echo "READY $READY"
+for u in $(echo "$READY" | grep -o 'http://localhost:[0-9]*'); do echo "URL $u $(wget -qO- "$u")"; done
+kill $PID 2>/dev/null
+wait $PID 2>/dev/null
+[ -n "$READY" ] || { echo "FAIL: not ready"; tail -50 /tmp/start.log; }
+`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, out, "FAIL", out)
+		require.Equal(t, 1, strings.Count(out, "URL http://localhost:"), out)
+		require.Contains(t, out, "URL http://localhost:8080 endpoint-web", out)
+		require.NotContains(t, out, "endpoint-raw", out)
+	})
+
+	t.Run("a taken mapped port fails", func(ctx context.Context, t *testctx.T) {
+		out, err := modGen.
+			WithNewFile("dagger.toml", `[modules.endpoints-start]
+source = "endpoints-start"
+
+[ports.3000]
+backendService = "endpoints-start/app"
+backendPort = 8080
+`).
+			WithExec([]string{"sh", "-c", `
+nc -l -p 3000 >/dev/null 2>&1 &
+NC=$!
+sleep 1
+timeout 300 dagger --progress=plain start > /tmp/start.log 2>&1
+echo "EXIT $?"
+kill $NC 2>/dev/null
+tail -30 /tmp/start.log
+`}).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.NotContains(t, out, "EXIT 0", out)
+		require.NotContains(t, out, "EXIT 143", out, "dagger start did not stop")
+		require.Contains(t, out, "needs port 3000, which another process uses", out)
+	})
+}
+
 func (UpSuite) TestUpValidationRejectsBadSignature(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 

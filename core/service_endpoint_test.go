@@ -237,3 +237,34 @@ func TestPortForwardFrontendZero(t *testing.T) {
 	ep := NewServiceEndpoint(&Socket{Kind: SocketKindHostIP, PortForwardVal: PortForward{Backend: 9001, Frontend: &zero}})
 	require.Equal(t, 9001, *ep.EffectiveTCPPort())
 }
+
+func TestHostSocketPayloadKeepsURLAndClient(t *testing.T) {
+	t.Parallel()
+	frontend := 9000
+	sock := &Socket{
+		Kind:           SocketKindHostIP,
+		PortForwardVal: PortForward{Backend: 8000, Frontend: &frontend, Protocol: NetworkProtocolTCP},
+		URLVal:         "tcp://localhost:8000",
+		SourceClientID: "client-a",
+	}
+	payload, err := encodeSocketPayload(nil, sock)
+	require.NoError(t, err)
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	var back persistedSocketPayload
+	require.NoError(t, json.Unmarshal(raw, &back))
+	decoded, err := decodeSocketPayload(t.Context(), nil, back)
+	require.NoError(t, err)
+	require.Equal(t, sock.URLVal, decoded.URLVal)
+	require.Equal(t, sock.SourceClientID, decoded.SourceClientID)
+	require.Equal(t, sock.PortForwardVal, decoded.PortForwardVal)
+}
+
+func TestWithServiceEndpointsHostname(t *testing.T) {
+	t.Parallel()
+	eps := []NamedEndpoint{{Name: "a", Endpoint: NewServiceEndpoint(&Socket{Kind: SocketKindStdioServer})}}
+	// The host name of a container parent stays with the container.
+	require.Empty(t, WithServiceEndpoints(&Service{CustomHostname: "web"}, eps).CustomHostname)
+	// A composite parent keeps its host name.
+	require.Equal(t, "app", WithServiceEndpoints(&Service{Composite: true, CustomHostname: "app"}, eps).CustomHostname)
+}

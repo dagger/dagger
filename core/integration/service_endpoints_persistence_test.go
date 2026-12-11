@@ -16,8 +16,8 @@ import (
 	"github.com/dagger/dagger/internal/testutil"
 )
 
-// A service made of endpoints, a binding of it, and a HostTunnel survive an
-// engine restart.
+// A service made of endpoints, a binding of it, a HostTunnel, and a
+// Host.service endpoint survive an engine restart.
 func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	stateKey := "persist-service-endpoints-" + rand.Text()
@@ -105,12 +105,46 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 		return string(data)
 	}
 
+	// A TCP server on the client host, for a Host.service endpoint. The
+	// port stays the same across the restart.
+	hostLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { hostLn.Close() })
+	go func() {
+		for {
+			conn, err := hostLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("host\n"))
+			conn.Close()
+		}
+	}()
+	hostPort := hostLn.Addr().(*net.TCPAddr).Port
+
+	// hostRead connects to a Host.service endpoint of a composite service,
+	// in a new exec.
+	hostRead := func(t *testctx.T, engineClient *dagger.Client) string {
+		t.Helper()
+		q := core.NewQuery(engineClient)
+		hostSvc := q.Host().Service([]core.PortForward{{Backend: hostPort, Frontend: 9000}})
+		svc := composite(q).WithEndpoint("host", hostSvc.Endpoint("tcp-9000"))
+		out, err := q.Container().From(alpineImage).
+			WithServiceBinding("app", svc).
+			WithEnvVariable("BUST", rand.Text()).
+			WithExec([]string{"sh", "-c", "nc host.app 9000"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+
 	upA, tunA, clientA := start(t)
 	outA := run(t, clientA)
 	require.Equal(t, "count", outA.count)
 	require.Equal(t, "http://http.app:8080", outA.url)
 	require.NotEmpty(t, outA.service)
 	require.Contains(t, tunnelRead(t, clientA), outA.service)
+	require.Equal(t, "host\n", hostRead(t, clientA))
 	stop(t, upA, tunA, clientA)
 
 	upB, tunB, clientB := start(t)
@@ -118,6 +152,7 @@ func (CachePersistenceSuite) TestServiceEndpointsSurviveRestart(ctx context.Cont
 	outB := run(t, clientB)
 	require.Equal(t, outA, outB, "the client exec and the service survive the restart")
 	require.Contains(t, tunnelRead(t, clientB), outA.service, "a HostTunnel works after the restart")
+	require.Equal(t, "host\n", hostRead(t, clientB), "a Host.service endpoint works after the restart")
 
 	names, err := composite(core.NewQuery(clientB)).Endpoints(ctx)
 	require.NoError(t, err)

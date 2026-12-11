@@ -73,7 +73,7 @@ func TestTunnelConnectionsWithSameRemoteAddress(t *testing.T) {
 		ctx: ctx, requests: make(chan *ListenRequest, 4), sent: make(chan *ListenResponse, 4),
 	}
 	done := make(chan error, 1)
-	go func() { done <- NewTunnelListenerAttachable(ctx).serveListener(stream, listener) }()
+	go func() { done <- NewTunnelListenerAttachable(ctx).serveListener(stream, listener, false) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -125,4 +125,95 @@ func TestTunnelConnectionsWithSameRemoteAddress(t *testing.T) {
 	cancel()
 	_, err = secondPeer.Read(data)
 	require.ErrorIs(t, err, io.EOF)
+}
+
+// startTCPListener serves a real TCP listener, so that a client can close
+// only its write direction.
+func startTCPListener(t *testing.T, closeWrite bool) (*listenerStream, net.Addr, func() *ListenResponse) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	stream := &listenerStream{
+		ctx: ctx, requests: make(chan *ListenRequest, 4), sent: make(chan *ListenResponse, 4),
+	}
+	done := make(chan error, 1)
+	go func() { done <- NewTunnelListenerAttachable(ctx).serveListener(stream, l, closeWrite) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Error("tunnel listener did not stop")
+		}
+	})
+	receive := func() *ListenResponse {
+		t.Helper()
+		select {
+		case response := <-stream.sent:
+			return response
+		case <-time.After(5 * time.Second):
+			t.Fatal("tunnel listener did not respond")
+			return nil
+		}
+	}
+	require.NotEmpty(t, receive().Addr)
+	return stream, l.Addr(), receive
+}
+
+func TestTunnelCloseWrite(t *testing.T) {
+	t.Run("forwards the client's half-close", func(t *testing.T) {
+		stream, addr, receive := startTCPListener(t, true)
+		client, err := net.Dial("tcp", addr.String())
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		connID := receive().ConnId
+		require.NotEmpty(t, connID)
+
+		_, err = client.Write([]byte("ping"))
+		require.NoError(t, err)
+		data := receive()
+		require.Equal(t, connID, data.ConnId)
+		require.Equal(t, "ping", string(data.Data))
+
+		require.NoError(t, client.(*net.TCPConn).CloseWrite())
+		cw := receive()
+		require.Equal(t, connID, cw.ConnId)
+		require.True(t, cw.CloseWrite)
+		require.False(t, cw.Close)
+		require.Empty(t, cw.Data)
+
+		// The upstream can still answer after the half-close.
+		stream.requests <- &ListenRequest{ConnId: connID, Data: []byte("pong")}
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+		got := make([]byte, len("pong"))
+		_, err = io.ReadFull(client, got)
+		require.NoError(t, err)
+		require.Equal(t, "pong", string(got))
+	})
+
+	t.Run("sends nothing to an engine that did not ask", func(t *testing.T) {
+		stream, addr, receive := startTCPListener(t, false)
+		client, err := net.Dial("tcp", addr.String())
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Close() })
+		connID := receive().ConnId
+		require.NotEmpty(t, connID)
+
+		require.NoError(t, client.(*net.TCPConn).CloseWrite())
+		select {
+		case response := <-stream.sent:
+			t.Fatalf("unexpected response after the half-close: %+v", response)
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		// The connection stays open for the upstream's data.
+		stream.requests <- &ListenRequest{ConnId: connID, Data: []byte("pong")}
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+		got := make([]byte, len("pong"))
+		_, err = io.ReadFull(client, got)
+		require.NoError(t, err)
+		require.Equal(t, "pong", string(got))
+	})
 }
