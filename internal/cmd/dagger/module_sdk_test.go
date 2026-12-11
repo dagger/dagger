@@ -517,12 +517,12 @@ func TestModuleInitControlMessages(t *testing.T) {
 		want          string
 	}{
 		{name: "default", want: "Automatically installed module \"demo\" as the workspace main.\n"},
-		{name: "named", explicitName: true, want: "Automatically installed module \"demo\".\n"},
+		{name: "named", explicitName: true, want: "Automatically installed module \"demo\".\nNot the workspace main: call it with dagger call demo FUNCTION.\n"},
 		{name: "custom path", path: "custom", want: "Initialized module custom\nCustom path; module was not installed.\n"},
 		{name: "custom install", path: "custom", install: &yes, want: "Installed module \"demo\".\n"},
 		{name: "explicit main", path: "custom", main: &yes, want: "Installed module \"demo\" as the workspace main.\n"},
 		{name: "explicit install automatic main", install: &yes, want: "Installed module \"demo\".\nAutomatically selected module \"demo\" as the workspace main.\n"},
-		{name: "disable main", main: &no, want: "Automatically installed module \"demo\".\n"},
+		{name: "disable main", main: &no, want: "Automatically installed module \"demo\".\nNot the workspace main: call it with dagger call demo FUNCTION.\n"},
 		{name: "disable install", install: &no, want: "Initialized module \"demo\".\nModule was not installed.\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
