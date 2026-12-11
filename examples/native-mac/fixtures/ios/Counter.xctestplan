@@ -1,0 +1,29 @@
+{
+  "configurations" : [
+    {
+      "id" : "71A06C52-2499-4383-A66E-860FA520C28E",
+      "name" : "English",
+      "options" : {
+        "language" : "en",
+        "region" : "US"
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:Counter.xcodeproj",
+      "identifier" : "100000000000000000000001",
+      "name" : "Counter"
+    }
+  },
+  "testTargets" : [
+    {
+      "target" : {
+        "containerPath" : "container:Counter.xcodeproj",
+        "identifier" : "100000000000000000000002",
+        "name" : "CounterUITests"
+      }
+    }
+  ],
+  "version" : 1
+}

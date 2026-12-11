@@ -1,0 +1,143 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		200000000000000000000001 /* Counter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000001; };
+		200000000000000000000002 /* CounterUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000002; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		400000000000000000000001 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 500000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = 100000000000000000000001;
+			remoteInfo = Counter;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		300000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Counter.swift; sourceTree = "<group>"; };
+		300000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CounterUITests.swift; sourceTree = "<group>"; };
+		300000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = text; path = Counter.xctestplan; sourceTree = "<group>"; };
+		300000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Counter.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		300000000000000000000005 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = CounterUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		600000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				300000000000000000000001,
+				300000000000000000000002,
+				300000000000000000000003,
+				600000000000000000000002,
+			);
+			sourceTree = "<group>";
+		};
+		600000000000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (300000000000000000000004, 300000000000000000000005);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		100000000000000000000001 /* Counter */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700000000000000000000002;
+			buildPhases = (800000000000000000000001);
+			buildRules = ();
+			dependencies = ();
+			name = Counter;
+			productName = Counter;
+			productReference = 300000000000000000000004;
+			productType = "com.apple.product-type.application";
+		};
+		100000000000000000000002 /* CounterUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700000000000000000000003;
+			buildPhases = (800000000000000000000002);
+			buildRules = ();
+			dependencies = (400000000000000000000002);
+			name = CounterUITests;
+			productName = CounterUITests;
+			productReference = 300000000000000000000005;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		500000000000000000000001 = {
+			isa = PBXProject;
+			attributes = {
+				TargetAttributes = {
+					100000000000000000000002 = {TestTargetID = 100000000000000000000001; };
+				};
+			};
+			buildConfigurationList = 700000000000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (en, Base);
+			mainGroup = 600000000000000000000001;
+			productRefGroup = 600000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (100000000000000000000001, 100000000000000000000002);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		800000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (200000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+		800000000000000000000002 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (200000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		400000000000000000000002 = {isa = PBXTargetDependency; target = 100000000000000000000001; targetProxy = 400000000000000000000001; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		900000000000000000000001 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		900000000000000000000002 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = io.dagger.example.Counter;
+			};
+			name = Debug;
+		};
+		900000000000000000000003 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = io.dagger.example.CounterUITests;
+				TEST_TARGET_NAME = Counter;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		700000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (900000000000000000000001); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		700000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (900000000000000000000002); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		700000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (900000000000000000000003); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+/* End XCConfigurationList section */
+	};
+	rootObject = 500000000000000000000001;
+}
