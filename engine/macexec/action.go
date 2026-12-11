@@ -19,7 +19,6 @@ import (
 	rc "github.com/bazelbuild/remote-apis-sdks/go/pkg/client"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
-	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/rexec"
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -424,8 +423,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	if !c.SupportsCommandOutputPaths() {
 		return errors.New("the Mac worker must support REAPI output_paths")
 	}
-	// Keep the archive and its CAS digest unchanged. Legacy providers that do
-	// not advertise Zstd continue to use the uncompressed ByteStream.
+	// Legacy providers that do not advertise Zstd use an uncompressed ByteStream.
 	capabilities, _ := c.GetCapabilities(ctx)
 	cacheCapabilities := capabilities.GetCacheCapabilities()
 	compressed := slices.Contains(cacheCapabilities.GetSupportedCompressors(), repb.Compressor_ZSTD)
@@ -437,7 +435,8 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 		hostBlobs = nil
 	}
 	span.SetAttributes(attribute.Bool("dagger.io/mac.reapi.compressed_bytestream", compressed))
-	remote := rexec.Client{GrpcClient: c, FileMetadataCache: filemetadata.NewSingleFlightCache()}
+	inputPaths, inputMetadata := src.reapiInputs()
+	remote := rexec.Client{GrpcClient: c, FileMetadataCache: inputMetadata}
 	timeout := a.TimeoutSeconds
 	if timeout == 0 {
 		timeout = DefaultTimeoutSeconds
@@ -488,7 +487,7 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	}
 	cmd := &command.Command{Args: args, ExecRoot: src.dir, OutputFiles: outputs, OutputDirs: []string{workspaceBlobs}, Timeout: time.Duration(timeout) * time.Second,
 		Platform:  platform,
-		InputSpec: &command.InputSpec{Inputs: []string{"input.tar", "input.paths", "workspace.pl", "simulator.pl"}, EnvironmentVariables: a.Env}}
+		InputSpec: &command.InputSpec{Inputs: inputPaths, EnvironmentVariables: a.Env}}
 	logs := outerr.NewRecordingOutErr()
 	ec, err := remote.NewContext(ctx, cmd, &command.ExecutionOptions{AcceptCached: !a.SkipCache, DoNotCache: a.SkipCache, DownloadOutErr: true}, logs)
 	if err != nil {
@@ -515,7 +514,11 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 	var cpu macLiveCPU
 	ec.GetCachedResult()
 	if ec.Result == nil {
-		if hostBlobs != nil {
+		switch {
+		case hostBlobs == nil:
+		case src.nativePayloads != nil:
+			inputMisses = hostBlobs.seedWorkspacePayloads(ctx, c, src.nativePayloads, params)
+		default:
 			archive := filepath.Join(src.dir, "input.tar")
 			// Share the SDK's digest so seeding does not require another hash pass.
 			info := remote.FileMetadataCache.Get(archive)
@@ -531,9 +534,9 @@ func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state s
 			if needsSeed {
 				inputMisses, _ = hostBlobs.seed(ctx, c, archive, info.Digest, params)
 			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		stopOutput := followMacOutput(ctx, live, &stdout, &stderr)
 		stopCPU := cpu.follow(ctx, liveCPU)

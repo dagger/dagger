@@ -250,7 +250,8 @@ func (lazy *MacWorkspaceLazy) evaluateAction(ctx context.Context, dir *Directory
 		}
 	}
 	// Materialize independent inputs before reserving a Mac or preparing state.
-	if _, err := lazy.Parent.Self().Snapshot.GetOrEval(ctx, lazy.Parent.Result); err != nil {
+	input, _ := macWorkspaceInputSource(lazy.Parent, lazy.Spec.AllowSharedMachine)
+	if _, err := input.Self().Snapshot.GetOrEval(ctx, input.Result); err != nil {
 		return err
 	}
 	values := make(map[string]string, len(lazy.Secrets))
@@ -472,14 +473,10 @@ func (state *resolvedMacState) pinActionState(ctx context.Context, id string, ro
 }
 
 func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectResult[*Directory], state *resolvedMacState, spec MacActionSpec) error {
-	packed, err := packMacWorkspace(ctx, input)
-	if err != nil {
-		return err
-	}
-	defer packed.Close()
 	spec.Environment = state.environment.Id
 	spec.State = state.lease.State
 	if spec.StateScope == "" {
+		var err error
 		spec.CopyReplay, err = macCopyReplayKeys(state.lease.Replay)
 		if err != nil {
 			return err
@@ -490,10 +487,15 @@ func (dir *Directory) cachedMacAction(ctx context.Context, input dagql.ObjectRes
 		spec.AppliedCommands = len(state.recipe.System)
 	}
 	spec.WorkspaceFormat = macActionWorkspaceFormat
-	spec.Workspace = packed.Digest
 	spec.Persist = state.environment.Revision != ""
 	spec.PrivateMachine = state.lease.PrivateMachine
-	result, err := selectMacAction(ctx, input, packed, state, spec)
+	var result dagql.ObjectResult[*Directory]
+	err := withMacActionWorkspace(ctx, input, spec.AllowSharedMachine, func(packed *macexec.WorkspaceInput) error {
+		spec.Workspace = packed.Digest
+		var err error
+		result, err = selectMacAction(ctx, input, packed, state, spec)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -647,6 +649,49 @@ func packMacWorkspace(ctx context.Context, src dagql.ObjectResult[*Directory]) (
 	})
 	step.End(err)
 	return packed, err
+}
+
+func macWorkspaceInputSource(src dagql.ObjectResult[*Directory], native bool) (dagql.ObjectResult[*Directory], bool) {
+	if native {
+		// A full output projection can use the action's file digests directly.
+		// Other directories may contain edits and need their own tree.
+		if lazy, ok := src.Self().Lazy.(*MacWorkspaceLazy); ok && lazy.Output.Self() != nil && lazy.ProjectionPath == "" && !lazy.ProjectFile {
+			return lazy.Output, true
+		}
+	}
+	return src, false
+}
+
+func withMacActionWorkspace(ctx context.Context, src dagql.ObjectResult[*Directory], native bool, run func(*macexec.WorkspaceInput) error) (rerr error) {
+	if !native {
+		packed, err := packMacWorkspace(ctx, src)
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, packed.Close()) }()
+		return run(packed)
+	}
+	source, captured := macWorkspaceInputSource(src, true)
+	return source.Self().Mount(ctx, source, func(input string) (rerr error) {
+		prepareCtx, step := dagql.BeginStep(ctx, "prepare Mac input tree")
+		var prepared *macexec.WorkspaceInput
+		var err error
+		if captured {
+			var tree *macexec.WorkspaceTree
+			tree, err = macexec.OpenWorkspaceTree(input)
+			if err == nil {
+				prepared, err = tree.PrepareInput(prepareCtx)
+			}
+		} else {
+			prepared, err = macexec.PrepareWorkspaceTree(prepareCtx, input)
+		}
+		step.End(err)
+		if err != nil {
+			return err
+		}
+		defer func() { rerr = errors.Join(rerr, prepared.Close()) }()
+		return run(prepared)
+	})
 }
 
 func (dir *Directory) RunMacAction(ctx context.Context, src dagql.ObjectResult[*Directory], client mac.MachinesClient, lease *mac.LeaseRequest, action macexec.Action) error {

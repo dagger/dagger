@@ -168,23 +168,46 @@ func indexWorkspaceHeaders(ctx context.Context, headers io.Reader, outputs map[s
 }
 
 func reuseWorkspacePayloads(ctx context.Context, src *WorkspaceInput, dest string, blobs map[digest.Digest]*rc.TreeOutput) (int64, error) {
-	input, err := os.Open(filepath.Join(src.dir, "input.tar"))
-	if err != nil {
-		return 0, err
-	}
-	defer input.Close()
-	var retained int64
-	for dg, out := range blobs {
-		offset, ok := src.payloads[dg]
-		if !ok {
-			continue
-		}
-		file, err := os.OpenFile(filepath.Join(dest, out.Path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	var archive *os.File
+	if src.nativePayloads == nil {
+		var err error
+		archive, err = os.Open(filepath.Join(src.dir, "input.tar"))
 		if err != nil {
 			return 0, err
 		}
-		_, err = io.CopyN(file, workspaceReader{ctx, io.NewSectionReader(input, offset, dg.Size)}, dg.Size)
-		if err := errors.Join(err, file.Close()); err != nil {
+		defer archive.Close()
+	}
+	var retained int64
+	for dg, out := range blobs {
+		var body io.Reader
+		var input *os.File
+		if archive != nil {
+			offset, ok := src.payloads[dg]
+			if !ok {
+				continue
+			}
+			body = io.NewSectionReader(archive, offset, dg.Size)
+		} else {
+			name, ok := src.nativePayloads[dg]
+			if !ok {
+				continue
+			}
+			var err error
+			input, err = os.Open(name)
+			if err != nil {
+				return 0, err
+			}
+			body = input
+		}
+		file, err := os.OpenFile(filepath.Join(dest, out.Path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err == nil {
+			_, err = io.CopyN(file, workspaceReader{ctx, body}, dg.Size)
+			err = errors.Join(err, file.Close())
+		}
+		if input != nil {
+			err = errors.Join(err, input.Close())
+		}
+		if err != nil {
 			return 0, err
 		}
 		retained += dg.Size
