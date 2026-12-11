@@ -1453,7 +1453,7 @@ func TestModuleObjectAttachmentRetainsRewrittenInlineFields(t *testing.T) {
 		// Only the handle is attached: the inline object holding it is not.
 		assert.Assert(t, value == old, "attached %T, not the inline field's handle", value.Unwrap())
 		return relocated, nil
-	})
+	}, false)
 	assert.NilError(t, err)
 	fields, ok := updated.(map[string]any)
 	assert.Assert(t, ok, "inline objects must remain maps")
@@ -1464,6 +1464,87 @@ func TestModuleObjectAttachmentRetainsRewrittenInlineFields(t *testing.T) {
 	assert.Equal(t, len(deps), 1)
 	assert.Assert(t, deps[0] == handle, "the dependency is the inline field's handle, got %T", deps[0].Unwrap())
 	assert.Assert(t, original["handle"] == old, "attachment must not change the caller's map")
+}
+
+// An object kept in a field of a content-keyed owner is attached keyed by what
+// it holds, as reading the field returns it (objField), and so is one kept in
+// an inline object among the owner's fields: the inline object is no result of
+// its own to be keyed. An owner that is not keyed attaches them as they are.
+func TestModuleObjectAttachmentKeysWhatAKeyedOwnerKeeps(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	assert.NilError(t, err)
+	root := &Query{}
+	server := &moduleObjectTestServer{mockServer: &mockServer{}, cache: cache, root: root}
+	root.Server = server
+	dag := newCoreDagqlServerForTest(t, root)
+	server.dag = dag
+	ctx = dagql.ContextWithCache(ctx, cache)
+	ctx = ContextWithQuery(ctx, root)
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "keyed-owner-client", SessionID: "keyed-owner-session"})
+	installModuleObjectTestModuleClass(dag)
+	installTypeDefTestClasses(dag)
+
+	// Outer keeps a Leaf, and an Inner that keeps a Leaf.
+	objectType := func(def *ObjectTypeDef) dagql.ObjectResult[*TypeDef] {
+		return newTypeDefDetachedResult(t, dag, "keyed-type-"+def.Name, (&TypeDef{}).WithObjectTypeDef(
+			newTypeDefDetachedResult(t, dag, "keyed-object-"+def.Name, def)))
+	}
+	field := func(name string, of dagql.ObjectResult[*TypeDef]) dagql.ObjectResult[*FieldTypeDef] {
+		return newTypeDefDetachedResult(t, dag, "keyed-field-"+name, NewFieldTypeDef(name, of, "", nil))
+	}
+	leafDef := NewObjectTypeDef("Leaf", "", nil)
+	innerDef := NewObjectTypeDef("Inner", "", nil)
+	innerDef.Fields = append(innerDef.Fields, field("leaf", objectType(leafDef)))
+	outerDef := NewObjectTypeDef("Outer", "", nil)
+	outerDef.Fields = append(outerDef.Fields, field("leaf", objectType(leafDef)), field("inner", objectType(innerDef)))
+	mod := &Module{NameField: "keyed", OriginalName: "keyed", Deps: NewSchemaBuilder(root, nil)}
+	for _, def := range []*ObjectTypeDef{leafDef, innerDef, outerDef} {
+		mod.ObjectDefs = append(mod.ObjectDefs, objectType(def))
+	}
+	modRes := newTypeDefAttachedResult(t, ctx, cache, dag, "keyed-module", mod)
+
+	leaf := func(name string) dagql.AnyResult {
+		obj := &ModuleObject{Module: modRes, TypeDef: leafDef, Fields: map[string]any{}}
+		res, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall(name, obj))
+		assert.NilError(t, err)
+		return res
+	}
+	// attached returns each Leaf as attach was given it, for an owner keyed or not.
+	attached := func(t *testing.T, keyed bool) []dagql.AnyResult {
+		t.Helper()
+		obj := &ModuleObject{Module: modRes, TypeDef: outerDef, Fields: map[string]any{
+			"leaf":  leaf("direct"),
+			"inner": map[string]any{"leaf": leaf("inlined")},
+		}}
+		var owner dagql.AnyResult
+		owner, err := dagql.NewResultForCall(obj, moduleObjectTestSyntheticCall("keyed-owner", obj))
+		assert.NilError(t, err)
+		if keyed {
+			owner, err = owner.WithContentDigestAny(ctx, digest.FromString("keyed owner"))
+			assert.NilError(t, err)
+		}
+		var given []dagql.AnyResult
+		_, err = obj.AttachDependencyResults(ctx, owner, func(value dagql.AnyResult) (dagql.AnyResult, error) {
+			if kept, ok := value.Unwrap().(*ModuleObject); ok && kept.TypeDef == leafDef {
+				given = append(given, value)
+			}
+			return value, nil
+		})
+		assert.NilError(t, err)
+		return given
+	}
+	for _, keyed := range []bool{true, false} {
+		given := attached(t, keyed)
+		assert.Equal(t, len(given), 2, "both Leaf objects are attached, keyed %v", keyed)
+		for _, value := range given {
+			frame, err := value.ResultCall()
+			assert.NilError(t, err)
+			assert.Equal(t, frame.ContentDigest() != "", keyed, "a Leaf kept by an owner keyed %v", keyed)
+		}
+	}
 }
 
 func TestModuleObjectAttachmentRetainsInlineCollectionBase(t *testing.T) {
@@ -1487,7 +1568,7 @@ func TestModuleObjectAttachmentRetainsInlineCollectionBase(t *testing.T) {
 	input := map[string]any{"Keys": []any{"b"}, collectionBaseField: original.CollectionBase}
 	updated, deps, err := attachTypedModuleObjectValue(ctx, typ, input, func(value dagql.AnyResult) (dagql.AnyResult, error) {
 		return value, nil
-	})
+	}, false)
 	assert.NilError(t, err)
 	fields, ok := updated.(map[string]any)
 	assert.Assert(t, ok)
@@ -1534,7 +1615,7 @@ func TestModuleObjectAttachmentOmitsInlineCollectionSelfBase(t *testing.T) {
 	updated, deps, err := attachTypedModuleObjectValue(ctx, typ, input, func(value dagql.AnyResult) (dagql.AnyResult, error) {
 		t.Errorf("attached %T: an inline collection is not a result, and holds none", value.Unwrap())
 		return value, nil
-	})
+	}, false)
 	assert.NilError(t, err)
 	fields, ok := updated.(map[string]any)
 	assert.Assert(t, ok)
