@@ -29,12 +29,22 @@ source = "./reader-module"
     self.data = ws.directory("data").observed
     self
   }
-  """Reads one file of the data."""
-  pub verify: Void @check {
+  """The run that reads one file of the data, which its caller has made."""
+  pub reading: Container! {
     container.from("`+alpineImage+`").
       withMountedObservedDirectory("/src", data).
-      withExec(["cat", "/src/read"]).
-      sync
+      withExec(["sh", "-c", "cat /src/read >/out"])
+  }
+  """What that run wrote, copied by a container that mounts no data."""
+  pub report: Directory! {
+    container.from("`+alpineImage+`").
+      withFile("/out", reading.file("/out")).
+      withExec(["sh", "-c", "mkdir /report && cp /out /report/"]).
+      directory("/report")
+  }
+  """Reads one file of the data."""
+  pub verify: Void @check {
+    report.file("out").contents
     null
   }
 }`).

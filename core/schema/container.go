@@ -2030,6 +2030,11 @@ func (s *containerSchema) withExec(ctx context.Context, parent dagql.ObjectResul
 	if err != nil {
 		return inst, err
 	}
+	// An exec reads an observed directory only through a mount of one, whatever
+	// it takes that was made from one, such as a file an earlier exec wrote.
+	if !ctr.MountsObserved() {
+		dagql.ReadsNoObserved(ctx)
+	}
 	err = ctr.WithExec(ctx, parent, args.ContainerExecOpts, md, moduleContext, nil)
 	if err != nil {
 		return inst, err
