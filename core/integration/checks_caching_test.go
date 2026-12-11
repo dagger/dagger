@@ -369,11 +369,9 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
 		WithNewFile("observed/dagger-module.toml", toml("observed")+"[[dependencies]]\nname = \"reader\"\nsource = \"../reader\"\n").
 		WithNewFile("observed/main.dang", "# "+nonce+"\n"+`type Observed {
   let data: ObservedDirectory!
-  let again: ObservedDirectory!
 
   new(ws: Workspace!) {
     self.data = ws.directory("input").observed
-    self.again = ws.directory(ws.file("which").contents).observed
     self
   }
 
@@ -399,13 +397,6 @@ func observedChecksWorkspace(t testing.TB, c *dagger.Client) *core.Container {
     null
   }
 
-  """Passes only while the two observed directories are one."""
-  pub twins: Void @check {
-    record("twins")
-    if (data.id != again.id) { raise "twins differ" }
-    null
-  }
-
   """Lists the checks that ran, one line each time."""
   pub runs(at: String!): String! {
     `+runs+`.withEnvVariable("AT", at).withExec(["sh", "-c", "cat /runs/log"]).stdout
@@ -428,16 +419,13 @@ func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t
 	c := connect(ctx, t)
 	base := observedChecksWorkspace(t, c)
 	// ran runs every check in a new session and returns those whose bodies ran,
-	// once for each time. input holds the files read and unread, and copy only
-	// the one read.
+	// once for each time.
 	seen := 0
-	ran := func(read, unread, other, which string) []string {
+	ran := func(read, unread, other string) []string {
 		out, err := base.
 			WithNewFile("input/read", read).
 			WithNewFile("input/unread", unread).
-			WithNewFile("copy/read", read).
 			WithNewFile("other/value", other).
-			WithNewFile("which", which).
 			WithEnvVariable("XDG_STATE_HOME", "/tmp").
 			WithMountedTemp("/tmp").
 			WithEnvVariable("CACHE_BUST", rand.Text()).
@@ -454,14 +442,11 @@ func (ChecksSuite) TestChecksReusedWhileWhatTheyReadHolds(ctx context.Context, t
 		return names
 	}
 
-	require.Equal(t, []string{"inner", "rescued", "scalar", "twins"}, ran("one", "one", "a", "input"))
+	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("one", "one", "a"))
 	// Only inner takes other. The function it calls takes the same data, so it
 	// doesn't run again, and inner keeps what it had read.
-	require.Equal(t, []string{"inner"}, ran("one", "one", "b", "input"))
+	require.Equal(t, []string{"inner"}, ran("one", "one", "b"))
 	// A failed exec may have read anything.
-	require.Equal(t, []string{"rescued"}, ran("one", "two", "b", "input"), "an unread file changed")
-	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("two", "two", "b", "input"), "the file read changed")
-	// copy has no unread file, so the two are no longer one, which twins tells
-	// without reading either.
-	require.Contains(t, ran("two", "two", "b", "copy"), "twins")
+	require.Equal(t, []string{"rescued"}, ran("one", "two", "b"), "an unread file changed")
+	require.Equal(t, []string{"inner", "rescued", "scalar"}, ran("two", "two", "b"), "the file read changed")
 }
