@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 	digest "github.com/opencontainers/go-digest"
+	"golang.org/x/sys/unix"
 	"gotest.tools/v3/assert"
 )
 
@@ -270,4 +272,83 @@ func TestChecksumFilteredOfGeneratedTrees(t *testing.T) {
 			}
 		})
 	}
+}
+
+// emptyHeader is the digest of the header of an empty directory, as a copy
+// makes it.
+func emptyHeader(t *testing.T) digest.Digest {
+	t.Helper()
+	empty := t.TempDir()
+	assert.NilError(t, os.Chmod(empty, 0o755))
+	header, err := RootHeaderDigest(context.Background(), bindMountable{empty})
+	assert.NilError(t, err)
+	return header
+}
+
+// A selected entry with an extended attribute the digest counts is not
+// answered, because the copy may not keep it. One that is not selected does not
+// matter.
+func TestChecksumFilteredRefusesXattrs(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, path, selected string }{
+		{"a file", "pkg/x/x.go", "pkg/x"},
+		{"a directory", "pkg/x", "pkg/x/*.go"},
+		{"the marker of an overlay layer", "pkg/x", "pkg/x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filteredTree(t, nil)
+			attr := "user.test"
+			if tc.name == "the marker of an overlay layer" {
+				attr = "user.overlay.opaque"
+			}
+			if err := unix.Setxattr(filepath.Join(src, tc.path), attr, []byte("x"), 0); err != nil {
+				t.Skipf("no extended attributes here: %v", err)
+			}
+			_, err := newTestCacheContext(t).checksumFiltered(ctx, bindMountable{src}, "/", layercopy.Filter{Include: []string{tc.selected}}, emptyHeader(t))
+			assert.ErrorContains(t, err, "extended attribute")
+
+			// What is not selected is answered, as the copy has it.
+			copied, filtered := copyDigest(t, src, layercopy.Filter{Include: []string{"pkg/y"}})
+			assert.Equal(t, filtered, copied)
+		})
+	}
+}
+
+// A name with the byte the checksum of a directory seeks to when it skips what
+// is below the directory is not answered. A selection without it is.
+func TestChecksumFilteredRefusesANameWithAnFFByte(t *testing.T) {
+	src := filteredTree(t, func(root string) { writeFile(t, root, "pkg/x/\xffx", "odd") })
+	_, err := newTestCacheContext(t).checksumFiltered(context.Background(), bindMountable{src}, "/", layercopy.Filter{Include: []string{"pkg"}}, emptyHeader(t))
+	assert.ErrorContains(t, err, "0xff")
+
+	copied, filtered := copyDigest(t, src, layercopy.Filter{Include: []string{"pkg/y"}})
+	assert.Equal(t, filtered, copied)
+}
+
+// A selected entry whose record holds a digest of another algorithm, as a
+// snapshot saved before the engine hashed with SHA-256 does, is not answered,
+// because the copy hashes it again.
+func TestChecksumFilteredRefusesADigestOfAnotherAlgorithm(t *testing.T) {
+	ctx := context.Background()
+	src := filteredTree(t, nil)
+	cc := newTestCacheContext(t)
+	_, err := cc.Checksum(ctx, bindMountable{src}, "/", ChecksumOpts{FollowLinks: true})
+	assert.NilError(t, err)
+
+	cc.mu.Lock()
+	txn := cc.tree.Txn()
+	key := convertPathToKey(keyPath("/pkg/x/x.go"))
+	cr, ok := txn.Get(key)
+	assert.Assert(t, ok)
+	txn.Insert(key, &CacheRecord{Type: cr.Type, Digest: digest.NewDigestFromBytes(hashutil.XXH3, []byte("12345678"))})
+	cc.tree = txn.Commit()
+	cc.mu.Unlock()
+
+	_, err = cc.checksumFiltered(ctx, bindMountable{src}, "/", layercopy.Filter{Include: []string{"pkg/x"}}, emptyHeader(t))
+	assert.ErrorContains(t, err, "xxh3")
+
+	got, err := cc.checksumFiltered(ctx, bindMountable{src}, "/", layercopy.Filter{Include: []string{"pkg/y"}}, emptyHeader(t))
+	assert.NilError(t, err)
+	want, _ := copyDigest(t, src, layercopy.Filter{Include: []string{"pkg/y"}})
+	assert.Equal(t, got, want)
 }
