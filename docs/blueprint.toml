@@ -1,0 +1,127 @@
+purpose = "Where a fact belongs in docs/current_docs, who it is for, and how much of it to write. Pages hold the content. This file holds only the boundaries between them."
+
+[readers.user]
+is = "Has a repository and wants its checks, generators and services to run the same way everywhere. Uses modules other people wrote."
+
+[readers.author]
+is = "Writes a module for others to install. Already works as a user."
+
+[readers.operator]
+is = "Runs Dagger Engines as shared infrastructure for a team."
+
+[journeys.first-check]
+reader = "user"
+ends-with = "Checks from the reader's own repository run locally and after every push."
+pages = [
+  "getting-started/introduction",
+  "getting-started/install",
+  "getting-started/try-dagger",
+  "getting-started/quickstart",
+  "getting-started/cloud-checks",
+]
+
+[journeys.upgrade]
+reader = "user"
+ends-with = "A Dagger 0.x project runs as a 1.0 workspace."
+pages = ["config/migrate-dagger-json"]
+
+[journeys.first-module]
+reader = "author"
+ends-with = "A module the reader wrote is installed in a workspace and exposes a check."
+pages = ["reference/sdks/index", "reference/sdks/<language>"]
+
+[journeys.self-host]
+reader = "operator"
+ends-with = "Checks run after each push on engines the team operates."
+pages = ["self-hosting/index"]
+
+[[route]]
+if = "Nobody running a released Dagger would notice it: internals, refactors, anything behind an experimental flag."
+to = "nowhere"
+
+[[route]]
+if = "A CLI command or flag: that it exists, what it accepts, its default."
+to = "reference/cli"
+depth = "Complete. Generated from the CLI's help text, so edit the help text and run `dagger generate`. Never edit the page."
+
+[[route]]
+if = "An API type, field or argument."
+to = "reference/api"
+depth = "Complete. Rendered from docs/docs-graphql/schema.graphqls, so edit the description in the schema's source and run `dagger generate`. Never write it by hand."
+
+[[route]]
+if = "How a module author uses a type whose page under reference/api is written by hand, such as Container, Directory or Secret."
+to = "reference/api"
+reader = "author"
+depth = "What the type is for and the handful of things authors do with it, with an example per SDK. Shared wording lives in that type's partial under partials/types. A page that opens with a generated marker is a stub and is never edited. Giving another type a hand-written page changes this file."
+
+[[route]]
+if = "A key in dagger.toml, dagger.lock, dagger-module.toml or engine.json: its name, type, default and meaning."
+to = "reference/config-files"
+depth = "Every key, one table row each. No walkthroughs."
+
+[[route]]
+if = "What an official module does: its checks, generators and settings."
+to = "reference/modules"
+reader = "user"
+depth = "Every check, generator and setting of that module. One page per module."
+
+[[route]]
+if = "Writing a module."
+to = "reference/sdks"
+reader = "author"
+depth = "The development loop from scaffold to release. Language-neutral guidance goes on the index page and syntax on the language's page. Each language page covers the same ground."
+
+[[route]]
+if = "Calling the Dagger API from a program that is not a module."
+to = "reference/client-libraries"
+reader = "author"
+depth = "What a reader needs to make a first call in each language."
+
+[[route]]
+if = "The meaning of a term the docs use."
+to = "reference/glossary"
+depth = "One or two sentences per term, linking to the page that explains it."
+
+[[route]]
+if = "Running engines or CI on infrastructure a team operates."
+to = "self-hosting"
+reader = "operator"
+depth = "What an operator must decide and set up. Engine settings link to reference/config-files."
+
+[[route]]
+if = "Moving a project from Dagger 0.x to 1.0."
+to = "config/migrate-dagger-json"
+reader = "user"
+depth = "Each thing that changes for an existing project and what to do about it."
+
+[[route]]
+if = "A new user could not finish the first-check journey without it."
+to = "getting-started"
+reader = "user"
+depth = "The one path that works for most projects. No alternatives, no options. Adding a page or a step changes this file."
+
+[[route]]
+if = "Something a user does with modules already installed: check, generate, run services, call functions."
+to = "using"
+reader = "user"
+depth = "The common path with one example. Link to reference for every other option."
+
+[[route]]
+if = "Shaping a workspace: what is installed, how modules are set up and connected, what stays personal or secret."
+to = "config"
+reader = "user"
+depth = "What the configuration achieves and when to reach for it. Schemas stay in reference/config-files."
+
+[[route]]
+if = "How Dagger works underneath: caching, execution, the model behind workspaces and modules."
+to = "unplaced"
+
+[limits]
+rules = [
+  "No page under getting-started, using or config asks the reader to write module code.",
+  "A concept is explained on one page. Every other page links to it.",
+  "A page under reference says what a thing is and what it exposes. It does not tell a story.",
+  "A section gains a page only when no existing page's description covers the fact.",
+  "Every page in a journey can be followed by a reader who has read only the journey's earlier pages.",
+]
