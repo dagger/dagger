@@ -55,6 +55,10 @@ type liveGraph struct {
 	restoredTaught  []sharedResultID
 	nextEgraphTerm  egraphTermID
 	callInputCounts map[string]map[sharedResultID]int
+	// The observed record each entry holds, as saved, and the entries a lookup
+	// by each key finds.
+	observed      map[sharedResultID]string
+	observedByKey map[string][]sharedResultID
 }
 
 func liveGraphOf(c *Cache) liveGraph {
@@ -155,6 +159,17 @@ func liveGraphOf(c *Cache) liveGraph {
 	g.callInputCounts = map[string]map[sharedResultID]int{}
 	for dig, entries := range c.callInputEntries {
 		g.callInputCounts[dig] = maps.Clone(entries)
+	}
+	g.observed = map[sharedResultID]string{}
+	for id, entry := range c.observedByResult {
+		g.observed[id] = fmt.Sprint(entry.identity, string(entry.encoded))
+	}
+	g.observedByKey = map[string][]sharedResultID{}
+	for key, results := range c.observedByKey {
+		for _, res := range results {
+			g.observedByKey[string(key)] = append(g.observedByKey[string(key)], res.id)
+		}
+		slices.Sort(g.observedByKey[string(key)])
 	}
 	g.broadlyIndexed = slices.Sorted(maps.Keys(c.broadlyIndexedResults))
 	g.free = slices.Sorted(slices.Values(c.freeEqClassIDs))

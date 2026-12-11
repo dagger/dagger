@@ -285,6 +285,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}{
 			{"result_snapshot_links", q.DeleteMirrorResultSnapshotLinks},
 			{"persisted_edges", q.DeleteMirrorPersistedEdge},
+			{"result_observed", q.DeleteMirrorResultObserved},
 			{"result_taught", q.DeleteMirrorResultTaught},
 			{"result_calls", q.DeleteMirrorResultCalls},
 			{"result_deps", q.DeleteMirrorResultDeps},
@@ -423,6 +424,18 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			for _, row := range result.calls {
 				if err := q.InsertMirrorResultCall(ctx, row); err != nil {
 					return fmt.Errorf("insert result_call (%d,%s): %w", row.ResultID, row.RequestDigest, err)
+				}
+			}
+		}
+		if result.write&persistWriteObserved != 0 {
+			if result.held {
+				if err := q.DeleteMirrorResultObserved(ctx, id); err != nil {
+					return fmt.Errorf("delete result_observed of result %d: %w", id, err)
+				}
+			}
+			if result.observed != nil {
+				if err := q.InsertMirrorResultObserved(ctx, *result.observed); err != nil {
+					return fmt.Errorf("insert result_observed %d: %w", id, err)
 				}
 			}
 		}

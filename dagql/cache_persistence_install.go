@@ -8,6 +8,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/persistdb"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -224,6 +225,26 @@ func (c *Cache) installResultTaughtLocked(row persistdb.MirrorResultTaught) erro
 		c.restoredTaught = append(c.restoredTaught, res)
 	}
 	return nil
+}
+
+// installObservedLocked installs the observed records of entries that are
+// installed, each with its entry. A record that can't be read costs the lookups
+// that would have found it, no more: its entry counts as having read all it
+// could.
+func (c *Cache) installObservedLocked(rows []persistdb.MirrorResultObserved) {
+	for _, row := range rows {
+		res := c.resultsByID[sharedResultID(row.ResultID)]
+		if res == nil {
+			slog.Warn("skipping observed record of a missing result", "resultID", row.ResultID)
+			continue
+		}
+		entry, err := decodeObservedEntry(row.Record)
+		if err != nil {
+			slog.Warn("skipping unreadable observed record", "resultID", row.ResultID, "error", err)
+			continue
+		}
+		c.holdObservedLocked(res, entry)
+	}
 }
 
 // installPersistedEdgeLocked installs an entry's retention edge, which owns

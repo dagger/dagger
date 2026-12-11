@@ -44,6 +44,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
 		resultCallRows          []persistdb.MirrorResultCall
 		resultTaughtRows        []persistdb.MirrorResultTaught
+		resultObservedRows      []persistdb.MirrorResultObserved
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
 		snapshotContentRows     []persistdb.MirrorSnapshotContentLink
@@ -67,6 +68,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
 	listMirrorRows(lists, listCtx, "result_calls", &resultCallRows, q.ListMirrorResultCalls)
 	listMirrorRows(lists, listCtx, "result_taught", &resultTaughtRows, q.ListMirrorResultTaught)
+	listMirrorRows(lists, listCtx, "result_observed", &resultObservedRows, q.ListMirrorResultObserved)
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
 	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, q.ListMirrorSnapshotContentLinks)
@@ -169,6 +171,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			}
 		}
 
+		c.installObservedLocked(resultObservedRows)
+
 		for _, row := range persistedEdgeRows {
 			if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
 				return err
@@ -228,7 +232,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultDepRows, resultSnapshotRows)
+		resultOutputEqClassRows, persistedEdgeRows, resultCallRows, resultTaughtRows, resultObservedRows, resultDepRows, resultSnapshotRows)
 	if err := c.indexRestoredEntries(indexed); err != nil {
 		return err
 	}

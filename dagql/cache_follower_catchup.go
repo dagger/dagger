@@ -80,6 +80,7 @@ type followedRows struct {
 	edges         []persistdb.MirrorPersistedEdge
 	calls         []persistdb.MirrorResultCall
 	taught        []persistdb.MirrorResultTaught
+	observed      []persistdb.MirrorResultObserved
 	deps          []persistdb.MirrorResultDep
 	snapshots     []persistdb.MirrorResultSnapshotLink
 	// maxTermID is the highest number the store's terms have, and empty says
@@ -136,6 +137,7 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	read("retention edges", func() (err error) { rows.edges, err = q.ListMirrorPersistedEdgesFor(ctx, resultIDs); return })
 	read("kept calls", func() (err error) { rows.calls, err = q.ListMirrorResultCallsFor(ctx, resultIDs); return })
 	read("taught digests", func() (err error) { rows.taught, err = q.ListMirrorResultTaughtFor(ctx, resultIDs); return })
+	read("observed records", func() (err error) { rows.observed, err = q.ListMirrorResultObservedFor(ctx, resultIDs); return })
 	read("dependencies", func() (err error) { rows.deps, err = q.ListMirrorResultDepsFor(ctx, resultIDs); return })
 	read("snapshot links", func() (err error) { rows.snapshots, err = q.ListMirrorResultSnapshotLinksFor(ctx, resultIDs); return })
 	if err != nil {
@@ -375,6 +377,10 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 			return nil, nil, err
 		}
 	}
+	// An entry the saves wrote left the graph with its record
+	// (uninstallFollowerResultLocked), so the records the store holds of those
+	// entries come back with them, as a restore of the store installs them.
+	c.installObservedLocked(rows.observed)
 	for _, row := range rows.edges {
 		if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
 			return nil, nil, err
@@ -573,7 +579,7 @@ func (c *Cache) settleFollowedClassesLocked() {
 // units they wrote. A save writes only what differs from it.
 func (c *Cache) followedKept(units *followedUnits, rows *followedRows) persistKept {
 	added := keptFromImportedRows(c.persistSeed, rows.results, rows.classes, rows.classDigests, rows.terms, rows.termInputs,
-		rows.outputClasses, rows.edges, rows.calls, rows.taught, rows.deps, rows.snapshots)
+		rows.outputClasses, rows.edges, rows.calls, rows.taught, rows.observed, rows.deps, rows.snapshots)
 	named := func(kind map[int64]bool, id uint64) bool { _, ok := kind[int64(id)]; return ok }
 	byID := func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) }
 	old := c.persistKept

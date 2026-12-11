@@ -130,6 +130,8 @@ func (c *Cache) dropValueLocked(ctx context.Context, res *sharedResult) ([]*shar
 		t.frame++
 	}
 	c.changeStoredPartsLocked(res, func() { res.storedParts = nil })
+	// The record is of the run whose value goes.
+	c.dropObservedLocked(res)
 	// The run goes with the value: a record that fills the entry again names
 	// its own.
 	res.run, res.runRan = nil, runNotRan

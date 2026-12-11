@@ -102,6 +102,13 @@ func (q *Queries) ListMirrorResultCallsFor(ctx context.Context, ids []int64) ([]
 		})
 }
 
+// ListMirrorResultObservedFor reads the observed records of the entries
+// numbered ids.
+func (q *Queries) ListMirrorResultObservedFor(ctx context.Context, ids []int64) ([]MirrorResultObserved, error) {
+	return selectFor(ctx, q, `SELECT result_id, record FROM result_observed WHERE result_id IN `+inList+` ORDER BY result_id`, jsonArray(ids),
+		func(r *sql.Rows, row *MirrorResultObserved) error { return r.Scan(&row.ResultID, &row.Record) })
+}
+
 // ListMirrorResultTaughtFor reads the taught content digests of the entries
 // numbered ids, in order.
 func (q *Queries) ListMirrorResultTaughtFor(ctx context.Context, ids []int64) ([]MirrorResultTaught, error) {
