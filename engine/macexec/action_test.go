@@ -42,7 +42,7 @@ func TestAcquireLeasePropagatesCallerSpan(t *testing.T) {
 	defer caller.End()
 	client := &leaseTraceClient{}
 
-	_, _, err := acquireLease(ctx, client, &mac.LeaseRequest{})
+	_, _, _, err := acquireLease(ctx, client, &mac.LeaseRequest{})
 	require.ErrorContains(t, err, "stop after opening lease")
 	require.Equal(t, caller.SpanContext(), client.parent)
 	spans := recorder.Ended()

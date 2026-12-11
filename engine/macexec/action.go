@@ -133,6 +133,14 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	if origin := PublicCallSpan(ctx); origin.IsValid() {
+		// The lazy evaluation can start under a later call such as stdout.
+		// Show the Mac worker's activity under the withExec that defined it.
+		tracer := telemetry.Tracer(ctx, instrumentation)
+		var span trace.Span
+		ctx, span = tracer.Start(trace.ContextWithSpanContext(ctx, origin), "Mac worker action", telemetry.Passthrough())
+		defer endMacSpan(span, &rerr)
+	}
 	shell, _ := ctx.Value(failureShellKey{}).(failureShellFunc)
 	interactive, canOpenTerminal := client.(mac.InteractiveClient)
 	var shellUnavailable error
@@ -158,13 +166,9 @@ func RunWithState(ctx context.Context, client mac.MachinesClient, lease *mac.Lea
 			ctx = metadata.AppendToOutgoingContext(ctx, mac.HostBlobsHeader, "1")
 		}
 	}
-	stream, ready, err := acquireLease(ctx, client, lease)
+	stream, ready, header, err := acquireLease(ctx, client, lease)
 	if err != nil {
 		return nil, fmt.Errorf("acquire Mac: %w", err)
-	}
-	header, err := stream.Header()
-	if err != nil {
-		return nil, fmt.Errorf("read Mac lease headers: %w", err)
 	}
 	shared := slices.Contains(header.Get(mac.SharedLeaseHeader), "1")
 	isolated := canShare && shared && slices.Equal(header.Get(mac.SharedContainerHeader), []string{"1"})
@@ -373,23 +377,28 @@ func finishLease(ctx context.Context, stream mac.Machines_LeaseClient, shared, s
 	}
 }
 
-func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, rerr error) {
+func acquireLease(ctx context.Context, client mac.MachinesClient, lease *mac.LeaseRequest) (_ mac.Machines_LeaseClient, _ *mac.LeaseResponse, _ metadata.MD, rerr error) {
 	// The RPC lasts until release. Use the caller's context so the provider's
 	// lease span can outlive this span, which measures the wait for a worker.
-	_, span := startMacSpan(ctx, "Acquire Mac worker")
+	_, span := startMacSpan(ctx, "Acquire Mac worker", telemetry.Reveal())
 	defer endMacSpan(span, &rerr)
 	stream, err := client.Lease(metadata.AppendToOutgoingContext(ctx, mac.SafeReuseHeader, "1"))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := stream.Send(lease); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	ready, err := stream.Recv()
 	if err != nil {
-		return nil, nil, &AcquireError{Err: err}
+		return nil, nil, nil, &AcquireError{Err: err}
 	}
-	return stream, ready, nil
+	header, err := stream.Header()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read Mac lease headers: %w", err)
+	}
+	recordMacDispatch(span, header)
+	return stream, ready, header, nil
 }
 
 type actionMode string
@@ -406,7 +415,7 @@ func execute(ctx context.Context, conn *grpc.ClientConn, a Action, state string,
 }
 
 func executeAction(ctx context.Context, conn *grpc.ClientConn, a Action, state string, secrets map[string]string, secretFile, nestedToken string, src *WorkspaceInput, dest string, mode actionMode, asRoot, holdFailure bool, live, liveCPU macLiveOutput, sharedLeaseID, workerSlot string, hostBlobs *macHostBlobs) (rerr error) {
-	ctx, span := startMacSpan(ctx, "Run on Mac worker")
+	ctx, span := startMacSpan(ctx, "Run on Mac worker", telemetry.Passthrough())
 	defer endMacSpan(span, &rerr)
 	c, err := rc.NewClientFromConnection(ctx, "", conn, conn)
 	if err != nil {
@@ -597,7 +606,7 @@ func verifiedFailureMarker(ctx context.Context, client *rc.Client, md *command.M
 }
 
 func downloadOutputs(ctx context.Context, c *rc.Client, ec *rexec.Context, src *WorkspaceInput, vmRoot, dest, stdout string, hostBlobs *macHostBlobs, params *repb.RepMaxCdcParams) (rerr error) {
-	ctx, span := startMacSpan(ctx, "Download Mac outputs")
+	ctx, span := startMacSpan(ctx, "Download Mac outputs", telemetry.Reveal())
 	defer endMacSpan(span, &rerr)
 	if err := downloadWorkspaceTree(ctx, c, ec, src, vmRoot, dest, span, hostBlobs, params); err != nil {
 		return err
