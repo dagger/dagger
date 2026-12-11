@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,10 +43,12 @@ type tupleKey struct {
 	inputsJSON string
 }
 
+// lockEntry holds only strings, so copying one copies all of it: no entry can
+// be changed in place, and copies of a Lockfile can share them (see Clone).
 type lockEntry struct {
-	namespace  string
-	operation  string
-	inputs     []any
+	namespace string
+	operation string
+	// inputsJSON is the canonical JSON of the inputs.
 	inputsJSON string
 	value      string
 }
@@ -155,7 +158,7 @@ func (l *Lockfile) Marshal() ([]byte, error) {
 		tuple := []any{
 			entry.namespace,
 			entry.operation,
-			entry.inputs,
+			json.RawMessage(entry.inputsJSON),
 			entry.value,
 		}
 		line, err := json.Marshal(tuple)
@@ -173,7 +176,7 @@ func (l *Lockfile) Get(namespace, operation string, inputs []any) (string, bool)
 	if l == nil || len(l.entries) == 0 {
 		return "", false
 	}
-	_, inputsJSON, err := canonicalizeInputs(inputs)
+	inputsJSON, err := canonicalizeInputs(inputs)
 	if err != nil {
 		return "", false
 	}
@@ -196,18 +199,25 @@ func (l *Lockfile) Set(namespace, operation string, inputs []any, value string) 
 		return fmt.Errorf("value is required")
 	}
 
-	canonicalInputs, inputsJSON, err := canonicalizeInputs(inputs)
+	inputsJSON, err := canonicalizeInputs(inputs)
 	if err != nil {
 		return fmt.Errorf("canonicalizing lock inputs: %w", err)
 	}
 	l.entries[entryKey(namespace, operation, inputsJSON)] = lockEntry{
 		namespace:  namespace,
 		operation:  operation,
-		inputs:     canonicalInputs,
 		inputsJSON: inputsJSON,
 		value:      value,
 	}
 	return nil
+}
+
+// Clone returns a copy of the lockfile: changing one leaves the other as it is.
+func (l *Lockfile) Clone() *Lockfile {
+	if l == nil || l.entries == nil {
+		return New()
+	}
+	return &Lockfile{entries: maps.Clone(l.entries)}
 }
 
 // Entries returns a deterministic snapshot of all lock entries.
@@ -218,8 +228,8 @@ func (l *Lockfile) Entries() []Entry {
 
 	entries := make([]Entry, 0, len(l.entries))
 	for _, entry := range l.sortedEntries() {
-		inputs, _, err := canonicalizeInputs(entry.inputs)
-		if err != nil {
+		var inputs []any
+		if err := decodeJSON([]byte(entry.inputsJSON), &inputs); err != nil {
 			continue
 		}
 		entries = append(entries, Entry{
@@ -284,7 +294,7 @@ func parseEntry(line []byte, version string) (lockEntry, error) {
 	if err := decodeJSON(tuple[2], &inputs); err != nil {
 		return lockEntry{}, fmt.Errorf("invalid inputs: %w", err)
 	}
-	canonicalInputs, inputsJSON, err := canonicalizeInputs(inputs)
+	inputsJSON, err := canonicalizeInputs(inputs)
 	if err != nil {
 		return lockEntry{}, fmt.Errorf("canonicalizing inputs: %w", err)
 	}
@@ -299,30 +309,29 @@ func parseEntry(line []byte, version string) (lockEntry, error) {
 	return lockEntry{
 		namespace:  namespace,
 		operation:  operation,
-		inputs:     canonicalInputs,
 		inputsJSON: inputsJSON,
 		value:      value,
 	}, nil
 }
 
-func canonicalizeInputs(inputs []any) ([]any, string, error) {
+func canonicalizeInputs(inputs []any) (string, error) {
 	if inputs == nil {
 		inputs = []any{}
 	}
 	data, err := json.Marshal(inputs)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 	var canonical []any
 	if err := decodeJSON(data, &canonical); err != nil {
-		return nil, "", err
+		return "", err
 	}
 	if err := validateOrderedInputs(canonical); err != nil {
-		return nil, "", err
+		return "", err
 	}
 	if required, options := splitOptions(canonical); len(options) > 0 {
 		if err := validateOptions(options); err != nil {
-			return nil, "", err
+			return "", err
 		}
 		sort.Slice(options, func(i, j int) bool {
 			return options[i].([]any)[0].(string) < options[j].([]any)[0].(string)
@@ -332,9 +341,9 @@ func canonicalizeInputs(inputs []any) ([]any, string, error) {
 	}
 	data, err = json.Marshal(canonical)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
-	return canonical, string(data), nil
+	return string(data), nil
 }
 
 func splitOptions(inputs []any) ([]any, []any) {
