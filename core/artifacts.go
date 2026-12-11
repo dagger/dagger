@@ -1046,16 +1046,6 @@ func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.Named
 		return fmt.Errorf("artifact %s has no module tree", strings.Join(a.Path, "/"))
 	}
 	artifact := a.Clone()
-	// Within an expansion, start from the nearest receiver it has already
-	// evaluated rather than selecting every ancestor again.
-	if receivers := artifactReceiversFrom(ctx); receivers != nil {
-		for node, clone := a.Node.Parent, artifact.Node.Parent; node != nil; node, clone = node.Parent, clone.Parent {
-			if value, ok := receivers.load(a, node); ok {
-				clone.RootValue = value
-				break
-			}
-		}
-	}
 	servers := map[uint64]*dagql.Server{}
 	for node := artifact.Node; node != nil; node = node.Parent {
 		if node.Module.Self() == nil {
@@ -1080,6 +1070,21 @@ func (a *Artifact) Evaluate(ctx context.Context, dest any, inputs ...dagql.Named
 			servers[key] = srv
 		}
 		node.DagqlServer = srv
+	}
+	// Within an expansion or asChecks, start from the receivers already
+	// evaluated rather than selecting every ancestor again. A check's argument
+	// can name a collection above its nearest one (see boundArtifactArgs), so
+	// every ancestor takes the value kept for it.
+	if receivers := artifactReceiversFrom(ctx); receivers != nil {
+		if err := receivers.fill(ctx, a); err != nil {
+			return err
+		}
+		for node, clone := a.Node.Parent, artifact.Node.Parent; node != nil; node, clone = node.Parent, clone.Parent {
+			if value, ok := receivers.load(a, node); ok {
+				clone.RootValue = value
+			}
+		}
+		ctx = withoutArtifactReceivers(ctx)
 	}
 	if a.View != nil {
 		ctx = dagql.WithResultScope(ctx, a.View)

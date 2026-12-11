@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1019,6 +1020,68 @@ type Part struct { Name string }
 	}
 	require.NotEmpty(t, keys["ProbeGroups"])
 	require.Equal(t, keys["ProbeGroups"], keys["ProbeParts"])
+}
+
+func (CollectionsSuite) TestChecksShareTheirCollection(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	// Each call of groups returns a collection with a new nonce. A check fails
+	// with the nonce of the collection its item came from and that of the
+	// collection it was given, so all of them match only when asChecks
+	// evaluated the collection once.
+	ws, err := goGitBase(t, c).
+		WithNewFile("/work/dagger.toml", "[modules.probe]\nsource = \"./probe\"\nmain = true\n").
+		WithNewFile("/work/probe/dagger.json", `{"name":"probe","engineVersion":"v1.0.0-beta.22","sdk":{"source":"go"},"source":"."}`).
+		WithNewFile("/work/probe/main.go", `package main
+import (
+  "crypto/rand"
+  "fmt"
+)
+type Probe struct{}
+// +cache="never"
+func (*Probe) Groups() *Groups { return &Groups{Names: []string{"a", "b", "c"}, Nonce: rand.Text()} }
+// +collection
+type Groups struct {
+  // +keys
+  Names []string
+  Nonce string
+}
+// +get
+func (groups *Groups) Group(name string) *Group { return &Group{Name: name, Nonce: groups.Nonce} }
+type Group struct { Name, Nonce string }
+// +check
+func (group *Group) Verify(groups *Groups) error {
+  return fmt.Errorf("item=%s from=%s given=%s;", group.Name, group.Nonce, groups.Nonce)
+}
+`).
+		WithWorkdir("/work").Directory("/work").AsWorkspace().ID(ctx)
+	require.NoError(t, err)
+	got, err := testutil.QueryWithClient[struct {
+		Node struct {
+			Artifacts struct {
+				FilterTypes struct {
+					AsChecks []struct {
+						Sync struct{ Error struct{ Message string } }
+					}
+				}
+			}
+		}
+	}](c, t, `query($ws: ID!) {
+  node(id: $ws) { ... on Workspace { artifacts { filterTypes(types: ["Check"]) { asChecks { sync { error { message } } } } } } }
+}`, &testutil.QueryOptions{Variables: map[string]any{"ws": ws}})
+	require.NoError(t, err)
+	checks := got.Node.Artifacts.FilterTypes.AsChecks
+	require.Len(t, checks, 3)
+	verdict := regexp.MustCompile(`item=(\w+) from=(\w+) given=(\w+);`)
+	var items []string
+	nonces := map[string]bool{}
+	for _, check := range checks {
+		match := verdict.FindStringSubmatch(check.Sync.Error.Message)
+		require.NotNil(t, match, check.Sync.Error.Message)
+		items = append(items, match[1])
+		nonces[match[2]], nonces[match[3]] = true, true
+	}
+	require.Equal(t, []string{"a", "b", "c"}, items)
+	require.Len(t, nonces, 1)
 }
 
 func (CollectionsSuite) TestMainCollection(ctx context.Context, t *testctx.T) {

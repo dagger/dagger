@@ -1205,6 +1205,8 @@ func (*artifactsSchema) asChecks(ctx context.Context, parent dagql.ObjectResult[
 	errs := make([]error, len(items))
 	var group errgroup.Group
 	group.SetLimit(checkValueConcurrency)
+	// Many checks run through the same collections: evaluate each of those once.
+	ctx = core.WithSharedArtifactCollections(ctx)
 	for i, item := range items {
 		group.Go(func() error {
 			errs[i] = srv.Select(ctx, item, &values[i], dagql.Selector{Field: "value", View: view})
