@@ -174,6 +174,168 @@ func TestCacheVolumeFillerFillsAndTheStepWaits(t *testing.T) {
 	require.Equal(t, c.Objects[0].Digest, st.ManifestDigest, "the volume keeps the state a save builds on")
 }
 
+// savedCopyOf saves the files, which are path to contents, and returns the copy
+// the service would send for them, from the run it names. The addresses of its
+// objects are paths of files.
+func savedCopyOf(t *testing.T, name protocol.VolumeName, from string, files map[string]string) protocol.VolumeCopy {
+	t.Helper()
+	src := t.TempDir()
+	for p, data := range files {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(src, p), []byte(data), 0o644))
+	}
+	objects := t.TempDir()
+	res, err := volumecopy.Save(t.Context(), src, nil, volumecopy.SaveOptions{Name: name.Key, Dir: objects})
+	require.NoError(t, err)
+	c := protocol.VolumeCopy{Volume: name, From: from}
+	for _, o := range res.Objects {
+		c.Objects = append(c.Objects, protocol.VolumeObject{Digest: o.Digest, Size: o.Size, Address: &dagql.BlobAddress{URL: filepath.Join(objects, o.Digest.Encoded())}})
+	}
+	return c
+}
+
+// A mergeable volume is filled from all its copies: it has the files of all,
+// and the first's version of a file they share. The copies of a volume that is
+// not mergeable after its first are left out.
+func TestCacheVolumeFillerMergesTheCopiesOfAMergeableVolume(t *testing.T) {
+	t.Parallel()
+	for _, mergeable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mergeable=%v", mergeable), func(t *testing.T) {
+			name := protocol.VolumeName{Key: "go-build", Sharing: "SHARED", Platform: "linux/amd64", Mergeable: mergeable}
+			first := savedCopyOf(t, name, "run 1", map[string]string{"shared": "first's", "first-only": "1", "dir/first": "1"})
+			second := savedCopyOf(t, name, "run 2", map[string]string{"shared": "second's", "second-only": "2", "dir/second": "2"})
+			e := newFillerEnv(t)
+			e.filler.fill([]protocol.VolumeCopy{first, second}, (&fileGetter{}).get)
+			require.NoError(t, e.filler.wait(e.ctx))
+
+			r := <-e.step(name, nil)
+			require.NoError(t, r.err)
+			defer r.pin.Release()
+			from, filled := r.pin.FilledFrom()
+			require.True(t, filled)
+			require.Equal(t, "run 1", from, "the volume is the first copy's")
+			read := func(p string) (string, error) {
+				data, err := os.ReadFile(filepath.Join(r.pin.Path(), p))
+				return string(data), err
+			}
+			got, err := read("shared")
+			require.NoError(t, err)
+			require.Equal(t, "first's", got, "a file the volume has is not replaced")
+			got, err = read("dir/first")
+			require.NoError(t, err)
+			require.Equal(t, "1", got)
+			for _, p := range []string{"second-only", "dir/second"} {
+				got, err := read(p)
+				if mergeable {
+					require.NoError(t, err, p)
+					require.Equal(t, "2", got, p)
+				} else {
+					require.ErrorIs(t, err, os.ErrNotExist, p)
+				}
+			}
+
+			// The volume's state is of the merge, so that a save builds on both.
+			state, err := e.store.ReadState(volumeIdentity(name))
+			require.NoError(t, err)
+			st, err := volumecopy.ParseState(state)
+			require.NoError(t, err)
+			if mergeable {
+				require.Empty(t, st.ManifestDigest)
+				require.Len(t, st.Manifest.Objects, 2)
+			} else {
+				require.Equal(t, first.Objects[0].Digest, st.ManifestDigest)
+			}
+		})
+	}
+}
+
+// A volume marked mergeable and the volume of the same key without the mark are
+// two volumes: each is filled from its own copies, and the copies of one are not
+// merged into the other.
+func TestCacheVolumeFillerKeepsMarkedAndUnmarkedVolumesApart(t *testing.T) {
+	t.Parallel()
+	unmarked := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	marked := unmarked
+	marked.Mergeable = true
+	cu := savedCopyOf(t, unmarked, "run 1", map[string]string{"unmarked": "1"})
+	cm := savedCopyOf(t, marked, "run 2", map[string]string{"marked": "2"})
+	e := newFillerEnv(t)
+	e.filler.fill([]protocol.VolumeCopy{cu, cm}, (&fileGetter{}).get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	ru, rm := <-e.step(unmarked, nil), <-e.step(marked, nil)
+	require.NoError(t, ru.err)
+	require.NoError(t, rm.err)
+	defer ru.pin.Release()
+	defer rm.pin.Release()
+	require.NotEqual(t, ru.pin.Path(), rm.pin.Path())
+	require.FileExists(t, filepath.Join(ru.pin.Path(), "unmarked"))
+	require.NoFileExists(t, filepath.Join(ru.pin.Path(), "marked"))
+	require.FileExists(t, filepath.Join(rm.pin.Path(), "marked"))
+	require.NoFileExists(t, filepath.Join(rm.pin.Path(), "unmarked"))
+}
+
+// A copy with no objects, or without an address for one, is left out of the
+// merge when it follows the first, and fails the fill when it is the first: the
+// volume then starts as a step makes it.
+func TestCacheVolumeFillerLeavesOutACopyWithNoObjects(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Sharing: "SHARED", Platform: "linux/amd64", Mergeable: true}
+	empty := func(from string) protocol.VolumeCopy {
+		return protocol.VolumeCopy{Volume: name, From: from}
+	}
+
+	t.Run("after the first", func(t *testing.T) {
+		first := savedCopyOf(t, name, "run 1", map[string]string{"first-only": "1"})
+		e := newFillerEnv(t)
+		e.filler.fill([]protocol.VolumeCopy{first, empty("run 2")}, (&fileGetter{}).get)
+		require.NoError(t, e.filler.wait(e.ctx))
+		r := <-e.step(name, nil)
+		require.NoError(t, r.err)
+		defer r.pin.Release()
+		from, filled := r.pin.FilledFrom()
+		require.True(t, filled)
+		require.Equal(t, "run 1", from)
+		require.FileExists(t, filepath.Join(r.pin.Path(), "first-only"))
+	})
+
+	t.Run("first", func(t *testing.T) {
+		second := savedCopyOf(t, name, "run 2", map[string]string{"second-only": "2"})
+		e := newFillerEnv(t)
+		e.filler.fill([]protocol.VolumeCopy{empty("run 1"), second}, (&fileGetter{}).get)
+		var populated atomic.Bool
+		r := <-e.step(name, &populated)
+		require.NoError(t, r.err, "a failed fill fails no step")
+		defer r.pin.Release()
+		require.True(t, populated.Load())
+		_, filled := r.pin.FilledFrom()
+		require.False(t, filled)
+		require.NoError(t, e.filler.wait(e.ctx))
+	})
+}
+
+// A copy of another volume is not merged into a volume.
+func TestCacheVolumeFillerKeepsVolumesApart(t *testing.T) {
+	t.Parallel()
+	one := protocol.VolumeName{Key: "one", Platform: "linux/amd64"}
+	two := protocol.VolumeName{Key: "two", Platform: "linux/amd64"}
+	other := protocol.VolumeName{Key: "one", Platform: "linux/arm64"}
+	c1 := savedCopyOf(t, one, "run 1", map[string]string{"a": "1"})
+	c2 := savedCopyOf(t, two, "run 2", map[string]string{"b": "2"})
+	c3 := savedCopyOf(t, other, "run 3", map[string]string{"c": "3"})
+	e := newFillerEnv(t)
+	e.filler.fill([]protocol.VolumeCopy{c1, c2, c3}, (&fileGetter{}).get)
+	require.NoError(t, e.filler.wait(e.ctx))
+	r1, r2 := <-e.step(one, nil), <-e.step(two, nil)
+	require.NoError(t, r1.err)
+	require.NoError(t, r2.err)
+	defer r1.pin.Release()
+	defer r2.pin.Release()
+	require.FileExists(t, filepath.Join(r1.pin.Path(), "a"))
+	require.NoFileExists(t, filepath.Join(r1.pin.Path(), "b"))
+	require.NoFileExists(t, filepath.Join(r1.pin.Path(), "c"), "a copy of another platform is not filled")
+	require.FileExists(t, filepath.Join(r2.pin.Path(), "b"))
+}
+
 func TestCacheVolumeFillerFailureStartsTheVolumeEmpty(t *testing.T) {
 	t.Parallel()
 	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}

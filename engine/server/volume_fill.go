@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -39,22 +40,41 @@ func newVolumeFiller(ctx context.Context, store *cachevolumedir.Store, platform 
 	return &volumeFiller{ctx: ctx, store: store, platform: platform, pool: pool}
 }
 
-// fill reserves each copy's volume, which a step that mounts it then waits
-// for, and starts filling them, in the order of copies. It ignores a copy for
-// another platform, and one of a volume that is there or is being created,
-// and all of them once the filler has stopped. It does not wait for the fills.
+// fill reserves each volume the copies are of, which a step that mounts it
+// then waits for, and starts filling them, in the order of the first copy of
+// each. It ignores a copy for another platform, and a volume that is there or is
+// being created, and all of them once the filler has stopped. A volume's copies
+// after its first are merged into it if the volume is mergeable, and are left
+// out otherwise. It does not wait for the fills.
 func (f *volumeFiller) fill(copies []protocol.VolumeCopy, get remotecache.VolumeGetter) {
+	type volume struct {
+		ident  cachevolumedir.Identity
+		copies []protocol.VolumeCopy
+	}
+	var volumes []*volume
+	byID := map[string]*volume{}
 	for _, c := range copies {
 		if c.Volume.Platform != f.platform {
 			continue
 		}
 		ident := volumeIdentity(c.Volume)
+		v := byID[ident.ID()]
+		switch {
+		case v == nil:
+			v = &volume{ident: ident, copies: []protocol.VolumeCopy{c}}
+			byID[ident.ID()] = v
+			volumes = append(volumes, v)
+		case v.ident.Mergeable:
+			v.copies = append(v.copies, c)
+		}
+	}
+	for _, v := range volumes {
 		f.mu.Lock()
 		if f.stopped {
 			f.mu.Unlock()
 			return
 		}
-		reservation, ok := f.store.ReserveFill(ident, c.From)
+		reservation, ok := f.store.ReserveFill(v.ident, v.copies[0].From)
 		if !ok {
 			f.mu.Unlock()
 			continue
@@ -63,7 +83,7 @@ func (f *volumeFiller) fill(copies []protocol.VolumeCopy, get remotecache.Volume
 		f.mu.Unlock()
 		go func() {
 			defer f.fills.Done()
-			f.run(reservation, ident, c, get)
+			f.run(reservation, v.ident, v.copies, get)
 		}()
 	}
 }
@@ -78,26 +98,47 @@ func volumeIdentity(name protocol.VolumeName) cachevolumedir.Identity {
 		Sharing:   name.Sharing,
 		Owner:     name.Owner,
 		Source:    name.Source,
+		Mergeable: name.Mergeable,
 	}
 }
 
-// run fills one reserved volume, and logs how it went. A fill that fails is
-// not an error of any step: the volume starts as it would have, empty.
-func (f *volumeFiller) run(reservation *cachevolumedir.Fill, ident cachevolumedir.Identity, c protocol.VolumeCopy, get remotecache.VolumeGetter) {
+// run fills one reserved volume from its copies, the first of which is its
+// base, and logs how it went. A fill that fails is not an error of any step:
+// the volume starts as it would have, empty.
+func (f *volumeFiller) run(reservation *cachevolumedir.Fill, ident cachevolumedir.Identity, copies []protocol.VolumeCopy, get remotecache.VolumeGetter) {
 	start := time.Now()
+	from := copies[0].From
 	var filled *volumecopy.Filled
+	// The copies the fill reads: the first, and the others that can be.
+	var used []protocol.VolumeCopy
 	err := reservation.Run(f.ctx, func(ctx context.Context, fsDir string) ([]byte, error) {
-		objects := make([]volumecopy.Object, len(c.Objects))
-		fetcher := copyFetcher{addresses: make(map[digest.Digest]dagql.BlobAddress, len(c.Objects)), get: get}
-		for i, o := range c.Objects {
-			if o.Address == nil {
-				return nil, fmt.Errorf("the copy has no address for the object %s", o.Digest)
+		fetcher := copyFetcher{addresses: map[digest.Digest]dagql.BlobAddress{}, get: get}
+		var lists [][]volumecopy.Object
+		for i, c := range copies {
+			objects := make([]volumecopy.Object, len(c.Objects))
+			complete := len(c.Objects) > 0
+			for j, o := range c.Objects {
+				objects[j] = volumecopy.Object{Digest: o.Digest, Size: o.Size}
+				complete = complete && o.Address != nil
 			}
-			objects[i] = volumecopy.Object{Digest: o.Digest, Size: o.Size}
-			fetcher.addresses[o.Digest] = *o.Address
+			if !complete {
+				if i == 0 {
+					return nil, errors.New("the copy has no objects, or no address for some of them")
+				}
+				slog.Warn("a copy of a cache volume has no objects, or no address for some of them; it is left out of its fill",
+					"key", ident.Key, "namespace", ident.Namespace, "from", c.From)
+				continue
+			}
+			for _, o := range c.Objects {
+				if _, ok := fetcher.addresses[o.Digest]; !ok {
+					fetcher.addresses[o.Digest] = *o.Address
+				}
+			}
+			lists = append(lists, objects)
+			used = append(used, c)
 		}
 		var err error
-		filled, err = f.pool.Fill(ctx, fetcher, objects, fsDir)
+		filled, err = f.pool.FillMerged(ctx, fetcher, lists, fsDir)
 		if err != nil {
 			return nil, err
 		}
@@ -106,15 +147,30 @@ func (f *volumeFiller) run(reservation *cachevolumedir.Fill, ident cachevolumedi
 	took := time.Since(start)
 	if err != nil {
 		slog.Warn("filling a cache volume from the remote cache failed; it starts empty",
-			"key", ident.Key, "namespace", ident.Namespace, "from", c.From, "seconds", took.Seconds(), "error", err)
+			"key", ident.Key, "namespace", ident.Namespace, "from", from, "copies", len(copies), "seconds", took.Seconds(), "error", err)
 		return
 	}
-	slog.Info("filled a cache volume from the remote cache",
-		"key", ident.Key, "namespace", ident.Namespace, "from", c.From,
+	for i, why := range filled.Unmerged {
+		slog.Warn("a copy of a cache volume was left out of its fill",
+			"key", ident.Key, "namespace", ident.Namespace, "from", used[i].From, "error", why)
+	}
+	args := []any{"key", ident.Key, "namespace", ident.Namespace, "from", from,
 		"files", filled.Stats.Files, "entries", filled.Stats.Entries, "packs", filled.Stats.Packs,
 		"downloadedBytes", filled.Stats.PackedBytes, "bytes", filled.Stats.RawBytes, "seconds", took.Seconds(),
 		"manifestSeconds", filled.Stats.ManifestTime.Seconds(), "packsSeconds", filled.Stats.PacksTime.Seconds(),
-		"finishSeconds", filled.Stats.FinishTime.Seconds(), "xattrErrors", filled.Stats.XattrErrors)
+		"finishSeconds", filled.Stats.FinishTime.Seconds(), "xattrErrors", filled.Stats.XattrErrors}
+	if filled.Stats.Merged > 0 {
+		var merged []string
+		for i := 1; i < len(used); i++ {
+			if _, left := filled.Unmerged[i]; !left {
+				merged = append(merged, used[i].From)
+			}
+		}
+		m := filled.Stats.Merge
+		args = append(args, "merged", merged, "mergedFiles", m.Files, "mergedDirs", m.Dirs,
+			"mergedSymlinks", m.Symlinks, "mergedLinks", m.Links, "mergeSkipped", m.Skipped)
+	}
+	slog.Info("filled a cache volume from the remote cache", args...)
 }
 
 // stop refuses later fills, and returns once every fill has ended, or ctx

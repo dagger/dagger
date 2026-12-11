@@ -22,12 +22,19 @@ import (
 // names it on one (cachevolumedir.Identity), and by the engine's platform, as
 // "linux/amd64", because engines of different platforms don't exchange
 // copies.
+//
+// Mergeable says that the pipeline marked the volume mergeable (cacheVolume's
+// mergeable argument), and it names the volume as Sharing and Owner do: a
+// volume marked mergeable, and the volume with the same key without the mark,
+// are two volumes with copies of their own. A file of a copy of a mergeable
+// volume may be added to another copy of it that lacks the file.
 type VolumeName struct {
 	Namespace string `json:"namespace,omitempty"`
 	Key       string `json:"key"`
 	Sharing   string `json:"sharing,omitempty"`
 	Owner     string `json:"owner,omitempty"`
 	Source    string `json:"source,omitempty"`
+	Mergeable bool   `json:"mergeable,omitempty"`
 	Platform  string `json:"platform"`
 }
 
@@ -52,6 +59,12 @@ type VolumeCopy struct {
 // from, the one to load first first. The engine answers at once, and then
 // fills the volumes. It ignores a copy for another platform, and one of a
 // volume that it has or is filling already.
+//
+// The service may send several copies of one volume, the base first. If the
+// volume is mergeable (VolumeName.Mergeable), the engine fills it from the base,
+// and adds to it the files of each of the others that the volume lacks: it never
+// replaces or removes a file. A later copy of a volume that is not mergeable is
+// ignored.
 type FillVolumes struct {
 	Copies []VolumeCopy `json:"copies"`
 }
