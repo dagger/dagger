@@ -1,0 +1,6 @@
+kind: Fixed
+body: |-
+  Checkouts of a local Git repository now have the file modes that checkouts of a remote one have: 644 and 755, instead of 666 and 777.
+time: 2026-12-11T07:00:00Z
+custom:
+  Author: sipsma
