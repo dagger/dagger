@@ -206,20 +206,19 @@ func (o *checkObservation) standIn(ctx context.Context, mod dagql.ObjectResult[*
 	return content.Digest(), true, nil
 }
 
+// observedStandIn is what the key counts an observed directory by: that there
+// is one, and nothing of what it holds.
+var observedStandIn = digest.FromString("observed directory")
+
 // add takes dir as the next of the run's observed directories, and returns what
-// the key counts it by: not what it holds, only which of the run's others hold
-// the same, which the run can tell by their IDs without reading them.
+// the key counts it by.
 func (o *checkObservation) add(ctx context.Context, dir dagql.ObjectResult[*ObservedDirectory]) (digest.Digest, error) {
 	source, err := dir.ContentPreferredDigest(ctx)
 	if err != nil {
 		return "", fmt.Errorf("observed directory digest: %w", err)
 	}
-	same := slices.IndexFunc(o.inputs, func(input checkObservedInput) bool { return input.source == source })
-	if same < 0 {
-		same = len(o.inputs)
-	}
 	o.inputs = append(o.inputs, checkObservedInput{dir: dir, source: source})
-	return digest.FromString("observed directory " + strconv.Itoa(same)), nil
+	return observedStandIn, nil
 }
 
 // reuse reports whether an earlier run's record holds in the run's observed
