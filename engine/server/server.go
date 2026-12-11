@@ -1090,13 +1090,15 @@ func (srv *Server) Clients() []string {
 // NoFreelistSync/NoGrowSync, SQLite synchronous=OFF) for performance, and the
 // stop does not sync them either; see the comment at the end.
 //
+// The stop abandons a garbage collection that's running
+// (backgroundGCContext).
+//
 // When the state directory is discarded (stateDiscarded), nothing reads it
 // again, so the stop does only what outlives the engine: the remote cache
 // exports, the sessions' end and the telemetry flushes, and the cache volume
-// directory's collection and close. It doesn't wait for a garbage collection
-// that's running, which is abandoned, and it neither prunes, saves the cache,
-// closes the DBs, releases read-only mounts nor releases the network
-// namespaces.
+// directory's collection and close. It doesn't wait for the abandoned
+// collection to let go, and it neither prunes, saves the cache, closes the
+// DBs, releases read-only mounts nor releases the network namespaces.
 func (srv *Server) GracefulStop(ctx context.Context) error {
 	srv.BeginGracefulStop()
 
@@ -1171,7 +1173,8 @@ func (srv *Server) GracefulStop(ctx context.Context) error {
 
 	discard := srv.stateDiscarded
 	if srv.engineCache != nil && !discard {
-		// A scheduled garbage collection holds gcmu while it runs.
+		// A garbage collection holds gcmu while it runs, an abandoned one
+		// until it reaches its next check of its context.
 		stopPhase("wait for garbage collection", srv.gcmu.Lock)
 		defer srv.gcmu.Unlock()
 	}

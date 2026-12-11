@@ -400,6 +400,10 @@ func (c *Cache) collectSnapshotsAfterPrune(ctx, pruneCtx context.Context, report
 	if report.RemovedPersistedRootCount == 0 || c.snapshotGC == nil {
 		return nil
 	}
+	// A cancelled prune leaves the garbage for a later collection.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	report.SnapshotGCAttempted = true
 	if err := c.snapshotGC(pruneCtx); err != nil {
 		return fmt.Errorf("snapshot gc after metadata prune: %w", err)
@@ -674,6 +678,9 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		policyReclaimed := int64(0)
 		policyApplied := 0
 		for _, planEntry := range plan {
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
 			snapRes, ok := snapshot.results[planEntry.candidate.resultID]
 			if ok {
 				c.tracePruneCandidateSelected(ctx, policyIdx, planEntry.candidate, snapRes, planEntry.reclaimBytes)
@@ -723,6 +730,10 @@ func (c *Cache) prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 		report.GraphRebuild = c.rebuildGraphMaps(ctx)
 	}
 	if len(report.Entries) > 0 && c.snapshotGC != nil {
+		// A cancelled prune leaves the garbage for a later collection.
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		if err := c.snapshotGC(ctx); err != nil {
 			return report, fmt.Errorf("snapshot gc after prune: %w", err)
 		}

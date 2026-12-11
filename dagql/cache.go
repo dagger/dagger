@@ -2402,7 +2402,9 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 		c.testAfterRetentionDrop(resultID)
 	}
 
-	return droppedAt, true, droppedValues, errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
+	// The entry is gone, so what it held is released even if the prune is
+	// cancelled meanwhile.
+	return droppedAt, true, droppedValues, errors.Join(rerr, runOnReleaseFuncs(context.WithoutCancel(ctx), onReleases))
 }
 
 func (c *Cache) incrementIncomingOwnershipLocked(ctx context.Context, res *sharedResult) {
@@ -7629,6 +7631,11 @@ func buildCacheUsageMeasurements(ctx context.Context, snapshotManager bkcache.Sn
 		}
 
 		if !ok {
+			// Sizing walks directories. A cancelled caller gets no sizes
+			// published, so the rest aren't worked out.
+			if ctx.Err() != nil {
+				return nil
+			}
 			switch {
 			case input.ownIdentities != nil && !slices.Contains(input.ownIdentities, identity):
 				// An ancestor of the payload's own snapshots.
