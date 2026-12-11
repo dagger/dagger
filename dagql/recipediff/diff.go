@@ -96,6 +96,9 @@ type Difference struct {
 	// Lazy reports that one of the two still has deferred work, so that
 	// reading it could run what makes it. There are no handles then.
 	Lazy bool `json:"lazy,omitempty"`
+	// Paths are what differs between two objects a client can't read, filled
+	// in by whoever asked for the walk.
+	Paths []string `json:"paths,omitempty"`
 
 	// For Value: the argument, with a list index or field name where the value
 	// is inside one, and the kind of value each side gave it ("absent" when a

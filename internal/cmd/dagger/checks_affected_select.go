@@ -185,15 +185,17 @@ type recipeStep struct {
 // recipeDifference is one input where the recipes of two objects part, as
 // Query.__recipeDifferences answers it.
 type recipeDifference struct {
-	Kind  string       `json:"kind"`
-	Path  []recipeStep `json:"path"`
-	Type  string       `json:"type"`
-	A     string       `json:"a"`
-	B     string       `json:"b"`
-	Lazy  bool         `json:"lazy"`
-	Arg   string       `json:"arg"`
-	KindA string       `json:"kindA"`
-	KindB string       `json:"kindB"`
+	Kind string       `json:"kind"`
+	Path []recipeStep `json:"path"`
+	Type string       `json:"type"`
+	A    string       `json:"a"`
+	B    string       `json:"b"`
+	Lazy bool         `json:"lazy"`
+	// Paths are what differs between two objects the client can't read.
+	Paths []string `json:"paths"`
+	Arg   string   `json:"arg"`
+	KindA string   `json:"kindA"`
+	KindB string   `json:"kindB"`
 	// Implicit says that the input is one the engine gives the call.
 	Implicit bool `json:"implicit"`
 	// Field says that the input is a field of an object of a module, and not
@@ -492,6 +494,10 @@ func (r *reasons) objects(d recipeDifference, fact objectFacts) {
 		return
 	}
 	switch baseType(d.Type) {
+	case "ObservedDirectory":
+		// A client can't read one, so the engine says what differs.
+		fact.Paths = d.Paths
+		fallthrough
 	case "Directory":
 		choices := workspacePaths(fact.Paths, r.changed)
 		if len(choices) == 0 {
