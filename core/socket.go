@@ -85,6 +85,10 @@ type persistedSocketPayload struct {
 	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
 	Port            int    `json:"port,omitempty"`
 	Path            string `json:"path,omitempty"`
+
+	// A host socket of Host.service, as persistedServiceHostSocket keeps it.
+	URL            string `json:"url,omitempty"`
+	SourceClientID string `json:"sourceClientID,omitempty"`
 }
 
 func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
@@ -102,6 +106,8 @@ func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persi
 		payload.Handle = socket.Handle
 		if socket.Kind == SocketKindHostIP {
 			payload.PortForward = socket.PortForwardVal
+			payload.URL = socket.URLVal
+			payload.SourceClientID = socket.SourceClientID
 		}
 		if socket.Service.Self() != nil {
 			var err error
@@ -135,6 +141,8 @@ func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, p
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
+		URLVal:         persisted.URL,
+		SourceClientID: persisted.SourceClientID,
 		Service:        svc,
 		Port:           persisted.Port,
 		Path:           persisted.Path,

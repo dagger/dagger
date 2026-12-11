@@ -352,13 +352,17 @@ func LookupServiceEndpoint(ctx context.Context, svc dagql.ObjectResult[*Service]
 // WithServiceEndpoints returns a service with these endpoints. A service with
 // a container or host backend becomes a composite service whose endpoints
 // keep that backend: the backend keeps its own identity, so it runs once.
+//
+// A custom host name stays only on a composite parent. The host name of a
+// container parent stays with the container: if the new service also had
+// it, two addresses would have one name.
 func WithServiceEndpoints(parent *Service, eps []NamedEndpoint) *Service {
 	slices.SortFunc(eps, func(a, b NamedEndpoint) int { return strings.Compare(a.Name, b.Name) })
-	return &Service{
-		CustomHostname: parent.CustomHostname,
-		Composite:      true,
-		Endpoints:      eps,
+	svc := &Service{Composite: true, Endpoints: eps}
+	if parent.Composite {
+		svc.CustomHostname = parent.CustomHostname
 	}
+	return svc
 }
 
 // Persistence.

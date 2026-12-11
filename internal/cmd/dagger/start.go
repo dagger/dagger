@@ -127,15 +127,17 @@ func runServices(ctx context.Context, dag *dagger.Client, services *core.Artifac
 			return err
 		}
 		for _, ep := range eps {
-			if ep.TCPPort == nil {
+			// A host tunnel forwards only TCP.
+			if ep.TCPPort == nil || ep.ForwardLevel == "IP" {
 				continue
 			}
 			port := *ep.TCPPort
-			if frontend, ok := mapped[port]; ok {
+			frontend, isMapped := mapped[port]
+			if isMapped {
 				port = frontend
 			}
 			if owner, taken := claimed[port]; port != 0 && (taken || !hostPortFree(port)) {
-				if ep.ForwardLevel == "TCP_SAME_PORT" {
+				if isMapped || ep.ForwardLevel == "TCP_SAME_PORT" {
 					if owner == "" {
 						owner = "another process"
 					}

@@ -296,8 +296,9 @@ func (c *Client) ListenHostToContainer(
 	}
 
 	err = listener.Send(&h2c.ListenRequest{
-		Addr:     hostListenAddr,
-		Protocol: proto,
+		Addr:       hostListenAddr,
+		Protocol:   proto,
+		CloseWrite: true,
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to send listen request: %w", err)

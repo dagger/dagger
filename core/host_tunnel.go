@@ -101,6 +101,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 	}
 
 	started := map[digest.Digest]bool{}
+	var backends []*RunningService
 	for _, ep := range tcp {
 		backend, ok := ep.Endpoint.ContainerService()
 		if !ok {
@@ -119,6 +120,7 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 			return fmt.Errorf("start endpoint %q: %w", ep.Name, err)
 		}
 		cleanups = append(cleanups, func() { svcs.Detach(context.WithoutCancel(svcCtx), b) })
+		backends = append(backends, b)
 	}
 
 	const bindHost = "0.0.0.0"
@@ -155,6 +157,23 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		ports = append(ports, Port{Port: frontend, Protocol: NetworkProtocolTCP, Description: &desc})
 	}
 
+	// When a backend exits, the tunnel exits.
+	for _, b := range backends {
+		if b.Wait == nil {
+			continue
+		}
+		go func() {
+			err := b.Wait(svcCtx)
+			if svcCtx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("exited")
+			}
+			stop(fmt.Errorf("endpoint backend %s: %w", b.Host, err))
+		}()
+	}
+
 	stopErr := errors.New("host tunnel stop called")
 	var once sync.Once
 	shutdown := func(cause error) {
@@ -176,10 +195,12 @@ func (t *HostTunnel) Start(ctx context.Context, running *RunningService, _ diges
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-svcCtx.Done():
-			if errors.Is(context.Cause(svcCtx), stopErr) {
+			cause := context.Cause(svcCtx)
+			shutdown(cause)
+			if errors.Is(cause, stopErr) {
 				return nil
 			}
-			return context.Cause(svcCtx)
+			return cause
 		}
 	}
 	return nil

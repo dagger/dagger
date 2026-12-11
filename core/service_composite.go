@@ -23,77 +23,88 @@ import (
 // endpointPlacement says which address each endpoint of a composite service
 // has.
 //
-// With one container backend, the service has the address of that
-// container, and the other endpoints are listeners in its network
-// namespace. Otherwise the service has a synthetic address, and each IP-level
-// endpoint keeps the address of its own container.
+// If one container serves every endpoint at its own port, the service has
+// the address of that container: the placement is direct. Otherwise the
+// service gets a new address, where a listener serves each TCP endpoint, and
+// each IP-level endpoint keeps the address of its own container. Listeners
+// never go in the network namespace of a container: other services can use
+// the same container.
 type endpointPlacement struct {
-	// primary is the container service whose address is the service
-	// address. It is zero for a synthetic address.
-	primary dagql.ObjectResult[*Service]
+	// direct is the container service whose address is the service
+	// address, for a direct placement.
+	direct dagql.ObjectResult[*Service]
 	// own holds the IP-level endpoints that keep the address of their own
 	// container, by endpoint name.
 	own map[string]dagql.ObjectResult[*Service]
 }
 
-func placeEndpoints(ctx context.Context, eps []NamedEndpoint) (*endpointPlacement, error) {
+func placeEndpoints(ctx context.Context, svc *Service) (*endpointPlacement, error) {
 	placement := &endpointPlacement{own: map[string]dagql.ObjectResult[*Service]{}}
-	containers := map[digest.Digest]dagql.ObjectResult[*Service]{}
-	for _, ep := range eps {
-		svc, ok := ep.Endpoint.ContainerService()
+	var direct dagql.ObjectResult[*Service]
+	var directDig digest.Digest
+	isDirect := svc.CustomHostname == ""
+	for _, ep := range svc.Endpoints {
+		backend, ok := ep.Endpoint.ContainerService()
 		if !ok {
+			if ep.Endpoint.EffectiveTCPPort() != nil {
+				isDirect = false
+			}
 			continue
 		}
-		dig, err := svc.ContentPreferredDigest(ctx)
+		if ep.Endpoint.ForwardLevel == ForwardLevelIP {
+			placement.own[ep.Name] = backend
+		}
+		bdig, err := backend.ContentPreferredDigest(ctx)
 		if err != nil {
 			return nil, err
 		}
-		containers[dig] = svc
-	}
-	if len(containers) == 1 {
-		for _, svc := range containers {
-			placement.primary = svc
+		switch {
+		case directDig == "":
+			direct, directDig = backend, bdig
+		case bdig != directDig:
+			isDirect = false
 		}
-		return placement, nil
-	}
-	for _, ep := range eps {
-		if ep.Endpoint.ForwardLevel != ForwardLevelIP {
-			continue
+		if !servedNatively(ep.Endpoint) {
+			isDirect = false
 		}
-		svc, _ := ep.Endpoint.ContainerService()
-		placement.own[ep.Name] = svc
+	}
+	if isDirect && direct.Self() != nil {
+		placement.direct = direct
+		clear(placement.own)
 	}
 	return placement, nil
 }
 
-// native reports whether the primary container serves the endpoint itself,
-// at the TCP port of the endpoint.
-func (p *endpointPlacement) native(ctx context.Context, ep *ServiceEndpoint) bool {
-	if p.primary.Self() == nil || ep.Socket.Kind == SocketKindServiceUnix {
-		return false
-	}
-	svc, ok := ep.ContainerService()
-	if !ok {
-		return false
-	}
-	if !sameResult(ctx, svc, p.primary) {
-		return false
-	}
-	if ep.IsUDP() {
+// servedNatively reports whether the container serves the endpoint at the
+// TCP port of the endpoint, or the endpoint has no TCP binding.
+func servedNatively(ep *ServiceEndpoint) bool {
+	port := ep.EffectiveTCPPort()
+	if port == nil {
 		return true
 	}
-	server, _ := ep.ServerPort()
-	port := ep.EffectiveTCPPort()
-	return port != nil && *port == server
+	server, ok := ep.ServerPort()
+	return ok && ep.Socket.Kind == SocketKindServiceTCP && *port == server
 }
 
-func sameResult(ctx context.Context, a, b dagql.ObjectResult[*Service]) bool {
-	da, err := a.ContentPreferredDigest(ctx)
-	if err != nil {
-		return false
+// directHostname is the host name of a composite service with a direct
+// placement: the host name of its container.
+func (svc *Service) directHostname(ctx context.Context) (string, bool, error) {
+	if !svc.Composite || svc.CustomHostname != "" {
+		return "", false, nil
 	}
-	db, err := b.ContentPreferredDigest(ctx)
-	return err == nil && da == db
+	placement, err := placeEndpoints(ctx, svc)
+	if err != nil {
+		return "", false, err
+	}
+	if placement.direct.Self() == nil {
+		return "", false, nil
+	}
+	dig, err := placement.direct.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	host, err := placement.direct.Self().Hostname(ctx, dig)
+	return host, true, err
 }
 
 // EndpointHostAliases returns the extra host names that a binding of the
@@ -109,7 +120,7 @@ func EndpointHostAliases(ctx context.Context, svc dagql.ObjectResult[*Service], 
 	single = true
 	placement := &endpointPlacement{}
 	if svc.Self().Composite {
-		placement, err = placeEndpoints(ctx, eps)
+		placement, err = placeEndpoints(ctx, svc.Self())
 		if err != nil {
 			return nil, false, err
 		}
@@ -183,21 +194,54 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 	if err != nil {
 		return err
 	}
-	placement, err := placeEndpoints(ctx, svc.Endpoints)
+	placement, err := placeEndpoints(ctx, svc)
 	if err != nil {
 		return err
 	}
 
-	// The container backends run as long as the service runs.
-	var backends []*RunningService
-	detachBackends := func() {
-		for _, b := range backends {
-			svcs.Detach(context.WithoutCancel(ctx), b)
+	// Check every port before anything starts, so that a conflict gives a
+	// clear error.
+	if placement.direct.Self() == nil {
+		used := map[int]string{}
+		for _, ep := range svc.Endpoints {
+			if _, ok := placement.own[ep.Name]; ok {
+				continue
+			}
+			port := ep.Endpoint.EffectiveTCPPort()
+			if port == nil {
+				continue
+			}
+			if *port == 0 {
+				return fmt.Errorf("endpoint %q: a random port works only with Host.tunnel", ep.Name)
+			}
+			if other, ok := used[*port]; ok {
+				return fmt.Errorf("endpoints %q and %q use the same TCP port %d", other, ep.Name, *port)
+			}
+			used[*port] = ep.Name
 		}
 	}
+
+	svcCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx))
+	release := func(context.Context) {}
+	var listening []net.Listener
+	closeListeners := func() {
+		for _, l := range listening {
+			l.Close()
+		}
+	}
+	listeners := pool.New().WithContext(svcCtx)
+
+	// The container backends run as long as the service runs.
+	var backends []*RunningService
 	defer func() {
 		if rerr != nil {
-			detachBackends()
+			stop(rerr)
+			closeListeners()
+			_ = listeners.Wait()
+			release(context.WithoutCancel(ctx))
+			for _, b := range backends {
+				svcs.Detach(context.WithoutCancel(ctx), b)
+			}
 		}
 	}()
 	started := map[digest.Digest]*RunningService{}
@@ -221,17 +265,13 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		backends = append(backends, b)
 	}
 
-	var ns engineutil.Namespaced
 	var host string
-	release := func(context.Context) {}
-	if placement.primary.Self() != nil {
-		pdig, err := placement.primary.ContentPreferredDigest(ctx)
+	if placement.direct.Self() != nil {
+		ddig, err := placement.direct.ContentPreferredDigest(ctx)
 		if err != nil {
 			return err
 		}
-		primary := started[pdig]
-		ns = engineutil.NewDirectNS(primary.ContainerID)
-		host = primary.Host
+		host = started[ddig].Host
 	} else {
 		name, err := svc.Hostname(ctx, dig)
 		if err != nil {
@@ -246,85 +286,68 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 		if err != nil {
 			return fmt.Errorf("new network namespace: %w", err)
 		}
-		ns = netNS
 		release = func(ctx context.Context) { netNS.Release(ctx) }
+		for _, ep := range svc.Endpoints {
+			if _, ok := placement.own[ep.Name]; ok {
+				continue
+			}
+			port := ep.Endpoint.EffectiveTCPPort()
+			if port == nil {
+				continue
+			}
+			l, err := engineutil.RunInNetNS(ctx, bk, netNS, func() (net.Listener, error) {
+				return net.Listen("tcp", fmt.Sprintf(":%d", *port))
+			})
+			if err != nil {
+				return fmt.Errorf("endpoint %q: listen on TCP port %d: %w", ep.Name, *port, err)
+			}
+			listening = append(listening, l)
+			sock := ep.Endpoint.Socket
+			listeners.Go(func(ctx context.Context) error {
+				return ServeSocket(ctx, l, sock)
+			})
+		}
 	}
 
-	// Check every port before any listener opens, so that a conflict
-	// gives a clear error.
-	used := map[int]string{}
-	for _, ep := range svc.Endpoints {
-		if _, ok := placement.own[ep.Name]; ok {
-			continue
-		}
-		port := ep.Endpoint.EffectiveTCPPort()
-		if port == nil {
-			continue
-		}
-		if *port == 0 {
-			release(context.WithoutCancel(ctx))
-			return fmt.Errorf("endpoint %q: a random port works only with Host.tunnel", ep.Name)
-		}
-		if other, ok := used[*port]; ok {
-			release(context.WithoutCancel(ctx))
-			return fmt.Errorf("endpoints %q and %q use the same TCP port %d", other, ep.Name, *port)
-		}
-		used[*port] = ep.Name
-	}
-
-	svcCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx))
-	listeners := pool.New().WithContext(svcCtx)
-	var listening []net.Listener
-	closeAll := func() {
-		for _, l := range listening {
-			l.Close()
-		}
-	}
-	for _, ep := range svc.Endpoints {
-		if _, ok := placement.own[ep.Name]; ok {
-			continue
-		}
-		port := ep.Endpoint.EffectiveTCPPort()
-		if port == nil {
-			continue
-		}
-		if placement.native(ctx, ep.Endpoint) {
-			continue
-		}
-		var l net.Listener
-		l, err = engineutil.RunInNetNS(ctx, bk, ns, func() (net.Listener, error) {
-			return net.Listen("tcp", fmt.Sprintf(":%d", *port))
-		})
-		if err != nil {
-			err = fmt.Errorf("endpoint %q: listen on TCP port %d: %w", ep.Name, *port, err)
-			break
-		}
-		listening = append(listening, l)
-		sock := ep.Endpoint.Socket
-		listeners.Go(func(ctx context.Context) error {
-			return ServeSocket(ctx, l, sock)
-		})
-	}
+	ports, err := svc.Ports(ctx, dig)
 	if err != nil {
-		closeAll()
-		stop(err)
-		release(context.WithoutCancel(ctx))
 		return err
 	}
 
+	// When a backend exits, the service exits.
+	for _, b := range backends {
+		if b.Wait == nil {
+			continue
+		}
+		go func() {
+			err := b.Wait(svcCtx)
+			if svcCtx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("exited")
+			}
+			stop(fmt.Errorf("endpoint backend %s: %w", b.Host, err))
+		}()
+	}
+
+	stopErr := errors.New("service stop called")
 	exited := make(chan struct{})
 	var exitErr error
 	go func() {
 		defer close(exited)
 		<-svcCtx.Done()
-		closeAll()
-		exitErr = listeners.Wait()
+		closeListeners()
+		_ = listeners.Wait()
+		if cause := context.Cause(svcCtx); !errors.Is(cause, stopErr) {
+			exitErr = cause
+		}
 	}()
 
 	var once sync.Once
 	shutdown := func() {
 		once.Do(func() {
-			stop(errors.New("service stop called"))
+			stop(stopErr)
 			waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			select {
@@ -332,15 +355,12 @@ func (svc *Service) startComposite(ctx context.Context, running *RunningService,
 			case <-waitCtx.Done():
 			}
 			release(waitCtx)
-			detachBackends()
+			for _, b := range backends {
+				svcs.Detach(waitCtx, b)
+			}
 		})
 	}
 
-	ports, err := svc.Ports(ctx, dig)
-	if err != nil {
-		shutdown()
-		return err
-	}
 	running.Host = host
 	running.Ports = ports
 	running.Stop = func(context.Context, bool) error {

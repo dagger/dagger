@@ -15,6 +15,11 @@ message ListenRequest {
 	string connId = 3;
 	bytes data = 4;
 	bool close = 5;
+
+	// closeWrite, in the first request, says that the engine handles
+	// ListenResponse.closeWrite. An older engine reads an unknown empty
+	// message as a new connection.
+	bool closeWrite = 6;
 }
 
 message ListenResponse {

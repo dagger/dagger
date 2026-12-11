@@ -107,7 +107,8 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			View(AfterVersion(engine.ServiceEndpointsVersion)).
 			WithInput(dagql.PerClientInput).
 			Doc(`Make the TCP endpoints of a service available on the host, at their TCP ports.`,
-				`An endpoint with the TCP port 0 gets a random port. It fails for an endpoint at the forward level IP.`).
+				`The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.`,
+				`It fails for an endpoint at the forward level IP. It skips UDP endpoints.`).
 			Args(
 				dagql.Arg("service").Doc(`The service.`),
 			),

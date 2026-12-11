@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"runtime"
@@ -357,6 +358,9 @@ func (svc *Service) WithHostname(hostname string) *Service {
 }
 
 func (svc *Service) Hostname(ctx context.Context, dig digest.Digest) (string, error) {
+	if host, ok, err := svc.directHostname(ctx); ok || err != nil {
+		return host, err
+	}
 	if svc.CustomHostname != "" {
 		return svc.CustomHostname, nil
 	}
@@ -970,8 +974,19 @@ func (svc *Service) startContainer(
 
 	// Each exposed unix socket must accept connections too. The injected
 	// init waits for it in the container.
-	checkUnixSockets := func(ctx context.Context) error {
-		for _, sockPath := range ctr.ExposedUnixSockets() {
+	// checkUnixSockets waits until each exposed unix socket accepts a
+	// connection, for at most unixSocketCheckTimeout, as port checks do.
+	checkUnixSockets := func(ctx context.Context) (rerr error) {
+		socks := ctr.ExposedUnixSockets()
+		if len(socks) == 0 {
+			return nil
+		}
+		paths := slices.Sorted(maps.Values(socks))
+		ctx, span := Tracer(ctx).Start(ctx, "wait for unix sockets "+strings.Join(paths, " "))
+		defer telemetry.EndWithCause(span, &rerr)
+		ctx, cancel := context.WithTimeout(ctx, unixSocketCheckTimeout)
+		defer cancel()
+		for _, sockPath := range paths {
 			probe := *meta
 			probe.Args = []string{"/.init"}
 			probe.Env = append(slices.Clone(meta.Env), distconsts.InitProbeUnixEnv+"="+sockPath)

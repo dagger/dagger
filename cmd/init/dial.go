@@ -3,9 +3,12 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/dagger/dagger/engine/distconsts"
@@ -33,14 +36,24 @@ func dialUnix(path string) error {
 	return err
 }
 
-// probeUnix returns when the unix socket at path accepts a connection. The
-// engine stops it when the health check ends.
-func probeUnix(path string) {
+// probeUnix returns nil when the unix socket at path accepts a connection.
+// It retries while the socket does not exist or refuses connections, and
+// writes the error to stderr at most every 10 seconds. It returns any other
+// error at once. The engine stops it when the health check ends.
+func probeUnix(path string) error {
+	var lastWarned time.Time
 	for {
 		conn, err := net.Dial("unix", path)
 		if err == nil {
 			conn.Close()
-			return
+			return nil
+		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) {
+			return err
+		}
+		if time.Since(lastWarned) >= 10*time.Second {
+			fmt.Fprintf(os.Stderr, "unix socket not ready: %v\n", err)
+			lastWarned = time.Now()
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

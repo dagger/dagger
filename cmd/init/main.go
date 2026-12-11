@@ -33,7 +33,10 @@ func main() {
 		return
 	}
 	if path := os.Getenv(distconsts.InitProbeUnixEnv); path != "" {
-		probeUnix(path)
+		if err := probeUnix(path); err != nil {
+			fmt.Fprintf(os.Stderr, "unix socket %s: %v\n", path, err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := mainInit(); err != nil {
