@@ -8429,11 +8429,11 @@ export class Container extends BaseClient {
    *
    * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
    *
+   * Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+   *
    * Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
    *
    * - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
-   *
-   * - a service holding data copied out of the directory, started outside the check and reached by its hostname without a service binding. Bind the service instead.
    *
    * - a service of another session, reached by its full domain name or through the host.
    * @param path Location of the mounted directory (e.g., "/mnt/directory").

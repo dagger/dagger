@@ -55,11 +55,10 @@ type ObservedRecord struct {
 	// neither, may have read anything it took (covers).
 	Run digest.Digest   `json:"run,omitempty"`
 	Of  []digest.Digest `json:"of,omitempty"`
-	// ReadsUnknown is set where the work that returned the result, or made a
-	// result it took, could have had an answer from a service that reads for
-	// itself (ServiceReader). It may then have learned anything of any observed
-	// directory, so work that reaches the record counts as having read all of
-	// every one it took.
+	// ReadsUnknown is set where a service of the session ran during the work
+	// that returned the result, or made a result it took (ServiceStarted). The
+	// work may then have learned anything of any observed directory, so work
+	// that reaches the record counts as having read all of every one it took.
 	ReadsUnknown bool `json:"readsUnknown,omitempty"`
 }
 
@@ -719,13 +718,13 @@ func (c *Cache) ObservedCandidates(ctx context.Context, key digest.Digest) []Obs
 // counts it used. It reports false when the result's value is no longer the
 // one the candidate's record is of, as after an expired value was replaced, or
 // the session lacks a resource the result requires, or while a service of the
-// session that reads for itself runs: it may answer this run otherwise than it
-// did the earlier one, or one that had none to ask.
+// session runs: it may answer this run otherwise than it did the earlier one,
+// or one that had none to ask.
 func (c *Cache) LoadObserved(ctx context.Context, sessionID string, dag *Server, candidate ObservedCandidate) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, fmt.Errorf("load observed result %d: no session to hold it", candidate.ResultID)
 	}
-	if c.MarkServiceReaders(sessionID).Overlapped() {
+	if c.MarkServices(sessionID).Overlapped() {
 		return nil, false, nil
 	}
 	op, err := c.beginSessionOperation(sessionID)

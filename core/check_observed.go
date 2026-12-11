@@ -31,7 +31,7 @@ type checkObservation struct {
 	// inputs are those, in the order the key stands in for them.
 	inputs    []checkObservedInput
 	collector *dagql.ObservedCollector
-	services  dagql.ServiceReadersMark
+	services  dagql.ServicesMark
 }
 
 type checkObservedInput struct {
@@ -430,7 +430,7 @@ func (o *checkObservation) collect(ctx context.Context) (context.Context, error)
 	if err != nil {
 		return nil, err
 	}
-	o.services = o.cache.MarkServiceReaders(metadata.SessionID)
+	o.services = o.cache.MarkServices(metadata.SessionID)
 	o.collector = dagql.NewObservedCollector(ctx)
 	return dagql.WithObservedCollector(ctx, o.collector), nil
 }

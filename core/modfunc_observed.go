@@ -17,7 +17,7 @@ type functionObservation struct {
 	cache     *dagql.Cache
 	collector *dagql.ObservedCollector
 	sources   []digest.Digest
-	services  dagql.ServiceReadersMark
+	services  dagql.ServicesMark
 }
 
 // observeFunctionCall starts collecting what the work of fnCall is handed: in
@@ -44,7 +44,7 @@ func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *Fu
 		cache:     cache,
 		collector: collector,
 		sources:   sources,
-		services:  cache.MarkServiceReaders(metadata.SessionID),
+		services:  cache.MarkServices(metadata.SessionID),
 	}, nil
 }
 

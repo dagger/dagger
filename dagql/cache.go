@@ -2212,7 +2212,7 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	delete(c.sessionResourcesBySession, plan.sessionID)
 	delete(c.sessionVolatileVarsBySession, plan.sessionID)
 	delete(c.sessionHandlesBySession, plan.sessionID)
-	c.releaseServiceReaders(plan.sessionID)
+	c.releaseSessionServices(plan.sessionID)
 	c.sessionMu.Unlock()
 	return rerr
 }
@@ -3542,10 +3542,10 @@ type Cache struct {
 	observedLists        map[digest.Digest]*observedList
 	observedListsDropped map[digest.Digest]uint64
 	observedListDrops    uint64
-	// serviceReaders are, by session, the services that read for themselves
-	// (ServiceReader). Guarded by serviceReadersMu.
-	serviceReadersMu sync.Mutex
-	serviceReaders   map[string]*serviceReaders
+	// sessionServices count each session's services (ServiceStarted). Guarded
+	// by sessionServicesMu.
+	sessionServicesMu sync.Mutex
+	sessionServices   map[string]*sessionServices
 
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
