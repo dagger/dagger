@@ -120,6 +120,21 @@ func (ObservedSuite) TestExecReusedWhileWhatItReadHolds(ctx context.Context, t *
 	require.NotEqual(t, first, second, "a read file")
 	require.Equal(t, second, run(src.WithNewFile("read", "two").WithNewFile("unread", "two"), 0), "the newer run's result")
 
+	// The mount follows a link on the way to the directory selected, and the
+	// run reads where it leads.
+	linked := func(read, unread string) *sdkcore.Directory {
+		return query.Directory().
+			WithNewFile("real/sub/read", read).
+			WithNewFile("real/sub/unread", unread).
+			WithNewFile("real/sub/stdin", "").
+			WithNewFile("real/sub/listed/a", "").
+			WithSymlink("real", "link").
+			Directory("link/sub")
+	}
+	through := run(linked("one", "one"), 0)
+	require.Equal(t, through, run(linked("one", "two"), 0), "an unread file behind a link")
+	require.Contains(t, run(linked("two", "one"), 0), "two", "a read file behind a link")
+
 	// A run that failed is never taken.
 	failed := run(src, 3)
 	require.NotEqual(t, failed, run(src.WithNewFile("unread", "two"), 3))
