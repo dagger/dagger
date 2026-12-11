@@ -12,6 +12,8 @@
 //	<dir>/v1/volumes/<id>/       one volume
 //	    meta.json                identity and bookkeeping (temp file + rename)
 //	    dirty                    present while the stored size may be stale
+//	    copy.state               what a save of the volume builds on, when
+//	                             the volume was filled or saved (opaque here)
 //	    fs/                      the volume's contents
 //	<dir>/v1/tmp/                volumes being created
 //	<dir>/v1/trash/              volumes being removed
@@ -58,6 +60,7 @@ const (
 	ownerLockName = "owner.lock"
 	metaName      = "meta.json"
 	dirtyName     = "dirty"
+	stateName     = "copy.state"
 	fsName        = "fs"
 
 	// lastUsedWriteInterval throttles rewriting meta.json on every use.
@@ -126,7 +129,7 @@ type Store struct {
 	opts    Options
 	lock    *os.File
 
-	// createMu serializes creating each volume.
+	// createMu serializes creating each volume, and holds it for a fill.
 	createMu keyedMutex
 	// metaMu serializes read-modify-writes of meta.json files.
 	metaMu sync.Mutex
@@ -139,6 +142,14 @@ type Store struct {
 	// while pinned and never pinned while half-moved.
 	mu   sync.Mutex
 	pins map[string]*pinState
+	// filled says, for a volume this process filled that no pin has been
+	// taken on since, what it was filled from (Fill).
+	filled map[string]string
+	// used are the volumes each session mounted writable (NoteUse), by session
+	// ID and volume ID, and service the volumes a service mounted writable on
+	// this engine, which stay marked until it exits.
+	used    map[string]map[string]Identity
+	service map[string]struct{}
 	// acquiring counts Acquire calls in progress, which Close waits out like
 	// pins: they may be creating a volume before they hold a pin.
 	acquiring int
@@ -165,11 +176,17 @@ type Store struct {
 	// Collect and of a measurement; tests use them to interleave.
 	afterUsage       func()
 	beforeClearDirty func()
+	// afterRename, when set, runs when a volume has been moved in place, with
+	// s.mu held; tests use it to start a collection there.
+	afterRename func()
 }
 
 type pinState struct {
 	count   int
 	writers int
+	// acquired says an Acquire has pinned the volume: a read pin alone does not
+	// make a pin the first.
+	acquired bool
 	// writeEpoch counts writable pins taken, so a measurement can tell
 	// whether a writer came and went while it walked.
 	writeEpoch uint64
@@ -207,6 +224,9 @@ func Open(dir string, opts Options) (*Store, error) {
 		opts:       opts,
 		lock:       lock,
 		pins:       map[string]*pinState{},
+		filled:     map[string]string{},
+		used:       map[string]map[string]Identity{},
+		service:    map[string]struct{}{},
 		removeAll:  opts.RemoveAll,
 		trashSize:  treeSize,
 		collecting: make(chan struct{}, 1),
@@ -294,7 +314,11 @@ type Pin struct {
 	writable bool
 	created  bool
 	first    bool
-	once     sync.Once
+	// filledFrom is what the volume was filled from, on the first pin since
+	// the fill, and filled says there was a fill.
+	filledFrom string
+	filled     bool
+	once       sync.Once
 }
 
 // Path is the volume's contents directory, to bind-mount.
@@ -305,6 +329,12 @@ func (p *Pin) Path() string {
 // Created reports whether the Acquire that took this pin created the volume.
 func (p *Pin) Created() bool {
 	return p.created
+}
+
+// FilledFrom says that the volume was filled (Fill.Run), and from what, when
+// this is the first pin taken on it since then.
+func (p *Pin) FilledFrom() (from string, filled bool) {
+	return p.filledFrom, p.filled
 }
 
 // FirstPin reports whether this is the store's first pin on the volume since
@@ -353,7 +383,10 @@ func (s *Store) Acquire(ctx context.Context, ident Identity, writable bool, popu
 		s.mu.Unlock()
 	}()
 
-	unlock := s.createMu.lock(id)
+	unlock, err := s.createMu.lock(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("acquire cache volume %q: %w", ident.Key, err)
+	}
 	defer unlock()
 
 	// Holding createMu excludes creating this volume elsewhere; s.mu excludes
@@ -385,10 +418,17 @@ func (s *Store) Acquire(ctx context.Context, ident Identity, writable bool, popu
 		}
 	}
 	st := s.pins[id]
-	first := st == nil
-	if first {
+	if st == nil {
 		st = &pinState{}
 		s.pins[id] = st
+	}
+	first := !st.acquired
+	var filledFrom string
+	var filled bool
+	if first {
+		st.acquired = true
+		filledFrom, filled = s.filled[id]
+		delete(s.filled, id)
 	}
 	st.count++
 	if writable {
@@ -402,7 +442,7 @@ func (s *Store) Acquire(ctx context.Context, ident Identity, writable bool, popu
 	}
 	s.mu.Unlock()
 
-	pin := &Pin{s: s, id: id, path: filepath.Join(volDir, fsName), writable: writable, created: created, first: first}
+	pin := &Pin{s: s, id: id, path: filepath.Join(volDir, fsName), writable: writable, created: created, first: first, filledFrom: filledFrom, filled: filled}
 	if writable {
 		// Before the writer can write: a crash from here on leaves the
 		// marker, and the next owner remeasures.
@@ -420,7 +460,21 @@ func (s *Store) Acquire(ctx context.Context, ident Identity, writable bool, popu
 	return pin, nil
 }
 
-func (s *Store) create(ctx context.Context, ident Identity, populate func(ctx context.Context, fsDir string) error) (rerr error) {
+func (s *Store) create(ctx context.Context, ident Identity, populate func(ctx context.Context, fsDir string) error) error {
+	return s.createWith(ctx, ident, func(ctx context.Context, fsDir string) ([]byte, error) {
+		if populate == nil {
+			return nil, nil
+		}
+		return nil, populate(ctx, fsDir)
+	}, nil)
+}
+
+// createWith makes a volume in a temporary directory, populates it, and moves
+// it in place. populate may return the volume's copy state, which is written
+// with the volume. published, if set, runs with s.mu held, right after the move:
+// a removal takes s.mu too, so none can take the volume before published has
+// run.
+func (s *Store) createWith(ctx context.Context, ident Identity, populate func(ctx context.Context, fsDir string) ([]byte, error), published func()) (rerr error) {
 	id := ident.ID()
 	tmp, err := os.MkdirTemp(filepath.Join(s.formDir, "tmp"), id+"-")
 	if err != nil {
@@ -428,7 +482,9 @@ func (s *Store) create(ctx context.Context, ident Identity, populate func(ctx co
 	}
 	defer func() {
 		if rerr != nil {
-			os.RemoveAll(tmp)
+			// Directories a failed populate left unwritable would stop their
+			// removal.
+			removeTree(tmp)
 		}
 	}()
 	// MkdirTemp makes 0700; a volume's root starts as an ordinary directory,
@@ -443,9 +499,13 @@ func (s *Store) create(ctx context.Context, ident Identity, populate func(ctx co
 	if err := os.Chmod(fsDir, 0o755); err != nil {
 		return fmt.Errorf("create cache volume %s: %w", id, err)
 	}
-	if populate != nil {
-		if err := populate(ctx, fsDir); err != nil {
-			return fmt.Errorf("populate cache volume %q: %w", ident.Key, err)
+	state, err := populate(ctx, fsDir)
+	if err != nil {
+		return fmt.Errorf("populate cache volume %q: %w", ident.Key, err)
+	}
+	if state != nil {
+		if err := writeBytes(filepath.Join(tmp, stateName), state); err != nil {
+			return fmt.Errorf("write cache volume %s state: %w", id, err)
 		}
 	}
 	now := s.opts.Now()
@@ -463,8 +523,16 @@ func (s *Store) create(ctx context.Context, ident Identity, populate func(ctx co
 	if err := writeMarker(filepath.Join(tmp, dirtyName)); err != nil {
 		return fmt.Errorf("mark cache volume %s dirty: %w", id, err)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := os.Rename(tmp, s.volumeDir(id)); err != nil {
 		return fmt.Errorf("publish cache volume %s: %w", id, err)
+	}
+	if s.afterRename != nil {
+		s.afterRename()
+	}
+	if published != nil {
+		published()
 	}
 	return nil
 }
@@ -777,6 +845,7 @@ func (s *Store) remove(e Entry) (bool, error) {
 		return false, fmt.Errorf("remove cache volume %s: %w", e.ID, err)
 	}
 	delete(s.pins, e.ID)
+	delete(s.filled, e.ID)
 	s.startDeletionLocked(trash, e.SizeBytes, "cache volume "+e.ID, nil)
 	s.mu.Unlock()
 	return true, nil
@@ -978,6 +1047,11 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
+	return writeBytes(path, dt)
+}
+
+// writeBytes writes dt to path through a temp file and a rename.
+func writeBytes(path string, dt []byte) error {
 	tmp := path + ".tmp-" + rand.Text()
 	if err := os.WriteFile(tmp, dt, 0o644); err != nil {
 		return err
@@ -987,6 +1061,19 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return nil
+}
+
+// removeTree removes a tree after making its directories writable, since a
+// tool's cache can hold directories that their owner can't write to, as Go's
+// module cache does, and removing a file needs that.
+func removeTree(path string) error {
+	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, _ error) error {
+		if d != nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
 }
 
 func pathExists(path string) (bool, error) {
@@ -1139,38 +1226,69 @@ func (w *treeWalker) walkDir(ctx context.Context, eg *errgroup.Group, dir string
 	}
 }
 
-// keyedMutex is a mutex per key.
+// keyedMutex is a mutex per key, which can be waited for until a context ends.
 type keyedMutex struct {
 	mu    sync.Mutex
 	locks map[string]*keyedMutexEntry
 }
 
 type keyedMutexEntry struct {
-	mu    sync.Mutex
+	// held has a token while the key is locked.
+	held  chan struct{}
 	users int
 }
 
-func (k *keyedMutex) lock(key string) (unlock func()) {
+// enter counts a user of key's lock, who is about to take it or has it.
+func (k *keyedMutex) enter(key string) *keyedMutexEntry {
 	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.locks == nil {
 		k.locks = map[string]*keyedMutexEntry{}
 	}
 	e := k.locks[key]
 	if e == nil {
-		e = &keyedMutexEntry{}
+		e = &keyedMutexEntry{held: make(chan struct{}, 1)}
 		k.locks[key] = e
 	}
 	e.users++
-	k.mu.Unlock()
+	return e
+}
 
-	e.mu.Lock()
-	return func() {
-		e.mu.Unlock()
-		k.mu.Lock()
-		e.users--
-		if e.users == 0 {
-			delete(k.locks, key)
-		}
-		k.mu.Unlock()
+func (k *keyedMutex) leave(key string, e *keyedMutexEntry) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	e.users--
+	if e.users == 0 {
+		delete(k.locks, key)
 	}
+}
+
+// lock waits for key's lock, or for ctx to end, which is its error.
+func (k *keyedMutex) lock(ctx context.Context, key string) (unlock func(), _ error) {
+	e := k.enter(key)
+	select {
+	case e.held <- struct{}{}:
+	case <-ctx.Done():
+		k.leave(key, e)
+		return nil, context.Cause(ctx)
+	}
+	return func() {
+		<-e.held
+		k.leave(key, e)
+	}, nil
+}
+
+// tryLock takes key's lock if nobody has it.
+func (k *keyedMutex) tryLock(key string) (unlock func(), ok bool) {
+	e := k.enter(key)
+	select {
+	case e.held <- struct{}{}:
+	default:
+		k.leave(key, e)
+		return nil, false
+	}
+	return func() {
+		<-e.held
+		k.leave(key, e)
+	}, true
 }
