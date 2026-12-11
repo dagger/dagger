@@ -142,6 +142,13 @@ type ModuleEntry struct {
 	SchemaOverlay []SchemaOverlayEntry `json:"schema-overlay,omitempty" toml:"schema-overlay,omitempty"`
 }
 
+// ModuleDefaults is what an entry of dagger.toml gives the module it installs
+// on top of the defaults in the module's code.
+type ModuleDefaults struct {
+	Name          string               `json:"name"`
+	SchemaOverlay []SchemaOverlayEntry `json:"schemaOverlay,omitempty"`
+}
+
 // SchemaOverlayEntry gives an optional argument of one of the module's
 // functions a new default value. It never targets a constructor, whose
 // arguments take module settings.

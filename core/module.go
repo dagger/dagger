@@ -15,6 +15,7 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/dagger/dagger/core/modules"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
@@ -113,6 +114,10 @@ type Module struct {
 	// When true and workspace settings are set, also load .env defaults
 	// for args not found in those settings. Off by default.
 	DefaultsFromDotEnv bool
+
+	// SchemaOverlay holds the workspace's schema-overlay entries for object
+	// arguments, by original names, to resolve when a call omits the argument.
+	SchemaOverlay []workspace.SchemaOverlayEntry
 
 	// Salts the module content cache key with internal asModule options that
 	// can materially change the resulting module instance for the same source.
@@ -1214,6 +1219,7 @@ type persistedModulePayload struct {
 	LegacyArgCustomizations       []*modules.ModuleConfigArgument `json:"legacyArgCustomizations,omitempty"`
 	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
 	RequiredEnvSettings           []string                        `json:"requiredEnvSettings,omitempty"`
+	SchemaOverlay                 []workspace.SchemaOverlayEntry  `json:"schemaOverlay,omitempty"`
 	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
 	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
 	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
@@ -1318,6 +1324,7 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.LegacyArgCustomizations = mod.LegacyArgCustomizations
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
 	persisted.RequiredEnvSettings = mod.RequiredEnvSettings
+	persisted.SchemaOverlay = mod.SchemaOverlay
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1444,6 +1451,7 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		LegacyArgCustomizations:       persisted.LegacyArgCustomizations,
 		WorkspaceConfig:               persisted.WorkspaceConfig,
 		RequiredEnvSettings:           persisted.RequiredEnvSettings,
+		SchemaOverlay:                 persisted.SchemaOverlay,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,

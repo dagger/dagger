@@ -701,3 +701,28 @@ func TestBuildModuleConfigKeepsEntrypointDependencies(t *testing.T) {
 	require.Equal(t, "1234567890abcdef", read.Dependencies[1].Pin)
 	require.NotContains(t, string(out), "elsewhere")
 }
+
+func TestDecodeModuleDefaultsChecksSignature(t *testing.T) {
+	salt := []byte("engine-salt")
+	const binding = "sha256:aaaa\x00shop"
+	const encoded = `{"name":"shop"}`
+	for name, tc := range map[string]struct {
+		signature string
+		valid     bool
+	}{
+		"valid":        {signature: moduleDefaultsSignature(salt, binding, encoded), valid: true},
+		"wrong salt":   {signature: moduleDefaultsSignature([]byte("other-salt"), binding, encoded)},
+		"other module": {signature: moduleDefaultsSignature(salt, "sha256:bbbb\x00shop", encoded)},
+		"missing":      {signature: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defaults, err := decodeModuleDefaults(salt, binding, encoded, tc.signature)
+			if !tc.valid {
+				require.ErrorContains(t, err, "invalid signature")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "shop", defaults.Name)
+		})
+	}
+}
