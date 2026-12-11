@@ -21,6 +21,7 @@ func init() {
 	register("podman-image", &Docker{"podman"})
 	register("finch-image", &Docker{"finch"})
 	register("nerdctl-image", &Docker{"nerdctl"})
+	register("kiri-image", &Docker{"kiri"})
 }
 
 func (loader Docker) Loader(ctx context.Context) (*Loader, error) {
