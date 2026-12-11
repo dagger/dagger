@@ -14,8 +14,8 @@ type PathTree struct {
 	// children lists each directory's entries, by the directory's path from
 	// the tree's root ("" is the root).
 	children map[string][]pathTreeEntry
-	// dirs holds how many files are below each directory, at any depth.
-	dirs map[string]int
+	// dirs holds every directory, by its path from the tree's root.
+	dirs map[string]struct{}
 }
 
 type pathTreeEntry struct {
@@ -29,7 +29,7 @@ type pathTreeEntry struct {
 func NewPathTree(files []string) *PathTree {
 	t := &PathTree{
 		children: map[string][]pathTreeEntry{},
-		dirs:     map[string]int{"": 0},
+		dirs:     map[string]struct{}{"": {}},
 	}
 	for _, file := range files {
 		if dir, ok := strings.CutSuffix(file, "/"); ok {
@@ -37,13 +37,6 @@ func NewPathTree(files []string) *PathTree {
 			continue
 		}
 		t.add(file, false)
-		for dir := path.Dir(file); ; dir = path.Dir(dir) {
-			if dir == "." {
-				t.dirs[""]++
-				break
-			}
-			t.dirs[dir]++
-		}
 	}
 	return t
 }
@@ -53,7 +46,7 @@ func (t *PathTree) add(p string, isDir bool) {
 		if _, known := t.dirs[p]; known {
 			return
 		}
-		t.dirs[p] = 0
+		t.dirs[p] = struct{}{}
 	}
 	parent := path.Dir(p)
 	if parent == "." {
@@ -70,11 +63,6 @@ func (t *PathTree) add(p string, isDir bool) {
 func (t *PathTree) IsDir(rel string) bool {
 	_, ok := t.dirs[strings.TrimPrefix(path.Clean("/"+rel), "/")]
 	return ok
-}
-
-// FileCount returns how many files are below the directory rel, at any depth.
-func (t *PathTree) FileCount(rel string) int {
-	return t.dirs[strings.TrimPrefix(path.Clean("/"+rel), "/")]
 }
 
 // SelectedFiles returns what a Copy of the directory root with this filter
