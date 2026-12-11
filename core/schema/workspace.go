@@ -1491,6 +1491,12 @@ func (s *workspaceSchema) resolveHostOverlayRootfs(
 	); err != nil {
 		return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
 	}
+	if len(filter.Include) > 0 && resolvedPath != "." && resolvedPath != "" {
+		base, err = s.withHostDirectory(hostCtx, srv, ws, base, resolvedPath)
+		if err != nil {
+			return inst, fmt.Errorf("workspace directory %q: %w", resolvedPath, err)
+		}
+	}
 
 	changesID, err := changes.ID()
 	if err != nil {
@@ -1509,6 +1515,51 @@ func (s *workspaceSchema) resolveHostOverlayRootfs(
 	// the descent plus filter trims them back out. The client applies effective
 	// ignore rules before transfer; explicitly staged overlay files still win.
 	return s.resolveRootfsFromDirectory(ctx, srv, ws, merged, resolvedPath, filter, false)
+}
+
+// withHostDirectory returns base, a filtered read of the workspace root from
+// the host, with dirPath in it when dirPath is a directory on the host. The
+// read holds only the files its filter selects and their parents, so a
+// directory whose files it selects none of is missing from it, where the same
+// read without edits, rooted at that directory, finds it empty.
+func (s *workspaceSchema) withHostDirectory(
+	ctx context.Context,
+	srv *dagql.Server,
+	ws *core.Workspace,
+	base dagql.ObjectResult[*core.Directory],
+	dirPath string,
+) (dagql.ObjectResult[*core.Directory], error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return base, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return base, fmt.Errorf("buildkit: %w", err)
+	}
+	statPath, err := pathutil.ResolvePathWithinRoot(dirPath, ws.HostPath())
+	if err != nil {
+		return base, err
+	}
+	_, stat, err := core.NewCallerStatFS(bk).Stat(ctx, statPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return base, nil
+	case err != nil:
+		return base, fmt.Errorf("stat host directory: %w", err)
+	case stat.FileType != core.FileTypeDirectory:
+		return base, nil
+	}
+	if err := srv.Select(ctx, base, &base, dagql.Selector{
+		Field: "withNewDirectory",
+		Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.NewString(dirPath)},
+			{Name: "permissions", Value: dagql.NewInt(stat.Permissions)},
+		},
+	}); err != nil {
+		return base, fmt.Errorf("add host directory: %w", err)
+	}
+	return base, nil
 }
 
 func (s *workspaceSchema) workspaceGitignoreOverrides(ctx context.Context, ws *core.Workspace, changes *core.Changeset) (map[string]string, error) {
