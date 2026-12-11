@@ -522,6 +522,35 @@ func TestCacheVolumeLockKeyUsesSourceID(t *testing.T) {
 	require.Contains(t, lockKey, encodedSourceID)
 }
 
+// A volume marked mergeable and the volume with the same key without the mark
+// are two volumes, in the cache volume directory and for the locks, as two with
+// another sharing mode are. A volume that is not marked has the lock key it had
+// before the mark existed.
+func TestCacheVolumeMergeableNamesTheVolume(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	none := dagql.Null[dagql.ObjectResult[*Directory]]()
+	plain := NewCache("cache-key", "ns", none, CacheSharingModeLocked, "")
+	marked := NewCache("cache-key", "ns", none, CacheSharingModeLocked, "")
+	marked.Mergeable = true
+
+	plainIdent, err := plain.dirIdentity(ctx)
+	require.NoError(t, err)
+	markedIdent, err := marked.dirIdentity(ctx)
+	require.NoError(t, err)
+	require.False(t, plainIdent.Mergeable)
+	require.True(t, markedIdent.Mergeable)
+	require.NotEqual(t, plainIdent.ID(), markedIdent.ID())
+
+	plainLock, err := plain.lockKey()
+	require.NoError(t, err)
+	markedLock, err := marked.lockKey()
+	require.NoError(t, err)
+	require.NotEqual(t, plainLock, markedLock)
+	require.NotContains(t, plainLock, "mergeable")
+}
+
 func TestCacheVolumeInitializeSnapshotCreatesMutableSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -568,6 +597,7 @@ func TestCacheVolumeDecodeDistinctPersistedResultsSharingSnapshot(t *testing.T) 
 	cacheResult := func(t *testing.T, srv *dagql.Server, call *dagql.ResultCall, key string) dagql.ObjectResult[*CacheVolume] {
 		t.Helper()
 		cache := NewCache(key, "ns", dagql.Null[dagql.ObjectResult[*Directory]](), CacheSharingModeLocked, "")
+		cache.Mergeable = key == "cache-a"
 		cache.snapshot = &cacheVolumeTestMutableRef{
 			cacheVolumeTestImmutableRef: cacheVolumeTestImmutableRef{
 				id:         key + "-mutable",
@@ -658,6 +688,11 @@ func TestCacheVolumeDecodeDistinctPersistedResultsSharingSnapshot(t *testing.T) 
 	require.True(t, ok)
 	loadedCacheB, ok := loadedB.(dagql.ObjectResult[*CacheVolume])
 	require.True(t, ok)
+
+	// Whether a volume was marked mergeable survives the restart, for the
+	// volume that was and the one that was not.
+	require.True(t, loadedCacheA.Self().Mergeable)
+	require.False(t, loadedCacheB.Self().Mergeable)
 
 	require.NoError(t, loadedCacheA.Self().InitializeSnapshot(ctxB))
 	require.NoError(t, loadedCacheB.Self().InitializeSnapshot(ctxB))

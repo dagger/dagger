@@ -48,6 +48,33 @@ func (CacheSuite) TestVolume(ctx context.Context, t *testctx.T) {
 	require.NotEqual(t, volID1, volID3)
 }
 
+// A volume marked mergeable is a volume of its own, as one with another
+// sharing mode or owner is: the volume with the same key without the mark does
+// not have what a step wrote to it, and another step that marks the volume
+// does.
+func (CacheSuite) TestVolumeMergeableIsAVolumeOfItsOwn(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	key := "mergeable-" + rand.Text()
+	marked := core.CacheVolumeOpts{Mergeable: true}
+
+	_, err := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedCache("/cache", core.NewQuery(c).CacheVolume(key, marked)).
+		WithExec([]string{"sh", "-c", "echo marked > /cache/file"}).
+		Sync(ctx)
+	require.NoError(t, err)
+
+	list := func(volume *core.CacheVolume) string {
+		out, err := core.NewQuery(c).Container().From(alpineImage).
+			WithMountedCache("/cache", volume).
+			WithExec([]string{"ls", "/cache"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return strings.TrimSpace(out)
+	}
+	require.Equal(t, "file", list(core.NewQuery(c).CacheVolume(key, marked)))
+	require.Empty(t, list(core.NewQuery(c).CacheVolume(key)))
+}
+
 func (CacheSuite) TestVolumeWithSubmount(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 

@@ -54,7 +54,8 @@ defmodule Dagger.Client do
   @spec cache_volume(t(), String.t(), [
           {:source, Dagger.Directory.t() | nil},
           {:sharing, Dagger.CacheSharingMode.t() | nil},
-          {:owner, String.t() | nil}
+          {:owner, String.t() | nil},
+          {:mergeable, boolean() | nil}
         ]) :: Dagger.CacheVolume.t()
   def cache_volume(%__MODULE__{} = client, key, optional_args \\ []) do
     query_builder =
@@ -67,6 +68,7 @@ defmodule Dagger.Client do
       )
       |> QB.maybe_put_arg("sharing", optional_args[:sharing])
       |> QB.maybe_put_arg("owner", optional_args[:owner])
+      |> QB.maybe_put_arg("mergeable", optional_args[:mergeable])
 
     %Dagger.CacheVolume{
       query_builder: query_builder,
