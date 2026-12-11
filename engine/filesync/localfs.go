@@ -20,7 +20,6 @@ import (
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/internal/fsutil"
 	"github.com/dagger/dagger/internal/fsutil/types"
-	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
 	digest "github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/attribute"
@@ -34,7 +33,7 @@ import (
 )
 
 const (
-	hashXattrKey = "user.daggerContentHash.v2"
+	hashXattrKey = "user.daggerContentHash.v3"
 )
 
 func isMissingContentHashXattr(err error) bool {
@@ -839,7 +838,10 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 				}
 				defer f.Close()
 
-				h := newHashFromStat(stat)
+				h, err := newHashFromStat(stat)
+				if err != nil {
+					return nil, fmt.Errorf("failed to hash %q for content hash repair: %w", path, err)
+				}
 				copyBuf := copyBufferPool.Get().(*[]byte)
 				_, err = io.CopyBuffer(h, f, *copyBuf)
 				copyBufferPool.Put(copyBuf)
@@ -847,7 +849,7 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 					return nil, fmt.Errorf("failed to read file %q for content hash repair: %w", path, err)
 				}
 
-				dgst := digest.NewDigest(hashutil.XXH3, h)
+				dgst := digest.NewDigest(digest.SHA256, h)
 				if err := sysx.Setxattr(fullPath, hashXattrKey, []byte(dgst.String()), 0); err != nil {
 					return nil, fmt.Errorf("failed to set repaired content hash xattr: %w", err)
 				}
@@ -868,11 +870,15 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 			}, nil
 		}
 
+		dgst, err := statDigest(stat)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash %q: %w", path, err)
+		}
 		return &ChangeWithStat{
 			kind: ChangeKindNone,
 			stat: &HashedStatInfo{
 				StatInfo: StatInfo{stat},
-				dgst:     digest.NewDigest(hashutil.XXH3, newHashFromStat(stat)),
+				dgst:     dgst,
 			},
 		}, nil
 	})
@@ -925,11 +931,15 @@ func (local *localFS) Mkdir(ctx context.Context, expectedChangeKind ChangeKind, 
 			return nil, fmt.Errorf("failed to rewrite directory metadata: %w", err)
 		}
 
+		dgst, err := statDigest(upperStat)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash %q: %w", path, err)
+		}
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
 				StatInfo: StatInfo{upperStat},
-				dgst:     digest.NewDigest(hashutil.XXH3, newHashFromStat(upperStat)),
+				dgst:     dgst,
 			},
 		}, nil
 	})
@@ -965,11 +975,15 @@ func (local *localFS) Symlink(ctx context.Context, expectedChangeKind ChangeKind
 			return nil, fmt.Errorf("failed to create symlink: %w", err)
 		}
 
+		dgst, err := statDigest(upperStat)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash %q: %w", path, err)
+		}
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
 				StatInfo: StatInfo{upperStat},
-				dgst:     digest.NewDigest(hashutil.XXH3, newHashFromStat(upperStat)),
+				dgst:     dgst,
 			},
 		}, nil
 	})
@@ -1005,11 +1019,15 @@ func (local *localFS) Hardlink(ctx context.Context, expectedChangeKind ChangeKin
 			return nil, fmt.Errorf("failed to create hardlink: %w", err)
 		}
 
+		dgst, err := statDigest(upperStat)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash %q: %w", path, err)
+		}
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
 				StatInfo: StatInfo{upperStat},
-				dgst:     digest.NewDigest(hashutil.XXH3, newHashFromStat(upperStat)),
+				dgst:     dgst,
 			},
 		}, nil
 	})
@@ -1061,7 +1079,10 @@ func (local *localFS) WriteFile(ctx context.Context, expectedChangeKind ChangeKi
 		}
 		defer f.Close()
 
-		h := newHashFromStat(upperStat)
+		h, err := newHashFromStat(upperStat)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash %q: %w", path, err)
+		}
 
 		copyBuf := copyBufferPool.Get().(*[]byte)
 		written, err := io.CopyBuffer(io.MultiWriter(f, h), reader, *copyBuf)
@@ -1079,7 +1100,7 @@ func (local *localFS) WriteFile(ctx context.Context, expectedChangeKind ChangeKi
 		}
 
 		// store the hash in an xattr so GetPreviousChange above can use that instead of re-hashing the file
-		dgst := digest.NewDigest(hashutil.XXH3, h)
+		dgst := digest.NewDigest(digest.SHA256, h)
 		if err := sysx.Setxattr(fullPath, hashXattrKey, []byte(dgst.String()), 0); err != nil {
 			return nil, fmt.Errorf("failed to set content hash xattr: %w", err)
 		}

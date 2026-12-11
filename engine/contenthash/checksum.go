@@ -361,11 +361,17 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		cc.txn = cc.tree.Txn()
 		cc.node = cc.tree.Root()
 
-		// root is not called by HandleChange. need to fake it
+		// root is not called by HandleChange. need to fake it, as the root a
+		// snapshot is made with, which is a directory of mode 0755 owned by root:
+		// the same tree made in the engine then has the same digest.
 		if _, ok := cc.node.Get([]byte{0}); !ok {
+			root, err := NewFromStat(&fstypes.Stat{Mode: uint32(os.ModeDir | 0o755)})
+			if err != nil {
+				return errors.Wrap(err, "failed to hash the root header")
+			}
 			cc.txn.Insert([]byte{0}, &CacheRecord{
 				Type:   CacheRecordTypeDirHeader,
-				Digest: digest.FromBytes(nil),
+				Digest: digest.NewDigest(digest.SHA256, root),
 			})
 			cc.txn.Insert([]byte(""), &CacheRecord{
 				Type: CacheRecordTypeDir,
