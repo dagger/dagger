@@ -192,12 +192,22 @@ func (c *Cache) loadSelectedResultByResultID(ctx context.Context, sessionID stri
 	return loaded, nil
 }
 
+// loadResultByHandle loads the result a client names by its handle: the work
+// it is made for, if any, got the result from where its own calls don't say.
+func (c *Cache) loadResultByHandle(ctx context.Context, sessionID string, dag *Server, resultID uint64) (AnyResult, error) {
+	res, err := c.loadResultByResultID(ctx, sessionID, dag, resultID)
+	if err == nil && sessionID != "" {
+		observedCollectorFrom(ctx).loadedByHandle(res)
+	}
+	return res, err
+}
+
 func (c *Cache) LoadResultByResultID(ctx context.Context, sessionID string, dag *Server, resultID uint64) (AnyResult, error) {
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("load result %d: %w", resultID, err)
 	}
-	res, loadErr := c.loadResultByResultID(ctx, sessionID, dag, resultID)
+	res, loadErr := c.loadResultByHandle(ctx, sessionID, dag, resultID)
 	if op.finish(loadErr == nil && res != nil) {
 		return nil, fmt.Errorf("load result %d: %w: %q", resultID, ErrCacheSessionReleased, sessionID)
 	}

@@ -1594,7 +1594,7 @@ func (s *Server) LoadType(ctx context.Context, id *call.ID) (ret AnyResult, rerr
 		}
 	}()
 	if id.IsHandle() {
-		res, err := cache.loadResultByResultID(ctx, sessionID, s, id.EngineResultID())
+		res, err := cache.loadResultByHandle(ctx, sessionID, s, id.EngineResultID())
 		if err != nil {
 			return nil, err
 		}
