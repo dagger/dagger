@@ -50,14 +50,97 @@ func observeCheck(ctx context.Context, mod dagql.ObjectResult[*Module]) (*checkO
 	if sources, err := cache.ObservedInputs(ctx, current); err != nil || len(sources) == 0 {
 		return nil, err
 	}
-	o := &checkObservation{cache: cache}
-	o.key, err = cache.CallDigestReplacing(current, func(ref *dagql.ResultCallRef) (digest.Digest, bool, error) {
-		return o.standIn(ctx, mod, ref)
-	})
+	o, err := keyCheckRun(ctx, cache, mod, current)
 	if err != nil || len(o.inputs) == 0 {
 		return nil, err
 	}
 	return o, nil
+}
+
+// keyCheckRun keys the call that runs a check function of mod without the
+// observed directories its inputs hold. A @batch argument is no part of the
+// call, so it is left out already.
+func keyCheckRun(ctx context.Context, cache *dagql.Cache, mod dagql.ObjectResult[*Module], run *dagql.ResultCall) (*checkObservation, error) {
+	o := &checkObservation{cache: cache}
+	var err error
+	o.key, err = cache.CallDigestReplacing(run, func(ref *dagql.ResultCallRef) (digest.Digest, bool, error) {
+		return o.standIn(ctx, mod, ref)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// SameCheckRun reports whether running a would do what running b does, where
+// the two differ only in what a check's run leaves out of its identity: @batch
+// arguments, and observed directories where a run's record holds for both. It
+// is false for checks that have neither, which the cache compares as they are.
+func SameCheckRun(ctx context.Context, a, b dagql.AnyResult) (bool, error) {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return false, err
+	}
+	var checks [2]*Check
+	// Whether either has anything to leave out, before the work of keying.
+	var leavesOut bool
+	for i, res := range []dagql.AnyResult{a, b} {
+		check, ok := dagql.UnwrapAs[*Check](res)
+		if !ok || check.Receiver.Self() == nil {
+			return false, nil
+		}
+		fn, ok := check.Receiver.Self().TypeDef.FunctionByName(check.Function)
+		if !ok {
+			return false, nil
+		}
+		checks[i] = check
+		leavesOut = leavesOut || cache.DependsOnObserved(ctx, res) ||
+			slices.ContainsFunc(fn.Args, func(arg dagql.ObjectResult[*FunctionArg]) bool { return arg.Self().Batch })
+	}
+	if !leavesOut {
+		return false, nil
+	}
+	var runs [2]*checkObservation
+	for i, check := range checks {
+		runCtx, srv, selector, err := check.runSelection(ctx)
+		if err != nil {
+			return false, err
+		}
+		// The receiver's objects load from its module's server.
+		runCtx = dagql.ContextWithServer(runCtx, srv)
+		run, err := srv.SelectorCall(runCtx, check.Receiver, selector)
+		if err != nil {
+			return false, err
+		}
+		runs[i], err = keyCheckRun(runCtx, cache, check.Receiver.Self().Module, run)
+		if err != nil {
+			return false, err
+		}
+	}
+	if runs[0].key != runs[1].key || len(runs[0].inputs) != len(runs[1].inputs) {
+		return false, nil
+	}
+	if slices.EqualFunc(runs[0].inputs, runs[1].inputs, func(a, b checkObservedInput) bool {
+		return a.source == b.source
+	}) {
+		return true, nil
+	}
+	// One record has to hold for both: two that each hold for one side say
+	// nothing about the other.
+	for _, candidate := range cache.ObservedCandidates(ctx, runs[0].key) {
+		holds := true
+		for _, run := range runs {
+			_, ok, err := run.check(ctx, candidate.Record)
+			if err != nil {
+				return false, err
+			}
+			holds = holds && ok
+		}
+		if holds {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // standIn is the digest the key counts an input by, when that is not the

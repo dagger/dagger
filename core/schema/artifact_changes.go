@@ -453,7 +453,7 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 		if before.reads.Valid && after.reads.Valid {
 			a, b = before.reads.Value, after.reads.Value
 		}
-		diff, err := compareResultRecipes(walker, a, b)
+		diff, err := compareResultRecipes(ctx, walker, a, b)
 		switch {
 		case err != nil:
 			v.uncomparable(changereason.CannotCompare + ": " + changereason.FirstLine(err.Error()))
