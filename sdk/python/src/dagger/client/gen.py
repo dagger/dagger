@@ -16993,7 +16993,8 @@ class ObjectTypeDef(Type):
 @typecheck
 class ObservedDirectory(Type):
     """A directory that can only be mounted, so that the engine can record
-    what is read of it."""
+    what is read of it. Its ID is opaque: don't make what a check does
+    depend on its value."""
 
     async def id(self) -> str:
         """A unique identifier for this ObservedDirectory.

@@ -17489,7 +17489,7 @@ export class ObjectTypeDef extends BaseClient {
 }
 
 /**
- * A directory that can only be mounted, so that the engine can record what is read of it.
+ * A directory that can only be mounted, so that the engine can record what is read of it. Its ID is opaque: don't make what a check does depend on its value.
  */
 export class ObservedDirectory extends BaseClient {
   private readonly _id?: ID = undefined
