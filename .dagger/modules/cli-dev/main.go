@@ -52,40 +52,25 @@ func New(
 	// passed here, but this decides which engine the binary provisions by
 	// default: a valid semver means a tag build (embedded VERSION already
 	// matches, enforced by the publish workflow guard); anything else is a
-	// commit build, whose default engine tag is pinned to the commit.
+	// commit build, whose default engine tag is pinned to vcsCommit.
 	// +optional
 	version string,
 
-	// Workspace whose git info stamps the CLI's VCS metadata and pins the
-	// default engine tag on commit builds. Auto-injected when cli-dev is
-	// called directly; a parent toolchain such as engine-dev passes its own.
-	// Only the commit and dirty state resolved from it reach the build, never
-	// the session-scoped Workspace, so the build's cache key isn't
-	// session-specific.
-	// +optional
-	ws *dagger.Workspace,
-
-	// Resolved VCS commit to stamp, forwarded by a parent toolchain. Takes
-	// precedence over ws.
+	// Git commit to stamp the CLI with, which also pins the default engine tag
+	// of a build whose version isn't a release's. Without one the CLI is built
+	// unstamped: cli-dev doesn't read the workspace's Git repository, so builds
+	// from different commits of the same source are the same builds. A CLI
+	// that is shipped or deployed, such as by a publish or an export, is
+	// stamped only when its commit is given here.
 	// +optional
 	vcsCommit string,
 
-	// Resolved VCS dirty state to stamp, paired with vcsCommit.
+	// Whether the tree of vcsCommit had uncommitted changes
 	// +optional
 	vcsDirty bool,
 ) (*CliDev, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-
-	if vcsCommit == "" && ws != nil {
-		git := ws.Git()
-		if commit, err := git.Head().CommitSHA(ctx); err == nil {
-			vcsCommit = commit
-			if clean, err := git.Uncommitted().IsEmpty(ctx); err == nil {
-				vcsDirty = !clean
-			}
-		}
 	}
 
 	// FIXME: this go builder config is duplicated with engine build

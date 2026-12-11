@@ -1,8 +1,7 @@
-# Artifact list preview
+# Artifact list preview (v2)
 
-Replay saved workspace data without an engine. The utility calls the current
-flattening code, link pruning code, and CLI renderer. It does not evaluate leaf
-artifacts.
+Replay saved workspace data with the v2 CLI renderer. Use Dagger CLI
+`v1.0.0-beta.31` for both capture queries below.
 
 On Linux:
 
@@ -77,8 +76,21 @@ Capture schema metadata with this query. Save the response as `schema.json`:
         name
         collectionType
         itemType
+        keyName
+        keyDescription
       }
-      __listing(schema: true, typeAssertion: true)
+      types { name }
+      pathDefinitions(typeAssertion: true) { moduleName uri description dimensions loadError }
+      modules {
+        name
+        objects {
+          asObject {
+            name
+            fields { name typeDef { asObject { name } } }
+            functions { name returnType { asObject { name } } }
+          }
+        }
+      }
     }
   }
 }
@@ -90,29 +102,26 @@ Capture observed items in a separate response, saved as `listing.json`:
 {
   currentWorkspace {
     artifacts {
-      __listing(typeAssertion: true)
+      items {
+        uri(typeAssertion: true)
+        moduleName
+        path
+        description
+        dimensionKeys { dimension key }
+      }
     }
   }
 }
 ```
 
-Schema listing rows include `projection`: the engine's exact field metadata.
-The converter uses its module, type, local path, and collection boundaries.
-Collection identifiers are exact schema type names. Collection names remain
-human-readable aliases. The converter uses raw `dimensionKeys` from observed
-rows. It does not reconstruct collection routes or keys from those aliases.
-The source `path` supplies the CLI path. A path-form URI is the fallback.
-
-The converter also accepts older captures with `pathDefinitions` and `modules`
-containing each object's field names and return types. For those captures, it
-resolves `LocalPath` from exact schema field names and checks each collection
-route. Missing or ambiguous names cause an error. Modern collection type IDs
-require schema projection metadata. Missing projection metadata causes an error.
+The converter follows the module fields and collection boundaries in the schema
+capture. The item capture supplies the observed keys and descriptions. Saved
+captures from engines with the old bulk listing field are also accepted.
 
 `--types Check Generator Container GolangPackage` retains items of those types
 and keeps all schema fields, including empty collections.
 
-For an older capture with an installed SDK provider, add `--sdk-module MODULE`.
+For a capture with an installed SDK provider, add `--sdk-module MODULE`.
 Repeat this option for more providers. This selects the engine's
 `WorkspaceSDK.generate` field at that module's root. Ordinary provider fields
 still use captured object metadata. The old capture adapter also handles the
@@ -126,7 +135,6 @@ docker run --rm -i -v /tmp/artifact-preview:/preview:ro alpine:3.22 \
   /preview - check -l < input.json
 ```
 
-The utility uses the same canonical coordinates, column pruning, and table
-renderer as the CLI. Tables keep columns whose values differ in the selected
+The utility uses the v2 coordinates, column pruning, and table renderer. Tables keep columns whose values differ in the selected
 rows. Each row ends with its DAG link. Collection listings expand items by
 default. CLI format emits complete commands.

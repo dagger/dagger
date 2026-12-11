@@ -15,10 +15,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// artifactCallTarget carries the item type a call's selectors resolve to, so
-// the shared artifact helpers can narrow to it.
-const artifactCallTarget = "dagger.io/artifact-call-target"
-
 func commandArtifactTypes(cmd *cobra.Command) []string {
 	switch cmd.Name() {
 	case "check":
@@ -31,17 +27,14 @@ func commandArtifactTypes(cmd *cobra.Command) []string {
 		return []string{"Expertise"}
 	case "shell":
 		return []string{"Container", "Directory"}
-	case "call":
-		// Only while a selection is being resolved: a call names a collection
-		// item by dimension, and that item's type is the artifact it selects.
-		if typ := cmd.Annotations[artifactCallTarget]; typ != "" {
-			return []string{typ}
-		}
 	}
 	return nil
 }
 
-func commandArtifactTargets(ctx context.Context, dag *dagger.Client, cmd *cobra.Command, all *core.Artifacts) (*core.Artifacts, error) {
+// commandArtifactTargets narrows a selection of a workspace to what the command
+// runs. The workspace's own config sets the policy: whether generators' checks
+// are included, and which generators a module replaces.
+func commandArtifactTargets(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, all *core.Artifacts) (*core.Artifacts, error) {
 	types := commandArtifactTypes(cmd)
 	if len(types) == 0 {
 		return nil, fmt.Errorf("command %q does not select artifacts", cmd.Name())
@@ -58,10 +51,10 @@ func commandArtifactTargets(ctx context.Context, dag *dagger.Client, cmd *cobra.
 			selected = selected.WithoutURI(failure.URI)
 		}
 	}
-	if cmd.Name() == "agent" || cmd.Name() == "shell" {
+	if cmd.Name() != "check" && cmd.Name() != "generate" {
 		return selected, nil
 	}
-	cfg, err := artifactWorkspaceConfig(ctx, core.NewQuery(dag).CurrentWorkspace())
+	cfg, err := artifactWorkspaceConfig(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
@@ -75,19 +68,25 @@ func commandArtifactTargets(ctx context.Context, dag *dagger.Client, cmd *cobra.
 	if cmd.Name() == "check" && !generated {
 		selected = selected.FilterParentTypes([]string{"Generator"}, core.ArtifactsFilterParentTypesOpts{Exclude: true})
 	}
-	policies := map[string]workspace.GeneratorPolicy{}
-	if cmd.Name() == "generate" || cmd.Name() == "check" && generated {
-		policies, err = commandGeneratorPolicies(ctx, dag, all, cfg)
+	if cmd.Name() == "generate" || generated {
+		policies, err := commandGeneratorPolicies(ctx, dag, all, cfg)
 		if err != nil {
 			return nil, err
 		}
-	}
-	excluded, err := commandSkippedPaths(ctx, dag, selected, commandPathExclusions(cmd.Name(), generated, policies))
-	if err != nil {
-		return nil, err
-	}
-	for _, uri := range excluded {
-		selected = selected.WithoutURI(uri)
+		for _, module := range slices.Sorted(maps.Keys(policies)) {
+			if !policies[module].Replaced {
+				continue
+			}
+			uri := module + "/**"
+			if cmd.Name() == "check" {
+				moduleArtifacts := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: []string{module}})
+				uri, err = moduleArtifacts.FilterURI(uri).FilterTypes([]string{"Check"}).FilterParentTypes([]string{"Generator"}).URI(ctx)
+				if err != nil {
+					return nil, err
+				}
+			}
+			selected = selected.WithoutURI(uri)
+		}
 	}
 	if cmd.Name() == "check" {
 		for _, skip := range checksSkip {
@@ -103,80 +102,6 @@ func commandArtifactTargets(ctx context.Context, dag *dagger.Client, cmd *cobra.
 		}
 	}
 	return selected, nil
-}
-
-type commandPathExclusion struct {
-	module     string
-	generators bool
-}
-
-// commandPathExclusions drops the raw toolchain generators a contextual
-// module replaces. Workspace.artifacts already omits skipped paths.
-func commandPathExclusions(command string, generated bool, policies map[string]workspace.GeneratorPolicy) []commandPathExclusion {
-	if command != "generate" && (command != "check" || !generated) {
-		return nil
-	}
-	var exclusions []commandPathExclusion
-	for _, name := range slices.Sorted(maps.Keys(policies)) {
-		if policies[name].Replaced {
-			exclusions = append(exclusions, commandPathExclusion{module: name, generators: command == "check"})
-		}
-	}
-	return exclusions
-}
-
-// Exclusions drop schema paths, not collection keys. Batch the metadata reads.
-func commandSkippedPaths(ctx context.Context, dag *dagger.Client, selected *core.Artifacts, exclusions []commandPathExclusion) ([]string, error) {
-	if len(exclusions) == 0 {
-		return nil, nil
-	}
-	variables := map[string]any{}
-	var declarations []string
-	var fields strings.Builder
-	for i, exclusion := range exclusions {
-		declarations = append(declarations, fmt.Sprintf("$module%d: String!", i))
-		variables[fmt.Sprintf("module%d", i)] = "dag://" + exclusion.module + "/**"
-		selection := "selected"
-		if exclusion.generators {
-			selection = "generators"
-		}
-		if _, found := variables[selection]; !found {
-			scope := selected
-			if exclusion.generators {
-				scope = scope.FilterParentTypes([]string{"Generator"})
-			}
-			id, err := scope.ID(ctx)
-			if err != nil {
-				return nil, err
-			}
-			variables[selection] = id
-			declarations = append(declarations, "$"+selection+": ID!")
-		}
-		fmt.Fprintf(&fields, `skip%d: node(id: $%s) { ... on Artifacts {
- filterUri(uri: $module%d) { pathDefinitions { uri loadError } }
-} }
-`, i, selection, i)
-	}
-	var response map[string]struct {
-		FilterURI struct{ PathDefinitions []artifactListPath }
-	}
-	err := dag.Do(ctx, &dagger.Request{
-		Query:     "query(" + strings.Join(declarations, ", ") + ") {" + fields.String() + "}",
-		Variables: variables,
-	}, &dagger.Response{Data: &response})
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	for _, matched := range response {
-		for _, path := range matched.FilterURI.PathDefinitions {
-			if path.LoadError == "" {
-				paths = append(paths, path.URI)
-			}
-		}
-	}
-	slices.Sort(paths)
-	return slices.Compact(paths), nil
 }
 
 func commandGeneratorPolicies(ctx context.Context, dag *dagger.Client, all *core.Artifacts, cfg *workspace.Config) (map[string]workspace.GeneratorPolicy, error) {

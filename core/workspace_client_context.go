@@ -2,10 +2,37 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 )
+
+func withWorkspaceForEvaluation(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+	if ws.Self() == nil {
+		return ctx, nil
+	}
+	ctx, err := WorkspaceClientContext(ctx, ws.Self())
+	if err != nil {
+		return nil, err
+	}
+	return WorkspaceToContext(ctx, ws), nil
+}
+
+// withPlanningWorkspace restores into ctx, for a run, the workspace a check or
+// generator was planned in, and that workspace's client.
+//
+// Equal inputs make one object, so a session can run one that another session
+// planned, whose client it has no record of. It then runs the object in its
+// own context.
+func withPlanningWorkspace(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+	planned, err := withWorkspaceForEvaluation(ctx, ws)
+	if errors.Is(err, ErrClientRecordNotFound) {
+		return ctx, nil
+	}
+	return planned, err
+}
 
 // WorkspaceClientContext uses the client that supplied a live workspace.
 // Value workspaces do not depend on a client filesystem.
@@ -51,6 +78,17 @@ func workspaceClientMetadata(ctx context.Context, query *Query, ws *Workspace) (
 		return nil, fmt.Errorf("get client metadata: %w", err)
 	}
 	return clientMetadata, nil
+}
+
+// localSourceLoadClientMetadata returns the metadata of the client whose host
+// a local source's files are read from while it loads: the one that supplied
+// the live workspace it is loaded through, or else the nearest non-module
+// client, which is the one loading it.
+func localSourceLoadClientMetadata(ctx context.Context, query *Query, src *ModuleSource) (*engine.ClientMetadata, error) {
+	if ws := src.Workspace.Self(); ws != nil && !ws.IsValueWorkspace() && ws.ClientID != "" {
+		return workspaceClientMetadata(ctx, query, ws)
+	}
+	return query.NonModuleParentClientMetadata(ctx)
 }
 
 // LocalSourceHostClientMetadata returns the metadata of the client whose host

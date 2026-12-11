@@ -300,6 +300,57 @@ func (ModuleLoadingSuite) TestServeModuleDeclaredGitClient(ctx context.Context, 
 		require.Equal(t, "hi from hello", out)
 	})
 
+	// callThroughWorkspace calls field of the caller loaded through the
+	// workspace. It takes the caller out of the modules config installs, so the
+	// module the session calls is the one Workspace.moduleSource loads, not one
+	// loaded as the CLI's.
+	callThroughWorkspace := func(config, field string) core.WithContainerFunc {
+		script := `q() { curl -s -u "$DAGGER_SESSION_TOKEN:" -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:$DAGGER_SESSION_PORT/query"; echo; }
+q '{"query":"{currentWorkspace{moduleSource(path: \"/modules/caller\"){asModule{serve}}}}"}'
+q '` + fmt.Sprintf(`{"query":%q}`, "{caller{"+field+"}}") + `'
+`
+		return func(ctr *core.Container) *core.Container {
+			return ctr.
+				WithNewFile("dagger.toml", strings.Replace(config, "[modules.caller]\nsource = \"modules/caller\"\n", "", 1)).
+				WithExec([]string{"apk", "add", "curl"}).
+				WithExec([]string{"dagger", "run", "sh", "-c", script})
+		}
+	}
+
+	t.Run("a module loaded through the workspace serves a client its config declares", func(ctx context.Context, t *testctx.T) {
+		out, err := hostCaller(hello).
+			With(callThroughWorkspace(serveGitTrustWorkspaceConfig(hello), fmt.Sprintf("message(address: %q)", hello))).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `"message":"hi from hello"`)
+	})
+
+	t.Run("a sibling served by a module loaded through the workspace serves a client its config declares", func(ctx context.Context, t *testctx.T) {
+		// Nothing declares the helper as the caller's client, so only the
+		// caller's serveModule loads it: the declarations it lends by are read
+		// inside that call, from the workspace's host and not from the calling
+		// module's container.
+		config := serveGitTrustWorkspaceConfig("") + fmt.Sprintf(`
+[sdks.go.scopes."modules/helper"]
+is-module = true
+clients = [%q]
+`, hello)
+
+		// A relay and a helper of its own: other subtests call the same nonce
+		// of an otherwise identical helper, and a result of theirs could
+		// answer this one.
+		const own = "\n// served through the workspace\n"
+		out, err := hostCaller("").
+			WithNewFile("modules/caller/relay.go", serveGitTrustRelaySource+own).
+			WithNewFile("modules/helper/dagger.json", serveGitTrustHelperManifest).
+			WithNewFile("modules/helper/main.go", serveGitTrustHelperSource+own).
+			With(callThroughWorkspace(config, fmt.Sprintf("relay(address: %q)", hello))).
+			Stdout(ctx)
+		require.NoError(t, err)
+		// The helper answers with a new nonce, or with the error serving gave it.
+		require.Regexp(t, `"relay":"[0-9]+"`, out)
+	})
+
 	t.Run("module serving an undeclared client gets a hint", func(ctx context.Context, t *testctx.T) {
 		out, err := hostCaller(hello).
 			With(daggerCallAt("caller", "attempt", "--address="+repoURL+"/other")).

@@ -57,7 +57,7 @@ var startCmd = &cobra.Command{
 				if err != nil {
 					return err
 				}
-				services, err := commandArtifactTargets(ctx, dag, cmd, all)
+				services, err := commandArtifactTargets(ctx, dag, ws, cmd, all)
 				if err != nil {
 					return err
 				}

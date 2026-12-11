@@ -3,11 +3,51 @@ package dagql
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+// registeredResult is a result holding frame, marked registered, for a cache a
+// test fills by hand. Those tests set resultsByID directly and never call
+// putResultLocked, which is where production sets the flag, so a test that
+// replaces such a result's frame and expects the memos to expire marks the
+// result itself. The tests that can register through the real path do
+// (registerFrameResult).
+func registeredResult(frame *ResultCall) *sharedResult {
+	return &sharedResult{resultCall: frame, registered: true}
+}
+
+// newRegistrationTestCache is an empty cache for the tests that register
+// results as production does.
+func newRegistrationTestCache(t *testing.T) *Cache {
+	t.Helper()
+	c, err := NewCache(cacheTestContext(t.Context()), "", nil, nil)
+	require.NoError(t, err)
+	return c
+}
+
+// registerFrameResult registers a new result that holds frame, in the order
+// production does: its frame is stored, then its ID is taken and
+// putResultLocked called, under egraphMu.
+func registerFrameResult(c *Cache, frame *ResultCall) *sharedResult {
+	res := &sharedResult{}
+	res.storeResultCall(frame)
+	c.egraphMu.Lock()
+	defer c.egraphMu.Unlock()
+	c.initEgraphLocked()
+	res.id = c.takeResultIDs(1)
+	c.putResultLocked(res)
+	return res
+}
+
+// frameReferencing is a frame, not a Module's, whose one argument references
+// the result id.
+func frameReferencing(id sharedResultID) *ResultCall {
+	return &ResultCall{Args: []*ResultCallArg{{Value: moduleRefLiteral(uint64(id), nil)}}}
+}
 
 // moduleRefLiteral is a literal referencing result id, with its frame inline
 // when inline is set.
@@ -140,15 +180,15 @@ func TestModuleResultIDsMatchesWalkOnSharedGraphs(t *testing.T) {
 
 func TestModuleResultIDsAfterFrameReplacement(t *testing.T) {
 	c := &Cache{resultsByID: map[sharedResultID]*sharedResult{
-		1: {resultCall: moduleFrame(2)},
-		2: {resultCall: moduleFrame()},
-		3: {resultCall: moduleFrame()},
+		1: registeredResult(moduleFrame(2)),
+		2: registeredResult(moduleFrame()),
+		3: registeredResult(moduleFrame()),
 	}}
 	root := &ResultCall{Receiver: &ResultCallRef{ResultID: 1}}
 	requireModuleResultIDsMatchWalk(t, c, root)
 
 	// A referenced result's frame is replaced by one referencing another module.
-	oldGen := resultCallFrameGeneration.Load()
+	oldGen := registeredFrameReplacements.Load()
 	c.resultsByID[1].storeResultCall(moduleFrame(3))
 	requireModuleResultIDsMatchWalk(t, c, root)
 
@@ -197,7 +237,7 @@ func TestModuleResultIDsSurviveResultRemoval(t *testing.T) {
 	require.False(t, stillThere, "the session's release removes its result")
 	require.Nil(t, unrelatedShared.loadResultCall(), "removal clears the result's frame")
 
-	r := newModuleIDsRebuild(t.Context(), resultCallFrameGeneration.Load())
+	r := newModuleIDsRebuild(t.Context(), registeredFrameReplacements.Load())
 	ids, _, err := c.moduleResultIDs(root, r)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1001, 1002}, ids)
@@ -221,9 +261,9 @@ func TestModuleResultIDsStoresNoMemoInCycle(t *testing.T) {
 
 func TestModuleResultIDsDuringFrameReplacement(t *testing.T) {
 	c := &Cache{resultsByID: map[sharedResultID]*sharedResult{
-		1: {resultCall: moduleFrame(2)},
-		2: {resultCall: moduleFrame()},
-		3: {resultCall: moduleFrame()},
+		1: registeredResult(moduleFrame(2)),
+		2: registeredResult(moduleFrame()),
+		3: registeredResult(moduleFrame()),
 	}}
 	root := &ResultCall{Receiver: &ResultCallRef{ResultID: 1}}
 
@@ -272,7 +312,7 @@ func TestModuleResultIDsComputesEachFrameOnceUnderACycle(t *testing.T) {
 
 	// Frames under a cycle can't be memoized, but one rebuild still computes
 	// each of them once; computing them once per path would be 2^30 here.
-	r := newModuleIDsRebuild(t.Context(), resultCallFrameGeneration.Load())
+	r := newModuleIDsRebuild(t.Context(), registeredFrameReplacements.Load())
 	_, _, err := c.moduleResultIDs(top, r)
 	require.NoError(t, err)
 	require.Equal(t, depth+1, r.computed)
@@ -310,7 +350,7 @@ func TestModuleResultIDsComputesEachFrameOnceAcrossGenerations(t *testing.T) {
 	}
 	frames := 2*depth + 2
 
-	unrelated := &sharedResult{resultCall: &ResultCall{}}
+	unrelated := registeredResult(&ResultCall{})
 	stop := make(chan struct{})
 	replaced := make(chan struct{})
 	go func() {
@@ -331,7 +371,7 @@ func TestModuleResultIDsComputesEachFrameOnceAcrossGenerations(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				r := newModuleIDsRebuild(t.Context(), resultCallFrameGeneration.Load())
+				r := newModuleIDsRebuild(t.Context(), registeredFrameReplacements.Load())
 				if _, _, err := c.moduleResultIDs(roots[side], r); err != nil {
 					t.Error(err)
 					return
@@ -379,7 +419,7 @@ func TestModuleResultIDsRebuildKeepsItsFramesWhenMemosAreOverwritten(t *testing.
 		sub = frame
 	}
 
-	gen := resultCallFrameGeneration.Load()
+	gen := registeredFrameReplacements.Load()
 	a := newModuleIDsRebuild(t.Context(), gen)
 	_, _, err := c.moduleResultIDs(sub, a)
 	require.NoError(t, err)
@@ -395,4 +435,170 @@ func TestModuleResultIDsRebuildKeepsItsFramesWhenMemosAreOverwritten(t *testing.
 	_, _, err = c.moduleResultIDs(parent, a)
 	require.NoError(t, err)
 	require.Equal(t, depth+2, a.computed)
+}
+
+// A registered result's frame is replaced by one that references another
+// Module result. What the walk memoized about it must expire, so that
+// ModuleResultIDs of a graph through it returns the new Module. This is the
+// guard on the memo's guarantee: a rule that skipped a generation it should
+// start fails here.
+func TestModuleResultIDsAfterRegisteredResultReferencesAnotherModule(t *testing.T) {
+	c := newRegistrationTestCache(t)
+	m1 := registerFrameResult(c, moduleFrame())
+	m2 := registerFrameResult(c, moduleFrame())
+	held := registerFrameResult(c, frameReferencing(m1.id))
+	root := &ResultCall{Receiver: &ResultCallRef{ResultID: uint64(held.id)}}
+
+	ids, err := c.ModuleResultIDs(t.Context(), root)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{uint64(m1.id)}, ids)
+	require.NotNil(t, root.moduleResultIDs.Load(), "the first call memoized the root")
+	requireModuleResultIDsMatchWalk(t, c, root)
+
+	registeredBefore, allBefore := registeredFrameReplacements.Load(), resultCallFrameGeneration.Load()
+	held.storeResultCall(frameReferencing(m2.id))
+	require.Equal(t, registeredBefore+1, registeredFrameReplacements.Load())
+	require.Equal(t, allBefore+1, resultCallFrameGeneration.Load())
+
+	ids, err = c.ModuleResultIDs(t.Context(), root)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{uint64(m2.id)}, ids)
+	requireModuleResultIDsMatchWalk(t, c, root)
+}
+
+// Replacing the frame of a result that is not registered starts no generation
+// for the module-ID memos, and a call over a graph that doesn't reach it
+// computes only its root. It does start one for the content-preferred digest's
+// memos (resultCallFrameGeneration), which keep today's behavior. This is the
+// test that fails on a counter that moves for every replacement.
+func TestModuleResultIDsUnregisteredReplacementStartsNoGeneration(t *testing.T) {
+	c := newRegistrationTestCache(t)
+	m := registerFrameResult(c, moduleFrame())
+	held := registerFrameResult(c, frameReferencing(m.id))
+	rootOf := func() *ResultCall { return &ResultCall{Receiver: &ResultCallRef{ResultID: uint64(held.id)}} }
+
+	ids, err := c.ModuleResultIDs(t.Context(), rootOf())
+	require.NoError(t, err)
+	require.Equal(t, []uint64{uint64(m.id)}, ids)
+
+	// The attach path does this to a result that has no ID yet: it stores a
+	// normalized copy of the frame the result already holds.
+	loose := &sharedResult{}
+	loose.storeResultCall(moduleFrame())
+	registeredBefore, allBefore := registeredFrameReplacements.Load(), resultCallFrameGeneration.Load()
+	loose.storeResultCall(moduleFrame())
+	require.Equal(t, registeredBefore, registeredFrameReplacements.Load())
+	require.Equal(t, allBefore+1, resultCallFrameGeneration.Load())
+
+	r := newModuleIDsRebuild(t.Context(), registeredFrameReplacements.Load())
+	ids, _, err = c.moduleResultIDs(rootOf(), r)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{uint64(m.id)}, ids)
+	require.Equal(t, 1, r.computed, "only the new root is computed; the memos of the graph below it survived")
+}
+
+// A result removed from the cache stays registered, so replacing its frame
+// still starts a generation. It is the safe side: nothing can read its frame
+// by ID any more, and the generation moves anyway. Removal usually clears the
+// frame first (dropResultCall), so the next store replaces nothing and starts
+// no generation, as before; removeResultFromEgraphLocked's last-entry path
+// deletes the result with its frame in place, which this test does.
+func TestModuleResultIDsRemovedResultReplacementStillStartsGeneration(t *testing.T) {
+	c := newRegistrationTestCache(t)
+	res := registerFrameResult(c, moduleFrame())
+	c.egraphMu.Lock()
+	c.deleteResultLocked(res)
+	c.egraphMu.Unlock()
+	require.Nil(t, c.resultCallByResultID(res.id))
+
+	before := registeredFrameReplacements.Load()
+	res.storeResultCall(moduleFrame())
+	require.Equal(t, before+1, registeredFrameReplacements.Load())
+}
+
+// A registrar, a walker and a storer race on one result, many times over:
+//
+//   - the registrar gives an unregistered result its ID and registers it, as
+//     production does (the ID is written under egraphMu, not under the result's
+//     frame lock);
+//   - the walker calls ModuleResultIDs on a root that references the result by
+//     ID, so it memoizes the root from whichever frame it reads;
+//   - the storer replaces the result's frame by one that references another
+//     Module.
+//
+// Once all three are done, ModuleResultIDs must return the new Module,
+// whichever order they ran in: if the walker read the old frame, the
+// replacement must have started a generation. The limit of this test: -race
+// catches an unsynchronized read, and the ordering argument rules out a
+// decision taken before the lock. Under -race (which CI runs this package
+// with) it fails if storeResultCall reads the registered state outside
+// resultCallMu, or putResultLocked writes it outside the lock: a plain read of
+// the ID races with the registrar's write, because putResultLocked's callers
+// write the ID under egraphMu alone. It does not by itself catch a decision
+// taken before storeResultCall takes resultCallMu, which gives a stale answer
+// only on some interleavings. What rules that out is the ordering argument at
+// registeredFrameReplacements.
+func TestModuleResultIDsRegistrationRacesFrameReplacement(t *testing.T) {
+	c := newRegistrationTestCache(t)
+	m1 := registerFrameResult(c, moduleFrame())
+	m2 := registerFrameResult(c, moduleFrame())
+	want := [2][]uint64{{uint64(m1.id)}, {uint64(m2.id)}}
+
+	for round := range 400 {
+		c.egraphMu.Lock()
+		c.initEgraphLocked()
+		id := c.takeResultIDs(1)
+		c.egraphMu.Unlock()
+		res := &sharedResult{}
+		res.storeResultCall(frameReferencing(m1.id))
+		root := &ResultCall{Receiver: &ResultCallRef{ResultID: uint64(id)}}
+
+		start := make(chan struct{})
+		registered, replaced := make(chan struct{}), make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { // the registrar
+			defer wg.Done()
+			defer close(registered)
+			<-start
+			c.egraphMu.Lock()
+			res.id = id
+			c.putResultLocked(res)
+			c.egraphMu.Unlock()
+		}()
+		go func() { // the walker
+			defer wg.Done()
+			<-start
+			for done := false; !done; {
+				select {
+				case <-registered:
+					select {
+					case <-replaced:
+						done = true
+					default:
+					}
+				default:
+				}
+				// Before the registration the call fails: no frame is found by the ID.
+				if ids, err := c.ModuleResultIDs(t.Context(), root); err == nil {
+					if !slices.Equal(ids, want[0]) && !slices.Equal(ids, want[1]) {
+						t.Errorf("round %d: got %v, want %v or %v", round, ids, want[0], want[1])
+						return
+					}
+				}
+			}
+		}()
+		go func() { // the storer
+			defer wg.Done()
+			defer close(replaced)
+			<-start
+			res.storeResultCall(frameReferencing(m2.id))
+		}()
+		close(start)
+		wg.Wait()
+
+		ids, err := c.ModuleResultIDs(t.Context(), root)
+		require.NoError(t, err)
+		require.Equal(t, want[1], ids, "round %d: the replacement is not seen", round)
+	}
 }

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"dagger/release/internal/dagger"
-	enginedev "dagger/release/internal/dagger/clients/engine-dev"
 	"dagger/release/internal/dagger/clients/wolfi"
 
 	"dagger.io/dagger/core"
@@ -33,8 +32,7 @@ const (
 )
 
 type publishCheckEnv struct {
-	source    *dagger.Directory
-	workspace *dagger.Workspace
+	source *dagger.Directory
 
 	releaseTag     string
 	releaseVersion string
@@ -81,7 +79,48 @@ func (r *Release) PublishWithMockEndpoints(
 
 	// Source tree to publish. The check commits this exact tree to a local git
 	// service and invokes release through a nested engine using that git ref.
+	// The default leaves out paths that a release never reads, so that an edit
+	// to them alone doesn't select this check: the docs, apart from the file
+	// the docs module loads with; the repository's own files, such as its
+	// changelog and lint settings; and Go tests outside sdk/, whose SDKs are
+	// published with theirs. Every module the workspace lists stays: the
+	// release loads them all. A release that comes to read a left-out file by
+	// its path finds it missing, and fails here.
 	// +defaultPath="/"
+	// +ignore=[
+	//   ".git",
+	//   ".github",
+	//   "!.github/actions/call/action.yml",
+	//   "README.md",
+	//   "CODE_OF_CONDUCT.md",
+	//   "CONTRIBUTING.md",
+	//   "RELEASING.md",
+	//   "CHANGELOG.md",
+	//   ".changes",
+	//   ".changie.yaml",
+	//   ".env.gha",
+	//   ".golangci.yml",
+	//   ".markdownlint.yaml",
+	//   ".ruff.toml",
+	//   ".trivyignore",
+	//   ".probe-git",
+	//   "docs",
+	//   "!docs/nginx.conf",
+	//   "hack",
+	//   "e2e",
+	//   "evals",
+	//   "future",
+	//   "internal-docs",
+	//   "skills",
+	//   "lib",
+	//   "core/integration",
+	//   "**/*_test.go",
+	//   "!sdk/**/*_test.go",
+	//   "sdk/CONTRIBUTING.md",
+	//   "sdk/cue",
+	//   "sdk/dotnet",
+	//   "modules/ruff"
+	// ]
 	source *dagger.Directory,
 ) (rerr error) {
 	// A failure below reports the release report first; check that it does.
@@ -89,16 +128,12 @@ func (r *Release) PublishWithMockEndpoints(
 		return err
 	}
 
-	env, err := newPublishCheckEnv(ctx, source.WithoutDirectory(".git"), r.Workspace)
+	env, err := newPublishCheckEnv(ctx, source)
 	if err != nil {
 		return err
 	}
 
-	engine, err := env.releaseEngine(ctx)
-	if err != nil {
-		return err
-	}
-	engine, err = engine.Start(ctx)
+	engine, err := env.releaseEngine().Start(ctx)
 	if err != nil {
 		return err
 	}
@@ -333,7 +368,7 @@ func (env *publishCheckEnv) assertNoRegistryUploadsSince(ctx context.Context, si
 	return nil
 }
 
-func newPublishCheckEnv(ctx context.Context, source *dagger.Directory, ws *dagger.Workspace) (*publishCheckEnv, error) {
+func newPublishCheckEnv(ctx context.Context, source *dagger.Directory) (*publishCheckEnv, error) {
 	platform, platformArchive, err := publishCheckPlatform(ctx)
 	if err != nil {
 		return nil, err
@@ -386,7 +421,6 @@ func newPublishCheckEnv(ctx context.Context, source *dagger.Directory, ws *dagge
 
 	env := &publishCheckEnv{
 		source:             source,
-		workspace:          ws,
 		releaseTag:         releaseTag,
 		releaseVersion:     releaseVersion,
 		releaseEngineImage: releaseEngineImage,
@@ -543,14 +577,10 @@ func publishCheckRelease(ctx context.Context, source *dagger.Directory) (tag, ve
 	return tag, strings.TrimPrefix(tag, "v"), nil
 }
 
-func (env *publishCheckEnv) releaseEngine(ctx context.Context) (*dagger.Service, error) {
-	dev := enginedev.New(env.workspace, enginedev.EngineDevOpts{
-		SubnetNumber: 90,
-	}).IncrementSubnet()
-	networkCIDR, err := dev.NetworkCidr(ctx)
-	if err != nil {
-		return nil, err
-	}
+func (env *publishCheckEnv) releaseEngine() *dagger.Service {
+	// The nested engine's own network, apart from those of the engines it runs
+	// among.
+	const networkCIDR = "10.91.0.0/16"
 
 	// Release runs on the engine the Publish workflow publishes with, not on
 	// one built from the tree: that is the engine a real publish runs on.
@@ -591,7 +621,7 @@ func (env *publishCheckEnv) releaseEngine(ctx context.Context) (*dagger.Service,
 		},
 		UseEntrypoint:            true,
 		InsecureRootCapabilities: true,
-	}), nil
+	})
 }
 
 // client is a container with the CLI of the release engine's version, bound

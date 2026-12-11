@@ -212,21 +212,21 @@ func (WorkspaceSuite) TestValueBackedWorkspaceLoadsModulesFromTree(ctx context.C
 			require.Len(t, checks, 1)
 			checkName, err := checks[0].URI(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag://?name=verify", checkName)
+			require.Equal(t, "dag://#GitAgent.verify", checkName)
 
 			generators, err := ws.Artifacts().FilterTypes([]string{"Generator"}).Items(ctx)
 			require.NoError(t, err)
 			require.Len(t, generators, 1)
 			generatorName, err := generators[0].URI(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag://?name=generate", generatorName)
+			require.Equal(t, "dag://#GitAgent.generate", generatorName)
 
 			services, err := ws.Artifacts().FilterTypes([]string{"Service"}).Items(ctx)
 			require.NoError(t, err)
 			require.Len(t, services, 1)
 			serviceName, err := services[0].URI(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag://?name=web", serviceName)
+			require.Equal(t, "dag://#GitAgent.web", serviceName)
 
 			terminals, err := ws.Artifacts().FilterTypes([]string{"Container", "Directory"}).Items(ctx)
 			require.NoError(t, err)
@@ -279,7 +279,7 @@ source = "./modules/bad"
 		require.NoError(t, err)
 		generators = append(generators, uri)
 	}
-	require.Equal(t, []string{"dag://good/generate?type:Generator=/good/generate&module=good"}, generators)
+	require.Equal(t, []string{"dag://#Good.generate"}, generators)
 	require.Len(t, loadFailures, 1)
 	require.Contains(t, loadFailures[0], `module "bad"`)
 
@@ -804,4 +804,47 @@ type graphqlField struct {
 
 type directoryEntries struct {
 	Entries []string `json:"entries"`
+}
+
+// TestGitRepositoryWorkspaceSelectsUncommittedConfig asserts that a dirty
+// repository's workspace selects its config file from the files the
+// uncommitted changes leave, not from head's.
+func (WorkspaceSuite) TestGitRepositoryWorkspaceSelectsUncommittedConfig(ctx context.Context, t *testctx.T) {
+	const (
+		rootConfig = "[modules.probe]\nsource = \"./probe\"\nsettings.greeting = \"from-root\"\n"
+		subConfig  = "[modules.probe]\nsource = \"../probe\"\nsettings.greeting = \"from-sub\"\n"
+	)
+	configFromSub := func(ctx context.Context, t *testctx.T, committed map[string]string, edit []string) string {
+		c := connect(ctx, t)
+		content := core.NewQuery(c).Directory().WithNewFile("sub/keep.txt", "keep")
+		for path, contents := range committed {
+			content = content.WithNewFile(path, contents)
+		}
+		repo := core.NewQuery(c).Container().
+			From(alpineImage).
+			WithExec([]string{"apk", "add", "git"}).
+			WithDirectory("/repo", content).
+			WithWorkdir("/repo").
+			WithExec([]string{"sh", "-ec", "git init && git add -A && git -c user.name=Test -c user.email=test@example.com commit -m initial"}).
+			WithExec(edit).
+			Directory("/repo").
+			AsGit()
+		config, err := repo.AsWorkspace(core.GitRepositoryAsWorkspaceOpts{Cwd: "sub"}).ConfigRead(ctx)
+		require.NoError(t, err)
+		return config
+	}
+
+	t.Run("an untracked nearer config is selected", func(ctx context.Context, t *testctx.T) {
+		config := configFromSub(ctx, t,
+			map[string]string{"dagger.toml": rootConfig},
+			[]string{"sh", "-ec", "printf '%s' \"$0\" > sub/dagger.toml", subConfig})
+		require.Contains(t, config, "from-sub")
+	})
+
+	t.Run("a removed nearer config is no longer selected", func(ctx context.Context, t *testctx.T) {
+		config := configFromSub(ctx, t,
+			map[string]string{"dagger.toml": rootConfig, "sub/dagger.toml": subConfig},
+			[]string{"rm", "sub/dagger.toml"})
+		require.Contains(t, config, "from-root")
+	})
 }

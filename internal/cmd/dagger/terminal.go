@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"dagger.io/dagger"
-	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/distconsts"
@@ -196,25 +195,10 @@ func shellArtifacts(ctx context.Context, dag *dagger.Client, selection *core.Art
 		Node struct{ Items []shellArtifact }
 	}
 	err = dag.Do(ctx, &dagger.Request{
-		Query:     `query ShellArtifacts($id: ID!) { node(id: $id) { ... on Artifacts { items { id uri(dimensionKeys: true, typeAssertion: true) } } } }`,
+		Query:     `query ShellArtifacts($id: ID!) { node(id: $id) { ... on Artifacts { items { id uri type: typeName } } } }`,
 		Variables: map[string]any{"id": id},
 	}, &dagger.Response{Data: &result})
-	if err != nil {
-		return nil, err
-	}
-	for i := range result.Node.Items {
-		item := &result.Node.Items[i]
-		address, err := dagaddress.Parse(item.URI)
-		if err != nil {
-			return nil, err
-		}
-		if len(address.Types) == 1 && address.Types[0] == "container" {
-			item.Type = "Container"
-		} else {
-			item.Type = "Directory"
-		}
-	}
-	return result.Node.Items, nil
+	return result.Node.Items, err
 }
 
 func shellArtifactContainer(ctx context.Context, dag *dagger.Client, target shellArtifact) (*core.Container, error) {

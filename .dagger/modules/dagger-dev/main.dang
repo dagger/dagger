@@ -25,7 +25,7 @@ type DaggerDev {
   Connect to it with `DAGGER_ENGINE=tcp://localhost:1234`
   """
   engine(ws: Workspace!): Service! @up {
-    engineDev(ws: ws).service(""
+    stampedEngine(ws).service(""
       gpuSupport: gpuSupport
     )
   }
@@ -34,10 +34,18 @@ type DaggerDev {
   Build an ephemeral environment with the Dagger CLI and engine built from source, installed and ready to use
   """
   playground(ws: Workspace!): Container! {
-    engineDev(ws: ws).installClient(base, service: engine(ws))
+    stampedEngine(ws).installClient(base, service: engine(ws))
       # Without Dagger-in-Dagger, the shell gets no session to the outer
       # engine, so the CLI uses the dev engine that installClient configures.
       .withShell(["sh"], disableDaggerInDagger: true)
+  }
+
+  # The dev engine of ws, stamped with its Git commit when it has one: what it
+  # builds is for a person to use, who reads the version it reports.
+  let stampedEngine(ws: Workspace!): EngineDev! {
+    let commit = ws.git.head.commitSHA rescue ""
+    let dirty = (!ws.git.uncommitted.isEmpty) rescue false
+    engineDev(ws: ws, vcsCommit: commit, vcsDirty: dirty)
   }
 
   """

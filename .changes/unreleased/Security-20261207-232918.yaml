@@ -1,0 +1,6 @@
+kind: Security
+body: Update containerd to v2.2.7 to address checkpoint restore security-context bypass (CVE-2026-95837).
+time: 2026-12-07T23:29:18.902Z
+custom:
+    Author: matipan
+    PR: "15403"

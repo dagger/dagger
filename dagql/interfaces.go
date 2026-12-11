@@ -107,7 +107,7 @@ func (iface *Interface) FieldSpecs(view call.View) []FieldSpec {
 		// take the last matching version (same precedence logic as Class)
 		for i := len(versions) - 1; i >= 0; i-- {
 			f := versions[i]
-			if f.MinVersion == "" || f.MinVersion == view {
+			if (f.MinVersion == "" || f.MinVersion == view) && (f.ViewFilter == nil || f.ViewFilter.Contains(view)) {
 				specs = append(specs, f.FieldSpec)
 				break
 			}
@@ -126,7 +126,7 @@ func (iface *Interface) FieldSpec(name string, view call.View) (FieldSpec, bool)
 	}
 	for i := len(versions) - 1; i >= 0; i-- {
 		f := versions[i]
-		if f.MinVersion == "" || f.MinVersion == view {
+		if (f.MinVersion == "" || f.MinVersion == view) && (f.ViewFilter == nil || f.ViewFilter.Contains(view)) {
 			return f.FieldSpec, true
 		}
 	}

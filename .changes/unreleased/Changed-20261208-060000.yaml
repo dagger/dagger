@@ -1,0 +1,12 @@
+kind: Changed
+body: |
+  Checks now start round-robin across modules, packages and other branches of
+  their addresses, instead of in list order, so a large module's checks no
+  longer hold every slot while other modules wait. `Artifacts.asChecks` starts
+  its checks in this order, and so does `dagger check` when `--parallel N`
+  limits how many run at once. `dagger check` still runs every check at once
+  by default.
+time: 2026-12-08T06:00:00Z
+custom:
+  Author: sipsma
+  PR: ""

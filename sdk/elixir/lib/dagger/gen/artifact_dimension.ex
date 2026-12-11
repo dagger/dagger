@@ -38,7 +38,7 @@ defmodule Dagger.ArtifactDimension do
   end
 
   @doc """
-  Collection schema type name, module, name, or a legacy selector identifier.
+  The identifier of this matrix dimension.
   """
   @spec identifier(t()) :: {:ok, String.t()} | {:error, term()}
   def identifier(%__MODULE__{} = artifact_dimension) do

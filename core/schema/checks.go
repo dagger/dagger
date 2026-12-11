@@ -4,7 +4,9 @@ import (
 	"context"
 
 	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/telemetryattrs"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,26 +25,63 @@ func (s checksSchema) Install(srv *dagql.Server) {
 	run.Spec.NoTelemetry = true
 	dagql.Fields[*core.Check]{
 		keptFromContent(dagql.NodeFunc("__withAddress", func(_ context.Context, check dagql.ObjectResult[*core.Check], args struct {
-			Address        string
-			CollectionItem bool `default:"false"`
+			Address          string
+			CollectionItem   bool   `default:"false"`
+			GeneratorAddress string `default:""`
 		}) (*core.Check, error) {
 			copy := check.Self().Clone()
 			copy.Address = args.Address
 			// Keep the artifact's identity separate from the cached check body.
 			copy.CollectionItem = args.CollectionItem
+			copy.StaleGenerator = args.GeneratorAddress
 			if copy.Unaddressed.Self() == nil {
 				copy.Unaddressed = check
 			}
 			return copy, nil
 		}).View(AllVersion).Args(
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
+			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
 		), checkFromContent),
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").Doc("Run the check and retain its result."),
 		run,
+		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),
 		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").Doc("Run the check and return whether it passes."),
 		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").Doc("Run the check and return its failure, if any."),
 	}.Install(srv)
 }
+
+// reads is what the check reads, where that is known apart from its identity.
+// It runs nothing of the check. A failure to tell is logged and answered with
+// null, as the check can be compared without it.
+func (s checksSchema) reads(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Directory]], error) {
+	unknown := dagql.Null[dagql.ObjectResult[*core.Directory]]()
+	sdk, ok := generatedSDK(check.Self())
+	if !ok {
+		return unknown, nil
+	}
+	dir, known, err := (&workspaceSchema{}).sdkGenerationSources(ctx, sdk.Workspace, sdk.Name)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return unknown, err
+	case err != nil:
+		slog.WarnContext(ctx, "could not tell what a check reads", "check", check.Self().Address, "error", err)
+		return unknown, nil
+	case !known:
+		return unknown, nil
+	}
+	return dagql.NonNull(dir), nil
+}
+
+// generatedSDK is the SDK whose generated files the check says are up to date,
+// if that is what it checks.
+func generatedSDK(check *core.Check) (*core.WorkspaceSDK, bool) {
+	generator := check.Generator.Self()
+	if generator == nil || generator.Function != "generate" || generator.Receiver == nil {
+		return nil, false
+	}
+	return dagql.UnwrapAs[*core.WorkspaceSDK](generator.Receiver)
+}
+
 func (s checksSchema) cachePolicy(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}, req *dagql.CallRequest) error {
 	req.TTL = check.Self().CacheTTL
 	req.DoNotCache = check.Self().Completed
@@ -81,7 +120,7 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			name = "generator stale"
 		}
 		var span trace.Span
-		ctx, span = core.Tracer(ctx).Start(ctx, name, trace.WithAttributes(
+		ctx, span = core.Tracer(ctx).Start(ctx, dagaddress.SpanLabel(name), trace.WithAttributes(
 			attribute.Bool(telemetry.UIRollUpLogsAttr, true),
 			attribute.Bool(telemetry.UIRollUpSpansAttr, true),
 			attribute.String(telemetry.CheckNameAttr, name),
@@ -107,7 +146,7 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			return result, failure
 		}
 	}
-	result.Self().ReportResult(ctx, result.HitCache())
+	result.Self().ReportResult(ctx, result.HitCache(), check.Self().StaleGenerator)
 	if result.Self().Error.Valid {
 		failure = result.Self().Error.Value.Self()
 	}

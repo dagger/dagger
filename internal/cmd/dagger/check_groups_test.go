@@ -7,10 +7,7 @@ import (
 	"testing"
 
 	"dagger.io/dagger/core"
-	"github.com/Khan/genqlient/graphql"
 	"github.com/stretchr/testify/require"
-	"github.com/vektah/gqlparser/v2/ast"
-	"github.com/vektah/gqlparser/v2/gqlerror"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -41,7 +38,7 @@ func TestCheckGroupCompletion(t *testing.T) {
 				})
 			}
 			jobs.Wait()
-			checkGroups{{path: "collection"}: group}.close()
+			checkGroups{{matrix: "collection"}: group}.close()
 			ended := recorder.Ended()
 			require.Len(t, ended, 1, "one collection produces one final summary")
 			if tc.err != nil {
@@ -59,7 +56,7 @@ func TestCheckGroupCancelledBeforeItemsRun(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
 	_, span := provider.Tracer("test").Start(t.Context(), "collection")
 	group := &checkGroup{span: span, remaining: 3}
-	groups := checkGroups{{path: "collection"}: group}
+	groups := checkGroups{{matrix: "collection"}: group}
 	groups.close()
 	groups.close()
 	group.finish(nil)
@@ -69,22 +66,13 @@ func TestCheckGroupCancelledBeforeItemsRun(t *testing.T) {
 }
 
 func TestCheckGroupsKeepWorkspacesSeparate(t *testing.T) {
-	first := artifactExecutionItem{CheckGroup: "app/cases/check", Workspace: &struct{ ID core.ID }{ID: "first"}}
+	first := artifactExecutionItem{TypeName: "Check", URI: "dag://#Case.check&case=one", Workspace: &struct{ ID core.ID }{ID: "first"}}
 	second := first
 	second.Workspace = &struct{ ID core.ID }{ID: "second"}
-	groups := newCheckGroups(t.Context(), []artifactExecutionItem{first, first, second, {}})
+	items := []artifactExecutionItem{first, first, second, {TypeName: "Check", URI: "dag://#Root.lint"}}
+	groups := newCheckGroups(t.Context(), items)
 	defer groups.close()
 	require.Len(t, groups, 2, "ordinary checks do not create a group")
-	require.Equal(t, 2, groups[first.checkGroupKey()].remaining)
-	require.Equal(t, 1, groups[second.checkGroupKey()].remaining)
-}
-
-func TestMissingCheckGroupField(t *testing.T) {
-	missing := `Cannot query field "__checkGroup" on type "Artifact".`
-	validation := &gqlerror.Error{Message: missing, Extensions: map[string]any{"code": "GRAPHQL_VALIDATION_FAILED"}}
-	require.True(t, isMissingCheckGroupField(&graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List{validation}}}))
-	resolver := *validation
-	resolver.Path = ast.Path{ast.PathName("node")}
-	require.False(t, isMissingCheckGroupField(&graphql.HTTPError{Response: graphql.Response{Errors: gqlerror.List{&resolver}}}))
-	require.False(t, isMissingCheckGroupField(errors.New(missing)))
+	require.Equal(t, 2, groups[items[0].checkGroupKey()].remaining)
+	require.Equal(t, 1, groups[items[2].checkGroupKey()].remaining)
 }

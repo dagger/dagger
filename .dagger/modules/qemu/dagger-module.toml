@@ -1,0 +1,9 @@
+name = "qemu"
+engineVersion = "v1.0.0-0"
+
+[runtime]
+  source = "dang"
+
+[[dependencies]]
+  name = "alpine"
+  source = "github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"

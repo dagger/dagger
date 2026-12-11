@@ -314,6 +314,11 @@ func encodePersistedResultEnvelope(ctx context.Context, enc *PersistEncodeContex
 		if parentCall.Type == nil || parentCall.Type.Elem == nil {
 			return PersistedResultEncoding{}, fmt.Errorf("encode persisted list: recorded call type %s does not declare a list", parentCall.Type.toAST())
 		}
+		if enc.parts != nil && plainValueList(enumerable) {
+			// A description builds no envelope, and no item of the list has a
+			// part to describe.
+			return PersistedResultEncoding{}, nil
+		}
 		itemEnvs := make([]PersistedResultEnvelope, 0, enumerable.Len())
 		var itemLinks []PersistedSnapshotRefLink
 		for i := 1; i <= enumerable.Len(); i++ {

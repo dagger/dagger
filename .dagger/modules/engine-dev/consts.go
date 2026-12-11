@@ -1,0 +1,17 @@
+package main
+
+// The versions and checksums of what the build downloads. The build's
+// settings, which hold no digest, are in build-settings.toml (settings).
+const (
+	// dagger/golangci-lint commit whose export driver the Go SDK's codegen
+	// loads a module's imports through, from dagger/go's archives.
+	golangciLintCommit   = "124019e8bb1fdc33a818759ba78e32ab429e28d5"
+	golangciLintChecksum = "sha256:c2c2b608f0adb8cf992e2ad7ba25ba486ff9a7ebff4612b014f705b395b97897"
+
+	entireCLIVersion = "0.12.2"
+)
+
+var entireCLIChecksums = map[string]string{
+	"amd64": "sha256:bfc5c8d5b599f328775b89b735db020c963e307b6a324fc30ce371fe8fa789e8",
+	"arm64": "sha256:f08a1b8c6352d3f78076268dc67b0b273d7f62dbab94b15aec028e7b4257ad0c",
+}

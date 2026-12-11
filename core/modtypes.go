@@ -70,6 +70,15 @@ func (content *CollectedContent) CollectObjectType(ctx context.Context, mod dagq
 
 // CollectID collects an ID, indicating whether it came from an unknown field.
 func (content *CollectedContent) CollectID(ctx context.Context, idp *call.ID, unknown bool) error {
+	return content.collectID(ctx, idp, unknown, dagql.ObjectResult[*Module]{})
+}
+
+// collectID collects an ID as CollectID does, except that an ID of an object of
+// own, a module, is collected by the object's fields, as a field of its type
+// is, and not by the call that made it. The module's functions receive and
+// keep their own objects as IDs, and the same object made by another call is
+// the same content.
+func (content *CollectedContent) collectID(ctx context.Context, idp *call.ID, unknown bool, own dagql.ObjectResult[*Module]) error {
 	if idp == nil {
 		return nil
 	}
@@ -96,6 +105,22 @@ func (content *CollectedContent) CollectID(ctx context.Context, idp *call.ID, un
 	res, err := dag.LoadType(ctx, idp)
 	if err != nil {
 		return fmt.Errorf("load handle type: %w", err)
+	}
+	if obj, ok := dagql.UnwrapAs[*ModuleObject](res); ok {
+		isOwn, err := isModuleObjectOf(ctx, obj, own)
+		if err != nil {
+			return fmt.Errorf("collect module object: %w", err)
+		}
+		if isOwn {
+			// Load it as a field of its type is loaded, in the current result
+			// scope.
+			loaded, err := dag.Load(ctx, idp)
+			if err != nil {
+				return fmt.Errorf("load module object: %w", err)
+			}
+			typ := &ModuleObjectType{mod: obj.Module, typeDef: obj.TypeDef}
+			return typ.CollectContent(ctx, loaded, content)
+		}
 	}
 	call, err := res.ResultCall()
 	if err != nil {
@@ -125,27 +150,33 @@ func collectedContentInvalidID(idp *call.ID) bool {
 //
 // It is also used to content encode anything that is known to be JSONable.
 func (content *CollectedContent) CollectUnknown(ctx context.Context, value any) error {
+	return content.collectUnknown(ctx, value, dagql.ObjectResult[*Module]{})
+}
+
+// collectUnknown is CollectUnknown, collecting an ID of an object of own, a
+// module, as collectID does.
+func (content *CollectedContent) collectUnknown(ctx context.Context, value any, own dagql.ObjectResult[*Module]) error {
 	switch value := value.(type) {
 	case dagql.AnyResult:
 		id, err := value.ID()
 		if err != nil {
 			return err
 		}
-		return content.CollectID(ctx, id, true)
+		return content.collectID(ctx, id, true, own)
 	case dagql.IDable:
 		id, err := value.ID()
 		if err != nil {
 			return err
 		}
-		return content.CollectID(ctx, id, true)
+		return content.collectID(ctx, id, true, own)
 	case *call.ID:
-		return content.CollectID(ctx, value, true)
+		return content.collectID(ctx, value, true, own)
 	case call.ID:
-		return content.CollectID(ctx, &value, true)
+		return content.collectID(ctx, &value, true, own)
 	case []any:
 		for i, value := range value {
 			if err := content.CollectIndexed(i, func() error {
-				return content.CollectUnknown(ctx, value)
+				return content.collectUnknown(ctx, value, own)
 			}); err != nil {
 				return err
 			}
@@ -154,7 +185,7 @@ func (content *CollectedContent) CollectUnknown(ctx context.Context, value any) 
 	case map[string]any:
 		for _, k := range slices.Sorted(maps.Keys(value)) {
 			if err := content.CollectKeyed(k, func() error {
-				return content.CollectUnknown(ctx, value[k])
+				return content.collectUnknown(ctx, value[k], own)
 			}); err != nil {
 				return err
 			}
@@ -163,7 +194,7 @@ func (content *CollectedContent) CollectUnknown(ctx context.Context, value any) 
 	case string:
 		var idp call.ID
 		if err := idp.Decode(value); err == nil {
-			return content.CollectID(ctx, &idp, true)
+			return content.collectID(ctx, &idp, true, own)
 		} else {
 			return content.CollectJSONable(value)
 		}
@@ -343,6 +374,11 @@ func (t *ListType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.A
 }
 
 func (t *ListType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
+	return t.convertToSDKInput(ctx, value, t.Underlying.ConvertToSDKInput)
+}
+
+// convertToSDKInput converts a list value, each item by convert.
+func (t *ListType) convertToSDKInput(ctx context.Context, value dagql.Typed, convert func(context.Context, dagql.Typed) (any, error)) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -356,7 +392,7 @@ func (t *ListType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (an
 		if err != nil {
 			return nil, err
 		}
-		resultList[i-1], err = t.Underlying.ConvertToSDKInput(ctx, item)
+		resultList[i-1], err = convert(ctx, item)
 		if err != nil {
 			return nil, err
 		}
@@ -454,6 +490,11 @@ func (t *NullableType) ConvertFromSDKResult(ctx context.Context, value any) (dag
 }
 
 func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed) (any, error) {
+	return t.convertToSDKInput(ctx, value, t.Inner.ConvertToSDKInput)
+}
+
+// convertToSDKInput converts an optional value, a present one by convert.
+func (t *NullableType) convertToSDKInput(ctx context.Context, value dagql.Typed, convert func(context.Context, dagql.Typed) (any, error)) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
@@ -462,7 +503,7 @@ func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed)
 		if !present || val == nil {
 			return nil, nil
 		}
-		return t.Inner.ConvertToSDKInput(ctx, val)
+		return convert(ctx, val)
 	}
 	opt, ok := value.(dagql.Derefable)
 	if !ok {
@@ -472,7 +513,7 @@ func (t *NullableType) ConvertToSDKInput(ctx context.Context, value dagql.Typed)
 	if !present {
 		return nil, nil
 	}
-	result, err := t.Inner.ConvertToSDKInput(ctx, val)
+	result, err := convert(ctx, val)
 	if err != nil {
 		return nil, err
 	}

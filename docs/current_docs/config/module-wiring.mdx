@@ -6,11 +6,8 @@ description: "Connect installed modules by wiring one module's output into anoth
 
 # Module wiring
 
-Modules in a workspace connect to each other through settings. A setting whose
-value is a `"dag://<module>/<function>"` DAG address is a module reference. It
-injects the value returned by a function on another installed module. This is
-how generic modules compose without knowing about each other, and without you
-writing a glue module.
+A module setting can refer to an artifact from another installed module by its
+DAG address. Dagger passes the artifact to the module when it constructs it.
 
 ## Wire a service into a module
 
@@ -25,16 +22,15 @@ source = "./ci/myapp"
 source = "dagger.io/js/playwright"
 
 [modules.playwright.settings]
-service = "dag://myapp/serve"
+service = "dag://#Myapp.serve"
 ```
 
 Now `dagger check --playwright` runs the browser tests against your app.
 Dagger resolves the reference when it constructs the playwright module and
 passes the running service in.
 
-To find functions you can wire, run `dagger list services`. It lists every
-service in the workspace with the module that provides it. Any function
-returning the right type works.
+Run `dagger list services -a -f=link` to get a DAG address for each service.
+Copy the address of the required service into the setting.
 
 ## Wire a container
 
@@ -94,7 +90,8 @@ dagger api call playwright --service=dag://myapp/serve project --path=. test
 
 ## How references resolve
 
-- The `dag://` scheme marks a workspace artifact address. The path's leading
+- The `dag://` scheme marks a workspace artifact address. A matrix link starts with
+  `dag://#`. A path link also works. Its leading
   segment is a module's install name, the `[modules.X]` key in this
   `dagger.toml`, and the rest names a zero-arg function on it whose return type
   matches the argument. The workspace main module's functions drop the

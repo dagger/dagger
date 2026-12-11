@@ -1,27 +1,74 @@
 pub description = "Toolchain to develop the Dagger Typescript SDK"
 
 type TypescriptClientDev {
-  pub nodeVersionPrevLts: String! = "22.22.0"
-  pub nodeVersionLts = "24.13.1"
-  pub bunVersion = "1.3.0"
+  pub nodeVersionPrevLts: String!
+  pub nodeVersionLts: String!
+  pub bunVersion: String!
 
   pub workspaceDir: Directory!
-    @defaultPath(path: "/")
-    @ignorePatterns(patterns: [
-      "*",
-      "!sdk/typescript",
-      "sdk/typescript/node_modules",
-    ])
 
-  pub sourcePath: String! = "sdk/typescript"
+  pub sourcePath: String!
 
   """
-  Workspace
+  Where @dagger.io/core lives, relative to the workspace root.
   """
-  let ws: Workspace!
+  pub corePath: String!
+
+  new(
+    workspaceDir: Directory!
+      @defaultPath(path: "/")
+      @ignorePatterns(patterns: [
+        "*",
+        "!sdk/typescript",
+        "sdk/typescript/node_modules",
+      ]),
+    sourcePath: String! = "sdk/typescript",
+    nodeVersionPrevLts: String! = "22.22.0",
+    nodeVersionLts: String! = "24.13.1",
+    bunVersion: String! = "1.3.0",
+    """
+    Where @dagger.io/core lives, relative to the workspace root.
+    """
+    corePath: String,
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self.nodeVersionPrevLts = nodeVersionPrevLts
+    self.nodeVersionLts = nodeVersionLts
+    self.bunVersion = bunVersion
+    self.corePath = corePath ?? (sourcePath + "/packages/core")
+    self
+  }
+
+  """
+  The checks and generators that run a dev engine built from the workspace.
+  They are on an object of their own, so that only they are different checks
+  after the engine changes.
+  """
+  pub engine(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): EngineChecks! {
+    EngineChecks(sdk: self, ws: ws)
+  }
 
   pub source: Directory! {
     workspaceDir.directory(sourcePath)
+  }
+
+  """
+  Test the SDK with the given version of NodeJS
+  """
+  pub testNodejs(
+    nodeVersion: String!,
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Void {
+    engine(ws: ws).testNodejsVersion(nodeVersion)
   }
 
   """
@@ -47,87 +94,34 @@ type TypescriptClientDev {
   }
 
   """
-  Check the formatting of Typescript docs snippets
+  The lint of the documentation's TypeScript snippets, on an object of its own
+  that holds only what that lint reads, so that an SDK change isn't a different
+  check.
   """
-  pub lintDocsSnippets(
-    docsWorkspace: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-      "*",
-      "!**/*.mts",
-      "!**/*.mjs",
-      "!**/*.ts",
-      "!**/*.js",
-      "!**/*prettier*",
-      "!**/*eslint*",
-    ]),
-  ): Void @check {
-    let path = "docs/current_docs"
-    nodejsDevContainer
-      # Add docs snippets on top of the already-mounted SDK source
-      .withDirectory(".", docsWorkspace)
-      .withExec(["yarn", "--cwd", sourcePath, "docs:lint"])
-      .sync
-
-    null
-  }
-
-  """
-  Test the SDK with LTS version of Node
-  """
-  pub testNodejsLts: Void @check {
-    testNodejs(nodeVersionLts)
-  }
-
-  """
-  Test the SDK with previous LTS version of Node
-  """
-  pub testNodejsPrevLts: Void @check {
-    testNodejs(nodeVersionPrevLts)
-  }
-
-  """
-  Test the SDK with the given version of NodeJS
-  """
-  pub testNodejs(nodeVersion: String!): Void {
-    daggerEngine(ws: self.ws)
-      .installClient(nodejsDevContainer(nodeVersion))
-      .withWorkdir(sourcePath)
-      .withEnvVariable("NODE_OPTIONS", "--import @dagger.io/mocha/register")
-      .withExec(["yarn", "test:node", "-i", "-g", "Automatic Provisioned CLI Binary"])
-      .sync
-
-    null
-  }
-
-  """
-  Test the SDK with BunJS
-  """
-  pub testBunjs: Void @check {
-    daggerEngine(ws: self.ws)
-      .installClient(bunjsDevContainer)
-      .withWorkdir(sourcePath)
-      .withExec(["bun", "test:bun", "-i", "-g", "Automatic Provisioned CLI Binary"])
-      .sync
-
-    null
-  }
-
-  """
-  Generate the Typescript client library
-  """
-  pub clientLibrary: Changeset! @generate {
-    nodejsBase(nodeVersionPrevLts)
-      .withMountedDirectory(".", workspaceDir)
-      .withExec(["yarn", "--cwd", sourcePath, "install"])
-      .withFile("/usr/local/bin/codegen", codegen.binary)
-      # Generating needs no engine: the introspection JSON is computed without one.
-      .withMountedFile("/schema.json", daggerEngine(ws: self.ws).introspectionJson)
-      .withExec(["codegen", "generate-library", "--lang", "typescript", "--introspection-json-path", "/schema.json", "-o", "./sdk/typescript/src/api/"])
-      .withExec(["sh", "-c", "yarn --cwd " + sourcePath + " eslint --max-warnings=0 --fix ./src/api/"])
-      .directory(".")
-      # FIXME: more efficient way to exclude node_modules from the diff?
-      .withoutDirectory(sourcePath + "/node_modules")
-      # FIXME: since we know this is purely additive, compare to empty dir for more efficient diff?
-      .changes(workspaceDir)
+  pub docsSnippets(
+    """
+    The workspace the snippets are in. The object holds of it the snippets and
+    their linter configurations, and the SDK's files that install and configure
+    the linter.
+    """
+    ws: Workspace!,
+  ): DocsSnippets! {
+    DocsSnippets(sdk: TypescriptClientDev(
+      workspaceDir: ws.directory("/", include: [
+        # docs:lint lints the .ts files, with the configuration it names for
+        # ESLint and whatever Prettier's configurations are beside them
+        "docs/current_docs/**/*.ts",
+        "docs/current_docs/**/.prettierrc*",
+        "docs/current_docs/**/prettier.config.*",
+        "sdk/typescript/package.json",
+        "sdk/typescript/yarn.lock",
+        "sdk/typescript/eslint.config.js",
+        "sdk/typescript/eslint-docs.config.js",
+        # What docs/current_docs/.prettierrc names
+        "sdk/typescript/.prettierrc.cjs",
+      ]),
+      nodeVersionPrevLts: nodeVersionPrevLts,
+    ))
   }
 
   """
@@ -150,61 +144,20 @@ type TypescriptClientDev {
   }
 
   """
-  Where @dagger.io/core lives, relative to the workspace root.
+  The core package's release rehearsal, on an object of its own that holds only
+  that package, so that a change to the rest of the SDK isn't a different check.
   """
-  pub corePath: String! = sourcePath + "/packages/core"
-
-  """
-  Regenerate @dagger.io/core's bindings from this repo's engine.
-
-  The engine is the source of truth for the API the bindings describe, so they
-  are rendered from this repo's engine and not copied from a dagger/typescript-sdk
-  release: an engine can move with nothing in that repo moving, and a copy would
-  be stale exactly then. Measured on this tree — rendering against main picked up
-  a `disk` option on temporary directories, and later a whole artifact-dimension
-  API, that a pinned copy had missed.
-
-  The renderer comes from typescript-sdk's own codegen module, so there is no
-  second copy of its build here. The container handed to it is wired to this
-  repo's engine with `installClient`, not left to privileged nesting: the
-  generator styles identifiers through `Naming.formatIdentifiers` over the
-  session it runs in, so nesting would spell the bindings the way the *ambient*
-  engine does while the schema came from the dev engine.
-
-  client.gen.ts is the only generated file; everything else in the package is
-  ordinary source here. connect.ts, core.ts and index.ts were copied from
-  typescript-sdk at a pinned tag at first, which both kept a pin alive for three
-  small hand-written files and pointed at the directory the next step deletes —
-  typescript-sdk is to depend on the published @dagger.io/core rather than carry
-  its own copy of it.
-
-  The version in package.json is a placeholder the release overwrites from the
-  tag, which is what lets a client fix ship inside one engine release
-  (1.0.0-beta.25.2 did).
-  """
-  pub coreBindings: Changeset! @generate {
-    let engine = daggerEngine(ws: self.ws)
-    let rendered = tsSdkCodegen.library(
-      container: engine.installClient(nodejsBase(nodeVersionLts)),
-      introspectionJson: engine.introspectionJson,
-    )
-
-    workspaceDir
-      .withDirectory(corePath, rendered)
-      .changes(workspaceDir)
-  }
-
-
-  """
-  Rehearse a core release with no side effects.
-  """
-  pub releaseCoreDryRun: Void @check {
-    releaseCore(
-      dryRun: true,
-      sourceTag: "HEAD",
-      npmToken: null,
-      npmRegistryURL: "",
-    )
+  pub corePackage(
+    """
+    The workspace the SDK is in. The object holds of it the core package, all
+    that its release reads.
+    """
+    ws: Workspace!,
+  ): CorePackage! {
+    CorePackage(sdk: TypescriptClientDev(
+      workspaceDir: ws.directory("/", include: ["sdk/typescript/packages/core/**"]),
+      nodeVersionLts: nodeVersionLts,
+    ))
   }
 
   """
@@ -413,5 +366,184 @@ type TypescriptClientDev {
 
   pub binary: File! {
     codegen.binary
+  }
+}
+
+"""
+The TypeScript SDK's checks and generators that run a dev engine
+"""
+type EngineChecks {
+  let sdk: TypescriptClientDev!
+
+  """
+  The dev engine of the workspace
+  """
+  let dev: EngineDev!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(sdk: TypescriptClientDev!, ws: Workspace!) {
+    self.sdk = sdk
+    self.dev = engineDev(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Test the SDK with LTS version of Node
+  """
+  pub testNodejsLts: Void @check {
+    testNodejsVersion(sdk.nodeVersionLts)
+  }
+
+  """
+  Test the SDK with previous LTS version of Node
+  """
+  pub testNodejsPrevLts: Void @check {
+    testNodejsVersion(sdk.nodeVersionPrevLts)
+  }
+
+  # test-nodejs, with dev's engine.
+  let testNodejsVersion(nodeVersion: String!): Void {
+    dev
+      .installClient(sdk.nodejsDevContainer(nodeVersion))
+      .withWorkdir(sdk.sourcePath)
+      .withEnvVariable("NODE_OPTIONS", "--import @dagger.io/mocha/register")
+      .withExec(["yarn", "test:node", "-i", "-g", "Automatic Provisioned CLI Binary"])
+      .sync
+
+    null
+  }
+
+  """
+  Test the SDK with BunJS
+  """
+  pub testBunjs: Void @check {
+    dev
+      .installClient(sdk.bunjsDevContainer)
+      .withWorkdir(sdk.sourcePath)
+      .withExec(["bun", "test:bun", "-i", "-g", "Automatic Provisioned CLI Binary"])
+      .sync
+
+    null
+  }
+
+  """
+  Generate the Typescript client library
+  """
+  pub clientLibrary(
+    # codegen's sources, an argument here so that this generator is a
+    # different one when they change: a check doesn't cover what a module it
+    # calls reads through that module's own default path. Keep in sync with
+    # source in cmd/codegen/.dagger/main.dang.
+    codegenSource: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
+      "*",
+      "!cmd/codegen",
+      "!engine/naming",
+      "!engine/slog",
+      "!internal/fsutil",
+      "!util/patternmatcher",
+      "!sdk/go",
+      "!go.mod",
+      "!go.sum",
+      # What go.mod replaces needs a module there, if no more.
+      "!engine/distconsts/go.mod",
+      "!internal/fastbolt/go.mod",
+    ]),
+  ): Changeset! @generate {
+    sdk.nodejsBase(sdk.nodeVersionPrevLts)
+      .withMountedDirectory(".", sdk.workspaceDir)
+      .withExec(["yarn", "--cwd", sdk.sourcePath, "install"])
+      .withFile("/usr/local/bin/codegen", codegen(source: codegenSource).binary)
+      # Generating needs no engine: the introspection JSON is computed without one.
+      .withMountedFile("/schema.json", apiSchema.introspectionJson)
+      .withExec(["codegen", "generate-library", "--lang", "typescript", "--introspection-json-path", "/schema.json", "-o", "./sdk/typescript/src/api/"])
+      .withExec(["sh", "-c", "yarn --cwd " + sdk.sourcePath + " eslint --max-warnings=0 --fix ./src/api/"])
+      .directory(".")
+      # FIXME: more efficient way to exclude node_modules from the diff?
+      .withoutDirectory(sdk.sourcePath + "/node_modules")
+      # FIXME: since we know this is purely additive, compare to empty dir for more efficient diff?
+      .changes(sdk.workspaceDir)
+  }
+
+  """
+  Regenerate @dagger.io/core's bindings from this repo's engine.
+
+  The engine is the source of truth for the API the bindings describe, so they
+  are rendered from this repo's engine and not copied from a dagger/typescript-sdk
+  release: an engine can move with nothing in that repo moving, and a copy would
+  be stale exactly then. Measured on this tree — rendering against main picked up
+  a `disk` option on temporary directories, and later a whole artifact-dimension
+  API, that a pinned copy had missed.
+
+  The renderer comes from typescript-sdk's own codegen module, so there is no
+  second copy of its build here. The container handed to it is wired to this
+  repo's engine with `installClient`, not left to privileged nesting: the
+  generator styles identifiers through `Naming.formatIdentifiers` over the
+  session it runs in, so nesting would spell the bindings the way the *ambient*
+  engine does while the schema came from the dev engine.
+
+  client.gen.ts is the only generated file; everything else in the package is
+  ordinary source here. connect.ts, core.ts and index.ts were copied from
+  typescript-sdk at a pinned tag at first, which both kept a pin alive for three
+  small hand-written files and pointed at the directory the next step deletes —
+  typescript-sdk is to depend on the published @dagger.io/core rather than carry
+  its own copy of it.
+
+  The version in package.json is a placeholder the release overwrites from the
+  tag, which is what lets a client fix ship inside one engine release
+  (1.0.0-beta.25.2 did).
+  """
+  pub coreBindings: Changeset! @generate {
+    let rendered = tsSdkCodegen.library(
+      container: dev.installClient(sdk.nodejsBase(sdk.nodeVersionLts)),
+      introspectionJson: apiSchema.introspectionJson,
+    )
+
+    sdk.workspaceDir
+      .withDirectory(sdk.corePath, rendered)
+      .changes(sdk.workspaceDir)
+  }
+}
+
+"""
+The TypeScript snippets in the documentation
+"""
+type DocsSnippets {
+  # The module as the lint reads it
+  let sdk: TypescriptClientDev!
+
+  """
+  Check the formatting of Typescript docs snippets
+  """
+  pub lint: Void @check {
+    sdk.nodejsDevContainer
+      .withExec(["yarn", "--cwd", sdk.sourcePath, "docs:lint"])
+      .sync
+
+    null
+  }
+}
+
+"""
+@dagger.io/core, as a release publishes it
+"""
+type CorePackage {
+  # The module with the core package alone as its workspace
+  let sdk: TypescriptClientDev!
+
+  """
+  Rehearse a core release with no side effects.
+  """
+  pub releaseDryRun: Void @check {
+    sdk.releaseCore(
+      dryRun: true,
+      sourceTag: "HEAD",
+      npmToken: null,
+      npmRegistryURL: "",
+    )
   }
 }

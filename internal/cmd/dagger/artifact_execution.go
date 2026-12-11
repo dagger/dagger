@@ -17,10 +17,10 @@ import (
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/util/parallel"
 	telemetry "github.com/dagger/otel-go"
+	"github.com/dagger/querybuilder"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/attribute"
-	"golang.org/x/sync/semaphore"
 )
 
 type artifactObjectValue struct {
@@ -43,9 +43,15 @@ type artifactExecutionItem struct {
 	Path       []string
 	Directives []string
 	LoadError  string
-	CheckGroup string
 	Workspace  *struct{ ID core.ID }
-	TypeURI    string
+	TypeName   string
+	// ModuleName and Coordinates are read for the commands that tell checks
+	// apart across two workspaces: see readKeyedEvaluationItems.
+	ModuleName  string
+	Coordinates []struct{ Dimension, Key string }
+	// StartRank is the item's place in its source list's start order.
+	StartRank int `json:"-"`
+	matrix    string
 }
 
 type artifactExecutionError struct {
@@ -57,61 +63,85 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 	if maxConcurrency < 0 {
 		return nil, fmt.Errorf("maxConcurrency must not be negative: %d", maxConcurrency)
 	}
-	preparationCtx := artifactPreparationContext(ctx)
-	id, err := artifacts.ID(preparationCtx)
+	items, err := readEvaluationItems(ctx, dag, artifacts, maxConcurrency > 0)
+	finishArtifactPreparation(ctx, err)
 	if err != nil {
-		finishArtifactPreparation(ctx, err)
+		return nil, err
+	}
+	return runArtifactItems(ctx, dag, items, failFast, maxConcurrency)
+}
+
+// readEvaluationItems lists the public artifact rows used for execution.
+func readEvaluationItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, ordered bool) ([]artifactExecutionItem, error) {
+	fields := "uri typeName directives workspace { id }"
+	if ordered {
+		fields += " " + artifactOrderFields
+	}
+	items, err := readArtifactItems(ctx, dag, artifacts, fields)
+	if err == nil && ordered {
+		rankArtifactItems(items)
+	}
+	return items, err
+}
+
+const artifactOrderFields = "moduleName coordinates: dimensionKeys { dimension key }"
+
+func readArtifactItems(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts, fields string) ([]artifactExecutionItem, error) {
+	ctx = artifactPreparationContext(ctx)
+	id, err := artifacts.ID(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var response struct {
 		Selection struct{ Items []artifactExecutionItem }
 	}
 	query := `query($id: ID!) { selection: node(id: $id) { ... on Artifacts {
-		 items: __evaluationItems { id uri(dimensionKeys: true) typeURI: uri(dimensionKeys: false, typeAssertion: true) path directives loadError checkGroup: __checkGroup workspace { id } }
-		} } }`
-	err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	if isMissingCheckGroupField(err) {
-		// Older engines keep their existing reporting behavior.
-		query = strings.Replace(query, "checkGroup: __checkGroup ", "", 1)
-		err = dag.Do(preparationCtx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
-	}
-	if err != nil {
-		finishArtifactPreparation(ctx, err)
-		return nil, err
-	}
-	finishArtifactPreparation(ctx, nil)
-	groups := newCheckGroups(ctx, response.Selection.Items)
+		items { id path loadError ` + fields + ` }
+	} } }`
+	err = dag.Do(ctx, &dagger.Request{Query: query, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	return response.Selection.Items, err
+}
+
+// runArtifactItems evaluates items, as many at once as maxConcurrency says
+// (all of them for 0), and returns their results in their order.
+func runArtifactItems(ctx context.Context, dag *dagger.Client, items []artifactExecutionItem, failFast bool, maxConcurrency int) ([]artifactValueResult, error) {
+	groups := newCheckGroups(ctx, items)
 	defer groups.close()
-	results := make([]artifactValueResult, len(response.Selection.Items))
+	results := make([]artifactValueResult, len(items))
 	// Each With method copies the job list. Configure each job from empty
 	// defaults and collect it once, so building the list stays linear.
 	defaults := parallel.New().WithRollupSpans(true)
 	jobs := parallel.New().WithFailFast(failFast)
-	jobs.Jobs = make([]parallel.Job, 0, len(response.Selection.Items))
-	var limit *semaphore.Weighted
+	jobs.Jobs = make([]parallel.Job, 0, len(items))
+	isRemote := func(item artifactExecutionItem) bool {
+		return checksScaleOut && item.TypeName == "Check" && item.LoadError == "" && item.Workspace != nil
+	}
+	// Local items take slots in rank order, even when a selection runs
+	// a subset of a list. Remote items do not take local slots.
+	var gate *startGate
+	var ranks []int
 	if maxConcurrency > 0 {
-		limit = semaphore.NewWeighted(int64(maxConcurrency))
+		var local int
+		ranks, local = artifactStartRanks(itemStartOrder(items), func(i int) bool { return !isRemote(items[i]) })
+		gate = newStartGate(maxConcurrency, local)
 	}
 	var syncFields sync.Map
-	for i, item := range response.Selection.Items {
+	for i, item := range items {
 		results[i].Artifact.URI, results[i].Artifact.Path = item.URI, item.Path
-		isCheck := strings.HasPrefix(item.TypeURI, "dag+check://")
-		remote := isCheck && checksScaleOut && item.LoadError == "" && item.Workspace != nil
+		isCheck := item.TypeName == "Check"
+		remote := isRemote(item)
 		var attrs []attribute.KeyValue
 		isGenerator := slices.Contains(item.Directives, "generate")
 		if isGenerator {
 			attrs = append(attrs, attribute.String(telemetry.GeneratorNameAttr, item.URI))
 		}
-		job := defaults.WithTracing(!isCheck).WithRollupLogs(!isGenerator).WithJob(item.URI, func(ctx context.Context) (jobErr error) {
-			if group := groups[item.checkGroupKey()]; group != nil {
-				ctx = group.context(ctx)
-				defer func() { group.finish(jobErr) }()
-			}
+		job := defaults.WithTracing(!isCheck).WithRollupLogs(!isGenerator).WithJob(dagaddress.SpanLabel(item.URI), func(ctx context.Context) error {
 			err := ctx.Err()
-			if err == nil && limit != nil && !remote {
-				err = limit.Acquire(ctx, 1)
-				if err == nil {
-					defer limit.Release(1)
+			if gate != nil && !remote {
+				if err != nil {
+					gate.skip(ranks[i])
+				} else if err = gate.acquire(ctx, ranks[i]); err == nil {
+					defer gate.release()
 				}
 			}
 			if err == nil {
@@ -142,7 +172,15 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 			}
 			return err
 		}, attrs...)
-		jobs.Jobs = append(jobs.Jobs, job.Jobs...)
+		task := job.Jobs[0]
+		if group := groups[item.checkGroupKey()]; group != nil {
+			run := task.Run
+			task = parallel.Job{Func: func(ctx context.Context) (err error) {
+				defer func() { group.finish(err) }()
+				return run(group.context(ctx))
+			}}
+		}
+		jobs.Jobs = append(jobs.Jobs, task)
 	}
 	if err := jobs.Run(ctx); err != nil {
 		for i := range results {
@@ -152,6 +190,69 @@ func evaluateArtifacts(ctx context.Context, dag *dagger.Client, artifacts *core.
 		}
 	}
 	return results, nil
+}
+
+// artifactStartOrder uses the public row metadata to build a tree of
+// modules, fields and collection keys. The matrix name gives the field
+// suffix after the nearest collection. The ordered keys go between the
+// collection path and that suffix, since the public path omits accessors.
+func artifactStartOrder(items []artifactExecutionItem) []int {
+	return artifact.TreeOrder(len(items), func(i int) []artifact.OrderSegment {
+		item := items[i]
+		collectionPathLen := len(item.Path)
+		addr, err := dagaddress.Parse(item.URI)
+		if err == nil && addr.Matrix != "" {
+			collectionPathLen = max(0, collectionPathLen-strings.Count(addr.Matrix, "."))
+		}
+		path := make([]artifact.OrderSegment, 0, 1+len(item.Path)+len(item.Coordinates))
+		path = append(path, artifact.OrderSegment{Name: item.ModuleName})
+		for _, field := range item.Path[:collectionPathLen] {
+			path = append(path, artifact.OrderSegment{Name: field})
+		}
+		for _, key := range item.Coordinates {
+			if key.Dimension != artifact.ModuleDimension {
+				path = append(path, artifact.OrderSegment{Name: key.Key, Key: true})
+			}
+		}
+		for _, field := range item.Path[collectionPathLen:] {
+			path = append(path, artifact.OrderSegment{Name: field})
+		}
+		return path
+	})
+}
+
+// rankArtifactItems records each item's place in its source list's start order.
+func rankArtifactItems(items []artifactExecutionItem) {
+	for rank, i := range artifactStartOrder(items) {
+		items[i].StartRank = rank
+	}
+}
+
+// artifactStartRanks gives each item that takes a local slot its rank in
+// order, and every other item -1. It returns the ranks by item, and how many
+// items have one.
+func artifactStartRanks(order []int, local func(int) bool) ([]int, int) {
+	ranks := make([]int, len(order))
+	n := 0
+	for _, i := range order {
+		ranks[i] = -1
+		if local(i) {
+			ranks[i] = n
+			n++
+		}
+	}
+	return ranks, n
+}
+
+// itemStartOrder is the order to start items in: by StartRank, and in list
+// order where ranks are equal, as for items read in separate lists.
+func itemStartOrder(items []artifactExecutionItem) []int {
+	order := make([]int, len(items))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return items[a].StartRank - items[b].StartRank })
+	return order
 }
 
 func evaluateArtifactItem(ctx context.Context, dag *dagger.Client, id core.ID, result *artifactValueResult, syncFields *sync.Map) error {
@@ -294,7 +395,13 @@ func artifactWorkspaceConfig(ctx context.Context, ws *core.Workspace) (*workspac
 }
 
 // commandArtifacts applies shared filters to one selection of paths.
-func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
+	return commandArtifactsAt(ctx, dag, ws, addresses, nil, strict, keys...)
+}
+
+// commandArtifactsAt is commandArtifacts listing the paths at, when there are
+// any, in place of those the addresses name: paths of what they select.
+func commandArtifactsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, addresses, at []string, strict bool, keys ...dagaddress.Pair) (*core.Artifacts, error) {
 	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return nil, err
@@ -305,7 +412,7 @@ func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 	}
 	ws = core.Ref[*core.Workspace](core.NewQuery(dag), workspaceID)
 	for _, address := range parsed {
-		if len(address.Query) == 0 {
+		if address.Matrix != "" || len(address.Query) == 0 {
 			continue
 		}
 		defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths([]*dagaddress.Address{address}, keys...)}))
@@ -321,32 +428,13 @@ func commandArtifacts(ctx context.Context, dag *dagger.Client, ws *core.Workspac
 		return nil, err
 	}
 	shared.Query = append(shared.Query, keys...)
-	selection := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, keys...)})
+	include := at
+	if include == nil {
+		include = artifactPaths(parsed, keys...)
+	}
+	selection := ws.Artifacts(core.WorkspaceArtifactsOpts{Include: include})
 	if strict {
 		if err := requireArtifactModules(ctx, dag, selection, shared.DimensionFilters()); err != nil {
-			return nil, err
-		}
-	}
-	if slices.ContainsFunc(shared.Query, func(p dagaddress.Pair) bool { return p.HasKey && strings.HasPrefix(p.Dimension, "type:") }) {
-		var targets *core.Artifacts
-		if cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListCollection] != "" {
-			defs, err := artifactDimensions(ctx, dag, selection)
-			if err != nil {
-				return nil, err
-			}
-			targets = listArtifactTargets(selection, cmd, defs)
-		} else {
-			targets, err = commandArtifactTargets(ctx, dag, cmd, selection)
-			if err != nil {
-				return nil, err
-			}
-		}
-		paths, err := readArtifactListPaths(ctx, dag, targets)
-		if err != nil {
-			return nil, err
-		}
-		selection, err = filterArtifactTypeKeys(selection, paths, shared)
-		if err != nil {
 			return nil, err
 		}
 	}
@@ -388,7 +476,11 @@ func sharedArtifactFilters(addresses []*dagaddress.Address) (*dagaddress.Address
 		}
 		previous = string(encoded)
 	}
-	return &dagaddress.Address{Types: slices.Clone(addresses[0].Types), Query: slices.Clone(addresses[0].Query)}, nil
+	shared := &dagaddress.Address{Types: slices.Clone(addresses[0].Types), Query: slices.Clone(addresses[0].Query)}
+	if len(addresses) == 1 {
+		shared.Matrix = addresses[0].Matrix
+	}
+	return shared, nil
 }
 
 func requireArtifactModules(ctx context.Context, dag *dagger.Client, selection *core.Artifacts, filters []dagaddress.DimensionFilter) error {
@@ -415,31 +507,29 @@ func requireArtifactModules(ctx context.Context, dag *dagger.Client, selection *
 	return fmt.Errorf("workspace modules could not be loaded: %s", strings.Join(messages, "\n"))
 }
 
-type artifactLoadFailure struct{ URI, LoadError string }
+type artifactLoadFailure struct{ URI, ModuleName, Description, LoadError string }
 
 func artifactLoadFailures(ctx context.Context, dag *dagger.Client, artifacts *core.Artifacts) ([]artifactLoadFailure, error) {
-	// Read schema metadata so a collection's own load field stays deferred.
-	artifacts = artifacts.FilterPathPattern("*/load")
-	id, err := artifacts.ID(ctx)
+	id, err := artifacts.FilterPathPattern("*/load").ID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var response struct {
-		Node struct{ PathDefinitions []artifactLoadFailure }
+	selected := querybuilder.Query().Client(dag.GraphQLClient()).Select("node").Arg("id", id).InlineFragment("Artifacts")
+	var modules []struct{ Name string }
+	if err := selected.Select("modules").SelectFields("name").Bind(&modules).Execute(ctx); err != nil {
+		return nil, err
 	}
-	err = dag.Do(ctx, &dagger.Request{Query: `query ArtifactLoadErrors($id: ID!) {
-  node(id: $id) { ... on Artifacts { pathDefinitions(typeAssertion: true) { uri loadError } } }
- }`, Variables: map[string]any{"id": id}}, &dagger.Response{Data: &response})
+	// A healthy module can expose a collection item field called load.
+	// Remove its schema paths before items enumerates that collection.
+	for _, module := range modules {
+		selected = selected.Select("withoutUri").Arg("uri", module.Name+"/**")
+	}
+	var items []artifactLoadFailure
+	err = selected.Select("items").SelectFields("uri", "moduleName", "description", "loadError").Bind(&items).Execute(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var failures []artifactLoadFailure
-	for _, item := range response.Node.PathDefinitions {
-		if item.LoadError != "" {
-			failures = append(failures, item)
-		}
-	}
-	return failures, nil
+	return slices.DeleteFunc(items, func(item artifactLoadFailure) bool { return item.LoadError == "" }), nil
 }
 
 // Command list output uses the same dimension flags as command execution.
@@ -453,6 +543,12 @@ func isArtifactCommand(cmd *cobra.Command) bool {
 }
 
 func commandArtifactsWithFlags(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, strict bool) (*core.Artifacts, error) {
+	return commandArtifactsWithFlagsAt(ctx, dag, ws, cmd, addresses, nil, strict)
+}
+
+// commandArtifactsWithFlagsAt is commandArtifactsWithFlags listing the paths
+// at, as commandArtifactsAt does.
+func commandArtifactsWithFlagsAt(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses, at []string, strict bool) (*core.Artifacts, error) {
 	keys := artifactKeyFlags(cmd)
 	if len(keys) > 0 {
 		parsed, err := parseArtifactAddresses(addresses)
@@ -470,7 +566,7 @@ func commandArtifactsWithFlags(ctx context.Context, dag *dagger.Client, ws *core
 			return nil, err
 		}
 	}
-	return commandArtifacts(ctx, dag, ws, cmd, addresses, strict, keys...)
+	return commandArtifactsAt(ctx, dag, ws, addresses, at, strict, keys...)
 }
 
 func validateArtifactListFlags(cmd *cobra.Command) error {
@@ -490,7 +586,7 @@ func checkArtifactListFlags(cmd *cobra.Command, changed func(string) bool, value
 			}
 		}
 	}
-	if flag := cmd.Flags().Lookup("format"); flag != nil && (isArtifactCommand(cmd) || cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListCollection] != "") {
+	if flag := cmd.Flags().Lookup("format"); flag != nil && (isArtifactCommand(cmd) || cmd.Name() == "list" || cmd.Annotations[artifactListType] != "" || cmd.Annotations[artifactListMatrix] != "") {
 		return validateArtifactListFormat(value(flag))
 	}
 	return nil

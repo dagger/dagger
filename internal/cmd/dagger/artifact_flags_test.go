@@ -91,10 +91,6 @@ func TestArtifactModuleFlagNames(t *testing.T) {
 		{Identifier: "go/tests", Kind: "COLLECTION", Name: "go-test"},
 	}
 	modules := []string{"go", "playwright", "test", "format", "check", "go-tests", "docs", "go", "DocsAPI", "GoSDK", "go-sdk", "by-tools", ""}
-	paths := make([]artifactListPath, 0, len(modules))
-	for _, module := range modules {
-		paths = append(paths, artifactListPath{ModuleName: module})
-	}
 	cmd := artifactFlagTestCommand("format")
 	want := map[string]string{
 		"go": "go", "playwright": "playwright", "test": "test", "format": "by-format",
@@ -102,8 +98,8 @@ func TestArtifactModuleFlagNames(t *testing.T) {
 		"GoSDK": "by-GoSDK", "go-sdk": "by-go-sdk", "by-tools": "by-by-tools",
 	}
 	for range 2 {
-		require.Equal(t, want, artifactModuleFlagNames(cmd, dims, paths))
-		slices.Reverse(paths)
+		require.Equal(t, want, artifactModuleFlagNames(cmd, dims, modules))
+		slices.Reverse(modules)
 		slices.Reverse(dims)
 	}
 }
@@ -139,7 +135,7 @@ func TestArtifactSelectorDimensions(t *testing.T) {
 
 func TestArtifactFlagSpelling(t *testing.T) {
 	cmd := artifactFlagTestCommand("e2e-test-item", "e2e-test-items-item", "e2e-test-items", "e2e-test-items-items")
-	require.Equal(t, "e2e-test", artifactModuleFlagNames(cmd, nil, []artifactListPath{{ModuleName: "e2eTest"}})["e2eTest"])
+	require.Equal(t, "e2e-test", artifactModuleFlagNames(cmd, nil, []string{"e2eTest"})["e2eTest"])
 	names := artifactDimensionFlagNames(cmd, artifact.Dimensions{{Identifier: "/e2e-test/items", Name: "item"}})
 	require.Equal(t, artifactFlagNames{Key: "dimension-e2e-test-items", Presence: "dimension-e2e-test-items-all"}, names["/e2e-test/items"])
 }

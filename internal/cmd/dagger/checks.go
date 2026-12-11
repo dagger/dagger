@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -36,6 +37,7 @@ const checksParallelEnv = "DAGGER_CHECK_PARALLEL"
 
 func init() {
 	registerCommandArtifactFlags(checksCmd)
+	registerAffectedFlags(checksCmd)
 	checksCmd.Flags().BoolVarP(&checksListMode, "list", "l", false, "List available checks")
 	checksCmd.Flags().BoolVar(&checksFailFast, "fail-fast", false, "Cancel remaining checks on first failure")
 	checksCmd.Flags().BoolVar(&checksGenerated, "generated", true, "Include staleness checks for 'dagger generate'")
@@ -65,6 +67,10 @@ func runChecksCommand(cmd *cobra.Command, args []string) error {
 	if err := validateParallel(checksParallel); err != nil {
 		return err
 	}
+	affected, err := affectedModeOf(cmd)
+	if err != nil {
+		return err
+	}
 	params, err := checksClientParams(args)
 	if err != nil {
 		return err
@@ -75,11 +81,19 @@ func runChecksCommand(cmd *cobra.Command, args []string) error {
 		func(ctx context.Context, engineClient *client.Client) error {
 			dag := engineClient.Dagger()
 			ws := core.NewQuery(dag).CurrentWorkspace()
+			if affected != affectedNone {
+				// What the client ended up with says it, whether the flag or the
+				// environment asked for scale-out.
+				if engineClient.EnableCloudScaleOut {
+					return affectedScaleOutError(affected)
+				}
+				return runAffectedChecks(ctx, dag, ws, cmd, args, affected)
+			}
 			artifacts, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, args, false)
 			if err != nil {
 				return err
 			}
-			checks, err := commandArtifactTargets(ctx, dag, cmd, artifacts)
+			checks, err := commandArtifactTargets(ctx, dag, ws, cmd, artifacts)
 			if err != nil {
 				return err
 			}
@@ -101,12 +115,20 @@ func checksClientParams(args []string) (client.Params, error) {
 	}, args)
 }
 
-func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, include []string) error {
+// startChecksSpan opens the span a run of checks is reported under. It is the
+// primary span: the frontend prints what is written to it, and what is logged
+// goes to it.
+func startChecksSpan(ctx context.Context) (context.Context, trace.Span) {
 	ctx = artifactExecutionContext(ctx)
-	ctx, zoomSpan := Tracer().Start(ctx, "checks", telemetry.Passthrough())
-	defer zoomSpan.End()
-	Frontend.SetPrimary(dagui.SpanID{SpanID: zoomSpan.SpanContext().SpanID()})
+	ctx, span := Tracer().Start(ctx, "checks", telemetry.Passthrough())
+	Frontend.SetPrimary(dagui.SpanID{SpanID: span.SpanContext().SpanID()})
 	slog.SetDefault(slog.SpanLogger(ctx, InstrumentationLibrary))
+	return ctx, span
+}
+
+func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, include []string) error {
+	ctx, zoomSpan := startChecksSpan(ctx)
+	defer zoomSpan.End()
 	// We don't actually use the API for rendering results
 	// Instead, we rely on telemetry
 	// FIXME: this feels a little weird. Can we move the relevant telemetry collection in the API?
@@ -115,20 +137,25 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 		return err
 	}
 	if len(results) == 0 {
-		// A check whose collection has no items runs nothing, but it was
-		// still selected.
-		empty, err := emptyCheckPaths(ctx, dag, ws, checks, cmd, include)
+		keyed, err := selectsItemKeys(ctx, dag, ws, cmd, include)
 		if err != nil {
 			return err
 		}
-		if len(empty) > 0 {
-			// The checks span is primary: the frontend prints its output.
-			stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
-			defer stdio.Close()
-			for _, path := range empty {
-				fmt.Fprintf(stdio.Stderr, "check %q has no items to check\n", path)
+		if !keyed {
+			types, err := checks.Types(ctx)
+			if err != nil {
+				return err
 			}
-			return nil
+			if len(types) > 0 {
+				stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+				defer stdio.Close()
+				if len(include) == 1 {
+					fmt.Fprintf(stdio.Stderr, "check %q has no items to check\n", include[0])
+				} else {
+					fmt.Fprintln(stdio.Stderr, "no items to check")
+				}
+				return nil
+			}
 		}
 	}
 	if err := validateCheckSelection(include, len(results)); err != nil {
@@ -165,44 +192,13 @@ func validateCheckSelection(include []string, selected int) error {
 	return fmt.Errorf("no checks matched any of the patterns: %s", strings.Join(patterns, ", "))
 }
 
-// emptyCheckPaths returns the selected check paths after a run that produced
-// no results. Without item keys, the run expanded every selected collection,
-// so each selected check has no items. With item keys, the keys may have left
-// out every item, so it returns nothing: those still match nothing.
-func emptyCheckPaths(ctx context.Context, dag *dagger.Client, ws *core.Workspace, checks *core.Artifacts, cmd *cobra.Command, addresses []string) ([]string, error) {
-	keyed, err := selectsItemKeys(ctx, dag, ws, cmd, addresses)
-	if err != nil || keyed {
-		return nil, err
-	}
-	paths, err := readArtifactListPaths(ctx, dag, checks)
-	if err != nil {
-		return nil, err
-	}
-	empty := make([]string, 0, len(paths))
-	for _, path := range paths {
-		addr, err := dagaddress.Parse(path.URI)
-		if err != nil {
-			return nil, err
-		}
-		empty = append(empty, addr.ArtifactPath("check"))
-	}
-	return empty, nil
-}
-
 // selectsItemKeys reports whether an address, a dimension flag or a --skip
 // names a collection key, or a skip excludes items only as they are expanded.
 func selectsItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string) (bool, error) {
-	keys := artifactKeyFlags(cmd)
-	parsed, err := parseArtifactAddresses(addresses)
-	if err != nil {
-		return false, err
+	picked, err := picksItemKeys(ctx, dag, ws, cmd, addresses)
+	if err != nil || picked {
+		return picked, err
 	}
-	keyed := func(pair dagaddress.Pair) bool { return !pair.HasKey }
-	selected := slices.Clone(keys)
-	for _, address := range parsed {
-		selected = append(selected, address.Query...)
-	}
-	selected = slices.DeleteFunc(selected, keyed)
 	var skipped []dagaddress.Pair
 	for _, skip := range checksSkip {
 		address, err := dagaddress.Parse(skip)
@@ -211,26 +207,46 @@ func selectsItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace
 		}
 		skipped = append(skipped, address.Query...)
 	}
-	skipped = slices.DeleteFunc(skipped, keyed)
-	if len(selected) == 0 && len(skipped) == 0 {
-		return false, nil
-	}
-	defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, keys...)}))
+	// Only a type key removes schema paths. Other keyed skips, module keys
+	// included, exclude items as collections expand (Artifacts.withoutUri).
+	return namesKeyOutside(ctx, dag, ws, cmd, addresses, skipped, func(id string) bool {
+		return strings.HasPrefix(id, "type:")
+	})
+}
+
+// picksItemKeys reports whether an address or a dimension flag picks items by a
+// collection key.
+func picksItemKeys(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string) (bool, error) {
+	parsed, err := parseArtifactAddresses(addresses)
 	if err != nil {
 		return false, err
 	}
-	// A key that doesn't resolve here counts, so the run keeps its error.
-	for _, pair := range selected {
-		id, err := defs.Resolve(pair.Dimension)
-		if err != nil || !artifact.IsStaticDimension(id) {
-			return true, nil //nolint:nilerr // an unresolved key leaves the run to report its error
-		}
+	selected := artifactKeyFlags(cmd)
+	for _, address := range parsed {
+		selected = append(selected, address.Query...)
 	}
-	// Only a type key removes schema paths. Other keyed skips, module keys
-	// included, exclude items as collections expand (Artifacts.withoutUri).
-	for _, pair := range skipped {
+	return namesKeyOutside(ctx, dag, ws, cmd, addresses, selected, artifact.IsStaticDimension)
+}
+
+// namesKeyOutside reports whether one of the pairs names a key in a dimension
+// that within does not accept. A key that doesn't resolve here counts, so the
+// run keeps its error.
+func namesKeyOutside(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, addresses []string, pairs []dagaddress.Pair, within func(dimension string) bool) (bool, error) {
+	pairs = slices.DeleteFunc(pairs, func(pair dagaddress.Pair) bool { return !pair.HasKey })
+	if len(pairs) == 0 {
+		return false, nil
+	}
+	parsed, err := parseArtifactAddresses(addresses)
+	if err != nil {
+		return false, err
+	}
+	defs, err := artifactDimensions(ctx, dag, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: artifactPaths(parsed, artifactKeyFlags(cmd)...)}))
+	if err != nil {
+		return false, err
+	}
+	for _, pair := range pairs {
 		id, err := defs.Resolve(pair.Dimension)
-		if err != nil || !strings.HasPrefix(id, "type:") {
+		if err != nil || !within(id) {
 			return true, nil //nolint:nilerr // an unresolved key leaves the run to report its error
 		}
 	}

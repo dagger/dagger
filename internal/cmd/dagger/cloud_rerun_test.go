@@ -55,6 +55,20 @@ func TestCloudRerunTargetsByName(t *testing.T) {
 	require.Equal(t, []string{"lint"}, cloudCheckNames(targets))
 }
 
+func TestCloudRerunTargetsByTrace(t *testing.T) {
+	const traceID = "1cbe823d8330bc0d2797bd9b6d0ba632"
+	setCloudRerunFlags(t, []string{traceID}, false)
+	checks := cloudRerunCheckList()
+	checks[1].TraceID = traceID
+	targets, err := cloudRerunTargets(checks)
+	require.NoError(t, err)
+	require.Equal(t, []string{"lint"}, cloudCheckNames(targets))
+
+	checks[2].TraceID = traceID
+	_, err = cloudRerunTargets(checks)
+	require.ErrorContains(t, err, "multiple Cloud checks")
+}
+
 func TestCloudRerunTargetsByDAGAddress(t *testing.T) {
 	// The trace's "RE-RUN IN CI" suggestion prints the check's dag:// address;
 	// the command accepts it against the scheme-less Cloud name.

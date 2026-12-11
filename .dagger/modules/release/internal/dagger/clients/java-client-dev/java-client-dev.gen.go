@@ -43,6 +43,19 @@ func (r *JavaClientDev) CheckDeps(ctx context.Context) error { // java-client-de
 	return q.Execute(ctx)
 }
 
+// The checks that read the API schema of the workspace's engine source, and
+// nothing of the SDK. They are on an object of their own, so that they are the
+// same checks after the SDK changes.
+func (r *JavaClientDev) Engine(ws *Workspace) *JavaClientDevEngineChecks { // java-client-dev (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("engine")
+	q = q.Arg("ws", ws)
+
+	return &JavaClientDevEngineChecks{
+		query: q,
+	}
+}
+
 // Format the Java SDK
 func (r *JavaClientDev) Fmt() *Changeset { // java-client-dev (../../:0:0)
 	q := r.query.Select("fmt")
@@ -155,13 +168,6 @@ func (r *JavaClientDev) Release(ctx context.Context, sourceTag string, token *Se
 	return q.Execute(ctx)
 }
 
-// Check that the libraries a release publishes build and compile alone
-func (r *JavaClientDev) ReleaseDryRun() *Check { // java-client-dev (../../:0:0)
-	q := r.query.Select("releaseDryRun")
-
-	return new(Check).WithGraphQLQuery(q)
-}
-
 // JavaClientDevSnapshotOpts contains options for JavaClientDev.Snapshot
 type JavaClientDevSnapshotOpts struct {
 	//
@@ -226,6 +232,82 @@ func (r *JavaClientDev) WorkspaceDir() *Directory { // java-client-dev (../../:0
 // AsNode returns this JavaClientDev as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *JavaClientDev) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// The checks that read the API schema of the engine source, and nothing of the
+// Java SDK
+type JavaClientDevEngineChecks struct { // java-client-dev (../../:0:0)
+	query *querybuilder.Selection
+
+	id *ID
+}
+
+func (r *JavaClientDevEngineChecks) WithGraphQLQuery(q *querybuilder.Selection) *JavaClientDevEngineChecks {
+	return &JavaClientDevEngineChecks{
+		query: q,
+	}
+}
+
+// A unique identifier for this JavaClientDevEngineChecks.
+func (r *JavaClientDevEngineChecks) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *JavaClientDevEngineChecks) XXX_GraphQLType() string {
+	return "JavaClientDevEngineChecks"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *JavaClientDevEngineChecks) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *JavaClientDevEngineChecks) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *JavaClientDevEngineChecks) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *JavaClientDevEngineChecks) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = JavaClientDevEngineChecks{query: selectNode(Connect().QueryBuilder(), id, "JavaClientDevEngineChecks")}
+	return nil
+}
+
+// Check that the libraries a release publishes build and compile alone
+func (r *JavaClientDevEngineChecks) ReleaseDryRun() *Check { // java-client-dev (../../:0:0)
+	q := r.query.Select("releaseDryRun")
+
+	return new(Check).WithGraphQLQuery(q)
+}
+
+// AsNode returns this JavaClientDevEngineChecks as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *JavaClientDevEngineChecks) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 

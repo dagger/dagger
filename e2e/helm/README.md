@@ -1,6 +1,6 @@
 # Helm E2E Tests
 
-End-to-end tests for Dagger's Helm chart. The chart-only tests lint, render, and package `helm/dagger`; the K3S test installs the chart into an ephemeral cluster and verifies Dagger connectivity through the installed engine.
+End-to-end tests for Dagger's Helm chart. The K3S test here installs the chart into an ephemeral cluster and verifies Dagger connectivity through the installed engine, with a CLI built from the repository. The tests that only render or package `helm/dagger` are in [`../helm-chart`](../helm-chart), a module of its own, so that a change to what the CLI is built from doesn't run them.
 
 ## How to run
 
@@ -9,8 +9,9 @@ cd e2e/helm
 go test
 ```
 
-The K3S install test is heavier and can be run separately:
+The chart-only tests:
 
 ```sh
-go test -run TestInstallK3S -count=1
+cd e2e/helm-chart
+go test
 ```

@@ -16,16 +16,12 @@ let withBoundedGoBuilds(ctr: Container!): Container! {
     .withEnvVariable("GOFLAGS", "-p=" + goBuildJobs)
 }
 
-# Mirrors the exclude patterns of engine-dev's New. If the two lists drift,
-# sourceDiff reports a clean workspace as differing from its commit.
+# Mirrors engine-dev's engineSourceExclude. If the two lists drift, sourceDiff
+# reports a clean workspace as differing from its commit.
 let engineSourceExclude = [
   "*",
-  "!dagger.json",
-  "!**/dagger.json",
-  "!dagger.toml",
-  "!**/dagger.toml",
-  "!**/go.*",
-  "!**/*.dang",
+  "!go.mod",
+  "!go.sum",
   "!core",
   "!engine",
   "!util",
@@ -35,12 +31,15 @@ let engineSourceExclude = [
   "!auth",
   "!cmd",
   "!internal",
-  "!sdk",
+  "core/integration",
+  "dagql/idtui/viztest",
+  "**/*_test.go",
+  "**/testdata",
+  "!cmd/codegen/generator/typescript/templates/src/**",
+  "!sdk/go",
+  "!sdk/python",
+  "!sdk/typescript",
   "sdk/**/examples",
-  "!cmd",
-  "!modules",
-  "!.dagger",
-  "!.changes",
 ]
 
 # Host syncs and checkouts set metadata such as modification times
@@ -87,39 +86,72 @@ type GoClientDev {
   """
   Workspace with all the files needed to develop the SDK
   """
-  pub workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
-    "*",
-    "!sdk/go",
-    "!go.mod",
-    "!go.sum",
-    "!cmd/codegen",
-    "!engine/slog",
-    "!engine/distconsts",
-    "!engine/naming",
-    "!internal/fsutil",
-    "!util/patternmatcher",
-  ])
+  pub workspaceDir: Directory!
 
   """
   Path of the Go SDK source within the workspace
   """
-  pub sourcePath: String! = "sdk/go"
+  pub sourcePath: String!
+
+  new(
+    """
+    Workspace with all the files needed to develop the SDK
+    """
+    workspaceDir: Directory! @defaultPath(path: "/") @ignorePatterns(patterns: [
+      "*",
+      "!sdk/go",
+      "!go.mod",
+      "!go.sum",
+      "!cmd/codegen",
+      "!engine/slog",
+      "!engine/distconsts",
+      "!engine/naming",
+      "!internal/fsutil",
+      "!util/patternmatcher",
+    ]),
+    """
+    Path of the Go SDK source within the workspace
+    """
+    sourcePath: String! = "sdk/go",
+  ) {
+    self.workspaceDir = workspaceDir
+    self.sourcePath = sourcePath
+    self
+  }
 
   """
-  Workspace
+  The checks and generators that run a dev engine built from the workspace.
+  They are on an object of their own, so that only they are different checks
+  after the engine changes.
   """
-  let ws: Workspace!
+  pub engine(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): EngineChecks! {
+    EngineChecks(goSdk: self, ws: ws)
+  }
 
   """
   Build a container to run the go toolchain
   """
-  pub devContainer: Container! {
-    let ctr = engineDev(ws: self.ws)
+  pub devContainer(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): Container! {
+    devContainerFor(engineDev(ws: ws), engineTests(ws: ws))
+  }
+
+  # devContainer, with a client of dev's engine and runner's Go environment.
+  let devContainerFor(dev: EngineDev!, runner: EngineTests!): Container! {
+    let ctr = runner
       .goEnv(source: workspaceDir)
       .withWorkdir(sourcePath)
     # "sdk" is an arbitrary name for state persistence
-    let engine = engineDev(ws: self.ws)
-    engine.installClient(ctr, engine.service("sdk"))
+    dev.installClient(ctr, dev.service("sdk"))
   }
 
   pub source: Directory! {
@@ -127,35 +159,22 @@ type GoClientDev {
   }
 
   """
-  Test the Go SDK
-  """
-  pub test: Void @check {
-    # As the engine's tests run: each package's test binary built by
-    # dagger/go's per-package build, and run from its package's directory.
-    # The tests never run the go command, so they run with the dev engine's
-    # client installed and no Go toolchain.
-    let engine = engineDev(ws: self.ws)
-    # "sdk" is an arbitrary name for state persistence
-    let client = engine
-      .installClient(service: engine.service("sdk"))
-      .withMountedDirectory("/app", workspaceDir)
-    engine.testModule(
-      container: client,
-      source: workspaceDir,
-      module: sourcePath,
-      skip: "TestProvision",
-      testVerbose: true,
-    )
-    null
-  }
-
-  """
   Introspect the API of the dev engine, as a JSON file
   """
-  pub introspectionJson: File! {
+  pub introspectionJson(
+    """
+    Workspace the dev engine is built from
+    """
+    ws: Workspace!,
+  ): File! {
+    introspect(devContainer(ws: ws))
+  }
+
+  # The API of the engine that ctr, a devContainer, is a client of.
+  let introspect(ctr: Container!): File! {
     # The SDK prefers the session to the engine running this exec over the dev
     # engine (see engine-dev's withoutOuterSession).
-    devContainer
+    ctr
       .withExec([
         "env", "-u", "DAGGER_SESSION_PORT", "-u", "DAGGER_SESSION_TOKEN",
         "go", "-C", "../..", "run", "./cmd/codegen", "introspect", "-o", "/schema.json",
@@ -171,30 +190,32 @@ type GoClientDev {
   """
   pub schemaCapture(
     """
-    Commit that the dev engine's dagger-engine binary must be stamped with
+    Workspace the stamped dev engine is built from
+    """
+    ws: Workspace!,
+    """
+    Commit that the dev engine's dagger-engine binary must be stamped with:
+    the dev engine recorded is built stamped with it
     """
     commit: String!,
     """
     Git repository of the commit
     """
     sourceRepo: GitRepository! @defaultPath(path: "/"),
-    # Rooted at the context directory: dagger.toml loads go-client with
-    # legacy-default-path, which resolves a relative default from the
-    # workspace root, not from this module.
     script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/capture-schema.sh"),
   ): Directory! {
-    let dev = engineDev(ws: self.ws)
+    let dev = engineDev(ws: ws, vcsCommit: commit)
     let manifest = sourceManifest(dev.source)
     let source = sourceDiff(manifest, sourceRepo.commit(commit).tree)
     if (source.exitCode != 0) {
       raise "the dev engine builds from a source that differs from " + commit + ":\n" + source.stdout + source.stderr
     }
     # Service builds its engine with this same container call, so this is the
-    # image that introspectionJson queried.
+    # image that introspect queries.
     let engine = dev.container
     container
       .from(goSdkCodegenImage)
-      .withFile("/capture/schema.json", introspectionJson)
+      .withFile("/capture/schema.json", introspect(devContainerFor(dev, engineTests(ws: ws))))
       .withFile("/capture/engine-source.sha256sum", manifest)
       .withNewFile("/capture/engine-rootfs.digest", engine.rootfs.digest + "\n")
       .withNewFile("/capture/engine-commit", commit + "\n")
@@ -206,70 +227,18 @@ type GoClientDev {
   }
 
   """
-  Check that comparing an engine source with its commit catches changed,
-  untracked and deleted engine inputs, and ignores Git metadata, modification
-  times and paths that engine-dev does not build from
+  The comparison of an engine's source with a commit, which schemaCapture and
+  compareCodegen rely on. Its test is on an object of its own, which holds
+  nothing: the test makes its own trees, and reads none of the workspace's.
   """
-  pub sourceDiffTest: Void @check {
-    let commitTree = directory
-      .withNewFile(".git/HEAD", "ref: refs/heads/main\n")
-      .withNewFile("README.md", "not an engine input\n")
-      .withNewFile("core/schema.go", "package core\n")
-      .withNewFile("engine/engine.go", "package engine\n")
-      .withSymlink("schema.go", "core/link.go")
-    let clean = commitTree
-      .withoutDirectory(".git")
-      .withNewFile(".git", "gitdir: /worktrees/candidate\n")
-      .withoutFile("README.md")
-      .withTimestamps(timestamp: 1)
-    if (sourceDiff(sourceManifest(clean), commitTree).exitCode != 0) {
-      raise "a clean engine source differs from its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withNewFile("core/schema.go", "package core // dirty\n")), commitTree).exitCode == 0) {
-      raise "a changed engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withNewFile("core/untracked.go", "package core\n")), commitTree).exitCode == 0) {
-      raise "an untracked engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withoutFile("engine/engine.go")), commitTree).exitCode == 0) {
-      raise "a deleted engine input matches its commit"
-    }
-    if (sourceDiff(sourceManifest(clean.withoutFile("core/link.go").withSymlink("../engine/engine.go", "core/link.go")), commitTree).exitCode == 0) {
-      raise "a retargeted engine symlink matches its commit"
-    }
-    null
-  }
-
-  """
-  Regenerate the Go SDK API
-  """
-  pub generate: Changeset! @generate {
-    # As the Go SDK's code generation runs: dagger-go-sdk-codegen, on the API
-    # schema the introspect tool computes from the engine's source without an
-    # engine, loading what sdk/go imports through the export driver from
-    # dagger/go's archives, so no go command compiles anything. Generating
-    # writes only Go files, never go.mod.
-    let engine = engineDev(ws: self.ws)
-    let src = engine.source
-    let sdk = src.directory(sourcePath).asWorkspace
-    let golang = go(version: "1.27")
-    let archives = golang
-      .module(ws: sdk, path: ".", findUp: false)
-      .archives(ws: sdk, dependencies: true, packages: ["."], noTests: true)
-    # A Go image: dagger-go-sdk-codegen finds sdk/go's module with the go command.
-    let ctr = container
-      .from(golang.image(version: "1.27"))
-      .withFile("/usr/local/bin/export-driver", engine.exportDriver)
-      .withMountedDirectory("/gobuild-archives", archives)
-      .withEnvVariable("GOPACKAGESDRIVER", "/usr/local/bin/export-driver")
-      .withEnvVariable("GOLANGCI_EXPORT_ARCHIVES", "/gobuild-archives")
-      .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
-      .withEnvVariable("GOLANGCI_EXPORT_COMPILE", "never")
-      .withDirectory("/src", src)
-      .withWorkdir("/src/" + sourcePath)
-    src
-      .withDirectory(sourcePath, coreCodegen.core(ctr, engine.introspectionJson))
-      .changes(src)
+  pub sourceComparison(
+    """
+    Not read. The engine identifies what a function that takes a workspace
+    returns by what it holds, which here is nothing.
+    """
+    ws: Workspace!,
+  ): SourceComparison! {
+    SourceComparison()
   }
 
   """
@@ -323,7 +292,6 @@ type GoClientDev {
     schemaCapture of an engine built from the release candidate
     """
     schemaCapture: Directory!,
-    # Rooted at the context directory, as in schemaCapture.
     script: File! @defaultPath(path: "/.dagger/modules/go-client-dev/compare-codegen.sh"),
   ): String! {
     let commit = sourceRepo.ref(sourceTag).commit
@@ -417,5 +385,128 @@ type GoClientDev {
 
   let versionFromTag(tag: String!): String! {
     tag.trimPrefix(sourcePath.trimRight("/") + "/")
+  }
+}
+
+"""
+The Go SDK's checks and generators that run a dev engine
+"""
+type EngineChecks {
+  let goSdk: GoClientDev!
+
+  """
+  The dev engine of the workspace
+  """
+  let dev: EngineDev!
+
+  """
+  The engine's test runner, for the workspace
+  """
+  let testRunner: EngineTests!
+
+  """
+  The API schema of the workspace's engine source
+  """
+  let apiSchema: EngineSchema!
+
+  new(goSdk: GoClientDev!, ws: Workspace!) {
+    self.goSdk = goSdk
+    self.dev = engineDev(ws: ws)
+    self.testRunner = engineTests(ws: ws)
+    self.apiSchema = engineSchema(ws: ws)
+    self
+  }
+
+  """
+  Test the Go SDK
+  """
+  pub test: Void @check {
+    # As the engine's tests run: each package's test binary built by
+    # dagger/go's per-package build, and run from its package's directory.
+    # The tests never run the go command, so they run with the dev engine's
+    # client installed and no Go toolchain.
+    # "sdk" is an arbitrary name for state persistence
+    let client = dev
+      .installClient(service: dev.service("sdk"))
+      .withMountedDirectory("/app", goSdk.workspaceDir)
+    testRunner.testModule(
+      container: client,
+      source: goSdk.workspaceDir,
+      module: goSdk.sourcePath,
+      skip: "TestProvision",
+      testVerbose: true,
+    )
+    null
+  }
+
+  """
+  Regenerate the Go SDK API
+  """
+  pub generate: Changeset! @generate {
+    # As the Go SDK's code generation runs: dagger-go-sdk-codegen, on the API
+    # schema the introspect tool computes from the engine's source without an
+    # engine, loading what sdk/go imports through the export driver from
+    # dagger/go's archives, so no go command compiles anything. Generating
+    # writes only Go files, never go.mod.
+    let src = dev.source
+    let sdk = src.directory(goSdk.sourcePath).asWorkspace
+    let golang = go(version: "1.27")
+    let archives = golang
+      .module(ws: sdk, path: ".", findUp: false)
+      .archives(ws: sdk, dependencies: true, packages: ["."], noTests: true)
+    # A Go image: dagger-go-sdk-codegen finds sdk/go's module with the go command.
+    let ctr = container
+      .from(golang.image(version: "1.27"))
+      .withFile("/usr/local/bin/export-driver", dev.exportDriver)
+      .withMountedDirectory("/gobuild-archives", archives)
+      .withEnvVariable("GOPACKAGESDRIVER", "/usr/local/bin/export-driver")
+      .withEnvVariable("GOLANGCI_EXPORT_ARCHIVES", "/gobuild-archives")
+      .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
+      .withEnvVariable("GOLANGCI_EXPORT_COMPILE", "never")
+      .withDirectory("/src", src)
+      .withWorkdir("/src/" + goSdk.sourcePath)
+    src
+      .withDirectory(goSdk.sourcePath, coreCodegen.core(ctr, apiSchema.introspectionJson))
+      .changes(src)
+  }
+}
+
+"""
+The comparison of an engine's source with a commit
+"""
+type SourceComparison {
+  """
+  Check that comparing an engine source with its commit catches changed,
+  untracked and deleted engine inputs, and ignores Git metadata, modification
+  times and paths that engine-dev does not build from
+  """
+  pub test: Void @check {
+    let commitTree = directory
+      .withNewFile(".git/HEAD", "ref: refs/heads/main\n")
+      .withNewFile("README.md", "not an engine input\n")
+      .withNewFile("core/schema.go", "package core\n")
+      .withNewFile("engine/engine.go", "package engine\n")
+      .withSymlink("schema.go", "core/link.go")
+    let clean = commitTree
+      .withoutDirectory(".git")
+      .withNewFile(".git", "gitdir: /worktrees/candidate\n")
+      .withoutFile("README.md")
+      .withTimestamps(timestamp: 1)
+    if (sourceDiff(sourceManifest(clean), commitTree).exitCode != 0) {
+      raise "a clean engine source differs from its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withNewFile("core/schema.go", "package core // dirty\n")), commitTree).exitCode == 0) {
+      raise "a changed engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withNewFile("core/untracked.go", "package core\n")), commitTree).exitCode == 0) {
+      raise "an untracked engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withoutFile("engine/engine.go")), commitTree).exitCode == 0) {
+      raise "a deleted engine input matches its commit"
+    }
+    if (sourceDiff(sourceManifest(clean.withoutFile("core/link.go").withSymlink("../engine/engine.go", "core/link.go")), commitTree).exitCode == 0) {
+      raise "a retargeted engine symlink matches its commit"
+    }
+    null
   }
 }

@@ -24,6 +24,7 @@ type Go struct { // go (../../:0:0)
 	id        *ID
 	image     *string
 	mountPath *string
+	toolImage *string
 	version   *string
 }
 
@@ -79,6 +80,23 @@ func (r *Go) Generate(ctx context.Context) ([]string, error) { // go (../../:0:0
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// Generators in the workspace, keyed by workspace-relative directory: the
+// directories, in the Go modules at or below the working directory, with a
+// go:generate command the generate setting selects.
+//
+// A module whose scan failed offers a generator for each directory that may
+// have one, and running it raises the failure.
+func (r *Go) Generators(ws *Workspace) *GoGenerators { // go (../../:0:0)
+	assertNotNil("ws", ws)
+	q := r.query.Select("generators")
+	q = q.Arg("ws", ws)
+
+	return &GoGenerators{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // GOFLAGS for every Go container.
@@ -281,11 +299,25 @@ func (r *Go) SharedImports(ctx context.Context) ([]string, error) { // go (../..
 	return response, q.Execute(ctx)
 }
 
-// Module roots to test. "!" excludes.
+// Module roots to test. "./..." is the modules go test ./... walks into,
+// "**" every module, and "!" excludes.
 func (r *Go) Test(ctx context.Context) ([]string, error) { // go (../../:0:0)
 	q := r.query.Select("test")
 
 	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The tools' Go image (Gomod.toolImage), which an engine image checks and ships.
+func (r *Go) ToolImage(ctx context.Context) (string, error) { // go (../../:0:0)
+	if r.toolImage != nil {
+		return *r.toolImage, nil
+	}
+	q := r.query.Select("toolImage")
+
+	var response string
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
@@ -757,6 +789,365 @@ func (r *GoGeneration) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
+// Run go generate in one directory.
+type GoGenerator struct { // go (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id   *ID
+	path *string
+}
+
+func (r *GoGenerator) WithGraphQLQuery(q *querybuilder.Selection) *GoGenerator {
+	return &GoGenerator{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Run go generate in this directory.
+//
+// It runs alone: it does not see what the generators of other directories
+// write.
+func (r *GoGenerator) Generate() *Changeset { // go (../../:0:0)
+	q := r.query.Select("generate")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// A unique identifier for this GoGenerator.
+func (r *GoGenerator) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GoGenerator) XXX_GraphQLType() string {
+	return "GoGenerator"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GoGenerator) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GoGenerator) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GoGenerator) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *GoGenerator) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = GoGenerator{query: selectNode(Connect().QueryBuilder(), id, "GoGenerator")}
+	return nil
+}
+
+// Directory, relative to the workspace.
+func (r *GoGenerator) Path(ctx context.Context) (string, error) { // go (../../:0:0)
+	if r.path != nil {
+		return *r.path, nil
+	}
+	q := r.query.Select("path")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this GoGenerator as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GoGenerator) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+type GoGeneratorModule struct { // go (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *GoGeneratorModule) WithGraphQLQuery(q *querybuilder.Selection) *GoGeneratorModule {
+	return &GoGeneratorModule{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// A unique identifier for this GoGeneratorModule.
+func (r *GoGeneratorModule) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GoGeneratorModule) XXX_GraphQLType() string {
+	return "GoGeneratorModule"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GoGeneratorModule) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GoGeneratorModule) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GoGeneratorModule) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *GoGeneratorModule) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = GoGeneratorModule{query: selectNode(Connect().QueryBuilder(), id, "GoGeneratorModule")}
+	return nil
+}
+
+// AsNode returns this GoGeneratorModule as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GoGeneratorModule) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
+// Go generators in the workspace, keyed by workspace-relative directory: the
+// directories, in the Go modules at or below the working directory, with a
+// go:generate command the generate setting selects. A package of the same
+// directory is a different item, in the package collection of its module: a
+// package has tests, a binary and platforms, never a generator.
+type GoGenerators struct { // go (../../:0:0)
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+type WithGoGeneratorsFunc func(r *GoGenerators) *GoGenerators
+
+// With calls the provided function with current GoGenerators.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *GoGenerators) With(f WithGoGeneratorsFunc) *GoGenerators {
+	return f(r)
+}
+
+func (r *GoGenerators) WithGraphQLQuery(q *querybuilder.Selection) *GoGenerators {
+	return &GoGenerators{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// Run go generate in the selected generators, as one changeset.
+//
+// A module's selected directories run in lexical order and share generated
+// output, as go generate runs them. Modules run independently of each other,
+// each from its own source, and their changes are merged: a module that
+// generates in a directory of another module's tree, as a nested module does
+// in its parent's, keeps what each module changed, and a merge conflict
+// between two modules' changes fails the call rather than one module's copy
+// replacing the other's. A module whose scan failed has nothing to run: its
+// generators raise the failure when run alone, and here it gives no changes.
+func (r *GoGenerators) Generate() *Changeset { // go (../../:0:0)
+	q := r.query.Select("generate")
+
+	return new(Changeset).WithGraphQLQuery(q)
+}
+
+// The generator of this directory.
+func (r *GoGenerators) Get(key string) *GoGenerator { // go (../../:0:0)
+	q := r.query.Select("get")
+	q = q.Arg("key", key)
+
+	return &GoGenerator{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// A unique identifier for this GoGenerators.
+func (r *GoGenerators) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GoGenerators) XXX_GraphQLType() string {
+	return "GoGenerators"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GoGenerators) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GoGenerators) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GoGenerators) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+func (r *GoGenerators) UnmarshalJSON(bs []byte) error {
+	var id string
+	err := json.Unmarshal(bs, &id)
+	if err != nil {
+		return err
+	}
+	*r = GoGenerators{query: selectNode(Connect().QueryBuilder(), id, "GoGenerators")}
+	return nil
+}
+
+// Current keys, in author order.
+func (r *GoGenerators) Keys(ctx context.Context) ([]string, error) {
+	q := r.query.Select("keys")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Items in the same order as keys.
+func (r *GoGenerators) List(ctx context.Context) ([]GoGenerator, error) {
+	q := r.query.Select("list")
+
+	q = q.Select("id")
+
+	type list struct {
+		Id ID
+	}
+
+	convert := func(fields []list) []GoGenerator {
+		out := []GoGenerator{}
+
+		for i := range fields {
+			val := GoGenerator{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "GoGenerator")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []list
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Select keys from this collection. Preserve author order.
+func (r *GoGenerators) Subset(keys []string) *GoGenerators {
+	q := r.query.Select("subset")
+	q = q.Arg("keys", keys)
+
+	return &GoGenerators{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this GoGenerators as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GoGenerators) AsNode() Node {
+	return new(NodeClient).WithGraphQLQuery(r.query)
+}
+
 // A Go module rooted at a workspace-relative path.
 type GoModule struct { // go (../../:0:0)
 	query *querybuilder.Selection
@@ -1157,11 +1548,13 @@ func (r *GoModule) SkipGenerate(ctx context.Context, ws *Workspace) (bool, error
 }
 
 // Whether tests are skipped for this module.
-func (r *GoModule) SkipTest(ctx context.Context) (bool, error) { // go (../../:0:0)
+func (r *GoModule) SkipTest(ctx context.Context, ws *Workspace) (bool, error) { // go (../../:0:0)
+	assertNotNil("ws", ws)
 	if r.skipTest != nil {
 		return *r.skipTest, nil
 	}
 	q := r.query.Select("skipTest")
+	q = q.Arg("ws", ws)
 
 	var response bool
 
@@ -1419,13 +1812,6 @@ func (r *GoPackage) Binary(ws *Workspace) *File { // go (../../:0:0)
 	return new(File).WithGraphQLQuery(q)
 }
 
-// Run go generate in this package.
-func (r *GoPackage) Generate() *Changeset { // go (../../:0:0)
-	q := r.query.Select("generate")
-
-	return new(Changeset).WithGraphQLQuery(q)
-}
-
 // A unique identifier for this GoPackage.
 func (r *GoPackage) ID(ctx context.Context) (ID, error) {
 	if r.id != nil {
@@ -1527,6 +1913,15 @@ func (r *GoPackage) TestBinary(ws *Workspace) *File { // go (../../:0:0)
 	q = q.Arg("ws", ws)
 
 	return new(File).WithGraphQLQuery(q)
+}
+
+// Results of this package's selected tests, from one run of them: one file per
+// test, by its rank among them, empty when it passed, and otherwise its
+// failure. The package must have selected tests.
+func (r *GoPackage) TestResults() *Directory { // go (../../:0:0)
+	q := r.query.Select("testResults")
+
+	return new(Directory).WithGraphQLQuery(q)
 }
 
 // Tests in this package, keyed by name.
@@ -1685,15 +2080,6 @@ func (r *GoPackages) Binary(ws *Workspace) *Directory { // go (../../:0:0)
 	q = q.Arg("ws", ws)
 
 	return new(Directory).WithGraphQLQuery(q)
-}
-
-// Run go generate in the selected packages.
-func (r *GoPackages) Generate(ws *Workspace) *Changeset { // go (../../:0:0)
-	assertNotNil("ws", ws)
-	q := r.query.Select("generate")
-	q = q.Arg("ws", ws)
-
-	return new(Changeset).WithGraphQLQuery(q)
 }
 
 func (r *GoPackages) Get(key string) *GoPackage { // go (../../:0:0)
@@ -2395,86 +2781,6 @@ func (r *GoTestInputs) AsNode() Node {
 	return new(NodeClient).WithGraphQLQuery(r.query)
 }
 
-type GoTestResults struct { // go (../../:0:0)
-	query *querybuilder.Selection
-	// refetchID is set when this object is built through a field marked
-	// @reevaluate: it fetches its ID on every use, so each use evaluates that
-	// field again.
-	refetchID bool
-
-	id *ID
-}
-
-func (r *GoTestResults) WithGraphQLQuery(q *querybuilder.Selection) *GoTestResults {
-	return &GoTestResults{
-		query: q,
-		// The query's origin is unknown: it may go through a field that
-		// must be reevaluated.
-		refetchID: true,
-	}
-}
-
-// A unique identifier for this GoTestResults.
-func (r *GoTestResults) ID(ctx context.Context) (ID, error) {
-	if r.id != nil {
-		return *r.id, nil
-	}
-	q := r.query.Select("id")
-
-	var response ID
-
-	q = q.Bind(&response)
-	if r.refetchID {
-		return response, q.Execute(ctx)
-	}
-	return memoizedID(ctx, r.query, func() (ID, error) {
-		err := q.Execute(ctx)
-		return response, err
-	})
-}
-
-// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
-func (r *GoTestResults) XXX_GraphQLType() string {
-	return "GoTestResults"
-}
-
-// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
-func (r *GoTestResults) XXX_GraphQLIDType() string {
-	return "ID"
-}
-
-// XXX_GraphQLID is an internal function. It returns the underlying type ID
-func (r *GoTestResults) XXX_GraphQLID(ctx context.Context) (string, error) {
-	id, err := r.ID(ctx)
-	if err != nil {
-		return "", err
-	}
-	return string(id), nil
-}
-
-func (r *GoTestResults) MarshalJSON() ([]byte, error) {
-	id, err := r.ID(marshalCtx)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(id)
-}
-func (r *GoTestResults) UnmarshalJSON(bs []byte) error {
-	var id string
-	err := json.Unmarshal(bs, &id)
-	if err != nil {
-		return err
-	}
-	*r = GoTestResults{query: selectNode(Connect().QueryBuilder(), id, "GoTestResults")}
-	return nil
-}
-
-// AsNode returns this GoTestResults as a Node.
-// This is a local type conversion — no GraphQL call.
-func (r *GoTestResults) AsNode() Node {
-	return new(NodeClient).WithGraphQLQuery(r.query)
-}
-
 type GoTestSelection struct { // go (../../:0:0)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
@@ -2759,7 +3065,8 @@ type GoOpts struct {
 	//
 	IncludeExtraFiles []string // go (../../:0:0)
 	//
-	// Module roots to test, e.g. ["**", "!docs"]. "!" excludes.
+	// Module roots to test, e.g. ["./...", "!docs"]. "./..." is the modules go
+	// test ./... walks into, "**" every module, and "!" excludes.
 	//
 	Test []string // go (../../:0:0)
 	//

@@ -1625,20 +1625,9 @@ class Artifact(Type):
         _ctx = self._select("description", _args)
         return await _ctx.execute(str)
 
-    async def dimension_keys(
-        self, *, all: bool | None = False
-    ) -> list["ArtifactDimensionKey"]:
-        """The artifact coordinates in its source selection's visible dimensions.
-        Without a source selection, return all coordinates.
-
-        Parameters
-        ----------
-        all:
-            Return all artifact coordinates, including constant dimensions.
-        """
-        _args = [
-            Arg("all", all, False),
-        ]
+    async def dimension_keys(self) -> list["ArtifactDimensionKey"]:
+        """The keys that select this row in its matrix."""
+        _args: list[Arg] = []
         _ctx = self._select("dimensionKeys", _args)
         return await _ctx.execute_object_list(ArtifactDimensionKey)
 
@@ -1755,26 +1744,35 @@ class Artifact(Type):
         _ctx = self._select("path", _args)
         return await _ctx.execute(list[str])
 
-    async def uri(
-        self,
-        *,
-        absolute: bool | None = False,
-        dimension_keys: bool | None = True,
-        type_assertion: bool | None = False,
-    ) -> str:
-        """The artifact's DAG address, such as dag://engine-dev/playground.
+    async def type_name(self) -> str:
+        """The GraphQL type name of the artifact value.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("typeName", _args)
+        return await _ctx.execute(str)
+
+    async def uri(self, *, absolute: bool | None = False) -> str:
+        """The DAG address of this matrix row, such as
+        dag://#GolangTest.test&golang-test=TestFoo.
 
         Parameters
         ----------
         absolute:
-            Prefix the workspace's Git address and commit:
-            dag://<workspace>@<commit>:<path>. Fails if the artifact has no
-            workspace, or its workspace has no Git address.
-        dimension_keys:
-            Include the dimension keys as a query. Without them, the address
-            is a path selector.
-        type_assertion:
-            Include the artifact type in the scheme: dag+container://.
+            Include the workspace Git address and commit.
 
         Returns
         -------
@@ -1792,8 +1790,6 @@ class Artifact(Type):
         """
         _args = [
             Arg("absolute", absolute, False),
-            Arg("dimensionKeys", dimension_keys, True),
-            Arg("typeAssertion", type_assertion, False),
         ]
         _ctx = self._select("uri", _args)
         return await _ctx.execute(str)
@@ -1874,8 +1870,7 @@ class ArtifactDimension(Type):
         return await _ctx.execute(str)
 
     async def identifier(self) -> str:
-        """Collection schema type name, module, name, or a legacy selector
-        identifier.
+        """The identifier of this matrix dimension.
 
         Returns
         -------
@@ -2091,12 +2086,34 @@ class ArtifactDimensionKey(Type):
 
 
 @typecheck
-class ArtifactPath(Type):
-    """A schema path and its dimensions. The path can exist even when its
-    collections have no runtime items."""
+class ArtifactMatrix(Type):
+    """Artifacts from the same field of a collection item or module."""
+
+    async def count(self) -> int:
+        """The exact number of selected artifacts in this matrix. Resolves
+        collection keys.
+
+        Returns
+        -------
+        int
+            The `Int` scalar type represents non-fractional signed whole
+            numeric values. Int can represent values between -(2^31) and 2^31
+            - 1.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("count", _args)
+        return await _ctx.execute(int)
 
     async def description(self) -> str:
-        """The description of the field at this path.
+        """The shared description of the selected schema fields, or an empty
+        string if their descriptions differ.
 
         Returns
         -------
@@ -2117,7 +2134,8 @@ class ArtifactPath(Type):
         return await _ctx.execute(str)
 
     async def dimensions(self) -> list[str]:
-        """The dimension identifiers required by this path.
+        """The sorted dimension identifiers for this matrix, including dimensions
+        of empty collections.
 
         Returns
         -------
@@ -2138,7 +2156,7 @@ class ArtifactPath(Type):
         return await _ctx.execute(list[str])
 
     async def id(self) -> str:
-        """A unique identifier for this ArtifactPath.
+        """A unique identifier for this ArtifactMatrix.
 
         Note
         ----
@@ -2165,8 +2183,8 @@ class ArtifactPath(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
-    async def load_error(self) -> str:
-        """A module load failure for this path, or an empty string.
+    async def name(self) -> str:
+        """The full matrix name.
 
         Returns
         -------
@@ -2183,49 +2201,7 @@ class ArtifactPath(Type):
             If the API returns an error.
         """
         _args: list[Arg] = []
-        _ctx = self._select("loadError", _args)
-        return await _ctx.execute(str)
-
-    async def module_name(self) -> str:
-        """The installed module name.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("moduleName", _args)
-        return await _ctx.execute(str)
-
-    async def uri(self) -> str:
-        """The DAG address of this path, without dimension keys.
-
-        Returns
-        -------
-        str
-            The `String` scalar type represents textual data, represented as
-            UTF-8 character sequences. The String type is most often used by
-            GraphQL to represent free-form human-readable text.
-
-        Raises
-        ------
-        ExecuteTimeoutError
-            If the time to execute the query exceeds the configured timeout.
-        QueryError
-            If the API returns an error.
-        """
-        _args: list[Arg] = []
-        _ctx = self._select("uri", _args)
+        _ctx = self._select("name", _args)
         return await _ctx.execute(str)
 
 
@@ -2299,16 +2275,6 @@ class Artifacts(Type):
         _ctx = self._select("dimensionDefinitions", _args)
         return await _ctx.execute_object_list(ArtifactDimension)
 
-    async def dimension_items(self, dimension: str) -> list[Artifact]:
-        """List collection items represented in this selection. Retain the source
-        selection's visible dimensions without evaluating item values.
-        """
-        _args = [
-            Arg("dimension", dimension),
-        ]
-        _ctx = self._select("dimensionItems", _args)
-        return await _ctx.execute_object_list(Artifact)
-
     async def dimension_keys(self, dimension: str) -> list[str]:
         """List keys represented in this selection for the given dimension,
         sorted with no duplicates.
@@ -2334,13 +2300,12 @@ class Artifacts(Type):
         return await _ctx.execute(list[str])
 
     async def dimensions(self, *, all: bool | None = False) -> list[str]:
-        """List dimensions whose cells differ across selected rows. Missing cells
-        differ from present keys.
+        """List the dimensions of the selected matrix rows.
 
         Parameters
         ----------
         all:
-            List all workspace schema dimensions without runtime discovery.
+            Include dimensions of selected matrices with no rows.
 
         Returns
         -------
@@ -2501,20 +2466,12 @@ class Artifacts(Type):
         return Artifacts(_ctx)
 
     def filter_uri(self, uri: str) -> Self:
-        """Apply a DAG address as one filter: the chain of path, type, and
-        dimension-key filters it encodes.
-
-        The scheme is optional. The path may be a pattern; an empty path
-        selects all artifacts.
-
-        A module that failed to load keeps its load failure when the module
-        could hold what the address selects, as with every filter (see
-        Artifacts).
+        """Select artifacts by matrix, field path, type, and dimension keys.
 
         Parameters
         ----------
         uri:
-            A DAG address: [dag[+<type>]://][<path>][?<dimension>=<key>&...]
+            A matrix link or a path selector.
         """
         _args = [
             Arg("uri", uri),
@@ -2558,6 +2515,15 @@ class Artifacts(Type):
         _ctx = self._select("items", _args)
         return await _ctx.execute_object_list(Artifact)
 
+    async def matrices(self) -> list[ArtifactMatrix]:
+        """List matrices from the selected schema, including empty collections,
+        without resolving collection keys. Module load failures have no
+        matrix.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("matrices", _args)
+        return await _ctx.execute_object_list(ArtifactMatrix)
+
     async def modules(self) -> list["Module"]:
         """List the modules represented in this selection without evaluating
         artifact values.
@@ -2573,35 +2539,6 @@ class Artifacts(Type):
         _args: list[Arg] = []
         _ctx = self._select("one", _args)
         return Artifact(_ctx)
-
-    async def path_definitions(
-        self,
-        *,
-        absolute: bool | None = False,
-        type_assertion: bool | None = False,
-        dimension: str | None = None,
-    ) -> list[ArtifactPath]:
-        """List selected schema paths, including empty collections. Does not read
-        runtime values. Applies type keys and collection presence; collection
-        key values require items.
-
-        Parameters
-        ----------
-        absolute:
-            Prefix each address with the workspace's Git address and commit.
-        type_assertion:
-            Include the artifact type in each address scheme.
-        dimension:
-            Project paths to the items of this collection dimension. Preserve
-            parent dimensions and remove descendant dimensions.
-        """
-        _args = [
-            Arg("absolute", absolute, False),
-            Arg("typeAssertion", type_assertion, False),
-            Arg("dimension", dimension, None),
-        ]
-        _ctx = self._select("pathDefinitions", _args)
-        return await _ctx.execute_object_list(ArtifactPath)
 
     async def types(self) -> list["TypeDef"]:
         """List concrete type definitions represented in this selection, sorted
@@ -12825,8 +12762,8 @@ class LLM(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            Workspace.artifacts. A path selects that path and its children.
+            Include whole matrix addresses or path patterns, as with
+            Workspace.artifacts.
         """
         _args = [
             Arg("include", include, None),
@@ -19012,8 +18949,8 @@ class Workspace(Type):
         Parameters
         ----------
         include:
-            Only include artifacts matching these path patterns, as with
-            checks and services. A path selects that path and its children.
+            Include whole matrix addresses or path patterns. A path selects
+            itself and its children.
         """
         _args = [
             Arg("include", include, None),
@@ -21447,11 +21384,11 @@ class WorkspaceSDK(Type):
         _ctx = self._select("clients", _args)
         return await _ctx.execute_object_list(WorkspaceModule)
 
-    def generate(self) -> Changeset:
+    def generate(self) -> Generator:
         """Generate the modules and clients managed by this SDK."""
         _args: list[Arg] = []
         _ctx = self._select("generate", _args)
-        return Changeset(_ctx)
+        return Generator(_ctx)
 
     async def id(self) -> str:
         """A unique identifier for this WorkspaceSDK.
@@ -21584,7 +21521,7 @@ __all__ = [
     "ArtifactDimension",
     "ArtifactDimensionKey",
     "ArtifactDimensionKind",
-    "ArtifactPath",
+    "ArtifactMatrix",
     "Artifacts",
     "BuildArg",
     "Bytes",

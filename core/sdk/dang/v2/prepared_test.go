@@ -200,3 +200,77 @@ func testPreparedDangWaiterOutlivesCanceledPreparation(t *testing.T, cause error
 	require.Same(t, want, got)
 	require.Equal(t, 1, keptPreparedDangPrograms(t, ctx, "module"))
 }
+
+// A module whose top level only declares is evaluated once for the session's
+// calls of one compilation, which share what is built in that evaluation. Any
+// other module is evaluated for each call.
+func TestPreparedDangSharedEvaluation(t *testing.T) {
+	ctx := schemaCacheContext(t)
+	source := func(contents string) string {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(contents), 0o600))
+		return dir
+	}
+	share := func(dir string) (dang.ValueScope, *builtObjects, bool) {
+		build, err := cachedPreparedDangBuild(ctx, "shared-module", dir, func(ctx context.Context) (*dang.PreparedDirectory, error) {
+			return dang.PrepareDir(ctx, dir)
+		})
+		require.NoError(t, err)
+		env, built, shared, err := build.share(ctx, dir)
+		require.NoError(t, err)
+		return env, built, shared
+	}
+
+	const declarations = `interface Named {
+  name: String!
+}
+
+enum Color { RED }
+
+union Either = A | B
+
+type A implements Named {
+  name: String!
+  hello: String! { "hello " + name }
+}
+
+type B {
+  count: Int! = 1
+  label: String!
+
+  new(label: String! = "b") {
+    self.label = label
+    self
+  }
+}
+
+helper(n: Int!): Int! { n }
+`
+	first, edited := source(declarations), source(declarations+"\ntype C {}\n")
+	env, built, shared := share(first)
+	require.True(t, shared)
+	require.NotNil(t, built)
+	again, againBuilt, shared := share(first)
+	require.True(t, shared)
+	require.Same(t, env.(*dang.Object), again.(*dang.Object))
+	require.Same(t, built, againBuilt)
+
+	other, otherBuilt, shared := share(edited)
+	require.True(t, shared)
+	require.NotSame(t, env.(*dang.Object), other.(*dang.Object))
+	require.NotSame(t, built, otherBuilt, "what one evaluation built never reaches another's calls")
+
+	for name, contents := range map[string]string{
+		"value":          "let started: String! = \"now\"\n",
+		"computed value": "greeting: String! = \"hello\"\n",
+		"statement":      "type A {}\nassert { 1 == 1 }\n",
+		// Runs each time an object is built, so each call needs its own build.
+		"type body statement": "type A {\n  assert { 1 == 1 }\n}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, built, shared := share(source(contents))
+			require.False(t, shared)
+			require.Nil(t, built)
+		})
+	}
+}

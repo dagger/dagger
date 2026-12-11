@@ -15,11 +15,9 @@ import (
 	"github.com/vektah/gqlparser/v2/ast"
 
 	"github.com/dagger/dagger/core/artifact"
-	"github.com/dagger/dagger/core/artifact/flattening"
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/util/gitutil"
 )
 
 // ArtifactDimensionKey selects an item from a named dimension.
@@ -30,23 +28,6 @@ type ArtifactDimensionKey struct {
 
 func (*ArtifactDimensionKey) Type() *ast.Type {
 	return &ast.Type{NamedType: "ArtifactDimensionKey", NonNull: true}
-}
-
-// ArtifactPath describes a schema path without constructing its collections.
-type ArtifactPath struct {
-	ModuleName  string   `field:"true" doc:"The installed module name."`
-	URI         string   `field:"true" doc:"The DAG address of this path, without dimension keys."`
-	Description string   `field:"true" doc:"The description of the field at this path."`
-	LoadError   string   `field:"true" doc:"A module load failure for this path, or an empty string."`
-	Dimensions  []string `field:"true" doc:"The dimension identifiers required by this path."`
-}
-
-func (*ArtifactPath) Type() *ast.Type {
-	return &ast.Type{NamedType: "ArtifactPath", NonNull: true}
-}
-
-func (*ArtifactPath) TypeDescription() string {
-	return "A schema path and its dimensions. The path can exist even when its collections have no runtime items."
 }
 
 // Artifact holds a complete address and its deferred object value. The module
@@ -63,20 +44,10 @@ type Artifact struct {
 	DimensionNames map[string]string
 	Path           []string `field:"true" doc:"Ordered, literal fields to follow. Workspace main targets use their shorthand."`
 	DimensionKeys  []*ArtifactDimensionKey
-
-	dimensionDisplay *artifactDimensionDisplay
-
-	dimensionDisplaySource dagql.ObjectResult[*Artifacts]
-	TypeName               string
-	// TypeKeyName is the shortest type key that names this path among the
-	// paths with its collection dimensions (see artifact.ShortTypeKey), or
-	// empty for the full path. Addresses with item keys print it.
-	TypeKeyName  string
-	links        *artifact.Links
-	addressPlans *artifactAddressPlans
-	Directives   []string `field:"true" doc:"The directives carried by this artifact."`
-	LoadFailure  *ModuleLoadFailure
-	Node         *ModTreeNode
+	TypeName       string
+	Directives     []string `field:"true" doc:"The directives carried by this artifact."`
+	LoadFailure    *ModuleLoadFailure
+	Node           *ModTreeNode
 	// Workspace is the workspace that supplied the artifact: its address is
 	// relative to it, and it names the artifact's identity. Unset for a
 	// bound artifact.
@@ -93,9 +64,6 @@ type Artifact struct {
 // rewrites those wrappers, including the module tree's parent chain.
 func (a *Artifact) Clone() *Artifact {
 	copy := *a
-	if a.dimensionDisplay != nil {
-		copy.dimensionDisplay = &artifactDimensionDisplay{Dimensions: slices.Clone(a.dimensionDisplay.Dimensions)}
-	}
 	parent := &copy.Node
 	for node := a.Node; node != nil; node = node.Parent {
 		cloned := *node
@@ -110,22 +78,7 @@ func (*Artifact) TypeDescription() string {
 	return "One workspace value with a complete path and all required dimension keys. Reading metadata does not evaluate the value. Different addresses remain distinct even if they return the same object."
 }
 
-// ArtifactURIOpts selects the parts of an artifact's DAG address.
-type ArtifactURIOpts struct {
-	Absolute      bool
-	DimensionKeys bool
-	TypeAssertion bool
-
-	Canonical bool
-	// Full prints the full path in the type key instead of its shortest
-	// unambiguous name in the loaded workspace (see TypeKeyName). A schema
-	// change can alter the short name, so persisted selectors use the full path.
-	Full bool
-}
-
 // IsCollectionItem reports whether the artifact runs under a collection member.
-// Inspect the receiver path, not address keys: a legacy whole-collection check
-// can retain selected keys without executing as an individual item.
 func (a *Artifact) IsCollectionItem() bool {
 	for node := a.Node; node != nil; node = node.Parent {
 		if node.CollectionDimension != nil && node.CollectionKey != nil {
@@ -135,59 +88,23 @@ func (a *Artifact) IsCollectionItem() bool {
 	return false
 }
 
-// URI is the artifact's DAG address. See hack/designs/collections-issue.md,
-// section 4.
-func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
-	var keys []dagaddress.Pair
-	var dimensions []string
-	if opts.DimensionKeys {
-		keys, dimensions = a.uriDimensionKeys(opts.Canonical)
+// URI returns the address of this row in its workspace.
+func (a *Artifact) URI(absolute bool) (string, error) {
+	addr := &dagaddress.Address{HasScheme: true, Matrix: a.MatrixName()}
+	if addr.Matrix == "" {
+		addr.Path = strings.Join(a.Path, "/")
+		if a.TypeName != "" {
+			addr.Query = []dagaddress.Pair{{Dimension: "type:" + a.TypeName, Key: "/" + addr.Path, HasKey: true}}
+		}
+	} else {
+		for _, key := range a.MatrixDimensionKeys() {
+			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName(key.Dimension), Key: key.Key, HasKey: true})
+		}
+		for _, d := range a.Node.MatrixShape.Absent {
+			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName(d), Absent: true})
+		}
 	}
-	addr := &dagaddress.Address{HasScheme: true}
-	path := strings.Join(a.Path, "/")
-	shortCanonical := opts.Canonical && !opts.Full
-	usePlan := shortCanonical && opts.DimensionKeys && a.addressPlan(opts.TypeAssertion) != nil
-	switch {
-	case usePlan:
-		for _, selector := range a.addressPlan(opts.TypeAssertion).Selectors {
-			selector.Dimension = a.dimensionName(selector.Dimension)
-			addr.Query = append(addr.Query, selector)
-		}
-		keys = nil
-	case shortCanonical:
-		addr.Path = path
-		var link *artifact.Link
-		if a.links != nil {
-			link = a.links.Untyped
-			if opts.TypeAssertion {
-				link = a.links.Typed
-			}
-		}
-		if !opts.TypeAssertion && a.TypeName != "" && (link == nil || link.TypeKey != "") {
-			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: "type:" + a.TypeName, Key: "/" + path, HasKey: true})
-		}
-		if link != nil && link.ExactDimensions {
-			for i := range keys {
-				keys[i].Dimension = dimensions[i]
-			}
-		}
-	case a.TypeName == "":
-		addr.Path = path
-	default:
-		key := path
-		if !opts.Full && a.TypeKeyName != "" && len(dimensions) > 0 && slices.Equal(dimensions, a.projectedDimensions()) {
-			key = a.TypeKeyName
-		}
-		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: a.dimensionName("type:" + a.TypeName), Key: key, HasKey: true})
-	}
-	if opts.Canonical && !usePlan && a.links != nil {
-		a.addCanonicalURIQualifiers(addr, opts)
-	}
-	addr.Query = append(addr.Query, keys...)
-	if opts.TypeAssertion {
-		addr.Types = []string{ArtifactTypeName(a.TypeName)}
-	}
-	if opts.Absolute {
+	if absolute {
 		if a.Workspace.Self() == nil {
 			return "", fmt.Errorf("%s has no absolute address: it is not a workspace artifact", addr.String())
 		}
@@ -202,69 +119,17 @@ func (a *Artifact) URI(opts ArtifactURIOpts) (string, error) {
 	return addr.String(), nil
 }
 
-func (a *Artifact) uriDimensionKeys(canonical bool) ([]dagaddress.Pair, []string) {
-	var keys []dagaddress.Pair
-	var dimensions []string
-	coordinates := a.DimensionKeys
-	if canonical {
-		coordinates = a.CanonicalDimensionKeys()
+func (a *Artifact) StaleGenerator() *Artifact {
+	node := a.Node.ArtifactArgumentNode()
+	if node == a.Node || len(a.Path) == 0 {
+		return nil
 	}
-	for _, key := range coordinates {
-		if artifact.IsStaticDimension(key.Dimension) {
-			continue
-		}
-		keys = append(keys, dagaddress.Pair{Dimension: a.dimensionName(key.Dimension), Key: key.Key, HasKey: true})
-		if !slices.Contains(dimensions, key.Dimension) {
-			dimensions = append(dimensions, key.Dimension)
-		}
-	}
-	return keys, dimensions
-}
-
-func (a *Artifact) addCanonicalURIQualifiers(addr *dagaddress.Address, opts ArtifactURIOpts) {
-	absent, presence, module := a.links.UntypedAbsent, a.links.UntypedPresence, a.links.UntypedModule
-	if opts.TypeAssertion {
-		absent, presence, module = a.links.TypedAbsent, a.links.TypedPresence, a.links.TypedModule
-	}
-	if module {
-		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: artifact.ModuleDimension, Key: a.ModuleName, HasKey: a.ModuleName != "", Absent: a.ModuleName == ""})
-	}
-	if !opts.DimensionKeys {
-		for _, id := range presence {
-			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id})
-		}
-	}
-	for _, id := range absent {
-		addr.Query = append(addr.Query, dagaddress.Pair{Dimension: id, Absent: true})
-	}
-}
-
-// StaleArtifact is the staleness check of a generator artifact: a Check at the
-// generator's path plus stale, with the generator's keys. It prints the full
-// path in its type key, which names it whatever the loaded scope.
-func (a *Artifact) StaleArtifact() *Artifact {
-	stale := a.Clone()
-	stale.Path = append(slices.Clone(a.Path), "stale")
-	stale.TypeName = "Check"
-	stale.TypeKeyName = ""
-	stale.links = nil
-	if a.links != nil {
-		stale.links = a.links.Stale
-	}
-	stale.addressPlans = nil
-	stale.setStaticDimensions()
-	return stale
-}
-
-// projectedDimensions are the collection dimensions a projected address keys.
-func (a *Artifact) projectedDimensions() []string {
-	var dimensions []string
-	for _, dim := range a.DimensionDefinitions() {
-		if !artifact.IsStaticDimension(dim.Identifier) && !slices.Contains(dimensions, dim.Identifier) {
-			dimensions = append(dimensions, dim.Identifier)
-		}
-	}
-	return dimensions
+	parent := *a
+	parent.Node = node
+	parent.Path = a.Path[:len(a.Path)-1]
+	parent.TypeName, parent.Directives = "Generator", node.Directives
+	parent.setStaticDimensions()
+	return &parent
 }
 
 // Description is the description of the field that supplies the artifact. A
@@ -293,48 +158,6 @@ func (a *Artifact) Description() string {
 		}
 	}
 	return a.Node.Description
-}
-
-// PathDefinitions lists the entries' schema paths, one per address (without
-// dimension keys), sorted by address. It reads no runtime values: apply
-// SchemaSelection first so the selection's filters are bound.
-func (a *Artifacts) PathDefinitions(opts ArtifactURIOpts) ([]*ArtifactPath, error) {
-	opts.DimensionKeys = false
-	paths := map[string]*ArtifactPath{}
-	for _, entry := range a.Entries {
-		uri, err := entry.URI(opts)
-		if err != nil {
-			return nil, err
-		}
-		path := paths[uri]
-		if path == nil {
-			path = &ArtifactPath{ModuleName: entry.ModuleName, URI: uri, Description: entry.Description(), Dimensions: []string{}}
-			paths[uri] = path
-		}
-		if entry.LoadFailure != nil {
-			path.LoadError = entry.LoadFailure.Message
-		}
-		for _, dimension := range entry.DimensionDefinitions() {
-			identifier := dimension.Identifier
-			if opts.Canonical {
-				switch dimension.Kind {
-				case "COLLECTION":
-					identifier = dimension.CollectionType
-				case "TYPE":
-					identifier = artifact.NameDimension
-				}
-			}
-			if !slices.Contains(path.Dimensions, identifier) {
-				path.Dimensions = append(path.Dimensions, identifier)
-			}
-		}
-	}
-	result := make([]*ArtifactPath, 0, len(paths))
-	for _, path := range paths {
-		result = append(result, path)
-	}
-	slices.SortFunc(result, func(a, b *ArtifactPath) int { return strings.Compare(a.URI, b.URI) })
-	return result, nil
 }
 
 // artifactReferenceChainKey carries the chain of artifact references being
@@ -372,39 +195,29 @@ func (ws *Workspace) GitAddress() (address, commit string, err error) {
 	if !ok || ref.Self() == nil {
 		return "", "", fmt.Errorf("workspace %s has no Git address", ws.Address)
 	}
-	// The address is <cloneRef>[/<subdir>]@<version>; the version is what the
-	// user requested, and the ref carries the commit it resolved to.
-	urls, err := gitutil.ParseCloneURL(ws.Address)
-	if err != nil {
-		return "", "", fmt.Errorf("parse workspace Git address: %w", err)
-	}
-	location := urls[0]
-	address = workspace.NormalizeGitRemote(location.Remote())
-	if address == "" {
-		return "", "", fmt.Errorf("workspace %s has no Git address", ws.Address)
-	}
-	if gitRef := ref.Self().Ref; gitRef != nil && gitutil.IsCommitSHA(gitRef.SHA) {
+	if gitRef := ref.Self().Ref; gitRef != nil {
 		commit = gitRef.SHA
-	} else if location.Fragment != nil && gitutil.IsCommitSHA(location.Fragment.Ref) {
-		commit = location.Fragment.Ref
-	} else {
-		return "", "", fmt.Errorf("workspace %s is not pinned to a commit", ws.Address)
 	}
-	return address, commit, nil
+	return workspace.PinnedGitAddress(ws.Address, commit)
 }
 
 type ArtifactDimensionFilter struct {
-	Dimension string
-	Keys      []string
-	Absent    bool
+	Dimension  string
+	Keys       []string
+	Absent     bool
+	MatrixKeys bool `json:",omitempty"`
 }
 
 // ArtifactSelector records the filters applied to a selection, so the
 // selection can be printed as one DAG address. Nil slices are unfiltered.
 type ArtifactSelector struct {
+	Matrix          string   `json:",omitempty"`
+	IncludeMatrices []string `json:",omitempty"`
 	// Paths lists path patterns; an artifact matches any of them. An empty
 	// non-nil list matches nothing.
 	Paths []string
+	// PartialPaths marks a metadata filter that kept only some artifacts at one path.
+	PartialPaths bool `json:",omitempty"`
 	// Types lists GraphQL type names; an artifact matches any of them. An
 	// empty non-nil list matches nothing.
 	Types []string
@@ -470,13 +283,16 @@ func (a *Artifacts) filter(matches func(*Artifact) bool) *Artifacts {
 
 func (sel ArtifactSelector) clone() ArtifactSelector {
 	cloned := ArtifactSelector{
+		Matrix:          sel.Matrix,
+		IncludeMatrices: slices.Clone(sel.IncludeMatrices),
 		Paths:           slices.Clone(sel.Paths),
+		PartialPaths:    sel.PartialPaths,
 		Types:           slices.Clone(sel.Types),
 		CollectionPaths: slices.Clone(sel.CollectionPaths),
 		ExcludedURIs:    slices.Clone(sel.ExcludedURIs),
 	}
 	for _, dim := range sel.Dimensions {
-		cloned.Dimensions = append(cloned.Dimensions, ArtifactDimensionFilter{Dimension: dim.Dimension, Keys: slices.Clone(dim.Keys), Absent: dim.Absent})
+		cloned.Dimensions = append(cloned.Dimensions, ArtifactDimensionFilter{Dimension: dim.Dimension, Keys: slices.Clone(dim.Keys), Absent: dim.Absent, MatrixKeys: dim.MatrixKeys})
 	}
 	for _, group := range sel.DimensionAlternatives {
 		cloned.DimensionAlternatives = append(cloned.DimensionAlternatives, slices.Clone(group))
@@ -497,11 +313,31 @@ func (a *Artifacts) exactPaths() []string {
 	return slices.Compact(paths)
 }
 
+func (a *Artifacts) recordSelectedPaths(parent *Artifacts) {
+	if len(a.Entries) == len(parent.Entries) {
+		return
+	}
+	a.Selector.Paths = a.exactPaths()
+	remaining := map[string]int{}
+	for _, item := range parent.Entries {
+		remaining[strings.Join(item.Path, "/")]++
+	}
+	for _, item := range a.Entries {
+		remaining[strings.Join(item.Path, "/")]--
+	}
+	for _, path := range a.Selector.Paths {
+		if remaining[path] > 0 {
+			a.Selector.PartialPaths = true
+			break
+		}
+	}
+}
+
 func (a *Artifacts) FilterDirectives(directives []string, exclude bool) *Artifacts {
 	selected := a.filter(func(artifact *Artifact) bool {
 		return slices.ContainsFunc(artifact.Directives, func(dir string) bool { return slices.Contains(directives, dir) }) != exclude
 	})
-	selected.Selector.Paths = selected.exactPaths()
+	selected.recordSelectedPaths(a)
 	return selected
 }
 
@@ -521,7 +357,7 @@ func (a *Artifacts) filterTypes(types []string, exclude, keepLoadFailures bool) 
 		return slices.Contains(types, artifact.TypeName) != exclude
 	})
 	if exclude {
-		selected.Selector.Paths = selected.exactPaths()
+		selected.recordSelectedPaths(a)
 		return selected
 	}
 	if a.Selector.Types == nil {
@@ -544,7 +380,7 @@ func (a *Artifacts) FilterParentTypes(types []string, exclude bool) *Artifacts {
 		}
 		return match != exclude
 	})
-	selected.Selector.Paths = selected.exactPaths()
+	selected.recordSelectedPaths(a)
 	return selected
 }
 
@@ -556,7 +392,7 @@ func (a *Artifacts) FilterParentDirectives(directives []string, exclude bool) *A
 		}
 		return match != exclude
 	})
-	selected.Selector.Paths = selected.exactPaths()
+	selected.recordSelectedPaths(a)
 	return selected
 }
 
@@ -641,14 +477,7 @@ func (a *Artifact) WorkspaceContext(ctx context.Context) (context.Context, error
 	if ws.Self() == nil {
 		ws = a.ContextWorkspace
 	}
-	if ws.Self() == nil {
-		return ctx, nil
-	}
-	ctx, err := WorkspaceClientContext(ctx, ws.Self())
-	if err != nil {
-		return nil, err
-	}
-	return WorkspaceToContext(ctx, ws), nil
+	return withWorkspaceForEvaluation(ctx, ws)
 }
 
 func (a *Artifacts) WithoutArtifacts(other *Artifacts) (*Artifacts, error) {
@@ -668,7 +497,7 @@ func (a *Artifacts) WithoutArtifacts(other *Artifacts) (*Artifacts, error) {
 		}
 		return !excluded[key]
 	})
-	selected.Selector.Paths = selected.exactPaths()
+	selected.recordSelectedPaths(a)
 	return selected, matchErr
 }
 
@@ -798,11 +627,36 @@ func (a *Artifacts) WithoutDimensions(dimensions []string) *Artifacts {
 }
 
 func (a *Artifacts) FilterDimensionKeys(dimension string, keys []string) *Artifacts {
+	return a.filterDimensionKeys(dimension, keys, false)
+}
+
+func (a *Artifacts) FilterMatrixKeys(dimension string, keys []string) *Artifacts {
+	if id, err := a.ResolveDimension(dimension); err == nil && strings.HasPrefix(id, "type:") {
+		// A filter selects every matching suffix. Store exact keys when a full
+		// path is also a suffix, so its URI replays the same selection.
+		paths := a.AllPaths.Candidates(id, nil, nil)
+		var resolved []string
+		for _, key := range keys {
+			matches := artifact.MatchTypeKey(paths, key)
+			if len(matches) > 1 && slices.Contains(matches, key) {
+				for _, match := range matches {
+					resolved = append(resolved, "/"+match)
+				}
+			} else {
+				resolved = append(resolved, key)
+			}
+		}
+		keys = resolved
+	}
+	return a.filterDimensionKeys(dimension, keys, true)
+}
+
+func (a *Artifacts) filterDimensionKeys(dimension string, keys []string, matrix bool) *Artifacts {
 	selected := a.filter(func(*Artifact) bool { return true })
 	if keys == nil {
 		keys = []string{}
 	}
-	selected.Selector.addDimension(ArtifactDimensionFilter{Dimension: dimension, Keys: slices.Clone(keys)})
+	selected.Selector.addDimension(ArtifactDimensionFilter{Dimension: dimension, Keys: slices.Clone(keys), MatrixKeys: matrix})
 	return selected
 }
 
@@ -811,7 +665,7 @@ func (a *Artifacts) FilterDimensionKeys(dimension string, keys []string) *Artifa
 func (sel *ArtifactSelector) addDimension(filter ArtifactDimensionFilter) {
 	filter.Keys = slices.Clone(filter.Keys)
 	for i, existing := range sel.Dimensions {
-		if existing.Dimension != filter.Dimension || existing.Absent != filter.Absent {
+		if existing.Dimension != filter.Dimension || existing.Absent != filter.Absent || existing.MatrixKeys != filter.MatrixKeys {
 			continue
 		}
 		switch {
@@ -824,98 +678,6 @@ func (sel *ArtifactSelector) addDimension(filter ArtifactDimensionFilter) {
 		return
 	}
 	sel.Dimensions = append(sel.Dimensions, filter)
-}
-
-func (a *Artifacts) RepresentedDimensions() []string {
-	names := map[string]struct{}{}
-	for _, artifact := range a.Entries {
-		for _, key := range artifact.DimensionKeys {
-			names[key.Dimension] = struct{}{}
-		}
-	}
-	return slices.Sorted(maps.Keys(names))
-}
-
-func (a *Artifacts) Dimensions() []string {
-	rows := make([][]flattening.Coordinate, len(a.Entries))
-	for i, entry := range a.Entries {
-		rows[i] = entry.CanonicalCoordinates()
-	}
-	return artifact.VisibleDimensions(rows)
-}
-
-func (a *Artifacts) SchemaDimensions() []string {
-	dims := a.AllDimensions
-	if dims == nil {
-		dims = a.DimensionDefinitions()
-	}
-	names := map[string]struct{}{}
-	for _, dim := range dims {
-		switch {
-		case dim.Kind == "COLLECTION" && dim.CollectionType != "":
-			names[dim.CollectionType] = struct{}{}
-		case dim.Identifier == artifact.ModuleDimension:
-			names[dim.Identifier] = struct{}{}
-		case dim.Identifier == artifact.NameDimension, strings.HasPrefix(dim.Identifier, "type:"):
-			names[artifact.NameDimension] = struct{}{}
-		}
-	}
-
-	if a.AllDimensions == nil {
-		for _, entry := range a.Entries {
-			for _, coordinate := range entry.CanonicalCoordinates() {
-				names[coordinate.Dimension] = struct{}{}
-			}
-		}
-	}
-	return slices.Sorted(maps.Keys(names))
-}
-
-type artifactDimensionDisplay struct{ Dimensions []string }
-
-func (a *Artifact) WithDimensionDisplay(dimensions []string) *Artifact {
-	result := a.Clone()
-	result.dimensionDisplay = &artifactDimensionDisplay{Dimensions: slices.Clone(dimensions)}
-	result.dimensionDisplaySource = dagql.ObjectResult[*Artifacts]{}
-	return result
-}
-
-func (a *Artifact) WithDimensionDisplaySource(source dagql.ObjectResult[*Artifacts]) *Artifact {
-	result := a.Clone()
-	result.dimensionDisplay = nil
-	result.dimensionDisplaySource = source
-	return result
-}
-
-func (a *Artifact) DimensionDisplaySource() dagql.ObjectResult[*Artifacts] {
-	return a.dimensionDisplaySource
-}
-
-func (a *Artifact) DisplayDimensionKeys(all bool) []*ArtifactDimensionKey {
-	result := make([]*ArtifactDimensionKey, 0, len(a.DimensionKeys))
-	for _, key := range a.CanonicalDimensionKeys() {
-		if all || a.dimensionDisplay == nil || slices.Contains(a.dimensionDisplay.Dimensions, key.Dimension) {
-			copy := *key
-			result = append(result, &copy)
-		}
-	}
-	return result
-}
-
-func (a *Artifacts) DimensionKeys(dimension string) []string {
-	keys := map[string]struct{}{}
-	for _, artifact := range a.Entries {
-		coordinates := artifact.CanonicalDimensionKeys()
-		if strings.HasPrefix(dimension, "/") || strings.HasPrefix(dimension, "type:") {
-			coordinates = artifact.DimensionKeys
-		}
-		for _, key := range coordinates {
-			if key.Dimension == dimension {
-				keys[key.Key] = struct{}{}
-			}
-		}
-	}
-	return slices.Sorted(maps.Keys(keys))
 }
 
 // FilterURI applies a DAG address as one filter: the chain of path, type, and
@@ -944,6 +706,21 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 		selected = a.filter(func(artifact *Artifact) bool { return artifact.Workspace.Self() != nil })
 		selected.Selector.Paths = selected.exactPaths()
 	}
+	if addr.Matrix != "" {
+		conflict := selected.Selector.Matrix != "" && selected.Selector.Matrix != addr.Matrix
+		scoped := slices.ContainsFunc(addr.Query, func(p dagaddress.Pair) bool {
+			return p.Dimension == artifact.ModuleDimension && p.HasKey
+		})
+		// A different installation can supply the same matrix as the failed one.
+		keepFailures := !exact && !conflict && (scoped || selected.missingMatrix([]string{addr.Matrix}))
+		selected = selected.filter(func(e *Artifact) bool {
+			return e.MatrixName() == addr.Matrix || keepFailures && e.LoadFailure != nil
+		})
+		if conflict {
+			selected.Selector.Paths = []string{}
+		}
+		selected.Selector.Matrix = addr.Matrix
+	}
 	if addr.Path != "" {
 		var err error
 		selected, err = selected.FilterPattern(addr.Path)
@@ -960,18 +737,119 @@ func (a *Artifacts) filterURI(addr *dagaddress.Address, exact bool) (*Artifacts,
 		} else if filter.Keys == nil {
 			selected = selected.FilterDimensions([]string{filter.Dimension})
 		} else {
-			selected = selected.FilterDimensionKeys(filter.Dimension, filter.Keys)
+			selected = selected.filterDimensionKeys(filter.Dimension, filter.Keys, addr.Matrix != "")
 		}
 	}
 	return selected, nil
 }
 
+func (a *Artifacts) selectorForURI() (ArtifactSelector, error) {
+	sel := a.Selector.clone()
+	for _, uri := range sel.ExcludedURIs {
+		excluded, err := dagaddress.Parse(uri)
+		if err != nil {
+			return sel, err
+		}
+		if sel.Matrix == "" || excluded.Matrix == "" || excluded.Matrix == sel.Matrix {
+			return sel, fmt.Errorf("one DAG address cannot express exclusion of %s", uri)
+		}
+	}
+	if sel.PartialPaths && len(sel.Paths) != 0 {
+		return sel, fmt.Errorf("one DAG address cannot express a filter that selects only some artifacts at the same path")
+	}
+	if len(sel.IncludeMatrices) > 0 && (!a.CompleteSchema || !slices.Contains(sel.IncludeMatrices, sel.Matrix)) {
+		return sel, fmt.Errorf("one DAG address cannot express a union of matrices and paths")
+	}
+	if sel.Matrix == "" && !slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys }) {
+		return sel, nil
+	}
+	return a.qualifyMatrixSelector(sel)
+}
+
+func (a *Artifacts) qualifyMatrixSelector(sel ArtifactSelector) (ArtifactSelector, error) {
+	installs := map[string]map[string]bool{}
+	for _, root := range a.CollectionRoots {
+		node := root.Node
+		if node == nil || node.CollectionDimension == nil {
+			continue
+		}
+		id := node.CollectionDimension.CollectionType
+		if installs[id] == nil {
+			installs[id] = map[string]bool{}
+		}
+		installs[id][node.CollectionInstall] = true
+	}
+	qualified := func(f ArtifactDimensionFilter) bool {
+		prefixes := installs[f.Dimension]
+		return f.Keys != nil && (len(prefixes) > 1 || len(prefixes) == 1 && !prefixes[""])
+	}
+	if sel.Matrix == "" && slices.ContainsFunc(sel.Dimensions, func(f ArtifactDimensionFilter) bool { return f.MatrixKeys && qualified(f) }) {
+		selected, err := a.SchemaSelection()
+		if err != nil {
+			return sel, err
+		}
+		if len(selected.Entries) == 0 {
+			sel.Paths = []string{}
+			return sel, nil
+		}
+		sel.Matrix = selected.Entries[0].MatrixName()
+		if sel.Matrix == "" || slices.ContainsFunc(selected.Entries, func(e *Artifact) bool { return e.MatrixName() != sel.Matrix }) {
+			return sel, fmt.Errorf("one DAG address cannot express install-qualified keys across multiple matrices")
+		}
+	}
+	if sel.Matrix == "" {
+		return sel, nil
+	}
+	if len(sel.Paths) > 0 {
+		return sel, fmt.Errorf("one DAG address cannot express both a matrix and a path filter")
+	}
+	filters := sel.Dimensions
+	sel.Dimensions = nil
+	for _, f := range filters {
+		if !f.MatrixKeys && qualified(f) {
+			keys := f.Keys
+			f.Keys = []string{}
+			for _, prefix := range slices.Sorted(maps.Keys(installs[f.Dimension])) {
+				for _, k := range keys {
+					if prefix != "" {
+						k = prefix + "." + k
+					}
+					f.Keys = append(f.Keys, k)
+				}
+			}
+		}
+		f.MatrixKeys = true
+		sel.addDimension(f)
+	}
+	return sel, nil
+}
+
+// A complete matrix can make a type filter redundant, including on empty collections.
+func (a *Artifacts) matrixSelectsOnly(matrix string, types []string) bool {
+	if matrix == "" || len(types) == 0 || !a.CompleteSchema {
+		return false
+	}
+	found := false
+	for _, path := range a.AllPaths {
+		if path.Matrix == matrix {
+			if !slices.Contains(types, strings.TrimPrefix(path.Type, "type:")) {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
 // URI is the selector for the whole selection: filterUri(uri) selects the
 // same set. Include patterns and chained filters are normalized; an empty
 // selection prints as the empty alternation "{}".
-func (a *Artifacts) URI() string {
-	sel := a.Selector
-	addr := &dagaddress.Address{HasScheme: true}
+func (a *Artifacts) URI() (string, error) {
+	sel, err := a.selectorForURI()
+	if err != nil {
+		return "", err
+	}
+	addr := &dagaddress.Address{HasScheme: true, Matrix: sel.Matrix}
 	empty := sel.Paths != nil && len(sel.Paths) == 0 || sel.Types != nil && len(sel.Types) == 0
 	for _, dim := range sel.Dimensions {
 		if dim.Keys != nil && len(dim.Keys) == 0 {
@@ -979,12 +857,22 @@ func (a *Artifacts) URI() string {
 		}
 	}
 	if empty {
+		addr.Matrix = ""
 		addr.Path = "{}"
-		return addr.String()
+		return addr.String(), nil
+	}
+	if a.matrixSelectsOnly(sel.Matrix, sel.Types) {
+		sel.Types = nil
 	}
 	for _, typ := range slices.Sorted(slices.Values(sel.Types)) {
 		if name := ArtifactTypeName(typ); !slices.Contains(addr.Types, name) {
 			addr.Types = append(addr.Types, name)
+		}
+	}
+	for _, d := range a.AllDimensions {
+		typ, ok := strings.CutPrefix(d.Identifier, "type:")
+		if ok && slices.Contains(addr.Types, ArtifactTypeName(typ)) && !slices.Contains(sel.Types, typ) {
+			return "", fmt.Errorf("one DAG address cannot distinguish the selected GraphQL types from %q", typ)
 		}
 	}
 	switch len(sel.Paths) {
@@ -999,7 +887,14 @@ func (a *Artifacts) URI() string {
 	default:
 		addr.Path = "{" + strings.Join(sel.Paths, ",") + "}"
 	}
+	var names map[string]string
+	if addr.Matrix != "" {
+		names = a.displayNames()
+	}
 	for _, dim := range sel.Dimensions {
+		if name := names[dim.Dimension]; name != "" {
+			dim.Dimension = name
+		}
 		if dim.Absent {
 			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: dim.Dimension, Absent: true})
 			continue
@@ -1012,7 +907,7 @@ func (a *Artifacts) URI() string {
 			addr.Query = append(addr.Query, dagaddress.Pair{Dimension: dim.Dimension, Key: key, HasKey: true})
 		}
 	}
-	return addr.String()
+	return addr.String(), nil
 }
 
 // ErrNoArtifactMatch reports a selection that requires one artifact and has
@@ -1021,27 +916,32 @@ var ErrNoArtifactMatch = errors.New("no artifact matches")
 
 // One requires exactly one artifact. Several matches are listed, one address
 // per line, so the caller can copy the correct one.
-func (a *Artifacts) One() (*Artifact, error) {
+func (a *Artifacts) One(ctx context.Context) (*Artifact, error) {
+	if len(a.Entries) == 1 {
+		return a.Entries[0].Clone(), nil
+	}
+	label, err := a.URI()
+	if err != nil {
+		label = "selection"
+	}
 	switch len(a.Entries) {
-	case 1:
-		return a.Entries[0].WithDimensionDisplay(a.Dimensions()), nil
 	case 0:
-		return nil, fmt.Errorf("%w %s", ErrNoArtifactMatch, a.URI())
+		return nil, fmt.Errorf("%w %s", ErrNoArtifactMatch, label)
 	default:
 		lines := make([]string, 0, len(a.Entries))
 		for _, artifact := range a.Entries {
-			uri, err := artifact.URI(ArtifactURIOpts{DimensionKeys: true})
+			uri, err := artifact.URI(false)
 			if err != nil {
 				return nil, err
 			}
 			lines = append(lines, uri)
 		}
-		return nil, fmt.Errorf("%s matches %d artifacts:\n%s", a.URI(), len(a.Entries), strings.Join(lines, "\n"))
+		return nil, fmt.Errorf("%s matches %d artifacts:\n%s", label, len(a.Entries), strings.Join(lines, "\n"))
 	}
 }
 
 // AssertType checks a type assertion from a DAG address against this artifact.
-func (a *Artifact) AssertType(types []string) error {
+func (a *Artifact) AssertType(ctx context.Context, types []string) error {
 	if len(types) == 0 || slices.Contains(types, ArtifactTypeName(a.TypeName)) {
 		return nil
 	}
@@ -1050,27 +950,27 @@ func (a *Artifact) AssertType(types []string) error {
 		// show that it has no artifact of the asserted type.
 		return errors.New(a.LoadFailure.Message)
 	}
-	uri, err := a.URI(ArtifactURIOpts{DimensionKeys: true})
+	uri, err := a.URI(false)
 	if err != nil {
 		return err
 	}
 	return fmt.Errorf("%s is a %s, not %s", uri, a.TypeName, strings.Join(types, " or "))
 }
 
-func (a *Artifacts) ResolveURI(ctx context.Context, addr *dagaddress.Address, expand func(context.Context, *Artifacts) (*Artifacts, error)) (*Artifact, error) {
+func (a *Artifacts) ResolveURI(ctx context.Context, addr *dagaddress.Address) (*Artifact, error) {
 	// Resolution names one artifact; a load failure is not it.
 	selected, err := a.filterURI(addr, true)
 	if err != nil {
 		return nil, err
 	}
-	selected, err = expand(ctx, selected)
+	selected, err = selected.Expand(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if len(selected.Entries) == 0 {
 		return nil, a.noArtifactMatches(addr)
 	}
-	return selected.One()
+	return selected.One(ctx)
 }
 
 // noArtifactMatches reports an address that resolves to nothing, naming the
@@ -1211,26 +1111,21 @@ func ArtifactNodes(ctx context.Context, root *ModTreeNode) ([]*ModTreeNode, erro
 // Persist both individual artifacts and selections. One tree encoding shares
 // module and type references across all entries in a selection.
 type persistedArtifact struct {
-	ModuleName             string
-	DimensionNames         map[string]string
-	LoadFailure            *ModuleLoadFailure
-	Path                   []string
-	DimensionKeys          []*ArtifactDimensionKey
-	TypeName               string
-	TypeKeyName            string                    `json:",omitempty"`
-	DimensionDisplay       *artifactDimensionDisplay `json:",omitempty"`
-	DimensionDisplaySource uint64                    `json:",omitempty"`
-	AddressPlans           *artifactAddressPlans     `json:",omitempty"`
-	Links                  *artifact.Links           `json:",omitempty"`
-	Directives             []string
-	Node                   int
-	Workspace              uint64
+	ModuleName     string
+	DimensionNames map[string]string
+	LoadFailure    *ModuleLoadFailure
+	Path           []string
+	DimensionKeys  []*ArtifactDimensionKey
+	TypeName       string
+	Directives     []string
+	Node           int
+	Workspace      uint64
 	// ContextWorkspace is Artifact.ContextWorkspace; zero when unset.
 	ContextWorkspace uint64                 `json:",omitempty"`
 	View             *persistedArtifactView `json:",omitempty"`
 }
 
-const artifactSnapshotVersion = 5
+const artifactSnapshotVersion = 6
 
 type persistedArtifacts struct {
 	Version         int
@@ -1248,11 +1143,8 @@ func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact
 	payload := persistedArtifacts{Version: artifactSnapshotVersion, Selector: selector, AllDimensions: allDimensions, AllPaths: allPaths, CompleteSchema: completeSchema}
 	for i, group := range [][]*Artifact{entries, roots} {
 		for _, a := range group {
-			p := persistedArtifact{ModuleName: a.ModuleName, LoadFailure: a.LoadFailure, Path: a.Path, DimensionKeys: a.DimensionKeys, TypeName: a.TypeName, TypeKeyName: a.TypeKeyName, Directives: a.Directives}
+			p := persistedArtifact{ModuleName: a.ModuleName, LoadFailure: a.LoadFailure, Path: a.Path, DimensionKeys: a.DimensionKeys, TypeName: a.TypeName, Directives: a.Directives}
 			p.DimensionNames = a.DimensionNames
-			p.DimensionDisplay = a.dimensionDisplay
-			p.Links = a.links
-			p.AddressPlans = a.addressPlans
 			var err error
 			p.View, err = a.View.encode(enc)
 			if err != nil {
@@ -1270,12 +1162,6 @@ func encodeArtifacts(enc *dagql.PersistEncodeContext, entries, roots []*Artifact
 			}
 			if a.ContextWorkspace.Self() != nil {
 				p.ContextWorkspace, err = encodePersistedObjectRef(enc, a.ContextWorkspace, "artifact context workspace")
-				if err != nil {
-					return dagql.PersistedObjectEncoding{}, err
-				}
-			}
-			if a.dimensionDisplaySource.Self() != nil {
-				p.DimensionDisplaySource, err = encodePersistedObjectRef(enc, a.dimensionDisplaySource, "artifact dimension display source")
 				if err != nil {
 					return dagql.PersistedObjectEncoding{}, err
 				}
@@ -1305,15 +1191,12 @@ func decodeArtifacts(ctx context.Context, dec *dagql.PersistDecodeContext, raw j
 	result := &Artifacts{Selector: payload.Selector, AllDimensions: payload.AllDimensions, AllPaths: payload.AllPaths, CompleteSchema: payload.CompleteSchema}
 	for i, group := range [][]persistedArtifact{payload.Entries, payload.CollectionRoots} {
 		for _, p := range group {
-			a := &Artifact{ModuleName: p.ModuleName, LoadFailure: p.LoadFailure, Path: p.Path, DimensionKeys: p.DimensionKeys, TypeName: p.TypeName, TypeKeyName: p.TypeKeyName, Directives: p.Directives, Node: nodes[p.Node]}
+			a := &Artifact{ModuleName: p.ModuleName, LoadFailure: p.LoadFailure, Path: p.Path, DimensionKeys: p.DimensionKeys, TypeName: p.TypeName, Directives: p.Directives, Node: nodes[p.Node]}
 			a.View, err = p.View.decode(ctx, dec)
 			if err != nil {
 				return nil, err
 			}
 			a.DimensionNames = p.DimensionNames
-			a.dimensionDisplay = p.DimensionDisplay
-			a.links = p.Links
-			a.addressPlans = p.AddressPlans
 			if a.DimensionKeys == nil {
 				a.DimensionKeys = []*ArtifactDimensionKey{}
 			}
@@ -1325,10 +1208,6 @@ func decodeArtifacts(ctx context.Context, dec *dagql.PersistDecodeContext, raw j
 				return nil, err
 			}
 			a.ContextWorkspace, err = loadPersistedObjectResultByResultID[*Workspace](ctx, dec, p.ContextWorkspace, "artifact context workspace")
-			if err != nil {
-				return nil, err
-			}
-			a.dimensionDisplaySource, err = loadPersistedObjectResultByResultID[*Artifacts](ctx, dec, p.DimensionDisplaySource, "artifact dimension display source")
 			if err != nil {
 				return nil, err
 			}
@@ -1412,18 +1291,6 @@ func (a *Artifact) AttachDependencyResults(_ context.Context, _ dagql.AnyResult,
 		}
 		owned = append(owned, value)
 	}
-	if a.dimensionDisplaySource.Self() != nil {
-		value, err := attach(a.dimensionDisplaySource)
-		if err != nil {
-			return nil, err
-		}
-		var ok bool
-		a.dimensionDisplaySource, ok = value.(dagql.ObjectResult[*Artifacts])
-		if !ok {
-			return nil, fmt.Errorf("artifact dimension display source has unexpected type %T", value)
-		}
-		owned = append(owned, value)
-	}
 	view, deps, err := a.View.attach(attach)
 	if err != nil {
 		return nil, err
@@ -1453,7 +1320,7 @@ func (a *Artifacts) WithoutURI(address *dagaddress.Address) (*Artifacts, error) 
 			if err != nil {
 				return nil, err
 			}
-			if !strings.HasPrefix(dimension, "type:") {
+			if !artifact.IsStaticDimension(dimension) {
 				selected := a.filter(func(*Artifact) bool { return true })
 				selected.Selector.ExcludedURIs = append(selected.Selector.ExcludedURIs, address.String())
 				return selected, nil
@@ -1468,5 +1335,12 @@ func (a *Artifacts) WithoutURI(address *dagaddress.Address) (*Artifacts, error) 
 	if err != nil {
 		return nil, err
 	}
-	return a.WithoutArtifacts(excluded)
+	remaining, err := a.WithoutArtifacts(excluded)
+	if err == nil && address.Matrix != "" {
+		excludedPaths := excluded.exactPaths()
+		if slices.ContainsFunc(remaining.Entries, func(e *Artifact) bool { return slices.Contains(excludedPaths, strings.Join(e.Path, "/")) }) {
+			remaining.Selector.ExcludedURIs = append(remaining.Selector.ExcludedURIs, address.String())
+		}
+	}
+	return remaining, err
 }

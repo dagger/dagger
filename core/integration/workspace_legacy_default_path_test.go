@@ -116,10 +116,10 @@ legacy-default-path = true
 
 	// Listing checks reads every module's +defaultPath context too.
 	out, err = cli.
-		With(workspaceSelectionDaggerExec("-W", remoteRef, "check", "-l")).
+		With(workspaceSelectionDaggerExec("-W", remoteRef, "check", "-l", "-f=link")).
 		Stdout(ctx)
 	require.NoError(t, err)
-	require.Contains(t, out, "check-marker")
+	require.Equal(t, "dag://#Reader.checkMarker\n", out)
 }
 
 // Value workspaces load legacy toolchains with their own root as the
@@ -192,7 +192,7 @@ legacy-default-path = true
 			require.Len(t, checks, 1)
 			name, err := checks[0].URI(ctx)
 			require.NoError(t, err)
-			require.Equal(t, "dag://?name=checkMarker", name)
+			require.Equal(t, "dag://#Reader.checkMarker", name)
 
 			passed, err := artifactValue[*core.Check](ctx, t, c, &checks[0]).Pass(ctx)
 			require.NoError(t, err)

@@ -1,6 +1,7 @@
 // Package dagaddress parses and prints DAG addresses: URLs that select
 // workspace artifacts.
 //
+//	dag://[<workspace>@<version>]#<Type>[.<field>...][&<dimension>=<key>...]
 //	[dag[+<type>[+<type>...]]://][<workspace>@<version>:][<path>][?<dimension>=<key>&...]
 //
 // The scheme marks a workspace artifact address. Without it, the value is a
@@ -13,12 +14,17 @@ package dagaddress
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Scheme is the URL scheme of a DAG address.
 const Scheme = "dag"
+
+var matrixName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 
 type Pair struct {
 	Dimension string
@@ -42,6 +48,8 @@ type Address struct {
 	// Path is the field path with "/" separators. It may be a pattern. Empty
 	// selects all artifacts.
 	Path string
+	// Matrix names a collection item or module root type, followed by its local field path.
+	Matrix string
 	// Query lists the dimension selectors in input order.
 	Query []Pair
 }
@@ -62,7 +70,20 @@ func Parse(value string) (*Address, error) {
 	addr := &Address{}
 	// Query keys can contain URLs. Split the query before looking for a
 	// scheme, so a key's "://" cannot change a relative address's meaning.
-	rest, query, hasQuery := strings.Cut(value, "?")
+	rest := value
+	var query string
+	if i := strings.IndexAny(value, "?#"); i >= 0 {
+		rest = value[:i]
+		if value[i] == '#' {
+			matrix, selectors, _ := strings.Cut(value[i+1:], "&")
+			if !matrixName.MatchString(matrix) {
+				return nil, fmt.Errorf("invalid matrix name %q", matrix)
+			}
+			addr.Matrix, query = matrix, selectors
+		} else {
+			query = value[i+1:]
+		}
+	}
 	if scheme, after, ok := strings.Cut(rest, "://"); ok {
 		if scheme != Scheme && !strings.HasPrefix(scheme, Scheme+"+") {
 			return nil, fmt.Errorf("not a DAG address: %q", value)
@@ -77,7 +98,7 @@ func Parse(value string) (*Address, error) {
 		rest = after
 	}
 
-	if hasQuery {
+	if query != "" {
 		pairs, err := parseQuery(query)
 		if err != nil {
 			return nil, fmt.Errorf("invalid DAG address %q: %w", value, err)
@@ -87,7 +108,9 @@ func Parse(value string) (*Address, error) {
 
 	if workspace, after, ok := strings.Cut(rest, "@"); ok {
 		version, path, ok := strings.Cut(after, ":")
-		if !ok {
+		if !ok && addr.Matrix != "" {
+			version = after
+		} else if !ok {
 			return nil, fmt.Errorf("invalid DAG address %q: expected \"<workspace>@<version>:<path>\"; tree addresses are not supported here", value)
 		}
 		if workspace == "" || version == "" {
@@ -97,6 +120,9 @@ func Parse(value string) (*Address, error) {
 		addr.Workspace = workspace
 		addr.Version = version
 		rest = path
+	}
+	if addr.Matrix != "" && rest != "" {
+		return nil, fmt.Errorf("invalid DAG address %q: a matrix cannot have a field path before the fragment", value)
 	}
 	addr.Path = strings.ReplaceAll(rest, ":", "/")
 	return addr, nil
@@ -160,7 +186,7 @@ func (addr *Address) ArtifactPath(types ...string) string {
 // types that cannot name a collection here. A printed address uses the plain
 // name only when no collection has it, so its own type assertion is safe.
 func (addr *Address) TypeKey(types ...string) (Pair, bool) {
-	if addr.Path != "" {
+	if addr.Path != "" || addr.Matrix != "" {
 		return Pair{}, false
 	}
 	for _, plain := range []bool{false, true} {
@@ -218,11 +244,18 @@ func (addr *Address) String() string {
 		b.WriteString(addr.Workspace)
 		b.WriteString("@")
 		b.WriteString(addr.Version)
-		b.WriteString(":")
+		if addr.Matrix == "" {
+			b.WriteString(":")
+		}
 	}
-	b.WriteString(addr.Path)
+	if addr.Matrix != "" {
+		b.WriteString("#")
+		b.WriteString(addr.Matrix)
+	} else {
+		b.WriteString(addr.Path)
+	}
 	for i, pair := range addr.Query {
-		if i == 0 {
+		if i == 0 && addr.Matrix == "" {
 			b.WriteString("?")
 		} else {
 			b.WriteString("&")
@@ -245,6 +278,10 @@ func escape(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			fmt.Fprintf(&b, "%%%02X", c)
+			continue
+		}
 		switch c {
 		case '&', '=', '#', '+', '%', ' ', '?', '!':
 			fmt.Fprintf(&b, "%%%02X", c)
@@ -253,4 +290,29 @@ func escape(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// SpanLabel displays a matrix row using its selector values. A singleton uses its matrix name.
+func SpanLabel(value string) string {
+	addr, err := Parse(value)
+	if err != nil || addr.Matrix == "" {
+		return value
+	}
+	var selectors []string
+	for _, pair := range addr.Query {
+		if !pair.HasKey {
+			continue
+		}
+		key := pair.Key
+		if key == "" || strings.ContainsAny(key, "\"\\") || strings.IndexFunc(key, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0 {
+			key = strconv.Quote(key)
+		}
+		selectors = append(selectors, pair.Dimension+"="+key)
+	}
+	if len(selectors) == 0 {
+		return addr.Matrix
+	}
+	return strings.Join(selectors, " ")
 }

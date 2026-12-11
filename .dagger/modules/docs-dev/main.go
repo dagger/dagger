@@ -10,7 +10,7 @@ import (
 
 	"dagger/docs/internal/dagger"
 	"dagger/docs/internal/dagger/clients/docusaurus"
-	enginedev "dagger/docs/internal/dagger/clients/engine-dev"
+	engineschema "dagger/docs/internal/dagger/clients/engine-schema"
 	"dagger/docs/internal/releaseversion"
 
 	"dagger.io/dagger/core"
@@ -18,13 +18,18 @@ import (
 )
 
 func New(
+	// The docs, and the one file the site imports from outside them. The
+	// current docs' snippet module configs and CLI reference generator are
+	// left out: building the site reads neither.
 	// +defaultPath="/"
 	// +ignore=[
 	// "*",
 	// "**/node_modules",
 	// "!docs",
-	// "!sdk/typescript",
-	// "!CONTRIBUTING.md"
+	// "!CONTRIBUTING.md",
+	// "docs/current_docs/**/dagger.json",
+	// "docs/current_docs/**/dagger-module.toml",
+	// "docs/current_docs/reference/cli/generate.go"
 	// ]
 	source *dagger.Directory,
 	// +defaultPath="/docs/nginx.conf"
@@ -230,24 +235,78 @@ func (d DocsDev) Server() *dagger.Service {
 		AsService()
 }
 
+// The generated API reference, on an object of its own that holds only what
+// generating it reads, so that an edit to any other page isn't a different
+// generator.
+func (d DocsDev) References(
+	// The workspace the docs are in. The object holds of it the schema and the
+	// pages that References.Generate rewrites, and what the stub generator needs
+	// to run.
+	ws *dagger.Workspace,
+) References {
+	return References{Source: ws.Directory("/", dagger.WorkspaceDirectoryOpts{
+		Include: []string{
+			"docs/package.json",
+			"docs/yarn.lock",
+			"docs/plugins/dagger-api-reference/**",
+			"docs/docs-graphql/schema.graphqls",
+			"docs/current_docs/reference/api/*.mdx",
+			"docs/current_docs/extending/types/*.mdx",
+			"docs/versions.json",
+			"docs/versioned_docs/*/reference/api/*.mdx",
+			"docs/versioned_docs/*/api/reference/*.mdx",
+			"docs/versioned_docs/*/extending/types/*.mdx",
+			"docs/versioned_sidebars/*.json",
+		},
+	})}
+}
+
+// The generated API reference of the docs
+type References struct {
+	Source *dagger.Directory // +private
+}
+
 // Regenerate the GraphQL schema and API reference pages
 // +generate
-func (d DocsDev) References(
+func (r References) Generate(
 	// Dagger version to generate API docs for
 	// +optional
 	version string,
 
-	// Workspace forwarded to engine-dev for VCS stamping (References is the
-	// only docs-dev method that builds). Auto-injected on a direct call;
-	// dependencies don't inherit it.
-	// +optional
-	ws *dagger.Workspace,
+	// The engine's source, whose API the schema is. It is an argument here, not
+	// a field of DocsDev, so that an engine change leaves docs' other checks
+	// alone. The filter copies what engine-schema reads (source and goVersion
+	// in .dagger/modules/engine-schema/main.dang); keep it in sync.
+	// +defaultPath="/"
+	// +ignore=[
+	//   "*",
+	//   "!go.mod",
+	//   "!go.sum",
+	//   "!analytics",
+	//   "!auth",
+	//   "!cmd/codegen/introspection",
+	//   "!cmd/introspect",
+	//   "!core",
+	//   "!dagql",
+	//   "!engine",
+	//   "!internal",
+	//   "!network",
+	//   "!util",
+	//   "core/integration",
+	//   "dagql/idtui/viztest",
+	//   "**/*_test.go",
+	//   "**/testdata",
+	//   "!sdk/go",
+	//   "sdk/**/examples",
+	//   "!.dagger/modules/engine-dev/build-settings.toml"
+	// ]
+	engineSource *dagger.Directory,
 ) (*dagger.Changeset, error) {
-	src := d.Source
+	src := r.Source
 	// 1. Generate the GraphQL schema
 	withGqlSchema := src.WithFile(
 		"docs/docs-graphql/schema.graphqls",
-		enginedev.New(ws).GraphQLSchema(enginedev.EngineDevGraphQLSchemaOpts{
+		engineschema.New(engineSource.AsWorkspace()).GraphQLSchema(engineschema.EngineSchemaGraphQLSchemaOpts{
 			Version: version,
 		}),
 	)

@@ -68,61 +68,18 @@ func modWithConstructorArgs(args ...string) *moduleDef {
 	}
 }
 
-func TestCallSelectionType(t *testing.T) {
+func TestCallArtifactTypes(t *testing.T) {
 	dimensions := artifact.Dimensions{
-		{Identifier: artifact.ModuleDimension, Kind: "MODULE", Name: "module", KeyName: "name"},
-		{Identifier: "/runner/projects", Name: "runner-project", ItemType: "RunnerProject", CollectionType: "RunnerProjects", KeyName: "path"},
-		{Identifier: "/runner/projects/suites", Name: "runner-suite", ItemType: "RunnerSuite", CollectionType: "RunnerSuites", KeyName: "file"},
-		{Identifier: "type:Check", Kind: "TYPE", Name: "check", ItemType: "Check", KeyName: "name"},
-	}
-	paths := []artifactListPath{
-		{Dimensions: []string{"/runner/projects", "type:RunnerProject"}},
-		{Dimensions: []string{"/runner/projects", "/runner/projects/suites", "type:RunnerSuite"}},
-	}
-	for _, tc := range []struct {
-		name string
-		keys []dagaddress.Pair
-		want string
-	}{
-		{name: "none"},
-		{name: "outer", keys: []dagaddress.Pair{{Dimension: "/runner/projects", Key: "./api", HasKey: true}}, want: "RunnerProject"},
-		{
-			name: "nested wins over outer",
-			keys: []dagaddress.Pair{
-				{Dimension: "/runner/projects", Key: "./api", HasKey: true},
-				{Dimension: "/runner/projects/suites", Key: "unit.test.ts", HasKey: true},
-			},
-			want: "RunnerSuite",
-		},
-		{
-			name: "order does not matter",
-			keys: []dagaddress.Pair{
-				{Dimension: "/runner/projects/suites", Key: "unit.test.ts", HasKey: true},
-				{Dimension: "/runner/projects", Key: "./api", HasKey: true},
-			},
-			want: "RunnerSuite",
-		},
-		{name: "module alone names no item", keys: []dagaddress.Pair{{Dimension: artifact.ModuleDimension, Key: "runner", HasKey: true}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, artifactSelectionType(tc.keys, dimensions, paths))
-		})
-	}
-}
-
-func TestCallSelectionTypeCanonicalCollections(t *testing.T) {
-	dimensions := artifact.Dimensions{
+		{Identifier: "module", Kind: "MODULE"},
 		{Identifier: "RunnerProjects", ItemType: "RunnerProject"},
 		{Identifier: "RunnerSuites", ItemType: "RunnerSuite"},
 	}
-	paths := []artifactListPath{
-		{Dimensions: []string{"RunnerProjects", "type:RunnerProject"}},
-		{Dimensions: []string{"RunnerProjects", "RunnerSuites", "type:RunnerSuite"}},
-	}
 	keys := []dagaddress.Pair{
+		{Dimension: "module", Key: "runner", HasKey: true},
 		{Dimension: "RunnerProjects", Key: "./api", HasKey: true},
 		{Dimension: "RunnerSuites", Key: "unit.test.ts", HasKey: true},
 	}
-	require.Equal(t, "RunnerSuite", artifactSelectionType(keys, dimensions, paths))
-	require.Equal(t, "RunnerProject", artifactSelectionType(keys[:1], dimensions, paths))
+	require.Empty(t, artifactCallTypes(keys[:1], dimensions))
+	require.Equal(t, []string{"RunnerProject"}, artifactCallTypes(keys[:2], dimensions))
+	require.Equal(t, []string{"RunnerProject", "RunnerSuite"}, artifactCallTypes(keys, dimensions))
 }

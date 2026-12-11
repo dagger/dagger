@@ -48,23 +48,27 @@ func (r EngineDev) MarshalJSON() ([]byte, error) {
 	var concrete struct {
 		Source             *dagger.Directory
 		EngineConfig       []string
-		LogLevel           string
 		SubnetNumber       int
 		EBPFProgs          []string
-		Race               bool
+		EnvVariables       []string
+		ServiceBindings    []serviceBinding
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		GoSDK              *dagger.Directory
+		VCSCommit          string
+		VCSDirty           bool
 	}
 	concrete.Source = r.Source
 	concrete.EngineConfig = r.EngineConfig
-	concrete.LogLevel = r.LogLevel
 	concrete.SubnetNumber = r.SubnetNumber
 	concrete.EBPFProgs = r.EBPFProgs
-	concrete.Race = r.Race
+	concrete.EnvVariables = r.EnvVariables
+	concrete.ServiceBindings = r.ServiceBindings
 	concrete.ImageEntries = r.ImageEntries
 	concrete.ClientDockerConfig = r.ClientDockerConfig
-	concrete.Ws = r.Ws
+	concrete.GoSDK = r.GoSDK
+	concrete.VCSCommit = r.VCSCommit
+	concrete.VCSDirty = r.VCSDirty
 	return json.Marshal(&concrete)
 }
 
@@ -72,13 +76,15 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
 		Source             *dagger.Directory
 		EngineConfig       []string
-		LogLevel           string
 		SubnetNumber       int
 		EBPFProgs          []string
-		Race               bool
+		EnvVariables       []string
+		ServiceBindings    []serviceBinding
 		ImageEntries       bool
 		ClientDockerConfig *dagger.Secret
-		Ws                 *dagger.Workspace
+		GoSDK              *dagger.Directory
+		VCSCommit          string
+		VCSDirty           bool
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -86,13 +92,15 @@ func (r *EngineDev) UnmarshalJSON(bs []byte) error {
 	}
 	r.Source = concrete.Source
 	r.EngineConfig = concrete.EngineConfig
-	r.LogLevel = concrete.LogLevel
 	r.SubnetNumber = concrete.SubnetNumber
 	r.EBPFProgs = concrete.EBPFProgs
-	r.Race = concrete.Race
+	r.EnvVariables = concrete.EnvVariables
+	r.ServiceBindings = concrete.ServiceBindings
 	r.ImageEntries = concrete.ImageEntries
 	r.ClientDockerConfig = concrete.ClientDockerConfig
-	r.Ws = concrete.Ws
+	r.GoSDK = concrete.GoSDK
+	r.VCSCommit = concrete.VCSCommit
+	r.VCSDirty = concrete.VCSDirty
 	return nil
 }
 
@@ -124,34 +132,6 @@ func (r *LoadedEngine) UnmarshalJSON(bs []byte) error {
 	return nil
 }
 
-func (r TestProfileResult) MarshalJSON() ([]byte, error) {
-	var concrete struct {
-		Dump     *dagger.File
-		ExitCode int
-		Output   string
-	}
-	concrete.Dump = r.Dump
-	concrete.ExitCode = r.ExitCode
-	concrete.Output = r.Output
-	return json.Marshal(&concrete)
-}
-
-func (r *TestProfileResult) UnmarshalJSON(bs []byte) error {
-	var concrete struct {
-		Dump     *dagger.File
-		ExitCode int
-		Output   string
-	}
-	err := json.Unmarshal(bs, &concrete)
-	if err != nil {
-		return err
-	}
-	r.Dump = concrete.Dump
-	r.ExitCode = concrete.ExitCode
-	r.Output = concrete.Output
-	return nil
-}
-
 func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, fnName string, inputArgs map[string][]byte) (_ any, err error) {
 	setMarshalContext(ctx)
 	_ = inputArgs
@@ -163,9 +143,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 		case "LoadedEngine", "loadedEngine":
 			parentName = "LoadedEngine"
 			fnName = ""
-		case "TestProfileResult", "testProfileResult":
-			parentName = "TestProfileResult"
-			fnName = ""
 		}
 	}
 	switch parentName {
@@ -174,6 +151,13 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 			fnName = ""
 		}
 		switch fnName {
+		case "CLISource":
+			var parent EngineDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return (*EngineDev).CLISource(&parent), nil
 		case "Container":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -202,48 +186,20 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*EngineDev).Container(&parent, ctx, platform, gpuSupport, version)
+		case "EngineConstants":
+			var parent EngineDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			return (*EngineDev).EngineConstants(&parent)
 		case "ExportDriver":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			return (*EngineDev).ExportDriver(&parent, ctx)
-		case "GoEnv":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var source *core.Directory
-			if inputArgs["source"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
-				}
-			}
-			var cgo bool
-			if inputArgs["cgo"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["cgo"]), &cgo)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg cgo", err))
-				}
-			}
-			return (*EngineDev).GoEnv(&parent, source, cgo), nil
-		case "GraphqlSchema":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var version string
-			if inputArgs["version"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["version"]), &version)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg version", err))
-				}
-			}
-			return (*EngineDev).GraphqlSchema(&parent, ctx, version)
+			return (*EngineDev).ExportDriver(&parent), nil
 		case "ImageEntriesAfterPrune":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -251,13 +207,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return nil, (*EngineDev).ImageEntriesAfterPrune(&parent, ctx)
-		case "IncrementSubnet":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).IncrementSubnet(&parent), nil
 		case "InstallClient":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -279,20 +228,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*EngineDev).InstallClient(&parent, ctx, client, service)
-		case "IntrospectionJSON":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).IntrospectionJSON(&parent, ctx)
-		case "IntrospectionTool":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).IntrospectionTool(&parent, ctx)
 		case "LoadToDocker":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -425,343 +360,35 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg metrics", err))
 				}
 			}
-			return (*EngineDev).Service(&parent, ctx, name, gpuSupport, sharedCache, metrics)
-		case "Test":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var run string
-			if inputArgs["run"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["run"]), &run)
+			var networkCidr string
+			if inputArgs["networkCidr"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["networkCidr"]), &networkCidr)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg run", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg networkCidr", err))
 				}
 			}
-			var skip string
-			if inputArgs["skip"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["skip"]), &skip)
+			var debugEndpoint bool
+			if inputArgs["debugEndpoint"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["debugEndpoint"]), &debugEndpoint)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg skip", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg debugEndpoint", err))
 				}
 			}
-			var pkg string
-			if inputArgs["pkg"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["pkg"]), &pkg)
+			var wcprof bool
+			if inputArgs["wcprof"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["wcprof"]), &wcprof)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pkg", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg wcprof", err))
 				}
 			}
-			var failFast bool
-			if inputArgs["failFast"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["failFast"]), &failFast)
+			var socketVolume *core.CacheVolume
+			if inputArgs["socketVolume"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["socketVolume"]), &socketVolume)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg failFast", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg socketVolume", err))
 				}
 			}
-			var parallel int
-			if inputArgs["parallel"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["parallel"]), &parallel)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg parallel", err))
-				}
-			}
-			var timeout string
-			if inputArgs["timeout"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["timeout"]), &timeout)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg timeout", err))
-				}
-			}
-			var race bool
-			if inputArgs["race"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["race"]), &race)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg race", err))
-				}
-			}
-			var count int
-			if inputArgs["count"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["count"]), &count)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg count", err))
-				}
-			}
-			var envFile *core.Secret
-			if inputArgs["envFile"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["envFile"]), &envFile)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg envFile", err))
-				}
-			}
-			var testVerbose bool
-			if inputArgs["testVerbose"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["testVerbose"]), &testVerbose)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testVerbose", err))
-				}
-			}
-			var update bool
-			if inputArgs["update"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["update"]), &update)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg update", err))
-				}
-			}
-			var ebpfProgs []string
-			if inputArgs["ebpfProgs"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ebpfProgs"]), &ebpfProgs)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
-				}
-			}
-			var ebpf bool
-			if inputArgs["ebpf"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ebpf"]), &ebpf)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpf", err))
-				}
-			}
-			var dumpAfter []string
-			if inputArgs["dumpAfter"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["dumpAfter"]), &dumpAfter)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg dumpAfter", err))
-				}
-			}
-			return nil, (*EngineDev).Test(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, update, ebpfProgs, ebpf, dumpAfter)
-		case "TestModule":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var container *core.Container
-			if inputArgs["container"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["container"]), &container)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg container", err))
-				}
-			}
-			var source *core.Directory
-			if inputArgs["source"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["source"]), &source)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg source", err))
-				}
-			}
-			var module string
-			if inputArgs["module"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["module"]), &module)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg module", err))
-				}
-			}
-			var run string
-			if inputArgs["run"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["run"]), &run)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg run", err))
-				}
-			}
-			var skip string
-			if inputArgs["skip"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["skip"]), &skip)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg skip", err))
-				}
-			}
-			var pkg string
-			if inputArgs["pkg"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["pkg"]), &pkg)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pkg", err))
-				}
-			}
-			var testVerbose bool
-			if inputArgs["testVerbose"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["testVerbose"]), &testVerbose)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testVerbose", err))
-				}
-			}
-			return nil, (*EngineDev).TestModule(&parent, ctx, container, source, module, run, skip, pkg, testVerbose)
-		case "TestProfile":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var run string
-			if inputArgs["run"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["run"]), &run)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg run", err))
-				}
-			}
-			var skip string
-			if inputArgs["skip"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["skip"]), &skip)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg skip", err))
-				}
-			}
-			var pkg string
-			if inputArgs["pkg"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["pkg"]), &pkg)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg pkg", err))
-				}
-			}
-			var failFast bool
-			if inputArgs["failFast"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["failFast"]), &failFast)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg failFast", err))
-				}
-			}
-			var parallel int
-			if inputArgs["parallel"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["parallel"]), &parallel)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg parallel", err))
-				}
-			}
-			var timeout string
-			if inputArgs["timeout"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["timeout"]), &timeout)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg timeout", err))
-				}
-			}
-			var race bool
-			if inputArgs["race"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["race"]), &race)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg race", err))
-				}
-			}
-			var count int
-			if inputArgs["count"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["count"]), &count)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg count", err))
-				}
-			}
-			var envFile *core.Secret
-			if inputArgs["envFile"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["envFile"]), &envFile)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg envFile", err))
-				}
-			}
-			var testVerbose bool
-			if inputArgs["testVerbose"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["testVerbose"]), &testVerbose)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testVerbose", err))
-				}
-			}
-			var ebpfProgs []string
-			if inputArgs["ebpfProgs"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ebpfProgs"]), &ebpfProgs)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
-				}
-			}
-			return (*EngineDev).TestProfile(&parent, ctx, run, skip, pkg, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
-		case "TestTelemetry":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			var run string
-			if inputArgs["run"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["run"]), &run)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg run", err))
-				}
-			}
-			var skip string
-			if inputArgs["skip"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["skip"]), &skip)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg skip", err))
-				}
-			}
-			var update bool
-			if inputArgs["update"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["update"]), &update)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg update", err))
-				}
-			}
-			var failFast bool
-			if inputArgs["failFast"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["failFast"]), &failFast)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg failFast", err))
-				}
-			}
-			var parallel int
-			if inputArgs["parallel"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["parallel"]), &parallel)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg parallel", err))
-				}
-			}
-			var timeout string
-			if inputArgs["timeout"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["timeout"]), &timeout)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg timeout", err))
-				}
-			}
-			var race bool
-			if inputArgs["race"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["race"]), &race)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg race", err))
-				}
-			}
-			var count int
-			if inputArgs["count"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["count"]), &count)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg count", err))
-				}
-			}
-			var envFile *core.Secret
-			if inputArgs["envFile"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["envFile"]), &envFile)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg envFile", err))
-				}
-			}
-			var testVerbose bool
-			if inputArgs["testVerbose"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["testVerbose"]), &testVerbose)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg testVerbose", err))
-				}
-			}
-			var ebpfProgs []string
-			if inputArgs["ebpfProgs"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["ebpfProgs"]), &ebpfProgs)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg ebpfProgs", err))
-				}
-			}
-			return (*EngineDev).TestTelemetry(&parent, ctx, run, skip, update, failFast, parallel, timeout, race, count, envFile, testVerbose, ebpfProgs)
-		case "Tests":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
-			}
-			return (*EngineDev).Tests(&parent, ctx)
+			return (*EngineDev).Service(&parent, ctx, name, gpuSupport, sharedCache, metrics, networkCidr, debugEndpoint, wcprof, socketVolume)
 		case "WithEBPFProgs":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -797,6 +424,27 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return (*EngineDev).WithEngineConfig(&parent, key, value), nil
+		case "WithEnvVariable":
+			var parent EngineDev
+			err = json.Unmarshal(parentJSON, &parent)
+			if err != nil {
+				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			}
+			var name string
+			if inputArgs["name"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["name"]), &name)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg name", err))
+				}
+			}
+			var value string
+			if inputArgs["value"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["value"]), &value)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg value", err))
+				}
+			}
+			return (*EngineDev).WithEnvVariable(&parent, name, value), nil
 		case "WithImageEntries":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -804,27 +452,27 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
 			return (*EngineDev).WithImageEntries(&parent), nil
-		case "WithLogLevel":
+		case "WithServiceBinding":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
 			if err != nil {
 				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
 			}
-			var level string
-			if inputArgs["level"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["level"]), &level)
+			var alias string
+			if inputArgs["alias"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["alias"]), &alias)
 				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg level", err))
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg alias", err))
 				}
 			}
-			return (*EngineDev).WithLogLevel(&parent, level), nil
-		case "WithRace":
-			var parent EngineDev
-			err = json.Unmarshal(parentJSON, &parent)
-			if err != nil {
-				panic(fmt.Errorf("%s: %w", "failed to unmarshal parent object", err))
+			var service *core.Service
+			if inputArgs["service"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["service"]), &service)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg service", err))
+				}
 			}
-			return (*EngineDev).WithRace(&parent), nil
+			return (*EngineDev).WithServiceBinding(&parent, alias, service), nil
 		case "":
 			var parent EngineDev
 			err = json.Unmarshal(parentJSON, &parent)
@@ -852,7 +500,21 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg clientDockerConfig", err))
 				}
 			}
-			return New(ws, subnetNumber, clientDockerConfig), nil
+			var vcsCommit string
+			if inputArgs["vcsCommit"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["vcsCommit"]), &vcsCommit)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg vcsCommit", err))
+				}
+			}
+			var vcsDirty bool
+			if inputArgs["vcsDirty"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["vcsDirty"]), &vcsDirty)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg vcsDirty", err))
+				}
+			}
+			return New(ctx, ws, subnetNumber, clientDockerConfig, vcsCommit, vcsDirty)
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}
@@ -905,16 +567,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 				}
 			}
 			return nil, (*LoadedEngine).Start(&parent, ctx, name, cloudToken, cloudUrl, debug, extraHosts)
-		default:
-			return nil, fmt.Errorf("unknown function %s", fnName)
-		}
-	case "TestProfileResult":
-		if fnName == "New" {
-			fnName = ""
-		}
-		switch fnName {
-		case "":
-			return &TestProfileResult{}, nil
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

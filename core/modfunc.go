@@ -65,8 +65,8 @@ func NewModFunction(
 ) (*ModuleFunction, error) {
 	modInst := NewUserMod(mod)
 	authoredReturnType := metadata.ReturnType
-	if metadata.CheckReturnType.Self() != nil {
-		authoredReturnType = metadata.CheckReturnType
+	if metadata.AuthoredReturnType.Self() != nil {
+		authoredReturnType = metadata.AuthoredReturnType
 	}
 	returnType, ok, err := modInst.ModTypeFor(ctx, authoredReturnType.Self(), true)
 	if err != nil {
@@ -194,7 +194,15 @@ func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]
 
 		name := arg.metadata.OriginalName
 
-		converted, err := arg.modType.ConvertToSDKInput(ctx, input.Value)
+		var (
+			converted any
+			err       error
+		)
+		if fn.mod.Self().receivesObjectIDs() {
+			converted, err = sdkInputWithObjectIDs(ctx, fn.mod, arg.modType, input.Value)
+		} else {
+			converted, err = arg.modType.ConvertToSDKInput(ctx, input.Value)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("convert arg %q: %w", input.Name, err)
 		}
@@ -913,15 +921,40 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 	return hashutil.HashStrings(append([]string{declaredGitClientsInput}, slices.Compact(keys)...)...).String(), nil
 }
 
-// declaredClientsDigest digests the local clients the current workspace
-// declares for the function's module, and theirs in turn. It is empty when
-// there are none.
+// declaredClientsDigest digests the local clients declared for the function's
+// module, and theirs in turn. It is empty when there are none.
+//
+// A module loaded as a directory through a workspace that is not the host's
+// takes them from that workspace's selected config, read from the module's own
+// tree, and its clients from that workspace. A local module's are the current
+// workspace's. A module of a Git source is keyed on its commit instead.
 func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
 	}
 	src := mod.Source.Value.Self()
+	if wsRes := src.Workspace; src.Kind == ModuleSourceKindDir && wsRes.Self() != nil && wsRes.Self().HostPath() == "" {
+		configPath := wsRes.Self().ConfigFile
+		if configPath == "" {
+			return "", nil
+		}
+		dag, err := CurrentDagqlServer(ctx)
+		if err != nil {
+			return "", err
+		}
+		declared, err := moduleTreeLocalClients(ctx, dag, src, configPath)
+		if err != nil {
+			// As for the git clients: declarations that cannot be read must
+			// not fail the call, nor let a result computed meanwhile be reused.
+			return "unreadable:" + rand.Text(), nil //nolint:nilerr // deliberate: no failure and no reuse
+		}
+		targets := clientClosure(src.SourceRootSubpath, func(modulePath string) []string { return declared[modulePath] })
+		if len(targets) == 0 {
+			return "", nil
+		}
+		return clientsDigest(ctx, dag, wsRes, targets)
+	}
 	if src.Kind != ModuleSourceKindLocal || src.Local == nil {
 		return "", nil
 	}
@@ -950,17 +983,7 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 		return "", err
 	}
 
-	targets := map[string]bool{}
-	pending := slices.Clone(ws.ModuleClients(filepath.ToSlash(modulePath)))
-	for len(pending) > 0 {
-		target := pending[0]
-		pending = pending[1:]
-		if targets[target] {
-			continue
-		}
-		targets[target] = true
-		pending = append(pending, ws.ModuleClients(target)...)
-	}
+	targets := clientClosure(filepath.ToSlash(modulePath), ws.ModuleClients)
 	if len(targets) == 0 {
 		return "", nil
 	}
@@ -973,10 +996,32 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
+	return clientsDigest(ctx, dag, wsRes, targets)
+}
+
+// clientClosure returns, in order, the clients declared for the module at
+// modulePath and, in turn, theirs.
+func clientClosure(modulePath string, declared func(modulePath string) []string) []string {
+	targets := map[string]bool{}
+	pending := slices.Clone(declared(modulePath))
+	for len(pending) > 0 {
+		target := pending[0]
+		pending = pending[1:]
+		if targets[target] {
+			continue
+		}
+		targets[target] = true
+		pending = append(pending, declared(target)...)
+	}
+	return slices.Sorted(maps.Keys(targets))
+}
+
+// clientsDigest digests the modules at targets in the workspace.
+func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string) (string, error) {
 	inputs := []string{declaredClientsInput}
-	for _, target := range slices.Sorted(maps.Keys(targets)) {
+	for _, target := range targets {
 		var targetDigest string
-		if err := dag.Select(ctx, wsRes, &targetDigest,
+		if err := dag.Select(ctx, ws, &targetDigest,
 			dagql.Selector{
 				Field: "moduleSource",
 				Args:  []dagql.NamedInput{{Name: "path", Value: dagql.String("/" + target)}},
@@ -1075,7 +1120,7 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}()
 
-	parentJSON, err := moduleFunctionReceiverJSON(ctx, opts)
+	parentJSON, err := moduleFunctionReceiver(ctx, fn.mod, fn.objDef, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1207,6 +1252,23 @@ func functionCallReturnError(ctx context.Context, returned functionCallReturn, r
 		return err
 	}
 	return dagErr
+}
+
+// moduleFunctionReceiver is the receiver a function of mod is called with: its
+// fields as JSON or, for an SDK that reads objects in the engine, its ID.
+func moduleFunctionReceiver(ctx context.Context, mod dagql.ObjectResult[*Module], def *ObjectTypeDef, opts *CallOpts) ([]byte, error) {
+	if def != nil && mod.Self().receivesObjectIDs() {
+		if _, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); ok {
+			id, named, err := ownModuleObjectID(ctx, mod, def, opts.ParentTyped)
+			if err != nil {
+				return nil, fmt.Errorf("convert receiver: %w", err)
+			}
+			if named {
+				return json.Marshal(id)
+			}
+		}
+	}
+	return moduleFunctionReceiverJSON(ctx, opts)
 }
 
 // A receiver's SDK form depends on the receiver result and the active result

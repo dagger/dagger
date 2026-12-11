@@ -19,33 +19,36 @@ docker = "unix:///var/run/docker.sock"
 
 [modules.docs]
 source = ".dagger/modules/docs-dev"
-legacy-default-path = true
 
 [modules.dotnet-client]
 source = ".dagger/modules/dotnet-client-dev"
-legacy-default-path = true
 
 [modules.elixir-client]
 source = ".dagger/modules/elixir-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
 
 [modules.engine-dev]
 source = ".dagger/modules/engine-dev"
-legacy-default-path = true
+
+[modules.engine-schema]
+source = ".dagger/modules/engine-schema"
+
+[modules.engine-tests]
+source = ".dagger/modules/engine-tests"
 
 [modules.go-client]
 source = ".dagger/modules/go-client-dev"
-legacy-default-path = true
 
 [modules.golang]
-source = "github.com/dagger/go@v0.5.0"
-legacy-default-path = true
+source = "github.com/dagger/go@v0.7.0"
 
 [modules.golang.settings]
 base = "dag://dagger-dev/go-base"
+# Docs snippets and test data. Nothing builds these main packages, and each
+# would be a package with a `go generate` check that has nothing to run.
+build = ["!docs/**", "!core/integration/testdata/**"]
 generate = [
   "dagql/**",
   "engine/**",
@@ -68,6 +71,7 @@ lint = [
   ".dagger/modules/cli-dev",
   ".dagger/modules/docs-dev",
   ".dagger/modules/engine-dev",
+  ".dagger/modules/engine-tests",
   ".dagger/modules/release",
   "!.dagger/modules/docs-dev/docusaurus",
   "!.dagger/modules/engine-dev/notify",
@@ -84,7 +88,6 @@ version = "2.14.0"
 
 [modules.helm]
 source = "dagger.io/kubernetes/helm"
-legacy-default-path = true
 
 [modules.helm.settings]
 # The module installs the wolfi `helm` package as `helm~<version>`, and that
@@ -95,46 +98,42 @@ version = "4.0.1"
 
 [modules.java-client]
 source = ".dagger/modules/java-client-dev"
-legacy-default-path = true
 
 [modules.markdown-lint]
 source = "modules/markdownlint"
-legacy-default-path = true
 # lint fails on whatever fix would change.
 check.skip = ["fix/stale"]
 
+[modules.markdown-lint.settings]
+# What .markdownlintignore has markdownlint skip.
+exclude = ["**/CHANGELOG.md", "docs/versioned_docs/**"]
+
 [modules.php-client]
 source = ".dagger/modules/php-client-dev"
-legacy-default-path = true
 
 [modules.ps-analyzer]
 source = "dagger.io/dotnet/PsScriptAnalyzer"
-legacy-default-path = true
 
 [modules.python-client]
 source = ".dagger/modules/python-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
-check.skip = ["release-dry-run"]
+check.skip = ["engine:release-dry-run"]
 
 [modules.release]
 source = ".dagger/modules/release"
-legacy-default-path = true
 
 [modules.ruby-client]
 source = ".dagger/modules/ruby-client-dev"
 
 [modules.rust-client]
 source = ".dagger/modules/rust-client-dev"
-legacy-default-path = true
 # release/publish-with-mock-endpoints runs this release, publishing to mock
 # registries.
 check.skip = ["release-dry-run"]
 
 [modules.security]
 source = ".dagger/modules/security"
-legacy-default-path = true
 
 [modules.security.settings]
 # Paths to exclude from the source tree before scanning.
@@ -150,15 +149,12 @@ ignore = [
 
 [modules.shellcheck]
 source = "dagger.io/shellcheck"
-legacy-default-path = true
 
 [modules.test-split]
 source = ".dagger/modules/test-split"
-legacy-default-path = true
 
 [modules.typescript-client]
 source = ".dagger/modules/typescript-client-dev"
-legacy-default-path = true
 # lint-typescript fails on whatever format would change.
 check.skip = ["format/stale"]
 
@@ -167,7 +163,7 @@ source = "dagger.io/sdk/dang@main"
 check.skip = ["generate/stale"]
 
 [modules.go-sdk]
-source = "github.com/dagger/go-sdk@v1.11.0"
+source = "github.com/dagger/go-sdk@v1.13.0"
 
 [modules.go-sdk.settings]
 lock = true
@@ -233,15 +229,19 @@ module = "dang-sdk"
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/dotnet-client-dev"]
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/elixir-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
+
+[sdks.dang.scopes.".dagger/modules/engine-schema"]
+is-module = true
+clients = ["github.com/dagger/go@v0.7.0"]
 
 [sdks.dang.scopes.".dagger/modules/engine-lab"]
-clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-tests", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/memory-cake"]
@@ -253,10 +253,10 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/sdl-diff"]
 is-module = true
-clients = ["github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+clients = ["github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 
 [sdks.dang.scopes.".dagger/modules/mcp-lab"]
-clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
 is-module = true
 
 [sdks.dang.scopes.".dagger/modules/tui-qa"]
@@ -265,15 +265,22 @@ is-module = true
 
 [sdks.dang.scopes.".dagger/modules/go-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./modules/git-releaser", "github.com/dagger/go@v0.5.0", "github.com/dagger/go-sdk/helpers/core-codegen@v1.9.3"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/engine-tests", "./modules/git-releaser", "github.com/dagger/go@v0.7.0", "github.com/dagger/go-sdk/helpers/core-codegen@v1.13.0"]
 
 [sdks.dang.scopes.".dagger/modules/java-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "github.com/dagger/java-sdk@v1.6.2"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "github.com/dagger/java-sdk@v1.6.2"]
+
+[sdks.dang.scopes.".dagger/modules/python-client-payload"]
+is-module = true
+
+[sdks.dang.scopes.".dagger/modules/qemu"]
+is-module = true
+clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900"]
 
 [sdks.dang.scopes.".dagger/modules/ruby-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "github.com/dagger/ruby-sdk@v1.5.1"]
+clients = ["./.dagger/modules/engine-schema", "github.com/dagger/ruby-sdk@v1.5.1"]
 
 [sdks.dang.scopes.".dagger/modules/security"]
 is-module = true
@@ -281,15 +288,26 @@ clients = ["./.dagger/modules/engine-dev"]
 
 [sdks.dang.scopes.".dagger/modules/test-split"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-tests"]
 
 [sdks.dang.scopes.".dagger/modules/typescript-client-dev"]
 is-module = true
-clients = ["./cmd/codegen", "./.dagger/modules/engine-dev"]
+clients = ["./cmd/codegen", "./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
+
+[sdks.dang.scopes.".dagger/modules/cni-plugins"]
+is-module = true
+clients = ["github.com/dagger/go@v0.7.0"]
+
+[sdks.dang.scopes.".dagger/modules/sshfs"]
+is-module = true
+clients = ["github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+
+[sdks.dang.scopes.".dagger/modules/tini"]
+is-module = true
 
 [sdks.dang.scopes."cmd/codegen"]
 is-module = true
-clients = ["github.com/dagger/go@v0.5.0"]
+clients = ["github.com/dagger/go@v0.7.0"]
 
 [sdks.dang.scopes."modules/markdownlint"]
 is-module = true
@@ -300,7 +318,7 @@ module = "go-sdk"
 
 [sdks.go.scopes.".dagger/modules/cli-dev"]
 is-module = true
-clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900", "github.com/dagger/go@v0.5.0"]
+clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900", "github.com/dagger/go@v0.7.0"]
 
 [sdks.go.scopes.".dagger/modules/cli-dev".settings]
 dangEntrypoint = true
@@ -310,7 +328,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/docs-dev"]
 is-module = true
-clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/docs-dev/docusaurus", "./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/docs-dev/docusaurus", "./.dagger/modules/engine-schema"]
 
 [sdks.go.scopes.".dagger/modules/docs-dev".settings]
 dangEntrypoint = true
@@ -329,7 +347,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/engine-dev"]
 is-module = true
-clients = ["github.com/dagger/alpine@f1e5587f2693e89e50da7b279b9c2fdfcfea2900", "./.dagger/modules/cli-dev", "github.com/dagger/go@v0.5.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify"]
+clients = ["./.dagger/modules/cli-dev", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "./.dagger/modules/engine-dev/notify", "./.dagger/modules/qemu", "./.dagger/modules/sshfs", "./.dagger/modules/cni-plugins", "./.dagger/modules/tini", "./.dagger/modules/python-client-payload"]
 
 [sdks.go.scopes.".dagger/modules/engine-dev".settings]
 dangEntrypoint = true
@@ -346,9 +364,19 @@ unifiedClients = true
 daggerGo = true
 targetVersion = "v1.0.0-beta.27"
 
+[sdks.go.scopes.".dagger/modules/engine-tests"]
+is-module = true
+clients = ["./.dagger/modules/cli-dev", "./.dagger/modules/engine-dev", "github.com/dagger/go@v0.7.0", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04"]
+
+[sdks.go.scopes.".dagger/modules/engine-tests".settings]
+dangEntrypoint = true
+unifiedClients = true
+daggerGo = true
+targetVersion = "v1.0.0-beta.27"
+
 [sdks.go.scopes.".dagger/modules/php-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./modules/git-releaser", "github.com/dagger/php-sdk@785f05fc9851039959085f68c92f6ff778ecfe38"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./modules/git-releaser", "github.com/dagger/php-sdk@v1.4.1"]
 
 [sdks.go.scopes.".dagger/modules/php-client-dev".settings]
 dangEntrypoint = true
@@ -358,7 +386,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/python-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@7040a3850f3c65894c7307ff28982d720dbc4cf7"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema", "./.dagger/modules/python-client-dev/dockerd", "github.com/dagger/pytest", "github.com/dagger/wolfi@fdec349f9aad840f2853bc2e6534f2555788da04", "github.com/dagger/python-sdk@v1.11.0"]
 
 [sdks.go.scopes.".dagger/modules/python-client-dev".settings]
 dangEntrypoint = true
@@ -417,7 +445,7 @@ targetVersion = "v1.0.0-beta.27"
 
 [sdks.go.scopes.".dagger/modules/rust-client-dev"]
 is-module = true
-clients = ["./.dagger/modules/engine-dev"]
+clients = ["./.dagger/modules/engine-dev", "./.dagger/modules/engine-schema"]
 
 [sdks.go.scopes.".dagger/modules/rust-client-dev".settings]
 dangEntrypoint = true

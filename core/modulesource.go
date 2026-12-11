@@ -549,6 +549,7 @@ type persistedModuleSourceSDKCapabilities struct {
 	ModuleInitializer bool `json:"moduleInitializer,omitempty"`
 	ClientInitializer bool `json:"clientInitializer,omitempty"`
 	RuntimeTarget     bool `json:"runtimeTarget,omitempty"`
+	ModuleObjectIDs   bool `json:"moduleObjectIDs,omitempty"`
 }
 
 type persistedModuleSourcePayload struct {
@@ -601,6 +602,7 @@ type persistedModuleSourceLazySDK struct {
 
 var _ SDK = (*persistedModuleSourceLazySDK)(nil)
 var _ selfCallsAlwaysEnabler = (*persistedModuleSourceLazySDK)(nil)
+var _ moduleObjectIDSDK = (*persistedModuleSourceLazySDK)(nil)
 
 func (sdk *persistedModuleSourceLazySDK) CloneForModuleSource(src *ModuleSource) SDK {
 	if sdk == nil {
@@ -616,6 +618,10 @@ func (sdk *persistedModuleSourceLazySDK) CloneForModuleSource(src *ModuleSource)
 
 func (sdk *persistedModuleSourceLazySDK) AlwaysEnablesSelfCalls() bool {
 	return sdk != nil && sdk.capabilities.SelfCallsAlways
+}
+
+func (sdk *persistedModuleSourceLazySDK) ReceivesModuleObjectIDs() bool {
+	return sdk != nil && sdk.capabilities.ModuleObjectIDs
 }
 
 func (sdk *persistedModuleSourceLazySDK) load(ctx context.Context) (SDK, error) {
@@ -962,6 +968,10 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		_, hasModuleInitializer := src.SDKImpl.AsModuleInitializer()
 		_, hasClientInitializer := src.SDKImpl.AsClientInitializer()
 		_, hasRuntimeTarget := src.SDKImpl.AsRuntimeTarget()
+		objectIDs := false
+		if ids, ok := src.SDKImpl.(moduleObjectIDSDK); ok && ids.ReceivesModuleObjectIDs() {
+			objectIDs = true
+		}
 		payload.SDKCapabilities = &persistedModuleSourceSDKCapabilities{
 			Runtime:           hasRuntime,
 			ModuleTypes:       hasModuleTypes,
@@ -971,6 +981,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			ModuleInitializer: hasModuleInitializer,
 			ClientInitializer: hasClientInitializer,
 			RuntimeTarget:     hasRuntimeTarget,
+			ModuleObjectIDs:   objectIDs,
 		}
 	}
 	if src.ContextDirectory.Self() != nil {
@@ -2177,7 +2188,41 @@ func (src *ModuleSource) localContextFilePath(path string) (string, error) {
 	return path, nil
 }
 
+// LoadContextFile loads the file a +defaultPath argument names. A source
+// loaded through a Workspace reads that one. A local source loaded without one
+// reads a bound workspace whose root is its context, such as a copy of its
+// checkout, which may carry edits the source was loaded without. Any other
+// source reads the tree it was loaded from.
 func (src *ModuleSource) LoadContextFile(
+	ctx context.Context,
+	dag *dagql.Server,
+	path string,
+) (inst dagql.ObjectResult[*File], err error) {
+	from := src.Workspace
+	if from.Self() == nil && src.Kind == ModuleSourceKindLocal {
+		if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+			from = ws
+		}
+	}
+	if from.Self() == nil {
+		return src.loadSourceFile(ctx, dag, path)
+	}
+	if err := dag.Select(ctx, from, &inst, dagql.Selector{
+		Field: "file",
+		Args: []dagql.NamedInput{
+			{Name: "path", Value: dagql.String(workspaceContextDirPath(src.SourceRootSubpath, path))},
+		},
+	}); err != nil {
+		return inst, fmt.Errorf("failed to select workspace file: %w", err)
+	}
+	// The file becomes a function argument: keyed on its content, it is the
+	// same argument from every workspace that holds it.
+	return KeyFileByContent(ctx, inst)
+}
+
+// loadSourceFile loads a file of the context the module source was loaded
+// from.
+func (src *ModuleSource) loadSourceFile(
 	ctx context.Context,
 	dag *dagql.Server,
 	path string,
@@ -2276,34 +2321,38 @@ func (src *ModuleSource) LoadContextGit(
 			return inst, err
 		}
 	}
-	if src.Kind == ModuleSourceKindGit && src.Workspace.Self() != nil {
-		ref, ok := src.Workspace.Self().SourceGitRef()
-		if !ok || ref.Self().Repo.Self() == nil {
-			return inst, fmt.Errorf("git workspace module source has no backing repository")
-		}
-		// A Git workspace deliberately keeps its checkout tree free of .git and
-		// retains the selected GitRef as separate source provenance. Derive a
-		// repository from that exact ref so contextual GitRepository/GitRef
-		// arguments keep the original credentials and service bindings while HEAD
-		// remains pinned to the workspace ref.
-		refID, err := ref.ID()
-		if err != nil {
-			return inst, err
-		}
-		refObj, err := dagql.NewID[*GitRef](refID).Load(ctx, dag)
-		if err != nil {
-			return inst, err
-		}
-		if err := dag.Select(ctx, refObj, &inst, dagql.Selector{
-			Field: "asRepository",
-		}); err != nil {
-			return inst, fmt.Errorf("pin git workspace source repository: %w", err)
-		}
-		return inst, nil
-	}
-
 	if src.Kind == ModuleSourceKindDir && src.DirSrc != nil && src.DirSrc.OriginGit.Self() != nil {
 		return src.DirSrc.OriginGit, nil
+	}
+
+	if ws := src.Workspace.Self(); ws != nil && (src.Kind == ModuleSourceKindGit || src.Kind == ModuleSourceKindDir) {
+		ref, ok := ws.SourceGitRef()
+		switch {
+		case ok && ref.Self().Repo.Self() != nil:
+			// A Git workspace deliberately keeps its checkout tree free of
+			// .git and retains the selected GitRef as separate source
+			// provenance. Derive a repository from that exact ref so
+			// contextual GitRepository/GitRef arguments keep the original
+			// credentials and service bindings while HEAD remains pinned to
+			// the workspace ref. The modules of a checkout's commit load as
+			// Directory sources of such a workspace.
+			refID, err := ref.ID()
+			if err != nil {
+				return inst, err
+			}
+			refObj, err := dagql.NewID[*GitRef](refID).Load(ctx, dag)
+			if err != nil {
+				return inst, err
+			}
+			if err := dag.Select(ctx, refObj, &inst, dagql.Selector{
+				Field: "asRepository",
+			}); err != nil {
+				return inst, fmt.Errorf("pin git workspace source repository: %w", err)
+			}
+			return inst, nil
+		case src.Kind == ModuleSourceKindGit:
+			return inst, fmt.Errorf("git workspace module source has no backing repository")
+		}
 	}
 
 	if src.Kind == ModuleSourceKindGit {
@@ -2398,6 +2447,18 @@ func (src *ModuleSource) LoadContextGit(
 type LocalModuleSource struct {
 	Foreign              bool `json:"foreign,omitempty"`
 	ContextDirectoryPath string
+
+	// GitClients is what reading the git clients declared for the source
+	// found when it was loaded (see LoadDeclaredGitClients), and is nil when
+	// they were never read. It isn't changed once set, so copies share it.
+	GitClients *LocalGitClients `json:"gitClients,omitempty"`
+}
+
+// LocalGitClients is the outcome of one read of a local source's declared git
+// clients: the declarations, which may be none, or why they could not be read.
+type LocalGitClients struct {
+	Declared  []string `json:"declared,omitempty"`
+	ReadError string   `json:"readError,omitempty"`
 }
 
 func (src LocalModuleSource) Clone() *LocalModuleSource {
@@ -3107,7 +3168,7 @@ func (fs ModuleSourceFS) ReadFile(ctx context.Context, path string) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		localSourceClientMetadata, err := query.NonModuleParentClientMetadata(ctx)
+		localSourceClientMetadata, err := localSourceLoadClientMetadata(ctx, query, fs.src)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get client metadata: %w", err)
 		}
@@ -3123,7 +3184,7 @@ func (fs ModuleSourceFS) ReadFile(ctx context.Context, path string) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	file, err := fs.src.LoadContextFile(ctx, dag, path)
+	file, err := fs.src.loadSourceFile(ctx, dag, path)
 	if err != nil {
 		return nil, err
 	}

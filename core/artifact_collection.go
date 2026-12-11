@@ -47,11 +47,15 @@ func dimensionNames(names map[string]string, a *Artifact) map[string]string {
 	for _, dim := range a.DimensionDefinitions() {
 		own[dim.Identifier] = names[dim.Identifier]
 	}
+	if a.Node != nil {
+		for _, id := range a.Node.MatrixShape.Absent {
+			own[id] = names[id]
+		}
+	}
 	return own
 }
 
-// NameEntries sets the display names and short type key that each entry's
-// address uses.
+// NameEntries sets the dimension labels used in row addresses.
 func (a *Artifacts) NameEntries() error {
 	metadata := a.AllDimensions
 	if metadata == nil {
@@ -76,10 +80,6 @@ func (a *Artifacts) NameEntries() error {
 func (a *Artifacts) SetSchema(ctx context.Context, entries []*Artifact) error {
 	a.AllPaths = (&Artifacts{Entries: entries}).PathIndex()
 	a.AllDimensions = (&Artifacts{Entries: entries}).DimensionDefinitions()
-	if !Supports(ctx, ArtifactTypeColumnsVersion) {
-		a.SetCollectionRoots(entries)
-		return a.NameEntries()
-	}
 	fields := make([]flattening.Field, len(entries))
 	for i, entry := range entries {
 		fields[i] = entry.ProjectionField()
@@ -97,6 +97,7 @@ func (a *Artifacts) SetSchema(ctx context.Context, entries []*Artifact) error {
 			}
 		}
 	}
+	setMatrixShapes(a.AllPaths, entries)
 	a.SetCollectionRoots(a.ownModules(entries))
 	legacy := slices.DeleteFunc(a.AllDimensions, func(dimension *ArtifactDimension) bool {
 		return !strings.HasPrefix(dimension.Identifier, "type:")
@@ -128,73 +129,7 @@ func (a *Artifacts) nameEntries() {
 	names := a.displayNames()
 	for _, entry := range a.Entries {
 		entry.DimensionNames = dimensionNames(names, entry)
-		entry.TypeKeyName = a.typeKeyName(entry)
-		entry.links = a.linkPlans(entry)
 	}
-}
-
-func (a *Artifacts) linkPlans(entry *Artifact) *artifact.Links {
-	if entry.LoadFailure != nil || entry.TypeName == "" {
-		return nil
-	}
-	path := artifact.Path{
-		Type:       "type:" + entry.TypeName,
-		Key:        strings.Join(entry.Path, "/"),
-		Module:     entry.ModuleName,
-		Dimensions: entry.projectedDimensions(),
-	}
-	cliName := func(name string) string {
-		return ArtifactTypeName(strings.TrimPrefix(name, "type:"))
-	}
-	canonicalPath := path
-	canonicalPath.Dimensions = nil
-	for _, dimension := range entry.DimensionDefinitions() {
-		if dimension.CollectionType != "" {
-			canonicalPath.Dimensions = append(canonicalPath.Dimensions, dimension.CollectionType)
-		}
-	}
-	var typedPaths artifact.Paths
-	for _, candidate := range a.AllPaths {
-		if cliName(candidate.Type) == cliName(path.Type) {
-			typedPaths = append(typedPaths, candidate)
-		}
-	}
-	incompleteWorkspace := entry.Workspace.Self() != nil && !a.CompleteSchema
-	links := &artifact.Links{
-		Typed:           artifact.PlanLink(a.AllPaths, path, a.CompleteSchema, true, cliName),
-		Untyped:         artifact.PlanLink(a.AllPaths, path, a.CompleteSchema, false, cliName),
-		TypedAbsent:     artifact.PathAbsentDimensions(typedPaths, canonicalPath, false),
-		UntypedAbsent:   artifact.PathAbsentDimensions(a.AllPaths, canonicalPath, false),
-		TypedPresence:   artifact.PathPresenceDimensions(typedPaths, canonicalPath, false),
-		UntypedPresence: artifact.PathPresenceDimensions(a.AllPaths, canonicalPath, false),
-		TypedModule:     incompleteWorkspace || artifact.PathNeedsModule(typedPaths, canonicalPath, false),
-		UntypedModule:   incompleteWorkspace || artifact.PathNeedsModule(a.AllPaths, canonicalPath, false),
-		CompleteSchema:  a.CompleteSchema,
-	}
-	if entry.TypeName == "Generator" {
-		stale := *entry
-		stale.TypeName = "Check"
-		stale.Path = append(slices.Clone(entry.Path), "stale")
-		links.Stale = a.linkPlans(&stale)
-	}
-	return links
-}
-
-// typeKeyName is the shortest type key that names entry's path among the
-// loaded paths with the collection dimensions its projected address keys, or
-// "" for the full path. Without keys, an address keeps the full path: it then
-// names a path across every module, and the full path is its stable name.
-func (a *Artifacts) typeKeyName(entry *Artifact) string {
-	dimensions := entry.projectedDimensions()
-	if entry.TypeName == "" || len(dimensions) == 0 {
-		return ""
-	}
-	path := strings.Join(entry.Path, "/")
-	short := flattening.ShortKey(a.AllPaths, entry.TypeName, entry.Path, dimensions)
-	if short == path {
-		return ""
-	}
-	return short
 }
 
 // PathIndex lists the entries' schema paths for AllPaths.
@@ -204,7 +139,7 @@ func (a *Artifacts) PathIndex() artifact.Paths {
 		if entry.TypeName == "" {
 			continue
 		}
-		path := artifact.Path{Type: "type:" + entry.TypeName, Key: strings.Join(entry.Path, "/"), Module: entry.ModuleName}
+		path := artifact.Path{Matrix: entry.MatrixName(), Type: "type:" + entry.TypeName, Key: strings.Join(entry.Path, "/"), Module: entry.ModuleName}
 		for _, dim := range entry.DimensionDefinitions() {
 			if !artifact.IsStaticDimension(dim.Identifier) {
 				path.Dimensions = append(path.Dimensions, dim.Identifier)
@@ -272,7 +207,7 @@ func (a *Artifacts) BindDimensions() (*Artifacts, error) {
 		if err != nil {
 			return nil, err
 		}
-		bound.Selector.addDimension(ArtifactDimensionFilter{Dimension: id, Keys: filter.Keys, Absent: filter.Absent})
+		bound.Selector.addDimension(ArtifactDimensionFilter{Dimension: id, Keys: filter.Keys, Absent: filter.Absent, MatrixKeys: filter.MatrixKeys})
 	}
 	for _, group := range a.Selector.DimensionAlternatives {
 		ids := []string{}
@@ -416,83 +351,6 @@ func (a *Artifacts) ForDimensionKeys(dimension string) *Artifacts {
 	})
 }
 
-// DimensionItems projects artifacts to the collection item that
-// supplies dimension. Parent keys remain attached; descendant keys are removed.
-func (a *Artifacts) DimensionItems(dimension string) ([]*Artifact, error) {
-	if artifact.IsStaticDimension(dimension) {
-		return nil, fmt.Errorf("dimensionItems requires a collection dimension, got %q", dimension)
-	}
-	items := []*Artifact{}
-	seen := map[string]bool{}
-	names := a.displayNames()
-	for _, selected := range a.Entries {
-		for node := selected.Node; node != nil; node = node.Parent {
-			if node.CollectionDimension == nil || !dimensionMatches(node.CollectionDimension, dimension) {
-				continue
-			}
-			members, err := node.Parent.ObjectType().CollectionMembers()
-			if err != nil {
-				return nil, err
-			}
-			itemNode := *node
-			itemNode.Name = "get"
-			itemNode.Type = members.Get.ReturnType
-			itemNode.Description = members.Get.Description
-			itemNode.Directives = nil
-			item := *selected
-			item.Node = &itemNode
-			item.Path = itemNode.CommandCLIPath()
-			if len(item.Path) == 0 {
-				item.Path = itemNode.CLIPath()
-			}
-			item.TypeName = itemNode.ObjectType().Name
-			item.Directives = nil
-			item.addressPlans = nil
-			item.DimensionKeys = nil
-			for ancestor := &itemNode; ancestor != nil; ancestor = ancestor.Parent {
-				if ancestor.CollectionDimension != nil && ancestor.CollectionKey != nil {
-					item.DimensionKeys = append(item.DimensionKeys, &ArtifactDimensionKey{Dimension: ancestor.CollectionDimension.Identifier, Key: ancestor.coordinateKey(*ancestor.CollectionKey)})
-				}
-			}
-			slices.Reverse(item.DimensionKeys)
-
-			item.setStaticDimensions()
-			item.DimensionNames = dimensionNames(names, &item)
-			item.TypeKeyName = a.typeKeyName(&item)
-			id, err := item.identity()
-			if err != nil {
-				return nil, err
-			}
-			if !seen[id] {
-				item.links = a.linkPlans(&item)
-				items = append(items, item.Clone())
-				seen[id] = true
-			}
-			break
-		}
-	}
-	return items, nil
-}
-
-// ExpandDimensionItems lists the collection items represented in the selection
-// for a dimension (by identifier or name), evaluating only the collection
-// receivers needed to enumerate their keys. Parent keys are preserved.
-func (a *Artifacts) ExpandDimensionItems(ctx context.Context, name string) ([]*Artifact, error) {
-	dimension, err := a.ResolveDimension(name)
-	if err != nil {
-		return nil, err
-	}
-	filtered, err := a.FilterDimensions([]string{name}).BindDimensions()
-	if err != nil {
-		return nil, err
-	}
-	expanded, err := filtered.ForDimensionKeys(dimension).Expand(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return expanded.DimensionItems(dimension)
-}
-
 // ExpandDimensionKeys lists the keys represented in the selection for a
 // dimension (by identifier or name), sorted with no duplicates. A static
 // dimension's keys are read from the schema; a collection's are enumerated
@@ -510,19 +368,39 @@ func (a *Artifacts) ExpandDimensionKeys(ctx context.Context, name string) ([]str
 		var keys []string
 		for _, entry := range selected.Entries {
 			// A load failure the filter kept has no key of its own.
-			if !entry.hasDimension(dimension) {
-				continue
+			if dimension == artifact.ModuleDimension && entry.Node != nil && entry.Node.MatrixShape.Module {
+				keys = append(keys, entry.ModuleName)
 			}
-			keys = append(keys, entry.StaticDimensionKey(dimension))
 		}
 		slices.Sort(keys)
 		return slices.Compact(keys), nil
 	}
-	items, err := a.ExpandDimensionItems(ctx, name)
+	filtered, err := a.FilterDimensions([]string{dimension}).BindDimensions()
 	if err != nil {
 		return nil, err
 	}
-	return (&Artifacts{Entries: items}).DimensionKeys(dimension), nil
+	expanded, err := filtered.ForDimensionKeys(dimension).Expand(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, item := range expanded.Entries {
+		for _, key := range item.MatrixDimensionKeys() {
+			if key.Dimension == dimension {
+				keys = append(keys, key.Key)
+			}
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys), nil
+}
+
+func (a *Artifacts) Items(ctx context.Context) ([]*Artifact, error) {
+	expanded, err := a.Expand(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return expanded.Entries, nil
 }
 
 // Expand evaluates only the collection receivers needed to enumerate selected
@@ -550,7 +428,7 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 	}
 	var filters []ArtifactDimensionFilter
 	for _, rule := range discovery.rules {
-		filters = append(filters, ArtifactDimensionFilter{Dimension: rule.Dimension, Keys: rule.Keys})
+		filters = append(filters, ArtifactDimensionFilter{Dimension: rule.Dimension, Keys: rule.Keys, MatrixKeys: rule.MatrixKeys})
 	}
 	rootsCtx := withArtifactReceivers(discoveryCtx)
 	for _, root := range roots {
@@ -567,7 +445,7 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 			return nil, err
 		}
 	}
-	_, err = a.expand(discoveryCtx, artifactCollectionKeys)
+	expanded, err := a.expand(discoveryCtx, artifactCollectionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -575,17 +453,14 @@ func (a *Artifacts) Expand(ctx context.Context) (*Artifacts, error) {
 	if err != nil {
 		return nil, err
 	}
-	selected := a.filter(func(*Artifact) bool { return true })
-	for _, entry := range selected.Entries {
+	// Expanding the selection again under the view would list the same items
+	// by evaluating every module's collections once more, under new call IDs.
+	// The entries of the expansion that discovered them take the view; it
+	// applies when their values are evaluated.
+	for _, entry := range expanded.Entries {
 		entry.View = view
 	}
-	return selected.expand(ctx, func(ctx context.Context, receiver *Artifact) ([]collectionKey, error) {
-		keys, err := artifactCollectionKeys(ctx, receiver)
-		if err == nil {
-			err = discovery.validate(receiver, keys)
-		}
-		return keys, err
-	})
+	return expanded, nil
 }
 
 // artifactCollectionKeyFunc evaluates a collection receiver, never the item or leaf.
@@ -712,7 +587,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 		result.Selector.ExcludedURIs = slices.Clone(a.Selector.ExcludedURIs)
 		return result, nil
 	}
-	bound, err := a.SchemaSelection()
+	bound, err := a.ItemSchema()
 	if err != nil {
 		return nil, err
 	}
@@ -730,10 +605,6 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 	entries := make([][]*Artifact, len(bound.Entries))
 	group, ctx := errgroup.WithContext(ctx)
 	for i, template := range bound.Entries {
-		// An exact collection path without its dimension selects the collection.
-		if template.Node != nil && template.Node.CollectionDimension != nil && bound.hasExactPath(template.Path) && !bound.selectsDimension(template.Node.CollectionDimension.Identifier) && !bound.selectsDimension(template.Node.CollectionDimension.CollectionType) {
-			continue
-		}
 		group.Go(func() error {
 			nodes, err := expandArtifactNode(ctx, template.Node, template, bound.Selector.Dimensions, collectionKeys)
 			if err != nil {
@@ -741,7 +612,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 			}
 			templateNames := dimensionNames(names, template)
 			for _, node := range nodes {
-				item := template.Clone()
+				item := *template
 				item.Node = node
 				item.DimensionKeys = []*ArtifactDimensionKey{}
 				for n := node; n != nil; n = n.Parent {
@@ -752,7 +623,7 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 				slices.Reverse(item.DimensionKeys)
 				item.setStaticDimensions()
 				item.DimensionNames = templateNames
-				entries[i] = append(entries[i], item)
+				entries[i] = append(entries[i], item.Clone())
 			}
 			return nil
 		})
@@ -769,9 +640,10 @@ func (a *Artifacts) expand(ctx context.Context, collectionKeys artifactCollectio
 func artifactIdentity(artifact *Artifact) string {
 	// Identity uses exact dimension identifiers, independent of display aliases.
 	encoded, _ := json.Marshal(struct {
-		Path []string
-		Keys []*ArtifactDimensionKey
-	}{artifact.Path, artifact.DimensionKeys})
+		Module, Type string
+		Path         []string
+		Keys         []*ArtifactDimensionKey
+	}{artifact.ModuleName, artifact.TypeName, artifact.Path, artifact.DimensionKeys})
 	return string(encoded)
 }
 
@@ -798,7 +670,16 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 		return []*ModTreeNode{nil}, nil
 	}
 	if slices.ContainsFunc(filters, func(filter ArtifactDimensionFilter) bool {
-		return filter.Absent && dimensionMatches(node.CollectionDimension, filter.Dimension)
+		if !dimensionMatches(node.CollectionDimension, filter.Dimension) {
+			return false
+		}
+		if filter.Absent {
+			return true
+		}
+		prefix := node.filterKey("", filter.MatrixKeys)
+		return prefix != "" && filter.Keys != nil && !slices.ContainsFunc(filter.Keys, func(key string) bool {
+			return strings.HasPrefix(key, prefix)
+		})
 	}) {
 		return nil, nil
 	}
@@ -809,7 +690,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 	var expanded []*ModTreeNode
 	if node.CollectionDimension == nil || node.CollectionKey != nil {
 		if node.CollectionDimension != nil && slices.ContainsFunc(filters, func(filter ArtifactDimensionFilter) bool {
-			return dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.coordinateKey(*node.CollectionKey))
+			return dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.filterKey(*node.CollectionKey, filter.MatrixKeys))
 		}) {
 			return nil, nil
 		}
@@ -837,7 +718,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 				var value dagql.AnyObjectResult
 				value, keys, err = artifactCollection(ctx, receiver)
 				if err == nil {
-					err = discovery.record(ctx, receiver, value, node, keys)
+					err = discovery.record(ctx, value, node, keys)
 				}
 			} else {
 				keys, err = collectionKeys(ctx, receiver)
@@ -848,7 +729,7 @@ func expandArtifactNode(ctx context.Context, node *ModTreeNode, template *Artifa
 			for _, key := range keys {
 				keep := true
 				for _, filter := range filters {
-					if dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.coordinateKey(key.text)) {
+					if dimensionMatches(node.CollectionDimension, filter.Dimension) && filter.Keys != nil && !slices.Contains(filter.Keys, node.filterKey(key.text, filter.MatrixKeys)) {
 						keep = false
 					}
 				}
@@ -893,7 +774,7 @@ func walkArtifactNodes(ctx context.Context, node *ModTreeNode, visit func(*ModTr
 	obj = node.ObjectType()
 	visit(node)
 	if visiting[obj.Name] {
-		if node.CollectionDimension != nil && Supports(ctx, ArtifactTypeColumnsVersion) {
+		if node.CollectionDimension != nil {
 			return validateArtifactCollectionRoute(node, obj.Name)
 		}
 		return nil
@@ -905,7 +786,7 @@ func walkArtifactNodes(ctx context.Context, node *ModTreeNode, visit func(*ModTr
 		return err
 	}
 	if members != nil {
-		dimension, err := artifactCollectionDimension(ctx, node, obj.Name, members.Get)
+		dimension, err := artifactCollectionDimension(node, obj.Name, members.Get)
 		if err != nil {
 			return err
 		}
@@ -948,27 +829,17 @@ func walkArtifactNodes(ctx context.Context, node *ModTreeNode, visit func(*ModTr
 }
 
 // artifactCollectionDimension builds a collection dimension with current CLI names.
-func artifactCollectionDimension(ctx context.Context, node *ModTreeNode, typ string, get *Function) (*ArtifactDimension, error) {
-	path := []string{}
-	parent := node
-	for parent.Parent != nil && parent.CollectionDimension == nil {
-		path = append(path, LatestNamer.CLIName(parent.Name))
-		parent = parent.Parent
-	}
-	slices.Reverse(path)
+func artifactCollectionDimension(node *ModTreeNode, typ string, get *Function) (*ArtifactDimension, error) {
 	collection := flattening.Collection{
-		Fields: path, Type: typ,
+		Type:           typ,
 		ItemType:       get.ReturnType.Self().AsObject.Value.Self().Name,
 		KeyName:        get.Args[0].Self().Name,
 		KeyDescription: get.Args[0].Self().Description,
 	}
-	if Supports(ctx, ArtifactTypeColumnsVersion) {
-		if err := validateArtifactCollectionRoute(node, collection.Type); err != nil {
-			return nil, err
-		}
-		return (*ArtifactDimension)(collection.CanonicalDimension()), nil
+	if err := validateArtifactCollectionRoute(node, collection.Type); err != nil {
+		return nil, err
 	}
-	return (*ArtifactDimension)(collection.Dimension(node.Module.Self().Name(), (*flattening.Dimension)(parent.CollectionDimension), nil)), nil
+	return (*ArtifactDimension)(collection.CanonicalDimension()), nil
 }
 
 // validateArtifactCollectionRoute rejects repeated item lookups for one collection type.
@@ -982,20 +853,35 @@ func validateArtifactCollectionRoute(node *ModTreeNode, typ string) error {
 }
 
 // Projection changes workspace metadata, not the module function's contract.
-// Evaluating the source node still calls the original Changeset or LLM field.
+// Evaluating the source node still calls the original LLM field.
 func projectArtifactNode(node *ModTreeNode) *ModTreeNode {
-	if node == nil || node.ObjectType() == nil {
+	if node == nil || node.ObjectType() == nil || node.ObjectType().Name != "LLM" || !slices.Contains(node.Directives, "agent") {
 		return node
 	}
-	target := artifactProjectedTypeName(node)
-	if target == node.ObjectType().Name {
-		return node
-	}
-	if typ, ok := node.types[target]; ok {
+	if typ, ok := node.types["Expertise"]; ok {
 		node = node.Clone()
 		node.Type = typ
 	}
 	return node
+}
+
+// ItemSchema selects the routes that items can expand without reading collection keys.
+func (a *Artifacts) ItemSchema() (*Artifacts, error) {
+	bound, err := a.SchemaSelection()
+	if err != nil {
+		return nil, err
+	}
+	if len(bound.Selector.CollectionPaths) > 0 {
+		// An exact path selects the collection itself unless its item dimension was requested.
+		bound.Entries = slices.DeleteFunc(bound.Entries, func(item *Artifact) bool {
+			if item.Node == nil || item.Node.CollectionDimension == nil || !bound.hasExactPath(item.Path) {
+				return false
+			}
+			d := item.Node.CollectionDimension
+			return !bound.selectsDimension(d.Identifier) && !bound.selectsDimension(d.CollectionType)
+		})
+	}
+	return bound, nil
 }
 
 // SchemaSelection applies module, type, and presence filters without loading collection keys.
@@ -1032,7 +918,7 @@ func (a *Artifacts) SchemaSelection() (*Artifacts, error) {
 				return false
 			}
 			matched := has(filter.Dimension) && (!artifact.IsStaticDimension(filter.Dimension) || filter.Keys == nil ||
-				filter.Dimension == artifact.ModuleDimension && moduleKeysMatch(filter.Keys, item.ModuleName) ||
+				filter.Dimension == artifact.ModuleDimension && !filter.MatrixKeys && moduleKeysMatch(filter.Keys, item.ModuleName) ||
 				slices.Contains(filter.Keys, item.StaticDimensionKey(filter.Dimension)))
 			if !matched && (bound.exact || !item.mayHaveDimension(filter.Dimension, filter.Keys)) {
 				return false
@@ -1063,21 +949,6 @@ func (a *Artifact) setStaticDimensions() {
 
 func collectionDimensions(a *Artifact) []*ArtifactDimension {
 	return slices.DeleteFunc(a.DimensionDefinitions(), func(d *ArtifactDimension) bool { return artifact.IsStaticDimension(d.Identifier) })
-}
-
-func artifactProjectedTypeName(node *ModTreeNode) string {
-	target := node.ObjectType().Name
-	switch node.ObjectType().Name {
-	case "Changeset":
-		if slices.Contains(node.Directives, "generate") {
-			target = "Generator"
-		}
-	case "LLM":
-		if slices.Contains(node.Directives, "agent") {
-			target = "Expertise"
-		}
-	}
-	return target
 }
 
 func (a *Artifact) StaticDimensionKey(dimension string) string {

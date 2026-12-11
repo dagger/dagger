@@ -13,8 +13,12 @@ engineVersion = "v1.0.0-0"
   source = "../engine-dev"
 
 [[dependencies]]
+  name = "engine-tests"
+  source = "../engine-tests"
+
+[[dependencies]]
   name = "go"
-  source = "github.com/dagger/go@v0.5.0"
+  source = "github.com/dagger/go@v0.7.0"
 
 [[dependencies]]
   name = "wolfi"

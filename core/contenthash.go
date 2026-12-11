@@ -77,6 +77,50 @@ func GetContentHashFromFile(
 	return dgst, nil
 }
 
+// FileContentDigest is the content key of an evaluated file: its path and its
+// content's hash.
+func FileContentDigest(ctx context.Context, file *File) (digest.Digest, error) {
+	snapshot, ok := file.Snapshot.Peek()
+	if !ok {
+		return "", fmt.Errorf("file snapshot not set after evaluation")
+	}
+	filePath, ok := file.File.Peek()
+	if !ok {
+		return "", fmt.Errorf("file path not set after evaluation")
+	}
+	dgst, err := GetContentHashFromFile(ctx, snapshot, filePath)
+	if err != nil {
+		return "", err
+	}
+	return hashutil.HashStrings(filePath, string(dgst)), nil
+}
+
+// KeyFileByContent keys file on its content, evaluating it, unless it already
+// has a content key.
+func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagql.ObjectResult[*File], error) {
+	frame, err := file.ResultCall()
+	if err != nil {
+		return file, err
+	}
+	if frame.ContentDigest() != "" {
+		return file, nil
+	}
+	// A sync can leave a result completed on another engine to its reader, so
+	// bring the content here to hash it.
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return file, err
+	}
+	if err := cache.Evaluate(ctx, file); err != nil {
+		return file, err
+	}
+	dgst, err := FileContentDigest(ctx, file.Self())
+	if err != nil {
+		return file, err
+	}
+	return file.WithContentDigest(ctx, dgst)
+}
+
 // GetContentHashFromCopySources returns the content hash of what an unfiltered
 // Dockerfile COPY of srcPath out of srcDir in snapshot copies: each path that
 // srcPath resolves to, resolving wildcards as the copy does, hashed whole

@@ -540,6 +540,9 @@ var persistedGitRepositoryVisitor = persistedStructVisitor("", func(p *persisted
 		if err := w.at("local").child("directoryResultID", &p.Local.DirectoryResultID); err != nil {
 			return err
 		}
+		if err := w.at("local").child("committedResultID", &p.Local.CommittedResultID); err != nil {
+			return err
+		}
 		if p.Local.CheckoutBase != nil {
 			if err := w.at("local").at("checkoutBase").child("parentResultID", &p.Local.CheckoutBase.ParentResultID); err != nil {
 				return err
@@ -709,9 +712,7 @@ var persistedArtifactsVisitor = persistedStructVisitor("", func(p *persistedArti
 			if err := w.at(group.field).index(i).child("ContextWorkspace", &group.artifacts[i].ContextWorkspace); err != nil {
 				return err
 			}
-			if err := w.at(group.field).index(i).child("DimensionDisplaySource", &group.artifacts[i].DimensionDisplaySource); err != nil {
-				return err
-			}
+
 			if err := visitPersistedArtifactViewRefs(w.at(group.field).index(i).at("View"), group.artifacts[i].View); err != nil {
 				return err
 			}
@@ -788,7 +789,7 @@ var persistedFunctionVisitor = persistedStructVisitor("", func(p *persistedFunct
 	if err := w.child("returnTypeResultID", &p.ReturnTypeResultID); err != nil {
 		return err
 	}
-	if err := w.child("checkReturnTypeResultID", &p.CheckReturnTypeResultID); err != nil {
+	if err := w.child("checkReturnTypeResultID", &p.AuthoredReturnTypeResultID); err != nil {
 		return err
 	}
 	return w.child("sourceMapResultID", &p.SourceMapResultID)

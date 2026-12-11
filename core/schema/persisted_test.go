@@ -103,7 +103,6 @@ var persistedSchemaExpectedWithoutCodec = []string{
 	// Artifact metadata and evaluation wrappers have no persisted representation.
 	"ArtifactDimension(*artifact.Dimension encode=false decode=false family=false)",
 	"ArtifactDimensionKey(*core.ArtifactDimensionKey encode=false decode=false family=false)",
-	"ArtifactPath(*core.ArtifactPath encode=false decode=false family=false)",
 	// Container.shell is not persistable; it describes a command without running it.
 	"Command(core.Command encode=false decode=false family=false)",
 	// Engine inspection values are hidden from module SDKs

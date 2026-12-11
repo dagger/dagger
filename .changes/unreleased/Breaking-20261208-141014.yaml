@@ -1,0 +1,6 @@
+kind: Breaking
+body: Starting with the beta.33 engine, in API views beta.32 and later, `@generate` fields that returned `Changeset` now return `Generator`. Select `.changeset` to get the generated changes or `.stale` to check whether generated files are up to date.
+time: 2026-12-08T14:10:14.811056-08:00
+custom:
+    Author: shykes
+    PR: "15348"

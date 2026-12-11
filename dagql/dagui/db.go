@@ -181,6 +181,15 @@ type DB struct {
 	// span's output as it streams in: a frontend reading display text on
 	// demand fetches the primary output once, at exit, instead.
 	PrimaryLogsOnDemand bool
+	// PrimaryLogsOnly makes the DB keep the text of the primary span's logs
+	// alone, for a frontend that prints nothing else (--silent): text routed
+	// to any other span is dropped as it arrives, and text naming a digest
+	// whose creator has not arrived is not parked for it. That is exact when
+	// the primary span is one the CLI started itself, which is never the
+	// creator of a digest (see routeLog), as in a live session; not in a
+	// trace replayed from its store, whose primary span may be one. Semantic
+	// records are still ingested.
+	PrimaryLogsOnly bool
 
 	// PartialTrace marks a DB holding only part of a trace, loaded in parts
 	// by span. A row's waiting is then computed only once its whole subtree
@@ -965,6 +974,9 @@ func (db *DB) ingestLogs(logs []sdklog.Record, collectRenderable bool) []sdklog.
 			continue
 		}
 		spanID, pendingKey := db.routeLog(log)
+		if db.PrimaryLogsOnly && (pendingKey != nil || spanID != db.PrimarySpan) {
+			continue
+		}
 		if pendingKey != nil {
 			db.pendingLogsByOutput[*pendingKey] = append(db.pendingLogsByOutput[*pendingKey], log)
 			continue
@@ -1884,7 +1896,9 @@ func (db *DB) resolvePendingLogs(output string, traceID TraceID) {
 	}
 	delete(db.pendingLogsByOutput, key)
 	for _, record := range pending {
-		db.initSpan(creator.ID).HasLogs = true
+		// not initSpan: the creator may be the span being integrated, not
+		// installed yet, and a placeholder installed for it would take its place
+		creator.HasLogs = true
 		if IsLogPresence(record) {
 			continue
 		}

@@ -2514,8 +2514,15 @@ git commit -am next
 		// which workspace detection accepts as the boundary while `go build`'s
 		// buildvcs stamping ignores it (a broken .git directory would be a hard
 		// error there).
+		//
+		// The workspace lists only the module this calls: the source the tests
+		// run in holds engine-dev and the local modules its generated clients
+		// serve (testSourceExclude in .dagger/modules/engine-tests/test.go:
+		// cli-dev, cni-plugins, python-client-payload, qemu, sshfs and tini),
+		// not every module the repository's dagger.toml lists.
 		repoDir := core.NewQuery(c).Host().Directory("/app", core.HostDirectoryOpts{Exclude: []string{".git"}}).
-			WithNewFile(".git", "gitdir: /nonexistent\n")
+			WithNewFile(".git", "gitdir: /nonexistent\n").
+			WithNewFile("dagger.toml", "[modules.engine-dev]\nsource = \".dagger/modules/engine-dev\"\n")
 		engineDevVersion := "v0.0.0-test"
 		writeRandomScript := "set -eu\nhead -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 > /tmp/random\n"
 		writeSummaryScript := "set -eu\ntest -x /usr/local/bin/dagger-engine\nprintf '%s|layered\\n' \"$(cat /tmp/random)\" > /tmp/summary\n"
@@ -2576,9 +2583,9 @@ git commit -am next
 				ctr = ctr.WithExec([]string{
 					"sh",
 					"-ec",
-					`test -f /app/.dagger/modules/engine-dev/build/builder.go
-sed -i 's/var versionAnnotation = distconsts.OCIVersionAnnotation/var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"/' /app/.dagger/modules/engine-dev/build/builder.go
-grep -q 'var versionAnnotation = distconsts.OCIVersionAnnotation + "-test"' /app/.dagger/modules/engine-dev/build/builder.go`,
+					`test -f /app/.dagger/modules/engine-dev/builder.go
+sed -i 's/var versionAnnotation = ocispecs.AnnotationVersion/var versionAnnotation = ocispecs.AnnotationVersion + "-test"/' /app/.dagger/modules/engine-dev/builder.go
+grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dagger/modules/engine-dev/builder.go`,
 				})
 			}
 

@@ -62,10 +62,9 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 		modDir := terminalFixtureMod(ctx, t, "terminal-default")
 		cacheTerminalModule(ctx, t, modDir, "-m", ".", "api", "functions")
 
-		out, err := hostDaggerExecRaw(ctx, t, modDir, "shell", "-l", "-f=link")
+		out, err := hostDaggerOutput(ctx, t, modDir, "shell", "-l", "-f=link")
 		require.NoError(t, err)
-		require.Contains(t, string(out), "dag+container://ctr")
-		require.NotContains(t, string(out), "dag+container://test/ctr")
+		require.ElementsMatch(t, []string{"dag://#Test.ctr", "dag://#Test.src"}, strings.Fields(string(out)))
 
 		console, err := newTUIConsole(t, 60*time.Second)
 		require.NoError(t, err)
@@ -671,7 +670,7 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 
 		out, err := hostDaggerOutput(ctx, t, modDir, "sh", "-l", "-f=link")
 		require.NoError(t, err)
-		require.Equal(t, "dag+directory://dir", string(bytes.TrimSpace(out)))
+		require.Equal(t, "dag://#Test.dir", string(bytes.TrimSpace(out)))
 
 		// timeout for waiting for each expected line is very generous in case CI is under heavy load or something
 		console, err := newTUIConsole(t, 60*time.Second)

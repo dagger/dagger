@@ -55,7 +55,7 @@ func TestReceivedRetention(t *testing.T) {
 			before := liveHeap()
 			for i := range calls {
 				parent, args := receivedToolCall(t, i, tc.blocks(i))
-				_, err := decodeReceivedParent(ctx, parent)
+				_, _, err := decodeReceivedParent(ctx, parent)
 				require.NoError(t, err)
 				inputBytes += len(parent)
 				for _, arg := range args {

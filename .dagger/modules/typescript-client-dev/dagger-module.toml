@@ -9,8 +9,12 @@ engineVersion = "v0.21.9"
   source = "../../../cmd/codegen"
 
 [[dependencies]]
-  name = "dagger-engine"
+  name = "engine-dev"
   source = "../engine-dev"
+
+[[dependencies]]
+  name = "engine-schema"
+  source = "../engine-schema"
 
 [[dependencies]]
   name = "ts-sdk-codegen"
