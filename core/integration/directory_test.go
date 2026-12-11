@@ -72,6 +72,43 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	three, err := dir(c, "three").Sync(ctx)
 	require.NoError(t, err)
 	require.NotEqual(t, consume(ctx, t, c, one), consume(ctx, t, c, three))
+
+	// Two copies of content-keyed directories are keyed by their arguments,
+	// so the same files copied with other arguments get the key as well.
+	t.Run("a directory keyed by how it was copied", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(src, "a"), []byte(seed+" copied"), 0o600))
+		host := sdkcore.NewQuery(c).Host()
+		copied := func(include string) *sdkcore.Directory {
+			dir, err := host.Directory(t.TempDir()).
+				WithDirectory("/", host.Directory(src), sdkcore.DirectoryWithDirectoryOpts{Include: []string{include}}).
+				Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+			require.NoError(t, err)
+			return dir
+		}
+		require.Equal(t, consume(ctx, t, c, copied("a")), consume(ctx, t, c, copied("*")))
+	})
+
+	// A copy that applies .gitignore rules reads those above the directory it
+	// copies, so those tell two selected directories apart.
+	t.Run("rules above a selected directory", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		copied := func(ignored string) []string {
+			dir, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+				WithExec([]string{"sh", "-c", "mkdir -p /out/src && echo " + seed + " > /out/src/a && echo b > /out/src/b && echo " + ignored + " > /out/.gitignore"}).
+				Directory("/out/src").
+				Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+			require.NoError(t, err)
+			entries, err := sdkcore.NewQuery(c).Directory().
+				WithDirectory("/", dir, sdkcore.DirectoryWithDirectoryOpts{Gitignore: true}).
+				Entries(ctx)
+			require.NoError(t, err)
+			return entries
+		}
+		require.Equal(t, []string{"b"}, copied("a"))
+		require.Equal(t, []string{"a"}, copied("b"))
+	})
 }
 
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {

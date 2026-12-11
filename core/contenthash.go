@@ -121,15 +121,13 @@ func KeyFileByContent(ctx context.Context, file dagql.ObjectResult[*File]) (dagq
 	return file.WithContentDigest(ctx, dgst)
 }
 
-// KeyDirectoryByContent keys dir on its content, evaluating it, unless it
-// already has a content key.
+// KeyDirectoryByContent keys dir on its content, evaluating it. A directory
+// keyed some other way, as by the arguments of the copy that made it, gets this
+// key too, so equal directories are one however they were made.
 func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Directory]) (dagql.ObjectResult[*Directory], error) {
 	frame, err := dir.ResultCall()
 	if err != nil {
 		return dir, err
-	}
-	if frame.ContentDigest() != "" {
-		return dir, nil
 	}
 	// A sync can leave a result completed on another engine to its reader, so
 	// bring the content here to hash it.
@@ -154,7 +152,54 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 	if err != nil {
 		return dir, err
 	}
+	rules, err := gitignoreFilesAbove(ctx, snapshot, dirPath)
+	if err != nil {
+		return dir, err
+	}
+	if len(rules) > 0 {
+		// The key a directory already has leaves out the rules above it, so
+		// adding this one would make one of directories whose rules differ.
+		if frame.ContentDigest() != "" {
+			return dir, nil
+		}
+		dgst = hashutil.HashStrings(append([]string{string(dgst)}, rules...)...)
+	}
+	if frame.ContentDigest() == dgst {
+		return dir, nil
+	}
 	return dir.WithContentDigest(ctx, dgst)
+}
+
+// gitignoreFilesAbove returns the .gitignore files of snapshot above dirPath,
+// as each one's directory followed by its content. A copy that applies
+// .gitignore rules reads them as well as those under the directory it copies.
+func gitignoreFilesAbove(ctx context.Context, snapshot bkcache.ImmutableRef, dirPath string) (files []string, _ error) {
+	dir := path.Join("/", dirPath)
+	if dir == "/" {
+		return nil, nil
+	}
+	err := MountRef(ctx, snapshot, func(root string, _ *mount.Mount) error {
+		for dir != "/" {
+			dir = path.Dir(dir)
+			resolved, err := containerdfs.RootPath(root, path.Join(dir, ".gitignore"))
+			if err != nil {
+				return err
+			}
+			content, err := os.ReadFile(resolved)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			files = append(files, dir, string(content))
+		}
+		return nil
+	}, mountRefAsReadOnly)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the .gitignore files above %q: %w", dirPath, err)
+	}
+	return files, nil
 }
 
 // GetContentHashFromCopySources returns the content hash of what an unfiltered
