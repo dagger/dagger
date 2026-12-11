@@ -196,7 +196,7 @@ func (s *directorySchema) Install(srv *dagql.Server) {
 					`If the group is omitted, it defaults to the same as the user.`),
 				dagql.Arg("permissions").Doc(`Permission given to the copied directory and contents (e.g., 0755).`),
 			),
-		dagql.NodeFunc("filter", maintainContentHashing(s.filter)).FollowsFromInputs().
+		dagql.NodeFunc("filter", maintainContentHashing(s.filter, keyFilterWithoutCopy)).FollowsFromInputs().
 			Doc(`Return a snapshot with some paths included or excluded`).
 			Args(
 				dagql.Arg("exclude").Doc(`If set, paths matching one of these glob patterns is excluded from the new snapshot. Example: ["node_modules/", ".git*", ".env"]`),
@@ -1165,7 +1165,12 @@ func (s *directorySchema) file(ctx context.Context, parent dagql.ObjectResult[*c
 	// there is no lazy parent: it was evaluated where it ran, and its sync
 	// here leaves its content to its reader. The file is read from it,
 	// downloaded or computed, and keyed by its content, as it was there.
-	if dagql.HasPendingLazyComputation(parent) && !dagql.CompletedElsewhere(parent) {
+	//
+	// A filter keyed without its copy is pending too, but the copy is of a
+	// source that was evaluated to key it, so reading a file of it runs no
+	// command. Its file is keyed by its content, and not by the digest of the
+	// filter, which any other file the filter selects changes.
+	if dagql.HasPendingLazyComputation(parent) && !dagql.CompletedElsewhere(parent) && !core.KeyedWithoutCopy(parent) {
 		return fileResult, nil
 	}
 
@@ -2377,8 +2382,14 @@ func (s *directorySchema) chown(
 
 // maintainContentHashing wraps the given directory resolver function and makes the returned directory result content-hashed
 // if the parent directory was content-hashed. This allows us to re-use the content-hashing work on the parent for the returned result.
+//
+// A result is content-hashed by evaluating it. keyWithoutEvaluating, when not
+// nil, is asked first for the digest of the result's content, which it works out
+// without evaluating the result. It returns false when it can't, and then the
+// result is evaluated.
 func maintainContentHashing[A any](
 	fn dagql.NodeFuncHandler[*core.Directory, A, dagql.ObjectResult[*core.Directory]],
+	keyWithoutEvaluating func(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args A) (digest.Digest, bool),
 ) dagql.NodeFuncHandler[*core.Directory, A, dagql.ObjectResult[*core.Directory]] {
 	return func(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args A) (dagql.ObjectResult[*core.Directory], error) {
 		res, err := fn(ctx, parent, args)
@@ -2391,6 +2402,13 @@ func maintainContentHashing[A any](
 			return res, err
 		}
 		if parentCall.ContentDigest() != "" {
+			if keyWithoutEvaluating != nil {
+				if dgst, ok := keyWithoutEvaluating(ctx, parent, args); ok {
+					// The label says the result is still to be copied, which
+					// Directory.file reads (core.KeyedWithoutCopy).
+					return res.WithContentDigest(ctx, dgst, core.ExtraDigestLabelUncopied)
+				}
+			}
 			res, filesDgst, err := contentHashed(ctx, res)
 			if err != nil {
 				return res, err
@@ -2407,6 +2425,46 @@ func maintainContentHashing[A any](
 		}
 		return res, nil
 	}
+}
+
+// keyFilterWithoutCopy is the content digest of a filter of parent, worked out
+// from the digests of the files of parent that the filter selects, so that the
+// copy a filter is stays lazy until its files are read. It is the digest the
+// copy gets when it is evaluated and hashed (contentHashed), so that the two
+// can't tell one directory from another. It returns false for a filter it
+// can't answer, which then is evaluated and hashed: one with .gitignore rules,
+// which read files. The parent is evaluated, which the copy would do. The
+// copy's own failures, such as a full disk, come when the copy is read, not
+// when it is filtered.
+func keyFilterWithoutCopy(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args FilterArgs) (digest.Digest, bool) {
+	if args.Gitignore {
+		return "", false
+	}
+	// The parent is keyed, so it may be a lazy copy, or a result completed on
+	// another engine, that has no snapshot here yet. The copy this stands for
+	// would bring it here.
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return "", false
+	}
+	if err := cache.Evaluate(ctx, parent); err != nil {
+		slog.ExtraDebug("could not evaluate a directory to key its filter without copying it", "error", err)
+		return "", false
+	}
+	snapshot, ok := parent.Self().Snapshot.Peek()
+	if !ok || snapshot == nil {
+		return "", false
+	}
+	dirPath, ok := parent.Self().Dir.Peek()
+	if !ok {
+		return "", false
+	}
+	dgst, err := core.GetContentHashFromFilter(ctx, snapshot, dirPath, args.CopyFilter)
+	if err != nil {
+		slog.ExtraDebug("could not key a filtered directory without copying it", "error", err)
+		return "", false
+	}
+	return dgst, true
 }
 
 // directoryKeyByContentVersion is the first version where Directory.sync can

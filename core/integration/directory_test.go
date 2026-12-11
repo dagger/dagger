@@ -91,6 +91,138 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	})
 }
 
+// Directory.filter of a directory keyed by its content keys its result by the
+// files it selects without copying them, and by what the copy would be keyed
+// by when it is made: the digest of the files the copy holds. So the filtered
+// directory is one with the same files copied into an empty directory by any
+// other filter, and not one with a directory that selects other files, or the
+// same files with another mode, link target or empty directory. A command is
+// given a random output to tell the directories apart: it is cached by the
+// directory it mounts, so an equal output is a mount of one directory.
+func (DirectorySuite) TestFilterKeyedByTheFilesItSelects(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	write := func(t *testctx.T, root, name, content string, mode os.FileMode) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), mode))
+		require.NoError(t, os.Chmod(filepath.Join(root, name), mode))
+	}
+	tree := func(t *testctx.T, change func(root string)) string {
+		root := t.TempDir()
+		write(t, root, "a.go", seed+" a", 0o644)
+		write(t, root, "a_test.go", seed+" a test", 0o644)
+		write(t, root, "README.md", seed+" readme", 0o644)
+		write(t, root, "run.sh", seed+" run", 0o755)
+		write(t, root, "pkg/x/x.go", seed+" x", 0o644)
+		write(t, root, "pkg/x/x_test.go", seed+" x test", 0o644)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg/empty"), 0o755))
+		require.NoError(t, os.Symlink("pkg/x/x.go", filepath.Join(root, "link")))
+		if change != nil {
+			change(root)
+		}
+		return root
+	}
+	consume := func(ctx context.Context, t *testctx.T, c *dagger.Client, dir *sdkcore.Directory) string {
+		out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithMountedDirectory("/mnt/dir", dir).
+			WithExec([]string{"sh", "-c", "cd /mnt/dir && find . | sort; head -c 16 /dev/urandom | od -An -tx1"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+	// copied is what Directory.filter stands for: the files copied into an
+	// empty directory, which is keyed by its files once it is synced so.
+	copied := func(ctx context.Context, t *testctx.T, c *dagger.Client, src string, opts sdkcore.DirectoryFilterOpts) *sdkcore.Directory {
+		dir, err := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", sdkcore.NewQuery(c).Host().Directory(src), sdkcore.DirectoryWithDirectoryOpts{Include: opts.Include, Exclude: opts.Exclude}).
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		return dir
+	}
+	filtered := func(c *dagger.Client, src string, opts sdkcore.DirectoryFilterOpts) *sdkcore.Directory {
+		return sdkcore.NewQuery(c).Host().Directory(src).Filter(opts)
+	}
+
+	t.Run("equal selections are one directory, and other selections are not", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := tree(t, nil)
+		// Filters with the same label select the same files.
+		outputs := map[string]string{}
+		for _, tc := range []struct {
+			label string
+			opts  sdkcore.DirectoryFilterOpts
+		}{
+			{"all", sdkcore.DirectoryFilterOpts{}},
+			{"top go", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}}},
+			{"top go", sdkcore.DirectoryFilterOpts{Include: []string{"a.go", "a_test.go"}}},
+			{"a.go", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}, Exclude: []string{"*_test.go"}}},
+			{"a.go", sdkcore.DirectoryFilterOpts{Include: []string{"a.go"}}},
+			{"pkg", sdkcore.DirectoryFilterOpts{Include: []string{"pkg"}}},
+			{"pkg", sdkcore.DirectoryFilterOpts{Exclude: []string{"*.go", "README.md", "run.sh", "link"}}},
+			{"x without tests", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/x/*.go"}, Exclude: []string{"**/*_test.go"}}},
+			{"an empty directory", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/empty"}}},
+			{"a link", sdkcore.DirectoryFilterOpts{Include: []string{"link"}}},
+			{"a script", sdkcore.DirectoryFilterOpts{Include: []string{"run.sh"}}},
+			{"nothing", sdkcore.DirectoryFilterOpts{Include: []string{"missing"}}},
+		} {
+			name := fmt.Sprintf("%s: include %v exclude %v", tc.label, tc.opts.Include, tc.opts.Exclude)
+			// The filter is the copy of the same files into an empty directory.
+			out := consume(ctx, t, c, filtered(c, src, tc.opts))
+			require.Equal(t, consume(ctx, t, c, copied(ctx, t, c, src, tc.opts)), out, name)
+			// And it is the directory of every filter that selects the same
+			// files, and not of one that selects others.
+			for label, other := range outputs {
+				require.Equal(t, label == tc.label, other == out, "%s and %s", label, name)
+			}
+			if prev, ok := outputs[tc.label]; ok {
+				require.Equal(t, prev, out, name)
+			}
+			outputs[tc.label] = out
+		}
+	})
+
+	t.Run("a change of what is selected changes the directory", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		opts := sdkcore.DirectoryFilterOpts{Include: []string{"pkg/**", "link", "run.sh"}, Exclude: []string{"**/*_test.go"}}
+		base := consume(ctx, t, c, filtered(c, tree(t, nil), opts))
+		for _, tc := range []struct {
+			name     string
+			change   func(root string)
+			selected bool
+		}{
+			{"content of a selected file", func(root string) { write(t, root, "pkg/x/x.go", seed+" changed", 0o644) }, true},
+			{"mode of a selected file", func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "run.sh"), 0o700)) }, true},
+			{"mode of a directory above a selected file", func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "pkg/x"), 0o700)) }, true},
+			{"an empty directory added", func(root string) { require.NoError(t, os.Mkdir(filepath.Join(root, "pkg/x/new"), 0o755)) }, true},
+			{"target of a selected link", func(root string) {
+				require.NoError(t, os.Remove(filepath.Join(root, "link")))
+				require.NoError(t, os.Symlink("pkg/empty", filepath.Join(root, "link")))
+			}, true},
+			{"content of an excluded file", func(root string) { write(t, root, "pkg/x/x_test.go", seed+" changed", 0o644) }, false},
+			{"content of a file outside the include", func(root string) { write(t, root, "README.md", seed+" changed", 0o644) }, false},
+			{"a file added outside the include", func(root string) { write(t, root, "extra.txt", seed, 0o644) }, false},
+		} {
+			got := consume(ctx, t, c, filtered(c, tree(t, tc.change), opts))
+			if tc.selected {
+				require.NotEqual(t, base, got, tc.name)
+			} else {
+				require.Equal(t, base, got, tc.name)
+			}
+		}
+	})
+
+	t.Run("a directory selected from below the root", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := tree(t, nil)
+		opts := sdkcore.DirectoryFilterOpts{Include: []string{"x/*.go", "empty"}}
+		below := sdkcore.NewQuery(c).Host().Directory(src).Directory("pkg")
+		viaCopy, err := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", below, sdkcore.DirectoryWithDirectoryOpts{Include: opts.Include, Exclude: opts.Exclude}).
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		require.Equal(t, consume(ctx, t, c, viaCopy), consume(ctx, t, c, below.Filter(opts)))
+	})
+}
+
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	seed := rand.Text()
 	// A command's output. salt changes its recipe and nothing it writes.

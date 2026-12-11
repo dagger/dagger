@@ -178,7 +178,7 @@ func (s *directorySchema) selectDirectory(
 		}
 		parent = keyed
 	}
-	return maintainContentHashing(s.subdirectory)(ctx, parent, args)
+	return maintainContentHashing(s.subdirectory, nil)(ctx, parent, args)
 }
 
 // selectFile is Directory.file. A file of a read of a tree of its own is taken

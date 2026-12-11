@@ -8,10 +8,12 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	bkcontenthash "github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	bkclient "github.com/dagger/dagger/internal/buildkit/client"
 	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	"github.com/dagger/dagger/util/hashutil"
 	"github.com/dagger/dagger/util/layercopy"
@@ -23,6 +25,31 @@ import (
 )
 
 var checksumG singleflight.Group[string, digest.Digest]
+
+// ExtraDigestLabelUncopied labels, on the call of a directory, a content digest
+// that was worked out from the files its copy will hold, without making the
+// copy (the filter of a keyed directory, in core/schema's maintainContentHashing).
+// Such a directory stays pending until its files are read, and the source it
+// copies from was evaluated to key it, so making the copy runs no command.
+// KeyedWithoutCopy reads it. A directory that is pending with a content digest
+// by another route does not have it.
+const ExtraDigestLabelUncopied = "uncopied"
+
+// KeyedWithoutCopy reports whether the call of dir says that its content digest
+// was worked out without making its copy (ExtraDigestLabelUncopied). It reads
+// the call, so it doesn't evaluate dir.
+func KeyedWithoutCopy(dir dagql.ObjectResult[*Directory]) bool {
+	frame, err := dir.ResultCall()
+	if err != nil || frame == nil {
+		return false
+	}
+	for _, extra := range frame.ExtraDigests {
+		if extra.Label == ExtraDigestLabelUncopied && extra.Digest != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // GetContentHashFromDirectory returns the content digest of the directory
 // rooted at dirPath in snapshot. A Directory is rooted at its path within its
@@ -60,6 +87,79 @@ func GetContentHashFromDirectory(
 	dagql.TraceEGraphDebug(ctx, "directory_content_hash_from_ref", "phase", "runtime", "path", hashPath, "snapshot_ref_id", snapshot.SnapshotID(), "content_digest", contentDigest, "files_digest", filesDigest)
 
 	return contentDigest, filesDigest, nil
+}
+
+// GetContentHashFromFilter returns the content digest of the directory that
+// filtering the directory rooted at dirPath in snapshot makes, which is the
+// digest GetContentHashFromDirectory gives that directory, without making it.
+// It is the digest of the files filter selects, as the copy that makes them
+// selects them (bkcontenthash.ChecksumFiltered). A filter that applies
+// .gitignore rules reads files, and is an error.
+func GetContentHashFromFilter(
+	ctx context.Context,
+	snapshot bkcache.ImmutableRef,
+	dirPath string,
+	filter CopyFilter,
+) (digest.Digest, error) {
+	if snapshot == nil {
+		return "", fmt.Errorf("failed to get directory snapshot: nil")
+	}
+	if filter.Gitignore {
+		return "", fmt.Errorf("failed to get the content hash of a .gitignore filter")
+	}
+	header, err := emptyRootHeader(ctx)
+	if err != nil {
+		return "", err
+	}
+	dgst, err := bkcontenthash.ChecksumFiltered(ctx, snapshot, dirPath, layercopy.Filter{
+		Include: filter.Include,
+		Exclude: filter.Exclude,
+	}, header)
+	if err != nil {
+		return "", fmt.Errorf("failed to get content hash of a filtered directory: %w", err)
+	}
+	return dgst, nil
+}
+
+// emptyRoot is the digest of the header of the root of an empty directory, as
+// the snapshot manager makes one, which the root of a copy into a new directory
+// keeps (Directory.withDirectory). It is the same for every one.
+var emptyRoot struct {
+	mu   sync.Mutex
+	dgst digest.Digest
+}
+
+func emptyRootHeader(ctx context.Context) (digest.Digest, error) {
+	emptyRoot.mu.Lock()
+	defer emptyRoot.mu.Unlock()
+	if emptyRoot.dgst != "" {
+		return emptyRoot.dgst, nil
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get current query: %w", err)
+	}
+	ref, err := query.SnapshotManager().New(
+		ctx,
+		nil,
+		bkcache.WithRecordType(bkclient.UsageRecordTypeRegular),
+		bkcache.WithDescription("Directory.filter: an empty directory"),
+	)
+	if err != nil {
+		return "", fmt.Errorf("snapshotmanager.New failed: %w", err)
+	}
+	defer ref.Release(context.WithoutCancel(ctx))
+	committed, err := ref.Commit(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to commit an empty directory: %w", err)
+	}
+	defer committed.Release(context.WithoutCancel(ctx))
+	dgst, err := bkcontenthash.RootHeaderDigest(ctx, committed)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash the root of an empty directory: %w", err)
+	}
+	emptyRoot.dgst = dgst
+	return dgst, nil
 }
 
 func GetContentHashFromFile(
