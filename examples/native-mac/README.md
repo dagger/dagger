@@ -66,7 +66,7 @@ idleGracePeriod = "1m"
 
 Capacity reports the VM limit, observed running VMs, and waiting requests when these counts are available. A dash indicates an unknown count. `dagger machine stop` stops Dagger-managed VMs. It blocks new work and waits for active work to finish. Use `--force` if it is necessary to interrupt active work.
 
-To inspect a slow command, run `dagger trace ID -vvvv`. Under `withExec`, `Acquire Mac worker` measures the wait for a ready worker. A cold start includes `Boot Mac VM`. After the worker returns its timings, `Run Mac command` shows execution time inside the VM. File transfer has separate spans.
+Run `dagger trace ID -vvvv` to inspect a slow command. Under `withExec`, `Acquire Mac worker` shows the VM name, whether Dagger started or reused it, and the slot number. A slot lets one command run at a time. Look for `Boot Mac VM` on a cold start. Compare `Prepare Mac workspace`, `Run Mac command`, and `Save Mac workspace` to see where the time went. Preparation and save times below 250 ms are hidden. File transfers have separate spans.
 
 ## Copy files and open the desktop
 

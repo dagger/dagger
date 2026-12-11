@@ -316,15 +316,26 @@ A caller can read `mac.withExec(args).file("pkg.a")` without unpacking the other
 
 A [shutdown test](https://dagger.cloud/dagger/traces/0d9672b31157e20816944093b8928536) compiled a package, wrote an unrelated 8 MiB file, and stopped the VM. Reading the package opened 1,980 bytes. Reading the full workspace then opened 32,997,499 bytes. Neither read started a VM. The [Go build example](../../examples/native-mac#compile-two-go-packages-in-parallel) also [reused the unchanged package and runtime](https://dagger.cloud/dagger/traces/5d106e0c6e975778713f15d92bc8e9f8) on a second CLI call after a source edit.
 
-In a managed VM, the median of six warm commands was 1.90 s with the shared worker and 2.36 s with a fresh stack. The first command took 42.5 s and 32.3 s respectively, with one cold run per configuration. With the host cache off, two different commands used the same 4 MiB input. The engine uploaded 4,197,428 bytes for the first command and 1,623 bytes for the second. Both exported files matched the input digest. [Shared worker trace](https://dagger.cloud/dagger/traces/224b1b68830f7cf10401fa6285dedfee) · [Fresh stack trace](https://dagger.cloud/dagger/traces/2c880503205deb88289342d522de5f57)
+On macOS 15.3.1, the median of six small commands on a running VM fell from [733 ms](https://dagger.cloud/dagger/traces/dfc24d2d9662d11aaa57e8f195a1ae87) to [264 ms](https://dagger.cloud/dagger/traces/845fbe824f626fc55b1001bc520c65f9) when slot control started using the existing SSH tunnel. Each command read the VM boot ID. The action cache and nested Dagger session were disabled.
 
-Buildbarn sets runner endpoints at worker startup. Each slot has a provider endpoint that checks the lease ID before forwarding a command to its runner. The engine connects to Buildbarn through the provider's SSH account. Command users can access their own build directories. The native worker owns its cached input files, including the read-only hardlinks in each build directory. [Pinned runner protocol](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/pkg/proto/runner/runner.proto) · [Native directory setup](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/cmd/bb_worker/main.go)
+Buildbarn sets runner endpoints at worker startup. Each slot has a provider endpoint that checks the lease ID before forwarding a command to its runner. The provider uses one SSH tunnel per command. It forwards two sockets. The engine uses the Buildbarn socket. Only the provider uses the second socket to reserve and release the slot. Command users can access their own build directories. The native worker owns its cached input files, including the read-only hardlinks in each build directory. [Pinned runner protocol](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/pkg/proto/runner/runner.proto) · [Native directory setup](https://github.com/buildbarn/bb-remote-execution/blob/48fc8b75b8746904dc29113c6150f6e36bc7fd8f/cmd/bb_worker/main.go)
 
 Buildbarn bootstrap must be idempotent and versioned. Providers can optimize it with preinstalled workers. Correctness must not depend on a provider-specific bootstrap mechanism.
 
 ### 8.1 Cache and telemetry
 
 For commands eligible for a shared VM, the engine sends Buildbarn one file per distinct content digest. A separate index preserves file names, metadata and links. The worker requests missing files and reconstructs a writable workspace. A command that follows another command directly can reuse the saved file digests. A change to one file can still require a new index and a full workspace on disk. Terminals and private system actions use archives.
+
+In a [source tree test](https://dagger.cloud/dagger/traces/845fbe824f626fc55b1001bc520c65f9), the first command added an 11-byte file. The next command read the file and counted all 20,479 files. The host cache was off. Both runs used the larger worker storage index. Times are from one run per configuration.
+
+| Measurement | [Archive](https://dagger.cloud/dagger/traces/062407d6b7737b68cd1065a898e59649) | Individual files |
+| --- | ---: | ---: |
+| First command, including VM startup | 71.8 s | 79.0 s |
+| First upload | 87.1 MB | 143.9 MB |
+| Second command on the same VM | 23.5 s | 22.4 s |
+| Second upload | 87.1 MB | 1.45 MB |
+
+The second command ran for 0.32 s. The VM spent 8.47 s preparing and 5.16 s saving the workspace. Reusing files reduced transfer costs. The worker still processes the entire directory on disk.
 
 Set `DAGGER_EXPERIMENTAL_MAC_HOST_BLOBS=1` on the provider host to test reuse across VMs. For large files missing from the worker, the provider restores verified chunks from its local cache. The engine supplies missing data. Files smaller than the worker’s minimum chunk size use normal batch uploads. The command receives no host cache address or credentials.
 
@@ -354,7 +365,7 @@ Hardware-dependent tests and commands that observe mutable external state need a
 
 Record three distinct events: Dagger cache hits, REAPI action-cache hits and actual execution. Measure allocation wait, VM startup, worker setup, data transfer and execution separately.
 
-The `Acquire Mac worker` span shows the VM name, whether it was new or reused, and the runner slot when available. Group commands by `dagger.mac.vm`. The display counts slots from one. The `dagger.mac.worker.slot` attribute counts from zero. A command served from the Dagger cache has no allocation span.
+The `Acquire Mac worker` span shows the VM name, whether it was new or reused, and the runner slot when available. Group commands by `dagger.mac.vm`. The display counts slots from one. The `dagger.mac.worker.slot` attribute counts from zero. A command served from the Dagger cache has no allocation span. The VM reports when the command starts and exits. Dagger uses those times to separate command execution from workspace preparation and saving. It shows preparation and saving when each takes at least 250 ms.
 
 Historical measurements from cache entries must not count as fresh work. Measure actual CPU and memory use, including subprocesses and simulators. Verify whether the backend can supply cumulative memory measurements. Avoid double counting shared host overhead. The prototype streams command logs from each lease's worker. Simulator process sampling currently requires a private VM.
 
