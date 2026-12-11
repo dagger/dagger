@@ -3911,7 +3911,7 @@ func (r *Container) DefaultArgs(ctx context.Context) ([]string, error) {
 type ContainerDirectoryOpts struct {
 	// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
 	Expand bool
-	// Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
+	// Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, socket, and observed directory mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.
 	ResolveBrokenSymlinks bool
 }
 
@@ -5597,6 +5597,45 @@ func (r *Container) WithMountedFiles(path string, sources []*File, opts ...Conta
 	}
 	q = q.Arg("path", path)
 	q = q.Arg("sources", sources)
+
+	return &Container{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// ContainerWithMountedObservedDirectoryOpts contains options for Container.WithMountedObservedDirectory
+type ContainerWithMountedObservedDirectoryOpts struct {
+	// A user:group to set for the mounted directory and its contents.
+	//
+	// The user and group can either be an ID (1000:1000) or a name (foo:bar).
+	//
+	// If the group is omitted, it defaults to the same as the user.
+	Owner string
+	// Replace "${VAR}" or "$VAR" in the value of path according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+	Expand bool
+}
+
+// Retrieves this container plus an observed directory mounted at the given path.
+//
+// Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.
+//
+// The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there.
+func (r *Container) WithMountedObservedDirectory(path string, source *ObservedDirectory, opts ...ContainerWithMountedObservedDirectoryOpts) *Container {
+	assertNotNil("source", source)
+	q := r.query.Select("withMountedObservedDirectory")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `owner` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Owner) {
+			q = q.Arg("owner", opts[i].Owner)
+		}
+		// `expand` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Expand) {
+			q = q.Arg("expand", opts[i].Expand)
+		}
+	}
+	q = q.Arg("path", path)
+	q = q.Arg("source", source)
 
 	return &Container{
 		query:     q,
@@ -7338,6 +7377,18 @@ func (r *Directory) Name(ctx context.Context) (string, error) {
 
 	q = q.Bind(&response)
 	return response, q.Execute(ctx)
+}
+
+// Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+//
+// The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+func (r *Directory) Observed() *ObservedDirectory {
+	q := r.query.Select("observed")
+
+	return &ObservedDirectory{
+		query:     q,
+		refetchID: r.refetchID,
+	}
 }
 
 // DirectorySearchOpts contains options for Directory.Search
@@ -19002,6 +19053,87 @@ func (r *ObjectTypeDef) SourceModuleName(ctx context.Context) (string, error) {
 // AsNode returns this ObjectTypeDef as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *ObjectTypeDef) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A directory that can only be mounted, so that the engine can record what is read of it.
+type ObservedDirectory struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *ObservedDirectory) WithGraphQLQuery(q *querybuilder.Selection) *ObservedDirectory {
+	return &ObservedDirectory{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the ObservedDirectory that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *ObservedDirectory) withLoadedID(q *querybuilder.Selection, id ID) *ObservedDirectory {
+	return &ObservedDirectory{query: q, id: &id}
+}
+
+// A unique identifier for this ObservedDirectory.
+func (r *ObservedDirectory) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *ObservedDirectory) XXX_GraphQLType() string {
+	return "ObservedDirectory"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *ObservedDirectory) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *ObservedDirectory) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *ObservedDirectory) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// AsNode returns this ObservedDirectory as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *ObservedDirectory) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,

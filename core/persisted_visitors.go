@@ -907,6 +907,12 @@ var persistedEnumMemberTypeDefVisitor = persistedStructVisitor("", func(p *persi
 	return w.child("sourceMapResultID", &p.SourceMapResultID)
 })
 
+var persistedObservedDirectoryVisitor = persistedStructVisitor("", func(p *uint64, w *persistedRefWalker) error {
+	changed, err := dagql.VisitPersistedRow(w.visit, dagql.PersistedRefChild, w.path, p)
+	w.note(changed)
+	return err
+})
+
 var persistedCollectionTypeDefVisitor = persistedStructVisitor("", func(p *uint64, w *persistedRefWalker) error {
 	changed, err := dagql.VisitPersistedRow(w.visit, dagql.PersistedRefChild, w.path, p)
 	w.note(changed)

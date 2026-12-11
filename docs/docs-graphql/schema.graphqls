@@ -1230,8 +1230,8 @@ type Container implements Exportable & Node & Syncer {
     Repair symlinks that directory selection would break. Resolve targets across
     the root filesystem and directory or file mounts. Preserve working relative
     links and links that already have no target. Cache, volume, tmpfs, secret,
-    and socket mounts cause an error if selection, a resolved link, or mount
-    target resolution needs their contents.
+    socket, and observed directory mounts cause an error if selection, a
+    resolved link, or mount target resolution needs their contents.
     """
     resolveBrokenSymlinks: Boolean = false
   ): Directory!
@@ -1505,6 +1505,39 @@ type Container implements Exportable & Node & Syncer {
 
     """Mount the directory read-only."""
     readOnly: Boolean = false
+
+    """
+    Replace "${VAR}" or "$VAR" in the value of path according to the current
+    environment variables defined in the container (e.g. "/$VAR/foo").
+    """
+    expand: Boolean = false
+  ): Container!
+
+  """
+  Retrieves this container plus an observed directory mounted at the given path.
+
+  Only the processes of an exec can read the mount: reading a path in it through
+  the container is an error, and so is running a service with it. What an exec
+  writes to it is discarded.
+
+  The result of an exec also serves the same exec over another directory, if
+  everything the exec read of this one is the same there.
+  """
+  withMountedObservedDirectory(
+    """Location of the mounted directory (e.g., "/mnt/directory")."""
+    path: String!
+
+    """Identifier of the observed directory."""
+    source: ID! @expectedType(name: "ObservedDirectory")
+
+    """
+    A user:group to set for the mounted directory and its contents.
+
+    The user and group can either be an ID (1000:1000) or a name (foo:bar).
+
+    If the group is omitted, it defaults to the same as the user.
+    """
+    owner: String = ""
 
     """
     Replace "${VAR}" or "$VAR" in the value of path according to the current
@@ -3013,6 +3046,16 @@ type Directory implements Exportable & Node & Syncer {
 
   """Force evaluation in the engine."""
   sync: ID! @expectedType(name: "Directory")
+
+  """
+  Returns this directory as one that can only be mounted
+  (Container.withMountedObservedDirectory), so that the engine can record what
+  is read of it.
+
+  The result of an exec that mounts it also serves the same exec over another
+  directory, if everything the exec read is the same there.
+  """
+  observed: ObservedDirectory!
 
   """Returns the name of the directory."""
   name: String!
@@ -6673,6 +6716,14 @@ type ObjectTypeDef implements Node {
 
   """The function used to construct new instances of this object, if any."""
   constructor: Function
+}
+
+"""
+A directory that can only be mounted, so that the engine can record what is read of it.
+"""
+type ObservedDirectory implements Node {
+  """A unique identifier for this ObservedDirectory."""
+  id: ID!
 }
 
 """How to handle patch hunks that no longer apply to the target content."""

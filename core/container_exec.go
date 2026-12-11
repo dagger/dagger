@@ -188,7 +188,7 @@ func (lazy *ContainerExecLazy) ContainerLazyGroups(_ context.Context, ctr *Conta
 			if mnt == nil {
 				return "", fmt.Errorf("container withExec: no mount at target %q", target)
 			}
-			if mnt.Readonly {
+			if mnt.unchangedByExec() {
 				return containerDelegationGroup(part), nil
 			}
 			return ContainerLazyGroupExecOutputs, nil
@@ -199,7 +199,7 @@ func (lazy *ContainerExecLazy) ContainerLazyGroups(_ context.Context, ctr *Conta
 		groups := []dagql.LazyGroupKey{ContainerLazyGroupMetadata, ContainerLazyGroupExecOutputs}
 		for i := range ctr.Mounts {
 			mnt := &ctr.Mounts[i]
-			if mnt.Readonly && (mnt.DirectorySource != nil || mnt.FileSource != nil) {
+			if mnt.unchangedByExec() && (mnt.DirectorySource != nil || mnt.FileSource != nil) {
 				groups = append(groups, containerDelegationGroup(ContainerPartMount(mnt.Target)))
 			}
 		}
@@ -1451,7 +1451,7 @@ func (container *Container) WithExec(
 	container.FS = new(LazyAccessor[*Directory, *Container])
 
 	for i, ctrMount := range container.Mounts {
-		if ctrMount.Readonly {
+		if ctrMount.unchangedByExec() {
 			continue
 		}
 		switch {
@@ -1631,7 +1631,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 		}
 		mountOutputBindings := make([]func(bkcache.ImmutableRef) error, len(container.Mounts))
 		for i, ctrMount := range inputMounts {
-			if ctrMount.Readonly {
+			if ctrMount.unchangedByExec() {
 				continue
 			}
 			switch {
@@ -2587,7 +2587,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 // its mount gone, and until then it silently mounts the failed output.
 func terminalFailureMount(terminalMount, inputMount ContainerMount, outputRef bkcache.ImmutableRef) (ContainerMount, bool) {
 	switch {
-	case inputMount.DirectorySource != nil && !inputMount.Readonly:
+	case inputMount.DirectorySource != nil && !inputMount.unchangedByExec():
 		inputDir, ok := inputMount.DirectorySource.Peek()
 		if !ok || inputDir == nil {
 			return terminalMount, false

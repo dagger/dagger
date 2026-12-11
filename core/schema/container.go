@@ -163,7 +163,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`The path of the directory to retrieve (e.g., "./src").`),
 				dagql.Arg("expand").Doc(`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
-				dagql.Arg("resolveBrokenSymlinks").Doc(`Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.`).View(AfterVersion("v1.0.0-beta.26")),
+				dagql.Arg("resolveBrokenSymlinks").Doc(`Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, socket, and observed directory mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.`).View(AfterVersion("v1.0.0-beta.26")),
 			),
 
 		dagql.NodeFunc("file", s.file).FollowsFromInputs().
@@ -436,6 +436,21 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("inheritOwner").Doc(`Set the owner to the container's current user.`).View(AfterVersion("v1.0.0-0")),
 				dagql.Arg("readOnly").Doc(`Mount the directory read-only.`).
 					View(AfterVersion("v0.21.0")),
+				dagql.Arg("expand").Doc(`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
+					`environment variables defined in the container (e.g. "/$VAR/foo").`),
+			),
+
+		dagql.NodeFunc("withMountedObservedDirectory", s.withMountedObservedDirectory).FollowsFromInputs().
+			View(AfterVersion(observedDirectoryVersion)).
+			Doc(`Retrieves this container plus an observed directory mounted at the given path.`,
+				`Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it. What an exec writes to it is discarded.`,
+				`The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there.`).
+			Args(
+				dagql.Arg("path").Doc(`Location of the mounted directory (e.g., "/mnt/directory").`),
+				dagql.Arg("source").Doc(`Identifier of the observed directory.`),
+				dagql.Arg("owner").Doc(`A user:group to set for the mounted directory and its contents.`,
+					`The user and group can either be an ID (1000:1000) or a name (foo:bar).`,
+					`If the group is omitted, it defaults to the same as the user.`),
 				dagql.Arg("expand").Doc(`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
@@ -2859,7 +2874,6 @@ type containerWithMountedDirectoryArgs struct {
 	Expand       bool   `default:"false"`
 }
 
-//nolint:dupl // symmetric with withMountedFile; sharing hides the Directory vs File source and lazy types
 func (s *containerSchema) withMountedDirectory(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithMountedDirectoryArgs) (_ *core.Container, rerr error) {
 	if err := evaluateContainerMetadata(ctx, parent); err != nil {
 		return nil, err
@@ -2879,30 +2893,67 @@ func (s *containerSchema) withMountedDirectory(ctx context.Context, parent dagql
 		return nil, err
 	}
 
+	owner, err := inheritedOwner(parent, args.Owner, args.InheritOwner)
+	if err != nil {
+		return nil, err
+	}
+	return containerWithDirectoryMount(parent, &core.ContainerWithMountedDirectoryLazy{
+		Target:   absPath(parent.Self().Config.WorkingDir, path),
+		Source:   dir,
+		Owner:    owner,
+		Readonly: args.ReadOnly,
+	}), nil
+}
+
+// containerWithDirectoryMount returns parent plus the directory mount that
+// lazy describes.
+func containerWithDirectoryMount(parent dagql.ObjectResult[*core.Container], lazy *core.ContainerWithMountedDirectoryLazy) *core.Container {
 	ctr := &core.Container{
 		FS:           new(core.LazyAccessor[*core.Directory, *core.Container]),
 		MetaSnapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Container]),
 	}
 	core.CopyContainerMetadata(ctr, parent.Self())
-	owner, err := inheritedOwner(parent, args.Owner, args.InheritOwner)
+	lazy.LazyState = core.NewLazyState()
+	lazy.Parent = parent
+	ctr.Lazy = lazy
+	ctr.Mounts = ctr.Mounts.With(core.ContainerMount{
+		Target:          lazy.Target,
+		Readonly:        lazy.Readonly,
+		Observed:        lazy.Observed,
+		DirectorySource: new(core.LazyAccessor[*core.Directory, *core.Container]),
+	})
+	return ctr
+}
+
+type containerWithMountedObservedDirectoryArgs struct {
+	Path   string
+	Source core.ObservedDirectoryID
+	Owner  string `default:""`
+	Expand bool   `default:"false"`
+}
+
+func (s *containerSchema) withMountedObservedDirectory(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithMountedObservedDirectoryArgs) (*core.Container, error) {
+	if err := evaluateContainerMetadata(ctx, parent); err != nil {
+		return nil, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get server: %w", err)
+	}
+	observed, err := args.Source.Load(ctx, srv)
 	if err != nil {
 		return nil, err
 	}
-	target := absPath(parent.Self().Config.WorkingDir, path)
-	ctr.Lazy = &core.ContainerWithMountedDirectoryLazy{
-		LazyState: core.NewLazyState(),
-		Parent:    parent,
-		Target:    target,
-		Source:    dir,
-		Owner:     owner,
-		Readonly:  args.ReadOnly,
+	path, err := expandEnvVar(ctx, parent.Self(), args.Path, args.Expand)
+	if err != nil {
+		return nil, err
 	}
-	ctr.Mounts = ctr.Mounts.With(core.ContainerMount{
-		Target:          target,
-		Readonly:        args.ReadOnly,
-		DirectorySource: new(core.LazyAccessor[*core.Directory, *core.Container]),
-	})
-	return ctr, nil
+	return containerWithDirectoryMount(parent, &core.ContainerWithMountedDirectoryLazy{
+		Target:   absPath(parent.Self().Config.WorkingDir, path),
+		Source:   observed.Self().Directory,
+		Owner:    args.Owner,
+		Observed: true,
+	}), nil
 }
 
 type containerWithAnnotationArgs struct {

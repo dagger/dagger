@@ -322,6 +322,22 @@ defmodule Dagger.Directory do
   end
 
   @doc """
+  Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+
+  The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+  """
+  @spec observed(t()) :: Dagger.ObservedDirectory.t()
+  def observed(%__MODULE__{} = directory) do
+    query_builder =
+      directory.query_builder |> QB.select("observed")
+
+    %Dagger.ObservedDirectory{
+      query_builder: query_builder,
+      client: directory.client
+    }
+  end
+
+  @doc """
   Searches for content matching the given regular expression or literal string.
 
   Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.

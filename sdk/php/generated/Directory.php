@@ -33,6 +33,17 @@ class Directory extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+     *
+     * The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+     */
+    public function observed(): ObservedDirectory
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('observed');
+        return new \Dagger\ObservedDirectory($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Returns the name of the directory.
      */
     public function name(): string
