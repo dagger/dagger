@@ -729,6 +729,7 @@ func NewCache(
 			partPrefetchRoom:  func(int64) bool { return true },
 			storedLayers:      &storedLayers{},
 			countsFrames:      true,
+			untrackedObserved: ObservedCollector{untracked: true},
 		}
 		for _, opt := range opts {
 			opt(c)
@@ -1115,7 +1116,7 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
 	if collector := observedCollectorFrom(ctx); collector != nil {
-		collector.hand(shared.id)
+		collector.hand(shared)
 	}
 	if c.sessionResultIDsBySession == nil {
 		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
@@ -3478,6 +3479,8 @@ type Cache struct {
 	observedLists        map[digest.Digest]*observedList
 	observedListsDropped map[digest.Digest]uint64
 	observedListDrops    uint64
+	// untrackedObserved is what UntrackedObservedCollector returns.
+	untrackedObserved ObservedCollector
 
 	// in-progress and completed opaque in-memory calls, keyed by call key
 	ongoingArbitraryCalls   map[string]*sharedArbitraryResult

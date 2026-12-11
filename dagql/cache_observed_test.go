@@ -334,6 +334,21 @@ func TestCacheObservedReadsCollected(t *testing.T) {
 		return nil
 	}))
 
+	// A function given only a name of what to read has what the records it was
+	// answered with say, though it was handed no observed directory.
+	answered, err := get(session, frameOn("reads by a name", nil), func(ctx context.Context) error {
+		AddObservedReads(ctx, read)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, answered)
+	collector := NewObservedCollector(session)
+	_, err = get(WithObservedCollector(session, collector), frameOn("reads by a name", nil), nil)
+	require.NoError(t, err)
+	handed, err := c.HandedObservedReads(session, collector, nil)
+	require.NoError(t, err)
+	require.Equal(t, []ObservedReads{{Source: sources[0], Complete: true, ByID: true, Looked: []string{"a"}}}, handed)
+
 	// Both outlive the engine.
 	require.NoError(t, c.ReleaseSession(session, "session"))
 	require.NoError(t, c.WaitSessionRelease(session, "session"))
@@ -354,6 +369,11 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// What was read by ID stays: no call is counted for it once forgotten.
+	byID := ObservedReads{Source: "by ID", Complete: true, ByID: true}
+	c.egraphMu.Lock()
+	c.setObservedLocked(res.cacheSharedResult(), nil, []ObservedReads{byID}, nil)
+	c.egraphMu.Unlock()
 	var named []digest.Digest
 	var read []ObservedReads
 	for i := range maxObservedCalls + 1 {
@@ -365,7 +385,7 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 	}
 	record := c.ObservedRecordOf(session, res)
 	require.Equal(t, named, record.Of)
-	require.Equal(t, read, record.Also)
+	require.ElementsMatch(t, append(read, byID), record.Also)
 }
 
 // A value the cache drops takes the reads of its run with it, so the record no

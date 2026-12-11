@@ -53,3 +53,18 @@ func TestCacheObservedListsHeldOnce(t *testing.T) {
 	}
 	require.NoError(t, c.Close(ctx))
 }
+
+// A list the database never held leaves nothing to delete when it goes.
+func TestCacheObservedListNeverSaved(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	s1 := currentEntryTestSession(ctx, c, "session-1")
+	res := observedTestRun(t, s1, c, srv, "session-1", "first", observedTestRecord("go.mod"))
+	require.NoError(t, c.ReleaseSession(s1, "session-1"))
+	require.NoError(t, c.WaitSessionRelease(s1, "session-1"))
+	_, removed, err := c.removePersistedEdge(ctx, res.cacheSharedResult().id)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.Empty(t, c.observedLists)
+	require.Empty(t, c.observedListsDropped)
+	require.NoError(t, c.Close(ctx))
+}

@@ -208,8 +208,10 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.awaitingFiles = nil
 	c.observedByResult = nil
 	c.observedByKey = nil
-	for name := range c.observedLists {
-		c.dropObservedListLocked(name)
+	for name, list := range c.observedLists {
+		if list.captured.Load() {
+			c.dropObservedListLocked(name)
+		}
 	}
 	c.observedLists = nil
 	// persistedEdgesByResult is not released here, so it keeps its count: the

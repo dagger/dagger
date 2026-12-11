@@ -725,6 +725,15 @@ func (svc *Service) startContainer(
 		cloned.ExtraSearchDomains = slices.Clone(execMD.ExtraSearchDomains)
 		execMD = &cloned
 	}
+	if svc.ExperimentalPrivilegedNesting {
+		// A service's Dagger client reads for whoever asks the service, so
+		// what it is handed counts as read by every call.
+		cache, err := dagql.EngineCache(ctx)
+		if err != nil {
+			return err
+		}
+		execMD.ObservedCollector = cache.UntrackedObservedCollector()
+	}
 	if opts.IO != nil && opts.IO.Interactive {
 		// Interactive services ignore dependency exits (see
 		// propagateDependencyExits below), so a bound service that has already
