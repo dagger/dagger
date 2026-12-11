@@ -401,17 +401,20 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 
 // dropObservedRunLocked takes what the run of res's value recorded, as when the
 // value goes and the entry stays. What the calls that returned the entry read
-// stays: they still find it. Requires egraphMu for writing.
+// stays: they still find it. The run's own call is named no more, as what it
+// read may have been in the run's reads alone, as of a pass taken from an
+// earlier run. Requires egraphMu for writing.
 func (c *Cache) dropObservedRunLocked(res *sharedResult) {
 	entry := c.observedByResult[res.id]
 	if entry == nil {
 		return
 	}
 	c.dropObservedLocked(res)
-	if len(entry.record.Of) == 0 {
+	of := slices.DeleteFunc(slices.Clone(entry.record.Of), func(call digest.Digest) bool { return call == entry.record.Run })
+	if len(of) == 0 {
 		return
 	}
-	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also, Of: entry.record.Of}); err == nil {
+	if left, err := newObservedEntry(&ObservedRecord{Also: entry.record.Also, Of: of}); err == nil {
 		c.holdObservedLocked(res, left)
 	}
 }
