@@ -11,6 +11,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	persistdb "github.com/dagger/dagger/dagql/persistdb"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/util/hashutil"
 )
@@ -97,27 +98,217 @@ func (record *ObservedRecord) identity() digest.Digest {
 	return digest.Digest(h.DigestAndClose())
 }
 
-// observedEntry is an entry's record. Immutable.
+// observedPaths are the paths of one ObservedReads. Many records have the same
+// ones, as every check of one package does, so a saved record names them by
+// their digest, and the cache and its database hold each list once.
+type observedPaths struct {
+	Looked []string `json:"looked,omitempty"`
+	Listed []string `json:"listed,omitempty"`
+	Absent []string `json:"absent,omitempty"`
+}
+
+func (paths observedPaths) empty() bool {
+	return len(paths.Looked)+len(paths.Listed)+len(paths.Absent) == 0
+}
+
+// observedList is a list of paths the cache holds. Guarded by egraphMu.
+type observedList struct {
+	paths observedPaths
+	// saved is the list as the database holds it.
+	saved []byte
+	// records counts the records of entries that name the list.
+	records int
+}
+
+type savedObservedReads struct {
+	Mount    string        `json:"mount"`
+	Source   digest.Digest `json:"source"`
+	Complete bool          `json:"complete,omitempty"`
+	List     digest.Digest `json:"list,omitempty"`
+	Digest   digest.Digest `json:"digest,omitempty"`
+}
+
+type savedObservedRecord struct {
+	Key   digest.Digest        `json:"key,omitempty"`
+	Reads []savedObservedReads `json:"reads,omitempty"`
+	Also  []savedObservedReads `json:"also,omitempty"`
+	Run   digest.Digest        `json:"run,omitempty"`
+	Of    []digest.Digest      `json:"of,omitempty"`
+}
+
+// observedEntry is an entry's record. Immutable once the cache holds it
+// (holdObservedLocked).
 type observedEntry struct {
 	record   *ObservedRecord
 	identity digest.Digest
-	encoded  []byte
+	// encoded is the record as it is saved.
+	encoded []byte
+	// lists names the paths of each of record's Reads and Also that has any, in
+	// their order, and saved is each list's saved form until the cache holds
+	// the entry.
+	lists []digest.Digest
+	saved [][]byte
 }
 
 func newObservedEntry(record *ObservedRecord) (*observedEntry, error) {
-	encoded, err := json.Marshal(record)
-	if err != nil {
+	// The cache points the entry's paths at the lists it holds, so the entry
+	// has its own copy of what names them.
+	own := *record
+	own.Reads, own.Also = slices.Clone(record.Reads), slices.Clone(record.Also)
+	entry := &observedEntry{record: &own, identity: own.identity()}
+	name := func(all []ObservedReads) ([]savedObservedReads, error) {
+		var named []savedObservedReads
+		for _, reads := range all {
+			saved := savedObservedReads{Mount: reads.Mount, Source: reads.Source, Complete: reads.Complete, Digest: reads.Digest}
+			if paths := (observedPaths{reads.Looked, reads.Listed, reads.Absent}); !paths.empty() {
+				list, err := json.Marshal(paths)
+				if err != nil {
+					return nil, err
+				}
+				saved.List = digest.FromBytes(list)
+				entry.lists = append(entry.lists, saved.List)
+				entry.saved = append(entry.saved, list)
+			}
+			named = append(named, saved)
+		}
+		return named, nil
+	}
+	saved := savedObservedRecord{Key: own.Key, Run: own.Run, Of: own.Of}
+	var err error
+	if saved.Reads, err = name(own.Reads); err != nil {
 		return nil, err
 	}
-	return &observedEntry{record: record, identity: record.identity(), encoded: encoded}, nil
+	if saved.Also, err = name(own.Also); err != nil {
+		return nil, err
+	}
+	if entry.encoded, err = json.Marshal(saved); err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
-func decodeObservedEntry(encoded []byte) (*observedEntry, error) {
-	record := &ObservedRecord{}
-	if err := json.Unmarshal(encoded, record); err != nil {
+// decodeObservedEntry reads a saved record, whose paths are among lists.
+func decodeObservedEntry(encoded []byte, lists map[digest.Digest]*observedList) (*observedEntry, error) {
+	var saved savedObservedRecord
+	if err := json.Unmarshal(encoded, &saved); err != nil {
 		return nil, err
 	}
-	return &observedEntry{record: record, identity: record.identity(), encoded: encoded}, nil
+	record := &ObservedRecord{Key: saved.Key, Run: saved.Run, Of: saved.Of}
+	entry := &observedEntry{record: record, encoded: encoded}
+	read := func(named []savedObservedReads) ([]ObservedReads, error) {
+		var all []ObservedReads
+		for _, saved := range named {
+			reads := ObservedReads{Mount: saved.Mount, Source: saved.Source, Complete: saved.Complete, Digest: saved.Digest}
+			if saved.List != "" {
+				list := lists[saved.List]
+				if list == nil {
+					return nil, fmt.Errorf("list %s is missing", saved.List)
+				}
+				reads.Looked, reads.Listed, reads.Absent = list.paths.Looked, list.paths.Listed, list.paths.Absent
+				entry.lists = append(entry.lists, saved.List)
+				entry.saved = append(entry.saved, list.saved)
+			}
+			all = append(all, reads)
+		}
+		return all, nil
+	}
+	var err error
+	if record.Reads, err = read(saved.Reads); err != nil {
+		return nil, err
+	}
+	if record.Also, err = read(saved.Also); err != nil {
+		return nil, err
+	}
+	entry.identity = record.identity()
+	return entry, nil
+}
+
+// observedListNames are the lists the saved records name, each once. A record
+// that can't be read names none: its install says so.
+func observedListNames(records []persistdb.MirrorResultObserved) []string {
+	var names []string
+	for _, row := range records {
+		var saved savedObservedRecord
+		if err := json.Unmarshal(row.Record, &saved); err != nil {
+			continue
+		}
+		for _, all := range [][]savedObservedReads{saved.Reads, saved.Also} {
+			for _, reads := range all {
+				if reads.List != "" {
+					names = append(names, reads.List.String())
+				}
+			}
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// holdObservedListsLocked takes the lists a new entry names into the cache, and
+// points the entry's paths at the ones it holds. Requires egraphMu for writing.
+func (c *Cache) holdObservedListsLocked(entry *observedEntry) {
+	if len(entry.lists) > 0 && c.observedLists == nil {
+		c.observedLists = make(map[digest.Digest]*observedList)
+	}
+	n := 0
+	for _, all := range [][]ObservedReads{entry.record.Reads, entry.record.Also} {
+		for i := range all {
+			reads := &all[i]
+			paths := observedPaths{reads.Looked, reads.Listed, reads.Absent}
+			if paths.empty() {
+				continue
+			}
+			name := entry.lists[n]
+			list := c.observedLists[name]
+			if list == nil {
+				list = &observedList{paths: paths, saved: entry.saved[n]}
+				c.observedLists[name] = list
+				delete(c.observedListsDropped, name)
+			}
+			list.records++
+			reads.Looked, reads.Listed, reads.Absent = list.paths.Looked, list.paths.Listed, list.paths.Absent
+			n++
+		}
+	}
+	entry.saved = nil
+}
+
+// observedListRowsLocked returns the lists that the record of the result id
+// names, as the database holds them. Requires egraphMu.
+func (c *Cache) observedListRowsLocked(id sharedResultID) []persistdb.MirrorObservedList {
+	entry := c.observedByResult[id]
+	if entry == nil {
+		return nil
+	}
+	var rows []persistdb.MirrorObservedList
+	for _, name := range entry.lists {
+		if list := c.observedLists[name]; list != nil {
+			rows = append(rows, persistdb.MirrorObservedList{Digest: name.String(), Paths: list.saved})
+		}
+	}
+	return rows
+}
+
+// dropObservedListLocked lets the cache's list go. The database may still hold
+// it, which the next save sees to. Requires egraphMu for writing.
+func (c *Cache) dropObservedListLocked(name digest.Digest) {
+	delete(c.observedLists, name)
+	if c.observedListsDropped == nil {
+		c.observedListsDropped = make(map[digest.Digest]uint64)
+	}
+	c.observedListDrops++
+	c.observedListsDropped[name] = c.observedListDrops
+}
+
+// forgetObservedListDropsLocked takes back the drops of lists made after the
+// drop numbered since, which the next save would have deleted. Requires
+// egraphMu for writing.
+func (c *Cache) forgetObservedListDropsLocked(since uint64) {
+	for name, drop := range c.observedListsDropped {
+		if drop > since {
+			delete(c.observedListsDropped, name)
+		}
+	}
 }
 
 // observedArgDigest stands for a replaced argument in an ObservedKey.
@@ -367,6 +558,7 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 	if c.observedByResult == nil {
 		c.observedByResult = make(map[sharedResultID]*observedEntry)
 	}
+	c.holdObservedListsLocked(entry)
 	c.observedByResult[res.id] = entry
 	// A walk for records goes through every result that has one.
 	c.cascadeObservedBelowLocked(res)
@@ -409,6 +601,13 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 		return
 	}
 	delete(c.observedByResult, res.id)
+	for _, name := range entry.lists {
+		if list := c.observedLists[name]; list != nil {
+			if list.records--; list.records == 0 {
+				c.dropObservedListLocked(name)
+			}
+		}
+	}
 	key := entry.record.Key
 	if key == "" {
 		return

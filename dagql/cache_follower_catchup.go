@@ -81,6 +81,7 @@ type followedRows struct {
 	calls         []persistdb.MirrorResultCall
 	taught        []persistdb.MirrorResultTaught
 	observed      []persistdb.MirrorResultObserved
+	observedLists []persistdb.MirrorObservedList
 	deps          []persistdb.MirrorResultDep
 	snapshots     []persistdb.MirrorResultSnapshotLink
 	// maxTermID is the highest number the store's terms have, and empty says
@@ -138,6 +139,10 @@ func (c *Cache) readFollowedRows(ctx context.Context, q *persistdb.Queries, unit
 	read("kept calls", func() (err error) { rows.calls, err = q.ListMirrorResultCallsFor(ctx, resultIDs); return })
 	read("taught digests", func() (err error) { rows.taught, err = q.ListMirrorResultTaughtFor(ctx, resultIDs); return })
 	read("observed records", func() (err error) { rows.observed, err = q.ListMirrorResultObservedFor(ctx, resultIDs); return })
+	read("observed lists", func() (err error) {
+		rows.observedLists, err = q.ListMirrorObservedListsFor(ctx, observedListNames(rows.observed))
+		return
+	})
 	read("dependencies", func() (err error) { rows.deps, err = q.ListMirrorResultDepsFor(ctx, resultIDs); return })
 	read("snapshot links", func() (err error) { rows.snapshots, err = q.ListMirrorResultSnapshotLinksFor(ctx, resultIDs); return })
 	if err != nil {
@@ -275,6 +280,7 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 	c.egraphMu.Lock()
 	defer c.egraphMu.Unlock()
 	c.initEgraphLocked()
+	drops := c.observedListDrops
 	if c.restoredDigestGroups == nil {
 		c.restoredDigestGroups = map[sharedResultID][]*importedPostingGroup{}
 	}
@@ -380,7 +386,7 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 	// An entry the saves wrote left the graph with its record
 	// (uninstallFollowerResultLocked), so the records the store holds of those
 	// entries come back with them, as a restore of the store installs them.
-	c.installObservedLocked(rows.observed)
+	c.installObservedLocked(rows.observedLists, rows.observed)
 	for _, row := range rows.edges {
 		if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
 			return nil, nil, err
@@ -450,6 +456,11 @@ func (c *Cache) applyFollowedUnits(ctx context.Context, units *followedUnits, ro
 	// The marks of the units' changes name classes that are gone now, which no
 	// check of a collection that comes before the catch-up ends may find.
 	c.clearChangesLocked()
+	// So are the observed lists that the removal of entries dropped: the saves
+	// deleted them from the store, which the copy mirrors, and a follower makes
+	// no save to drain what it records. A list a record installed again was
+	// taken back from the drops as it was held.
+	c.forgetObservedListDropsLocked(drops)
 	return indexed, finalOffers, nil
 }
 

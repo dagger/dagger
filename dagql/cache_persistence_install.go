@@ -228,22 +228,38 @@ func (c *Cache) installResultTaughtLocked(row persistdb.MirrorResultTaught) erro
 }
 
 // installObservedLocked installs the observed records of entries that are
-// installed, each with its entry. A record that can't be read costs the lookups
+// installed, each with its entry, and the lists of paths they name, as the
+// store holds them. A record or a list that can't be read costs the lookups
 // that would have found it, no more: its entry counts as having read all it
 // could.
-func (c *Cache) installObservedLocked(rows []persistdb.MirrorResultObserved) {
+func (c *Cache) installObservedLocked(listRows []persistdb.MirrorObservedList, rows []persistdb.MirrorResultObserved) {
+	lists := make(map[digest.Digest]*observedList, len(listRows))
+	for _, row := range listRows {
+		list := &observedList{saved: row.Paths}
+		if err := json.Unmarshal(row.Paths, &list.paths); err != nil {
+			slog.Warn("skipping unreadable observed list", "digest", row.Digest, "error", err)
+			continue
+		}
+		lists[digest.Digest(row.Digest)] = list
+	}
 	for _, row := range rows {
 		res := c.resultsByID[sharedResultID(row.ResultID)]
 		if res == nil {
 			slog.Warn("skipping observed record of a missing result", "resultID", row.ResultID)
 			continue
 		}
-		entry, err := decodeObservedEntry(row.Record)
+		entry, err := decodeObservedEntry(row.Record, lists)
 		if err != nil {
 			slog.Warn("skipping unreadable observed record", "resultID", row.ResultID, "error", err)
 			continue
 		}
 		c.holdObservedLocked(res, entry)
+	}
+	// A list no record names goes with the next save.
+	for _, row := range listRows {
+		if name := digest.Digest(row.Digest); c.observedLists[name] == nil {
+			c.dropObservedListLocked(name)
+		}
 	}
 }
 

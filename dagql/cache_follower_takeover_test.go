@@ -42,6 +42,7 @@ func requireNothingToSave(t *testing.T, ctx context.Context, c *Cache) {
 	require.Empty(t, snapshot.goneResults, "entries a save would delete")
 	require.Empty(t, snapshot.goneTerms, "terms a save would delete")
 	require.Empty(t, snapshot.goneClasses, "classes a save would delete")
+	require.Empty(t, snapshot.goneObservedLists, "observed lists a save would delete")
 }
 
 // storedMeta is the value the store at c's database holds under key.

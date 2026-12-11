@@ -59,6 +59,10 @@ type liveGraph struct {
 	// by each key finds.
 	observed      map[sharedResultID]string
 	observedByKey map[string][]sharedResultID
+	// The lists of paths the records name, with how many records name each,
+	// and the lists the next save would delete.
+	observedLists        map[string]string
+	observedListsDropped []string
 }
 
 func liveGraphOf(c *Cache) liveGraph {
@@ -171,6 +175,14 @@ func liveGraphOf(c *Cache) liveGraph {
 		}
 		slices.Sort(g.observedByKey[string(key)])
 	}
+	g.observedLists = map[string]string{}
+	for name, list := range c.observedLists {
+		g.observedLists[string(name)] = fmt.Sprint(list.records, string(list.saved))
+	}
+	for name := range c.observedListsDropped {
+		g.observedListsDropped = append(g.observedListsDropped, string(name))
+	}
+	slices.Sort(g.observedListsDropped)
 	g.broadlyIndexed = slices.Sorted(maps.Keys(c.broadlyIndexedResults))
 	g.free = slices.Sorted(slices.Values(c.freeEqClassIDs))
 	g.ended = slices.Compact(slices.Sorted(slices.Values(c.endedEqClasses)))

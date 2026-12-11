@@ -99,7 +99,7 @@ func (w *catchUpWorld) store(i int) {
 
 // observe gives an entry the record of a run that read a path of a directory
 // it had at mount, in place of the one it holds. A record of another mount or
-// path is another record.
+// path is another record, and records of the same path name the same list.
 func (w *catchUpWorld) observe(i int, mount string, read string) {
 	w.t.Helper()
 	w.leader.egraphMu.RLock()
@@ -330,6 +330,96 @@ func TestAFollowerKeepsTheRecordsOfTheEntriesASaveWrote(t *testing.T) {
 	w.catchUp()
 	require.Empty(t, observedRecordOf(w.leader, second))
 	require.Empty(t, observedRecordOf(w.follower, second), "the record of an entry the store lost")
+}
+
+// pendingObservedLists are the lists c's next save would delete.
+func pendingObservedLists(c *Cache) []string {
+	c.egraphMu.RLock()
+	defer c.egraphMu.RUnlock()
+	var names []string
+	for name := range c.observedListsDropped {
+		names = append(names, string(name))
+	}
+	slices.Sort(names)
+	return names
+}
+
+// A follower that catches up to a save that deleted an observed list holds
+// no drop of it: the store has deleted the list, the copy mirrors the store, and
+// a follower makes no save to drain a drop.
+func TestAFollowerHoldsNoDropOfAnObservedListTheStoreDeleted(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// The record that named the list is replaced by one that names another,
+	// and the save deletes the list.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	require.Empty(t, pendingObservedLists(w.follower), "the list the store deleted")
+	require.Empty(t, pendingObservedLists(w.leader), "the leader's save drained its own")
+
+	// The entry that held the other list goes too.
+	w.prune(0)
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	require.Empty(t, pendingObservedLists(w.follower), "the list of an entry the store lost")
+}
+
+// A follower that caught up to a save that deleted an observed list takes the
+// store over with no list to delete, because the store has deleted it already:
+// its first save writes no unit and deletes none (requireNothingToSave).
+func TestAFollowerThatTakesOverHasNoObservedListToDelete(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// A save replaces the record that named the list, and deletes the list. The
+	// follower catches up without the comparison catchUp makes, which fails on
+	// the drop itself.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	require.NoError(t, w.follower.CatchUpFollower(w.ctx))
+	w.takeOverAsIs()
+}
+
+// A list that a record names again once it has gone is held as a restore of the
+// store holds it, whether it comes back in a later catch-up or within the one
+// that sees it go.
+func TestAFollowerCatchesUpToAnObservedListThatComesBack(t *testing.T) {
+	t.Parallel()
+	w := newCatchUpWorld(t)
+	w.merge()
+	w.observe(0, "/src", "go.mod")
+	w.save()
+	w.catchUp()
+
+	// The list goes, and an entry of another mount names it again later.
+	w.observe(0, "/src", "go.sum")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+	w.observe(1, "/other", "go.mod")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+
+	// The list goes and comes back between two saves a follower reads at once.
+	w.observe(1, "/other", "main.go")
+	w.save()
+	w.observe(1, "/other", "go.mod")
+	w.save()
+	w.catchUp()
+	require.Empty(t, pendingObservedLists(w.follower))
+
+	w.takeOver()
 }
 
 // A follower that is several saves behind applies each unit as the last save
