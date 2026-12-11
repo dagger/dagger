@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -29,7 +31,8 @@ type recipePair struct {
 //
 // It reads the calls the cache holds for the results and evaluates nothing,
 // but for the observed directories two checks differ in, to tell whether a
-// record of a run holds for both. The two IDs of a pair must be handles to
+// record of a run holds for both and which paths differ. The two IDs of a pair
+// must be handles to
 // results the caller's session can load; they are loaded as any other ID is.
 // The handles it returns for the objects inside the recipes are not loaded or
 // claimed: loading one goes through the same checks when the caller does it.
@@ -85,11 +88,11 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 			return nil, err
 		}
 	}
-	return compareResultRecipes(ctx, walker, results[0], results[1])
+	return compareResultRecipes(ctx, srv, walker, results[0], results[1])
 }
 
 // compareResultRecipes says where the recipes that made two results part.
-func compareResultRecipes(ctx context.Context, walker *recipediff.Walker, a, b dagql.AnyResult) (*recipediff.Diff, error) {
+func compareResultRecipes(ctx context.Context, srv *dagql.Server, walker *recipediff.Walker, a, b dagql.AnyResult) (*recipediff.Diff, error) {
 	resultIDs := [2]uint64{}
 	var checks []dagql.AnyResult
 	for i, res := range []dagql.AnyResult{a, b} {
@@ -115,15 +118,32 @@ func compareResultRecipes(ctx context.Context, walker *recipediff.Walker, a, b d
 	}
 	// What a check's run leaves out of its identity, the cache's own lookup
 	// decides, before the walk, which only explains.
+	var read []dagql.ObservedReads
 	if len(checks) == 2 && resultIDs[0] != resultIDs[1] {
-		same, err := core.SameCheckRun(ctx, checks[0], checks[1])
+		same, held, err := core.CompareCheckRuns(ctx, checks[0], checks[1])
 		if err != nil {
 			slog.WarnContext(ctx, "checks are compared by their recipes alone", "error", err)
 		} else if same {
 			return &recipediff.Diff{Same: true}, nil
 		}
+		read = held
 	}
-	return walker.Compare(resultIDs[0], resultIDs[1])
+	diff, err := walker.Compare(resultIDs[0], resultIDs[1])
+	if err != nil {
+		return nil, err
+	}
+	// The paths are this pair's, and the walk keeps what it found for others.
+	diff.Differences = slices.Clone(diff.Differences)
+	for i := range diff.Differences {
+		d := &diff.Differences[i]
+		if d.Kind != recipediff.Objects || d.A == "" || d.B == "" || strings.Trim(d.Type, "[]!") != "ObservedDirectory" {
+			continue
+		}
+		if d.Paths, err = core.ObservedChanges(ctx, srv, d.A, d.B, read); err != nil {
+			slog.WarnContext(ctx, "observed directories that differ are not read", "error", err)
+		}
+	}
+	return diff, nil
 }
 
 // newRecipeWalker returns a walker over the recipes the engine's cache holds. It

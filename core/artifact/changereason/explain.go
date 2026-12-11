@@ -134,6 +134,10 @@ func (r *reasons) objects(d recipediff.Difference, fact Facts) {
 		return
 	}
 	switch BaseType(d.Type) {
+	case "ObservedDirectory":
+		// A client can't read one, so the engine says what differs.
+		fact.Paths = d.Paths
+		fallthrough
 	case "Directory":
 		choices := workspacePaths(fact.Paths, r.changed)
 		if len(choices) == 0 {

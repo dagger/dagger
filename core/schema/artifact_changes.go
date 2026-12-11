@@ -453,7 +453,7 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 		if before.reads.Valid && after.reads.Valid {
 			a, b = before.reads.Value, after.reads.Value
 		}
-		diff, err := compareResultRecipes(ctx, walker, a, b)
+		diff, err := compareResultRecipes(ctx, srv, walker, a, b)
 		switch {
 		case err != nil:
 			v.uncomparable(changereason.CannotCompare + ": " + changereason.FirstLine(err.Error()))
@@ -551,7 +551,7 @@ func readsChangedPaths(d recipediff.Difference) bool {
 		return false
 	}
 	switch changereason.BaseType(d.Type) {
-	case "Directory", "File", "Module":
+	case "Directory", "File", "Module", "ObservedDirectory":
 		return true
 	}
 	return false
@@ -586,6 +586,8 @@ func readDifferenceFacts(ctx context.Context, srv *dagql.Server, d recipediff.Di
 	switch typeName {
 	case "Directory", "File", "Module":
 	default:
+		// An observed directory is not read here: the paths of its difference
+		// come with the difference.
 		return facts, nil
 	}
 	after, err := loadHandle(ctx, srv, d.B)
