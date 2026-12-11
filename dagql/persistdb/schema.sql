@@ -100,13 +100,19 @@ CREATE TABLE IF NOT EXISTS result_taught (
     FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
--- result_observed are the observed records: what each entry's run read of the
--- directories it observed. A store from before the table has none, as no cache
--- kept any.
-CREATE TABLE IF NOT EXISTS result_observed (
+-- result_observed_records are the observed records: what each entry's run read
+-- of the directories it observed. A record names its lists of paths by their
+-- digests, and observed_lists holds each once. A store from before the tables
+-- has none, as no cache kept any.
+CREATE TABLE IF NOT EXISTS result_observed_records (
     result_id INTEGER PRIMARY KEY,
     record BLOB NOT NULL,
     FOREIGN KEY(result_id) REFERENCES results(id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS observed_lists (
+    digest TEXT PRIMARY KEY,
+    paths BLOB NOT NULL
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS persisted_edges (
