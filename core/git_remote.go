@@ -1481,6 +1481,32 @@ func mergeResolv(dst *os.File, src io.Reader, dns *oci.DNSConfig) error {
 
 // runWithStandardUmask runs cmd with umask 022, where the engine's is 0.
 func runWithStandardUmask(ctx context.Context, cmd *exec.Cmd) error {
+	return withStandardUmask(func() error { return runProcessGroup(ctx, cmd) })
+}
+
+// processUmask is the process's umask, read once the engine's main has set it.
+var processUmask = sync.OnceValues(func() (uint64, error) {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	for line := range strings.Lines(string(status)) {
+		if umask, ok := strings.CutPrefix(line, "Umask:"); ok {
+			return strconv.ParseUint(strings.TrimSpace(umask), 8, 32)
+		}
+	}
+	return 0, errors.New("no umask in /proc/self/status")
+})
+
+// withStandardUmask calls run where the umask is 022, which any process it
+// starts inherits.
+func withStandardUmask(run func() error) error {
+	// A process with that umask already needs no thread with its own, which an
+	// unprivileged one, as of a unit test, may not make.
+	if umask, err := processUmask(); err == nil && umask == 0o022 {
+		return run()
+	}
+
 	errCh := make(chan error)
 
 	go func() {
@@ -1494,7 +1520,7 @@ func runWithStandardUmask(ctx context.Context, cmd *exec.Cmd) error {
 			return
 		}
 		syscall.Umask(0022)
-		errCh <- runProcessGroup(ctx, cmd)
+		errCh <- run()
 	}()
 
 	return <-errCh

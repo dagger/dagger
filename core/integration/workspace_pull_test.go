@@ -105,6 +105,13 @@ func (WorkspaceSuite) TestWorkspacePullFastForward(ctx context.Context, t *testc
 	exists, err := pulled.Directory("/").Exists(ctx, "ignored.txt")
 	require.NoError(t, err)
 	require.False(t, exists)
+	// What the pull wrote, the pending change too, keeps its modes.
+	modes, err := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedDirectory("/ws", pulled.Directory("/")).
+		WithExec([]string{"stat", "-c", "%a %n", "/ws/base.txt", "/ws/source.txt", "/ws/pending.txt"}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "644 /ws/base.txt\n644 /ws/source.txt\n644 /ws/pending.txt\n", modes)
 	remaining, err := pulled.Git().Uncommitted().AddedPaths(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"pending.txt"}, remaining)

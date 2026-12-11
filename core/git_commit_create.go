@@ -1077,7 +1077,7 @@ func runWorkspaceCommitGitStream(ctx context.Context, dir string, extraEnv []str
 	cmd.Stdin = stdin
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := withStandardUmask(cmd.Run); err != nil {
 		// No ignored paths is a successful eligibility check, not a failed
 		// Git operation. Preserve real process failures and cancellation.
 		var exit *exec.ExitError

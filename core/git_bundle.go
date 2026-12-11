@@ -1236,7 +1236,7 @@ func runGitEnv(ctx context.Context, dir string, args ...string) (_ string, rerr 
 	cmd.Stderr = &stderr
 	finish := enginetel.PrepareCommandNetwork(ctx, cmd)
 	defer finish()
-	if err := cmd.Run(); err != nil {
+	if err := withStandardUmask(cmd.Run); err != nil {
 		return stdout.String(), fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(stderr.String()+stdout.String()))
 	}
 	return stdout.String(), nil
