@@ -139,6 +139,10 @@ type ObservedCollector struct {
 	given []sharedResultID
 	// answeredWith are all the results that calls of the work were answered with.
 	answeredWith map[sharedResultID]struct{}
+	// byHandle are the results that the work loaded by their handle, as a
+	// client does that loads a result it was told. A call of the work may have
+	// answered with the same result as well: the work got it both ways.
+	byHandle map[sharedResultID]struct{}
 	// borrowed are the results that calls of the work were answered with and an
 	// equal call made from other results. own are those that a call of the work
 	// made from the same results, which it so doesn't only borrow.
@@ -159,7 +163,7 @@ func (col *ObservedCollector) Release() {
 	defer col.mu.Unlock()
 	col.released = true
 	col.handed, col.failed, col.answers = nil, nil, nil
-	col.given, col.answeredWith, col.borrowed, col.own = nil, nil, nil, nil
+	col.given, col.answeredWith, col.byHandle, col.borrowed, col.own = nil, nil, nil, nil, nil
 }
 
 // collect calls add, with col locked, unless col keeps nothing.
@@ -264,6 +268,28 @@ func (col *ObservedCollector) hand(res *sharedResult) {
 	}
 }
 
+// loadedByHandle records that the work loaded res by its handle, which it got
+// from where its own calls don't say. A call of the work may also answer with
+// res, before or after: the work got it both ways, and the way by handle has
+// the history of the result whole.
+func (col *ObservedCollector) loadedByHandle(res AnyResult) {
+	if col == nil || res == nil {
+		return
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return
+	}
+	for ; col != nil; col = col.parent {
+		col.collect(func() {
+			if col.byHandle == nil {
+				col.byHandle = map[sharedResultID]struct{}{}
+			}
+			col.byHandle[shared.id] = struct{}{}
+		})
+	}
+}
+
 // fail records that call failed.
 func (col *ObservedCollector) fail(call *ResultCall) {
 	col.readAll(call.inputResultIDs())
@@ -288,9 +314,9 @@ func (col *ObservedCollector) readAll(ids []sharedResultID) {
 type observedWork struct {
 	handed, failed []sharedResultID
 	answers        []observedAnswer
-	// held are the results that no call of the work answered it with, or that
-	// it was given: what it got from where its own calls don't say, as by the
-	// handle of a result a client was told.
+	// held are the results that no call of the work answered it with, that it
+	// loaded by their handle, or that it was given: what it got from where its
+	// own calls don't say, as by the handle of a result a client was told.
 	held []sharedResultID
 	// borrowed are the results that the work only borrowed.
 	borrowed map[sharedResultID]observedBorrowed
@@ -301,7 +327,11 @@ func (col *ObservedCollector) collected() (work observedWork) {
 	defer col.mu.Unlock()
 	for id := range col.handed {
 		work.handed = append(work.handed, id)
-		if _, ok := col.answeredWith[id]; !ok {
+		// A call that answered with the result says how the work got it by
+		// that call, not by the handle.
+		_, answered := col.answeredWith[id]
+		_, byHandle := col.byHandle[id]
+		if !answered || byHandle {
 			work.held = append(work.held, id)
 		}
 	}
