@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -196,21 +197,64 @@ func TestDiscardedStateStopDoesntWaitForCacheVolumeDeletions(t *testing.T) {
 	require.Empty(t, trash, "the next owner didn't finish the deletion")
 }
 
-func TestDiscardedStateStopEndsTheRunningGC(t *testing.T) {
-	// a stop with discarded state abandons a garbage collection that's
-	// running: the pass ends when the stop begins, so that its collection of
-	// the cache volume directory doesn't hold up the stop's own. With kept
-	// state the stop waits for it, as before.
+func TestGracefulStopEndsTheRunningGC(t *testing.T) {
+	// a stop abandons a garbage collection that's running, whether the state
+	// is kept or discarded: a pass sizing what a session wrote ends when the
+	// stop begins, publishing nothing
 	for _, discarded := range []bool{false, true} {
-		srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
-		srv.stateDiscarded = discarded
-		ctx := srv.backgroundGCContext()
-		srv.BeginGracefulStop()
-		if discarded {
-			require.ErrorIs(t, context.Cause(ctx), errServerShuttingDown, "the pass goes on after the stop began")
-		} else {
-			require.NoError(t, ctx.Err(), "the pass ended when the stop began, with kept state")
-		}
+		t.Run(fmt.Sprintf("discarded=%t", discarded), func(t *testing.T) {
+			srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+			srv.stateDiscarded = discarded
+			srv.workerGCPolicies = []dagqlCachePrunePolicy{{All: true}}
+			walk := &blockingSize{Int: dagql.NewInt(1), started: make(chan struct{}), release: make(chan struct{})}
+			sessionCtx := addGCTestPersistable(t, srv.engineCache, "walk", "walkedRoot", walk)
+			require.NoError(t, srv.engineCache.ReleaseSession(sessionCtx, "walk"))
+			retained := srv.engineCache.EntryStats().RetainedCalls
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.gc()
+			}()
+			t.Cleanup(func() {
+				walk.releaseOnce.Do(func() { close(walk.release) })
+				<-done
+			})
+			select {
+			case <-walk.started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pass sized nothing")
+			}
+			srv.BeginGracefulStop()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the pass goes on after the stop began")
+			}
+			require.Equal(t, retained, srv.engineCache.EntryStats().RetainedCalls, "the abandoned pass pruned")
+		})
+	}
+}
+
+// blockingSize is a cached value whose sizing, like the walk of a large
+// directory on a busy disk, ends only when its context does.
+type blockingSize struct {
+	dagql.Int
+	started     chan struct{}
+	startedOnce sync.Once
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (*blockingSize) CacheUsageIdentities() []string { return []string{"walked-snapshot"} }
+
+func (v *blockingSize) CacheUsageSize(ctx context.Context, _ dagql.CacheUsageSizeProvider, _ string) (int64, bool, error) {
+	v.startedOnce.Do(func() { close(v.started) })
+	select {
+	case <-ctx.Done():
+		return 0, false, ctx.Err()
+	case <-v.release:
+		return 1, true, nil
 	}
 }
 

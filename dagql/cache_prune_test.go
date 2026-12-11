@@ -1,6 +1,7 @@
 package dagql
 
 import (
+	"context"
 	"testing"
 
 	"github.com/dagger/dagger/dagql/call"
@@ -56,4 +57,88 @@ func TestPruneLogLiteralValueRendersBytesOpaque(t *testing.T) {
 
 	require.Equal(t, call.DisplayBytes(contents), got)
 	require.NotContains(t, got, string(contents))
+}
+
+// cancelledPruneValue records its sizing and its release, each its own
+// usage identity.
+type cancelledPruneValue struct {
+	Int
+	identity string
+	size     func(context.Context)
+	release  func(context.Context)
+}
+
+func (v *cancelledPruneValue) CacheUsageIdentities() []string { return []string{v.identity} }
+
+func (v *cancelledPruneValue) CacheUsageSize(ctx context.Context, _ CacheUsageSizeProvider, _ string) (int64, bool, error) {
+	v.size(ctx)
+	return 1, true, ctx.Err()
+}
+
+func (v *cancelledPruneValue) OnRelease(ctx context.Context) error {
+	v.release(ctx)
+	return ctx.Err()
+}
+
+// A cancelled prune sizes nothing further, removes no further entry and
+// leaves snapshot garbage uncollected; what it already removed it releases
+// whole.
+func TestCachePruneCancelled(t *testing.T) {
+	t.Parallel()
+
+	for _, cancelIn := range []string{"sizing", "removal"} {
+		t.Run(cancelIn, func(t *testing.T) {
+			t.Parallel()
+			collections := 0
+			c, err := NewCache(t.Context(), "", nil, func(context.Context) error {
+				collections++
+				return nil
+			})
+			require.NoError(t, err)
+			pruneCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			sizings := 0
+			var releases []error
+			ctx := cacheTestContext(t.Context())
+			for _, field := range []string{"cancelled-prune-a", "cancelled-prune-b"} {
+				frame := cacheTestIntCall(field)
+				value := &cancelledPruneValue{
+					Int:      NewInt(1),
+					identity: field,
+					size: func(context.Context) {
+						sizings++
+						if cancelIn == "sizing" {
+							cancel()
+						}
+					},
+					release: func(ctx context.Context) { releases = append(releases, ctx.Err()) },
+				}
+				_, err := c.GetOrInitCall(ctx, "test-session", noopTypeResolver{}, &CallRequest{
+					ResultCall:    frame,
+					IsPersistable: true,
+				}, func(context.Context) (AnyResult, error) {
+					return cacheTestDetachedResult(frame, value), nil
+				})
+				require.NoError(t, err)
+			}
+			cacheTestReleaseSession(t, c, ctx)
+			if cancelIn == "removal" {
+				c.testAfterRetentionDrop = func(sharedResultID) { cancel() }
+			}
+
+			report, err := c.Prune(pruneCtx, []CachePrunePolicy{{All: true}})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, collections)
+			if cancelIn == "sizing" {
+				require.Equal(t, 1, sizings)
+				require.Equal(t, 2, c.EntryStats().RetainedCalls)
+				require.Empty(t, releases)
+				return
+			}
+			require.Len(t, report.Entries, 1)
+			require.Equal(t, 1, c.EntryStats().RetainedCalls)
+			require.Equal(t, []error{nil}, releases)
+		})
+	}
 }
