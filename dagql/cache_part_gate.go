@@ -673,13 +673,58 @@ func (c *Cache) endPartTaskBody(ctx context.Context, task *PartTaskToken, succes
 		}
 		if success && (group.phase == LazyEvaluationRunning || group.phase == LazyEvaluationEvaluated) {
 			group.phase = LazyEvaluationEvaluated
+			// Only a group that is preparing reads its drain ticket
+			// (currentLocked, PrepareOriginal, the decision's reacquire), and
+			// this one has run. Its task and write set stay: TryAcquire,
+			// PrepareOriginal, the offer outcome and joinLazyEvaluation read
+			// them for a part the group declared and did not produce.
+			group.drain = nil
 		} else {
 			group.phase = LazyEvaluationOpen
 			group.writeSet = nil
 			group.drain = nil
+			if success {
+				// The body returned while the group was preparing, after a
+				// source installed the part (runLazyOperationDecision), so the
+				// group never ran. An open group is skipped by TryAcquire,
+				// PrepareOriginal and joinLazyEvaluation, and the installed
+				// part names its own task. A failed body keeps its task, which
+				// the refusal's text reads (ownGroupState).
+				group.task = nil
+			}
 		}
 		gate.revision++
 	}
 	gate.mu.Unlock()
 	c.egraphMu.Unlock()
+}
+
+// retirePartTasks lets the row's gate go of the tokens of tasks whose attempt
+// succeeded, bookkeeping included: the parts they installed are complete, so no
+// settlement or joiner reads the token of one again. It clears the task of each
+// group that ended evaluated and of each output that is complete, and nothing
+// else, so a part that is installed and not yet settled still names the task
+// that joinPartInstallation waits for. A token that nothing else holds is then
+// collected, with the channel and the installed outputs it keeps.
+func retirePartTasks(row *sharedResult, tasks ...*PartTaskToken) {
+	gate := row.writerGate()
+	if gate == nil {
+		return
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	retired := func(task *PartTaskToken) bool {
+		return task != nil && slices.Contains(tasks, task)
+	}
+	for _, group := range gate.groups {
+		if group.phase == LazyEvaluationEvaluated && retired(group.task) {
+			group.task = nil
+		}
+	}
+	for key, state := range gate.outputs {
+		if state.phase == PartComplete && retired(state.task) {
+			state.task = nil
+			gate.outputs[key] = state
+		}
+	}
 }

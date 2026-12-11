@@ -6930,6 +6930,14 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			lz.mu.Unlock()
 			retireStep.End(nil)
 			if err == nil {
+				// The attempt and its bookkeeping are over, so the gate keeps no
+				// token of it or of the attempt that installed what it settled.
+				// The remeasurement that follows counts the gate without them.
+				if continuation != nil {
+					retirePartTasks(shared, token, installationToken, continuation.token)
+				} else {
+					retirePartTasks(shared, token, installationToken)
+				}
 				c.remeasurePayloadAfterLazy(shared, lz)
 			}
 			logProducerRemovedOutcome(attemptCtx, "lazy evaluation", fmt.Sprintf("%d/%s", shared.id, group), err)
