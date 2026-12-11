@@ -2417,7 +2417,7 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			// load an observed directory by its ID and read it. A module
 			// runtime's client collects for its function call instead.
 			if opts.ExperimentalPrivilegedNesting && state.FunctionCall == nil {
-				nested = dagql.NewObservedCollector(ctx)
+				nested = dagql.NewObservedCollector(ctx, nil)
 				execMD.ObservedCollector = nested
 				// The metadata is kept with the container.
 				defer nested.Release()
