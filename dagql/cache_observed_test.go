@@ -361,3 +361,42 @@ func TestCacheObservedCallsBounded(t *testing.T) {
 	require.Equal(t, named, record.Of)
 	require.Equal(t, read, record.Also)
 }
+
+// A value the cache drops takes the reads of its run with it, so the record no
+// longer covers that call, though the entry stays for what else returned it. A
+// check that takes an earlier run's pass has its reads there and nowhere else.
+func TestCacheObservedDroppedRunNotCovered(t *testing.T) {
+	ObservedType(observedTestType)
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	session := currentEntryTestSession(ctx, c, "session")
+	get := func(frame *ResultCall, record *ObservedRecord) AnyResult {
+		res, err := c.GetOrInitCall(session, "session", srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+			if record != nil {
+				SetObservedRecord(ctx, record)
+			}
+			return NewResultForCall(String(frame.Field), frame)
+		})
+		require.NoError(t, err)
+		return res
+	}
+	field := func(name string) *ResultCall {
+		return &ResultCall{Kind: ResultCallKindField, Field: name, Type: NewResultCallType(String("").Type())}
+	}
+	ref := func(res AnyResult) *ResultCallRef {
+		return &ResultCallRef{ResultID: uint64(res.cacheSharedResult().id)}
+	}
+	sourceFrame := field("source")
+	sourceFrame.Type = &ResultCallType{NamedType: observedTestType, NonNull: true}
+	pass := field("pass")
+	pass.Receiver = ref(get(sourceFrame, nil))
+	pass.Module = &ResultCallModule{Name: "checks", ResultRef: ref(get(field("module"), nil))}
+	res := get(pass.clone(), &ObservedRecord{Reads: []ObservedReads{{Source: "source", Complete: true}}})
+	run, _, err := c.observedRun(session, pass)
+	require.NoError(t, err)
+	require.True(t, c.ObservedRecordOf(session, res).covers(run))
+
+	c.egraphMu.Lock()
+	c.dropObservedRunLocked(res.cacheSharedResult())
+	c.egraphMu.Unlock()
+	require.False(t, c.ObservedRecordOf(session, res).covers(run))
+}
