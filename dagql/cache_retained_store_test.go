@@ -3,17 +3,19 @@ package dagql
 import (
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 // retainedStoreTestCache opens an engine's cache at path with crash recovery
 // under token.
-func retainedStoreTestCache(t *testing.T, path, token string) (context.Context, *Cache, *Server) {
+func retainedStoreTestCache(t *testing.T, path, token string, opts ...CacheOption) (context.Context, *Cache, *Server) {
 	t.Helper()
 	ctx := cacheTestContext(t.Context())
-	cache, err := NewCache(ctx, path, nil, nil, WithCrashRecovery(token))
+	cache, err := NewCache(ctx, path, nil, nil, append([]CacheOption{WithCrashRecovery(token)}, opts...)...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
 	srv := newDagqlServerForTest(t, &persistCodecRoot{})
@@ -178,4 +180,195 @@ func TestCacheRetainedStoreLeavesOutWhatItCannotSave(t *testing.T) {
 	rows = saved()
 	require.False(t, rows[goodID], "what is no longer retained leaves the store")
 	require.True(t, rows[int64(otherID)])
+}
+
+// retainedSavesTest follows the saves a cache's retained store makes behind
+// the callers that ask for them (runRetainedSaves): each one, once made,
+// holds them there until the test lets them go on.
+type retainedSavesTest struct {
+	c     *Cache
+	made  chan [2]time.Time
+	goOn  chan struct{}
+	ended chan struct{}
+	// inNext runs once, in the next save that reads an entry.
+	inNext atomic.Pointer[func()]
+}
+
+// retainedSavesTestCache opens an engine's cache whose retained store leaves
+// window between its saves, with a session to retain results from.
+func retainedSavesTestCache(t *testing.T, window time.Duration) (context.Context, *Server, *retainedSavesTest) {
+	t.Helper()
+	saves := &retainedSavesTest{
+		made:  make(chan [2]time.Time),
+		goOn:  make(chan struct{}),
+		ended: make(chan struct{}),
+	}
+	ctx, c, srv := retainedStoreTestCache(t, filepath.Join(t.TempDir(), "cache.db"), "boot-1", func(c *Cache) {
+		c.testRetainedSaveWindow = window
+		c.testRetainedSaved = func(began, ended time.Time) {
+			select {
+			case saves.made <- [2]time.Time{began, ended}:
+			case <-saves.ended:
+				return
+			}
+			select {
+			case <-saves.goOn:
+			case <-saves.ended:
+			}
+		}
+		c.testPersistRead = func() {
+			if in := saves.inNext.Swap(nil); in != nil {
+				(*in)()
+			}
+		}
+	})
+	saves.c = c
+	// Before the cache closes, which waits for its saves to end.
+	t.Cleanup(func() { close(saves.ended) })
+	return currentEntryTestSession(ctx, c, "source"), srv, saves
+}
+
+// resume lets the saves go on from the save that holds them.
+func (saves *retainedSavesTest) resume() {
+	saves.goOn <- struct{}{}
+}
+
+// next waits for the next save: it returns when that one began and ended,
+// and holds the saves there.
+func (saves *retainedSavesTest) next(t *testing.T) (began, ended time.Time) {
+	t.Helper()
+	select {
+	case save := <-saves.made:
+		return save[0], save[1]
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the retained store made no save")
+		return began, ended
+	}
+}
+
+// taken waits until the saves have taken the request made of them.
+func (saves *retainedSavesTest) taken(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(saves.c.retained.wake) == 0 }, 30*time.Second, time.Millisecond)
+}
+
+// retain retains a new result, and returns the number of its row.
+func (saves *retainedSavesTest) retain(t *testing.T, ctx context.Context, srv *Server, field string) int64 {
+	t.Helper()
+	var ran int
+	res := retainedStoreTestCall(t, ctx, saves.c, srv, "source", field, false, &ran)
+	_, err := saves.c.RetainResult(ctx, res)
+	require.NoError(t, err)
+	return int64(res.cacheSharedResult().id)
+}
+
+// saved reports whether the retained store holds the row numbered id.
+func (saves *retainedSavesTest) saved(t *testing.T, ctx context.Context, id int64) bool {
+	t.Helper()
+	rows, err := saves.c.retained.pdb.ListMirrorResults(ctx)
+	require.NoError(t, err)
+	for _, row := range rows {
+		if row.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// A save of the retained results reads everything they own again, so the
+// saves made behind the callers that ask for them leave a window between the
+// end of one and the start of the next (retainedSaveWindow). The requests
+// made within the window, however many, are answered by one save, made once
+// the window has passed, and so is one made while the saves wait for that. A
+// request made during a save is answered by the next, which leaves the
+// window from that save's end, however long it took.
+func TestCacheRetainedSavesLeaveAWindow(t *testing.T) {
+	t.Parallel()
+	const window = 250 * time.Millisecond
+	ctx, srv, saves := retainedSavesTestCache(t, window)
+	c := saves.c
+
+	first := saves.retain(t, ctx, srv, "first")
+	c.SaveRetained()
+	_, ended := saves.next(t)
+	require.True(t, saves.saved(t, ctx, first))
+	// No save after the first is made sooner than the window after the one
+	// before it ended.
+	next := func() (time.Time, time.Time) {
+		t.Helper()
+		began, end := saves.next(t)
+		require.GreaterOrEqual(t, began.Sub(ended), window, "a save was made within the window of the one before it")
+		ended = end
+		return began, end
+	}
+
+	// Asked before the saves go on from the first one: within its window.
+	second := saves.retain(t, ctx, srv, "second")
+	for range 3 {
+		c.SaveRetained()
+	}
+	saves.resume()
+	next()
+	require.True(t, saves.saved(t, ctx, second))
+	require.Empty(t, c.retained.wake, "one save answers every request made before it starts")
+
+	// Asked once the saves have taken a request and wait for the window to
+	// pass: the save they wait to make answers it, or the one after that
+	// does if this test was held up for the whole of the window.
+	saves.resume()
+	c.SaveRetained()
+	saves.taken(t)
+	third := saves.retain(t, ctx, srv, "third")
+	asked := time.Now()
+	c.SaveRetained()
+	for began, _ := next(); began.Before(asked); began, _ = next() {
+		saves.resume()
+	}
+	require.True(t, saves.saved(t, ctx, third), "a request made while the saves wait is answered")
+
+	// Asked during a save that takes as long as the window.
+	slow := func() {
+		c.SaveRetained()
+		time.Sleep(window)
+	}
+	saves.inNext.Store(&slow)
+	c.SaveRetained()
+	saves.resume()
+	began, end := next()
+	require.GreaterOrEqual(t, end.Sub(began), window)
+	require.Len(t, c.retained.wake, 1, "a request made during a save is left for the next one")
+	saves.resume()
+	next()
+}
+
+// The window holds up neither the first request, which is answered at once,
+// nor a stop: saves that wait for the window to pass end with the cache's
+// stop, without making the save they waited to make.
+func TestCacheRetainedSavesStopWithinTheWindow(t *testing.T) {
+	t.Parallel()
+	// Longer than the test may take: nothing here waits for it to pass.
+	ctx, srv, saves := retainedSavesTestCache(t, time.Hour)
+	c := saves.c
+
+	first := saves.retain(t, ctx, srv, "first")
+	c.SaveRetained()
+	saves.next(t)
+	require.True(t, saves.saved(t, ctx, first))
+
+	saves.resume()
+	c.SaveRetained()
+	saves.taken(t)
+	c.SaveRetained()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		c.stopRetainedSaves()
+	}()
+	select {
+	case <-stopped:
+	case <-saves.made:
+		require.FailNow(t, "the stop made the save that waited for the window")
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the stop waited for the window to pass")
+	}
 }

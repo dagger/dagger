@@ -232,8 +232,9 @@ func (c *Cache) openRetainedStore(ctx context.Context, dbPath string) {
 
 // SaveRetained asks for a save of the retained results, with all they own,
 // into the retained store. It returns at once: the save is made behind the
-// caller, and one save answers every request made before it starts. A cache
-// without a retained store does nothing.
+// caller, no sooner than retainedSaveWindow after the save before it ended,
+// and one save answers every request made before it starts. A cache without
+// a retained store does nothing.
 //
 // A caller that retains a result asks once the result is as it wants it
 // kept. The cache asks itself when a retention edge goes.
@@ -254,14 +255,58 @@ const (
 	retainedSaveRetryMax = 5 * time.Second
 )
 
+// retainedSaveWindow is how long the retained store's saves leave between
+// the end of one and the start of the next. A request made within it of a
+// save's end waits for the rest of it, and the save made then answers every
+// request made meanwhile; a request made later than that is answered at
+// once.
+//
+// A save reads and encodes again everything the retained roots own, in one
+// hold of the graph lock for reading, however little of it changed. With a
+// save for every request, an engine with six live sessions had the saves'
+// goroutine running 78% of the time and allocating 54 of the 60 GB the
+// engine allocated in 45 seconds (8.5 TB in under four hours), which kept
+// about five cores collecting garbage. The window is measured from a save's
+// end, so that saves that take long leave it too.
+//
+// What it costs is how old the store may be when the process dies: what was
+// retained within the window before that is not in it, or is there as the
+// save before left it, and its calls run again after the restart. Nothing
+// else is lost, and a clean stop saves everything whatever was asked for
+// (CloseWithShutdownError).
+const retainedSaveWindow = 30 * time.Second
+
 func (c *Cache) runRetainedSaves(ctx context.Context, rs *retainedStore) {
 	defer close(rs.done)
+	window := retainedSaveWindow
+	if c.testRetainedSaveWindow > 0 {
+		window = c.testRetainedSaveWindow
+	}
+	// ended is when the last save made here ended, whatever came of it. The
+	// save a start makes of what it restored (openRetainedStore) is not one
+	// of them: the first request is answered at once.
+	var ended time.Time
 	for {
 		select {
 		case <-rs.wake:
 		case <-rs.quit:
 			return
 		}
+		if wait := window - time.Since(ended); !ended.IsZero() && wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-rs.quit:
+				timer.Stop()
+				return
+			}
+			// The save answers the requests made during the wait too.
+			select {
+			case <-rs.wake:
+			default:
+			}
+		}
+		began := time.Now()
 		for retry := retainedSaveRetryMin; ; retry = min(2*retry, retainedSaveRetryMax) {
 			err := c.saveRetained(ctx)
 			if err == nil {
@@ -280,6 +325,10 @@ func (c *Cache) runRetainedSaves(ctx context.Context, rs *retainedStore) {
 				timer.Stop()
 				return
 			}
+		}
+		ended = time.Now()
+		if c.testRetainedSaved != nil {
+			c.testRetainedSaved(began, ended)
 		}
 	}
 }

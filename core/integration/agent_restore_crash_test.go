@@ -51,8 +51,10 @@ func (AgentRestoreSuite) TestArchiveResumeAfterEngineKill(ctx context.Context, t
 	}
 	// retainedSaveWait is how long the test gives the engine to save, behind
 	// the agent, what the agent just committed. The save is asked for once
-	// the committed workspace is evaluated, and takes milliseconds.
-	const retainedSaveWait = 6 * time.Second
+	// the committed workspace is evaluated, is made no later than 30 seconds
+	// after the save before it ended (dagql's retainedSaveWindow), and takes
+	// milliseconds.
+	const retainedSaveWait = 30*time.Second + 6*time.Second
 
 	running, tunnel, endpoint := startArchiveEngine(ctx, t, host, engine)
 	// kill ends the engine process without any graceful finalization, while
