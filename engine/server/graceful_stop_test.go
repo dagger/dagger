@@ -236,6 +236,45 @@ func TestGracefulStopEndsTheRunningGC(t *testing.T) {
 	}
 }
 
+// A pass the stop abandons after it removed results leaves their memory for
+// the engine's exit: the return copies databases and runs FreeOSMemory while
+// the pass holds gcmu, which the stop waits for.
+func TestGracefulStopSkipsTheMemoryReturnOfAnAbandonedPass(t *testing.T) {
+	srv := newGracefulStopServer(t, filepath.Join(t.TempDir(), "cache.db"))
+	srv.localCacheGCEnabled = true
+	returns := countMemoryReturns(srv)
+	// the stop begins while the pass releases the first result it removes
+	for i := range 2 {
+		session := fmt.Sprintf("abandoned-%d", i)
+		ctx := addGCTestPersistable(t, srv.engineCache, session, fmt.Sprintf("abandoned%d", i),
+			&stopOnRelease{Int: dagql.NewInt(i + 1), stop: srv.BeginGracefulStop})
+		require.NoError(t, srv.engineCache.ReleaseSession(ctx, session))
+	}
+	// the two released results weigh more than the maximum
+	srv.dagqlCacheMaxEstimatedBytes = 2
+	srv.dagqlCacheTargetEstimatedBytes = 1
+	retained := srv.engineCache.EntryStats().RetainedCalls
+
+	srv.gc()
+
+	require.True(t, srv.isShuttingDown())
+	require.Less(t, srv.engineCache.EntryStats().RetainedCalls, retained, "the pass removed nothing")
+	require.NotZero(t, srv.engineCache.EntryStats().RetainedCalls, "the pass went on after the stop began")
+	require.Zero(t, returns.Load(), "the abandoned pass returned memory")
+}
+
+// stopOnRelease is a cached value that begins the engine's stop when the cache
+// releases it.
+type stopOnRelease struct {
+	dagql.Int
+	stop func()
+}
+
+func (v *stopOnRelease) OnRelease(context.Context) error {
+	v.stop()
+	return nil
+}
+
 // blockingSize is a cached value whose sizing, like the walk of a large
 // directory on a busy disk, ends only when its context does.
 type blockingSize struct {

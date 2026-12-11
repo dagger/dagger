@@ -523,9 +523,11 @@ func (srv *Server) pruneLocalCacheLocked(ctx context.Context, reason localCacheG
 		dagql.WithRemovableOnly(),
 	)
 	srv.emitPruneEvent(report.DroppedEdges)
-	if report.RemovedPersistedRootCount > 0 && reason != localCacheGCGracefulShutdown {
-		// This pass already runs in the background, and the engine is about
-		// to exit when it runs for the shutdown.
+	if report.RemovedPersistedRootCount > 0 && reason != localCacheGCGracefulShutdown && ctx.Err() == nil {
+		// This pass already runs in the background. The engine is about to
+		// exit when the pass runs for the shutdown, or when a stop has
+		// abandoned it, and the stop waits for gcmu, which the return holds
+		// while it copies databases.
 		srv.memoryReturner.returnNow()
 	}
 	if err != nil {
