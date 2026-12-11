@@ -12,6 +12,7 @@ In this guide, you will add a Check to an example project. You will fix a failur
 
 - [Dagger CLI](./install.mdx)
 - [Git](https://git-scm.com/downloads)
+- For local execution, a running container runtime such as Docker
 
 ## Clone the example project
 
@@ -56,4 +57,4 @@ Run the Check again:
 dagger check
 ```
 
-You are done when the output shows that `dag://?check=prettier/projects/format-check` passed.
+You are done when `dagger check` reports `1 passed`.

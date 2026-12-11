@@ -10,7 +10,7 @@ In this guide, you will connect your repository to Dagger Cloud and run your Che
 
 Complete the [Quickstart](./quickstart.mdx) before you start.
 
-A repository event you enable, such as a push or review update, starts Cloud Checks. They run your Checks on Cloud Engines. You do not need a CI workflow file.
+Cloud Checks run on Cloud Engines in response to Git events, such as a push to the default branch. You do not need a CI workflow file.
 
 Your project must be hosted on GitHub, GitLab.com, or Entire, and its Git `origin` remote must point to that repository.
 
@@ -34,17 +34,23 @@ After manual setup, rerun the enable command.
 
 ## Trigger Cloud Checks
 
-Commit the files that the Quickstart created, then push them:
+By default, a push to the repository's default branch starts Checks. On a feature branch, Checks run for a pull request on GitHub, a merge request on GitLab.com, or a Trail on Entire.
+
+Stage the workspace configuration and inspect the remaining changes:
 
 ```shell
 git add dagger.toml dagger.lock
+git status --short
+```
+
+If `dagger generate` changed project files, stage those files too. Then commit and push:
+
+```shell
 git commit -m "Set up Dagger"
 git push -u origin HEAD
 ```
 
-If `dagger generate` changed other files, stage those too. Run `git status --short` to list them.
-
-`dagger cloud checks on` enables checks for the default branch and for pull requests on GitHub, merge requests on GitLab.com, or Trails on Entire. If you pushed to another branch, open or update the corresponding review to start Checks. You can change when Checks run under **Sources** in Dagger Cloud.
+If this is a feature branch without a pull request, merge request, or Trail, open one for the branch you just pushed. If one is already open, the push updates it.
 
 ## Watch the Checks pass
 
@@ -56,13 +62,13 @@ dagger workspace activity
 
 Find the row for `Set up Dagger`. It can take a moment to appear. Run the command again until its `CHECKS` column is green.
 
-Green means that every Check passed. Future pushes and review updates that match the enabled sources will run the same checks on Cloud Engines.
+Green means that every Check passed.
 
 ## Troubleshooting
 
 ### No run for a commit
 
-From the checkout, run `git remote get-url origin` and `dagger cloud checks status`. Confirm that the repository matches the one enabled in Cloud. Under **Sources**, check that the branch or review event is enabled. A push to a feature branch without an open review does not trigger the default configuration.
+From the checkout, run `git remote get-url origin` and `dagger cloud checks status`. Confirm that the repository matches the one enabled in Cloud. Under **Sources** in Dagger Cloud, check which events are enabled for that repository. With the default settings, pushing a feature branch alone is not enough; see [Trigger Cloud Checks](#trigger-cloud-checks).
 
 ### A run failed
 
