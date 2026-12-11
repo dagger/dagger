@@ -92,7 +92,7 @@ func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Re
 	if err != nil {
 		return nil, err
 	}
-	slog.Debug("loaded git remote metadata", "cache_hit", hit, "cache_key", cacheKey)
+	slog.Debug("loaded the git remote metadata", "cache_hit", hit, "cache_key", cacheKey)
 	return remote, nil
 }
 
