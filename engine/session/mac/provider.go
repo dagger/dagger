@@ -1342,13 +1342,19 @@ func (g *guest) openTunnelAt(ctx context.Context, endpoint, target string) error
 	if len(g.socket) > 95 {
 		return errors.New("temporary socket path too long; set TMPDIR to a shorter directory")
 	}
-	if err := g.startTunnel(endpoint, g.socket+":"+target); err != nil {
+	ready := g.socket
+	forwards := []string{g.socket + ":" + target}
+	if g.config.sharedWorker && g.sharedContainer != nil && g.parent != nil {
+		ready = filepath.Join(dir, "gate")
+		forwards = append(forwards, ready+":"+sharedGuestWorkerRoot+"/admin/gate")
+	}
+	if err := g.startTunnel(endpoint, forwards...); err != nil {
 		return err
 	}
 	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	for {
-		if _, err := os.Stat(g.socket); err == nil {
+		if _, err := os.Stat(ready); err == nil {
 			return nil
 		}
 		select {
@@ -1361,17 +1367,22 @@ func (g *guest) openTunnelAt(ctx context.Context, endpoint, target string) error
 			return errors.New("lost the Mac SSH tunnel during startup")
 		case <-deadline.C:
 			return errors.New("timed out opening Mac SSH tunnel")
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
-func (g *guest) startTunnel(endpoint, forward string) error {
+
+func (g *guest) startTunnel(endpoint string, forwards ...string) error {
 	opts, err := g.sshOptionsAt(endpoint)
 	if err != nil {
 		return err
 	}
 	opts = append([]string{"-o", "ClearAllForwardings=no"}, opts...)
-	opts = append(opts, "-o", "ExitOnForwardFailure=yes", "-L", forward, "-N", "--", endpoint)
+	opts = append(opts, "-o", "ExitOnForwardFailure=yes")
+	for _, forward := range forwards {
+		opts = append(opts, "-L", forward)
+	}
+	opts = append(opts, "-N", "--", endpoint)
 	cmd := exec.Command(g.sshProgram(), opts...)
 	if err := cmd.Start(); err != nil {
 		return err
@@ -1389,19 +1400,17 @@ func (g *guest) release(ctx context.Context) (rerr error) {
 	ctx, span := startSpan(context.WithoutCancel(ctx), "Release Mac lease")
 	defer endSpan(span, &rerr)
 	defer g.cuaSSH.close()
+	var err error
+	if g.sharedContainer != nil {
+		// Revoke the slot while its control socket is still reachable.
+		err = g.cleanupSharedContainer(ctx)
+	}
 	if g.tunnel != nil {
 		_ = g.tunnel.Process.Kill()
 		<-g.tunnelDone
 	}
-	var err error
 	if g.localDir != "" {
-		err = os.RemoveAll(g.localDir)
-	}
-	if g.sharedContainer != nil {
-		if err != nil {
-			g.sharedContainer.retire = true
-		}
-		err = errors.Join(err, g.cleanupSharedContainer(ctx))
+		err = errors.Join(err, os.RemoveAll(g.localDir))
 	}
 	if g.parent != nil {
 		if g.sharedContainer != nil {
