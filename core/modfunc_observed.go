@@ -11,16 +11,15 @@ import (
 )
 
 // functionObservation is what one function call collects of the observed
-// directories its inputs hold. A nil one collects nothing.
+// directories its inputs hold, or its module loads by their IDs.
 type functionObservation struct {
 	cache     *dagql.Cache
 	collector *dagql.ObservedCollector
 	sources   []digest.Digest
 }
 
-// observeFunctionCall starts collecting what the work of fnCall is handed, if
-// call's inputs hold observed directories: in the returned context, and in the
-// requests its module makes.
+// observeFunctionCall starts collecting what the work of fnCall is handed: in
+// the returned context, and in the requests its module makes.
 func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *FunctionCall) (context.Context, *functionObservation, error) {
 	if call == nil {
 		return ctx, nil, nil
@@ -32,9 +31,6 @@ func observeFunctionCall(ctx context.Context, call *dagql.ResultCall, fnCall *Fu
 	sources, err := cache.ObservedInputs(ctx, call)
 	if err != nil {
 		return ctx, nil, fmt.Errorf("observed inputs: %w", err)
-	}
-	if len(sources) == 0 {
-		return ctx, nil, nil
 	}
 	collector := dagql.NewObservedCollector(ctx)
 	fnCall.observed = collector
@@ -52,7 +48,7 @@ func (o *functionObservation) record(ctx context.Context) {
 	if o == nil {
 		return
 	}
-	reads, err := o.cache.CollectObservedReads(ctx, o.collector, o.sources)
+	reads, err := o.cache.HandedObservedReads(ctx, o.collector, o.sources)
 	if err != nil {
 		slog.WarnContext(ctx, "function's reads of its observed inputs are not known", "error", err)
 		reads = nil

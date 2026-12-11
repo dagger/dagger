@@ -1496,6 +1496,7 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 			if state.execMD != nil {
 				// Its part reads count as reads made under that call.
 				req = req.WithContext(dagql.ContextWithReadScope(req.Context(), state.execMD.ReadScope))
+				req = req.WithContext(dagql.WithObservedCollector(req.Context(), state.execMD.ObservedCollector))
 			}
 			c.SessionHandler.ServeHTTPToNestedClient(resp, req, transport, metadata, transports.parentClientID, false, state.nestedClientModule, state.nestedClientFunctionCall)
 		}),

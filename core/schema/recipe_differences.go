@@ -78,7 +78,7 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 
 func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, walker *recipediff.Walker, a, b dagql.AnyID) (*recipediff.Diff, error) {
 	resultIDs := [2]uint64{}
-	var checks []dagql.AnyResult
+	var objects, checks []dagql.AnyResult
 	for i, any := range []dagql.AnyID{a, b} {
 		id, err := any.ID()
 		if err != nil {
@@ -102,12 +102,16 @@ func (s *querySchema) compareRecipes(ctx context.Context, srv *dagql.Server, wal
 		} else if generator, ok := dagql.UnwrapAs[*core.Generator](res); ok && generator.Unlabelled.Self() != nil {
 			res = generator.Unlabelled
 		}
+		objects = append(objects, res)
 		loaded, err := res.ID()
 		if err != nil {
 			return nil, err
 		}
 		resultIDs[i] = loaded.EngineResultID()
 	}
+	// The answer tells of what the observed directories under the two hold,
+	// which a module that asks has then read.
+	dagql.ReadAllObserved(ctx, objects...)
 	// What a check's run leaves out of its identity, the cache's own lookup
 	// decides, before the walk, which only explains.
 	var read []dagql.ObservedReads
