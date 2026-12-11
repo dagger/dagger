@@ -46,13 +46,13 @@ local platform = { properties: [{ name: 'dagger.mac.state', value: std.extVar('M
     blobstore: { actionCache: backend, contentAddressableStorage: remoteCAS },
     buildDirectories: [{
       native: { buildDirectoryPath: root + '/build', cacheDirectoryPath: root + '/cache',
-                maximumCacheFileCount: 10000, maximumCacheSizeBytes: 1073741824, cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
+                maximumCacheFileCount: 65536, maximumCacheSizeBytes: 1073741824, cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
       runners: [{ endpoint: socket('runner'), concurrency: 1, platform: platform,
                   maximumFilePoolFileCount: 10000, maximumFilePoolSizeBytes: 1073741824 }],
     }],
     inputDownloadConcurrency: 8, outputUploadConcurrency: 8,
     filePool: { blockDevice: { file: { path: 'pool', sizeBytes: 1073741824 } } },
-    directoryCache: { maximumCount: 1000, maximumSizeBytes: 1048576, cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
+    directoryCache: { maximumCount: 1000, maximumSizeBytes: 8 * 1024 * 1024, cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
   },
   runner: { global: {}, grpcServers: listen('runner'), buildDirectoryPath: root + '/build', setTmpdirEnvironmentVariable: true },
 }
