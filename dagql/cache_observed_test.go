@@ -631,6 +631,57 @@ func TestCacheObservedBorrowedResult(t *testing.T) {
 		require.Equal(t, []ObservedReads{reads(sources, "a", "b")}, got)
 	})
 
+	// A result that the work got by its handle and that one of its calls also
+	// answered with came both ways: knowing that a call returned it does not
+	// say that every way the work got it was that call. Which came first does
+	// not matter.
+	for _, handleFirst := range []bool{true, false} {
+		name := "loaded by its handle after a call returns it"
+		if handleFirst {
+			name = "loaded by its handle before a call returns it"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newObservedTestWork(t)
+			source, sources := w.source("source")
+			execA := w.exec(w.session, source, "a", reads(sources, "a"))
+			contentsA := w.contents(w.session, w.emptyFile(w.session, execA))
+			uses := observedTestFrame("uses", "String", contentsA)
+			wrapper := w.get(w.session, uses, func(context.Context) (AnyResult, error) {
+				return NewResultForCall(String("uses"), uses)
+			})
+			wrapperID := wrapper.cacheSharedResult().id
+
+			collector := NewObservedCollector(w.session, nil)
+			work := WithObservedCollector(w.session, collector)
+			load := func() {
+				loaded, err := w.cache.LoadResultByResultID(work, "session", w.srv, uint64(wrapperID))
+				require.NoError(t, err)
+				require.Equal(t, wrapperID, loaded.cacheSharedResult().id)
+			}
+			call := func() {
+				execB := w.exec(work, source, "b", reads(sources, "b"))
+				contentsB := w.contents(work, w.emptyFile(work, execB))
+				require.Equal(t, contentsA.cacheSharedResult().id, contentsB.cacheSharedResult().id)
+				usesB := observedTestFrame("uses", "String", contentsB)
+				returned := w.get(work, usesB, func(context.Context) (AnyResult, error) {
+					return nil, fmt.Errorf("the call is cached")
+				})
+				require.Equal(t, wrapperID, returned.cacheSharedResult().id)
+			}
+			if handleFirst {
+				load()
+				call()
+			} else {
+				call()
+				load()
+			}
+
+			got, _, err := w.cache.CollectObservedReads(w.session, collector, []digest.Digest{sources})
+			require.NoError(t, err)
+			require.Equal(t, []ObservedReads{reads(sources, "a", "b")}, got)
+		})
+	}
+
 	// A client in an exec that is answered with a result another made from an
 	// observed directory, and took nothing of one itself, has read none: the exec
 	// that it is in keeps its identity, with no directory it names.
