@@ -185,7 +185,7 @@ func (t *Tracer) Observe(root string) (observer.Observation, error) {
 	if err := unix.Statfs(root, &fs); err != nil {
 		return nil, fmt.Errorf("statfs %s: %w", root, err)
 	}
-	if int64(fs.Type) != unix.OVERLAYFS_SUPER_MAGIC {
+	if fs.Type != unix.OVERLAYFS_SUPER_MAGIC {
 		return nil, fmt.Errorf("%s is not an overlay", root)
 	}
 	var st unix.Stat_t
@@ -204,7 +204,7 @@ func (t *Tracer) Observe(root string) (observer.Observation, error) {
 		id:   t.lastID,
 		root: root,
 		// The kernel's own encoding of a device number.
-		dev:     unix.Major(uint64(st.Dev))<<20 | unix.Minor(uint64(st.Dev)),
+		dev:     unix.Major(st.Dev)<<20 | unix.Minor(st.Dev),
 		marker:  fmt.Sprintf("%s%d", t.marker, t.lastID),
 		misses:  misses,
 		drained: make(chan struct{}),
@@ -214,7 +214,9 @@ func (t *Tracer) Observe(root string) (observer.Observation, error) {
 	t.live[o.id] = o
 	t.mu.Unlock()
 
-	if err := t.coll.Maps["observations"].Update(o.dev, observationValue{ID: o.id}, ebpf.UpdateAny); err != nil {
+	// A filesystem already observed is refused: two recordings would each
+	// miss what the other got.
+	if err := t.coll.Maps["observations"].Update(o.dev, observationValue{ID: o.id}, ebpf.UpdateNoExist); err != nil {
 		o.forget()
 		return nil, fmt.Errorf("observe %s: %w", root, err)
 	}
@@ -247,8 +249,11 @@ func (o *observation) Stop(ctx context.Context) (_ observer.Reads, rerr error) {
 	}()
 
 	var st unix.Stat_t
-	if err := unix.Lstat(filepath.Join(o.root, o.marker), &st); !errors.Is(err, unix.ENOENT) {
-		return observer.Reads{}, fmt.Errorf("%w: end of %s: %v", observer.ErrIncomplete, o.root, err)
+	switch err := unix.Lstat(filepath.Join(o.root, o.marker), &st); {
+	case err == nil:
+		return observer.Reads{}, fmt.Errorf("%w: %s holds the end marker %s", observer.ErrIncomplete, o.root, o.marker)
+	case !errors.Is(err, unix.ENOENT):
+		return observer.Reads{}, fmt.Errorf("%w: end of %s: %w", observer.ErrIncomplete, o.root, err)
 	}
 	timeout := time.After(drainTimeout)
 	poll := time.NewTicker(10 * time.Millisecond)

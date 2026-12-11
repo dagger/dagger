@@ -79,24 +79,20 @@ func TestDigestChangesWithWhatWasRead(t *testing.T) {
 		edit    func(root string)
 		changed bool
 	}{
-		"nothing":                    {func(string) {}, false},
-		"an unread file":             {func(root string) { write(root, "unread/x.go", "changed") }, false},
-		"a listed file's contents":   {func(root string) { write(root, "pkg/b.go", "changed") }, false},
-		"a new file nothing sought":  {func(root string) { write(root, "unread/new", "") }, false},
-		"a read file":                {func(root string) { write(root, "pkg/a.go", "package other\n") }, true},
-		"a read file's mode":         {func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "pkg/a.go"), 0o755)) }, true},
-		"the directory's mode":       {func(root string) { require.NoError(t, os.Chmod(root, 0o700)) }, true},
-		"a new name where listed":    {func(root string) { write(root, "pkg/c.go", "") }, true},
-		"a name gone where listed":   {func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "pkg/b.go"))) }, true},
-		"a read file gone":           {func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "go.mod"))) }, true},
-		"a sought name made":         {func(root string) { write(root, "nothing", "") }, true},
+		"nothing":                   {func(string) {}, false},
+		"an unread file":            {func(root string) { write(root, "unread/x.go", "changed") }, false},
+		"a listed file's contents":  {func(root string) { write(root, "pkg/b.go", "changed") }, false},
+		"a new file nothing sought": {func(root string) { write(root, "unread/new", "") }, false},
+		"a read file":               {func(root string) { write(root, "pkg/a.go", "package other\n") }, true},
+		"a read file's mode":        {func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "pkg/a.go"), 0o755)) }, true},
+		"the directory's mode":      {func(root string) { require.NoError(t, os.Chmod(root, 0o700)) }, true},
+		"a new name where listed":   {func(root string) { write(root, "pkg/c.go", "") }, true},
+		"a name gone where listed":  {func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "pkg/b.go"))) }, true},
+		"a read file gone":          {func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "go.mod"))) }, true},
+		"a sought name made":        {func(root string) { write(root, "nothing", "") }, true},
 		"a link pointed elsewhere": {func(root string) {
 			require.NoError(t, os.Remove(filepath.Join(root, "link")))
 			require.NoError(t, os.Symlink("pkg/a.go", filepath.Join(root, "link")))
-		}, true},
-		"a directory turned into a link out": {func(root string) {
-			require.NoError(t, os.RemoveAll(filepath.Join(root, "pkg")))
-			require.NoError(t, os.Symlink("/", filepath.Join(root, "pkg")))
 		}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -109,4 +105,25 @@ func TestDigestChangesWithWhatWasRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Where it can't tell what a path holds, there is no digest to compare.
+func TestDigestFailsRatherThanGuess(t *testing.T) {
+	root := testTree(t)
+	// A link out of the directory is on the way to the path now.
+	require.NoError(t, os.RemoveAll(filepath.Join(root, "pkg")))
+	require.NoError(t, os.Symlink("/", filepath.Join(root, "pkg")))
+	for _, paths := range []Paths{
+		{Looked: []string{"pkg/etc"}},
+		{Listed: []string{"pkg/etc"}},
+		{Absent: []string{"pkg/etc"}},
+	} {
+		_, err := Digest(root, nil, paths)
+		require.Error(t, err)
+	}
+	// A file that can't be digested.
+	_, err := Digest(root, func(string) (digest.Digest, error) {
+		return "", os.ErrPermission
+	}, Paths{Looked: []string{"go.mod"}})
+	require.ErrorIs(t, err, os.ErrPermission)
 }

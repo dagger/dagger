@@ -84,8 +84,11 @@ func Classify(root, selector string, reads Reads) (Paths, error) {
 			continue
 		}
 		// A directory the run made lists only what the run put there.
-		if info, err := dir.Lstat(p); err == nil && info.IsDir() {
+		switch info, err := dir.Lstat(p); {
+		case err == nil && info.IsDir():
 			out.Listed = append(out.Listed, p)
+		case err != nil && !isMissing(err):
+			return Paths{}, fmt.Errorf("read %q: %w", p, err)
 		}
 	}
 	slices.Sort(out.Looked)
@@ -97,6 +100,7 @@ func Classify(root, selector string, reads Reads) (Paths, error) {
 // Digest is what the paths hold in the directory on disk at root. Two
 // directories give the same one when each read of the paths sees the same in
 // both. fileDigest is the digest of a regular file's metadata and contents.
+// It fails when it can't tell what a path holds.
 func Digest(root string, fileDigest func(p string) (digest.Digest, error), paths Paths) (digest.Digest, error) {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
@@ -127,26 +131,36 @@ func Digest(root string, fileDigest func(p string) (digest.Digest, error), paths
 			}
 			entry = digest.NewDigest(digest.SHA256, header).String()
 		case !isMissing(err):
-			// Something else is on the way to the path now.
-			entry = "unreachable"
+			return "", fmt.Errorf("read %q: %w", p, err)
 		}
 		h = h.WithString("looked").WithString(p).WithDelim().WithString(entry).WithDelim()
 	}
 	for _, p := range paths.Listed {
 		h = h.WithString("listed").WithString(p).WithDelim()
-		entries, err := fs.ReadDir(dir.FS(), p)
-		if err != nil {
-			h = h.WithString("unreadable").WithDelim()
-		}
-		for _, entry := range entries {
-			h = h.WithString(entry.Name()).WithDelim().WithString(entry.Type().String()).WithDelim()
+		info, err := dir.Lstat(p)
+		switch {
+		case err == nil && info.IsDir():
+			entries, err := fs.ReadDir(dir.FS(), p)
+			if err != nil {
+				return "", fmt.Errorf("list %q: %w", p, err)
+			}
+			for _, entry := range entries {
+				h = h.WithString(entry.Name()).WithDelim().WithString(entry.Type().String()).WithDelim()
+			}
+		case err == nil || isMissing(err):
+			h = h.WithString("not a directory").WithDelim()
+		default:
+			return "", fmt.Errorf("list %q: %w", p, err)
 		}
 		h = h.WithDelim()
 	}
 	for _, p := range paths.Absent {
 		found := "no"
-		if _, err := dir.Lstat(p); !isMissing(err) {
+		switch _, err := dir.Lstat(p); {
+		case err == nil:
 			found = "yes"
+		case !isMissing(err):
+			return "", fmt.Errorf("read %q: %w", p, err)
 		}
 		h = h.WithString("absent").WithString(p).WithDelim().WithString(found).WithDelim()
 	}
