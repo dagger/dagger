@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
@@ -16,7 +17,9 @@ import (
 	"github.com/dagger/dagger/engine/macexec"
 	"github.com/dagger/dagger/engine/session/mac"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/vektah/gqlparser/v2/ast"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -536,6 +539,23 @@ func RunCachedMacAction(ctx context.Context, _ *Query, a MacActionArgs) (res dag
 	if err != nil {
 		return res, err
 	}
+	started := time.Now()
+	defer func(ctx context.Context) {
+		if rerr == nil || len(telemetry.ParseErrorOrigins(rerr.Error())) != 0 {
+			return
+		}
+		// Give the failure a readable title in error reports. The surrounding
+		// cache call still records the recipe and cache evidence.
+		name := "Run Mac command"
+		switch {
+		case spec.Root:
+			name = "MacContainer.withSystemExec"
+		case spec.PrivateMachine:
+			name = "MacContainer.withExec"
+		}
+		_, span := Tracer(ctx).Start(ctx, name, telemetry.Passthrough(), trace.WithTimestamp(started))
+		telemetry.EndWithCause(span, &rerr)
+	}(ctx)
 	if request.packed == nil || request.packed.Digest != spec.Workspace {
 		return res, errors.New("cached Mac action requires the matching workspace contents")
 	}
