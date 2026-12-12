@@ -62,6 +62,9 @@ type ExportStats struct {
 	// LayersDiffed those whose blob was computed.
 	LayersReused int
 	LayersDiffed int
+	// FilesBuilt counts the Files' chains whose own snapshot ExportFileChain
+	// built, copying the file out of the snapshot it is in.
+	FilesBuilt int
 	// RawBytes is the on-disk usage of the diffed layers' snapshots, and
 	// BlobBytes the size of the blobs computed from them.
 	RawBytes  int64
@@ -102,6 +105,7 @@ func (s *ExportStats) Add(o ExportStats) {
 	s.Contents += o.Contents
 	s.LayersReused += o.LayersReused
 	s.LayersDiffed += o.LayersDiffed
+	s.FilesBuilt += o.FilesBuilt
 	s.RawBytes += o.RawBytes
 	s.BlobBytes += o.BlobBytes
 	s.DiffTime += o.DiffTime

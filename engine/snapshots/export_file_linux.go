@@ -88,7 +88,12 @@ func (sr *immutableRef) ExportFileChain(ctx context.Context, refCfg config.RefCo
 	}
 	mut = nil
 	defer func() { rerr = stderrors.Join(rerr, committed.Release(context.WithoutCancel(ctx))) }()
-	return committed.ExportChain(ctx, refCfg)
+	chain, err := committed.ExportChain(ctx, refCfg)
+	if err != nil {
+		return nil, err
+	}
+	chain.Stats.FilesBuilt++
+	return chain, nil
 }
 
 // OwnFileSize reports the size of the file at filePath in the snapshot when

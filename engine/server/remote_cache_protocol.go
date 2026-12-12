@@ -461,6 +461,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"contents", stats.Contents,
 		"layers_reused", stats.LayersReused,
 		"layers_diffed", stats.LayersDiffed,
+		"files_built", stats.FilesBuilt,
 		"raw_bytes", stats.RawBytes,
 		"blob_bytes", stats.BlobBytes,
 		"diff_time", stats.DiffTime,
