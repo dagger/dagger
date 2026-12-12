@@ -128,12 +128,12 @@ type TestSplit {
     testSkip(
       # Exact exclusions preserve similarly named suites and leave new suites
       # in this catch-all shard until they are explicitly assigned elsewhere.
+      # The other shards name their suites exactly, for the same reason.
       skip: [
         "^TestCLI$",
         "^TestCachePersistence$",
         "^TestCall$",
         "^TestContainer$",
-        "^TestDaggerCMD$",
         "^TestDockerfile$",
         "^TestElixir$",
         "^TestEngine$",
@@ -154,6 +154,7 @@ type TestSplit {
         "^TestWorkspace$",
         "^TestWorkspaceAPI$",
         "^TestWorkspaceCompat$",
+        "^TestWorkspaceInclude$",
         "^TestWorkspaceLegacyDefaultPath$",
         "^TestWorkspaceMigration$",
         "^TestWorkspaceModules$",
@@ -333,7 +334,7 @@ type TestSplit {
   """
   pub testProvision: Void @check {
     # It loads no Go module.
-    testSpecific(["TestProvision"], imageEntries: false)
+    testSpecific(["^TestProvision$"], imageEntries: false)
   }
 
   """
@@ -363,14 +364,14 @@ type TestSplit {
   Test CLI Engine
   """
   pub testCliEngine: Void @check {
-    testCliEngineSpecific(["TestCLI", "TestEngine"])
+    testCliEngineSpecific(["^TestCLI$", "^TestEngine$"])
   }
 
   """
   Test cache persistence
   """
   pub testCachePersistence: Void @check {
-    testCliEngineSpecific(["TestCachePersistence"])
+    testCliEngineSpecific(["^TestCachePersistence$"])
   }
 
   """
@@ -378,35 +379,35 @@ type TestSplit {
   """
   pub testLocalCache: Void @check {
     # It loads no Go module.
-    testCliEngineSpecific(["TestLocalCache"], imageEntries: false)
+    testCliEngineSpecific(["^TestLocalCache$"], imageEntries: false)
   }
 
   """
   Test Container
   """
   pub testContainer: Void @check {
-    testSpecific(["TestContainer", "TestDockerfile"])
+    testSpecific(["^TestContainer$", "^TestDockerfile$"])
   }
 
   """
   Test Interface
   """
   pub testInterface: Void @check {
-    testSpecific(["TestInterface"])
+    testSpecific(["^TestInterface$"])
   }
 
   """
   Test LLM
   """
   pub testLlm: Void @check {
-    testSpecific(["TestLLM"])
+    testSpecific(["^TestLLM$"])
   }
 
   """
   Test Module Runtimes
   """
   pub testModuleRuntimes: Void @check {
-    testSpecific(["TestGo", "TestPython", "TestTypescript", "TestElixir", "TestPHP", "TestJava"])
+    testSpecific(["^TestGo$", "^TestPython$", "^TestTypescript$", "^TestElixir$", "^TestPHP$", "^TestJava$"])
   }
 
   """
@@ -420,7 +421,18 @@ type TestSplit {
   Test Workspaces
   """
   pub testWorkspaces: Void @check {
-    testSpecific(["TestWorkspace"])
+    testSpecific(
+      run: [
+        "^TestWorkspace$",
+        "^TestWorkspaceAPI$",
+        "^TestWorkspaceCompat$",
+        "^TestWorkspaceInclude$",
+        "^TestWorkspaceLegacyDefaultPath$",
+        "^TestWorkspaceMigration$",
+        "^TestWorkspaceModules$",
+        "^TestWorkspaceSelection$",
+      ],
+    )
   }
 
   """
