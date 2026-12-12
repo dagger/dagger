@@ -160,18 +160,20 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			telemetry.EndWithCause(span, &failure)
 		}()
 	}
-	// The run is the caller's: it binds the workspace the label holds, which is
-	// the one the caller planned the check in, and that workspace's client.
-	// Another client that planned an equal check holds another label, so no run
-	// is bound to a client that is not the caller or one of its ancestors.
-	ctx, failure = core.WithPlanningWorkspace(ctx, check.Self().Workspace)
-	if failure != nil {
-		return dagql.ObjectResult[*core.Check]{}, failure
-	}
 	var result dagql.ObjectResult[*core.Check]
 	target := check
 	if check.Self().Unaddressed.Self() != nil {
 		target = check.Self().Unaddressed
+		// Only a label binds a workspace. The run is the caller's: it binds the
+		// workspace the label holds, which is the one the caller planned the
+		// check in, and that workspace's client. Another client that planned an
+		// equal check holds another label, so no run is bound to a client that
+		// is not the caller or one of its ancestors. A plan reached by a direct
+		// call runs in the caller's context, whatever it holds.
+		ctx, failure = core.WithPlanningWorkspace(ctx, check.Self().Workspace)
+		if failure != nil {
+			return dagql.ObjectResult[*core.Check]{}, failure
+		}
 	}
 	if failure = srv.Select(ctx, target, &result, dagql.Selector{Field: "__run"}); failure != nil {
 		return result, failure
