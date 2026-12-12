@@ -450,10 +450,7 @@ func (r *partRangeReader) work() {
 		last := r.next == r.chunks
 		c := r.chunkLocked(idx)
 		r.mu.Unlock()
-		if last {
-			r.provider.claimedBlob(r.desc.Digest)
-		}
-		data, err := r.fetch(idx)
+		data, err := r.fetch(idx, last)
 		c.data, c.err = data, err
 		close(c.done)
 		if err != nil {
@@ -464,7 +461,7 @@ func (r *partRangeReader) work() {
 
 // fetch reads chunk idx. A network error fails the chunk; a retry status
 // renews the address as partHTTPReader does.
-func (r *partRangeReader) fetch(idx int64) ([]byte, error) {
+func (r *partRangeReader) fetch(idx int64, last bool) ([]byte, error) {
 	start := idx * r.chunk
 	end := min(start+r.chunk, r.desc.Size) - 1
 	for {
@@ -474,6 +471,13 @@ func (r *partRangeReader) fetch(idx int64) ([]byte, error) {
 		stream, resp, err := r.provider.get(r.workCtx, url, start, end) //nolint:bodyclose // The stream wrapper closes the body.
 		if err != nil {
 			return nil, r.chunkError("provider", err)
+		}
+		// The blob's last chunk has its response, so the blob's requests are
+		// all made or running: the job's next blob may start. Signaling when
+		// the chunk is claimed instead lets a job start blob after blob while
+		// their requests still wait for the job's bound, each taking streams.
+		if last {
+			r.provider.claimedBlob(r.desc.Digest)
 		}
 		if _, renew := renewalRetryStatuses[resp.StatusCode]; renew {
 			stream.close()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -128,6 +129,38 @@ func (f *exhaustionFixture) acceptOffer(t *testing.T, row AnyResult, chain chain
 	f.cache.egraphMu.Unlock()
 	require.NotNil(t, offer)
 	f.cache.partOfferAccepted(f.ctx, row.cacheSharedResult(), key, offer)
+}
+
+// A job starts the next blob of the large lane once the last chunk of a blob
+// read on parallel ranges has its response: not before, when that chunk is
+// only claimed, and without waiting for the bodies. Starting blobs at the
+// claim lets a job start them all in a burst while their requests wait for
+// the job's bound, each taking streams of the engine's pool.
+func TestPartPrefetchNextBlobStartsAtTheLastResponse(t *testing.T) {
+	t.Parallel()
+	const chunk = 256 << 10
+	// Blobs of three chunks, read on three streams.
+	large := newSizedChainFixture(t, "large", 700<<10)
+	size := len(large.blobs[0])
+	require.Equal(t, 3, (size+chunk-1)/chunk)
+	f := newExhaustionFixture(t, large)
+	ranges := &f.cache.partContentSource.ranges
+	ranges.streams, ranges.minBlob, ranges.chunk = 3, chunk, chunk
+	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, workers: 1, budget: 1 << 30, ttl: time.Hour, queue: 8}
+	t.Cleanup(f.cache.closePartPrefetch)
+	first, next := "https://fixed.invalid/large/0", "https://fixed.invalid/large/1"
+	// The first blob's bodies never deliver, and the response to its last
+	// chunk is held.
+	f.transport.fault(first, contentTestFault{stallAfter: 0})
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	f.transport.holdRange(fmt.Sprintf("bytes=%d-%d", 2*chunk, size-1), hold)
+	f.acceptOffer(t, f.receiver, large)
+	require.Eventually(t, func() bool { return f.transport.count(first) == 3 }, 10*time.Second, 10*time.Millisecond, "the blob's three chunks are requested")
+	require.Never(t, func() bool { return f.transport.count(next) > 0 }, 300*time.Millisecond, 10*time.Millisecond, "the next blob starts while the last chunk has no response")
+	release()
+	require.Eventually(t, func() bool { return f.transport.count(next) > 0 }, 10*time.Second, 10*time.Millisecond, "the next blob starts at the response, though the first blob's bodies are held")
 }
 
 // An offer whose chain is at least aheadOffer is never dropped to make room

@@ -1337,9 +1337,10 @@ func (p *partPrefetcher) run(ctx context.Context, job *partPrefetchJob) {
 
 // fetch downloads job's wanted blobs, which run registered, and settles
 // each. The large lane downloads the blobs in order, each starting once the
-// one before it has started its last request, with the job's requests in
-// flight bounded by partStreams: a slow response at a blob's end leaves the
-// other streams to the next blob. The small lane downloads up to
+// one before it has made its last request (a blob on parallel ranges: once
+// that request has its response), with the job's requests in flight bounded
+// by partStreams: a slow body at a blob's end leaves the other streams to the
+// next blob. The small lane downloads up to
 // smallStreams at once. After a failure, no blob starts, nor does one that
 // no offer wants any more. stats counts the job's requests and their time to
 // first byte, as an install's do; nil for a provider that isn't HTTP's. A
