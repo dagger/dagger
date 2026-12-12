@@ -832,7 +832,11 @@ func (r ObjectResult[T]) call(
 	if field.Spec.Trivial {
 		ctx = ContextWithTrivialField(ctx)
 	}
-	if s.telemetry != nil && !field.Spec.NoTelemetry {
+	// A call of a field that shows no span reaches telemetry when it caches,
+	// to report its cache decision, which the remote cache can't learn from
+	// any other source: it knows only the calls telemetry reports.
+	if s.telemetry != nil && (!field.Spec.NoTelemetry || !req.DoNotCache) {
+		req.NoTelemetry = field.Spec.NoTelemetry
 		prevSpan := trace.SpanContextFromContext(ctx)
 		if wcprof.Enabled(ctx) {
 			// the call's native op ends after the telemetry below completes
@@ -1126,9 +1130,13 @@ type FieldSpec struct {
 	// LoadReplayable enforces it; ordinary loading and caching are unchanged.
 	NotReplayable string
 
-	// NoTelemetry suppresses telemetry (AroundFunc) for this field.
-	// Used for workspace main proxies that delegate to real fields which
-	// emit their own telemetry.
+	// NoTelemetry shows no span for a call of this field: the workspace main
+	// proxies, which delegate to real fields that emit their own telemetry,
+	// and a check's cached run, which the check's own span stands for.
+	// A call that caches is still reported (CallRequest.NoTelemetry), on a
+	// span no view shows and that parents no other, because the remote cache
+	// learns calls only from what telemetry reports. A call that doesn't
+	// cache is not.
 	NoTelemetry bool
 
 	// DeduplicateTelemetry keeps session span deduplication for uncached

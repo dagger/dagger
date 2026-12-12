@@ -22,6 +22,10 @@ const checkCollectionMetadataVersion = "v1.0.0-beta.26"
 func (s checksSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Check](srv).View(AfterVersion("v1.0.0-0")))
 	run := keptFromContent(dagql.NodeFuncWithDynamicInputs("__run", s.run, s.cachePolicy), checkFromContent)
+	// The check's own span, which sync starts, is the one frontends show, so
+	// a call of __run shows none of its own. It is cached, so it still reports
+	// its cache decision, on a span no view shows (CallRequest.NoTelemetry):
+	// the remote cache learns what a check ran from it.
 	run.Spec.NoTelemetry = true
 	dagql.Fields[*core.Check]{
 		keptFromContent(dagql.NodeFunc("__withAddress", func(_ context.Context, check dagql.ObjectResult[*core.Check], args struct {
