@@ -172,7 +172,8 @@ func TestPartRangeReadsCloseCancels(t *testing.T) {
 		_, err := reader.ReadAt(make([]byte, 1<<20), 0)
 		read <- err
 	}()
-	for range 4 {
+	// Every stream of the reader has a request open when it closes.
+	for range reader.(*partRangeReader).workers {
 		within(t, transport.opened)
 	}
 	require.NoError(t, reader.Close())

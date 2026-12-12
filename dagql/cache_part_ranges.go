@@ -19,18 +19,19 @@ import (
 const (
 	// partStreams is the most requests a large blob is read with at once, the
 	// first included: a blob of fewer chunks is read with as many as it has.
-	partStreams = 4
+	partStreams = 8
 	// partParallelMinBlob is the smallest blob read in parallel, and
 	// partChunkSize the range each request reads.
 	partParallelMinBlob = 32 << 20
 	partChunkSize       = 8 << 20
 	// maxPartExtraStreams bounds the requests beyond each blob's first,
 	// across the engine.
-	maxPartExtraStreams = 16
+	maxPartExtraStreams = 64
 	// partWindowChunks is how many chunks past the read offset a blob's
 	// streams fetch into memory: a slow response at the read offset doesn't
-	// stop the other streams until the window is full. At the streams' rate,
-	// 24 chunks hide most of one request the store answers about 2 s late.
+	// stop the other streams until the window is full. At four streams, 24
+	// chunks hid most of one request the store answered about 2 s late; at the
+	// same rate per stream, eight fill the window in half the time.
 	partWindowChunks = 24
 	// maxPartHeldChunks bounds the chunks held in memory across the engine,
 	// fetched or being fetched and not yet read: 256 MiB. A stream that finds
