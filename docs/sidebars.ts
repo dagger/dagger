@@ -90,6 +90,7 @@ module.exports = {
       items: [
         "config/includes",
         "config/user",
+        "config/secrets",
         "config/module-wiring",
         "config/migrate-dagger-json",
       ],
@@ -225,6 +226,8 @@ module.exports = {
           collapsed: true,
           items: [
             "reference/config-files/dagger-toml",
+            "reference/config-files/dagger-lock",
+            "reference/config-files/dagger-module-toml",
             "reference/config-files/engine-json",
           ],
         },

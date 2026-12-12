@@ -631,7 +631,7 @@ Mark it with `@check()`. `dagger check` discovers and runs every check in the
 module.
 
 ```typescript
-import { dag, Directory, Workspace, object, func, check } from "@dagger.io/dagger"
+import { dag, Directory, File, ReturnType, Workspace, object, func, check } from "@dagger.io/dagger"
 
 @object()
 class MyModule {
@@ -657,20 +657,28 @@ class MyModule {
       .sync()
   }
 
-  /**
-   * Run unit tests
-   */
-  @func()
-  @check()
-  async test(): Promise<void> {
-    await dag
+  private runTests(expect: ReturnType) {
+    return dag
       .container()
       .from("node:20")
       .withDirectory("/app", this.source)
       .withWorkdir("/app")
       .withExec(["npm", "ci"])
-      .withExec(["npm", "test"])
-      .sync()
+      .withExec(
+        ["node", "--test", "--test-reporter=junit", "--test-reporter-destination=/tmp/junit.xml"],
+        { expect },
+      )
+  }
+
+  @func()
+  @check()
+  async test(): Promise<void> {
+    await this.runTests(ReturnType.Success).sync()
+  }
+
+  @func()
+  testReport(): File {
+    return this.runTests(ReturnType.Any).file("/tmp/junit.xml")
   }
 }
 ```
@@ -679,8 +687,13 @@ class MyModule {
 dagger check
 ```
 
-A check passes if it returns without throwing; it fails if any `withExec`
-returns a non-zero exit code (which surfaces as a thrown error when you `sync`).
+This example uses Node's built-in test runner. The `test` check calls `sync()` with a successful test exit required, so a failing test throws. The separate `testReport` function accepts any exit from the test runner, not from `npm ci`. If the runner wrote a JUnit file before exiting, the caller can still retrieve it:
+
+```shell
+dagger api call my-module test-report --output=./junit.xml
+```
+
+Replace `my-module` with the installed module name. Exporting the report is not a passing check; use `dagger check` to enforce the test result.
 
 ### Generators {#generators}
 
