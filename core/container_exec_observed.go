@@ -314,8 +314,21 @@ func (tree observedTree) digestIn(ctx context.Context, root, at string, paths ob
 	}, paths)
 }
 
-// digest is what paths hold in the directory.
-func (tree observedTree) digest(ctx context.Context, paths observer.Paths) (held digest.Digest, err error) {
+// digest is what paths hold in the directory. The checks of a module ask the
+// same of the same directories, so an answer is kept (see treeDigests).
+func (tree observedTree) digest(ctx context.Context, paths observer.Paths) (digest.Digest, error) {
+	if tree.ref == nil {
+		return tree.digestOnDisk(ctx, paths)
+	}
+	held, ran, err := treeDigests.remembered(treeDigestKey(tree.ref.ID(), tree.selector, paths), func() (digest.Digest, error) {
+		return tree.digestOnDisk(ctx, paths)
+	})
+	treeDigestCountFrom(ctx).note(ran)
+	return held, err
+}
+
+// digestOnDisk is digest, read from the directory.
+func (tree observedTree) digestOnDisk(ctx context.Context, paths observer.Paths) (held digest.Digest, err error) {
 	err = tree.onDisk(ctx, func(root, at string) (err error) {
 		held, err = tree.digestIn(ctx, root, at, paths)
 		return err
