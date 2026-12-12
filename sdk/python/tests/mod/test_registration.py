@@ -140,6 +140,25 @@ def test_function_argument_deprecated_metadata():
         _ = mod.get_object("Foo").functions["legacy"].parameters
 
 
+def test_function_argument_empty_default_path():
+    mod = Module()
+
+    @mod.object_type
+    class Foo:
+        @mod.function
+        def build(
+            self,
+            src: Annotated[dagger.Directory, dagger.DefaultPath("")],
+        ) -> str:
+            return "ok"
+
+    with pytest.raises(
+        BadUsageError,
+        match="DefaultPath can't be used with an empty path in parameter 'src'",
+    ):
+        _ = mod.get_object("Foo").functions["build"].parameters
+
+
 def test_field_deprecated_metadata():
     mod = Module()
 
