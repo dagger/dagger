@@ -99,6 +99,9 @@ func (dangTools) Eval(ctx context.Context, env core.DangToolEnv, args core.DangE
 		// rest once it is known.
 		stdio := telemetry.SpanStdio(ctx, core.InstrumentationLibrary)
 		defer stdio.Close()
+		// Scrubbed of the session's resolved secrets as they are logged,
+		// including any the snippet resolves as it runs.
+		out := core.ScrubSessionSecretsWriter(ctx, stdio.Stdout)
 		_, err = dangshared.WithNestedClientServer(ctx, query, nestedClientMetadata, true /* inert attachables */, nil, modCtx, func(ctx context.Context, client graphql.Client) ([]byte, error) {
 			// Writes are applied while this client still serves the values
 			// they name.
@@ -110,10 +113,10 @@ func (dangTools) Eval(ctx context.Context, env core.DangToolEnv, args core.DangE
 				return env.Write(ctx, ws)
 			}
 			var err error
-			rep, err = evalDang(ctx, sc, args.Source, client, stdio.Stdout, write)
+			rep, err = evalDang(ctx, sc, args.Source, client, out, write)
 			// The note follows the report, in the logs too.
 			if noted := withUnloadedNote(sc, rep.Text); noted != rep.Text {
-				_, _ = io.WriteString(stdio.Stdout, noted[len(rep.Text):])
+				_, _ = io.WriteString(out, noted[len(rep.Text):])
 				rep.Text = noted
 			}
 			return nil, err
@@ -141,11 +144,12 @@ func (dangTools) Reassigned(source string) []string {
 }
 
 // logDangReport logs a Dang tool's report to the tool call's span, as a
-// module function's prints go to its call's.
+// module function's prints go to its call's, scrubbed of the session's
+// resolved secrets.
 func logDangReport(ctx context.Context, report string) {
 	stdio := telemetry.SpanStdio(ctx, core.InstrumentationLibrary)
 	defer stdio.Close()
-	_, _ = io.WriteString(stdio.Stdout, report)
+	_, _ = io.WriteString(core.ScrubSessionSecretsWriter(ctx, stdio.Stdout), report)
 }
 
 // dangRuntime is what running code in a scope needs beyond its source: the

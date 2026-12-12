@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -80,6 +81,31 @@ func (s *SessionSecrets) Scrub(text string) string {
 	}
 	s.mu.RUnlock()
 	return engineutil.ScrubSecretValues(values, text)
+}
+
+// ScrubSessionSecretsWriter wraps w so each write is scrubbed of the secrets
+// the current session has resolved by the time it is written, for text a
+// tool logs to its span itself. Each write is scrubbed on its own: a secret
+// split across two writes passes. Without a session set, w is returned as
+// is.
+func ScrubSessionSecretsWriter(ctx context.Context, w io.Writer) io.Writer {
+	secrets, err := currentSessionSecrets(ctx)
+	if err != nil || secrets == nil {
+		return w
+	}
+	return &sessionSecretsWriter{w: w, secrets: secrets}
+}
+
+type sessionSecretsWriter struct {
+	w       io.Writer
+	secrets *SessionSecrets
+}
+
+func (s *sessionSecretsWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(s.w, s.secrets.Scrub(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // RecordSessionSecret remembers a plaintext resolved for, or handed to the
