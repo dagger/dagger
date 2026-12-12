@@ -176,18 +176,17 @@ func askBuffer(a *pendingApproval) *[]rune {
 }
 
 // editAsk starts typing into one of a selection's fields, if it allows it.
-func (fe *frontendPretty) editAsk(a *pendingApproval, field askField) bool {
+func (fe *frontendPretty) editAsk(a *pendingApproval, field askField) {
 	sel := a.ask.GetSelect()
 	switch {
 	case field == askFieldOther && sel.GetAllowOther():
 		a.selected = len(a.choices) - 1 // the Other row
 	case field == askFieldNotes && sel.GetAllowNotes():
 	default:
-		return false
+		return
 	}
 	a.editing = field
 	a.view.Update()
-	return true
 }
 
 // answerOther answers a selection with what was typed as one's own answer,
@@ -435,15 +434,7 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 
 	var lines []string
 	add := func(line string) {
-		if width > 2 {
-			line = ansi.Wrap(line, width, "")
-		}
-		for i, l := range strings.Split(line, "\n") {
-			if i > 0 {
-				l = "  " + l
-			}
-			lines = append(lines, l)
-		}
+		lines = appendAskWrapped(lines, line, width)
 	}
 
 	question := askQuestion(req)
@@ -486,41 +477,75 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 
 	lines = append(lines, "")
 	if askTakesText(req) {
-		value := string(a.input)
-		if req.GetSecret() != nil {
-			// Only a mask: one bullet per character typed, never the text.
-			var masked strings.Builder
-			for _, r := range a.input {
-				if r == '\n' {
-					masked.WriteRune('\n')
-				} else {
-					masked.WriteString("•")
-				}
-			}
-			value = masked.String()
+		return askTextInputLines(out, a, width, lines)
+	}
+	return askChoiceLines(out, a, width, lines)
+}
+
+// appendAskWrapped appends line to lines, wrapped to width with its
+// continuation lines indented.
+func appendAskWrapped(lines []string, line string, width int) []string {
+	if width > 2 {
+		line = ansi.Wrap(line, width, "")
+	}
+	for i, l := range strings.Split(line, "\n") {
+		if i > 0 {
+			l = "  " + l
 		}
-		cursor := out.String(" ").Reverse().String()
-		for i, l := range strings.Split(value, "\n") {
-			prefix := "  "
-			if i == 0 {
-				prefix = bold(CaretRightFilled) + " "
+		lines = append(lines, l)
+	}
+	return lines
+}
+
+// askTextInputLines appends a focused text or secret ask's input and hint
+// to lines.
+func askTextInputLines(out *termenv.Output, a *pendingApproval, width int, lines []string) []string {
+	req := a.ask
+	faint := func(s string) string { return out.String(s).Faint().String() }
+	bold := func(s string) string { return out.String(s).Bold().String() }
+	value := string(a.input)
+	if req.GetSecret() != nil {
+		// Only a mask: one bullet per character typed, never the text.
+		var masked strings.Builder
+		for _, r := range a.input {
+			if r == '\n' {
+				masked.WriteRune('\n')
+			} else {
+				masked.WriteString("•")
 			}
-			// Show the end of a line too long for the width, where the
-			// typing (and the cursor) is, rather than cropping it off.
-			if width > 0 {
-				if excess := ansi.StringWidth(l) + 3 - width; excess > 0 {
-					l = ansi.TruncateLeft(l, excess+1, "…")
-				}
+		}
+		value = masked.String()
+	}
+	cursor := out.String(" ").Reverse().String()
+	for i, l := range strings.Split(value, "\n") {
+		prefix := "  "
+		if i == 0 {
+			prefix = bold(CaretRightFilled) + " "
+		}
+		// Show the end of a line too long for the width, where the
+		// typing (and the cursor) is, rather than cropping it off.
+		if width > 0 {
+			if excess := ansi.StringWidth(l) + 3 - width; excess > 0 {
+				l = ansi.TruncateLeft(l, excess+1, "…")
 			}
-			lines = append(lines, prefix+l)
 		}
-		lines[len(lines)-1] += cursor
-		hint := "enter submit · esc leave"
-		if askMultiline(req) {
-			hint = "enter submit · alt+enter new line · esc leave"
-		}
-		add(faint(hint))
-		return lines
+		lines = append(lines, prefix+l)
+	}
+	lines[len(lines)-1] += cursor
+	hint := "enter submit · esc leave"
+	if askMultiline(req) {
+		hint = "enter submit · alt+enter new line · esc leave"
+	}
+	return appendAskWrapped(lines, faint(hint), width)
+}
+
+// askChoiceLines appends a focused yes/no ask's or selection's choices,
+// notes and hint to lines.
+func askChoiceLines(out *termenv.Output, a *pendingApproval, width int, lines []string) []string {
+	faint := func(s string) string { return out.String(s).Faint().String() }
+	bold := func(s string) string { return out.String(s).Bold().String() }
+	add := func(line string) {
+		lines = appendAskWrapped(lines, line, width)
 	}
 	cursor := out.String(" ").Reverse().String()
 	// typed is a field being typed into, its end kept in view.
@@ -564,13 +589,19 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 			}
 		}
 	}
-	sel := req.GetSelect()
 	switch {
 	case a.editing == askFieldNotes:
 		lines = append(lines, typed("  "+bold("Notes: "), a.notes))
 	case len(a.notes) > 0:
 		add("  " + faint("Notes: ") + string(a.notes))
 	}
+	add(faint(askChoiceHint(a)))
+	return lines
+}
+
+// askChoiceHint says which keys a focused yes/no ask or selection takes.
+func askChoiceHint(a *pendingApproval) string {
+	sel := a.ask.GetSelect()
 	var hint string
 	switch a.editing {
 	case askFieldOther:
@@ -587,6 +618,5 @@ func (fe *frontendPretty) askLines(a *pendingApproval, focused bool, width int) 
 		}
 		hint += " · esc leave"
 	}
-	add(faint(hint))
-	return lines
+	return hint
 }
