@@ -41,6 +41,20 @@ const declaredClientsInput = "declaredClients"
 // outside the module's source.
 const declaredGitClientsInput = "declaredGitClients"
 
+// schemaOverlayInput keys a call on the objects that the schema overlay
+// resolves for the args it omits. Those objects reach the function as resolver
+// inputs, not as args of the call, so the caller cannot load them from its ID.
+const schemaOverlayInput = "schemaOverlay"
+
+// mainClientInput keys a call on the main client, under which the schema
+// overlay resolves its objects: a call may resolve them in an inner call that
+// its own key does not see.
+const mainClientInput = "schemaOverlayMainClient"
+
+func init() {
+	dagql.SessionScopedInput(mainClientInput)
+}
+
 type ModuleFunction struct {
 	mod    dagql.ObjectResult[*Module]
 	objDef *ObjectTypeDef // may be nil for special functions like the module definition function call
@@ -274,6 +288,10 @@ func (fn *ModuleFunction) mergeUserDefaultsTypeDefs(ctx context.Context) error {
 	}
 	updatedMetadata := fn.metadata
 	for argName, arg := range fn.args {
+		// A client's schema never holds a setting's value.
+		if fn.metadata.Name == "" && fn.mod.Self().isClientSetting(arg.metadata) {
+			continue
+		}
 		argDefault, ok, err := fn.UserDefault(ctx, argName)
 		if err != nil {
 			return fmt.Errorf("load user default for %s.%s: %w", fn.mod.Self().NameField, fn.metadata.Name, err)
@@ -705,6 +723,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
 	var userDefaults []*UserDefault
+	// resolverDefaults reach the function but not the call's ID, from which
+	// a client could load them.
+	var resolverDefaults []*UserDefault
 
 	// The decoded args map includes schema defaults, but the call ID only
 	// contains arguments the caller explicitly provided. Use the call ID so
@@ -744,8 +765,12 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 				err,
 			)
 		}
-		if hasUserDefault {
+		if hasUserDefault && fn.metadata.Name == "" && fn.mod.Self().isClientSetting(argMetadata) {
+			resolverDefaults = append(resolverDefaults, userDefault)
+		} else if hasUserDefault {
 			userDefaults = append(userDefaults, userDefault)
+		} else if overlayDefault, ok := fn.schemaOverlayDefault(argMetadata); ok {
+			resolverDefaults = append(resolverDefaults, overlayDefault)
 		} else if argMetadata.IsWorkspace() {
 			// Workspace args inherit the workspace in scope only when the user
 			// did not configure one explicitly. A settings value may itself be
@@ -757,7 +782,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 {
+	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 || len(resolverDefaults) > 0 {
 		type argInput struct {
 			argName string
 			val     dagql.IDType
@@ -828,8 +853,40 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			})
 		}
 
+		resolverInputs := make([]dagql.Input, len(resolverDefaults))
+		resolverDigests := make([][]string, len(resolverDefaults))
+		for i, resolverDefault := range resolverDefaults {
+			eg.Go(func() error {
+				input, err := resolverDefault.DagqlID(ctx)
+				if err != nil {
+					return err
+				}
+				digests, err := objectInputDigests(ctx, srv, input)
+				if err != nil {
+					return fmt.Errorf("%s: %w", resolverDefault, err)
+				}
+				resolverInputs[i] = input
+				resolverDigests[i] = append([]string{resolverDefault.Arg.Name}, digests...)
+				return nil
+			})
+		}
+
 		if err := eg.Wait(); err != nil {
 			return err
+		}
+
+		if len(resolverDigests) > 0 {
+			parts := []string{schemaOverlayInput}
+			for _, digests := range resolverDigests {
+				parts = append(parts, digests...)
+			}
+			if err := req.SetImplicitInput(ctx, schemaOverlayInput, dagql.NewString(hashutil.HashStrings(parts...).String())); err != nil {
+				return err
+			}
+			req.ResolverInputs = make(map[string]dagql.Input, len(resolverInputs))
+			for i, resolverDefault := range resolverDefaults {
+				req.ResolverInputs[resolverDefault.Arg.Name] = dagql.Opt(resolverInputs[i])
+			}
 		}
 
 		for _, arg := range ctxArgVals {
@@ -860,7 +917,12 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	clientsDigest, err := fn.declaredClientsDigest(ctx)
+	if mod := fn.mod.Self(); (len(mod.SchemaOverlay) > 0 || len(mod.ClientSettingNames) > 0) && mod.GetSource() != nil && mod.GetSource().SelfCallsEnabled() {
+		if err := keyCallOnMainClient(ctx, req); err != nil {
+			return err
+		}
+	}
+	clientsDigest, err := fn.declaredClientsDigest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -928,7 +990,7 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 // takes them from that workspace's selected config, read from the module's own
 // tree, and its clients from that workspace. A local module's are the current
 // workspace's. A module of a Git source is keyed on its commit instead.
-func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
+func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.CallRequest) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
@@ -953,7 +1015,7 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 		if len(targets) == 0 {
 			return "", nil
 		}
-		return clientsDigest(ctx, dag, wsRes, targets)
+		return clientsDigest(ctx, dag, wsRes, targets, false, req)
 	}
 	if src.Kind != ModuleSourceKindLocal || src.Local == nil {
 		return "", nil
@@ -996,7 +1058,10 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
-	return clientsDigest(ctx, dag, wsRes, targets)
+	// A source that the gate serves no defaults (see workspaceLocalPath) must
+	// not share the results of one with the same code that it serves them.
+	served := src.Local.ClientID != "" && src.Local.ClientID == ws.ClientID
+	return clientsDigest(ctx, dag, wsRes, targets, served, req)
 }
 
 // clientClosure returns, in order, the clients declared for the module at
@@ -1016,9 +1081,28 @@ func clientClosure(modulePath string, declared func(modulePath string) []string)
 	return slices.Sorted(maps.Keys(targets))
 }
 
-// clientsDigest digests the modules at targets in the workspace.
-func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string) (string, error) {
+// clientsDigest digests the modules at targets in the workspace and, if
+// served, the schema overlay and settings the workspace serves them with.
+// When one of those may name an object, which can change while the workspace
+// does not, the call is also keyed on the main client.
+func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string, served bool, req *dagql.CallRequest) (string, error) {
 	inputs := []string{declaredClientsInput}
+	for _, target := range targets {
+		local, _ := ws.Self().ModuleDefaults(target)
+		if !served || len(local.SchemaOverlay) == 0 && len(local.Settings) == 0 {
+			continue
+		}
+		encoded, err := json.Marshal(local)
+		if err != nil {
+			return "", err
+		}
+		inputs = append(inputs, target, string(encoded))
+		if mayNameObject(local) {
+			if err := keyCallOnMainClient(ctx, req); err != nil {
+				return "", err
+			}
+		}
+	}
 	for _, target := range targets {
 		var targetDigest string
 		if err := dag.Select(ctx, ws, &targetDigest,
@@ -1036,6 +1120,71 @@ func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult
 		inputs = append(inputs, target, targetDigest)
 	}
 	return hashutil.HashStrings(inputs...).String(), nil
+}
+
+func mayNameObject(local workspace.ModuleDefaults) bool {
+	values := slices.Collect(maps.Values(local.Settings))
+	for _, entry := range local.SchemaOverlay {
+		values = append(values, entry.DefaultValue)
+	}
+	return slices.ContainsFunc(values, func(value any) bool {
+		switch value := value.(type) {
+		case string:
+			return true
+		case []any:
+			return slices.ContainsFunc(value, func(elem any) bool {
+				_, ok := elem.(string)
+				return ok
+			})
+		}
+		return false
+	})
+}
+
+func keyCallOnMainClient(ctx context.Context, req *dagql.CallRequest) error {
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	client, err := query.NonModuleParentClientMetadata(ctx)
+	if err != nil {
+		return err
+	}
+	return req.SetImplicitInput(ctx, mainClientInput, dagql.NewString(client.SessionID+"/"+client.ClientID))
+}
+
+// objectInputDigests returns the content-preferred digest of each object
+// that input, an ID or a list of IDs, names.
+func objectInputDigests(ctx context.Context, srv *dagql.Server, input dagql.Input) ([]string, error) {
+	inputs := []dagql.Input{input}
+	if list, ok := input.(dagql.DynamicArrayInput); ok {
+		inputs = list.Values
+	}
+	digests := make([]string, 0, len(inputs))
+	for _, input := range inputs {
+		idable, ok := dagql.UnwrapAs[dagql.IDable](input)
+		if !ok {
+			return nil, fmt.Errorf("not an object: %T", input)
+		}
+		id, err := idable.ID()
+		if err != nil {
+			return nil, err
+		}
+		res, err := srv.Load(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		frame, err := res.ResultCall()
+		if err != nil {
+			return nil, err
+		}
+		dgst, err := frame.ContentPreferredDigest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		digests = append(digests, dgst.String())
+	}
+	return digests, nil
 }
 
 // runtimeLessSDK is implemented by SDKs that call a module without loading a

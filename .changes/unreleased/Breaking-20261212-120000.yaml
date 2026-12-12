@@ -1,0 +1,6 @@
+kind: Breaking
+body: 'A generated client of a module that `dagger.toml` declares by a local path now gets the module''s settings. Each constructor argument that has a setting is optional in the regenerated client, a required argument included, and a call that omits it gets the setting. A call that passes such an argument as a required one must pass it as an option after regeneration.'
+time: 2026-12-12T12:00:00Z
+custom:
+  Author: eunomie
+  PR: "15467"

@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -137,6 +138,81 @@ type ModuleEntry struct {
 	Up                ModuleSkip `json:"up,omitempty" toml:"up,omitempty"`
 	Generate          ModuleSkip `json:"generate,omitempty" toml:"generate,omitempty"`
 	Check             ModuleSkip `json:"check,omitempty" toml:"check,omitempty"`
+
+	SchemaOverlay []SchemaOverlayEntry `json:"schema-overlay,omitempty" toml:"schema-overlay,omitempty"`
+}
+
+// ModuleDefaults is what an entry of dagger.toml gives the module it installs
+// on top of the defaults in the module's code.
+type ModuleDefaults struct {
+	Name          string               `json:"name"`
+	Settings      map[string]any       `json:"settings,omitempty"`
+	SchemaOverlay []SchemaOverlayEntry `json:"schemaOverlay,omitempty"`
+}
+
+// SchemaOverlayEntry gives an optional argument of one of the module's
+// functions a new default value. It never targets a constructor, whose
+// arguments take module settings.
+type SchemaOverlayEntry struct {
+	Object       string `json:"object" toml:"object"`
+	Function     string `json:"function" toml:"function"`
+	Argument     string `json:"argument" toml:"argument"`
+	DefaultValue any    `json:"default-value" toml:"default-value"`
+}
+
+func (e SchemaOverlayEntry) sameTarget(other SchemaOverlayEntry) bool {
+	return sameName(e.Object, other.Object) &&
+		sameName(e.Function, other.Function) &&
+		sameName(e.Argument, other.Argument)
+}
+
+// sameName matches the code, API and CLI spellings of a name, such as withExec
+// and with-exec.
+func sameName(a, b string) bool {
+	fold := strings.NewReplacer("-", "", "_", "")
+	return strings.EqualFold(fold.Replace(a), fold.Replace(b))
+}
+
+// mergeSchemaOverlay returns base with each entry of over replacing the base
+// entry of the same target, and the other entries of over appended.
+func mergeSchemaOverlay(base, over []SchemaOverlayEntry) []SchemaOverlayEntry {
+	merged := slices.Clone(base)
+	for _, entry := range over {
+		if i := slices.IndexFunc(merged, entry.sameTarget); i >= 0 {
+			merged[i] = entry
+		} else {
+			merged = append(merged, entry)
+		}
+	}
+	return merged
+}
+
+// ModuleDefaultsByPath maps the workspace-root-relative path of each local
+// module entry to that entry's defaults. A path that several entries share
+// maps to none of them, since a client names a path and not an entry: shared
+// lists it.
+func ModuleDefaultsByPath(cfg *Config, configDir string) (modules map[string]ModuleDefaults, shared []string) {
+	if cfg == nil {
+		return nil, nil
+	}
+	modules = map[string]ModuleDefaults{}
+	for name, entry := range cfg.Modules {
+		modulePath := ResolveModuleEntrySource(configDir, entry.Source)
+		if !IsLocalRef(entry.Source, entry.Pin) || filepath.IsAbs(modulePath) {
+			continue
+		}
+		modulePath = filepath.ToSlash(modulePath)
+		if _, ok := modules[modulePath]; ok {
+			shared = append(shared, modulePath)
+		}
+		modules[modulePath] = ModuleDefaults{Name: name, Settings: entry.Settings, SchemaOverlay: entry.SchemaOverlay}
+	}
+	slices.Sort(shared)
+	shared = slices.Compact(shared)
+	for _, modulePath := range shared {
+		delete(modules, modulePath)
+	}
+	return modules, shared
 }
 
 // SDKEntry registers an installed module as a named SDK in this workspace.
@@ -182,6 +258,8 @@ type EnvModuleOverlay struct {
 	// Pin is the resolved version for Source, mirroring [modules.<name>.pin].
 	Pin      string         `json:"pin,omitempty" toml:"pin,omitempty"`
 	Settings map[string]any `json:"settings,omitempty" toml:"settings,omitempty"`
+
+	SchemaOverlay []SchemaOverlayEntry `json:"schema-overlay,omitempty" toml:"schema-overlay,omitempty"`
 }
 
 // ResolveModuleEntrySource converts a workspace-config module source into the
@@ -429,6 +507,7 @@ func applyModuleOverlays(applied *Config, overlays map[string]EnvModuleOverlay, 
 		for key, value := range overlay.Settings {
 			entry.Settings[key] = value
 		}
+		entry.SchemaOverlay = mergeSchemaOverlay(entry.SchemaOverlay, overlay.SchemaOverlay)
 		applied.Modules[moduleName] = entry
 	}
 	return nil
@@ -610,9 +689,10 @@ func cloneConfig(cfg *Config) *Config {
 				clonedEnv.Modules = make(map[string]EnvModuleOverlay, len(env.Modules))
 				for moduleName, overlay := range env.Modules {
 					clonedEnv.Modules[moduleName] = EnvModuleOverlay{
-						Source:   overlay.Source,
-						Pin:      overlay.Pin,
-						Settings: cloneConfigMap(overlay.Settings),
+						Source:        overlay.Source,
+						Pin:           overlay.Pin,
+						Settings:      cloneConfigMap(overlay.Settings),
+						SchemaOverlay: slices.Clone(overlay.SchemaOverlay),
 					}
 				}
 			}
@@ -644,6 +724,7 @@ func cloneModuleEntry(entry ModuleEntry) ModuleEntry {
 		Up:                ModuleSkip{Skip: append([]string(nil), entry.Up.Skip...)},
 		Generate:          ModuleSkip{Skip: append([]string(nil), entry.Generate.Skip...)},
 		Check:             ModuleSkip{Skip: append([]string(nil), entry.Check.Skip...)},
+		SchemaOverlay:     slices.Clone(entry.SchemaOverlay),
 	}
 }
 
@@ -727,9 +808,20 @@ func writeModuleEntries(b *strings.Builder, modules map[string]ModuleEntry) bool
 			fmt.Fprintf(b, "check.skip = %s\n", formatConfigValue(entry.Check.Skip))
 		}
 		writeConfigTable(b, modulePath+".settings", entry.Settings, true)
+		writeSchemaOverlay(b, modulePath, entry.SchemaOverlay)
 	}
 
 	return true
+}
+
+func writeSchemaOverlay(b *strings.Builder, modulePath string, entries []SchemaOverlayEntry) {
+	for _, entry := range entries {
+		fmt.Fprintf(b, "\n[[%s.schema-overlay]]\n", modulePath)
+		fmt.Fprintf(b, "object = %q\n", entry.Object)
+		fmt.Fprintf(b, "function = %q\n", entry.Function)
+		fmt.Fprintf(b, "argument = %q\n", entry.Argument)
+		fmt.Fprintf(b, "default-value = %s\n", formatConfigValue(entry.DefaultValue))
+	}
 }
 
 func writeSDKEntries(b *strings.Builder, sdks map[string]SDKEntry) bool {
@@ -837,6 +929,7 @@ func writeEnvEntries(b *strings.Builder, envs map[string]EnvOverlay) bool {
 			} else {
 				writeConfigTable(b, modulePath+".settings", overlay.Settings, false)
 			}
+			writeSchemaOverlay(b, modulePath, overlay.SchemaOverlay)
 		}
 	}
 

@@ -11,6 +11,7 @@ import (
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/modules"
 	dangv2 "github.com/dagger/dagger/core/sdk/dang/v2"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/stretchr/testify/require"
@@ -638,4 +639,86 @@ func TestBuildModuleConfigKeepsOnlyADeclaredInclude(t *testing.T) {
 	out, err = modules.MarshalModuleConfigForFilename(fat, modules.Filename)
 	require.NoError(t, err)
 	require.NotContains(t, string(out), "include")
+}
+
+func TestDecodeModuleDefaultsChecksSignature(t *testing.T) {
+	salt := []byte("engine-salt")
+	const binding = "sha256:aaaa\x00shop"
+	const encoded = `{"name":"shop"}`
+	for name, tc := range map[string]struct {
+		signature string
+		valid     bool
+	}{
+		"valid":        {signature: moduleDefaultsSignature(salt, binding, encoded), valid: true},
+		"wrong salt":   {signature: moduleDefaultsSignature([]byte("other-salt"), binding, encoded)},
+		"other module": {signature: moduleDefaultsSignature(salt, "sha256:bbbb\x00shop", encoded)},
+		"missing":      {signature: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defaults, err := decodeModuleDefaults(salt, binding, encoded, tc.signature)
+			if !tc.valid {
+				require.ErrorContains(t, err, "invalid signature")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "shop", defaults.Name)
+		})
+	}
+}
+
+func TestModuleDefaultsAsModuleArgs(t *testing.T) {
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	ctx = dagql.ContextWithCache(ctx, cache)
+	srv := &currentTypeDefsTestServer{}
+	root := core.NewRoot(srv)
+	dag, err := dagql.NewServer(ctx, root)
+	require.NoError(t, err)
+	srv.dag = dag
+	ctx = core.ContextWithQuery(ctx, root)
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*core.ModuleSource]{Typed: &core.ModuleSource{}}))
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*core.Directory]{Typed: &core.Directory{}}))
+	source := func(subpath string) dagql.ObjectResult[*core.ModuleSource] {
+		t.Helper()
+		dir := &core.Directory{}
+		dirRes, err := dagql.NewObjectResultForCall(dir, dag, implementationScopedTestSyntheticCall("tree", dir))
+		require.NoError(t, err)
+		src := &core.ModuleSource{SourceRootSubpath: subpath, ContextDirectory: dirRes}
+		srcRes, err := dagql.NewObjectResultForCall(src, dag, implementationScopedTestSyntheticCall(subpath, src))
+		require.NoError(t, err)
+		return srcRes
+	}
+	salt := []byte("engine-salt")
+	shop, other := source("shop"), source("other")
+
+	// An entry with neither settings nor an overlay loads its module as if
+	// the workspace had no entry for it.
+	args, err := ModuleDefaultsAsModuleArgs(ctx, salt, shop, workspace.ModuleDefaults{Name: "plain"})
+	require.NoError(t, err)
+	require.Empty(t, args)
+	require.Equal(t, "variant", withModuleDefaultsVariant("variant", ""))
+
+	for name, defaults := range map[string]workspace.ModuleDefaults{
+		"settings": {Name: "shop", Settings: map[string]any{"region": "eu-west-7"}},
+		"overlay":  {Name: "shop", SchemaOverlay: []workspace.SchemaOverlayEntry{{Object: "Shop", Function: "f", Argument: "x", DefaultValue: "y"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args, err := ModuleDefaultsAsModuleArgs(ctx, salt, shop, defaults)
+			require.NoError(t, err)
+			require.Len(t, args, 2)
+			encoded, signature := string(args[0].Value.(dagql.String)), string(args[1].Value.(dagql.String))
+
+			binding, err := moduleDefaultsBinding(ctx, shop)
+			require.NoError(t, err)
+			decoded, err := decodeModuleDefaults(salt, binding, encoded, signature)
+			require.NoError(t, err)
+			require.Equal(t, defaults, decoded)
+
+			otherBinding, err := moduleDefaultsBinding(ctx, other)
+			require.NoError(t, err)
+			_, err = decodeModuleDefaults(salt, otherBinding, encoded, signature)
+			require.ErrorContains(t, err, "invalid signature")
+		})
+	}
 }

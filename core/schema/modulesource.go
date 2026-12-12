@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -312,6 +315,8 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("asModule", s.moduleSourceAsModule, s.moduleSourceAsModuleCacheKey).
 			WithInput(eagerRuntimeInput).
 			Doc(`Load the source as a module. If this is a local source, the parent directory must have been provided during module source creation`),
+		dagql.Func("_withModuleDefaults", s.moduleSourceWithModuleDefaults).
+			Doc(`The module source, for a client generated with the given signed module defaults.`),
 		dagql.NodeFunc("_implementationScoped", s.moduleSourceImplementationScoped).
 			Doc(`The module source scoped to implementation identity only, i.e. source code and dependency content rather than client-specific provenance.`),
 		moduleDefinitionField(s.moduleSourceModuleDefinition),
@@ -756,6 +761,10 @@ func (s *moduleSourceSchema) localModuleSource(
 	if configFilename == "" {
 		configFilename = modules.Filename
 	}
+	clientMD, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, err
+	}
 
 	localSrc := &core.ModuleSource{
 		ConfigExists:      daggerCfgFound,
@@ -765,6 +774,7 @@ func (s *moduleSourceSchema) localModuleSource(
 		Kind:              core.ModuleSourceKindLocal,
 		Local: &core.LocalModuleSource{
 			ContextDirectoryPath: contextDirPath,
+			ClientID:             clientMD.ClientID,
 		},
 	}
 
@@ -1143,6 +1153,12 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 	case *core.WorkspaceSourceClientLocal:
 		src.Kind = core.ModuleSourceKindLocal
 		src.Local = &core.LocalModuleSource{ContextDirectoryPath: base.HostPath}
+		// A workspace's edits and mounts are not read from its client's
+		// filesystem.
+		_, unedited := ws.Source().(*core.WorkspaceSourceClientLocal)
+		if _, mounted := ws.MountsDir(); unedited && !mounted {
+			src.Local.ClientID = ws.ClientID
+		}
 	case *core.WorkspaceSourceGitRef:
 		ref := base.Ref.Self()
 		if ref == nil || ref.Repo.Self() == nil || !ref.Repo.Self().URL.Valid {
@@ -1833,7 +1849,7 @@ func (s *moduleSourceSchema) moduleSourceWithSourceSubpath(
 		Path string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 	src.SourceSubpath = filepath.Join(src.SourceRootSubpath, args.Path)
 
 	contextRootPath := "/"
@@ -1923,7 +1939,7 @@ func (s *moduleSourceSchema) moduleSourceWithIncludes(
 		return src, nil
 	}
 
-	src = src.Clone()
+	src = src.EditedClone()
 	src.IncludePaths = append(src.IncludePaths, args.Patterns...)
 	rebasedIncludes, err := rebasePatterns(args.Patterns, src.SourceRootSubpath)
 	if err != nil {
@@ -1960,7 +1976,7 @@ func (s *moduleSourceSchema) moduleSourceWithSDK(
 	},
 ) (*core.ModuleSource, error) {
 	wasDang := src.Entrypoint != nil || isDangSDKModule(src)
-	src = src.Clone()
+	src = src.EditedClone()
 	if args.Source == "" {
 		src.SDK = nil
 		src.SDKImpl = nil
@@ -2132,7 +2148,7 @@ func (s *moduleSourceSchema) moduleSourceWithEngineVersion(
 		Version string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	engineVersion := args.Version
 	switch engineVersion {
@@ -2480,7 +2496,7 @@ func (s *moduleSourceSchema) moduleSourceRemoveItems(
 	removeArgs []string,
 	accessor moduleRelationTypeAccessor,
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	var filteredItems []dagql.ObjectResult[*core.ModuleSource]
 	var filteredConfigItems []*modules.ModuleConfigDependency
@@ -2594,7 +2610,7 @@ func (s *moduleSourceSchema) moduleSourceWithDependencies(
 		Dependencies []core.ModuleSourceID
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -2747,7 +2763,7 @@ func (s *moduleSourceSchema) moduleSourceWithBlueprint(
 		return nil, err
 	}
 
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	parentSrc.ConfigBlueprint = depCfg
 	parentSrc.Blueprint = blueprints[0]
 	return parentSrc, nil
@@ -2760,7 +2776,7 @@ func (s *moduleSourceSchema) moduleSourceWithToolchains(
 		Toolchains []core.ModuleSourceID
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -2896,7 +2912,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutToolchains(
 		Toolchains []string
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	if len(args.Toolchains) == 0 {
 		return parentSrc, nil
 	}
@@ -2933,7 +2949,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutBlueprint(
 	parentSrc *core.ModuleSource,
 	args struct{},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	parentSrc.Blueprint = dagql.ObjectResult[*core.ModuleSource]{}
 	parentSrc.ConfigBlueprint = nil
 	return parentSrc, nil
@@ -2998,7 +3014,7 @@ func (s *moduleSourceSchema) moduleSourceWithExperimentalFeatures(
 	if parentSrc.SDK == nil {
 		return nil, fmt.Errorf("module source has no SDK")
 	}
-	tmpSrc := parentSrc.Clone()
+	tmpSrc := parentSrc.EditedClone()
 	if len(args.Features) > 0 {
 		if tmpSrc.SDK.Experimental == nil {
 			tmpSrc.SDK.Experimental = make(map[string]bool)
@@ -3020,7 +3036,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutExperimentalFeatures(
 	if parentSrc.SDK == nil {
 		return nil, fmt.Errorf("module source has no SDK")
 	}
-	tmpSrc := parentSrc.Clone()
+	tmpSrc := parentSrc.EditedClone()
 	if len(args.Features) > 0 {
 		if tmpSrc.SDK.Experimental == nil {
 			tmpSrc.SDK.Experimental = make(map[string]bool)
@@ -4480,6 +4496,20 @@ func (s *moduleSourceSchema) moduleSourceClientSchemaIntrospectionJSON(
 	return s.clientSchemaIntrospectionJSONFile(ctx, dag, src, clientVersion)
 }
 
+func (s *moduleSourceSchema) moduleSourceWithModuleDefaults(
+	ctx context.Context,
+	src *core.ModuleSource,
+	args struct {
+		ModuleDefaultsJSON      string
+		ModuleDefaultsSignature string
+	},
+) (*core.ModuleSource, error) {
+	src = src.Clone()
+	src.ModuleDefaultsJSON = args.ModuleDefaultsJSON
+	src.ModuleDefaultsSignature = args.ModuleDefaultsSignature
+	return src, nil
+}
+
 // clientSchemaIntrospectionJSONFile builds the client-facing introspection
 // schema for srcInst: only the bound module is installed, as a normal
 // namespaced module, so a generated client reaches its functions via
@@ -4516,8 +4546,15 @@ func (s *moduleSourceSchema) clientSchemaIntrospectionJSONFile(
 	if srcInst.Self().SDK != nil {
 		// We must make sure to first check SDK to avoid checking a nil pointer on `SDKImpl`.
 		if _, ok := srcInst.Self().SDKImpl.AsRuntime(); ok {
+			var asModuleArgs []dagql.NamedInput
+			if src := srcInst.Self(); src.ModuleDefaultsJSON != "" {
+				asModuleArgs = []dagql.NamedInput{
+					{Name: "moduleDefaultsJson", Value: dagql.String(src.ModuleDefaultsJSON)},
+					{Name: "moduleDefaultsSignature", Value: dagql.String(src.ModuleDefaultsSignature)},
+				}
+			}
 			var mod dagql.ObjectResult[*core.Module]
-			if err := dag.Select(ctx, srcInst, &mod, dagql.Selector{Field: "asModule"}); err != nil {
+			if err := dag.Select(ctx, srcInst, &mod, dagql.Selector{Field: "asModule", Args: asModuleArgs}); err != nil {
 				return inst, fmt.Errorf("failed to transform module source into module: %w", err)
 			}
 
@@ -4682,6 +4719,16 @@ type moduleSourceAsModuleArgs struct {
 	// also load .env defaults for args not found in WorkspaceConfig.
 	LegacyDefaultsFromDotEnv bool `internal:"true" default:"false"`
 
+	// ModuleDefaultsJSON is a JSON-encoded workspace.ModuleDefaults: what the
+	// dagger.toml entry that installs the module gives it.
+	ModuleDefaultsJSON string `internal:"true" default:""`
+
+	// ModuleDefaultsSignature signs ModuleDefaultsJSON for the receiver's code
+	// with the engine's secret salt: the defaults read the main client's
+	// secrets and files, so defaults that a client forges, or takes from
+	// another module's load, must not load.
+	ModuleDefaultsSignature string `internal:"true" default:""`
+
 	// DefaultPathContextSourceRef, when set, loads implementation code from
 	// the receiver but resolves +defaultPath inputs from this source ref.
 	DefaultPathContextSourceRef string `internal:"true" default:""`
@@ -4824,7 +4871,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 	}
 	// Keep the per-session content cache distinct for module variants produced
 	// from the same source with different internal asModule options.
-	mod.AsModuleVariantDigest = hashutil.HashStrings(
+	mod.AsModuleVariantDigest = withModuleDefaultsVariant(hashutil.HashStrings(
 		"asModuleVariant",
 		defaultPathContextSourceVariant,
 		fmt.Sprintf("%t", args.ForceDefaultFunctionCaching),
@@ -4833,7 +4880,7 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		args.LegacyWorkspaceConfigJSON,
 		fmt.Sprintf("%t", args.LegacyDefaultsFromDotEnv),
 		args.LegacyArgCustomizationsJSON,
-	).String()
+	).String(), args.ModuleDefaultsJSON)
 
 	// Apply legacy settings that must be set before Install runs.
 	if args.LegacyNameOverride != "" {
@@ -4863,6 +4910,10 @@ func (s *moduleSourceSchema) moduleSourceAsModule(
 		if err != nil {
 			return inst, err
 		}
+	}
+
+	if err := applyModuleDefaults(ctx, dag, src, mod, args.ModuleDefaultsJSON, args.ModuleDefaultsSignature); err != nil {
+		return inst, err
 	}
 
 	// Apply legacy arg customizations and workspace defaults after type defs
@@ -5029,6 +5080,95 @@ func BuildLegacyAsModuleArgs(
 	return args, nil
 }
 
+// ModuleDefaultsAsModuleArgs returns the asModule args that give src's module
+// the defaults of the dagger.toml entry that installs it, if it has any.
+func ModuleDefaultsAsModuleArgs(ctx context.Context, salt []byte, src dagql.ObjectResult[*core.ModuleSource], defaults workspace.ModuleDefaults) ([]dagql.NamedInput, error) {
+	if len(defaults.SchemaOverlay) == 0 && len(defaults.Settings) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(defaults)
+	if err != nil {
+		return nil, fmt.Errorf("encoding module defaults: %w", err)
+	}
+	binding, err := moduleDefaultsBinding(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	return []dagql.NamedInput{
+		{Name: "moduleDefaultsJson", Value: dagql.String(encoded)},
+		{Name: "moduleDefaultsSignature", Value: dagql.String(moduleDefaultsSignature(salt, binding, string(encoded)))},
+	}, nil
+}
+
+// withModuleDefaultsVariant salts a module variant's digest with its module
+// defaults, if it has any, so that a module without them keeps its digest.
+func withModuleDefaultsVariant(variant, encoded string) string {
+	if encoded == "" {
+		return variant
+	}
+	return hashutil.HashStrings(variant, encoded).String()
+}
+
+// moduleDefaultsBinding names the code of src, which the module defaults
+// signed for it apply to.
+func moduleDefaultsBinding(ctx context.Context, src dagql.ObjectResult[*core.ModuleSource]) (string, error) {
+	dgst, err := src.Self().ContextDirectory.ContentPreferredDigest(ctx)
+	if err != nil {
+		return "", fmt.Errorf("module defaults: module source context: %w", err)
+	}
+	return dgst.String() + "\x00" + src.Self().SourceRootSubpath, nil
+}
+
+func moduleDefaultsSignature(salt []byte, binding, encoded string) string {
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(binding + "\x00" + encoded))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// decodeModuleDefaults returns the module defaults that encoded holds, if
+// signature signs them for the code that binding names.
+func decodeModuleDefaults(salt []byte, binding, encoded, signature string) (workspace.ModuleDefaults, error) {
+	var defaults workspace.ModuleDefaults
+	if !hmac.Equal([]byte(signature), []byte(moduleDefaultsSignature(salt, binding, encoded))) {
+		return defaults, errors.New("module defaults: invalid signature")
+	}
+	dec := json.NewDecoder(strings.NewReader(encoded))
+	dec.UseNumber()
+	if err := dec.Decode(&defaults); err != nil {
+		return defaults, fmt.Errorf("decoding module defaults: %w", err)
+	}
+	return defaults, nil
+}
+
+// applyModuleDefaults gives mod the defaults that ModuleDefaultsAsModuleArgs
+// signed for src.
+func applyModuleDefaults(ctx context.Context, dag *dagql.Server, src dagql.ObjectResult[*core.ModuleSource], mod *core.Module, encoded, signature string) error {
+	if encoded == "" {
+		return nil
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return err
+	}
+	binding, err := moduleDefaultsBinding(ctx, src)
+	if err != nil {
+		return err
+	}
+	defaults, err := decodeModuleDefaults(query.SecretSalt(), binding, encoded, signature)
+	if err != nil {
+		return err
+	}
+	if err := mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay); err != nil {
+		return err
+	}
+	if len(defaults.Settings) == 0 {
+		return nil
+	}
+	mod.WorkspaceConfig = defaults.Settings
+	mod.ClientSettingNames = slices.Sorted(maps.Keys(defaults.Settings))
+	return mod.ApplyClientSettingNames(ctx, dag)
+}
+
 // loadDependencyModules loads src's dependencies as modules, into the
 // schema they feed: the module's own (moduleDeps), or, when src lists them
 // as its entrypoint's own (ModuleSource.EntrypointOnlyDependencies), the
@@ -5186,7 +5326,7 @@ func (s *moduleSourceSchema) moduleSourceWithClient(
 		OutputDir dagql.String
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	if src.ConfigClients == nil {
 		src.ConfigClients = []*modules.ModuleConfigClient{}
@@ -5264,7 +5404,7 @@ func (s *moduleSourceSchema) moduleSourceWithUpdatedClients(
 		updateReqs[source] = version
 	}
 
-	src = src.Clone()
+	src = src.EditedClone()
 	newClientConfig := make([]*modules.ModuleConfigClient, len(src.ConfigClients))
 	for i, client := range src.ConfigClients {
 		clientGeneratorSource, _, _ := strings.Cut(client.Generator, "@")
@@ -5357,7 +5497,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutClient(
 		Path string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	var configClients []*modules.ModuleConfigClient
 	for _, client := range src.ConfigClients {

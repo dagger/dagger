@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/sdk"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	dagqlintrospection "github.com/dagger/dagger/dagql/introspection"
@@ -571,6 +572,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("__withTypeDef", s.functionArgWithTypeDef),
 		dagql.Func("__withSourceMap", s.functionArgWithSourceMap),
 		dagql.Func("__withDefaultValue", s.functionArgWithDefaultValue),
+		dagql.Func("__withoutDefaultValue", s.functionArgWithoutDefaultValue),
 		dagql.Func("__withDefaultPath", s.functionArgWithDefaultPath),
 		dagql.Func("__withDefaultAddress", s.functionArgWithDefaultAddress),
 		dagql.Func("__withIgnore", s.functionArgWithIgnore),
@@ -1883,6 +1885,10 @@ func (s *moduleSchema) functionArgWithDefaultValue(ctx context.Context, arg *cor
 	return arg.WithDefaultValue(args.DefaultValue), nil
 }
 
+func (s *moduleSchema) functionArgWithoutDefaultValue(ctx context.Context, arg *core.FunctionArg, _ struct{}) (*core.FunctionArg, error) {
+	return arg.WithDefaultValue(nil), nil
+}
+
 func (s *moduleSchema) functionArgWithDefaultPath(ctx context.Context, arg *core.FunctionArg, args struct {
 	DefaultPath string `default:""`
 }) (*core.FunctionArg, error) {
@@ -2324,6 +2330,7 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	}
 
 	var src dagql.ObjectResult[*core.ModuleSource]
+	var local workspace.ModuleDefaults
 	if kind == core.ModuleSourceKindGit {
 		sel := gitClientModuleSourceSelector(args.Address, args.RefPin)
 		caller, callerErr := self.Server.ModuleParent(ctx)
@@ -2365,6 +2372,9 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		if src, err = callerTreeModuleSource(ctx, dag, caller, args.Address); err != nil {
 			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
 		}
+		if local, err = moduleClientTarget(ctx, dag, caller, args.Address); err != nil {
+			return void, fmt.Errorf("serve module %q from module %q: %w", args.Address, caller.Self().Name(), err)
+		}
 	} else if !errors.Is(err, core.ErrNoCurrentModule) {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	} else {
@@ -2381,13 +2391,107 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 		}); err != nil {
 			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 		}
+		target, err := resolveWorkspacePath(args.Address, ws.Self().Cwd)
+		if err != nil {
+			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
+		}
+		if local, err = programClientTarget(ctx, ws.Self(), filepath.ToSlash(target)); err != nil {
+			return void, fmt.Errorf("serve module %q: %w", args.Address, err)
+		}
 	}
 
+	asModuleArgs, err := ModuleDefaultsAsModuleArgs(ctx, self.SecretSalt(), src, local)
+	if err != nil {
+		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
+	}
 	var mod dagql.ObjectResult[*core.Module]
-	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule"}); err != nil {
+	if err := dag.Select(ctx, src, &mod, dagql.Selector{Field: "asModule", Args: asModuleArgs}); err != nil {
 		return void, fmt.Errorf("serve module %q: %w", args.Address, err)
 	}
 	return void, self.ServeModule(ctx, mod, false, false)
+}
+
+// moduleClientTarget returns the entry of the local module that the workspace
+// installs at address in caller's tree, if the caller's scope declares that
+// module a client.
+func moduleClientTarget(ctx context.Context, dag *dagql.Server, caller dagql.ObjectResult[*core.Module], address string) (workspace.ModuleDefaults, error) {
+	ws, bound := core.WorkspaceFromContext(ctx)
+	if !bound {
+		if err := dag.Select(ctx, dag.Root(), &ws, dagql.Selector{Field: "currentWorkspace"}); err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
+			return workspace.ModuleDefaults{}, err
+		}
+	}
+	// The served source may be a copy of the tree, not the host's: its
+	// path in the workspace is the caller's tree path.
+	callerSrc := caller.Self().Source.Value.Self()
+	treePath, err := moduleTreePath(callerSrc.SourceRootSubpath, address)
+	if err != nil {
+		return workspace.ModuleDefaults{}, err
+	}
+	target, ok := workspaceLocalPath(ws.Self(), callerSrc, treePath)
+	if !ok {
+		return workspace.ModuleDefaults{}, nil
+	}
+	local, ok := ws.Self().ModuleDefaults(target)
+	if !ok {
+		return workspace.ModuleDefaults{}, nil
+	}
+	scope, ok := workspaceLocalPath(ws.Self(), callerSrc, callerSrc.SourceRootSubpath)
+	if !ok || !slices.Contains(ws.Self().ModuleClients(scope), target) {
+		return workspace.ModuleDefaults{}, nil
+	}
+	return local, nil
+}
+
+// programClientTarget returns the entry of the local module that ws's config
+// installs at target, a workspace-root-relative path, if the deepest scope
+// that contains ws's working directory declares that module a client.
+func programClientTarget(ctx context.Context, ws *core.Workspace, target string) (workspace.ModuleDefaults, error) {
+	local, ok := ws.ModuleDefaults(target)
+	if !ok || ws.HostPath() == "" {
+		return workspace.ModuleDefaults{}, nil
+	}
+	cfg, err := workspaceEffectiveConfig(ctx, ws)
+	if err != nil {
+		return workspace.ModuleDefaults{}, err
+	}
+	configDir := filepath.Dir(cleanWorkspaceRelPath(ws.ConfigFile))
+	deepest, listing := "", map[string]bool{}
+	for _, sdk := range cfg.SDKs {
+		for key, scope := range sdk.Scopes {
+			scopePath, err := workspace.ResolveSDKManagedPath(configDir, key)
+			if err != nil || !workspacePathContains(scopePath, ws.Cwd) {
+				continue
+			}
+			deepest = deeperSDKModuleScope(deepest, scopePath)
+			listing[scopePath] = listing[scopePath] || slices.ContainsFunc(scope.Clients, func(client string) bool {
+				resolved, err := workspace.ResolveSDKManagedPath(configDir, client)
+				return err == nil && resolved == target
+			})
+		}
+	}
+	if !listing[deepest] {
+		return workspace.ModuleDefaults{}, nil
+	}
+	return local, nil
+}
+
+// workspaceLocalPath returns the workspace-root-relative path of subpath in
+// the host tree of the local source src, if it is inside ws. src must have
+// been read from the filesystem of ws's client: a path in another client's
+// filesystem may name the host's, but its files are not the host's.
+func workspaceLocalPath(ws *core.Workspace, src *core.ModuleSource, subpath string) (string, bool) {
+	if ws == nil || ws.HostPath() == "" || src == nil || src.Kind != core.ModuleSourceKindLocal || src.Local == nil {
+		return "", false
+	}
+	if src.Local.ClientID == "" || src.Local.ClientID != ws.ClientID {
+		return "", false
+	}
+	rel, err := filepath.Rel(ws.HostPath(), filepath.Join(src.Local.ContextDirectoryPath, subpath))
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
 }
 
 // gitClientModuleSourceSelector selects the module source that a generated

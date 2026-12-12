@@ -1,0 +1,6 @@
+kind: Added
+body: 'A `[[modules.<name>.schema-overlay]]` entry in `dagger.toml` gives an optional argument of a module''s function a new default value. A call that passes the argument keeps its own value. The overlay applies to calls from the CLI and raw queries, and to the generated clients that `dagger.toml` declares.'
+time: 2026-12-11T12:00:00Z
+custom:
+  Author: eunomie
+  PR: "15467"
