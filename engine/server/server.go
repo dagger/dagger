@@ -61,7 +61,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 
 	"github.com/dagger/dagger/engine"
@@ -521,7 +520,7 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 	var eg errgroup.Group
 	eg.Go(func() error {
 		runtime.LockOSThread()
-		if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+		if err := unshareMountNS(); err != nil {
 			return fmt.Errorf("failed to create clean mount namespace: %w", err)
 		}
 		var err error
