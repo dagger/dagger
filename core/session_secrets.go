@@ -3,6 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/engine/engineutil"
@@ -24,13 +27,44 @@ func NewSessionSecrets() *SessionSecrets {
 
 // Record remembers a resolved plaintext. Empty and whitespace-only values are
 // ignored: scrubbing them would mangle unrelated text.
+//
+// Its JSON-escaped forms are remembered too: a secret with a quote, a
+// backslash or a newline (a PEM key) reaches a tool result escaped whenever
+// the result is JSON, e.g. a list a module function returns.
 func (s *SessionSecrets) Record(plaintext []byte) {
 	if s == nil || len(bytes.TrimSpace(plaintext)) == 0 {
 		return
 	}
+	value := string(plaintext)
+	forms := append([]string{value}, jsonEscapedForms(value)...)
+	if trimmed := strings.TrimSpace(value); trimmed != value {
+		forms = append(forms, jsonEscapedForms(trimmed)...)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.values[string(plaintext)] = struct{}{}
+	for _, form := range forms {
+		s.values[form] = struct{}{}
+	}
+}
+
+// jsonEscapedForms returns how v appears inside a JSON string, with and
+// without HTML escaping, when that differs from v.
+func jsonEscapedForms(v string) []string {
+	var forms []string
+	for _, escapeHTML := range []bool{true, false} {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(escapeHTML)
+		if err := enc.Encode(v); err != nil {
+			continue
+		}
+		escaped := strings.TrimSuffix(buf.String(), "\n")
+		escaped = strings.TrimSuffix(strings.TrimPrefix(escaped, `"`), `"`)
+		if escaped != v && !slices.Contains(forms, escaped) {
+			forms = append(forms, escaped)
+		}
+	}
+	return forms
 }
 
 // Scrub replaces every recorded plaintext in text with "***". A nil set

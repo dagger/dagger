@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -24,6 +25,15 @@ func TestSessionSecretsRecord(t *testing.T) {
 
 	secrets.Record([]byte("hunter2"))
 	require.Equal(t, "a *** b", secrets.Scrub("a hunter2 b"))
+
+	// A secret JSON escapes is scrubbed escaped too, as it appears in a
+	// JSON-encoded result.
+	const key = "-----BEGIN KEY-----\nabc\"<123>\n-----END KEY-----\n"
+	secrets.Record([]byte(key))
+	encoded, err := json.Marshal([]string{key})
+	require.NoError(t, err)
+	require.Equal(t, `["***"]`, secrets.Scrub(string(encoded)))
+	require.Equal(t, "raw: ***", secrets.Scrub("raw: "+key))
 
 	var none *SessionSecrets
 	none.Record([]byte("hunter2"))
