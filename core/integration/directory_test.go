@@ -304,22 +304,25 @@ func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
 	write := func(t *testctx.T, path, content string) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
-	// check reads the link b of imported as a filter selects it and as a copy of
-	// it, and compares what each holds with want. The import is synced first:
-	// an eager copy of it makes the digest of b from its content, which hides
-	// the link's.
-	check := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, want string) {
+	// checkAt reads the file at path of imported as a filter selects it and as a
+	// copy of it, and compares what each holds with want. The import is synced
+	// first: an eager copy of it makes the digest of a link from its content,
+	// which hides the link's.
+	checkAt := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, path, want string) {
 		imported, err := imported.Sync(ctx)
 		require.NoError(t, err)
-		filter := imported.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"b"}})
-		got, err := filter.File("b").Contents(ctx)
+		filter := imported.Filter(sdkcore.DirectoryFilterOpts{Include: []string{path}})
+		got, err := filter.File(path).Contents(ctx)
 		require.NoError(t, err)
 		require.Equal(t, want, got, "the filter")
 		copied := sdkcore.NewQuery(c).Directory().
-			WithDirectory("/", imported, sdkcore.DirectoryWithDirectoryOpts{Include: []string{"b"}})
-		got, err = copied.File("b").Contents(ctx)
+			WithDirectory("/", imported, sdkcore.DirectoryWithDirectoryOpts{Include: []string{path}})
+		got, err = copied.File(path).Contents(ctx)
 		require.NoError(t, err)
 		require.Equal(t, want, got, "the copy")
+	}
+	check := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, want string) {
+		checkAt(ctx, t, c, imported, "b", want)
 	}
 
 	t.Run("a link to a file the import copies", func(ctx context.Context, t *testctx.T) {
@@ -383,6 +386,31 @@ func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
 			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
 			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
 			check(ctx, t, c, imported, content)
+		}
+	})
+
+	// A directory beside the import whose name begins with the import's, as sub*x
+	// does with sub*, and that the include pattern matches too. The copy takes
+	// nothing from it, so what the sync records of it must not be taken for what
+	// the import holds: the sibling's link b to the import's a is not the
+	// import's x/b.
+	t.Run("a sibling whose name begins with the import's, linked to a file of the import", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+			sub := filepath.Join(root, "sub*")
+			sibling := filepath.Join(root, "sub*x")
+			require.NoError(t, os.MkdirAll(filepath.Join(sub, "x"), 0o755))
+			require.NoError(t, os.MkdirAll(sibling, 0o755))
+			write(t, filepath.Join(sub, "a"), "the same in both")
+			content := text()
+			write(t, filepath.Join(sub, "x", "b"), content)
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sibling, "b")))
+			// a file of its own tells the two checkouts' imports apart
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			checkAt(ctx, t, c, imported, "x/b", content)
 		}
 	})
 

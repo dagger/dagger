@@ -162,6 +162,19 @@ func (mirrorChainFS) Open(string) (io.ReadCloser, error) {
 	return nil, errors.New("the parent directory sync reads no files")
 }
 
+// cutCopyPath is path as the content hasher names it, relative to the directory
+// the sync copies (copyPath), and whether path is in that directory. A path is
+// in it when it is the directory or begins with it and a separator, as the
+// copy's own rule is, so that sub*x is not in sub*. A path that is not in it is
+// returned as it is.
+func (local *localFS) cutCopyPath(path string) (string, bool) {
+	rel, ok := strings.CutPrefix(path, local.copyPath)
+	if !ok || (rel != "" && rel[0] != '/') {
+		return path, false
+	}
+	return rel, true
+}
+
 // handledStat is the stat of an applied change as the content hasher takes it,
 // for the path whose stat in this sync is own. The hasher's paths are relative
 // to the directory the sync copies (copyPath), while the sync's own are relative
@@ -182,7 +195,7 @@ func (local *localFS) handledStat(applied *HashedStatInfo, own *types.Stat) *Has
 	}
 	linkname := own.Linkname
 	if linkname != "" && local.copyPath != "" {
-		rel, ok := strings.CutPrefix(linkname, local.copyPath)
+		rel, ok := local.cutCopyPath(linkname)
 		if !ok {
 			rel = "../" + linkname
 		}
@@ -361,7 +374,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 
 		doHandle := cacheCtx != nil
 		if local.copyPath != "" {
-			dir, doHandle = strings.CutPrefix(dir, local.copyPath)
+			dir, doHandle = local.cutCopyPath(dir)
 		}
 		if doHandle {
 			relPathFound.Store(true)
@@ -463,7 +476,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 
 				doHandle := cacheCtx != nil
 				if local.copyPath != "" {
-					path, doHandle = strings.CutPrefix(path, local.copyPath)
+					path, doHandle = local.cutCopyPath(path)
 				}
 				if doHandle {
 					relPathFound.Store(true)
@@ -493,7 +506,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 
 				doHandle := cacheCtx != nil
 				if local.copyPath != "" {
-					path, doHandle = strings.CutPrefix(path, local.copyPath)
+					path, doHandle = local.cutCopyPath(path)
 				}
 				if doHandle {
 					relPathFound.Store(true)
@@ -560,7 +573,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 
 					doHandle := cacheCtx != nil
 					if local.copyPath != "" {
-						path, doHandle = strings.CutPrefix(path, local.copyPath)
+						path, doHandle = local.cutCopyPath(path)
 					}
 					if doHandle {
 						relPathFound.Store(true)
@@ -619,7 +632,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 
 			doHandle := cacheCtx != nil
 			if local.copyPath != "" {
-				path, doHandle = strings.CutPrefix(path, local.copyPath)
+				path, doHandle = local.cutCopyPath(path)
 			}
 			if doHandle {
 				relPathFound.Store(true)
@@ -652,7 +665,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 		doHandle := cacheCtx != nil
 		path := hardlink.path
 		if local.copyPath != "" {
-			path, doHandle = strings.CutPrefix(path, local.copyPath)
+			path, doHandle = local.cutCopyPath(path)
 		}
 		if doHandle {
 			relPathFound.Store(true)
