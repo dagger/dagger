@@ -74,6 +74,13 @@ func (c *cuaMachines) bootXcode(ctx context.Context, m machine, name string, ded
 }
 
 func (c *cuaMachines) prepareXcode(ctx context.Context, base machine, catalog snapshotCatalog, key string) (string, error) {
+	if base.Xcode.Archive == "" {
+		setup, err := c.downloadXcode(ctx, base.XcodeVersion)
+		if err != nil {
+			return "", err
+		}
+		base.Xcode = setup
+	}
 	// Capture before any user command runs. No privileges from a pending
 	// command belong to this checkpoint.
 	base.privateAction, base.sharedContainer, base.sharedWorker = true, false, false
@@ -99,6 +106,9 @@ func (g *guest) installXcode(ctx context.Context, host *cuaBootstrap) (rerr erro
 	defer endSpan(span, &rerr)
 	terminalProvisioningStage(ctx, "Preparing Xcode "+g.config.XcodeVersion)
 	x := g.config.Xcode
+	if err := x.validate(); err != nil {
+		return err
+	}
 	stage, err := os.MkdirTemp(host.setupDir(g.vm), "dagger-xcode-")
 	if err != nil {
 		return err
@@ -164,6 +174,7 @@ share="/Volumes/My Shared Files/setup/$stage"
 if [ ! -d "$share" ]; then share="/Volumes/My Shared Files/$stage"; fi
 cd /Applications
 /usr/bin/xip --expand "$share/Xcode.xip"
+/usr/bin/codesign --verify -R='anchor apple and identifier "com.apple.dt.Xcode"' /Applications/Xcode.app
 /usr/bin/xcode-select --switch /Applications/Xcode.app/Contents/Developer
 /usr/bin/xcodebuild -license accept
 /usr/bin/xcodebuild -runFirstLaunch
