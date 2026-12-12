@@ -76,9 +76,11 @@ type ObservedReads struct {
 	// Complete is set when the run saw every read of the directory. Without
 	// it, the run may have read anything in it.
 	Complete bool `json:"complete,omitempty"`
-	// ByID is set where the work read a directory none of its inputs hold, as
-	// one it was given the ID of in a string. Nothing else tells of such a
-	// read, so the record keeps it past maxObservedCalls.
+	// ByID is set where the directory is not one the call's own inputs hold
+	// (the sources given to HandedObservedReads), but the work was handed it
+	// another way: it loaded it by its ID, made it itself, or took a result
+	// that depends on it or has a record that names it. No input of the call
+	// tells of such a read, so the record keeps it past maxObservedCalls.
 	ByID bool `json:"byID,omitempty"`
 	// Looked are the paths found: files and symlinks read or looked up, and
 	// directories looked up.
