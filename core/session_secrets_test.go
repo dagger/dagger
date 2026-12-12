@@ -1,10 +1,17 @@
 package core
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 
-	"github.com/dagger/dagger/dagql"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/dagui"
 )
 
 func TestSessionSecretsRecord(t *testing.T) {
@@ -113,6 +120,38 @@ func TestToolResultSelectorsScrubResolvedSecrets(t *testing.T) {
 		ended := sr.Ended()
 		require.NotEmpty(t, ended)
 		require.Equal(t, "failed: *** never-resolved", ended[len(ended)-1].Status().Description)
+	})
+
+	t.Run("a dispatched result is scrubbed before it is bounded and logged", func(t *testing.T) {
+		_, logCtx := recordingTestRecorder(t)
+		recorder := &mediaLogRecorder{}
+		logCtx = telemetry.WithLoggerProvider(logCtx, sdklog.NewLoggerProvider(sdklog.WithProcessor(recorder)))
+		logCtx = ContextWithQuery(logCtx, &Query{Server: &mockServer{sessionSecrets: secrets}})
+
+		// A line clamped partway through the secret would leave a fragment
+		// the exact match misses, were the result bounded first.
+		long := strings.Repeat("x", llmLogsMaxLineLen-8) + "hunter2-resolved tail"
+		tools := []LLMTool{
+			{Name: "leak", Call: func(context.Context, any) (any, error) { return long, nil }},
+			{Name: "fail", Call: func(context.Context, any) (any, error) {
+				return nil, errors.New("boom: hunter2-resolved")
+			}},
+		}
+		ok := newMCP().CallContent(logCtx, tools, &LLMToolCall{Name: "leak", CallID: "call-1"})
+		require.False(t, ok.Errored)
+		require.NotContains(t, ok.Text, "hunter2")
+		failed := newMCP().CallContent(logCtx, tools, &LLMToolCall{Name: "fail", CallID: "call-2"})
+		require.True(t, failed.Errored)
+		require.Contains(t, failed.Text, "boom: ***")
+		require.NotContains(t, failed.Text, "hunter2")
+
+		recorder.mu.Lock()
+		defer recorder.mu.Unlock()
+		require.NotEmpty(t, recorder.records)
+		for _, record := range recorder.records {
+			body, _ := dagui.LogBodyString(record)
+			require.NotContains(t, body, "hunter2")
+		}
 	})
 
 	t.Run("a session that resolved nothing scrubs nothing", func(t *testing.T) {
