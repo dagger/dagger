@@ -258,3 +258,33 @@ func TestUpperStatusOfAReleasedRefFails(t *testing.T) {
 	require.Error(t, err)
 	require.Error(t, f.child.StampUpper(f.ctx))
 }
+
+// A ref on the scratch snapshot is mounted by the exec as a bind of its upper
+// directory, though the snapshotter describes an overlay, so it is not told
+// about: its root's xattrs are all the process's.
+func TestUpperStatusIsUnknownForARefOnScratch(t *testing.T) {
+	t.Parallel()
+	store := testutil.NewOverlayStore(t)
+	ctx := context.Background()
+	owner, err := store.Leases.Create(ctx, leases.WithRandomID())
+	require.NoError(t, err)
+	ctx = leases.WithLease(ctx, owner.ID)
+	t.Cleanup(func() { require.NoError(t, store.Manager.RemoveLease(context.Background(), owner.ID)) })
+	scratch, err := store.Manager.Scratch(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, scratch.Release(context.Background())) })
+	child, err := store.Manager.New(ctx, scratch)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, child.Release(context.Background())) })
+
+	// The snapshotter does describe an overlay with an upper directory.
+	upper, options := mountDirs(t, store, child)
+	require.NotEmpty(t, upper)
+	require.True(t, slices.ContainsFunc(options, func(opt string) bool { return strings.HasPrefix(opt, "upperdir=") }))
+
+	require.NoError(t, child.StampUpper(ctx))
+	setxattr(t, upper, "user.overlay.uuid", "y")
+	status, err := child.UpperStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, bkcache.UpperUnknown, status)
+}

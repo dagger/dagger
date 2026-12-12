@@ -41,7 +41,9 @@ type upperMount struct {
 	// this mount: names in it are neither listed nor settable through the
 	// mount, so they are never a write of the process. With the userxattr
 	// option, overlayfs keeps the user.overlay. names, and then the
-	// trusted.overlay. ones are plain data.
+	// trusted.overlay. ones are plain data. A process's own name that starts
+	// with "overlay." after the namespace is stored with another "overlay."
+	// in front of it, which is plain data too (see readXattrs).
 	private string
 }
 
@@ -148,6 +150,13 @@ func (sr *mutableRef) UpperStatus(ctx context.Context) (UpperStatus, error) {
 // below it. On another snapshotter, such as the native one, the directory
 // is the snapshot's whole filesystem, and nothing says what was written to it.
 func (sr *mutableRef) upperMount(ctx context.Context) (upperMount, error) {
+	if sr.onScratch {
+		// The exec mounts such a ref as a bind of its upper directory, not as
+		// the overlay the snapshotter describes (see upperInPlace). There is
+		// no overlay to keep a namespace of xattrs for itself, so every xattr
+		// of the root is the process's, and its input has no root of its own.
+		return upperMount{}, nil
+	}
 	mountable, err := sr.cm.Snapshotter.Mounts(ctx, sr.SnapshotID())
 	if err != nil {
 		return upperMount{}, err
@@ -195,7 +204,9 @@ func readRoot(dir, private string) (rootState, error) {
 }
 
 // readXattrs returns the xattrs of path with their values, without those in
-// the private namespace of overlayfs.
+// the private namespace of overlayfs. Overlayfs escapes a name that a process
+// sets in that namespace by putting "overlay." in front of its remainder, so a
+// name that starts with the prefix and "overlay." is the process's.
 func readXattrs(path, private string) (map[string]string, error) {
 	var names []byte
 	for size := 256; ; size *= 2 {
@@ -215,7 +226,7 @@ func readXattrs(path, private string) (map[string]string, error) {
 	}
 	xattrs := map[string]string{}
 	for _, name := range bytes.Split(names, []byte{0}) {
-		if len(name) == 0 || strings.HasPrefix(string(name), private) {
+		if len(name) == 0 || isPrivateXattr(string(name), private) {
 			continue
 		}
 		var value []byte
@@ -234,6 +245,12 @@ func readXattrs(path, private string) (map[string]string, error) {
 		xattrs[string(name)] = string(value)
 	}
 	return xattrs, nil
+}
+
+// isPrivateXattr reports whether name is one overlayfs keeps for itself, when
+// private is the prefix of such names.
+func isPrivateXattr(name, private string) bool {
+	return strings.HasPrefix(name, private) && !strings.HasPrefix(name, private+"overlay.")
 }
 
 func isEmptyDir(dir string) (bool, error) {
