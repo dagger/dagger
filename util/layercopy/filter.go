@@ -16,6 +16,13 @@ type matcher struct {
 	exclude     *patternmatcher.PatternMatcher
 	gitignore   *fsxutil.GitignoreMatcher
 
+	// includeSet and excludeSet answer for include and exclude when every
+	// pattern in the list is one globSet takes, such as the pkg/foo/*.go that
+	// a Go module's sources select by. They give the answers patternmatcher
+	// does, with no regexp and no allocation for each path.
+	includeSet *globSet
+	excludeSet *globSet
+
 	// onlyPrefixIncludes is true when every include pattern is a literal path,
 	// optionally followed by a trailing glob. Then a directory that matches no
 	// include pattern and is not a prefix of one cannot contain a match, so it
@@ -35,6 +42,13 @@ type matchState struct {
 
 	// includeMatched is whether the include patterns alone matched the path.
 	includeMatched bool
+
+	// What a globSet needs of the parent, which patternmatcher keeps in
+	// include and exclude: whether the path has been asked of the set (the
+	// root has not), and for the exclude patterns whether it matched.
+	includeAsked   bool
+	excludeAsked   bool
+	excludeMatched bool
 }
 
 func newMatcher(_ string, filter Filter) (*matcher, error) {
@@ -59,6 +73,7 @@ func newMatcher(_ string, filter Filter) (*matcher, error) {
 			return nil, err
 		}
 		m.include = pm
+		m.includeSet = newGlobSet(pm)
 
 		patternChars := "*[]?^"
 		if filepath.Separator != '\\' {
@@ -79,6 +94,7 @@ func newMatcher(_ string, filter Filter) (*matcher, error) {
 			return nil, err
 		}
 		m.exclude = pm
+		m.excludeSet = newGlobSet(pm)
 	}
 	if filter.Gitignore {
 		fs, err := fsutil.NewFS("/")
@@ -186,19 +202,36 @@ func (m *matcher) includePath(rel string, abs string, isDir bool, parent matchSt
 		_, include = m.only[rel]
 	}
 	if m.include != nil {
-		matched, includeInfo, err := m.include.MatchesUsingParentResults(rel, parent.include)
-		if err != nil {
-			return false, state, err
+		var matched bool
+		if m.includeSet != nil {
+			matched = m.includeSet.matches(rel, parent.includeAsked, parent.includeMatched)
+			state.includeAsked = true
+		} else {
+			var includeInfo patternmatcher.MatchInfo
+			var err error
+			matched, includeInfo, err = m.include.MatchesUsingParentResults(rel, parent.include)
+			if err != nil {
+				return false, state, err
+			}
+			state.include = includeInfo
 		}
-		state.include = includeInfo
 		state.includeMatched = matched
 		include = include && matched
 	}
 	if m.exclude != nil {
-		excluded, excludeInfo, err := m.exclude.MatchesUsingParentResults(rel, parent.exclude)
-		state.exclude = excludeInfo
-		if err != nil {
-			return false, state, err
+		var excluded bool
+		if m.excludeSet != nil {
+			excluded = m.excludeSet.matches(rel, parent.excludeAsked, parent.excludeMatched)
+			state.excludeAsked = true
+			state.excludeMatched = excluded
+		} else {
+			var excludeInfo patternmatcher.MatchInfo
+			var err error
+			excluded, excludeInfo, err = m.exclude.MatchesUsingParentResults(rel, parent.exclude)
+			state.exclude = excludeInfo
+			if err != nil {
+				return false, state, err
+			}
 		}
 		if excluded {
 			include = false
