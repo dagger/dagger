@@ -41,6 +41,53 @@ func TestLocalCopyOnlyPaths(t *testing.T) {
 	}, got))
 }
 
+// A hard link names its source by a path relative to the directory the sync
+// walks, while the content hasher's paths are relative to the directory the sync
+// copies, so the link's name has to be relative to that too, or it finds a
+// different file of the copy, or none.
+func TestHandledStatRebasesALinkName(t *testing.T) {
+	t.Parallel()
+
+	link := func(mode os.FileMode, linkname string) *HashedStatInfo {
+		return &HashedStatInfo{
+			StatInfo: StatInfo{Stat: &types.Stat{Path: "sub/b", Mode: uint32(mode), Linkname: linkname}},
+			dgst:     digest.FromString("the attributes"),
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		copyPath string
+		stat     *HashedStatInfo
+		want     string
+	}{
+		{"a source in the copy", "sub", link(0o644, "sub/a"), "a"},
+		{"a source in a directory of the copy", "sub", link(0o644, "sub/d/a"), "d/a"},
+		{"a source in the copy of a nested path", "a/b", link(0o644, "a/b/c/x"), "c/x"},
+		{"a source outside the copy", "sub", link(0o644, "other/x"), "../other/x"},
+		{"a source whose directory starts as the copy's does", "sub", link(0o644, "sub2/a"), "../sub2/a"},
+		{"a source in a parent of the copy", "sub/deep", link(0o644, "sub/a"), "../sub/a"},
+		{"no copy path", "", link(0o644, "sub/a"), "sub/a"},
+		{"the root as the copy path", "/", link(0o644, "sub/a"), "sub/a"},
+		{"a symlink, whose name is its target", "sub", link(0o777|os.ModeSymlink, "../elsewhere"), "../elsewhere"},
+		{"a file that is no link", "sub", link(0o644, ""), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			before := *tc.stat.Stat
+			local := &localFS{copyPath: tc.copyPath}
+
+			got := local.handledStat(tc.stat)
+
+			assert.Equal(t, got.Linkname, tc.want)
+			assert.Equal(t, got.Digest(), tc.stat.Digest())
+			assert.Equal(t, got.Stat.Path, before.Path)
+			assert.Equal(t, got.Stat.Mode, before.Mode)
+			// the stat the change cache shares is not changed
+			assert.DeepEqual(t, *tc.stat.Stat, before)
+		})
+	}
+}
+
 // Regression: with "foo/" ignored but "!foo/bar.txt" re-included, Sync skipped
 // creating foo/ in the mirror and then failed to write foo/bar.txt.
 func TestSyncReincludedFileUnderIgnoredParent(t *testing.T) {

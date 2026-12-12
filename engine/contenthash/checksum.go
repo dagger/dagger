@@ -432,21 +432,24 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		p += "/"
 	}
 	cr.Digest = h.Digest()
-	// A sync hashes the content of a file it writes. A hard link has none of
-	// its own: the digest it comes with is of its attributes, until the source's
-	// record is found.
-	cr.ContentHashed = cr.Type == CacheRecordTypeFile && stat.Linkname == ""
+	// A sync hashes the content of a file it writes, and a symlink has no
+	// content but its target, which its digest has. A hard link has none of its
+	// own: the digest it comes with is of its attributes, until the record of its
+	// source is found.
+	hardLink := fi.Mode()&os.ModeSymlink == 0 && stat.Linkname != ""
+	cr.ContentHashed = cr.Type == CacheRecordTypeSymlink || (cr.Type == CacheRecordTypeFile && !hardLink)
 
 	// if we receive a hardlink just use the digest of the source
 	// note that the source may be called later because data writing is async
-	if fi.Mode()&os.ModeSymlink == 0 && stat.Linkname != "" {
-		ln := path.Join("/", filepath.ToSlash(stat.Linkname))
-		v, ok := cc.txn.Get(convertPathToKey(ln))
-		if ok {
-			cp := *v
-			cr = &cp
+	if hardLink {
+		if ln, ok := hardLinkSource(stat.Linkname); ok {
+			v, ok := cc.txn.Get(convertPathToKey(ln))
+			if ok && v.Type == CacheRecordTypeFile {
+				cp := *v
+				cr = &cp
+			}
+			cc.linkMap[ln] = append(cc.linkMap[ln], k)
 		}
-		cc.linkMap[ln] = append(cc.linkMap[ln], k)
 	}
 
 	cc.txn.Insert(k, cr)
@@ -454,7 +457,9 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		if links, ok := cc.linkMap[p]; ok {
 			for _, l := range links {
 				pp := convertKeyToPath(l)
-				cc.txn.Insert(l, cr)
+				if cr.Type == CacheRecordTypeFile {
+					cc.txn.Insert(l, cr)
+				}
 				d := path.Dir(pp)
 				if d == "/" {
 					d = ""
@@ -472,6 +477,18 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 	cc.dirtyMap[d] = struct{}{}
 
 	return nil
+}
+
+// hardLinkSource is the path in the tree of the source that a hard link's
+// Linkname names, which is relative to the root the paths of the tree are. It
+// is not found for a name that leaves that root, as one that begins with ../
+// does, because the tree has no entry for it.
+func hardLinkSource(linkname string) (string, bool) {
+	name := path.Clean(filepath.ToSlash(linkname))
+	if name == ".." || strings.HasPrefix(name, "../") {
+		return "", false
+	}
+	return path.Join("/", name), true
 }
 
 func (cc *cacheContext) Checksum(ctx context.Context, mountable cache.Mountable, p string, opts ChecksumOpts) (digest.Digest, error) {
@@ -986,7 +1003,7 @@ func (cc *cacheContext) checksum(ctx context.Context, root *iradix.Node[*CacheRe
 		Digest:        dgst,
 		Type:          cr.Type,
 		Linkname:      cr.Linkname,
-		ContentHashed: cr.Type == CacheRecordTypeFile,
+		ContentHashed: cr.Type == CacheRecordTypeFile || cr.Type == CacheRecordTypeSymlink,
 	}
 
 	txn.Insert(k, cr2)
