@@ -38,8 +38,13 @@ func TestSchemaOverlayEntryNeedsAFunction(t *testing.T) {
 }
 
 func TestMayNameObject(t *testing.T) {
-	require.True(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: "env://TOKEN"}))
-	require.True(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: []any{"./a", "./b"}}))
-	require.False(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: json.Number("8")}))
-	require.False(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: []any{true}}))
+	overlay := func(value any) workspace.ModuleDefaults {
+		return workspace.ModuleDefaults{SchemaOverlay: []workspace.SchemaOverlayEntry{{DefaultValue: value}}}
+	}
+	require.True(t, mayNameObject(overlay("env://TOKEN")))
+	require.True(t, mayNameObject(overlay([]any{"./a", "./b"})))
+	require.False(t, mayNameObject(overlay(json.Number("8"))))
+	require.False(t, mayNameObject(overlay([]any{true})))
+	require.True(t, mayNameObject(workspace.ModuleDefaults{Settings: map[string]any{"jobs": int64(8), "token": "env://TOKEN"}}))
+	require.False(t, mayNameObject(workspace.ModuleDefaults{Settings: map[string]any{"jobs": int64(8), "race": true}}))
 }
