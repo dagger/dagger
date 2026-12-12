@@ -57,9 +57,13 @@ const (
 	lookupTimeout = 30 * time.Second
 
 	// Reconnection backoff: from backoffMin, doubling to backoffMax, each
-	// wait moved by up to backoffJitter of itself either way.
+	// wait moved by up to backoffJitter of itself either way. The cap is
+	// short because a dial to a service that is down gets a 503 and costs
+	// almost nothing, while every second the engine waits after the service
+	// is back is one its check runs without the service's set restore and
+	// lookups.
 	backoffMin    = time.Second
-	backoffMax    = 30 * time.Second
+	backoffMax    = 3 * time.Second
 	backoffJitter = 0.2
 
 	// helloTimeout bounds the wait for welcome after dialling.
