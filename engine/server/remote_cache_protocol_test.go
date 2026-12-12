@@ -349,6 +349,65 @@ func TestRemoteCacheAdapterRestoresAPart(t *testing.T) {
 	require.Equal(t, 1, again.Rows.Kept, "a record the cache holds is kept")
 }
 
+// A restore's part refused for a stale held row says which row, the recipe
+// the part holds it for, and why it is stale: the row names an entry the
+// engine never had, or no longer has, and a count of rows says neither.
+func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
+	e := newAdapterTestEngine(t)
+	shared := e.file(t, "shared")
+	first, _ := e.publishFile(t, "first", shared)
+	second, _ := e.publishFile(t, "second", shared)
+	known := dagql.NewKnownRows()
+	export := func(root dagql.AnyResult) remotecache.Export {
+		t.Helper()
+		var got remotecache.Export
+		require.NoError(t, e.adapter.Export(e.ctx, protocol.Export{Roots: []uint64{entryNumber(t, root)}}, known, func(_ context.Context, exp remotecache.Export) error {
+			got = exp
+			return nil
+		}))
+		require.NotNil(t, got.Bundle)
+		return got
+	}
+	known.Merged(export(first).Rows)
+	part := export(second)
+	require.Equal(t, []uint64{entryNumber(t, shared)}, part.Rows.Held, "the part holds the row its known set knows")
+	var held dagql.TransferredValue
+	for _, value := range part.Bundle.Values {
+		if value.Held != "" {
+			held = value
+		}
+	}
+	require.NotEmpty(t, held.Held)
+
+	// An engine that never had the shared row refuses the part.
+	target := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	checked, err := target.CheckRestorePart(*part.Bundle)
+	require.NoError(t, err)
+	_, _, err = target.RestorePart(t.Context(), *part.Bundle, checked, nil, dagql.NewKnownRows(), "")
+	require.ErrorContains(t, err, "1 held rows are stale")
+	require.ErrorContains(t, err, fmt.Sprintf("row %d, recipe %s: no entry", held.Ordinal, held.Held))
+}
+
+// A restore's part refused for stale held rows names the first few and counts
+// the rest, whatever their number: an error can't carry a part's every row.
+func TestRemoteCacheAdapterRestoreBoundsTheStaleRowsItNames(t *testing.T) {
+	adapter := newTestRemoteCacheAdapter(t, newGCTestCache(t))
+	var part dagql.ValueBundle
+	reply := dagql.MergeReply{}
+	for i := range 5 {
+		ordinal := dagql.TransferOrdinal(10 + i)
+		part.Values = append(part.Values, dagql.TransferredValue{Ordinal: ordinal, Held: digest.FromString(fmt.Sprintf("recipe-%d", i))})
+		reply.Stale = append(reply.Stale, ordinal)
+		reply.StaleWhy = append(reply.StaleWhy, fmt.Sprintf("why-%d", i))
+	}
+	adapter.restoreValues = func(context.Context, *dagql.CheckedValues, []dagql.TransferOrdinal, string) (dagql.MergeReply, error) {
+		return reply, nil
+	}
+	_, _, err := adapter.RestorePart(t.Context(), part, nil, nil, nil, "")
+	require.EqualError(t, err, fmt.Sprintf("5 held rows are stale: row 10, recipe %s: why-0; row 11, recipe %s: why-1; row 12, recipe %s: why-2; and 2 more",
+		part.Values[0].Held, part.Values[1].Held, part.Values[2].Held))
+}
+
 // A restore's part waits behind a merge that answers a lookup, as a
 // placement merge does, and a part the merge refuses is an error.
 func TestRemoteCacheAdapterRestoreWaitsForLookupMerges(t *testing.T) {

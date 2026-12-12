@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -713,7 +714,7 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 		"priority_wait", priorityWait,
 		"error", err)
 	if err == nil && len(reply.Stale) > 0 {
-		return dagql.MergeReply{}, priorityWait, fmt.Errorf("%d held rows are stale", len(reply.Stale))
+		return dagql.MergeReply{}, priorityWait, staleRowsError(part, reply)
 	}
 	if !reply.Committed {
 		return dagql.MergeReply{}, priorityWait, err
@@ -723,6 +724,37 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 	}
 	knowMerged(known, reply)
 	return reply, priorityWait, nil
+}
+
+// staleRowsNamed is how many of a refused part's stale rows its error names.
+const staleRowsNamed = 3
+
+// staleRowsError is the error of a restore's part refused for stale held
+// rows. It says how many rows are stale, and names the first few by their
+// ordinal in the part and the recipe the part holds them for, with the check
+// that found each stale (dagql.MergeReply.StaleWhy): the count alone doesn't
+// say which of the engine's entries a row stands for, or what it lacks.
+func staleRowsError(part dagql.ValueBundle, reply dagql.MergeReply) error {
+	recipes := map[dagql.TransferOrdinal]digest.Digest{}
+	for _, value := range part.Values {
+		if value.Held != "" {
+			recipes[value.Ordinal] = value.Held
+		}
+	}
+	named := min(len(reply.Stale), staleRowsNamed)
+	rows := make([]string, named)
+	for i, ordinal := range reply.Stale[:named] {
+		why := "no reason given"
+		if i < len(reply.StaleWhy) {
+			why = reply.StaleWhy[i]
+		}
+		rows[i] = fmt.Sprintf("row %d, recipe %s: %s", ordinal, recipes[ordinal], why)
+	}
+	msg := fmt.Sprintf("%d held rows are stale: %s", len(reply.Stale), strings.Join(rows, "; "))
+	if more := len(reply.Stale) - named; more > 0 {
+		msg += fmt.Sprintf("; and %d more", more)
+	}
+	return errors.New(msg)
 }
 
 // Landing marks a whole set landing on the cache (dagql.Cache.Landing).
