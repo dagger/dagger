@@ -284,7 +284,7 @@ func (ServiceSuite) TestHostnameEndpoint(ctx context.Context, t *testctx.T) {
 		hn, err := srv.Hostname(ctx)
 		require.NoError(t, err)
 
-		ep, err := srv.Endpoint(ctx)
+		ep, err := serviceEndpointURL(ctx, srv, 0, "")
 		require.NoError(t, err)
 
 		require.Equal(t, hn+":8000", ep)
@@ -299,9 +299,7 @@ func (ServiceSuite) TestHostnameEndpoint(ctx context.Context, t *testctx.T) {
 		hn, err := srv.Hostname(ctx)
 		require.NoError(t, err)
 
-		ep, err := srv.Endpoint(ctx, core.ServiceEndpointOpts{
-			Port: 1234,
-		})
+		ep, err := serviceEndpointURL(ctx, srv, 1234, "")
 		require.NoError(t, err)
 
 		require.Equal(t, hn+":1234", ep)
@@ -313,7 +311,7 @@ func (ServiceSuite) TestHostnameEndpoint(ctx context.Context, t *testctx.T) {
 			WithDefaultArgs([]string{"python", "-m", "http.server"}).
 			AsService()
 
-		_, err := srv.Endpoint(ctx)
+		_, err := serviceEndpointURL(ctx, srv, 0, "")
 		require.Error(t, err)
 	})
 }
@@ -334,7 +332,7 @@ func (ServiceSuite) TestWithHostname(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	require.Equal(t, "wwwhatsup", hn)
 
-	ep, err := srv.Endpoint(ctx)
+	ep, err := serviceEndpointURL(ctx, srv, 0, "")
 	require.NoError(t, err)
 
 	require.Equal(t, hn+":80", ep)
@@ -368,15 +366,13 @@ func gatedNetworkSession(ctx context.Context, t *testctx.T) (*dagger.Client, net
 			WithMountedCache("/network-gate", gate.dir).
 			WithEnvVariable("_DAGGER_TEST_CNI_RELEASE_GATE", "/network-gate")
 	}))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(devEngine).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngine, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		gate.open(context.Background(), t)
-		_, _ = tunnel.Stop(context.Background())
+		_ = tunnel.Stop(context.Background())
 		_, _ = devEngine.Stop(context.Background())
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 	session, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = session.Close() })
@@ -1219,9 +1215,7 @@ func (ServiceSuite) TestExecServicesChained(ctx context.Context, t *testctx.T) {
 	srv, _ := httpService(ctx, t, c, "0\n")
 
 	for i := 1; i < 10; i++ {
-		httpURL, err := srv.Endpoint(ctx, core.ServiceEndpointOpts{
-			Scheme: "http",
-		})
+		httpURL, err := serviceEndpointURL(ctx, srv, 0, "http")
 		require.NoError(t, err)
 
 		srv = core.NewQuery(c).Container().
@@ -1898,16 +1892,13 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 			WithDefaultArgs([]string{"python", "-m", "http.server"}).
 			AsService()
 
-		tunnel, err := core.NewQuery(c).Host().Tunnel(srv).Start(ctx)
+		tunnel, srvURL, err := startTunnelURL(ctx, core.NewQuery(c), srv, 0, "")
 		require.NoError(t, err)
 
 		defer func() {
-			_, err := tunnel.Stop(ctx)
+			err := tunnel.Stop(ctx)
 			require.NoError(t, err)
 		}()
-
-		srvURL, err := tunnel.Endpoint(ctx)
-		require.NoError(t, err)
 
 		for range 10 {
 			res, err := http.Get("http://" + srvURL)
@@ -1936,25 +1927,17 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 			WithExposedPort(9000).
 			AsService()
 
-		tunnel, err := core.NewQuery(c).Host().Tunnel(srv).Start(ctx)
+		tunnel, addrs, err := startTunnel(ctx, core.NewQuery(c), srv, 8000, 9000)
 		require.NoError(t, err)
 
 		defer func() {
-			_, err := tunnel.Stop(ctx)
+			err := tunnel.Stop(ctx)
 			require.NoError(t, err)
 		}()
 
-		hn, err := tunnel.Hostname(ctx)
-		require.NoError(t, err)
-
-		ports, err := tunnel.Ports(ctx)
-		require.NoError(t, err)
-
-		for i, port := range ports {
-			port, err := port.Port(ctx)
-			require.NoError(t, err)
-
-			res, err := http.Get(fmt.Sprintf("http://%s:%d", hn, port))
+		require.Len(t, addrs, 2)
+		for i, addr := range addrs {
+			res, err := http.Get("http://" + addr)
 			require.NoError(t, err)
 			defer res.Body.Close()
 
@@ -1980,26 +1963,22 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 			WithExposedPort(32766).
 			AsService()
 
-		tunnel, err := core.NewQuery(c).Host().Tunnel(srv, core.HostTunnelOpts{
-			Native: true,
-		}).Start(ctx)
+		tunnel, err := core.NewQuery(c).Host().Tunnel(srv).Start(ctx)
 		require.NoError(t, err)
 
 		defer func() {
-			_, err := tunnel.Stop(ctx)
+			err := tunnel.Stop(ctx)
 			require.NoError(t, err)
 		}()
 
-		portCfgs, err := tunnel.Ports(ctx)
-		require.NoError(t, err)
-
-		ports := make([]int, len(portCfgs))
-		for i, cfg := range portCfgs {
-			port, err := cfg.Port(ctx)
+		ports := []int{32767, 32766}
+		for _, port := range ports {
+			addr, err := tunnel.Address(ctx, fmt.Sprintf("tcp-%d", port))
 			require.NoError(t, err)
-			ports[i] = port
+			_, addrPort, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(port), addrPort)
 		}
-		require.Equal(t, []int{32767, 32766}, ports)
 
 		for i, port := range ports {
 			res, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d", port))
@@ -2028,31 +2007,29 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 				 wait`,
 			}).
 			WithExposedPort(32765). // NB: trying to avoid conflicts...
+			// A port is an endpoint only if the container exposes it. Skip its
+			// health check, as for a port that is not exposed.
+			WithExposedPort(32764, core.ContainerWithExposedPortOpts{ExperimentalSkipHealthcheck: true}).
 			AsService()
 
-		tunnel, err := core.NewQuery(c).Host().Tunnel(srv, core.HostTunnelOpts{
-			Native: true,
-			Ports: []core.PortForward{
-				{Backend: 32764, Frontend: 32764},
-			},
-		}).Start(ctx)
+		tunnel, err := core.NewQuery(c).Host().Tunnel(
+			srv.WithEndpoint("tcp-32764", srv.Endpoint("tcp-32764").WithTCPPort(32764)),
+		).Start(ctx)
 		require.NoError(t, err)
 
 		defer func() {
-			_, err := tunnel.Stop(ctx)
+			err := tunnel.Stop(ctx)
 			require.NoError(t, err)
 		}()
 
-		portCfgs, err := tunnel.Ports(ctx)
-		require.NoError(t, err)
-
-		ports := make([]int, len(portCfgs))
-		for i, cfg := range portCfgs {
-			port, err := cfg.Port(ctx)
+		ports := []int{32765, 32764}
+		for _, port := range ports {
+			addr, err := tunnel.Address(ctx, fmt.Sprintf("tcp-%d", port))
 			require.NoError(t, err)
-			ports[i] = port
+			_, addrPort, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(port), addrPort)
 		}
-		require.Equal(t, []int{32765, 32764}, ports)
 
 		for i, port := range ports {
 			res, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d", port))
@@ -2077,7 +2054,7 @@ func (ServiceSuite) TestHostToContainer(ctx context.Context, t *testctx.T) {
 			WithDefaultArgs([]string{"python", "-m", "http.server"}).
 			AsService()
 
-		_, err := core.NewQuery(c).Host().Tunnel(srv).ID(ctx)
+		_, err := core.NewQuery(c).Host().Tunnel(srv).Start(ctx)
 		require.Error(t, err)
 	})
 }
@@ -2142,9 +2119,7 @@ func (ServiceSuite) TestContainerToHost(ctx context.Context, t *testctx.T) {
 		host := core.NewQuery(c).Host().Service([]core.PortForward{
 			{Frontend: 80, Backend: port},
 		})
-		rootURL, err := host.Endpoint(ctx, core.ServiceEndpointOpts{
-			Scheme: "http",
-		})
+		rootURL, err := serviceEndpointURL(ctx, host, 0, "http")
 		require.NoError(t, err)
 		require.Equal(t, "hello\n", httpQuery(t, c, host, rootURL+"/?content=hello"))
 	})
@@ -2205,15 +2180,12 @@ func (ServiceSuite) TestSearchDomainAlwaysSet(ctx context.Context, t *testctx.T)
 		devEngineSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
 	})
 
-	hostSvc, err := core.NewQuery(c).Host().Tunnel(devEngineSvc, core.HostTunnelOpts{
-		Ports: []core.PortForward{{
-			Backend:  1234,
-			Frontend: 32132,
-		}},
-	}).Start(ctx)
+	hostSvc, err := core.NewQuery(c).Host().Tunnel(
+		devEngineSvc.WithEndpoint("tcp-1234", devEngineSvc.Endpoint("tcp-1234").WithTCPPort(32132)),
+	).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		hostSvc.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		hostSvc.Stop(ctx)
 	})
 
 	c2, err := dagger.Connect(ctx,
@@ -2553,9 +2525,7 @@ with socketserver.TCPServer(("", 8000), http.server.SimpleHTTPRequestHandler) as
 		WithDefaultArgs([]string{"python", "/signals.py"}).
 		AsService()
 
-	httpURL, err := srv.Endpoint(ctx, core.ServiceEndpointOpts{
-		Scheme: "http",
-	})
+	httpURL, err := serviceEndpointURL(ctx, srv, 0, "http")
 	require.NoError(t, err)
 
 	return srv, httpURL

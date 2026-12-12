@@ -3,11 +3,12 @@ package schema
 import (
 	"context"
 	"fmt"
-	"path"
 	"runtime/debug"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
 
@@ -54,7 +55,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("asStdioServer", s.containerAsStdioServer).
 			View(AfterVersion("v0.15.0")).
-			Doc(`Turn the container into a stdio server: a socket that starts a new process for each connection.`,
+			Doc(`Turn the container into a stdio server: an endpoint that starts a new process for each connection.`,
 				`The connection is the stdin and the stdout of the process. Its stderr goes to the logs.`,
 				`When the process exits with an error, the connection is aborted with that error.`).
 			Args(
@@ -145,6 +146,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("declared").Doc("Return only container ports declared before startup. Other service types return an empty list.").View(AfterVersion("v1.0.0-0"))),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
+			View(BeforeVersion(engine.ServiceEndpointsVersion)).
 			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").
 			Doc(`Retrieves an endpoint that clients can use to reach this container.`,
 				`If no port is specified, the first exposed port is used. If none exist an error is returned.`,
@@ -152,21 +154,6 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("port").Doc(`The exposed port number for the endpoint`),
 				dagql.Arg("scheme").Doc(`Return a URL with the given scheme, eg. http for http://`),
-			),
-
-		dagql.NodeFunc("tcpSocket", s.tcpSocket).
-			Doc(`Returns a socket that connects to a TCP port of the service.`,
-				`The service starts at the first connection, and stays up while a connection is open.`).
-			Args(
-				dagql.Arg("port").Doc(`The port number.`),
-			),
-
-		dagql.NodeFunc("unixSocket", s.unixSocket).
-			Doc(`Returns a socket that connects to a unix socket in the container of the service.`,
-				`The service starts at the first connection, and stays up while a connection is open.`,
-				`The service must not use noInit: the injected init connects to the socket in the container.`).
-			Args(
-				dagql.Arg("path").Doc(`Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").`),
 			),
 
 		dagql.NodeFunc("start", s.start).
@@ -621,6 +608,10 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		return res, fmt.Errorf("service ID: %w", err)
 	}
 
+	if svc.Self().Composite {
+		return s.upEndpoints(ctx, svc, args)
+	}
+
 	useNative := !args.Random && len(args.Ports) == 0
 
 	var hostSvc dagql.Result[*core.Service]
@@ -630,6 +621,8 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 		},
 		dagql.Selector{
 			Field: "tunnel",
+			// The form of Host.tunnel that returns a Service.
+			View: call.View("v1.0.0-beta.32"),
 			Args: []dagql.NamedInput{
 				{Name: "service", Value: dagql.NewID[*core.Service](svcID)},
 				{Name: "ports", Value: dagql.ArrayInput[dagql.InputObject[core.PortForward]](args.Ports)},
@@ -679,7 +672,44 @@ func (s *serviceSchema) up(ctx context.Context, svc dagql.ObjectResult[*core.Ser
 	return void, nil
 }
 
-func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args core.ContainerAsServiceArgs) (*core.Socket, error) {
+// upEndpoints makes the TCP endpoints of a service available on the host,
+// with a HostTunnel, until the request is canceled.
+func (s *serviceSchema) upEndpoints(ctx context.Context, svc dagql.ObjectResult[*core.Service], args UpArgs) (res dagql.Nullable[core.Void], _ error) {
+	if len(args.Ports) > 0 || args.Random {
+		return res, fmt.Errorf("a service made of endpoints does not take ports or random: set the TCP port of each endpoint")
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return res, err
+	}
+	svcID, err := svc.ID()
+	if err != nil {
+		return res, err
+	}
+	var tunnel dagql.ObjectResult[*core.HostTunnel]
+	if err := srv.Select(ctx, srv.Root(), &tunnel,
+		dagql.Selector{Field: "host"},
+		dagql.Selector{
+			Field: "tunnel",
+			View:  call.View(engine.ServiceEndpointsVersion),
+			Args:  []dagql.NamedInput{{Name: "service", Value: dagql.NewID[*core.Service](svcID)}},
+		},
+	); err != nil {
+		return res, fmt.Errorf("host tunnel: %w", err)
+	}
+	running, err := startHostTunnel(ctx, tunnel)
+	if err != nil {
+		return res, err
+	}
+	slog := slog.SpanLogger(ctx, InstrumentationLibrary)
+	for name, addr := range running.EndpointAddrs {
+		slog.Info("tunnel started", "endpoint", name, "address", addr)
+	}
+	<-ctx.Done()
+	return dagql.Null[core.Void](), nil
+}
+
+func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.ObjectResult[*core.Container], args core.ContainerAsServiceArgs) (*core.ServiceEndpoint, error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return nil, err
@@ -696,26 +726,5 @@ func (s *serviceSchema) containerAsStdioServer(ctx context.Context, ctr dagql.Ob
 	}); err != nil {
 		return nil, err
 	}
-	return &core.Socket{Kind: core.SocketKindStdioServer, Service: svc}, nil
-}
-
-func (s *serviceSchema) tcpSocket(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
-	Port int
-}) (*core.Socket, error) {
-	if args.Port < 1 || args.Port > 65535 {
-		return nil, fmt.Errorf("invalid port %d", args.Port)
-	}
-	return &core.Socket{Kind: core.SocketKindServiceTCP, Service: parent, Port: args.Port}, nil
-}
-
-func (s *serviceSchema) unixSocket(ctx context.Context, parent dagql.ObjectResult[*core.Service], args struct {
-	Path string
-}) (*core.Socket, error) {
-	if !path.IsAbs(args.Path) {
-		return nil, fmt.Errorf("unix socket path must be absolute: %q", args.Path)
-	}
-	if parent.Self().Container.Self() == nil {
-		return nil, fmt.Errorf("unix socket: service has no container")
-	}
-	return &core.Socket{Kind: core.SocketKindServiceUnix, Service: parent, Path: path.Clean(args.Path)}, nil
+	return core.NewServiceEndpoint(&core.Socket{Kind: core.SocketKindStdioServer, Service: svc}), nil
 }

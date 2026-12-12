@@ -118,6 +118,10 @@ type RunningService struct {
 	// The runc container ID, if any
 	ContainerID string
 
+	// EndpointAddrs is the address of each endpoint of a host tunnel, by
+	// endpoint name.
+	EndpointAddrs map[string]string
+
 	refsMu                sync.Mutex
 	refs                  []bkcache.Ref
 	resourceSnapshotCache bkcache.SnapshotManager

@@ -101,8 +101,11 @@ func (pf PortForward) TypeDescription() string {
 	return "Port forwarding rules for tunneling network traffic."
 }
 
+// FrontendOrBackendPort is the frontend port, or the backend port if the
+// frontend is not set. A frontend of 0 is not set: SDKs that have no null
+// integer send 0.
 func (pf PortForward) FrontendOrBackendPort() int {
-	if pf.Frontend != nil {
+	if pf.Frontend != nil && *pf.Frontend != 0 {
 		return *pf.Frontend
 	}
 	return pf.Backend

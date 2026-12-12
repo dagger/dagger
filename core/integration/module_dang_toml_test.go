@@ -522,7 +522,7 @@ func withDevEngineVersion(ctx context.Context, t *testctx.T, c *dagger.Client, v
 	devEngine := devEngineContainerAsService(devEngineContainer(c, func(ctr *core.Container) *core.Container {
 		return ctr.WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", version)
 	}))
-	endpoint, err := devEngine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, devEngine, 1234, "tcp")
 	require.NoError(t, err)
 	return func(ctr *core.Container) *core.Container {
 		return ctr.

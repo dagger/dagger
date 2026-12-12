@@ -2442,6 +2442,26 @@ type Container implements Exportable & Node & Syncer {
   ): Container!
 
   """
+  Expose a unix socket when the container runs as a service. An OCI label keeps it, so that a published image keeps it.
+
+  The service gets an endpoint for it, named for its file name without extension: "/run/docker.sock" is "docker".
+
+  The service is ready only when the socket accepts connections.
+  """
+  withExposedUnixSocket(
+    """
+    Absolute path of the socket in the container. Example: "/run/docker.sock"
+    """
+    path: String!
+  ): Container!
+
+  """Unexpose a previously exposed unix socket."""
+  withoutExposedUnixSocket(
+    """Absolute path of the socket to unexpose."""
+    path: String!
+  ): Container!
+
+  """
   Retrieves the list of exposed ports.
 
   This includes ports already exposed by the image, even if not explicitly added with dagger.
@@ -2651,7 +2671,7 @@ type Container implements Exportable & Node & Syncer {
   ): Service!
 
   """
-  Turn the container into a stdio server: a socket that starts a new process for each connection.
+  Turn the container into a stdio server: an endpoint that starts a new process for each connection.
 
   The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
 
@@ -2707,7 +2727,7 @@ type Container implements Exportable & Node & Syncer {
     If set, skip the automatic init process injected into containers by default.
     """
     noInit: Boolean = false
-  ): Socket!
+  ): ServiceEndpoint!
 
   """
   Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
@@ -2779,6 +2799,25 @@ type Container implements Exportable & Node & Syncer {
     """
     noInit: Boolean = false
   ): Void
+
+  """
+  Set an environment variable to the URL of an endpoint of a bound service, for example "http://http.api:8080".
+  """
+  withServiceEndpointVariable(
+    """The name of the environment variable."""
+    name: String!
+
+    """The alias of the service binding."""
+    alias: String!
+
+    """The name of the endpoint."""
+    endpoint: String!
+
+    """
+    The URL scheme. Default: the appProtocol of the endpoint. With no scheme, the value is "host:port".
+    """
+    scheme: String = ""
+  ): Container!
 }
 
 """Reflective module API provided to functions at runtime."""
@@ -3995,6 +4034,37 @@ enum FileType {
 }
 
 """
+How a binding can forward a service endpoint. Each level permits less forwarding than the level before it.
+"""
+enum ForwardLevel {
+  """
+  Forwarding is permitted to a unix socket, to any TCP port, or to a native connection.
+  """
+  ANY_PROTOCOL
+
+  """
+  Forwarding is permitted only to a TCP port.
+
+  Use this for servers whose clients connect again to the same address, for example to follow URLs.
+  """
+  TCP_ANY_PORT
+
+  """
+  Forwarding is permitted only to a TCP port with the same number.
+
+  Use this for servers that tell clients their port.
+  """
+  TCP_SAME_PORT
+
+  """
+  Forwarding is permitted only at the IP layer: all ports, UDP, and the IP address of the client are kept.
+
+  Use this for FTP, SIP, and access control by IP address. Only a port of a container can have this level.
+  """
+  IP
+}
+
+"""
 Function represents a resolver provided by a Module.
 
 A function always evaluates against a parent object and is given a set of named arguments.
@@ -4900,31 +4970,17 @@ type Host implements Node {
     path: String!
   ): Socket!
 
-  """Creates a tunnel that forwards traffic from the host to a service."""
+  """
+  Make the TCP endpoints of a service available on the host, at their TCP ports.
+
+  The tunnel listens on all network interfaces of the host. An endpoint with the TCP port 0 gets a random port.
+
+  It fails for an endpoint at the forward level IP. It skips UDP endpoints.
+  """
   tunnel(
-    """Service to send traffic from the tunnel."""
+    """The service."""
     service: ID! @expectedType(name: "Service")
-
-    """
-    Map each service port to the same port on the host, as if the service were running natively.
-
-    Note: enabling may result in port conflicts.
-    """
-    native: Boolean = false
-
-    """
-    Configure explicit port forwarding rules for the tunnel.
-
-    If a port's frontend is unspecified or 0, a random port will be chosen by the host.
-
-    If no ports are given, all of the service's ports are forwarded. If native
-    is true, each port maps to the same port on the host. If native is false,
-    each port maps to a random port chosen by the host.
-
-    If ports are given and native is true, the ports are additive.
-    """
-    ports: [PortForward!] = []
-  ): Service!
+  ): HostTunnel!
 
   """
   Creates a service that forwards traffic to a specified address via the host.
@@ -4948,6 +5004,26 @@ type Host implements Node {
     """Name of the image to access."""
     name: String!
   ): Container!
+}
+
+"""The TCP endpoints of a service, available on the host of the client."""
+type HostTunnel implements Node {
+  """A unique identifier for this HostTunnel."""
+  id: ID!
+
+  """
+  The address of an endpoint on the host, for example "localhost:54112". The tunnel starts if it does not run.
+  """
+  address(
+    """The name of the endpoint."""
+    endpoint: String!
+  ): String!
+
+  """Start the tunnel."""
+  start: ID! @expectedType(name: "HostTunnel")
+
+  """Stop the tunnel."""
+  stop: Void!
 }
 
 """A name parsed into words, which can be formatted in any casing."""
@@ -6825,6 +6901,9 @@ type Query implements Node {
   """The default platform of the engine."""
   defaultPlatform: Platform!
 
+  """A service with no endpoints. Add endpoints with Service.withEndpoint."""
+  service: Service!
+
   """Create a new module source instance from a source ref string"""
   moduleSource(
     """The string ref representation of the module source"""
@@ -7148,7 +7227,10 @@ type Secret implements Node {
   plaintext: String!
 }
 
-"""A content-addressed service providing TCP connectivity."""
+"""
+A set of named endpoints with one lifecycle. The service starts when a client
+needs one of its endpoints, and stops when no client needs it.
+"""
 type Service implements Node & Syncer {
   """A unique identifier for this Service."""
   id: ID!
@@ -7177,44 +7259,13 @@ type Service implements Node & Syncer {
     declared: Boolean = false
   ): [Port!]! @reevaluate
 
-  """
-  Retrieves an endpoint that clients can use to reach this container.
-
-  If no port is specified, the first exposed port is used. If none exist an error is returned.
-
-  If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.
-  """
+  """The endpoint with this name."""
   endpoint(
-    """The exposed port number for the endpoint"""
-    port: Int
-
-    """Return a URL with the given scheme, eg. http for http://"""
-    scheme: String = ""
-  ): String!
-
-  """
-  Returns a socket that connects to a TCP port of the service.
-
-  The service starts at the first connection, and stays up while a connection is open.
-  """
-  tcpSocket(
-    """The port number."""
-    port: Int!
-  ): Socket!
-
-  """
-  Returns a socket that connects to a unix socket in the container of the service.
-
-  The service starts at the first connection, and stays up while a connection is open.
-
-  The service must not use noInit: the injected init connects to the socket in the container.
-  """
-  unixSocket(
     """
-    Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").
+    The name of the endpoint. Example: "tcp-80"
     """
-    path: String!
-  ): Socket!
+    name: String!
+  ): ServiceEndpoint!
 
   """
   Start the service and wait for its health checks to succeed.
@@ -7245,6 +7296,104 @@ type Service implements Node & Syncer {
   ): ID! @expectedType(name: "Service")
 
   terminal(cmd: [String!] = []): Service! @reevaluate
+
+  """The names of the endpoints."""
+  endpoints: [String!]!
+
+  """
+  Add an endpoint, or replace the endpoint with this name.
+
+  The endpoint keeps its backend: services that share endpoints of one container start that container one time.
+  """
+  withEndpoint(
+    """The name of the endpoint. Use a-z, 0-9 and hyphens."""
+    name: String!
+
+    """The endpoint."""
+    endpoint: ID! @expectedType(name: "ServiceEndpoint")
+  ): Service!
+
+  """Remove the endpoint with this name."""
+  withoutEndpoint(
+    """The name of the endpoint."""
+    name: String!
+  ): Service!
+}
+
+"""
+One way to connect to a service: a port, a unix socket, a stdio server, or any
+socket. A backend serves it, and a binding puts it in a network.
+"""
+type ServiceEndpoint implements Node {
+  """A unique identifier for this ServiceEndpoint."""
+  id: ID!
+
+  """
+  The IANA service name of the protocol, for example "http". It gives the URL scheme and the default TCP port.
+  """
+  appProtocol: String
+
+  """Set the IANA service name of the protocol."""
+  withAppProtocol(
+    """
+    The IANA service name. Example: "http"
+    """
+    protocol: String!
+  ): ServiceEndpoint!
+
+  """
+  The port of a TCP binding. 0 is a random port. Null is no TCP binding.
+
+  Default: the port of the server, or the port of appProtocol.
+  """
+  tcpPort: Int
+
+  """Set the port of a TCP binding."""
+  withTcpPort(
+    """The port. 0 is a random port, only for Host.tunnel."""
+    port: Int!
+  ): ServiceEndpoint!
+
+  """Remove the TCP binding."""
+  withoutTcpPort: ServiceEndpoint!
+
+  """
+  The path of a unix socket binding. Null is no unix socket binding.
+
+  Default: the path of the server, for a unix socket.
+  """
+  unixPath: String
+
+  """Set the path of a unix socket binding."""
+  withUnixPath(
+    """
+    The absolute path. Example: "/run/docker.sock"
+    """
+    path: String!
+  ): ServiceEndpoint!
+
+  """Remove the unix socket binding."""
+  withoutUnixPath: ServiceEndpoint!
+
+  """
+  How a binding can forward the endpoint. Default: ANY_PROTOCOL. A UDP port is always IP.
+  """
+  forwardLevel: ForwardLevel!
+
+  """
+  Set how a binding can forward the endpoint. A setting that breaks the level fails.
+  """
+  withForwardLevel(
+    """The forward level."""
+    level: ForwardLevel!
+  ): ServiceEndpoint!
+
+  """
+  The socket of the endpoint. Connect to it from native code, or mount it with Container.withUnixSocket.
+
+  It fails at the forward level IP.
+  """
+  socket: Socket!
 }
 
 """
@@ -7253,6 +7402,11 @@ A Unix or TCP/IP socket that can be mounted into a container, or that a client c
 type Socket implements Node {
   """A unique identifier for this Socket."""
   id: ID!
+
+  """
+  An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
+  """
+  asServiceEndpoint: ServiceEndpoint!
 }
 
 """Source location information."""

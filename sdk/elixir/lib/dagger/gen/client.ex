@@ -671,6 +671,20 @@ defmodule Dagger.Client do
   end
 
   @doc """
+  A service with no endpoints. Add endpoints with Service.withEndpoint.
+  """
+  @spec service(t()) :: Dagger.Service.t()
+  def service(%__MODULE__{} = client) do
+    query_builder =
+      client.query_builder |> QB.select("service")
+
+    %Dagger.Service{
+      query_builder: query_builder,
+      client: client.client
+    }
+  end
+
+  @doc """
   Sets a secret given a user defined name to its plaintext and returns the secret.
 
   The plaintext value is limited to a size of 128000 bytes.

@@ -866,11 +866,9 @@ func (s ChangesetSuite) TestWithChanges(ctx context.Context, t *testctx.T) {
 func (ChangesetSuite) TestWithChangesEmptyChangesetKeepsParentSnapshot(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
-	engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngineContainer(c))).Start(ctx)
+	engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngineContainer(c)), 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() { engineSvc.Stop(ctx) })
-	endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	keeper, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),
@@ -2230,11 +2228,9 @@ func (ChangesetSuite) TestMergedDirectoryReplay(ctx context.Context, t *testctx.
 			portable, err := sink.captureLLMRecipe(ctx, t, c, core.NewQuery(c).LLM().WithWorkspace(after.AsWorkspace()))
 			require.NoError(t, err)
 
-			engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngineContainer(c))).Start(ctx)
+			engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngineContainer(c)), 0, "tcp")
 			require.NoError(t, err)
-			t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-			endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-			require.NoError(t, err)
+			t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 			target, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, target.Close()) })

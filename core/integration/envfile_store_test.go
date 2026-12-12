@@ -80,15 +80,13 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 		engineConfigWithGC(noGC, "0", noGC, "0"),
 	))
 	upstream := devEngineContainerAsService(engineCtr)
-	tunnel, err := core.NewQuery(c).Host().Tunnel(upstream).Start(ctx)
-	require.NoError(t, err)
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upstream, 0, "tcp")
 	require.NoError(t, err)
 	stopped := false
 	t.Cleanup(func() {
 		if !stopped {
 			_, _ = upstream.Stop(ctx, core.ServiceStopOpts{Kill: true})
-			_, _ = tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+			_ = tunnel.Stop(ctx)
 		}
 	})
 
@@ -145,7 +143,7 @@ func (CachePersistenceSuite) TestEnvFileLinesInStore(ctx context.Context, t *tes
 	// A graceful stop saves the cache.
 	_, err = upstream.Stop(ctx)
 	require.NoError(t, err, "stop the engine gracefully")
-	_, err = tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+	err = tunnel.Stop(ctx)
 	require.NoError(t, err)
 	stopped = true
 

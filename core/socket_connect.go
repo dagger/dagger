@@ -38,6 +38,8 @@ func (socket *Socket) Connect(ctx context.Context) (SocketConn, error) {
 		return socket.connectService(ctx)
 	case SocketKindStdioServer:
 		return socket.connectStdioServer(ctx)
+	case SocketKindServiceUDP:
+		return nil, errors.New("a UDP port cannot be a stream connection: bind its service at the IP layer")
 	default:
 		// A socket of the client's host, through its session attachables.
 		ctx, cancel := context.WithCancelCause(ctx)

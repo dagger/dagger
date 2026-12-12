@@ -163,7 +163,7 @@ func engineClientContainer(ctx context.Context, t *testctx.T, c *dagger.Client, 
 	daggerCli := daggerCliFile(t, c)
 
 	cliBinPath := "/bin/dagger"
-	endpoint, err := devEngine.Endpoint(ctx, core.ServiceEndpointOpts{Port: 1234, Scheme: "tcp"})
+	endpoint, err := serviceEndpointURL(ctx, devEngine, 1234, "tcp")
 	require.NoError(t, err)
 	return core.NewQuery(c).Container().From(alpineImage).
 		WithServiceBinding("dev-engine", devEngine).
@@ -277,14 +277,12 @@ func (EngineSuite) TestNestedOnParentNetwork(ctx context.Context, t *testctx.T) 
 			"--network-cidr", network.DefaultCIDR,
 			"--oci-cni-pool-size", "1",
 		}))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(parent).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), parent, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(context.WithoutCancel(ctx), core.ServiceStopOpts{Kill: true})
+		_ = tunnel.Stop(context.WithoutCancel(ctx))
 		_, _ = parent.Stop(context.WithoutCancel(ctx))
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 	onParent, err := dagger.Connect(ctx,
 		dagger.WithRunnerHost(endpoint),
 		dagger.WithLogOutput(testutil.ClientLogOutput(t)))
@@ -1074,11 +1072,9 @@ func (EngineSuite) TestMaxParallelism(ctx context.Context, t *testctx.T) {
 			cfg.Workers.OCI.MaxParallelism = maxParallelism
 			return cfg
 		}))
-		engineSvc, err := core.NewQuery(c).Host().Tunnel(devEngineContainerAsService(devEngine)).Start(ctx)
+		engineSvc, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngineContainerAsService(devEngine), 0, "tcp")
 		require.NoError(t, err)
-		t.Cleanup(func() { _, _ = engineSvc.Stop(ctx) })
-		endpoint, err := engineSvc.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-		require.NoError(t, err)
+		t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
 		nested := connect(ctx, t,
 			dagger.WithRunnerHost(endpoint),
 			dagger.WithLogOutput(testutil.ClientLogOutput(t)),

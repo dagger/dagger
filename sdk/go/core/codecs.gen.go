@@ -460,6 +460,15 @@ func (r *Host) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (r *HostTunnel) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = HostTunnel{query: selectNode(initRoot().QueryBuilder(), id, "HostTunnel")}
+	return nil
+}
+
 func (r *Identifier) UnmarshalJSON(data []byte) error {
 	var id string
 	if err := json.Unmarshal(data, &id); err != nil {
@@ -745,6 +754,15 @@ func (r *Service) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = Service{query: selectNode(initRoot().QueryBuilder(), id, "Service")}
+	return nil
+}
+
+func (r *ServiceEndpoint) UnmarshalJSON(data []byte) error {
+	var id string
+	if err := json.Unmarshal(data, &id); err != nil {
+		return err
+	}
+	*r = ServiceEndpoint{query: selectNode(initRoot().QueryBuilder(), id, "ServiceEndpoint")}
 	return nil
 }
 

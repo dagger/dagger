@@ -39,14 +39,12 @@ func (LocalCacheSuite) TestConcurrentSessionsShareOneEntry(ctx context.Context, 
 			return cfg
 		}),
 	))
-	tunnel, err := core.NewQuery(c).Host().Tunnel(devEngine).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), devEngine, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(context.Background())
+		_ = tunnel.Stop(context.Background())
 		_, _ = devEngine.Stop(context.Background())
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	sessions := make([]*dagger.Client, 3)
 	for i := range sessions {

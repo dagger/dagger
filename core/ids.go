@@ -12,6 +12,10 @@ type ContainerID = dagql.ID[*Container]
 
 type ServiceID = dagql.ID[*Service]
 
+type ServiceEndpointID = dagql.ID[*ServiceEndpoint]
+
+type HostTunnelID = dagql.ID[*HostTunnel]
+
 type CacheVolumeID = dagql.ID[*CacheVolume]
 
 type VolumeID = dagql.ID[*Volume]

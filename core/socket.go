@@ -85,27 +85,41 @@ type persistedSocketPayload struct {
 	ServiceResultID uint64 `json:"serviceResultID,omitempty"`
 	Port            int    `json:"port,omitempty"`
 	Path            string `json:"path,omitempty"`
+
+	// A host socket of Host.service, as persistedServiceHostSocket keeps it.
+	URL            string `json:"url,omitempty"`
+	SourceClientID string `json:"sourceClientID,omitempty"`
 }
 
 func (socket *Socket) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
+	payload, err := encodeSocketPayload(enc, socket)
+	if err != nil {
+		return dagql.PersistedObjectEncoding{}, err
+	}
+	return encodePersistedObjectPayload(payload)
+}
+
+func encodeSocketPayload(enc *dagql.PersistEncodeContext, socket *Socket) (persistedSocketPayload, error) {
 	payload := persistedSocketPayload{}
 	if socket != nil {
 		payload.Kind = socket.Kind
 		payload.Handle = socket.Handle
 		if socket.Kind == SocketKindHostIP {
 			payload.PortForward = socket.PortForwardVal
+			payload.URL = socket.URLVal
+			payload.SourceClientID = socket.SourceClientID
 		}
 		if socket.Service.Self() != nil {
 			var err error
 			payload.ServiceResultID, err = encodePersistedObjectRef(enc, socket.Service, "socket service")
 			if err != nil {
-				return dagql.PersistedObjectEncoding{}, err
+				return persistedSocketPayload{}, err
 			}
 		}
 		payload.Port = socket.Port
 		payload.Path = socket.Path
 	}
-	return encodePersistedObjectPayload(payload)
+	return payload, nil
 }
 
 func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (dagql.Typed, error) {
@@ -115,6 +129,10 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 			return nil, fmt.Errorf("decode persisted socket payload: %w", err)
 		}
 	}
+	return decodeSocketPayload(ctx, dec, persisted)
+}
+
+func decodeSocketPayload(ctx context.Context, dec *dagql.PersistDecodeContext, persisted persistedSocketPayload) (*Socket, error) {
 	svc, err := loadPersistedObjectResultByResultID[*Service](ctx, dec, persisted.ServiceResultID, "socket service")
 	if err != nil {
 		return nil, err
@@ -123,6 +141,8 @@ func (*Socket) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		Kind:           persisted.Kind,
 		Handle:         persisted.Handle,
 		PortForwardVal: persisted.PortForward,
+		URLVal:         persisted.URL,
+		SourceClientID: persisted.SourceClientID,
 		Service:        svc,
 		Port:           persisted.Port,
 		Path:           persisted.Path,

@@ -474,14 +474,12 @@ func (AgentsSuite) TestOverlayUnrelatedEditKeepsToolset(ctx context.Context, t *
 func (AgentsSuite) TestExpertiseOriginalModuleOutlivesReadingSession(ctx context.Context, t *testctx.T) {
 	outer := connect(ctx, t)
 	engineSvc := devEngineContainerAsService(devEngineContainer(outer))
-	tunnel, err := core.NewQuery(outer).Host().Tunnel(engineSvc).Start(ctx)
+	tunnel, endpoint, err := startTunnelURL(ctx, core.NewQuery(outer), engineSvc, 0, "tcp")
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = tunnel.Stop(ctx, core.ServiceStopOpts{Kill: true})
+		_ = tunnel.Stop(ctx)
 		_, _ = engineSvc.Stop(ctx)
 	})
-	endpoint, err := tunnel.Endpoint(ctx, core.ServiceEndpointOpts{Scheme: "tcp"})
-	require.NoError(t, err)
 
 	workdir := t.TempDir()
 	initGitRepo(ctx, t, workdir)
