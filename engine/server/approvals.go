@@ -91,15 +91,25 @@ type approvalGrants struct {
 }
 
 func (g *approvalGrants) check(ctx context.Context, key approvalKey, ask func(context.Context) (prompt.ApprovalDecision, error)) (prompt.ApprovalDecision, error) {
-	g.mu.Lock()
-	if pending, ok := g.decisions[key]; ok {
+	for {
+		g.mu.Lock()
+		pending, ok := g.decisions[key]
+		if !ok {
+			break
+		}
 		g.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return prompt.APPROVAL_DENY, ctx.Err()
 		case <-pending.done:
-			return pending.decision, pending.err
 		}
+		if pending.err != nil && isCanceled(pending.err) && ctx.Err() == nil {
+			// The asker gave up, not the owner: ask for this caller, as
+			// promptAnswers does. A queued prompt can wait for days, which
+			// makes this likely.
+			continue
+		}
+		return pending.decision, pending.err
 	}
 	pending := &pendingApproval{done: make(chan struct{})}
 	if g.decisions == nil {
@@ -193,6 +203,10 @@ func (srv *Server) requestApproval(ctx context.Context, client, owner *clientRun
 // the same question as a yes/no prompt, where yes allows for the session, as
 // it did before approvals had a grant scope.
 func (srv *Server) promptApproval(ctx context.Context, owner *clientRuntime, req *prompt.ApprovalRequest) (prompt.ApprovalDecision, error) {
+	if q := owner.promptQueue(); q != nil {
+		// The owner answers from its queue (see prompt_queue.go).
+		return q.approve(ctx, req)
+	}
 	conn, available, err := srv.SpecificClientAttachableConn(ctx, owner.clientID, core.SpecificClientAttachableConnOpts{IfAvailable: true})
 	if err != nil {
 		return prompt.APPROVAL_DENY, err
