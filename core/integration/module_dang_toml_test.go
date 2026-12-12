@@ -532,3 +532,83 @@ func withDevEngineVersion(ctx context.Context, t *testctx.T, c *dagger.Client, v
 			WithEnvVariable("_EXPERIMENTAL_DAGGER_VERSION", version)
 	}
 }
+
+// A module whose manifest has a native entrypoint runs on the Dang SDK. Its
+// dang.toml declares its Dagger version and, under that import, the modules it
+// depends on, which its code calls by name. Its main object is the type named
+// after it, whatever type comes first.
+func (DangSuite) TestNativeModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	const manifest = "name = \"ci\"\n\n[entrypoint]\nkind = \"native\"\n"
+
+	gitDaemon, repoURL := gitService(ctx, t, c, core.NewQuery(c).Directory().
+		WithNewFile("greeter/dagger-module.toml", "name = \"greeter\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile("greeter/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.word]\nsource = \"../word\"\n").
+		WithNewFile("greeter/main.dang", "type Greeter {\n  hello: String! {\n    word.value\n  }\n}\n").
+		WithNewFile("word/dagger-module.toml", "name = \"word\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile("word/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n").
+		WithNewFile("word/main.dang", "type Word {\n  value: String! {\n    \"hello\"\n  }\n}\n"))
+	gitHost, err := gitDaemon.Hostname(ctx)
+	require.NoError(t, err)
+	greeterPin, err := core.NewQuery(c).Git(repoURL, core.GitOpts{ExperimentalServiceHost: gitDaemon}).Branch("main").CommitSHA(ctx)
+	require.NoError(t, err)
+
+	ctr := goGitBase(t, c).
+		WithServiceBinding(gitHost, gitDaemon).
+		WithNewFile("dagger.toml", "[modules.ci]\nsource = \".dagger/modules/ci\"\n").
+		WithNewFile(".dagger/modules/prefs/dagger-module.toml", "name = \"prefs\"\n\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile(".dagger/modules/prefs/main.dang", "type Prefs {\n  pub name: String! {\n    \"team\"\n  }\n}\n").
+		WithNewFile(".dagger/modules/ci/dagger-module.toml", manifest).
+		WithNewFile(".dagger/modules/ci/dang.toml", `[imports.Dagger]
+dagger = "v1.0.0-beta.32"
+
+[imports.Dagger.modules.prefs]
+source = "../prefs"
+
+[imports.Dagger.modules.greeter]
+source = "`+repoURL+`#main:greeter"
+pin = "`+greeterPin+`"
+`).
+		WithNewFile(".dagger/modules/ci/main.dang", `type Alpha {
+  value: String! {
+    "alpha"
+  }
+}
+
+type Ci {
+  greeting: String! {
+    greeter.hello + ", " + prefs.name
+  }
+}
+`)
+
+	t.Run("call", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.With(daggerCallAt("ci", "greeting")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "hello, team", strings.TrimSpace(out))
+	})
+
+	t.Run("functions", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.With(daggerFunctions("-m", "ci")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "greeting")
+		require.NotContains(t, out, "value")
+	})
+
+	t.Run("dependency by name from inside the module", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.WithWorkdir(".dagger/modules/ci").With(daggerCallAt("prefs", "name")).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "team", strings.TrimSpace(out))
+	})
+
+	t.Run("engine version", func(ctx context.Context, t *testctx.T) {
+		out, err := ctr.With(daggerQuery(`{moduleSource(refString: ".dagger/modules/ci") {engineVersion withSdk(source: "") {engineVersion}}}`)).Stdout(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"moduleSource": {"engineVersion": "v1.0.0-beta.32", "withSdk": {"engineVersion": "v1.0.0-beta.32"}}}`, out)
+	})
+
+	t.Run("no dang.toml", func(ctx context.Context, t *testctx.T) {
+		_, err := ctr.WithoutFile(".dagger/modules/ci/dang.toml").With(daggerCallAt("ci", "greeting")).Sync(ctx)
+		requireErrOut(t, err, "a native module requires dang.toml")
+	})
+}

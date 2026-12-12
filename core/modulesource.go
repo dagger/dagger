@@ -199,6 +199,9 @@ type ModuleSource struct {
 	// runtime does: they feed only the entrypoint, not the module's schema.
 	EntrypointOnlyDependencies bool
 
+	// NativeManifest reports a native entrypoint, written back in version 2.
+	NativeManifest bool
+
 	// DangVersion is the Dang language version a Dang module's source is
 	// written in, e.g. "1.0" or "2.1": as the dang.toml governing its source
 	// (or its entrypoint, for a manifest v2 module) declares it, or else the
@@ -557,6 +560,7 @@ type persistedModuleSourcePayload struct {
 	ConfigFilename                      string                                `json:"configFilename,omitempty"`
 	Entrypoint                          *modules.ModuleEntrypointConfig       `json:"entrypoint,omitempty"`
 	EntrypointOnlyDependencies          bool                                  `json:"entrypointOnlyDependencies,omitempty"`
+	NativeManifest                      bool                                  `json:"nativeManifest,omitempty"`
 	ModuleName                          string                                `json:"moduleName,omitempty"`
 	ModuleOriginalName                  string                                `json:"moduleOriginalName,omitempty"`
 	EngineVersion                       string                                `json:"engineVersion,omitempty"`
@@ -926,6 +930,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		ConfigFilename:                      src.ConfigFilename,
 		Entrypoint:                          src.Entrypoint,
 		EntrypointOnlyDependencies:          src.EntrypointOnlyDependencies,
+		NativeManifest:                      src.NativeManifest,
 		ModuleName:                          src.ModuleName,
 		ModuleOriginalName:                  src.ModuleOriginalName,
 		EngineVersion:                       src.EngineVersion,
@@ -1180,6 +1185,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		ConfigFilename:                      persisted.ConfigFilename,
 		Entrypoint:                          persisted.Entrypoint,
 		EntrypointOnlyDependencies:          persisted.EntrypointOnlyDependencies,
+		NativeManifest:                      persisted.NativeManifest,
 		ModuleName:                          persisted.ModuleName,
 		ModuleOriginalName:                  persisted.ModuleOriginalName,
 		EngineVersion:                       persisted.EngineVersion,

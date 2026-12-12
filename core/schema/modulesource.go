@@ -653,6 +653,17 @@ func (s *moduleSourceSchema) localModuleSource(
 			if err != nil {
 				return inst, fmt.Errorf("failed to parse module config: %w", err)
 			}
+			if modCfg.NativeManifest {
+				dangConfigPath := filepath.Join(defaultFindUpSourceRootDir, dangv2.ConfigFilename)
+				dangConfig, err := bk.ReadCallerHostFile(ctx, dangConfigPath)
+				if err != nil {
+					return inst, fmt.Errorf("failed to read %s: %w", dangConfigPath, err)
+				}
+				modCfg.Dependencies, _, err = dangv2.NativeModuleDependencies(dangConfigPath, dangConfig)
+				if err != nil {
+					return inst, err
+				}
+			}
 
 			namedDep, ok := modCfg.DependencyByName(localPath)
 			if ok {
@@ -1259,6 +1270,7 @@ func (s *moduleSourceSchema) initFromModConfig(configBytes []byte, src *core.Mod
 	// (manifest version 2): a Go module's generated entrypoint builds the
 	// module with dagger/go, which the module itself never calls.
 	src.EntrypointOnlyDependencies = modCfg.Entrypoint != nil && modCfg.SDK == nil
+	src.NativeManifest = modCfg.NativeManifest
 	src.IncludePaths = modCfg.Include
 	src.IncludeDeclared = modCfg.IncludeDeclared
 	src.CodegenConfig = modCfg.Codegen
@@ -1518,6 +1530,28 @@ func (s *moduleSourceSchema) loadConfiguredModuleSource(ctx context.Context, src
 	err = s.initFromModConfig(configContents, src)
 	if err != nil {
 		return err
+	}
+	if src.NativeManifest {
+		srcFS := core.NewModuleSourceFS(bk, src)
+		// Asked first: progress output shows a failed read's stat error, not this one.
+		_, found, err := srcFS.Exists(ctx, dangv2.ConfigFilename)
+		if err != nil {
+			return fmt.Errorf("module %q: find %s: %w", src.ModuleName, dangv2.ConfigFilename, err)
+		}
+		if !found {
+			return fmt.Errorf("module %q: a native module requires %s", src.ModuleName, dangv2.ConfigFilename)
+		}
+		dangConfig, err := srcFS.ReadFile(ctx, dangv2.ConfigFilename)
+		if err != nil {
+			return fmt.Errorf("module %q: read %s: %w", src.ModuleName, dangv2.ConfigFilename, err)
+		}
+		// The dang.toml version stands in for the engineVersion a native
+		// manifest lacks, so a source that stops reading dang.toml, as after
+		// an SDK change, keeps it rather than the oldest version.
+		src.ConfigDependencies, src.ConfigEngineVersion, err = dangv2.NativeModuleDependencies(dangv2.ConfigFilename, dangConfig)
+		if err != nil {
+			return fmt.Errorf("module %q: %w", src.ModuleName, err)
+		}
 	}
 
 	var eg errgroup.Group
@@ -1970,6 +2004,7 @@ func (s *moduleSourceSchema) moduleSourceWithSDK(
 		}
 		src.SDK.Source = args.Source
 	}
+	src.NativeManifest = src.NativeManifest && isDangSDKModule(src)
 
 	// Source paths and the SDK decide which dang.toml files the raw context
 	// includes. Rebuild that context even when switching away from Dang, so
@@ -3091,7 +3126,7 @@ func (s *moduleSourceSchema) loadModuleSourceConfig(
 	// A manifest v2 module's engine version comes from the dang.toml governing
 	// its entrypoint rather than from the manifest, so check it on the source.
 	engineVersion := modCfg.EngineVersion
-	if src.Entrypoint != nil {
+	if src.Entrypoint != nil || src.NativeManifest {
 		engineVersion = src.EngineVersion
 	}
 
@@ -3115,12 +3150,15 @@ func (s *moduleSourceSchema) loadModuleSourceConfig(
 func (s *moduleSourceSchema) buildModuleConfig(
 	src *core.ModuleSource,
 ) (*modules.ModuleConfigWithUserFields, error) {
-	if src.Entrypoint != nil {
+	if src.Entrypoint != nil || src.NativeManifest {
 		cfg := &modules.ModuleConfigWithUserFields{
 			ModuleConfig: modules.ModuleConfig{
 				Name:       src.ModuleOriginalName,
 				Entrypoint: src.Entrypoint,
 			},
+		}
+		if src.NativeManifest {
+			cfg.Entrypoint = &modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindNative}
 		}
 		// A version 2 manifest's own include, which replaces sources. A fat
 		// manifest's include, like its other pre-v2 fields, is not written.

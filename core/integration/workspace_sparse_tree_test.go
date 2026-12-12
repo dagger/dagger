@@ -245,6 +245,32 @@ func (WorkspaceSuite) TestGitWorkspaceLoadsWithoutItsWholeTree(ctx context.Conte
 	}
 }
 
+// TestGitWorkspaceNativeDangDependenciesWithoutItsWholeTree asserts that a
+// native Dang module of a Git workspace runs with the dependency its dang.toml
+// declares, without its whole tree: on a server that has lost a file outside
+// its modules, which any fetch of the whole tree needs.
+func (WorkspaceSuite) TestGitWorkspaceNativeDangDependenciesWithoutItsWholeTree(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	content := core.NewQuery(c).Directory().
+		WithNewFile("dagger.toml", "[modules.probe]\nsource = \".dagger/modules/probe\"\n").
+		WithNewFile(".dagger/modules/probe/dagger-module.toml", "name = \"probe\"\n\n[entrypoint]\nkind = \"native\"\n").
+		WithNewFile(".dagger/modules/probe/dang.toml", "[imports.Dagger]\ndagger = \"v1.0.0-beta.32\"\n\n[imports.Dagger.modules.dep]\nsource = \"../dep\"\n").
+		WithNewFile(".dagger/modules/probe/main.dang", "type Probe {\n  hello: String! {\n    \"hello from \" + dep.name\n  }\n}\n").
+		WithNewFile(".dagger/modules/dep/dagger.json", `{"name":"dep","sdk":{"source":"dang"}}`).
+		WithNewFile(".dagger/modules/dep/main.dang", "type Dep { pub name: String! { \"dep\" } }\n").
+		WithNewFile("outside/lost.txt", "lost "+rand.Text()+"\n")
+	_, partial := serveLossyGitRepo(ctx, t, c, content, "outside/lost.txt", "echo moved > outside/moved.txt")
+
+	out, err := core.NewQuery(c).Container().From(alpineImage).
+		WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
+		WithWorkdir("/empty").
+		With(workspaceSelectionDaggerCall("-W", partial+"@base", "probe", "hello")).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "hello from dep", strings.TrimSpace(out))
+}
+
 // TestGitWorkspaceEntrypointSourcesWithoutItsWholeTree asserts that a module
 // whose entrypoint's sources member reads files outside its own directory, as
 // the Go SDK's members read a repository's root module, loads and runs from a
