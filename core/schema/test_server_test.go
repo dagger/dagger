@@ -165,6 +165,10 @@ func (s *currentTypeDefsTestServer) MCPSessions(context.Context) (*core.MCPSessi
 	return nil, nil
 }
 
+func (s *currentTypeDefsTestServer) SessionSecrets(context.Context) (*core.SessionSecrets, error) {
+	return nil, nil
+}
+
 func (s *currentTypeDefsTestServer) OCIStore() content.Store { return nil }
 
 func (s *currentTypeDefsTestServer) DNS() *oci.DNSConfig { return &oci.DNSConfig{} }

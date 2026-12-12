@@ -204,6 +204,11 @@ type Server interface {
 	// The live MCP sessions for the current client's session
 	MCPSessions(context.Context) (*MCPSessions, error)
 
+	// The secret plaintexts the current client's session has resolved, to
+	// scrub from what it records outside an exec (LLM tool results). Nil
+	// when the session keeps none.
+	SessionSecrets(context.Context) (*SessionSecrets, error)
+
 	// The default platform for the engine as a whole
 	Platform() Platform
 

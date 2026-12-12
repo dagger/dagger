@@ -51,6 +51,7 @@ type mockServer struct {
 	attachables    map[string]*grpc.ClientConn
 	workspaceLock  *workspacepkg.Lock
 	lockWritable   bool
+	sessionSecrets *SessionSecrets
 }
 
 func (*mockServer) CurrentClientModules(context.Context) ([]WorkspaceClientModule, error) {
@@ -214,6 +215,10 @@ func (ms *mockServer) Services(context.Context) (*Services, error) { return nil,
 func (ms *mockServer) Agents(context.Context) (*AgentRuntimes, error) { return nil, nil }
 
 func (ms *mockServer) MCPSessions(context.Context) (*MCPSessions, error) { return nil, nil }
+
+func (ms *mockServer) SessionSecrets(context.Context) (*SessionSecrets, error) {
+	return ms.sessionSecrets, nil
+}
 
 func (ms *mockServer) Platform() Platform                  { return Platform{} }
 func (ms *mockServer) OCIStore() content.Store             { return nil }
