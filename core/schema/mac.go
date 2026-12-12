@@ -51,7 +51,7 @@ func (s macSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("arch").Doc("Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture."),
 				dagql.Arg("macOSVersion").Doc("Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly."),
-				dagql.Arg("xcodeVersion").Doc("Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional."),
+				dagql.Arg("xcodeVersion").Doc("Exact Xcode release, such as 16.4. The managed VM installs it on first use. Initial setup can require Apple sign-in on the VM host. Omit to skip Xcode setup."),
 			),
 	}.Install(srv)
 	dagql.Fields[*core.Mac]{

@@ -156,9 +156,16 @@ The example binds two Linux HTTP services to one Mac command. Both services list
 
 ## Run iOS checks
 
-The [Counter app](fixtures/ios) has four UI tests. Its shared Xcode scheme selects [one test plan](fixtures/ios/Counter.xctestplan). Each test saves a screenshot.
+For automatic Xcode and simulator setup, use the [Xcode module and Counter sample](https://github.com/dagger/apple/tree/xcode-dev/xcode#try-the-sample-app). A plain `mac()` skips Xcode. To install and check a specific version on a managed VM, run this command in a terminal on the VM host.
 
-[Configure the Mac provider](../../docs/design/native-macos.md#xcode-setup) with Xcode 16.4 and a compatible iOS simulator runtime. The [example settings](fixtures/ios/dagger.toml) select macOS 15 and Xcode 16.4. Run these commands from the repository root.
+```sh
+dagger --progress=tty -m core api call mac --xcode-version=16.4 \
+  with-exec --args=/usr/bin/xcodebuild,-version stdout
+```
+
+The local [Counter app](fixtures/ios) has four UI tests. Its shared Xcode scheme selects [one test plan](fixtures/ios/Counter.xctestplan). Each test saves a screenshot.
+
+This local example uses [host-supplied installers](../../docs/design/native-macos.md#use-local-installers) for Xcode 16.4 and the iOS simulator runtime. The [example settings](fixtures/ios/dagger.toml) select macOS 15 and Xcode 16.4. Run these commands from the repository root.
 
 ```sh
 cd examples/native-mac/fixtures/ios

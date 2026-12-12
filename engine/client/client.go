@@ -131,6 +131,7 @@ type Params struct {
 	InteractiveCommand []string
 
 	WithTerminal terminal.WithTerminalFunc
+	HostTerminal mac.HostTerminalFunc
 
 	DesktopCredentials mac.DesktopCredentialsHandler
 
@@ -788,7 +789,7 @@ func (c *Client) sessionAttachables(ctx context.Context) ([]SessionAttachable, e
 		return c.hostPolicy.attachables(ctx)
 	}
 
-	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials)
+	macProvider, err := mac.NewVMHostAttachable(trace.ContextWithSpan(c.internalCtx, trace.SpanFromContext(ctx)), c.clientMetadata().ClientStableID, c.Params.DesktopCredentials, c.Params.HostTerminal)
 	if err != nil {
 		return nil, err
 	}

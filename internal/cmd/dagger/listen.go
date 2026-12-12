@@ -25,12 +25,16 @@ var apiListenCmd = newListenCmd(true)
 var listenCmd = newListenCmd(true)
 
 func newListenCmd(hidden bool) *cobra.Command {
+	run := optionalModCmdWrapper(Listen, os.Getenv("DAGGER_SESSION_TOKEN"))
 	cmd := &cobra.Command{
 		Use:     "listen [options]",
 		Aliases: []string{"l"},
-		RunE:    optionalModCmdWrapper(Listen, os.Getenv("DAGGER_SESSION_TOKEN")),
-		Hidden:  hidden,
-		Short:   "Starts the engine server",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SetContext(withoutHostTerminal(cmd.Context()))
+			return run(cmd, args)
+		},
+		Hidden: hidden,
+		Short:  "Starts the engine server",
 		Annotations: map[string]string{
 			showFinalProgressKey: "true",
 		},

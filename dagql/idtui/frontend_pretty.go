@@ -3847,10 +3847,14 @@ func (fe *frontendPretty) Background(cmd ExecCommand, raw bool) error {
 		return fmt.Errorf("running a terminal without the TUI is not supported")
 	}
 	errs := make(chan error, 1)
-	fe.backgroundReq <- backgroundRequest{
+	select {
+	case <-fe.quit:
+		return fmt.Errorf("the TUI has stopped")
+	case fe.backgroundReq <- backgroundRequest{
 		cmd:  cmd,
 		raw:  raw,
 		done: errs,
+	}:
 	}
 	return <-errs
 }

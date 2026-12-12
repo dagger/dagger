@@ -79,6 +79,12 @@ func TestSharedContainerFromSystemSnapshot(t *testing.T) {
 	require.True(t, config.sharedContainer)
 	require.True(t, config.actionStateRoot)
 
+	// A module can install CoreSimulator into an Xcode system snapshot.
+	machine.Xcode = &xcodeSetup{}
+	p.machines[env.Id] = machine
+	_, shared = p.sharedMachine(ctx, request)
+	require.False(t, shared)
+
 	denied, env := actionPinTestEnvironment(t, "host", actionPinTestCua, false)
 	request.Environment = env.Id
 	_, shared = denied.sharedMachine(ctx, request)

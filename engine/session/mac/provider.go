@@ -978,9 +978,9 @@ func (p *Provider) sharedMachine(ctx context.Context, r *LeaseRequest) (machine,
 	}
 	m, _, err := p.lookup(r.Environment, r.State)
 	if r.PrivateMachine {
-		// CoreSimulator writes per-user state outside the workspace. Run
-		// simulator jobs in independent forks of the prepared image.
-		if m.Xcode != nil && m.Xcode.SimulatorRuntime != "" {
+		// CoreSimulator writes outside the workspace. A runtime can come
+		// from the host configuration or a module's withSystemExec snapshot.
+		if m.Xcode != nil && (m.Xcode.SimulatorRuntime != "" || r.State != "") {
 			return machine{}, false
 		}
 		if err != nil || m.Provider != "cua" || (r.State != "" && p.snapshotRecord(r.State).Environment != "") ||

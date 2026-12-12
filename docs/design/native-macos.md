@@ -560,7 +560,22 @@ Granular Swift Build integration is a later optimization. It is not a requiremen
 
 ### Xcode setup
 
-For the [iOS example](../../examples/native-mac/fixtures/ios), supply the Xcode 16.4 archive and an iOS 18.5 simulator disk image on the physical Mac that runs the VMs. Use [Apple’s Xcode downloads](https://developer.apple.com/download/all/) and [simulator download instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components). An existing Xcode installation can export the runtime with `xcodebuild -downloadPlatform iOS -buildVersion 18.5 -exportPath /path/to/downloads`.
+A plain `mac()` skips Xcode. Set `xcodeVersion` to an exact release. The provider selects the macOS image and Xcode build before the cache lookup. The [release list](../../engine/session/mac/xcode_download.go) covers Xcode 16 on macOS 15.3.1 and Xcode 26 on macOS 26.5.2. Omit `macOSVersion` to let Dagger select the compatible image.
+
+On the first cache miss, Dagger looks for a stopped VM snapshot. If none exists, it uses a cached installer or downloads [Xcodes](https://github.com/XcodesOrg/xcodes/releases/tag/2.2.1) and verifies its SHA-256 digest. The VM host prompts you to review and accept the [Xcode license](https://www.apple.com/legal/sla/docs/xcode.pdf). Xcodes handles Apple sign-in and downloads the archive. The prompt and sign-in stay on the host. The VM verifies the Apple signature, installs Xcode, and checks the version and build before Dagger saves the snapshot.
+
+For SSH, CI, or a first call to `terminal()`, run this once in a local terminal on the Mac that runs the VMs. Use the same macOS account and leave `DAGGER_MAC_HOST` unset.
+
+```sh
+dagger --progress=tty -m core api call mac --xcode-version=16.4 \
+  with-exec --args=/usr/bin/xcodebuild,-version stdout
+```
+
+The [Xcode module](https://github.com/dagger/apple/tree/xcode-dev/xcode) reads `.xcode-version` in the project. Its `xcodeVersion` setting takes precedence. For test execution it prepares the [iOS simulator runtime](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) with `withSystemExec` before adding the test products. Changes to the project can reuse that snapshot. Each test batch starts from an independent copy.
+
+#### Use local installers
+
+For offline setup, supply an [Xcode archive](https://developer.apple.com/download/all/) and optionally an iOS runtime disk image. For Xcode 16.4, export the runtime with `xcodebuild -downloadPlatform iOS -buildVersion 18.5 -exportPath /path/to/downloads`.
 
 Add this entry to the VM host’s Dagger user configuration. Replace the paths and SHA-256 values. Use `shasum -a 256` on the trusted installers. Set `licenseAccepted` to true only if you have reviewed and accepted the applicable Xcode license and authorize Dagger to record that acceptance in the VM.
 
@@ -570,6 +585,7 @@ os = "macos"
 provider = "cua"
 macOSVersion = "15"
 xcodeVersion = "16.4"
+allowRoot = true # Authorize withSystemExec for simulator setup.
 allowTerminal = true
 memory = "16GiB"
 
@@ -583,7 +599,7 @@ licenseAccepted = false
 
 The first command that requests this Xcode version checks the installer hashes, installs Xcode and the runtime inside a private VM, and saves a stopped VM snapshot. The installers stay on the VM host. Changing an installer digest selects a new snapshot. Omit both runtime settings for macOS builds that do not need a simulator.
 
-A command that selects an environment with a simulator runtime gets its own VM fork. CoreSimulator writes outside the workspace. Concurrent batches use separate VM slots. A plain `mac()` call skips Xcode setup and can share its VM.
+CoreSimulator writes outside the workspace. Commands that use a configured runtime or an Xcode system snapshot get a private VM. Concurrent batches use separate VM slots.
 
 ## 13. Prototype plan
 

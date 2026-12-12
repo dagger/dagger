@@ -234,7 +234,7 @@ func TestSessionClosedByEngineReportsCause(t *testing.T) {
 func TestEngineDisconnectClosesSSHMacProvider(t *testing.T) {
 	t.Setenv("DAGGER_MAC_HOST", "test-mac")
 	t.Setenv("PATH", t.TempDir())
-	host, err := mac.NewVMHostAttachable(t.Context(), "test", nil)
+	host, err := mac.NewVMHostAttachable(t.Context(), "test", nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = host.Close() })
 

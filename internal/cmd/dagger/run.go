@@ -139,7 +139,7 @@ func Run(cmd *cobra.Command, args []string) error {
 }
 
 func run(cmd *cobra.Command, args []string) error {
-	ctx := cmd.Context()
+	ctx := withoutHostTerminal(cmd.Context())
 
 	u, err := uuid.NewRandom()
 	if err != nil {

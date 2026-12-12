@@ -48,6 +48,36 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 	if selector == "" {
 		selector = m.MacOSVersion
 	}
+	version := req.GetXcodeVersion()
+	if version == "" {
+		m.Xcode, m.XcodeVersion, m.XcodeBuild = nil, "", ""
+	} else if !req.GetPrivateMachine() || m.XcodeVersion != "" && m.XcodeVersion != version {
+		return machine{}, status.Errorf(codes.NotFound, "no matching managed VM for Xcode %q", version)
+	} else if m.Xcode != nil {
+		if m.XcodeVersion == "" {
+			return machine{}, status.Error(codes.InvalidArgument, "set xcodeVersion for the configured Xcode archive")
+		}
+		if err := m.Xcode.validate(); err != nil {
+			return machine{}, status.Error(codes.InvalidArgument, err.Error())
+		}
+	} else {
+		build, ok := managedXcodeBuilds[version]
+		if !ok {
+			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Select a supported release or configure machines.xcode on the VM host", version)
+		}
+		// Of the two managed images, only Sequoia supports Xcode 16
+		// and only Tahoe supports Xcode 26.
+		compatible := "26"
+		if strings.HasPrefix(version, "16.") {
+			compatible = "15"
+		}
+		if selector == "" {
+			selector = compatible
+		} else if selector != compatible && !strings.HasPrefix(selector, compatible+".") {
+			return machine{}, status.Errorf(codes.NotFound, "Xcode %s requires the managed macOS %s image. Remove macOSVersion or select %s", version, compatible, compatible)
+		}
+		m.Xcode, m.XcodeVersion, m.XcodeBuild = &xcodeSetup{}, version, build
+	}
 	image, err := ResolveCUAImageForHost(selector, runtime.GOOS, runtime.GOARCH, hostVersion)
 	if err != nil {
 		return machine{}, status.Error(codes.NotFound, err.Error())
@@ -56,28 +86,8 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 		return machine{}, status.Errorf(codes.NotFound, "managed macOS image %q does not match the configured version %q", image.OSVersion, m.MacOSVersion)
 	}
 	m.Image, m.Revision = image.Reference, cuaPreparationRevision
-	if m.Xcode != nil && req.GetXcodeVersion() == "" {
-		// An ordinary mac() call should still use the plain, shareable VM.
-		m.Xcode, m.XcodeVersion, m.XcodeBuild = nil, "", ""
-	}
 	if x := m.Xcode; x != nil {
-		if !req.GetPrivateMachine() || m.XcodeVersion == "" {
-			return machine{}, status.Error(codes.InvalidArgument, "Xcode setup requires a private Mac VM and a configured xcodeVersion")
-		}
-		if err := x.validate(); err != nil {
-			return machine{}, status.Error(codes.InvalidArgument, err.Error())
-		}
-		image.XcodeVersion, image.XcodeBuild = m.XcodeVersion, m.XcodeBuild
 		m.Revision = actionStateHash(m.Revision, installXcodeScript, x.ArchiveSHA256, x.SimulatorRuntimeSHA256)
-	}
-	for _, version := range []string{req.GetXcodeVersion(), m.XcodeVersion} {
-		if version != "" && version != image.XcodeVersion {
-			available := image.XcodeVersion
-			if available == "" {
-				available = "none verified"
-			}
-			return machine{}, status.Errorf(codes.NotFound, "managed macOS image %s does not provide Xcode %q (available Xcode: %s). Configure machines.xcode on the VM host or select a prepared VM", image.OSVersion, version, available)
-		}
 	}
 	if m.Memory != "" {
 		const mib = 1 << 20
@@ -88,11 +98,13 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 		m.Memory, m.MemoryMiB = "", uint64(bytes/mib)
 	}
 	m.MacOSVersion, m.MacOSBuild = image.OSVersion, image.OSBuild
-	m.XcodeVersion, m.XcodeBuild = image.XcodeVersion, image.XcodeBuild
 	return m, nil
 }
 
 type cuaMachines struct {
+	hostTerminal  HostTerminalFunc
+	declinedXcode sync.Map // build IDs declined during this session
+
 	mu   sync.Mutex
 	dir  string
 	host *cuaBootstrap

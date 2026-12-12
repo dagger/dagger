@@ -72,7 +72,7 @@ func EngineSession(cmd *cobra.Command, args []string) error {
 	// see https://pkg.go.dev/os/signal#hdr-SIGPIPE for more info
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
-	ctx := cmd.Context()
+	ctx := withoutHostTerminal(cmd.Context())
 	if silent {
 		// SDK callers with no progress consumer use silent sessions. Keep the
 		// frontend lifecycle, but do not install its retaining dagui exporters;
