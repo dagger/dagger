@@ -356,18 +356,22 @@ func TestChecksumFilteredRefusesADigestOfAnotherAlgorithm(t *testing.T) {
 	assert.Equal(t, got, want)
 }
 
-// syncedInfo is what a sync hands HandleChange for an entry: its stat and its
-// digest.
+// syncedInfo is what a sync hands HandleChange for an entry: its stat, its
+// digest, and whether the change says the digest covers the entry's content.
 type syncedInfo struct {
 	*statInfo
-	dgst digest.Digest
+	dgst   digest.Digest
+	covers bool
 }
 
 func (s syncedInfo) Digest() digest.Digest { return s.dgst }
 
+func (s syncedInfo) ContentHashed() bool { return s.covers }
+
 // syncEntry hands HandleChange the entry at rel of root, as a sync does. The
-// digest of a file is of its content. That of a hard link is of the link's stat,
-// which the sender sends with no size, and nothing of the content.
+// digest of a file is of its content. That of a hard link a sync made is of the
+// link's stat, which the sender sends with no size, and nothing of the content,
+// and the change does not say it covers the content.
 func syncEntry(t *testing.T, cc *cacheContext, root, rel, hardLinkTo string) {
 	t.Helper()
 	fp := filepath.Join(root, rel)
@@ -392,7 +396,7 @@ func syncEntry(t *testing.T, cc *cacheContext, root, rel, hardLinkTo string) {
 		dgst, err = prepareDigest(fp, rel, fi)
 		assert.NilError(t, err)
 	}
-	assert.NilError(t, cc.HandleChange(fsutil.ChangeKindAdd, "/"+rel, syncedInfo{&statInfo{stat}, dgst}, nil))
+	assert.NilError(t, cc.HandleChange(fsutil.ChangeKindAdd, "/"+rel, syncedInfo{&statInfo{stat}, dgst, hardLinkTo == ""}, nil))
 }
 
 // A hard link's record is answered when a sync found its source, and not when it
@@ -463,6 +467,37 @@ func TestChecksumFilteredOfAHardLink(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A hard link whose change says its digest covers the content is answered
+// whether or not its source is found: a file that was not changed since an
+// earlier sync has the digest of its content in an extended attribute, which a
+// link to it shares.
+func TestChecksumFilteredOfAHardLinkWithTheDigestOfItsContent(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	assert.NilError(t, os.Chmod(src, 0o755))
+	writeFile(t, src, "a", "content of a")
+	assert.NilError(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
+
+	cc := newTestCacheContext(t)
+	syncEntry(t, cc, src, "a", "")
+	// b is the link a sync read the digest of from the file, and names a source
+	// that this sync has no entry for.
+	fp := filepath.Join(src, "b")
+	fi, err := os.Lstat(fp)
+	assert.NilError(t, err)
+	stat := &fstypes.Stat{Path: "b", Mode: uint32(fi.Mode()), ModTime: fi.ModTime().UnixNano(), Linkname: "elsewhere/a"}
+	assert.NilError(t, setUnixOpt(fp, fi, stat))
+	dgst, err := prepareDigest(fp, "b", fi)
+	assert.NilError(t, err)
+	assert.NilError(t, cc.HandleChange(fsutil.ChangeKindAdd, "/b", syncedInfo{&statInfo{stat}, dgst, true}, nil))
+
+	filter := layercopy.Filter{Include: []string{"b"}}
+	got, err := cc.checksumFiltered(ctx, bindMountable{src}, "/", filter, emptyHeader(t))
+	assert.NilError(t, err)
+	want, _ := copyDigest(t, src, filter)
+	assert.Equal(t, got, want)
 }
 
 // A file or symlink record is answered only when it says its digest covers the

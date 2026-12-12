@@ -3,6 +3,7 @@ package filesync
 import (
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,49 +44,141 @@ func TestLocalCopyOnlyPaths(t *testing.T) {
 
 // A hard link names its source by a path relative to the directory the sync
 // walks, while the content hasher's paths are relative to the directory the sync
-// copies, so the link's name has to be relative to that too, or it finds a
-// different file of the copy, or none.
-func TestHandledStatRebasesALinkName(t *testing.T) {
+// copies, so the link's name is cut by that as the path of the change is, or it
+// finds a different file of the copy, or none. The name is the one this sync
+// gave, and not the one in the change the cache applied, which another sync may
+// have made.
+func TestHandledStatCutsTheLinkNameOfThisSync(t *testing.T) {
 	t.Parallel()
 
-	link := func(mode os.FileMode, linkname string) *HashedStatInfo {
+	applied := func(mode os.FileMode, linkname string) *HashedStatInfo {
 		return &HashedStatInfo{
-			StatInfo: StatInfo{Stat: &types.Stat{Path: "sub/b", Mode: uint32(mode), Linkname: linkname}},
-			dgst:     digest.FromString("the attributes"),
+			StatInfo:      StatInfo{Stat: &types.Stat{Path: "sub/b", Mode: uint32(mode), Linkname: linkname}},
+			dgst:          digest.FromString("the attributes"),
+			contentHashed: true,
 		}
 	}
 	for _, tc := range []struct {
-		name     string
+		name string
+		// copyPath is the directory the sync copies.
 		copyPath string
-		stat     *HashedStatInfo
-		want     string
+		// own is the link name in this sync's stat, and applied the one in the
+		// applied change.
+		own, applied string
+		appliedMode  os.FileMode
+		want         string
 	}{
-		{"a source in the copy", "sub", link(0o644, "sub/a"), "a"},
-		{"a source in a directory of the copy", "sub", link(0o644, "sub/d/a"), "d/a"},
-		{"a source in the copy of a nested path", "a/b", link(0o644, "a/b/c/x"), "c/x"},
-		{"a source outside the copy", "sub", link(0o644, "other/x"), "../other/x"},
-		{"a source whose directory starts as the copy's does", "sub", link(0o644, "sub2/a"), "../sub2/a"},
-		{"a source in a parent of the copy", "sub/deep", link(0o644, "sub/a"), "../sub/a"},
-		{"no copy path", "", link(0o644, "sub/a"), "sub/a"},
-		{"the root as the copy path", "/", link(0o644, "sub/a"), "sub/a"},
-		{"a symlink, whose name is its target", "sub", link(0o777|os.ModeSymlink, "../elsewhere"), "../elsewhere"},
-		{"a file that is no link", "sub", link(0o644, ""), ""},
+		{"a source in the copy", "sub", "sub/a", "sub/a", 0o644, "/a"},
+		{"a source in a directory of the copy", "sub", "sub/d/a", "sub/d/a", 0o644, "/d/a"},
+		{"a source in the copy of a nested path", "a/b", "a/b/c/x", "a/b/c/x", 0o644, "/c/x"},
+		{"a source outside the copy", "sub", "other/x", "other/x", 0o644, "../other/x"},
+		{"a source outside the copy that its pattern matches", "sub*", "sub!/a", "sub!/a", 0o644, "../sub!/a"},
+		{"a source in a parent of the copy", "sub/deep", "sub/a", "sub/a", 0o644, "../sub/a"},
+		{"no copy path", "", "sub/a", "sub/a", 0o644, "sub/a"},
+		{"the name of another sync's change", "", "a", "sub/a", 0o644, "a"},
+		{"the name of another sync's change, with a copy path", "sub", "sub/a", "other/a", 0o644, "/a"},
+		{"this sync's file is no link", "", "", "sub/a", 0o644, ""},
+		{"a symlink, whose name is its target", "sub", "../elsewhere", "../elsewhere", 0o777 | os.ModeSymlink, "../elsewhere"},
+		{"a file that is no link", "sub", "", "", 0o644, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			before := *tc.stat.Stat
+			change := applied(tc.appliedMode, tc.applied)
+			before := *change.Stat
 			local := &localFS{copyPath: tc.copyPath}
 
-			got := local.handledStat(tc.stat)
+			got := local.handledStat(change, &types.Stat{Path: "sub/b", Mode: uint32(tc.appliedMode), Linkname: tc.own})
 
 			assert.Equal(t, got.Linkname, tc.want)
-			assert.Equal(t, got.Digest(), tc.stat.Digest())
+			assert.Equal(t, got.Digest(), change.Digest())
+			assert.Equal(t, got.ContentHashed(), true)
 			assert.Equal(t, got.Stat.Path, before.Path)
 			assert.Equal(t, got.Stat.Mode, before.Mode)
 			// the stat the change cache shares is not changed
-			assert.DeepEqual(t, *tc.stat.Stat, before)
+			assert.DeepEqual(t, *change.Stat, before)
 		})
 	}
+}
+
+// The change that makes a hard link is cached for every sync of the client's
+// files while one holds it, and carries the name that the sync that made it gave
+// to the link's source. That name is relative to the directory that sync reads.
+// A sync of another directory, one inside it, takes the cached change and must
+// not read the source's name from it: the other sync's name for the same file
+// is a different path, and names another file of this one's tree.
+func TestSyncOfAHardLinkAnotherSyncHolds(t *testing.T) {
+	ctx := context.Background()
+	repo := writeTree(t, map[string]string{
+		"sub/a":     "the bytes of the link and its source",
+		"sub/sub/a": "an unrelated file of the same directory",
+	})
+	assert.NilError(t, os.Link(filepath.Join(repo, "sub", "a"), filepath.Join(repo, "sub", "b")))
+
+	snapshotter, err := native.NewSnapshotter(t.TempDir())
+	assert.NilError(t, err)
+	t.Cleanup(func() {
+		assert.NilError(t, snapshotter.Close())
+	})
+	cacheManager, err := bkcache.NewSnapshotManager(bkcache.SnapshotManagerOpt{
+		Snapshotter:   bkcontainerd.NewSnapshotter("native", snapshotter, "filesync-test"),
+		MountPoolRoot: t.TempDir(),
+	})
+	assert.NilError(t, err)
+	t.Cleanup(func() {
+		assert.NilError(t, cacheManager.Close())
+	})
+
+	// The mirror has the directories of the client's path, as a sync of them
+	// leaves it.
+	mirrorRoot := t.TempDir()
+	assert.NilError(t, os.MkdirAll(filepath.Join(mirrorRoot, "repo", "sub"), 0o755))
+	mirror := NewMirrorSharedState(mirrorRoot)
+	outer, err := newLocalFS(mirror, "repo", nil, nil, nil, "")
+	assert.NilError(t, err)
+	inner, err := newLocalFS(mirror, "repo/sub", nil, nil, nil, "")
+	assert.NilError(t, err)
+
+	// The outer sync reads the repository, and gives b the name sub/a for its
+	// source. Its change of b stays held, as it does while the sync is going on.
+	outerFS, err := fsutil.NewFS(repo)
+	assert.NilError(t, err)
+	outerRef, _, err := outer.Sync(ctx, readFS{outerFS}, cacheManager, false)
+	assert.NilError(t, err)
+	assert.NilError(t, outerRef.Release(ctx))
+	var link *types.Stat
+	assert.NilError(t, outerFS.Walk(ctx, "", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		// the walk names a link's source by the file it has seen before
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if path == "sub/b" {
+			link = info.Sys().(*types.Stat)
+		}
+		return nil
+	}))
+	assert.Assert(t, link != nil)
+	assert.Equal(t, link.Linkname, "sub/a")
+	held, err := outer.Hardlink(ctx, ChangeKindAdd, "sub/b", link)
+	assert.NilError(t, err)
+	t.Cleanup(held.release)
+
+	// The inner sync reads the directory sub, where the same link has the
+	// source a.
+	innerFS, err := fsutil.NewFS(filepath.Join(repo, "sub"))
+	assert.NilError(t, err)
+	innerRef, _, err := inner.Sync(ctx, readFS{innerFS}, cacheManager, false)
+	assert.NilError(t, err)
+	t.Cleanup(func() { assert.NilError(t, innerRef.Release(ctx)) })
+
+	a, err := bkcontenthash.Checksum(ctx, innerRef, "/a", bkcontenthash.ChecksumOpts{})
+	assert.NilError(t, err)
+	b, err := bkcontenthash.Checksum(ctx, innerRef, "/b", bkcontenthash.ChecksumOpts{})
+	assert.NilError(t, err)
+	assert.Equal(t, b, a, "the link has the digest of its own source")
 }
 
 // Regression: with "foo/" ignored but "!foo/bar.txt" re-included, Sync skipped
