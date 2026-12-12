@@ -37,10 +37,10 @@ import (
 //     mishandles when it skips what is below a directory;
 //   - a selected entry whose digest is not a SHA-256, as a snapshot saved before
 //     the engine's digests were so has them, which the copy would hash again;
-//   - a selected file whose record does not say its digest covers the content
-//     (CacheRecord.ContentHashed): the digest of a hard link whose source a sync
-//     did not see is of its attributes alone, and the records an older engine
-//     saved do not say.
+//   - a selected file or symlink whose record does not say its digest covers
+//     its content (CacheRecord.ContentHashed): the digest of a hard link whose
+//     source a sync did not find is of its attributes alone, and the records an
+//     older engine saved do not say.
 func ChecksumFiltered(ctx context.Context, ref cache.ImmutableRef, root string, filter layercopy.Filter, rootHeader digest.Digest) (digest.Digest, error) {
 	if ref == nil {
 		return "", errors.New("checksum filtered: nil snapshot")
@@ -119,7 +119,7 @@ func (cc *cacheContext) checksumFiltered(ctx context.Context, mountable cache.Mo
 		if cr.Digest.Algorithm() != digest.SHA256 {
 			return "", errors.Errorf("checksum filtered: the digest of %q is a %s", convertKeyToPath(key), cr.Digest.Algorithm())
 		}
-		if cr.Type == CacheRecordTypeFile && !cr.ContentHashed {
+		if (cr.Type == CacheRecordTypeFile || cr.Type == CacheRecordTypeSymlink) && !cr.ContentHashed {
 			return "", errors.Errorf("checksum filtered: the digest of %q is not known to cover its content", convertKeyToPath(key))
 		}
 		return cr.Digest, nil

@@ -60,11 +60,11 @@ type CacheRecord struct {
 	Type     CacheRecordType                            `protobuf:"varint,2,opt,name=type,proto3,enum=contenthash.CacheRecordType" json:"type,omitempty"`
 	Linkname string                                     `protobuf:"bytes,3,opt,name=linkname,proto3" json:"linkname,omitempty"`
 	// content_hashed says that the digest of a file covers the file's content,
-	// which the engine read, or which a sync hashed as it wrote the file. A file
-	// record without it has a digest that nothing says covers the content: a
-	// sync leaves one for a hard link whose source it did not see, with a digest
-	// of the link's attributes, and an engine saved every record so before this
-	// field.
+	// or the digest of a symlink its target, which the engine read, or which a
+	// sync hashed as it wrote the entry. A file or symlink record without it has
+	// a digest that nothing says covers the content: a sync leaves one for a
+	// hard link whose source it did not find, with a digest of the link's
+	// attributes, and an engine saved every record so before this field.
 	ContentHashed bool `protobuf:"varint,4,opt,name=content_hashed,json=contentHashed,proto3" json:"content_hashed,omitempty"`
 }
 

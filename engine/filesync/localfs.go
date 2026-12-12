@@ -162,6 +162,34 @@ func (mirrorChainFS) Open(string) (io.ReadCloser, error) {
 	return nil, errors.New("the parent directory sync reads no files")
 }
 
+// handledStat is stat as the content hasher takes it. The hasher's paths are
+// relative to the directory the sync copies (copyPath), while the stat's own are
+// relative to the directory it syncs. The name that a hard link has of its
+// source is a path of the second kind, so it is made relative to copyPath as the
+// path of the change is. The name of a source outside copyPath begins with
+// "../", which the hasher knows to be no entry of its tree.
+//
+// It makes a copy of the stat to change, because the change cache gives the
+// same stat to every sync that has the change.
+func (local *localFS) handledStat(stat *HashedStatInfo) *HashedStatInfo {
+	if stat == nil || stat.Stat == nil || stat.Linkname == "" || stat.Mode()&os.ModeSymlink != 0 {
+		return stat
+	}
+	base := cleanLocalCopyPath(local.copyPath)
+	if base == "" {
+		return stat
+	}
+	linkname := cleanLocalCopyPath(stat.Linkname)
+	if rel, ok := strings.CutPrefix(linkname, base+string(filepath.Separator)); ok {
+		linkname = rel
+	} else {
+		linkname = ".." + string(filepath.Separator) + linkname
+	}
+	rebased := *stat.Stat
+	rebased.Linkname = linkname
+	return &HashedStatInfo{StatInfo: StatInfo{Stat: &rebased}, dgst: stat.dgst}
+}
+
 func localCopyOnlyPaths(only map[string]struct{}, basePath string) map[string]struct{} {
 	filtered := make(map[string]struct{}, len(only))
 	basePath = cleanLocalCopyPath(basePath)
@@ -332,7 +360,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 		if doHandle {
 			relPathFound.Store(true)
 			applied := appliedChange.result()
-			if err := cacheCtx.HandleChange(applied.kind, dir, applied.stat, nil); err != nil {
+			if err := cacheCtx.HandleChange(applied.kind, dir, local.handledStat(applied.stat), nil); err != nil {
 				return fmt.Errorf("failed to handle change in content hasher: %w", err)
 			}
 		}
@@ -434,7 +462,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 				if doHandle {
 					relPathFound.Store(true)
 					applied := appliedChange.result()
-					if err := cacheCtx.HandleChange(applied.kind, path, applied.stat, nil); err != nil {
+					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
 						return fmt.Errorf("failed to handle change in content hasher: %w", err)
 					}
 				}
@@ -464,7 +492,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 				if doHandle {
 					relPathFound.Store(true)
 					applied := appliedChange.result()
-					if err := cacheCtx.HandleChange(applied.kind, path, applied.stat, nil); err != nil {
+					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
 						return fmt.Errorf("failed to handle change in content hasher: %w", err)
 					}
 				}
@@ -531,7 +559,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 					if doHandle {
 						relPathFound.Store(true)
 						applied := appliedChange.result()
-						if err := cacheCtx.HandleChange(applied.kind, path, applied.stat, nil); err != nil {
+						if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
 							return fmt.Errorf("failed to handle change in content hasher: %w", err)
 						}
 					}
@@ -590,7 +618,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 			if doHandle {
 				relPathFound.Store(true)
 				applied := appliedChange.result()
-				if err := cacheCtx.HandleChange(applied.kind, path, applied.stat, nil); err != nil {
+				if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
 					return fmt.Errorf("failed to handle change in content hasher: %w", err)
 				}
 			}
@@ -623,7 +651,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 		if doHandle {
 			relPathFound.Store(true)
 			applied := appliedChange.result()
-			if err := cacheCtx.HandleChange(applied.kind, path, applied.stat, nil); err != nil {
+			if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
 				return nil, "", fmt.Errorf("failed to handle change in content hasher: %w", err)
 			}
 		}

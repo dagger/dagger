@@ -334,6 +334,32 @@ func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
 		}
 	})
 
+	// The sync gives the link the name of its source from the root of the
+	// repository, sub/a, and the import has the source as a. A file or a link
+	// the import has at sub/a is not the source, and is not what the link's
+	// digest comes from.
+	for _, other := range []struct {
+		name string
+		make func(t *testctx.T, path string)
+	}{
+		{"a file", func(t *testctx.T, path string) { write(t, path, "the same in both") }},
+		{"a symlink", func(t *testctx.T, path string) { require.NoError(t, os.Symlink("nowhere", path)) }},
+	} {
+		t.Run("a link to a file the import copies, with "+other.name+" at the name the sync gives it", func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			for range 2 {
+				_, sub := checkout(t)
+				content := text()
+				write(t, filepath.Join(sub, "a"), content)
+				require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+				require.NoError(t, os.MkdirAll(filepath.Join(sub, "sub"), 0o755))
+				other.make(t, filepath.Join(sub, "sub", "a"))
+				imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+				check(ctx, t, c, imported, content)
+			}
+		})
+	}
+
 	t.Run("a link to a file the import leaves out", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		for i := range 2 {
