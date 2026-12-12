@@ -35,14 +35,18 @@ var (
 	}{}))}
 )
 
-// observedDroppedKeyBytes is what a name in observedListsDropped takes, twice
-// its slot, which is what the tables of a map of a few hundred names take of
-// each (the model gives 1.5 to 2.3 times the slots there). That map is counted
-// by its names, not by the model of its tables, because the removal of a record
-// can add a name to it and the prune is credited what that removal frees: a name
-// that costs the same whatever the map's length comes out of the credit as an
-// exact amount, and a step of the model at some length could not. The map holds
-// the lists the cache dropped since the last save, which are few.
+// observedDroppedKeyBytes is what the slot of a name in observedListsDropped
+// takes, twice the slot's size, which is what the model's tables of a few
+// hundred names take of each name (1.5 to 2.3 times the slots). It does not
+// count the name's string: the key keeps alive the digest of the list, which the
+// record that named it counted and the estimate gave back when the record went,
+// so a name that waits for a save takes about 130 bytes in all, and the term
+// counts fewer. The names are few, those of the lists dropped since the last
+// save. The map is counted by its names, not by the model of its tables,
+// because the removal of a record can add a name to it and the prune is credited
+// what that removal frees: a name that costs the same whatever the map's length
+// comes out of the credit as an exact amount, and a step of the model at some
+// length could not.
 const observedDroppedKeyBytes = 2 * int64(unsafe.Sizeof(struct {
 	name digest.Digest
 	drop uint64

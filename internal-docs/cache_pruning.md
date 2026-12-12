@@ -1103,7 +1103,8 @@ records name and a list is counted once.
   `observedLists`, as the usage maps are counted, and nothing for a map that holds
   nothing. `observedListsDropped` is counted by its names, `observedDroppedKeyBytes`
   each (twice a slot, which is what the model's tables of a few hundred names take
-  of each), because the removal of a result can add a name to it, and the credit
+  of each; the string of the key, which the record that held it counted, is not
+  counted again), because the removal of a result can add a name to it, and the credit
   of a prune must be able to take that out as an exact amount (below). All four
   maps are among the graph's maps that a prune rebuilds (`Map slack` below, and the
   rebuild section above), so they come back to their lengths after a prune.
