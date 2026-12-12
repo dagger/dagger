@@ -132,6 +132,9 @@ type observedList struct {
 	saved []byte
 	// records counts the records of entries that name the list.
 	records int
+	// bytes is what the list took in the estimate when the cache made it
+	// (observedListBytes), and what dropping it gives back.
+	bytes int64
 	// captured is set when the database may hold the list: it was read from
 	// it, or a save has taken it. The save sets it, holding egraphMu only for
 	// reading.
@@ -168,6 +171,10 @@ type observedEntry struct {
 	// the entry.
 	lists []digest.Digest
 	saved [][]byte
+	// bytes is what the entry took in the estimate when the cache held it
+	// (observedEntryBytes), and what dropping it gives back. Set when the cache
+	// holds the entry, and guarded by egraphMu.
+	bytes int64
 }
 
 func newObservedEntry(record *ObservedRecord) (*observedEntry, error) {
@@ -261,12 +268,14 @@ func (c *Cache) holdObservedListsLocked(entry *observedEntry) {
 			list := c.observedLists[name]
 			if list == nil {
 				list = &observedList{paths: paths, saved: entry.saved[n]}
+				list.bytes = observedListBytes(list)
+				c.observedBytes += list.bytes
 				c.observedLists[name] = list
 				// The database still holds a list the cache dropped since the
 				// last save.
 				if _, ok := c.observedListsDropped[name]; ok {
 					list.captured.Store(true)
-					delete(c.observedListsDropped, name)
+					deleteCounted(c.observedListsDropped, name, &c.graphSlack.observedListsDropped)
 				}
 			}
 			list.records++
@@ -569,6 +578,8 @@ func (c *Cache) holdObservedLocked(res *sharedResult, entry *observedEntry) {
 		c.observedByResult = make(map[sharedResultID]*observedEntry)
 	}
 	c.holdObservedListsLocked(entry)
+	entry.bytes = observedEntryBytes(entry)
+	c.observedBytes += entry.bytes
 	c.observedByResult[res.id] = entry
 	// A walk for records goes through every result that has one.
 	c.cascadeObservedBelowLocked(res)
@@ -610,11 +621,13 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	if entry == nil {
 		return
 	}
-	delete(c.observedByResult, res.id)
+	deleteCounted(c.observedByResult, res.id, &c.graphSlack.observedByResult)
+	c.observedBytes -= entry.bytes
 	for _, name := range entry.lists {
 		if list := c.observedLists[name]; list != nil {
 			if list.records--; list.records == 0 {
-				delete(c.observedLists, name)
+				deleteCounted(c.observedLists, name, &c.graphSlack.observedLists)
+				c.observedBytes -= list.bytes
 				if list.captured.Load() {
 					c.dropObservedListLocked(name)
 				}
@@ -627,7 +640,7 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	}
 	left := slices.DeleteFunc(c.observedByKey[key], func(other *sharedResult) bool { return other == res })
 	if len(left) == 0 {
-		delete(c.observedByKey, key)
+		deleteCounted(c.observedByKey, key, &c.graphSlack.observedByKey)
 	} else {
 		c.observedByKey[key] = left
 	}

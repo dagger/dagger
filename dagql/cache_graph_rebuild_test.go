@@ -95,6 +95,10 @@ func graphMapPointers(c *Cache) map[string]uintptr {
 	return map[string]uintptr{
 		"resultsByID":            p(c.resultsByID),
 		"persistedEdgesByResult": p(c.persistedEdgesByResult),
+		"observedByResult":       p(c.observedByResult),
+		"observedByKey":          p(c.observedByKey),
+		"observedLists":          p(c.observedLists),
+		"observedListsDropped":   p(c.observedListsDropped),
 
 		"readPlansByBucket":      p(c.reads.plansByBucket),
 		"readPlans":              p(c.reads.plans),
@@ -117,6 +121,10 @@ func graphMapRemoved(c *Cache) map[string]int {
 	return map[string]int{
 		"resultsByID":            s.resultsByID.removed,
 		"persistedEdgesByResult": s.persistedEdgesByResult.removed,
+		"observedByResult":       s.observedByResult.removed,
+		"observedByKey":          s.observedByKey.removed,
+		"observedLists":          s.observedLists.removed,
+		"observedListsDropped":   s.observedListsDropped.removed,
 
 		"readPlansByBucket":      c.reads.slack.plansByBucket.removed,
 		"readPlans":              c.reads.slack.plans.removed,
@@ -139,6 +147,10 @@ func graphContents(c *Cache) map[string]any {
 		"graph":                  graphFactsForTest(c),
 		"resultsByID":            maps.Clone(c.resultsByID),
 		"persistedEdgesByResult": maps.Clone(c.persistedEdgesByResult),
+		"observedByResult":       maps.Clone(c.observedByResult),
+		"observedByKey":          maps.Clone(c.observedByKey),
+		"observedLists":          maps.Clone(c.observedLists),
+		"observedListsDropped":   maps.Clone(c.observedListsDropped),
 
 		"readPlansByBucket": maps.Clone(c.reads.plansByBucket),
 		"readPlans":         maps.Clone(c.reads.plans),
@@ -245,6 +257,10 @@ func graphMapLengths(c *Cache) map[string]int {
 	return map[string]int{
 		"resultsByID":            len(c.resultsByID),
 		"persistedEdgesByResult": len(c.persistedEdgesByResult),
+		"observedByResult":       len(c.observedByResult),
+		"observedByKey":          len(c.observedByKey),
+		"observedLists":          len(c.observedLists),
+		"observedListsDropped":   len(c.observedListsDropped),
 
 		"readPlansByBucket":      len(c.reads.plansByBucket),
 		"readPlans":              len(c.reads.plans),

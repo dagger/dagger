@@ -214,6 +214,7 @@ func (c *Cache) maybeResetEgraphLocked() {
 		}
 	}
 	c.observedLists = nil
+	c.observedBytes = 0
 	// persistedEdgesByResult is not released here, so it keeps its count: the
 	// edges of the results that left are deleted from it, and the map still
 	// holds the tables it grew to.
