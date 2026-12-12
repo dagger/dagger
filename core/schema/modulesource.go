@@ -5060,7 +5060,7 @@ func BuildLegacyAsModuleArgs(
 // ModuleDefaultsAsModuleArgs returns the asModule args that give src's module
 // the defaults of the dagger.toml entry that installs it, if it has any.
 func ModuleDefaultsAsModuleArgs(ctx context.Context, salt []byte, src dagql.ObjectResult[*core.ModuleSource], defaults workspace.ModuleDefaults) ([]dagql.NamedInput, error) {
-	if len(defaults.SchemaOverlay) == 0 {
+	if len(defaults.SchemaOverlay) == 0 && len(defaults.Settings) == 0 {
 		return nil, nil
 	}
 	encoded, err := json.Marshal(defaults)
@@ -5135,7 +5135,15 @@ func applyModuleDefaults(ctx context.Context, dag *dagql.Server, src dagql.Objec
 	if err != nil {
 		return err
 	}
-	return mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay)
+	if err := mod.ApplySchemaOverlay(ctx, dag, defaults.SchemaOverlay); err != nil {
+		return err
+	}
+	if len(defaults.Settings) == 0 {
+		return nil
+	}
+	mod.WorkspaceConfig = defaults.Settings
+	mod.ClientSettingNames = slices.Sorted(maps.Keys(defaults.Settings))
+	return mod.ApplyClientSettingNames(ctx, dag)
 }
 
 // loadDependencyModules loads src's dependencies as modules, into the

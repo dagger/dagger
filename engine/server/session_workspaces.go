@@ -833,7 +833,7 @@ func (srv *Server) detectAndLoadWorkspaceWithRootfs(
 	if configErr == nil {
 		moduleDefaults, shared := workspace.ModuleDefaultsByPath(wsConfig, filepath.Dir(ws.ConfigFile))
 		for _, modulePath := range shared {
-			slog.Warn("several workspace modules install the same path, so its generated clients get no schema overlay", "path", modulePath)
+			slog.Warn("several workspace modules install the same path, so its generated clients get no settings or schema overlay", "path", modulePath)
 		}
 		coreWS.SetModuleDefaults(moduleDefaults)
 	}

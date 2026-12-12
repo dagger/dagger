@@ -723,7 +723,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
 	var userDefaults []*UserDefault
-	var overlayDefaults []*UserDefault
+	// resolverDefaults reach the function but not the call's ID, from which
+	// a client could load them.
+	var resolverDefaults []*UserDefault
 
 	// The decoded args map includes schema defaults, but the call ID only
 	// contains arguments the caller explicitly provided. Use the call ID so
@@ -763,10 +765,12 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 				err,
 			)
 		}
-		if hasUserDefault {
+		if hasUserDefault && fn.metadata.Name == "" && fn.mod.Self().isClientSetting(argMetadata) {
+			resolverDefaults = append(resolverDefaults, userDefault)
+		} else if hasUserDefault {
 			userDefaults = append(userDefaults, userDefault)
 		} else if overlayDefault, ok := fn.schemaOverlayDefault(argMetadata); ok {
-			overlayDefaults = append(overlayDefaults, overlayDefault)
+			resolverDefaults = append(resolverDefaults, overlayDefault)
 		} else if argMetadata.IsWorkspace() {
 			// Workspace args inherit the workspace in scope only when the user
 			// did not configure one explicitly. A settings value may itself be
@@ -778,7 +782,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 || len(overlayDefaults) > 0 {
+	if len(ctxArgs) > 0 || len(userDefaults) > 0 || len(workspaceArgs) > 0 || len(resolverDefaults) > 0 {
 		type argInput struct {
 			argName string
 			val     dagql.IDType
@@ -849,20 +853,20 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			})
 		}
 
-		overlayInputs := make([]dagql.Input, len(overlayDefaults))
-		overlayDigests := make([][]string, len(overlayDefaults))
-		for i, overlayDefault := range overlayDefaults {
+		resolverInputs := make([]dagql.Input, len(resolverDefaults))
+		resolverDigests := make([][]string, len(resolverDefaults))
+		for i, resolverDefault := range resolverDefaults {
 			eg.Go(func() error {
-				input, err := overlayDefault.DagqlID(ctx)
+				input, err := resolverDefault.DagqlID(ctx)
 				if err != nil {
-					return fmt.Errorf("schema overlay: %w", err)
+					return err
 				}
 				digests, err := objectInputDigests(ctx, srv, input)
 				if err != nil {
-					return fmt.Errorf("schema overlay %s: %w", overlayDefault, err)
+					return fmt.Errorf("%s: %w", resolverDefault, err)
 				}
-				overlayInputs[i] = input
-				overlayDigests[i] = append([]string{overlayDefault.Arg.Name}, digests...)
+				resolverInputs[i] = input
+				resolverDigests[i] = append([]string{resolverDefault.Arg.Name}, digests...)
 				return nil
 			})
 		}
@@ -871,17 +875,17 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			return err
 		}
 
-		if len(overlayDigests) > 0 {
+		if len(resolverDigests) > 0 {
 			parts := []string{schemaOverlayInput}
-			for _, digests := range overlayDigests {
+			for _, digests := range resolverDigests {
 				parts = append(parts, digests...)
 			}
 			if err := req.SetImplicitInput(ctx, schemaOverlayInput, dagql.NewString(hashutil.HashStrings(parts...).String())); err != nil {
 				return err
 			}
-			req.ResolverInputs = make(map[string]dagql.Input, len(overlayInputs))
-			for i, overlayDefault := range overlayDefaults {
-				req.ResolverInputs[overlayDefault.Arg.Name] = dagql.Opt(overlayInputs[i])
+			req.ResolverInputs = make(map[string]dagql.Input, len(resolverInputs))
+			for i, resolverDefault := range resolverDefaults {
+				req.ResolverInputs[resolverDefault.Arg.Name] = dagql.Opt(resolverInputs[i])
 			}
 		}
 
@@ -913,7 +917,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
-	if mod := fn.mod.Self(); len(mod.SchemaOverlay) > 0 && mod.GetSource() != nil && mod.GetSource().SelfCallsEnabled() {
+	if mod := fn.mod.Self(); (len(mod.SchemaOverlay) > 0 || len(mod.ClientSettingNames) > 0) && mod.GetSource() != nil && mod.GetSource().SelfCallsEnabled() {
 		if err := keyCallOnMainClient(ctx, req); err != nil {
 			return err
 		}
@@ -1078,23 +1082,22 @@ func clientClosure(modulePath string, declared func(modulePath string) []string)
 }
 
 // clientsDigest digests the modules at targets in the workspace and, if
-// served, the schema overlay the workspace serves them with. When an overlay
-// entry may name an object, which can change while the workspace does not,
-// the call is also keyed on the main client.
+// served, the schema overlay and settings the workspace serves them with.
+// When one of those may name an object, which can change while the workspace
+// does not, the call is also keyed on the main client.
 func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string, served bool, req *dagql.CallRequest) (string, error) {
 	inputs := []string{declaredClientsInput}
 	for _, target := range targets {
 		local, _ := ws.Self().ModuleDefaults(target)
-		overlay := local.SchemaOverlay
-		if !served || len(overlay) == 0 {
+		if !served || len(local.SchemaOverlay) == 0 && len(local.Settings) == 0 {
 			continue
 		}
-		encoded, err := json.Marshal(overlay)
+		encoded, err := json.Marshal(local)
 		if err != nil {
 			return "", err
 		}
 		inputs = append(inputs, target, string(encoded))
-		if slices.ContainsFunc(overlay, mayNameObject) {
+		if mayNameObject(local) {
 			if err := keyCallOnMainClient(ctx, req); err != nil {
 				return "", err
 			}
@@ -1119,17 +1122,23 @@ func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult
 	return hashutil.HashStrings(inputs...).String(), nil
 }
 
-func mayNameObject(entry workspace.SchemaOverlayEntry) bool {
-	switch value := entry.DefaultValue.(type) {
-	case string:
-		return true
-	case []any:
-		return slices.ContainsFunc(value, func(elem any) bool {
-			_, ok := elem.(string)
-			return ok
-		})
+func mayNameObject(local workspace.ModuleDefaults) bool {
+	values := slices.Collect(maps.Values(local.Settings))
+	for _, entry := range local.SchemaOverlay {
+		values = append(values, entry.DefaultValue)
 	}
-	return false
+	return slices.ContainsFunc(values, func(value any) bool {
+		switch value := value.(type) {
+		case string:
+			return true
+		case []any:
+			return slices.ContainsFunc(value, func(elem any) bool {
+				_, ok := elem.(string)
+				return ok
+			})
+		}
+		return false
+	})
 }
 
 func keyCallOnMainClient(ctx context.Context, req *dagql.CallRequest) error {
