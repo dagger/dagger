@@ -289,6 +289,9 @@ type daggerSession struct {
 	// promptAnswers remembers the answers to prompts asked to be remembered
 	// (see Server.Prompt)
 	promptAnswers promptAnswers
+	// promptQueues holds the prompts queued for the clients that answer
+	// them over HTTP (see prompt_queue.go)
+	promptQueues promptQueues
 	// gitRemoteDefaults remembers push destinations' default branches, and
 	// ownerOrigins the origins of the owners' workspace checkouts (see
 	// git_push_policy.go).
@@ -2719,6 +2722,9 @@ func nestedClientMetadataForRequest(h http.Header, nestedClientMetadata *engine.
 		clientMetadata.ClientVersion = engine.Version
 	}
 	clientMetadata.Labels = map[string]string{}
+	// Only a root client opts in to answering its prompts from a queue: a
+	// nested client (a module's, or a container's) never does.
+	clientMetadata.PromptQueue = false
 
 	var extraModules []engine.ExtraModule
 	var loadWorkspaceModules bool
@@ -2847,6 +2853,16 @@ func (srv *Server) serveHTTPToClient(w http.ResponseWriter, r *http.Request, opt
 	}
 
 	childMetadata := r.Header.Values(engine.ChildClientMetadataMetaKey)
+
+	if len(childMetadata) == 0 && (r.URL.Path == promptQueuePath || strings.HasPrefix(r.URL.Path, promptQueuePath+"/")) {
+		// Like telemetry, the queue needs only the stable client record:
+		// a stream may stay open for as long as the client.
+		record, err := srv.promptQueueRecord(clientMetadata.ClientID, clientMetadata.SessionID, clientMetadata.ClientSecretToken)
+		if err != nil {
+			return err
+		}
+		return srv.servePromptQueueHTTP(w, r.WithContext(ctx), record)
+	}
 
 	var mux *http.ServeMux
 	switch path := r.URL.Path; {

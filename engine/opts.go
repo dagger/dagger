@@ -289,6 +289,14 @@ type ClientMetadata struct {
 	// from later requests.
 	WorkspaceModuleScope string `json:"workspace_module_scope,omitempty"`
 
+	// PromptQueue opts this client into answering the prompts it owns from
+	// the engine's prompt queue (GET /v1/prompts, POST /v1/prompts/{id}; see
+	// engine/server/prompt_queue.go) instead of its Prompt attachable, for a
+	// headless client such as `dagger session --prompt-queue`. Only a root
+	// client opts in: the engine never reads it for a nested client, and it
+	// is sealed with the rest of the metadata when the client registers.
+	PromptQueue bool `json:"prompt_queue,omitempty"`
+
 	// UseRecipeIDsByDefault asks id() to return recipe-form IDs unless the
 	// request explicitly passes a recipe argument. This is engine-internal
 	// nested-client state and must not be forwarded through client headers.

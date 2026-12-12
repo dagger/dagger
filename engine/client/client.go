@@ -134,6 +134,9 @@ type Params struct {
 	AllowedLLMModules []string
 
 	PromptHandler prompt.PromptHandler
+	// PromptQueue has the engine queue the prompts this client owns, for it
+	// to answer over HTTP (/v1/prompts), instead of asking PromptHandler.
+	PromptQueue bool
 	// CLI helper for client-local SSH key unlocking; not a general command hook.
 	SSHAskpassExecutable string
 
@@ -2303,6 +2306,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		CloudClaimID:                   cloudClaimID,
 		Profile:                        c.Profile,
 		ProfileEBPF:                    c.ProfileEBPF,
+		PromptQueue:                    c.PromptQueue,
 	}
 	if c.primarySpan.IsValid() {
 		md.PrimaryTraceID = c.primarySpan.TraceID().String()
