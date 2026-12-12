@@ -259,7 +259,7 @@ func (fe *frontendPlain) HandlePrompt(ctx context.Context, _, prompt string, des
 }
 
 func (fe *frontendPlain) HandleForm(ctx context.Context, form *huh.Form) error {
-	return form.WithTheme(huh.ThemeBase16()).RunWithContext(ctx)
+	return runStreamForm(ctx, form)
 }
 
 func (fe *frontendPlain) Opts() *dagui.FrontendOpts {
