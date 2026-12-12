@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -43,7 +44,7 @@ const ExtraDigestLabelTree = "tree"
 // digest GetContentHashFromDirectory gives a directory rooted at dirPath: the
 // tree label for a directory rooted at /, whose content digest is the digest
 // of its tree, and none for one rooted below it, whose content digest also
-// holds where it is rooted.
+// holds where it is rooted and the .gitignore files above it.
 func TreeLabels(dirPath string) []string {
 	if path.Join("/", dirPath) != "/" {
 		return nil
@@ -76,8 +77,12 @@ func treeDigestOf(frame *dagql.ResultCall) (digest.Digest, bool) {
 // Directory.diff takes only directories rooted at /. So the content digest of
 // a directory rooted anywhere but / says where its files are rooted as well as
 // what they are, as a file's says its path, and filesDigest is the hash of its
-// files alone. A directory rooted at / is keyed by its files alone, and
-// filesDigest is "".
+// files alone. A copy that applies .gitignore rules reads those of the
+// directories above its source's root, and matches each entry by its path from
+// the file that has the rule, which a link on the way to the directory decides.
+// So when there are .gitignore files above a directory rooted below /, its
+// content digest also holds them and where the directory really is.
+// A directory rooted at / is keyed by its files alone, and filesDigest is "".
 func GetContentHashFromDirectory(
 	ctx context.Context,
 	snapshot bkcache.ImmutableRef,
@@ -98,7 +103,16 @@ func GetContentHashFromDirectory(
 	}
 	contentDigest = filesDigest
 	if root := path.Join("/", dirPath); root != "/" {
-		contentDigest = hashutil.HashStrings(root, string(filesDigest))
+		at, rules, err := gitignoreFilesAbove(ctx, snapshot, dirPath)
+		if err != nil {
+			return "", "", err
+		}
+		keyed := []string{root, string(filesDigest)}
+		if len(rules) > 0 {
+			keyed = append(keyed, at)
+			keyed = append(keyed, rules...)
+		}
+		contentDigest = hashutil.HashStrings(keyed...)
 	} else {
 		filesDigest = ""
 	}
@@ -271,22 +285,6 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 	if err != nil {
 		return dir, err
 	}
-	if path.Join("/", dirPath) != "/" {
-		// A directory selected from a content-keyed one is keyed by where it is
-		// rooted and its files, which leaves out the .gitignore files above it,
-		// and a copy that applies their rules reads them. So below the root this
-		// key is one of its own, with those files, and a directory that has the
-		// other keeps it alone: both keys on one directory would make one of
-		// directories whose rules differ.
-		if frame.ContentDigest() != "" {
-			return dir, nil
-		}
-		rules, err := gitignoreFilesAbove(ctx, snapshot, dirPath)
-		if err != nil {
-			return dir, err
-		}
-		dgst = hashutil.HashStrings(append([]string{"keyByContent", string(dgst)}, rules...)...)
-	}
 	labels := TreeLabels(dirPath)
 	if frame.ContentDigest() == dgst {
 		if _, ok := treeDigestOf(frame); ok || len(labels) == 0 {
@@ -296,33 +294,63 @@ func KeyDirectoryByContent(ctx context.Context, dir dagql.ObjectResult[*Director
 	return dir.WithContentDigest(ctx, dgst, labels...)
 }
 
-// gitignoreFilesAbove returns the .gitignore files of snapshot above dirPath,
-// as each one's directory followed by its content. A copy that applies
-// .gitignore rules reads them as well as those under the directory it copies.
-func gitignoreFilesAbove(ctx context.Context, snapshot bkcache.ImmutableRef, dirPath string) (files []string, _ error) {
-	dir := path.Join("/", dirPath)
+// gitignoreFilesAbove returns where the directory at dirPath really is in
+// snapshot, and the .gitignore files above it there, as each one's directory
+// followed by the digest of its content. A copy that applies .gitignore rules
+// reads those files as well as the ones under the directory it copies. It walks
+// up from where the directory really is, so a link on the way to it can lead
+// past directories that dirPath doesn't name. A file that can't be read, such
+// as a directory, makes that copy fail. It is returned as unreadable, so that
+// copy reports its own error and nothing else done with the directory depends
+// on the file.
+func gitignoreFilesAbove(ctx context.Context, snapshot bkcache.ImmutableRef, dirPath string) (at string, files []string, _ error) {
 	err := MountRef(ctx, snapshot, func(root string, _ *mount.Mount) error {
-		for dir != "/" {
+		resolved, err := containerdfs.RootPath(root, path.Join("/", dirPath))
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil {
+			return err
+		}
+		at = path.Join("/", filepath.ToSlash(rel))
+		for dir := at; dir != "/"; {
 			dir = path.Dir(dir)
-			resolved, err := containerdfs.RootPath(root, path.Join(dir, ".gitignore"))
-			if err != nil {
-				return err
+			content, err := readGitignore(root, dir)
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+			case err != nil:
+				files = append(files, dir, "unreadable")
+			default:
+				// Each file is hashed alone, so that where one ends and the next
+				// begins can't be told otherwise by what the files hold.
+				files = append(files, dir, digest.FromBytes(content).String())
 			}
-			content, err := os.ReadFile(resolved)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			files = append(files, dir, string(content))
 		}
 		return nil
 	}, mountRefAsReadOnly)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read the .gitignore files above %q: %w", dirPath, err)
+		return "", nil, fmt.Errorf("failed to read the .gitignore files above %q: %w", dirPath, err)
 	}
-	return files, nil
+	return at, files, nil
+}
+
+// readGitignore reads the .gitignore file of dir in the snapshot mounted at
+// root, following links within it. Only a regular file is read: a directory
+// fails to read, and a FIFO blocks the read for good.
+func readGitignore(root, dir string) ([]byte, error) {
+	resolved, err := containerdfs.RootPath(root, path.Join(dir, ".gitignore"))
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path.Join(dir, ".gitignore"))
+	}
+	return os.ReadFile(resolved)
 }
 
 // GetContentHashFromCopySources returns the content hash of what an unfiltered

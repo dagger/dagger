@@ -110,8 +110,8 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 		require.Equal(t, []string{"a"}, copied("b"))
 	})
 
-	// A directory selected from a content-keyed one is keyed without the rules
-	// above it, so a sync never keys another directory as one of those.
+	// A directory selected from a content-keyed one is keyed by the rules above
+	// it, so a sync never keys another directory without those as one of them.
 	t.Run("a selection without rules above it", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		exec := func(script string) *sdkcore.Container {
@@ -135,6 +135,144 @@ func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
 			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
 		require.NoError(t, err)
 		require.Equal(t, []string{"a", "b"}, copied(free))
+	})
+}
+
+// A directory selected from a content-keyed one is keyed by the .gitignore
+// files above it as well as its own files, because a copy that applies
+// .gitignore rules reads them. So when two parents differ only in a rule above
+// the same selection, the copies of the two selections are two results, as they
+// are of directories that are not keyed by content.
+func (DirectorySuite) TestSelectionKeyedByRulesAbove(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	// selectionCopy copies the parent's selection with the .gitignore rules
+	// applied, and copied is what it holds.
+	selectionCopy := func(ctx context.Context, c *dagger.Client, parent *sdkcore.Directory, selected string) ([]string, error) {
+		return sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", parent.Directory(selected), sdkcore.DirectoryWithDirectoryOpts{Gitignore: true}).
+			Entries(ctx)
+	}
+	copied := func(ctx context.Context, t *testctx.T, c *dagger.Client, parent *sdkcore.Directory, selected string) []string {
+		entries, err := selectionCopy(ctx, c, parent, selected)
+		require.NoError(t, err)
+		return entries
+	}
+	// host is a host directory holding the files, at the paths they name.
+	host := func(t *testctx.T, c *dagger.Client, files map[string]string) *sdkcore.Directory {
+		root := t.TempDir()
+		for name, content := range files {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(name)), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), 0o600))
+		}
+		return sdkcore.NewQuery(c).Host().Directory(root)
+	}
+
+	t.Run("host directories", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent := func(ignored string) *sdkcore.Directory {
+			return host(t, c, map[string]string{"src/a": seed, "src/b": seed, ".gitignore": ignored + "\n"})
+		}
+		require.Equal(t, []string{"b"}, copied(ctx, t, c, parent("a"), "src"))
+		require.Equal(t, []string{"a"}, copied(ctx, t, c, parent("b"), "src"))
+	})
+
+	t.Run("synced directories", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent := func(ignored string) *sdkcore.Directory {
+			dir, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+				WithExec([]string{"sh", "-c", "mkdir -p /out/src && echo " + seed + " > /out/src/a && echo " + seed + " > /out/src/b && echo " + ignored + " > /out/.gitignore"}).
+				Directory("/out").
+				Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+			require.NoError(t, err)
+			return dir
+		}
+		require.Equal(t, []string{"b"}, copied(ctx, t, c, parent("a"), "src"))
+		require.Equal(t, []string{"a"}, copied(ctx, t, c, parent("b"), "src"))
+	})
+
+	// Where one rule file ends and the next begins is part of what the copy
+	// reads. A NUL byte in a file must not make two sets of files look alike.
+	t.Run("rule files that run together", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		// Both parents hold the same bytes in .gitignore files, once as one file
+		// whose line has NUL bytes in it, and once as two. Only the second has a
+		// rule that matches b.
+		one := host(t, c, map[string]string{"p/src/a": seed, "p/src/b": seed, "p/.gitignore": "#x\n\x00/\x00b\n"})
+		two := host(t, c, map[string]string{"p/src/a": seed, "p/src/b": seed, "p/.gitignore": "#x\n", ".gitignore": "b\n"})
+		require.Equal(t, []string{"a", "b"}, copied(ctx, t, c, one, "p/src"))
+		require.Equal(t, []string{"a"}, copied(ctx, t, c, two, "p/src"))
+	})
+
+	// The copy walks up from where the selection really is, so rules above the
+	// directory a link leads to count, though the selection's path doesn't name
+	// that directory.
+	t.Run("a link on the way to the selection", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent := func(ignored string) *sdkcore.Directory {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "real", "inner", "src"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "real", "inner", "src", "a"), []byte(seed), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "real", "inner", "src", "b"), []byte(seed), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "real", ".gitignore"), []byte(ignored+"\n"), 0o600))
+			require.NoError(t, os.Symlink("real/inner", filepath.Join(root, "alias")))
+			return sdkcore.NewQuery(c).Host().Directory(root)
+		}
+		require.Equal(t, []string{"b"}, copied(ctx, t, c, parent("a"), "alias/src"))
+		require.Equal(t, []string{"a"}, copied(ctx, t, c, parent("b"), "alias/src"))
+	})
+
+	// A rule matches an entry by its path from the file that has the rule, so
+	// where a link leads decides what a rule above the link matches. The two
+	// parents hold the same files and the same rule file at the root, and differ
+	// only in where alias leads. The directories the links lead to, selected by
+	// their own paths, show what the selections through alias must hold.
+	t.Run("a rule above that matches the path a link leads to", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent := func(leadsTo string) *sdkcore.Directory {
+			root := t.TempDir()
+			for _, dir := range []string{"one", "two"} {
+				for _, name := range []string{"a", "b"} {
+					require.NoError(t, os.MkdirAll(filepath.Join(root, "real", dir, "src"), 0o755))
+					require.NoError(t, os.WriteFile(filepath.Join(root, "real", dir, "src", name), []byte(seed), 0o600))
+				}
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte("real/one/src/a\n"), 0o600))
+			require.NoError(t, os.Symlink(filepath.Join("real", leadsTo), filepath.Join(root, "alias")))
+			return sdkcore.NewQuery(c).Host().Directory(root)
+		}
+		one, two := parent("one"), parent("two")
+		require.Equal(t, []string{"b"}, copied(ctx, t, c, one, "real/one/src"))
+		require.Equal(t, []string{"a", "b"}, copied(ctx, t, c, two, "real/two/src"))
+		require.Equal(t, []string{"b"}, copied(ctx, t, c, one, "alias/src"))
+		require.Equal(t, []string{"a", "b"}, copied(ctx, t, c, two, "alias/src"))
+	})
+
+	// Reading a FIFO blocks for good, so a rule file that is one must not be read
+	// when a selection asks for no rules.
+	t.Run("a rule file that is a FIFO", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithExec([]string{"sh", "-c", "mkdir -p /out/src && echo " + seed + " > /out/src/a && mkfifo /out/.gitignore"}).
+			Directory("/out").
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		entries, err := parent.Directory("src").Entries(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a"}, entries)
+	})
+
+	// A rule file the copy can't read makes that copy fail. It must not make a
+	// selection fail, which asks for no rules.
+	t.Run("a rule file that is a directory", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		parent := host(t, c, map[string]string{"src/a": seed, "src/b": seed, ".gitignore/rules": "a\n"})
+		entries, err := parent.Directory("src").Entries(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "b"}, entries)
+		_, err = selectionCopy(ctx, c, parent, "src")
+		require.ErrorContains(t, err, "is a directory")
 	})
 }
 
