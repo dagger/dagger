@@ -49,8 +49,17 @@ func (s *StatInfo) Info() (fs.FileInfo, error) {
 type HashedStatInfo struct {
 	StatInfo
 	dgst digest.Digest
+
+	// contentHashed says that dgst covers the content of a file, or the target of
+	// a symlink. The change that made the stat knows: a hard link made by a sync
+	// has a digest of its attributes alone.
+	contentHashed bool
 }
 
 func (s *HashedStatInfo) Digest() digest.Digest {
 	return s.dgst
+}
+
+func (s *HashedStatInfo) ContentHashed() bool {
+	return s.contentHashed
 }

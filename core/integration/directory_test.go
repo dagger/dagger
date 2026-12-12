@@ -360,6 +360,32 @@ func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
 		})
 	}
 
+	// A link whose source is outside the directory the import copies. The
+	// import's include pattern is the directory's name, and a name with a glob
+	// character in it matches other directories too: sub* matches sub!, which
+	// sorts before it, so the sync gives the link the name sub!/a of its source.
+	// The import has an ordinary file of that name below it, which is not the
+	// source.
+	t.Run("a link to a file outside the import that its include pattern matches, with a file at the name the sync gives it", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+			sibling := filepath.Join(root, "sub!")
+			sub := filepath.Join(root, "sub*")
+			require.NoError(t, os.MkdirAll(sibling, 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(sub, "sub!"), 0o755))
+			content := text()
+			write(t, filepath.Join(sibling, "a"), content)
+			require.NoError(t, os.Link(filepath.Join(sibling, "a"), filepath.Join(sub, "b")))
+			write(t, filepath.Join(sub, "sub!", "a"), "the same in both")
+			// a file of its own tells the two checkouts' imports apart
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+
 	t.Run("a link to a file the import leaves out", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		for i := range 2 {
