@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"strings"
 
 	"google.golang.org/grpc/status"
 )
@@ -21,6 +22,10 @@ var (
 // macVMMessage is for the managed runtime's diagnostics and progress only.
 // Caller input and VM command output can contain the same words.
 func macVMMessage(message string) string {
+	// The runtime uses its desktop app's name when it cannot identify the
+	// launcher. That app may not even be installed on a CLI host.
+	const generic = "Cua Spaces can't connect to macOS Spaces on this Mac. Allow Cua Spaces in System Settings › Privacy & Security › Local Network, then try again."
+	message = strings.ReplaceAll(message, generic, "The Mac VM failed its local network check. On the VM host, check System Settings › Privacy & Security › Local Network for the app that started Dagger, then retry.")
 	message = macVMReleaseURL.ReplaceAllString(message, "<Mac VM release URL>")
 	message = macVMImageRef.ReplaceAllString(message, "macOS image")
 	message = macVMQuotedPath.ReplaceAllStringFunc(message, func(path string) string {

@@ -48,6 +48,15 @@ func TestMacVMError(t *testing.T) {
 	require.NotContains(t, strings.ToLower(err.Error()), "cua")
 }
 
+func TestMacVMLocalNetworkError(t *testing.T) {
+	t.Parallel()
+	err := macVMError(status.Error(codes.Aborted, "Cua Spaces can't connect to macOS Spaces on this Mac. Allow Cua Spaces in System Settings › Privacy & Security › Local Network, then try again."))
+	require.Equal(t, codes.Aborted, status.Code(err))
+	require.Contains(t, err.Error(), "Local Network")
+	require.Contains(t, status.Convert(err).Message(), "app that started Dagger")
+	require.NotContains(t, err.Error(), "Spaces")
+}
+
 func TestMacVMDownloadErrorOmitsRedirectURL(t *testing.T) {
 	t.Parallel()
 
