@@ -93,6 +93,20 @@ type Config struct {
 	Lookups bool
 }
 
+// RefusedError is the error of a part of a set file that the cache refused
+// whole, because a held row in it names a value the cache doesn't hold. A
+// refusal commits nothing, and a part is a closed bundle (every row it
+// references is one of its own, or a held row the cache checks against what
+// it holds), so the file's other parts still merge: a later part that names
+// a record of the refused part as a held row is refused on its own.
+type RefusedError struct {
+	Err error
+}
+
+func (e *RefusedError) Error() string { return e.Err.Error() }
+
+func (e *RefusedError) Unwrap() error { return e.Err }
+
 // Adapter is the engine's side of the service's requests: its cache
 // operations by entry number, and the renewal mailbox.
 type Adapter interface {
@@ -131,7 +145,9 @@ type Adapter interface {
 	// as for Merge: the rows the part lands on join them. source names the
 	// set file, for the log of a record whose payload fails at its first use.
 	// It also returns how long the part's merge waited behind the merges that
-	// answer lookups before it began.
+	// answer lookups before it began. A part the cache refused whole, for
+	// held rows it doesn't hold, committed nothing: its error is a
+	// RefusedError.
 	RestorePart(ctx context.Context, part dagql.ValueBundle, checked *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error)
 	// PlanPartFetch plans a fetch ahead of entry number's part, or the whole
 	// entry when part is empty (dagql.Cache.PlanPartFetch).

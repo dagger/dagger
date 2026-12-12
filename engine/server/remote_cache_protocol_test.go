@@ -384,6 +384,8 @@ func TestRemoteCacheAdapterRestoreNamesAStaleRow(t *testing.T) {
 	checked, err := target.CheckRestorePart(*part.Bundle)
 	require.NoError(t, err)
 	_, _, err = target.RestorePart(t.Context(), *part.Bundle, checked, nil, dagql.NewKnownRows(), "")
+	var refused *remotecache.RefusedError
+	require.ErrorAs(t, err, &refused, "a part refused whole commits nothing, which its restore goes on past")
 	require.ErrorContains(t, err, "1 held rows are stale")
 	require.ErrorContains(t, err, fmt.Sprintf("row %d, recipe %s: no entry", held.Ordinal, held.Held))
 }

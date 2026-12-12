@@ -714,7 +714,7 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 		"priority_wait", priorityWait,
 		"error", err)
 	if err == nil && len(reply.Stale) > 0 {
-		return dagql.MergeReply{}, priorityWait, staleRowsError(part, reply)
+		return dagql.MergeReply{}, priorityWait, &remotecache.RefusedError{Err: staleRowsError(part, reply)}
 	}
 	if !reply.Committed {
 		return dagql.MergeReply{}, priorityWait, err
