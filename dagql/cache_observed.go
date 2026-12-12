@@ -569,8 +569,8 @@ func (c *Cache) setObserved(ctx context.Context, res *sharedResult, record *Obse
 // setObservedLocked gives res the record, or keeps the one it has when record
 // is nil, and adds also to it, with the calls of that were read by. Past
 // maxObservedCalls the record starts over from the new ones: a call it no
-// longer names counts as having read all it took. What was read by ID, which no
-// call took, stays, as does that reads are unknown, which unknown says.
+// longer names counts as having read all it took. The reads marked ByID stay,
+// as does that reads are unknown, which unknown says.
 // Requires egraphMu for writing.
 func (c *Cache) setObservedLocked(res *sharedResult, record *ObservedRecord, also []ObservedReads, of []digest.Digest, unknown bool) {
 	if (record == nil && len(also) == 0 && len(of) == 0 && !unknown) || c.resultsByID[res.id] != res {
@@ -680,14 +680,14 @@ func (c *Cache) dropObservedLocked(res *sharedResult) {
 	}
 }
 
-// byIDReads returns those of reads that were read by ID.
+// byIDReads returns those of reads that are marked ByID.
 func byIDReads(reads []ObservedReads) []ObservedReads {
 	return slices.DeleteFunc(slices.Clone(reads), func(reads ObservedReads) bool { return !reads.ByID })
 }
 
 // dropObservedRunLocked takes what the run of res's value recorded, as when the
 // value goes and the entry stays. What the calls that returned the entry read
-// stays: they still find it, as they do what was read by ID and that reads are
+// stays: they still find it, as they do the reads marked ByID and that reads are
 // unknown. The run's own call is named no more, as what it read may have been
 // in the run's reads alone, as of a pass taken from an earlier run. Requires
 // egraphMu for writing.
