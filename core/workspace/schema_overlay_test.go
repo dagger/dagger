@@ -132,3 +132,23 @@ source = "./other"
 	require.NotContains(t, reparsed.Modules, "prefs")
 	require.NoError(t, ValidateEffectiveConfig(reparsed))
 }
+
+func TestModuleDefaultsByPath(t *testing.T) {
+	t.Parallel()
+
+	overlay := []SchemaOverlayEntry{{Object: "A", Function: "f", Argument: "x", DefaultValue: "y"}}
+	cfg := &Config{Modules: map[string]ModuleEntry{
+		"a":      {Source: "./a", SchemaOverlay: overlay},
+		"git":    {Source: "github.com/acme/mod", Pin: "abc", SchemaOverlay: overlay},
+		"b":      {Source: "./b", SchemaOverlay: overlay},
+		"b-copy": {Source: "b"},
+		"b-more": {Source: "./b/"},
+		"plain":  {Source: "./plain"},
+	}}
+	modules, shared := ModuleDefaultsByPath(cfg, "ci")
+	require.Equal(t, map[string]ModuleDefaults{
+		"ci/a":     {Name: "a", SchemaOverlay: overlay},
+		"ci/plain": {Name: "plain"},
+	}, modules)
+	require.Equal(t, []string{"ci/b"}, shared)
+}

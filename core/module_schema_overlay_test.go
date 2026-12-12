@@ -36,3 +36,10 @@ func TestSchemaOverlayEntryNeedsAFunction(t *testing.T) {
 	})
 	require.EqualError(t, err, "modules.prefs.schema-overlay[0]: function is required: a constructor argument takes a module setting instead")
 }
+
+func TestMayNameObject(t *testing.T) {
+	require.True(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: "env://TOKEN"}))
+	require.True(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: []any{"./a", "./b"}}))
+	require.False(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: json.Number("8")}))
+	require.False(t, mayNameObject(workspace.SchemaOverlayEntry{DefaultValue: []any{true}}))
+}

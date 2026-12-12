@@ -785,6 +785,10 @@ func (s *moduleSourceSchema) localModuleSource(
 	if configFilename == "" {
 		configFilename = modules.Filename
 	}
+	clientMD, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return inst, err
+	}
 
 	localSrc := &core.ModuleSource{
 		ConfigExists:      daggerCfgFound,
@@ -794,6 +798,7 @@ func (s *moduleSourceSchema) localModuleSource(
 		Kind:              core.ModuleSourceKindLocal,
 		Local: &core.LocalModuleSource{
 			ContextDirectoryPath: contextDirPath,
+			ClientID:             clientMD.ClientID,
 		},
 	}
 
@@ -1172,6 +1177,12 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 	case *core.WorkspaceSourceClientLocal:
 		src.Kind = core.ModuleSourceKindLocal
 		src.Local = &core.LocalModuleSource{ContextDirectoryPath: base.HostPath}
+		// A workspace's edits and mounts are not read from its client's
+		// filesystem.
+		_, unedited := ws.Source().(*core.WorkspaceSourceClientLocal)
+		if _, mounted := ws.MountsDir(); unedited && !mounted {
+			src.Local.ClientID = ws.ClientID
+		}
 	case *core.WorkspaceSourceGitRef:
 		ref := base.Ref.Self()
 		if ref == nil || ref.Repo.Self() == nil || !ref.Repo.Self().URL.Valid {
@@ -1962,7 +1973,7 @@ func (s *moduleSourceSchema) moduleSourceWithSourceSubpath(
 		Path string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 	src.SourceSubpath = filepath.Join(src.SourceRootSubpath, args.Path)
 
 	contextRootPath := "/"
@@ -2052,7 +2063,7 @@ func (s *moduleSourceSchema) moduleSourceWithIncludes(
 		return src, nil
 	}
 
-	src = src.Clone()
+	src = src.EditedClone()
 	src.IncludePaths = append(src.IncludePaths, args.Patterns...)
 	rebasedIncludes, err := rebasePatterns(args.Patterns, src.SourceRootSubpath)
 	if err != nil {
@@ -2089,7 +2100,7 @@ func (s *moduleSourceSchema) moduleSourceWithSDK(
 	},
 ) (*core.ModuleSource, error) {
 	wasDang := src.Entrypoint != nil || isDangSDKModule(src)
-	src = src.Clone()
+	src = src.EditedClone()
 	if args.Source == "" {
 		src.SDK = nil
 		src.SDKImpl = nil
@@ -2262,7 +2273,7 @@ func (s *moduleSourceSchema) moduleSourceWithEngineVersion(
 		Version string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	engineVersion := args.Version
 	switch engineVersion {
@@ -2610,7 +2621,7 @@ func (s *moduleSourceSchema) moduleSourceRemoveItems(
 	removeArgs []string,
 	accessor moduleRelationTypeAccessor,
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	var filteredItems []dagql.ObjectResult[*core.ModuleSource]
 	var filteredConfigItems []*modules.ModuleConfigDependency
@@ -2724,7 +2735,7 @@ func (s *moduleSourceSchema) moduleSourceWithDependencies(
 		Dependencies []core.ModuleSourceID
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -2877,7 +2888,7 @@ func (s *moduleSourceSchema) moduleSourceWithBlueprint(
 		return nil, err
 	}
 
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	parentSrc.ConfigBlueprint = depCfg
 	parentSrc.Blueprint = blueprints[0]
 	return parentSrc, nil
@@ -2890,7 +2901,7 @@ func (s *moduleSourceSchema) moduleSourceWithToolchains(
 		Toolchains []core.ModuleSourceID
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3026,7 +3037,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutToolchains(
 		Toolchains []string
 	},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	if len(args.Toolchains) == 0 {
 		return parentSrc, nil
 	}
@@ -3063,7 +3074,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutBlueprint(
 	parentSrc *core.ModuleSource,
 	args struct{},
 ) (*core.ModuleSource, error) {
-	parentSrc = parentSrc.Clone()
+	parentSrc = parentSrc.EditedClone()
 	parentSrc.Blueprint = dagql.ObjectResult[*core.ModuleSource]{}
 	parentSrc.ConfigBlueprint = nil
 	return parentSrc, nil
@@ -3128,7 +3139,7 @@ func (s *moduleSourceSchema) moduleSourceWithExperimentalFeatures(
 	if parentSrc.SDK == nil {
 		return nil, fmt.Errorf("module source has no SDK")
 	}
-	tmpSrc := parentSrc.Clone()
+	tmpSrc := parentSrc.EditedClone()
 	if len(args.Features) > 0 {
 		if tmpSrc.SDK.Experimental == nil {
 			tmpSrc.SDK.Experimental = make(map[string]bool)
@@ -3150,7 +3161,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutExperimentalFeatures(
 	if parentSrc.SDK == nil {
 		return nil, fmt.Errorf("module source has no SDK")
 	}
-	tmpSrc := parentSrc.Clone()
+	tmpSrc := parentSrc.EditedClone()
 	if len(args.Features) > 0 {
 		if tmpSrc.SDK.Experimental == nil {
 			tmpSrc.SDK.Experimental = make(map[string]bool)
@@ -5419,7 +5430,7 @@ func (s *moduleSourceSchema) moduleSourceWithClient(
 		OutputDir dagql.String
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	if src.ConfigClients == nil {
 		src.ConfigClients = []*modules.ModuleConfigClient{}
@@ -5497,7 +5508,7 @@ func (s *moduleSourceSchema) moduleSourceWithUpdatedClients(
 		updateReqs[source] = version
 	}
 
-	src = src.Clone()
+	src = src.EditedClone()
 	newClientConfig := make([]*modules.ModuleConfigClient, len(src.ConfigClients))
 	for i, client := range src.ConfigClients {
 		clientGeneratorSource, _, _ := strings.Cut(client.Generator, "@")
@@ -5590,7 +5601,7 @@ func (s *moduleSourceSchema) moduleSourceWithoutClient(
 		Path string
 	},
 ) (*core.ModuleSource, error) {
-	src = src.Clone()
+	src = src.EditedClone()
 
 	var configClients []*modules.ModuleConfigClient
 	for _, client := range src.ConfigClients {
