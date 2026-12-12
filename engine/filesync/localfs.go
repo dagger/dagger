@@ -162,32 +162,38 @@ func (mirrorChainFS) Open(string) (io.ReadCloser, error) {
 	return nil, errors.New("the parent directory sync reads no files")
 }
 
-// handledStat is stat as the content hasher takes it. The hasher's paths are
-// relative to the directory the sync copies (copyPath), while the stat's own are
-// relative to the directory it syncs. The name that a hard link has of its
-// source is a path of the second kind, so it is made relative to copyPath as the
-// path of the change is. The name of a source outside copyPath begins with
-// "../", which the hasher knows to be no entry of its tree.
+// handledStat is the stat of an applied change as the content hasher takes it,
+// for the path whose stat in this sync is own. The hasher's paths are relative
+// to the directory the sync copies (copyPath), while the sync's own are relative
+// to the directory it syncs, and so is the name that a hard link has of its
+// source. The name is cut by copyPath, as the path of the change is, so the link
+// finds its source's record. A name that copyPath does not begin names a source
+// outside the copied directory, and begins with "../", which the hasher knows to
+// name no entry of its tree.
 //
-// It makes a copy of the stat to change, because the change cache gives the
-// same stat to every sync that has the change.
-func (local *localFS) handledStat(stat *HashedStatInfo) *HashedStatInfo {
-	if stat == nil || stat.Stat == nil || stat.Linkname == "" || stat.Mode()&os.ModeSymlink != 0 {
-		return stat
+// The name comes from own, and not from the applied change: the change cache
+// gives a sync the change that another sync of the same client made, which may
+// have read another directory, and named the source from it. The change keeps
+// the digest, and whether it covers the content, which are of what made it.
+// The stat is copied to change, because the cache shares it.
+func (local *localFS) handledStat(applied *HashedStatInfo, own *types.Stat) *HashedStatInfo {
+	if applied.Mode()&os.ModeSymlink != 0 {
+		return applied
 	}
-	base := cleanLocalCopyPath(local.copyPath)
-	if base == "" {
-		return stat
-	}
-	linkname := cleanLocalCopyPath(stat.Linkname)
-	if rel, ok := strings.CutPrefix(linkname, base+string(filepath.Separator)); ok {
+	linkname := own.Linkname
+	if linkname != "" && local.copyPath != "" {
+		rel, ok := strings.CutPrefix(linkname, local.copyPath)
+		if !ok {
+			rel = "../" + linkname
+		}
 		linkname = rel
-	} else {
-		linkname = ".." + string(filepath.Separator) + linkname
 	}
-	rebased := *stat.Stat
+	if linkname == applied.Linkname {
+		return applied
+	}
+	rebased := *applied.Stat
 	rebased.Linkname = linkname
-	return &HashedStatInfo{StatInfo: StatInfo{Stat: &rebased}, dgst: stat.dgst}
+	return &HashedStatInfo{StatInfo: StatInfo{Stat: &rebased}, dgst: applied.dgst, contentHashed: applied.contentHashed}
 }
 
 func localCopyOnlyPaths(only map[string]struct{}, basePath string) map[string]struct{} {
@@ -360,7 +366,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 		if doHandle {
 			relPathFound.Store(true)
 			applied := appliedChange.result()
-			if err := cacheCtx.HandleChange(applied.kind, dir, local.handledStat(applied.stat), nil); err != nil {
+			if err := cacheCtx.HandleChange(applied.kind, dir, local.handledStat(applied.stat, ignored.stat), nil); err != nil {
 				return fmt.Errorf("failed to handle change in content hasher: %w", err)
 			}
 		}
@@ -462,7 +468,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 				if doHandle {
 					relPathFound.Store(true)
 					applied := appliedChange.result()
-					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
+					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat, upperStat), nil); err != nil {
 						return fmt.Errorf("failed to handle change in content hasher: %w", err)
 					}
 				}
@@ -492,7 +498,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 				if doHandle {
 					relPathFound.Store(true)
 					applied := appliedChange.result()
-					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
+					if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat, upperStat), nil); err != nil {
 						return fmt.Errorf("failed to handle change in content hasher: %w", err)
 					}
 				}
@@ -559,7 +565,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 					if doHandle {
 						relPathFound.Store(true)
 						applied := appliedChange.result()
-						if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
+						if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat, upperStat), nil); err != nil {
 							return fmt.Errorf("failed to handle change in content hasher: %w", err)
 						}
 					}
@@ -618,7 +624,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 			if doHandle {
 				relPathFound.Store(true)
 				applied := appliedChange.result()
-				if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
+				if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat, lowerStat), nil); err != nil {
 					return fmt.Errorf("failed to handle change in content hasher: %w", err)
 				}
 			}
@@ -651,7 +657,7 @@ func (local *localFS) Sync( //nolint:gocyclo
 		if doHandle {
 			relPathFound.Store(true)
 			applied := appliedChange.result()
-			if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat), nil); err != nil {
+			if err := cacheCtx.HandleChange(applied.kind, path, local.handledStat(applied.stat, hardlink.upperStat), nil); err != nil {
 				return nil, "", fmt.Errorf("failed to handle change in content hasher: %w", err)
 			}
 		}
@@ -884,16 +890,18 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 				return &ChangeWithStat{
 					kind: ChangeKindNone,
 					stat: &HashedStatInfo{
-						StatInfo: StatInfo{stat},
-						dgst:     dgst,
+						StatInfo:      StatInfo{stat},
+						dgst:          dgst,
+						contentHashed: true,
 					},
 				}, nil
 			}
 			return &ChangeWithStat{
 				kind: ChangeKindNone,
 				stat: &HashedStatInfo{
-					StatInfo: StatInfo{stat},
-					dgst:     digest.Digest(dgstBytes),
+					StatInfo:      StatInfo{stat},
+					dgst:          digest.Digest(dgstBytes),
+					contentHashed: true,
 				},
 			}, nil
 		}
@@ -905,8 +913,9 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 		return &ChangeWithStat{
 			kind: ChangeKindNone,
 			stat: &HashedStatInfo{
-				StatInfo: StatInfo{stat},
-				dgst:     dgst,
+				StatInfo:      StatInfo{stat},
+				dgst:          dgst,
+				contentHashed: true,
 			},
 		}, nil
 	})
@@ -966,8 +975,9 @@ func (local *localFS) Mkdir(ctx context.Context, expectedChangeKind ChangeKind, 
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
-				StatInfo: StatInfo{upperStat},
-				dgst:     dgst,
+				StatInfo:      StatInfo{upperStat},
+				dgst:          dgst,
+				contentHashed: true,
 			},
 		}, nil
 	})
@@ -1010,8 +1020,9 @@ func (local *localFS) Symlink(ctx context.Context, expectedChangeKind ChangeKind
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
-				StatInfo: StatInfo{upperStat},
-				dgst:     dgst,
+				StatInfo:      StatInfo{upperStat},
+				dgst:          dgst,
+				contentHashed: true,
 			},
 		}, nil
 	})
@@ -1056,6 +1067,9 @@ func (local *localFS) Hardlink(ctx context.Context, expectedChangeKind ChangeKin
 			stat: &HashedStatInfo{
 				StatInfo: StatInfo{upperStat},
 				dgst:     dgst,
+				// the digest is of the link's attributes, as the sender gives no size
+				// for it, and the link's source may not be in this sync
+				contentHashed: false,
 			},
 		}, nil
 	})
@@ -1136,8 +1150,9 @@ func (local *localFS) WriteFile(ctx context.Context, expectedChangeKind ChangeKi
 		return &ChangeWithStat{
 			kind: expectedChangeKind,
 			stat: &HashedStatInfo{
-				StatInfo: StatInfo{upperStat},
-				dgst:     dgst,
+				StatInfo:      StatInfo{upperStat},
+				dgst:          dgst,
+				contentHashed: true,
 			},
 		}, nil
 	})

@@ -71,6 +71,10 @@ type CacheContext interface {
 	HandleChange(kind fsutil.ChangeKind, p string, fi os.FileInfo, err error) error
 }
 
+// Hashed is the fileinfo of a change that has a digest. It may also have a
+// method ContentHashed that says whether the digest covers the content of the
+// file, or the target of the symlink. A change that has no such method is not
+// known to.
 type Hashed interface {
 	Digest() digest.Digest
 }
@@ -432,12 +436,14 @@ func (cc *cacheContext) HandleChange(kind fsutil.ChangeKind, p string, fi os.Fil
 		p += "/"
 	}
 	cr.Digest = h.Digest()
-	// A sync hashes the content of a file it writes, and a symlink has no
-	// content but its target, which its digest has. A hard link has none of its
-	// own: the digest it comes with is of its attributes, until the record of its
-	// source is found.
+	// The change says whether its digest covers the content: a sync hashes the
+	// content of the file it writes, and a symlink's digest has its target. A
+	// hard link made in the sync has a digest of its attributes alone, until the
+	// record of its source is found.
+	if c, ok := fi.(interface{ ContentHashed() bool }); ok {
+		cr.ContentHashed = c.ContentHashed()
+	}
 	hardLink := fi.Mode()&os.ModeSymlink == 0 && stat.Linkname != ""
-	cr.ContentHashed = cr.Type == CacheRecordTypeSymlink || (cr.Type == CacheRecordTypeFile && !hardLink)
 
 	// if we receive a hardlink just use the digest of the source
 	// note that the source may be called later because data writing is async
