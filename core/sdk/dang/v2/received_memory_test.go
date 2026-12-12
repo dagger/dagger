@@ -94,15 +94,27 @@ func TestReceivedSizeEstimate(t *testing.T) {
 			}
 			data, err := json.Marshal(list)
 			require.NoError(t, err)
-			before := liveHeap()
-			val, err := decodeReceivedJSON(data)
-			require.NoError(t, err)
-			retained := float64(int64(liveHeap()) - int64(before))
-			estimate := float64(receivedSize(val))
+			// The heap also holds whatever other goroutines of the test binary
+			// allocate meanwhile, which can be a large share of a small
+			// value's footprint (TestReceivedSizeEstimate/numbers measured
+			// 1.58x its estimate once in CI). Such noise adds to a
+			// measurement far more than it takes away, so take the least
+			// of a few. Each trial's value is dead by the next one's baseline.
+			retained, estimate := -1.0, 0.0
+			for range 5 {
+				before := liveHeap()
+				val, err := decodeReceivedJSON(data)
+				require.NoError(t, err)
+				measured := float64(int64(liveHeap()) - int64(before))
+				if retained < 0 || measured < retained {
+					retained = measured
+				}
+				estimate = float64(receivedSize(val))
+				goruntime.KeepAlive(val)
+			}
 			t.Logf("JSON %.2f MiB, retained %.2f MiB, estimated %.2f MiB (retained/estimate %.2f)",
 				float64(len(data))/(1<<20), retained/(1<<20), estimate/(1<<20), retained/estimate)
 			require.InDelta(t, 1, retained/estimate, 0.5, "the estimate is within half of what is retained")
-			goruntime.KeepAlive(val)
 			goruntime.KeepAlive(data)
 		})
 	}
