@@ -31,7 +31,7 @@ func newListenCmd(hidden bool) *cobra.Command {
 		Use:     "listen [options]",
 		Aliases: []string{"l"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cmd.SetContext(withoutHostTerminal(cmd.Context()))
+			cmd.SetContext(withoutXcodeConfirmation(cmd.Context()))
 			return run(cmd, args)
 		},
 		Hidden: hidden,

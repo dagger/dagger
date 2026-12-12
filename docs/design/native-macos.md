@@ -560,9 +560,13 @@ Granular Swift Build integration is a later optimization. It is not a requiremen
 
 ### Xcode setup
 
-A plain `mac()` skips Xcode. Set `xcodeVersion` to an exact release. The provider selects the macOS image and Xcode build before the cache lookup. The [release list](../../engine/session/mac/xcode_download.go) covers Xcode 16 on macOS 15.3.1 and Xcode 26 on macOS 26.5.2. Omit `macOSVersion` to let Dagger select the compatible image.
+A plain `mac()` skips Xcode. Set `xcodeVersion` to an exact release. The provider selects the macOS image and Xcode build before the cache lookup. The [release list](../../engine/session/mac/xcode_releases.go) covers Xcode 16 on macOS 15.3.1 and Xcode 26 on macOS 26.5.2. Omit `macOSVersion` to let Dagger select the compatible image.
 
-On the first cache miss, Dagger looks for a stopped VM snapshot. If none exists, it uses a cached installer or downloads [Xcodes](https://github.com/XcodesOrg/xcodes/releases/tag/2.2.1) and verifies its SHA-256 digest. The VM host prompts you to review and accept the [Xcode license](https://www.apple.com/legal/sla/docs/xcode.pdf). Xcodes handles Apple sign-in and downloads the archive. The prompt and sign-in stay on the host. The VM verifies the Apple signature, installs Xcode, and checks the version and build before Dagger saves the snapshot.
+Dagger first looks for a stopped VM snapshot, then a cached installer. If both are missing, the CLI asks you to review the [Xcode license](https://www.apple.com/legal/sla/docs/xcode.pdf) and authorize acceptance in the VMs. Press `y` to accept or `n` to cancel.
+
+Dagger checks for the selected release in `~/Downloads`. If the archive is missing, it opens [Apple Developer](https://developer.apple.com/download/all/) in your browser. Sign in and find the requested Xcode version with the hammer icon. Select **View Details**. Save the `.xip` file in `~/Downloads` with its original name, such as `Xcode_16.4.xip`. Leave the archive unopened. Dagger waits for the completed file and resumes automatically. Cancel the command to stop waiting. Dagger never asks for your Apple password or verification code.
+
+The VM host checks the archive against the requested release and caches a private copy with a SHA-256 digest. The VM verifies the Apple signature, installs Xcode, and checks the version and build before Dagger saves the snapshot. The original archive stays in Downloads.
 
 For SSH, CI, or a first call to `terminal()`, run this once in a local terminal on the Mac that runs the VMs. Use the same macOS account and leave `DAGGER_MAC_HOST` unset.
 

@@ -61,7 +61,7 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 			return machine{}, status.Error(codes.InvalidArgument, err.Error())
 		}
 	} else {
-		build, ok := managedXcodeBuilds[version]
+		release, ok := managedXcodeReleases[version]
 		if !ok {
 			return machine{}, status.Errorf(codes.NotFound, "no automatic download for Xcode %q. Select a supported release or configure machines.xcode on the VM host", version)
 		}
@@ -76,7 +76,7 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 		} else if selector != compatible && !strings.HasPrefix(selector, compatible+".") {
 			return machine{}, status.Errorf(codes.NotFound, "Xcode %s requires the managed macOS %s image. Remove macOSVersion or select %s", version, compatible, compatible)
 		}
-		m.Xcode, m.XcodeVersion, m.XcodeBuild = &xcodeSetup{}, version, build
+		m.Xcode, m.XcodeVersion, m.XcodeBuild = &xcodeSetup{}, version, release.build
 	}
 	image, err := ResolveCUAImageForHost(selector, runtime.GOOS, runtime.GOARCH, hostVersion)
 	if err != nil {
@@ -102,7 +102,7 @@ func (m machine) resolveCua(ctx context.Context, req *Requirements) (machine, er
 }
 
 type cuaMachines struct {
-	hostTerminal  HostTerminalFunc
+	confirmXcode  ConfirmXcodeFunc
 	declinedXcode sync.Map // build IDs declined during this session
 
 	mu   sync.Mutex

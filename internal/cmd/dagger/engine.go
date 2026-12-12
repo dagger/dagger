@@ -98,10 +98,10 @@ func runnerHostForEngineVersion(version string) string {
 type runClientCallback func(context.Context, *client.Client) error
 
 type disableFrontendTelemetryKey struct{}
-type disableHostTerminalKey struct{}
+type disableXcodeConfirmationKey struct{}
 
-func withoutHostTerminal(ctx context.Context) context.Context {
-	return context.WithValue(ctx, disableHostTerminalKey{}, true)
+func withoutXcodeConfirmation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, disableXcodeConfirmationKey{}, true)
 }
 
 func withoutFrontendTelemetry(ctx context.Context) context.Context {
@@ -474,10 +474,10 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 	}
 
 	params.WithTerminal = withTerminal
-	if ctx.Value(disableHostTerminalKey{}) == nil && runtime.GOOS == "darwin" &&
+	if ctx.Value(disableXcodeConfirmationKey{}) == nil && runtime.GOOS == "darwin" &&
 		stdinIsTTY && stderrIsTTY && progress == "tty" && !silent &&
 		os.Getenv("DAGGER_TUI_CONSOLE") == "" && !client.NestedSession() {
-		params.HostTerminal = withHostTerminal
+		params.ConfirmXcode = confirmXcodeLicense
 	}
 
 	params.Interactive = shellOnError

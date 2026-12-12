@@ -47,16 +47,16 @@ type VMHostAttachable interface {
 	io.Closer
 }
 
-// HostTerminalFunc runs a local command on the CLI's terminal.
-type HostTerminalFunc func(context.Context, *exec.Cmd) error
+// ConfirmXcodeFunc asks the user to accept the license for an Xcode release.
+type ConfirmXcodeFunc func(ctx context.Context, version string) (bool, error)
 
 // NewVMHostAttachable selects the allocator on the CLI host or on a remote
 // SSH host. The remote connection starts only when a Mac RPC needs it.
-func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler, hostTerminal HostTerminalFunc) (VMHostAttachable, error) {
+func NewVMHostAttachable(ctx context.Context, clientID string, desktop DesktopCredentialsHandler, confirmXcode ConfirmXcodeFunc) (VMHostAttachable, error) {
 	host := os.Getenv("DAGGER_MAC_HOST")
 	if host == "" {
 		p := NewProvider(ctx, clientID).WithDesktopCredentials(desktop)
-		p.cua.hostTerminal = hostTerminal
+		p.cua.confirmXcode = confirmXcode
 		return p, nil
 	}
 	conn, err := grpc.NewClient("passthrough:///mac-vm-host", grpc.WithTransportCredentials(insecure.NewCredentials()),

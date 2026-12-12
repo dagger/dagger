@@ -1,14 +1,15 @@
 package mac
 
 import (
+	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -121,88 +122,90 @@ func TestManagedXcodeResolution(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(cache, "dagger", "mac-xcode"))
 }
 
-func TestManagedXcodeHostCache(t *testing.T) {
+func TestXcodeSetupRequiresHostConsent(t *testing.T) {
 	actionPinTestHome(t)
 	c := new(cuaMachines)
 	_, err := c.downloadXcode(t.Context(), "16.4")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "dagger --progress=tty -m core api call mac --xcode-version=16.4")
 
+	prompts := 0
+	c.confirmXcode = func(_ context.Context, version string) (bool, error) {
+		require.Equal(t, "16.4", version)
+		prompts++
+		return false, nil
+	}
+	for range 2 {
+		_, err := c.downloadXcode(t.Context(), "16.4")
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+	}
+	require.Equal(t, 1, prompts)
+}
+
+func TestXcodeBrowserDownload(t *testing.T) {
+	actionPinTestHome(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	downloads := t.TempDir()
 	dir, err := openPrivateMacDirectory("mac-xcode")
 	require.NoError(t, err)
-	stage, err := os.MkdirTemp(dir, "stage-")
+	release := managedXcodeReleases["16.4"]
+	dest := filepath.Join(dir, "accepted-"+release.build)
+	archive := filepath.Join(downloads, "Xcode_16.4.xip")
+	data := []byte("sample archive")
+	require.NoError(t, os.WriteFile(archive+".crdownload", data, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(downloads, "Xcode_16.4_Release_Candidate.xip"), data, 0600))
+	opens := 0
+	paths, err := release.waitForArchives(ctx, "16.4", downloads, time.Millisecond, func(page string) error {
+		opens++
+		require.Equal(t, "https://developer.apple.com/download/all/?q=Xcode%2016.4", page)
+		return os.Rename(archive+".crdownload", archive)
+	})
 	require.NoError(t, err)
-	dest := filepath.Join(dir, "accepted-16F6")
-	file := filepath.Join(stage, "Xcode-16.4.0.xip")
-	require.NoError(t, os.WriteFile(file, nil, 0600))
-	_, err = publishXcode(t.Context(), stage, dest)
-	require.ErrorContains(t, err, "empty")
+	require.Equal(t, 1, opens)
+	require.Equal(t, []string{archive}, paths)
+
+	_, err = release.importArchive(ctx, paths, dest)
+	require.ErrorContains(t, err, "does not match")
 	require.NoDirExists(t, dest)
-	require.NoError(t, os.WriteFile(file, []byte("sample archive"), 0600))
-	setup, err := publishXcode(t.Context(), stage, dest)
+	setup, err := importXcode(ctx, archive, fmt.Sprintf("%x", sha1.Sum(data)), dest)
 	require.NoError(t, err)
-	reused, err := c.downloadXcode(t.Context(), "16.4")
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(data)), setup.ArchiveSHA256)
+	require.True(t, setup.LicenseAccepted)
+	require.FileExists(t, archive)
+	require.NoError(t, os.Remove(archive))
+	c := new(cuaMachines)
+	reused, err := c.downloadXcode(ctx, "16.4")
 	require.NoError(t, err)
 	require.Equal(t, setup, reused)
-	require.True(t, reused.LicenseAccepted)
-	require.NoError(t, stageXcodeFile(t.Context(), t.TempDir(), "test.xip", reused.Archive, reused.ArchiveSHA256))
 	require.NoError(t, os.WriteFile(reused.Archive, []byte("truncated"), 0600))
-	_, err = c.downloadXcode(t.Context(), "16.4")
+	_, err = c.downloadXcode(ctx, "16.4")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.NoDirExists(t, dest)
-	_, err = c.downloadXcode(t.Context(), "16.3")
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
-func TestXcodeDownloadRequiresExplicitApproval(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires /bin/sh")
-	}
+func TestXcodeExistingDownload(t *testing.T) {
 	dir := t.TempDir()
-	tool := filepath.Join(dir, "mock xcodes")
-	require.NoError(t, os.WriteFile(tool, []byte("#!/bin/sh\nset -eu\ntest \"$1\" = download\ntest \"$3\" = --directory\nprintf '%s' \"$2\" > \"$4/version\"\n"), 0700))
-	for _, input := range []string{"", "no\n", "\n", "yes\n"} {
-		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", xcodeDownloadScript, "setup", "16.4", tool, dir)
-		cmd.Stdin = strings.NewReader(input)
-		err := cmd.Run()
-		if input != "yes\n" {
-			require.Error(t, err)
-			require.Equal(t, 77, cmd.ProcessState.ExitCode())
-			require.NoFileExists(t, filepath.Join(dir, "version"))
-			continue
-		}
-		require.NoError(t, err)
-		data, err := os.ReadFile(filepath.Join(dir, "version"))
-		require.NoError(t, err)
-		require.Equal(t, "16.4", string(data))
-	}
-}
-
-func TestXcodeDownloadRetry(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires /bin/sh")
-	}
-	dir := t.TempDir()
-	tool := filepath.Join(dir, "xcodes")
-	require.NoError(t, os.WriteFile(tool, []byte(`#!/bin/sh
-if [ ! -f "$4/attempt" ]; then
-  touch "$4/attempt"
-  echo "download interrupted" >&2
-  exit 1
-fi
-`), 0700))
-	for _, reply := range []string{"", "retry"} {
-		stage := t.TempDir()
-		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", xcodeDownloadScript, "setup", "16.4", tool, stage)
-		cmd.Stdin = strings.NewReader("yes\n" + reply + "\n")
-		out, err := cmd.CombinedOutput()
-		require.Contains(t, string(out), "download interrupted\n\nXcodes failed")
-		require.Equal(t, 1, strings.Count(string(out), "Type yes"))
-		if reply == "" {
-			require.Error(t, err)
-			require.Equal(t, 1, cmd.ProcessState.ExitCode())
-		} else {
-			require.NoError(t, err)
-		}
-	}
+	path := filepath.Join(dir, "Xcode_26.4_Universal.xip")
+	stale := filepath.Join(dir, "Xcode_26.4_Apple_silicon.xip")
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("sample"), 0600))
+	open := func(string) error { return fmt.Errorf("unexpected browser launch") }
+	release := xcodeRelease{archives: map[string]string{
+		filepath.Base(stale): "wrong checksum",
+		filepath.Base(path):  fmt.Sprintf("%x", sha1.Sum([]byte("sample"))),
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := release.waitForArchives(ctx, "26.4", dir, time.Millisecond, open)
+	require.NoError(t, err)
+	require.Equal(t, []string{stale, path}, got)
+	setup, err := release.importArchive(ctx, got, filepath.Join(dir, "cache"))
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte("sample"))), setup.ArchiveSHA256)
+	require.NoError(t, os.Remove(stale))
+	require.NoError(t, os.WriteFile(path+".part", nil, 0600))
+	time.AfterFunc(10*time.Millisecond, cancel)
+	_, err = release.waitForArchives(ctx, "26.4", dir, time.Millisecond, open)
+	require.ErrorIs(t, err, context.Canceled)
 }

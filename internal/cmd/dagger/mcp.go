@@ -43,7 +43,7 @@ var mcpCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
 		cmd.SetContext(idtui.WithPrintTraceLink(ctx, true))
-		return withEngine(withoutHostTerminal(ctx), client.Params{
+		return withEngine(withoutXcodeConfirmation(ctx), client.Params{
 			Stdin:                stdin,
 			Stdout:               stdout,
 			LoadWorkspaceModules: true,

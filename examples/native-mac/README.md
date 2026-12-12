@@ -163,6 +163,8 @@ dagger --progress=tty -m core api call mac --xcode-version=16.4 \
   with-exec --args=/usr/bin/xcodebuild,-version stdout
 ```
 
+When prompted, review the Xcode license. If Dagger opens Apple Developer, sign in and find **Xcode 16.4** with the hammer icon. Select **View Details**. Save `Xcode_16.4.xip` in `~/Downloads`. Dagger detects the file and continues.
+
 The local [Counter app](fixtures/ios) has four UI tests. Its shared Xcode scheme selects [one test plan](fixtures/ios/Counter.xctestplan). Each test saves a screenshot.
 
 This local example uses [host-supplied installers](../../docs/design/native-macos.md#use-local-installers) for Xcode 16.4 and the iOS simulator runtime. The [example settings](fixtures/ios/dagger.toml) select macOS 15 and Xcode 16.4. Run these commands from the repository root.
