@@ -1302,24 +1302,47 @@ func (c *Client) setProxyEnvs(_ context.Context, state *execState) error {
 		}
 	}
 
-	if state.execMD == nil {
-		return nil
+	// Containers that declare a system env variable get the engine's value,
+	// or the declared fallback when the engine sets none.
+	set := map[string]bool{}
+	if state.execMD != nil {
+		for _, entry := range state.execMD.SystemEnvNames {
+			systemEnvName, fallback, hasFallback := strings.Cut(entry, "=")
+			if _, ok := state.origEnvMap[systemEnvName]; ok {
+				// don't overwrite explicit user-provided values
+				continue
+			}
+			systemVal, ok := SystemEnvValue(systemEnvName)
+			if !ok && hasFallback {
+				// neither the container nor the engine sets it
+				systemVal, ok = fallback, true
+			}
+			if ok && !set[systemEnvName] {
+				state.spec.Process.Env = append(state.spec.Process.Env, systemEnvName+"="+systemVal)
+				set[systemEnvName] = true
+			}
+		}
 	}
 
-	for _, entry := range state.execMD.SystemEnvNames {
-		systemEnvName, fallback, hasFallback := strings.Cut(entry, "=")
+	// Every other _DAGGER_ENGINE_SYSTEMENV_<NAME> set on the engine reaches
+	// every exec as <NAME>, e.g. GOPROXY or UV_DEFAULT_INDEX for engines that
+	// must use internal mirrors, so containers that module code builds, which
+	// cannot declare system env variables, pick them up too.
+	for _, kv := range os.Environ() {
+		name, ok := strings.CutPrefix(kv, systemEnvPrefix)
+		if !ok {
+			continue
+		}
+		systemEnvName, systemVal, _ := strings.Cut(name, "=")
+		if systemEnvName == "" || set[systemEnvName] {
+			continue
+		}
 		if _, ok := state.origEnvMap[systemEnvName]; ok {
 			// don't overwrite explicit user-provided values
 			continue
 		}
-		systemVal, ok := SystemEnvValue(systemEnvName)
-		if !ok && hasFallback {
-			// neither the container nor the engine sets it
-			systemVal, ok = fallback, true
-		}
-		if ok {
-			state.spec.Process.Env = append(state.spec.Process.Env, systemEnvName+"="+systemVal)
-		}
+		state.spec.Process.Env = append(state.spec.Process.Env, systemEnvName+"="+systemVal)
+		set[systemEnvName] = true
 	}
 
 	return nil
