@@ -1,0 +1,16 @@
+kind: Changed
+body: |
+  A `withExec` that leaves a writable mount as it was returns the mount's input, not a new snapshot of it
+
+  Each `withExec` used to commit a new snapshot of every writable mount and
+  return it as the mount's output, whether the process wrote to the mount or
+  not. When the process leaves a mounted directory, a mounted file or the root
+  filesystem untouched, the output is now the input itself. On an engine whose
+  snapshotter can't tell what a process wrote, the exec commits as before.
+
+  An image built through a `withExec` that wrote nothing to the root filesystem
+  has one empty layer fewer, so its layer count and its digest change.
+time: 2026-12-12T08:45:00.000000000+00:00
+custom:
+    Author: sipsma
+    PR: "15470"
