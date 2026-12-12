@@ -2010,7 +2010,17 @@ func (llm *LLM) step(ctx context.Context, inst dagql.ObjectResult[*LLM], maxToke
 	for _, tc := range toolCalls {
 		toolNames[tc.CallID] = tc.Name
 	}
-	sels, err := toolResultSelectors(base.Self(), resultMsgs, toolNames)
+	var secrets *SessionSecrets
+	if len(resultMsgs) > 0 {
+		var err error
+		secrets, err = currentSessionSecrets(ctx)
+		if err != nil {
+			// Fail closed: recording unscrubbed results could leak a secret.
+			endRemainingDisplaySpans()
+			return inst, fmt.Errorf("tool results: session secrets: %w", err)
+		}
+	}
+	sels, err := toolResultSelectors(base.Self(), resultMsgs, toolNames, secrets)
 	if err != nil {
 		endRemainingDisplaySpans()
 		return inst, err
@@ -2181,7 +2191,11 @@ func (d *toolDispatch) stateSelectors() []dagql.Selector {
 // plain user message carrying the same information, so nothing is lost and the
 // history stays valid. Where the call IS still the pending one (the
 // install/reload case, which preserves history) results append normally.
-func toolResultSelectors(target *LLM, msgs []*LLMMessage, toolNames map[string]string) ([]dagql.Selector, error) {
+//
+// Every result is first scrubbed of the secret plaintexts the session has
+// resolved (secrets; nil scrubs nothing): what is recorded here lands in the
+// model's context, the recipe, the cache and the trace.
+func toolResultSelectors(target *LLM, msgs []*LLMMessage, toolNames map[string]string, secrets *SessionSecrets) ([]dagql.Selector, error) {
 	var sels []dagql.Selector
 	for _, msg := range msgs {
 		var result *LLMContentBlock
@@ -2194,6 +2208,7 @@ func toolResultSelectors(target *LLM, msgs []*LLMMessage, toolNames map[string]s
 		if result == nil {
 			return nil, fmt.Errorf("tool result message has no TOOL_RESULT block")
 		}
+		result = scrubToolResult(result, secrets)
 		callID := result.CallID
 		if target != nil && !toolResultAttachable(target.Messages, callID) {
 			name := toolNames[callID]
@@ -2233,6 +2248,30 @@ func toolResultSelectors(target *LLM, msgs []*LLMMessage, toolNames map[string]s
 		sels = append(sels, sel)
 	}
 	return sels, nil
+}
+
+// scrubToolResult returns result with the session's resolved secrets scrubbed
+// from its text and the text of its content blocks, leaving result itself
+// untouched.
+func scrubToolResult(result *LLMContentBlock, secrets *SessionSecrets) *LLMContentBlock {
+	if secrets == nil {
+		return result
+	}
+	scrubbed := *result
+	scrubbed.Text = secrets.Scrub(result.Text)
+	if len(result.Content) > 0 {
+		scrubbed.Content = make([]*LLMContentBlock, len(result.Content))
+		for i, block := range result.Content {
+			if block == nil || block.Text == "" {
+				scrubbed.Content[i] = block
+				continue
+			}
+			cp := *block
+			cp.Text = secrets.Scrub(block.Text)
+			scrubbed.Content[i] = &cp
+		}
+	}
+	return &scrubbed
 }
 
 // stateDeltaSelectors builds the selectors that re-record what this step's tool

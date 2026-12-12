@@ -224,6 +224,9 @@ func (s *secretSchema) setSecret(
 	if err := cache.BindSessionResource(ctx, clientMetadata.SessionID, clientMetadata.ClientID, handle, concreteVal); err != nil {
 		return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("failed to bind concrete setSecret value: %w", err)
 	}
+	// The plaintext never goes through Secret.Plaintext here: remember it
+	// for the session as if it had.
+	core.RecordSessionSecret(ctx, []byte(args.Plaintext))
 
 	return handleRes, nil
 }

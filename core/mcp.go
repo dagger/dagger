@@ -2140,8 +2140,13 @@ func (m *MCP) Call(ctx context.Context, tools []LLMTool, toolCall *LLMToolCall) 
 
 // CallContent executes a tool and preserves its ordered, typed result blocks.
 func (m *MCP) CallContent(ctx context.Context, tools []LLMTool, toolCall *LLMToolCall) (res *LLMContentBlock) {
+	// Scrub the session's resolved secrets from the result before it is
+	// bounded, so truncation never leaves a fragment of one the exact match
+	// misses, and before it is logged to the trace. toolResultSelectors
+	// scrubs again what it records. Best effort: no set, no scrub.
+	secrets, _ := currentSessionSecrets(ctx)
 	errorResult := func(text string) *LLMContentBlock {
-		return &LLMContentBlock{Kind: LLMContentToolResult, CallID: toolCall.CallID, Text: guardToolResult(text), Errored: true}
+		return &LLMContentBlock{Kind: LLMContentToolResult, CallID: toolCall.CallID, Text: guardToolResult(secrets.Scrub(text)), Errored: true}
 	}
 	tool, err := m.LookupTool(toolCall.Name, tools)
 	if err != nil {
@@ -2177,6 +2182,7 @@ func (m *MCP) CallContent(ctx context.Context, tools []LLMTool, toolCall *LLMToo
 		if err := res.Validate(); err != nil {
 			res = errorResult(fmt.Sprintf("invalid tool content: %s", err))
 		}
+		res = scrubToolResult(res, secrets)
 		guardToolContent(res)
 
 		if !tool.LogsOwnResult || res.Errored {
@@ -2423,6 +2429,13 @@ func endToolCallDisplay(displays map[string]toolCallDisplay, callID string, erro
 			)
 		}
 		if errored {
+			// The status lands in the trace: scrub it of the session's
+			// resolved secrets, like the recorded result (see
+			// toolResultSelectors). Best effort: no set, no scrub.
+			if tc.Ctx != nil {
+				secrets, _ := currentSessionSecrets(tc.Ctx)
+				result = secrets.Scrub(result)
+			}
 			tc.Span.SetStatus(codes.Error, result)
 		}
 		tc.Span.End()

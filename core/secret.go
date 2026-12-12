@@ -130,7 +130,19 @@ func (secret *Secret) URI(ctx context.Context) (string, error) {
 	return resolved.URIVal, nil
 }
 
+// Plaintext resolves the secret's value. Every value resolved is remembered
+// for the current session (see SessionSecrets), so it can be scrubbed from
+// what the session records outside an exec, such as LLM tool results.
 func (secret *Secret) Plaintext(ctx context.Context) ([]byte, error) {
+	plaintext, err := secret.resolvePlaintext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	RecordSessionSecret(ctx, plaintext)
+	return plaintext, nil
+}
+
+func (secret *Secret) resolvePlaintext(ctx context.Context) ([]byte, error) {
 	if secret == nil {
 		return nil, nil
 	}
