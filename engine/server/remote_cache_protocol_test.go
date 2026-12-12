@@ -860,7 +860,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		UnpredictedLinks: 15,
 		LateMoved:        16,
 		Phases:           dagql.ExportPhases{WalkWait: 6 * time.Microsecond, Walk: 7 * time.Microsecond, Copy: 8 * time.Microsecond, Bundle: 12 * time.Microsecond, BundleKnown: time.Microsecond, BundleCheck: 2 * time.Microsecond, BundleSettle: 3 * time.Microsecond, BundleRecipes: 4 * time.Microsecond, BundleValues: 5 * time.Microsecond, BundleKeep: 13 * time.Microsecond, BundlePasses: 2},
-		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, FilesBuilt: 5, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond}},
+		Chains:           &dagql.SelectedChains{Stats: bkcache.ExportStats{Layers: 3, Listings: 2, Contents: 4, LayersReused: 1, LayersDiffed: 2, FilesBuilt: 5, FilesReused: 6, RawBytes: 900, BlobBytes: 300, DiffTime: 9 * time.Millisecond, CompressTime: 6 * time.Millisecond, LockWait: 10 * time.Microsecond, BuildWait: 11 * time.Microsecond, LayersMerged: 1, MergedRawBytes: 400, MergedBlobBytes: 100, MergedDiffTime: 3 * time.Millisecond}},
 	}
 	// One record carries its engine's content-preferred digest, and one is a
 	// service's that carries none.
@@ -892,6 +892,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"layers_reused", 1,
 		"layers_diffed", 2,
 		"files_built", 5,
+		"files_reused", 6,
 		"raw_bytes", int64(900),
 		"blob_bytes", int64(300),
 		"diff_time", 9 * time.Millisecond,
@@ -936,6 +937,7 @@ func TestExportLogAttrsPhases(t *testing.T) {
 		"layers_reused", 0,
 		"layers_diffed", 0,
 		"files_built", 0,
+		"files_reused", 0,
 		"raw_bytes", int64(0),
 		"blob_bytes", int64(0),
 		"diff_time", time.Duration(0),

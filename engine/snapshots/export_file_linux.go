@@ -5,17 +5,25 @@ package snapshots
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	stderrors "errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
+	ctdsnapshots "github.com/containerd/containerd/v2/core/snapshots"
 	containerdfs "github.com/containerd/continuity/fs"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/internal/buildkit/client"
+	"github.com/dagger/dagger/internal/buildkit/util/bklog"
 	fscopy "github.com/dagger/dagger/internal/fsutil/copy"
 )
 
@@ -23,17 +31,69 @@ import (
 // filesystem the file is in.
 var accountDatabases = []string{"/etc/passwd", "/etc/group"}
 
+// exportFileLabelPrefix starts the label a snapshot carries for each path
+// whose file ExportFileChain has copied out of it. Its value is the ID of
+// the snapshot holding the copy.
+const exportFileLabelPrefix = "dagger.io/export.file."
+
+// exportFileLabel is the label of the copy of the file at filePath, a path
+// cleaned as ExportFileChain cleans it. It names the path by its digest,
+// which a label's key length does not limit.
+func exportFileLabel(filePath string) string {
+	sum := sha256.Sum256([]byte(filePath))
+	return exportFileLabelPrefix + hex.EncodeToString(sum[:])
+}
+
 // ExportFileChain exports the file at filePath in sr's filesystem as a chain
 // of its own: one layer holding the file, under parents with the source's
 // metadata, plus the account databases a named chown of the file reads. A
 // File is its content, so the rest of the filesystem it was taken from stays
 // behind. A path through a symlink, or to anything but a regular file,
 // exports sr's whole chain.
+//
+// The chain depends on sr's snapshot and the path alone, because a snapshot
+// is immutable. The first export copies the file into a snapshot of its own
+// and labels sr's snapshot with it (exportFileLabel). A later export of the
+// same file, from this or another result that holds the same snapshot,
+// exports that copy, which already has its blob, instead of copying and
+// compressing the file again. Nothing holds the copy once the exports that
+// use it are done, so a copy that garbage collection has removed is a miss,
+// and the export copies the file again.
 func (sr *immutableRef) ExportFileChain(ctx context.Context, refCfg config.RefConfig, filePath string) (_ *ExportChain, rerr error) {
 	if sr == nil {
 		return &ExportChain{}, nil
 	}
 	filePath = path.Clean("/" + filePath)
+
+	// One export at a time looks for the file's copy and makes it, so that
+	// exports of the same file at once copy it once. The lock is let go as
+	// soon as the copy is held, before its chain is exported.
+	waitStart := time.Now()
+	unlock, err := sr.cm.exportFileLocker.acquire(ctx, sr.SnapshotID()+"\x00"+filePath)
+	locked := time.Now()
+	wcprof.RecordWaitAt(ctx, "snapshots.exportFile", wcprof.WaitReasonLock, waitStart, locked)
+	if err != nil {
+		return nil, err
+	}
+	lockWait := locked.Sub(waitStart)
+	unlock = sync.OnceFunc(unlock)
+	defer unlock()
+
+	copied, err := sr.recordedFileCopy(ctx, filePath)
+	if err != nil {
+		return nil, err
+	}
+	if copied != nil {
+		unlock()
+		defer func() { rerr = stderrors.Join(rerr, copied.Release(context.WithoutCancel(ctx))) }()
+		chain, err := copied.ExportChain(ctx, refCfg)
+		if err != nil {
+			return nil, err
+		}
+		chain.Stats.FilesReused++
+		chain.Stats.LockWait += lockWait
+		return chain, nil
+	}
 
 	srcRoot, _, releaseSrc, err := sr.MountShared(ctx)
 	if err != nil {
@@ -45,6 +105,7 @@ func (sr *immutableRef) ExportFileChain(ctx context.Context, refCfg config.RefCo
 		return nil, err
 	}
 	if !own {
+		unlock()
 		return sr.ExportChain(ctx, refCfg)
 	}
 
@@ -88,12 +149,66 @@ func (sr *immutableRef) ExportFileChain(ctx context.Context, refCfg config.RefCo
 	}
 	mut = nil
 	defer func() { rerr = stderrors.Join(rerr, committed.Release(context.WithoutCancel(ctx))) }()
+	// A copy that cannot be recorded is exported once, and copied again by
+	// the next export.
+	if err := sr.recordFileCopy(ctx, filePath, committed.SnapshotID()); err != nil {
+		bklog.G(ctx).WithError(err).WithField("snapshot", sr.SnapshotID()).
+			Warn("failed to record the copy of an exported file; later exports of it copy it again")
+	}
+	unlock()
 	chain, err := committed.ExportChain(ctx, refCfg)
 	if err != nil {
 		return nil, err
 	}
 	chain.Stats.FilesBuilt++
+	chain.Stats.LockWait += lockWait
 	return chain, nil
+}
+
+// recordFileCopy labels sr's snapshot with the snapshot that holds the copy
+// of the file at filePath, in place of any copy it named before.
+func (sr *immutableRef) recordFileCopy(ctx context.Context, filePath, copyID string) error {
+	label := exportFileLabel(filePath)
+	_, err := sr.cm.Snapshotter.Update(ctx, ctdsnapshots.Info{
+		Name:   sr.SnapshotID(),
+		Labels: map[string]string{label: copyID},
+	}, "labels."+label)
+	return err
+}
+
+// recordedFileCopy opens the copy of the file at filePath that an earlier
+// export recorded on sr's snapshot, held by a pin of its own until the
+// returned ref is released. It returns nil when there is none to reuse: none
+// was recorded, or garbage collection has removed it, or it could not be
+// read. Only a canceled ctx is an error, because a copy that cannot be reused
+// is made again.
+func (sr *immutableRef) recordedFileCopy(ctx context.Context, filePath string) (ImmutableRef, error) {
+	log := bklog.G(ctx).WithField("snapshot", sr.SnapshotID()).WithField("path", filePath)
+	info, err := sr.cm.Snapshotter.Stat(ctx, sr.SnapshotID())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		log.WithError(err).Warn("failed to read the recorded copy of an exported file; copying it again")
+		return nil, nil
+	}
+	copyID := info.Labels[exportFileLabel(filePath)]
+	if copyID == "" {
+		return nil, nil
+	}
+	copied, err := sr.cm.PinSnapshot(ctx, copyID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if stderrors.Is(err, errNotFound) || cerrdefs.IsNotFound(err) {
+			log.WithField("copy", copyID).Info("the recorded copy of an exported file is gone; copying it again")
+		} else {
+			log.WithError(err).WithField("copy", copyID).Warn("failed to open the recorded copy of an exported file; copying it again")
+		}
+		return nil, nil
+	}
+	return copied, nil
 }
 
 // OwnFileSize reports the size of the file at filePath in the snapshot when
