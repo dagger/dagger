@@ -10,6 +10,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/plugins/snapshots/native"
+	"github.com/containerd/continuity/sysx"
 	bkcontenthash "github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	bkcontainerd "github.com/dagger/dagger/engine/snapshots/containerd"
@@ -212,6 +213,62 @@ func TestSyncOfAHardLinkAnotherSyncHolds(t *testing.T) {
 	b, err := bkcontenthash.Checksum(ctx, innerRef, "/b", bkcontenthash.ChecksumOpts{})
 	assert.NilError(t, err)
 	assert.Equal(t, b, a, "the link has the digest of its own source")
+}
+
+// A file the mirror holds without its hash xattr, as every file is after a
+// release that moved the key, is hashed again when a sync finds it unchanged.
+// For the second name of a hard link, that hash is the one the engine computes
+// from the file on disk: the file's size, as a regular file. A sync that
+// leaves the first name out keeps the repaired record as the hash of the
+// link, and Directory.digest returns it as the digest of the tree, so a hash
+// of the link's own attributes would be a wrong digest.
+func TestSyncRepairsTheHashOfAHardLinkWithTheSizeOfItsFile(t *testing.T) {
+	t.Parallel()
+
+	const content = "the bytes of the link and its source"
+	repo := writeTree(t, map[string]string{"sub/a": content})
+	assert.NilError(t, os.Link(filepath.Join(repo, "sub", "a"), filepath.Join(repo, "sub", "b")))
+	store := testutil.NewStore(t)
+	mirrorRoot := t.TempDir()
+	local, err := newLocalFS(NewMirrorSharedState(mirrorRoot), "", nil, nil, nil, "")
+	assert.NilError(t, err)
+	syncRepo := func() bkcache.ImmutableRef {
+		t.Helper()
+		base, err := fsutil.NewFS(repo)
+		assert.NilError(t, err)
+		client, err := fsxutil.NewGitIgnoreMarkedFS(base, nil)
+		assert.NilError(t, err)
+		ref, _ := syncPublished(t, store, local, client)
+		return ref
+	}
+
+	// the digest of the file as the engine hashes it from disk
+	info, err := os.Lstat(filepath.Join(repo, "sub", "b"))
+	assert.NilError(t, err)
+	h, err := bkcontenthash.NewFileHash(filepath.Join(repo, "sub", "b"), info)
+	assert.NilError(t, err)
+	_, err = h.Write([]byte(content))
+	assert.NilError(t, err)
+	want := digest.NewDigest(digest.SHA256, h)
+
+	// The first sync writes a with its hash xattr, which its link shares.
+	first := syncRepo()
+	defer first.Release(context.Background())
+	got, err := bkcontenthash.Checksum(context.Background(), first, "/sub/a", bkcontenthash.ChecksumOpts{})
+	assert.NilError(t, err)
+	assert.Equal(t, got, want, "the hash a sync writes")
+
+	// The second leaves a out and finds b unchanged, with no xattr to read.
+	assert.NilError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("sub/a\n"), 0o644))
+	assert.NilError(t, sysx.Removexattr(filepath.Join(mirrorRoot, "sub", "b"), hashXattrKey))
+	second := syncRepo()
+	defer second.Release(context.Background())
+	got, err = bkcontenthash.Checksum(context.Background(), second, "/sub/b", bkcontenthash.ChecksumOpts{})
+	assert.NilError(t, err)
+	assert.Equal(t, got, want, "the hash a sync repairs")
+	xattr, err := sysx.Getxattr(filepath.Join(mirrorRoot, "sub", "b"), hashXattrKey)
+	assert.NilError(t, err)
+	assert.Equal(t, digest.Digest(xattr), want, "the hash it leaves for the next sync")
 }
 
 // Regression: with "foo/" ignored but "!foo/bar.txt" re-included, Sync skipped
