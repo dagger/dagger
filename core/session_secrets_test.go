@@ -104,6 +104,17 @@ func TestToolResultSelectorsScrubResolvedSecrets(t *testing.T) {
 		require.Equal(t, dagql.NewString("[continued via tool eval]\n***"), sels[0].Args[0].Value)
 	})
 
+	t.Run("an errored result's display span status is scrubbed", func(t *testing.T) {
+		sr, spanCtx := recordingTestRecorder(t)
+		spanCtx = ContextWithQuery(spanCtx, &Query{Server: &mockServer{sessionSecrets: secrets}})
+		spanCtx, span := Tracer(spanCtx).Start(spanCtx, "eval")
+		displays := map[string]toolCallDisplay{"call-1": {Ctx: spanCtx, Span: span}}
+		endToolCallDisplay(displays, "call-1", true, "failed: hunter2-resolved never-resolved")
+		ended := sr.Ended()
+		require.NotEmpty(t, ended)
+		require.Equal(t, "failed: *** never-resolved", ended[len(ended)-1].Status().Description)
+	})
+
 	t.Run("a session that resolved nothing scrubs nothing", func(t *testing.T) {
 		sels, err := toolResultSelectors(nil, []*LLMMessage{result()}, nil, NewSessionSecrets())
 		require.NoError(t, err)

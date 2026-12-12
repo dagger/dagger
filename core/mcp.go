@@ -2423,6 +2423,13 @@ func endToolCallDisplay(displays map[string]toolCallDisplay, callID string, erro
 			)
 		}
 		if errored {
+			// The status lands in the trace: scrub it of the session's
+			// resolved secrets, like the recorded result (see
+			// toolResultSelectors). Best effort: no set, no scrub.
+			if tc.Ctx != nil {
+				secrets, _ := currentSessionSecrets(tc.Ctx)
+				result = secrets.Scrub(result)
+			}
 			tc.Span.SetStatus(codes.Error, result)
 		}
 		tc.Span.End()
