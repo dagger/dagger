@@ -177,3 +177,32 @@ func TestXcodeDownloadRequiresExplicitApproval(t *testing.T) {
 		require.Equal(t, "16.4", string(data))
 	}
 }
+
+func TestXcodeDownloadRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires /bin/sh")
+	}
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "xcodes")
+	require.NoError(t, os.WriteFile(tool, []byte(`#!/bin/sh
+if [ ! -f "$4/attempt" ]; then
+  touch "$4/attempt"
+  echo "download interrupted" >&2
+  exit 1
+fi
+`), 0700))
+	for _, reply := range []string{"", "retry"} {
+		stage := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", xcodeDownloadScript, "setup", "16.4", tool, stage)
+		cmd.Stdin = strings.NewReader("yes\n" + reply + "\n")
+		out, err := cmd.CombinedOutput()
+		require.Contains(t, string(out), "download interrupted\n\nXcodes failed")
+		require.Equal(t, 1, strings.Count(string(out), "Type yes"))
+		if reply == "" {
+			require.Error(t, err)
+			require.Equal(t, 1, cmd.ProcessState.ExitCode())
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}

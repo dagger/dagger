@@ -34,7 +34,12 @@ printf 'Dagger needs Xcode %s for a Mac VM. Xcodes will download several GB and 
 printf 'Review the Xcode license at https://www.apple.com/legal/sla/docs/xcode.pdf\n'
 printf 'Do you accept it and authorize Dagger to record acceptance in VMs for this Xcode release? Type yes to continue: '
 IFS= read -r answer && [ "$answer" = yes ] || exit 77
-exec "$2" download "$1" --directory "$3" --no-aria2 --no-color
+while :; do
+  "$2" download "$1" --directory "$3" --no-aria2 --no-color && exit 0
+  code=$?
+  printf '\nXcodes failed. Type retry to try again, or press Return to exit: '
+  IFS= read -r answer && [ "$answer" = retry ] || exit "$code"
+done
 `
 
 func (c *cuaMachines) downloadXcode(ctx context.Context, version string) (_ *xcodeSetup, rerr error) {
@@ -86,7 +91,10 @@ func (c *cuaMachines) downloadXcode(ctx context.Context, version string) (_ *xco
 			c.declinedXcode.Store(build, true)
 			return nil, declined
 		}
-		return nil, fmt.Errorf("download Xcode %s: %w. %s", version, err, hint)
+		if cmd.ProcessState != nil {
+			return nil, fmt.Errorf("Xcodes could not download Xcode %s (%w). The VM host terminal shows the error", version, err)
+		}
+		return nil, fmt.Errorf("open the VM host terminal: %w. %s", err, hint)
 	}
 	return publishXcode(ctx, stage, dest)
 }
