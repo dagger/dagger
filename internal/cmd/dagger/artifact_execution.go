@@ -610,6 +610,14 @@ func artifactListReplayArgs(cmd *cobra.Command) []string {
 	if selected {
 		args = append(args, "-W", workspace)
 	}
+	// dagger agent's -m modules are not part of the workspace: a row
+	// selecting their agents only selects them with the same -m.
+	if flag := cmd.Flags().Lookup("load-module"); flag != nil && flag.Value.Type() == "stringArray" {
+		modules, _ := cmd.Flags().GetStringArray("load-module")
+		for _, module := range modules {
+			args = append(args, "-m", module)
+		}
+	}
 	if cmd.Flags().Changed("generated") {
 		args = append(args, "--generated="+cmd.Flag("generated").Value.String())
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/dagger/dagger/engine/archive"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/testctx"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,6 +75,19 @@ func TestAgentLoadModuleFlag(t *testing.T) {
 	})
 	require.Equal(t, []string{"github.com/vito/fab/notes", "./local"}, modules)
 	require.Empty(t, agentCommandLoadModules(agentCmd, []string{"--list"}))
+}
+
+func TestAgentListReplaysLoadModules(t *testing.T) {
+	cmd := &cobra.Command{Use: "agent"}
+	cmd.Flags().StringArrayP("load-module", "m", nil, "")
+	require.NoError(t, cmd.Flags().Parse([]string{"-m", "github.com/vito/fab/notes", "-m", "./local"}))
+	require.Equal(t, []string{"-m", "github.com/vito/fab/notes", "-m", "./local"}, artifactListReplayArgs(cmd))
+
+	// The single-module -m of other commands is not replayed.
+	other := &cobra.Command{Use: "check"}
+	other.Flags().StringP("load-module", "m", "", "")
+	require.NoError(t, other.Flags().Parse([]string{"-m", "./local"}))
+	require.Empty(t, artifactListReplayArgs(other))
 }
 
 func TestAgentClientParams(t *testing.T) {
