@@ -572,6 +572,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("__withTypeDef", s.functionArgWithTypeDef),
 		dagql.Func("__withSourceMap", s.functionArgWithSourceMap),
 		dagql.Func("__withDefaultValue", s.functionArgWithDefaultValue),
+		dagql.Func("__withoutDefaultValue", s.functionArgWithoutDefaultValue),
 		dagql.Func("__withDefaultPath", s.functionArgWithDefaultPath),
 		dagql.Func("__withDefaultAddress", s.functionArgWithDefaultAddress),
 		dagql.Func("__withIgnore", s.functionArgWithIgnore),
@@ -1882,6 +1883,10 @@ func (s *moduleSchema) functionArgWithDefaultValue(ctx context.Context, arg *cor
 	DefaultValue core.JSON `default:""`
 }) (*core.FunctionArg, error) {
 	return arg.WithDefaultValue(args.DefaultValue), nil
+}
+
+func (s *moduleSchema) functionArgWithoutDefaultValue(ctx context.Context, arg *core.FunctionArg, _ struct{}) (*core.FunctionArg, error) {
+	return arg.WithDefaultValue(nil), nil
 }
 
 func (s *moduleSchema) functionArgWithDefaultPath(ctx context.Context, arg *core.FunctionArg, args struct {

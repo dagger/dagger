@@ -288,6 +288,10 @@ func (fn *ModuleFunction) mergeUserDefaultsTypeDefs(ctx context.Context) error {
 	}
 	updatedMetadata := fn.metadata
 	for argName, arg := range fn.args {
+		// A client's schema never holds a setting's value.
+		if fn.metadata.Name == "" && fn.mod.Self().isClientSetting(arg.metadata) {
+			continue
+		}
 		argDefault, ok, err := fn.UserDefault(ctx, argName)
 		if err != nil {
 			return fmt.Errorf("load user default for %s.%s: %w", fn.mod.Self().NameField, fn.metadata.Name, err)
