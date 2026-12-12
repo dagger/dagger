@@ -84,6 +84,11 @@ func (t *PathTree) SelectedPaths(root string, filter Filter) (files, dirs []stri
 	if err != nil {
 		return nil, nil, err
 	}
+	return t.selectedBy(m, root)
+}
+
+// selectedBy is SelectedPaths with the matcher it uses.
+func (t *PathTree) selectedBy(m *matcher, root string) (files, dirs []string, _ error) {
 	root = strings.TrimPrefix(path.Clean("/"+root), "/")
 	var selected, selectedDirs []string
 	var walk func(rel string, parent matchState) error
