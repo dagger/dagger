@@ -54,7 +54,16 @@ Correct or remove those targets to resume generation.
 
 The Go, Python, TypeScript, Java, PHP, and Ruby SDKs generate clients in ordinary projects as well as in modules. The Dang SDK generates clients in Dang modules.
 
-A client gets the [schema overlay](../config-files/dagger-toml.mdx) of its target module only when `dagger.toml` declares the client by a local path: in the scope of the module that uses it, or, for a program, in the deepest scope that contains the program's working directory. The overlay gives a default to an argument the client does not send:
+A client gets the [settings](../config-files/dagger-toml.mdx#modulesname) and the [schema overlay](../config-files/dagger-toml.mdx) of its target module only when `dagger.toml` declares the client by a local path: in the scope of the module that uses it, or, for a program, in the deepest scope that contains the program's working directory. When several `[modules]` entries install that path, the client gets neither, and the engine logs a warning.
+
+Each constructor argument that has a setting is optional in the generated client, a required argument included. The generated code holds no setting's value. When a call omits the argument, the engine passes the setting, and a call that passes the argument keeps its own value. Since a setting changes the constructor's signature, `dagger generate` rewrites the client when a setting is added or removed:
+
+- After a setting is added, the constructor takes the argument among its options. A call that passes it as a required argument must move it there.
+- After the setting of a required argument is removed, the argument is required again. Until the client is regenerated, a call that omits it fails with a missing-argument error.
+
+Code that omits a setting-backed argument works only in a workspace that sets it. A client declared by a Git address, or loaded from a remote workspace, gets no settings.
+
+The overlay gives a default to an argument the client does not send:
 
 - A Go client sends no omitted argument and no zero value, such as `0` or `""`, so the overlay replaces a zero value too.
 - A Python client sends no value equal to the default in the module's code, so the overlay replaces that value too.

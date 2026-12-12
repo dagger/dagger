@@ -93,6 +93,8 @@ Dagger rewrites it to `main` the next time it edits the configuration.
 
 Settings can point at another module's output instead of a literal value — see [Module wiring](../../config/module-wiring.mdx).
 
+The settings of a module installed from a local path also reach the [generated clients](../client-libraries/index.mdx) of the module that `dagger.toml` declares by that path, such as `./shop`. Each constructor argument that has a setting is optional in those clients, a required argument included. A module that depends on the module gets none of its settings.
+
 ## `[[modules.<name>.schema-overlay]]`
 
 Each entry gives one argument of a module's function a new default value. A call that passes the argument keeps the value it passes. A constructor argument takes a [module setting](#modulesname) instead.
