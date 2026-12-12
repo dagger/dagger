@@ -47,6 +47,9 @@ Compose your installed agent modules and drop into an interactive prompt.
 
 Compose your installed agent modules and drop into an interactive prompt.
 
+Use -m to load a module beside the workspace's installed modules, e.g. one to
+have in every session whatever the repository: its agents are composed too.
+
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
 save it as your default, and /logout to disconnect a saved account.
@@ -65,6 +68,7 @@ dagger agent [FILTERS] [OPTIONS]
       --backfill              With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole
   -f, --format FORMAT         Output FORMAT: table, link, or cli (requires --list) (default "table")
   -l, --list                  List available agents
+  -m, --load-module module    Load module (local path or git ref) beside the workspace's modules and compose its agents too; repeat to load more
       --module NAME           Select artifacts from module NAME
   -r, --resume trace[=list]   Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)
 ```

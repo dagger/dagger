@@ -534,6 +534,25 @@ func TestClientMetadataUsesExplicitModuleInsteadOfWorkspaceModules(t *testing.T)
 	}}, md.ExtraModules)
 }
 
+func TestClientMetadataKeepsExtraModulesBesideExplicitModule(t *testing.T) {
+	t.Parallel()
+
+	client := &Client{
+		Params: Params{
+			ID:           "client",
+			SessionID:    "session",
+			SecretToken:  "secret",
+			Module:       "./explicit",
+			ExtraModules: []engine.ExtraModule{{Ref: "./extra"}},
+		},
+	}
+
+	require.Equal(t, []engine.ExtraModule{
+		{Ref: "./extra"},
+		{Ref: "./explicit", Main: true},
+	}, client.clientMetadata().ExtraModules)
+}
+
 func TestClientMetadataForwardsWorkspaceModuleScopeOnlyWithWorkspaceModules(t *testing.T) {
 	t.Parallel()
 
