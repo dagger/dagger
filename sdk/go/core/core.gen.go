@@ -1918,6 +1918,39 @@ func (r *Artifacts) AsGenerators(ctx context.Context) ([]Generator, error) {
 	return convert(response), nil
 }
 
+// Evaluate the selected artifacts and return their MacContainer values. Fails if a selected artifact has another type or its module cannot load.
+func (r *Artifacts) AsMacContainers(ctx context.Context) ([]MacContainer, error) {
+	q := r.query.Select("asMacContainers")
+
+	q = q.Select("id")
+
+	type asMacContainers struct {
+		Id ID
+	}
+
+	convert := func(fields []asMacContainers) []MacContainer {
+		out := []MacContainer{}
+
+		for i := range fields {
+			val := MacContainer{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "MacContainer")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []asMacContainers
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
 // Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services.
 func (r *Artifacts) AsServices(ctx context.Context) ([]Service, error) {
 	q := r.query.Select("asServices")
@@ -13165,8 +13198,9 @@ type Host struct {
 	// field again.
 	refetchID bool
 
-	findUp *string
-	id     *ID
+	findUp      *string
+	id          *ID
+	stopMachine *Void
 }
 
 func (r *Host) WithGraphQLQuery(q *querybuilder.Selection) *Host {
@@ -13334,6 +13368,37 @@ func (r *Host) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// Inspect a VM reservation on the current client's host.
+func (r *Host) Machine(name string) *HostMachine {
+	q := r.query.Select("machine")
+	q = q.Arg("name", name)
+
+	return &HostMachine{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// Read VM capacity from the current client's host.
+func (r *Host) MachineCapacity() *HostMachineCapacity {
+	q := r.query.Select("machineCapacity")
+
+	return &HostMachineCapacity{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// List VM reservations on the current client's host and report any inventory warnings.
+func (r *Host) MachineInventory() *HostMachineInventory {
+	q := r.query.Select("machineInventory")
+
+	return &HostMachineInventory{
+		query:     q,
+		refetchID: true,
+	}
+}
+
 // HostServiceOpts contains options for Host.Service
 type HostServiceOpts struct {
 	// Upstream host to forward traffic to.
@@ -13357,6 +13422,29 @@ func (r *Host) Service(ports []PortForward, opts ...HostServiceOpts) *Service {
 		query:     q,
 		refetchID: r.refetchID,
 	}
+}
+
+// HostStopMachineOpts contains options for Host.StopMachine
+type HostStopMachineOpts struct {
+	// Permit stopping a VM with active operations.
+	Force bool
+}
+
+// Stop a VM reservation on the current client's host.
+func (r *Host) StopMachine(ctx context.Context, name string, opts ...HostStopMachineOpts) error {
+	if r.stopMachine != nil {
+		return nil
+	}
+	q := r.query.Select("stopMachine")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `force` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Force) {
+			q = q.Arg("force", opts[i].Force)
+		}
+	}
+	q = q.Arg("name", name)
+
+	return q.Execute(ctx)
 }
 
 // HostTunnelOpts contains options for Host.Tunnel
@@ -13411,6 +13499,466 @@ func (r *Host) UnixSocket(path string) *Socket {
 // AsNode returns this Host as a Node.
 // This is a local type conversion — no GraphQL call.
 func (r *Host) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A VM reservation on the current client's host.
+type HostMachine struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	activeOperations *int
+	host             *string
+	id               *ID
+	idleUntil        *string
+	mode             *string
+	name             *string
+	provider         *string
+	state            *string
+}
+
+func (r *HostMachine) WithGraphQLQuery(q *querybuilder.Selection) *HostMachine {
+	return &HostMachine{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachine that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachine) withLoadedID(q *querybuilder.Selection, id ID) *HostMachine {
+	return &HostMachine{query: q, id: &id}
+}
+
+// Number of active operations, if known.
+func (r *HostMachine) ActiveOperations(ctx context.Context) (int, error) {
+	if r.activeOperations != nil {
+		return *r.activeOperations, nil
+	}
+	q := r.query.Select("activeOperations")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Host that supplies this VM.
+func (r *HostMachine) Host(ctx context.Context) (string, error) {
+	if r.host != nil {
+		return *r.host, nil
+	}
+	q := r.query.Select("host")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this HostMachine.
+func (r *HostMachine) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachine) XXX_GraphQLType() string {
+	return "HostMachine"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachine) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachine) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachine) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Idle grace deadline in RFC 3339 format, if known.
+func (r *HostMachine) IdleUntil(ctx context.Context) (string, error) {
+	if r.idleUntil != nil {
+		return *r.idleUntil, nil
+	}
+	q := r.query.Select("idleUntil")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Reservation mode.
+func (r *HostMachine) Mode(ctx context.Context) (string, error) {
+	if r.mode != nil {
+		return *r.mode, nil
+	}
+	q := r.query.Select("mode")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// VM name on the provider.
+func (r *HostMachine) Name(ctx context.Context) (string, error) {
+	if r.name != nil {
+		return *r.name, nil
+	}
+	q := r.query.Select("name")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// VM provider.
+func (r *HostMachine) Provider(ctx context.Context) (string, error) {
+	if r.provider != nil {
+		return *r.provider, nil
+	}
+	q := r.query.Select("provider")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// State of the reservation record.
+func (r *HostMachine) State(ctx context.Context) (string, error) {
+	if r.state != nil {
+		return *r.state, nil
+	}
+	q := r.query.Select("state")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Trace IDs of the recorded operations.
+func (r *HostMachine) TraceIDs(ctx context.Context) ([]string, error) {
+	q := r.query.Select("traceIDs")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachine as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachine) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A snapshot of VM capacity on the current client's host.
+type HostMachineCapacity struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	host            *string
+	id              *ID
+	limit           *int
+	observedRunning *int
+	waiting         *int
+}
+
+func (r *HostMachineCapacity) WithGraphQLQuery(q *querybuilder.Selection) *HostMachineCapacity {
+	return &HostMachineCapacity{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachineCapacity that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachineCapacity) withLoadedID(q *querybuilder.Selection, id ID) *HostMachineCapacity {
+	return &HostMachineCapacity{query: q, id: &id}
+}
+
+// Host that supplies these VMs.
+func (r *HostMachineCapacity) Host(ctx context.Context) (string, error) {
+	if r.host != nil {
+		return *r.host, nil
+	}
+	q := r.query.Select("host")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this HostMachineCapacity.
+func (r *HostMachineCapacity) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachineCapacity) XXX_GraphQLType() string {
+	return "HostMachineCapacity"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachineCapacity) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachineCapacity) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachineCapacity) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Configured limit on running VMs, if known.
+func (r *HostMachineCapacity) Limit(ctx context.Context) (int, error) {
+	if r.limit != nil {
+		return *r.limit, nil
+	}
+	q := r.query.Select("limit")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Observed number of running VMs, if known. More VMs can be running.
+func (r *HostMachineCapacity) ObservedRunning(ctx context.Context) (int, error) {
+	if r.observedRunning != nil {
+		return *r.observedRunning, nil
+	}
+	q := r.query.Select("observedRunning")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Number of requests waiting for capacity, if known.
+func (r *HostMachineCapacity) Waiting(ctx context.Context) (int, error) {
+	if r.waiting != nil {
+		return *r.waiting, nil
+	}
+	q := r.query.Select("waiting")
+
+	var response int
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Problems that limited this snapshot.
+func (r *HostMachineCapacity) Warnings(ctx context.Context) ([]string, error) {
+	q := r.query.Select("warnings")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachineCapacity as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachineCapacity) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
+// A snapshot of VM reservations on the current client's host.
+type HostMachineInventory struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id *ID
+}
+
+func (r *HostMachineInventory) WithGraphQLQuery(q *querybuilder.Selection) *HostMachineInventory {
+	return &HostMachineInventory{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the HostMachineInventory that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *HostMachineInventory) withLoadedID(q *querybuilder.Selection, id ID) *HostMachineInventory {
+	return &HostMachineInventory{query: q, id: &id}
+}
+
+// A unique identifier for this HostMachineInventory.
+func (r *HostMachineInventory) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *HostMachineInventory) XXX_GraphQLType() string {
+	return "HostMachineInventory"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *HostMachineInventory) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *HostMachineInventory) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *HostMachineInventory) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// VM reservations in this snapshot.
+func (r *HostMachineInventory) Machines(ctx context.Context) ([]HostMachine, error) {
+	q := r.query.Select("machines")
+
+	q = q.Select("id")
+
+	type machines struct {
+		Id ID
+	}
+
+	convert := func(fields []machines) []HostMachine {
+		out := []HostMachine{}
+
+		for i := range fields {
+			val := HostMachine{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "HostMachine")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []machines
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
+// Problems that limited this snapshot.
+func (r *HostMachineInventory) Warnings(ctx context.Context) ([]string, error) {
+	q := r.query.Select("warnings")
+
+	var response []string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this HostMachineInventory as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *HostMachineInventory) AsNode() Node {
 	return &NodeClient{
 		query:     r.query,
 		refetchID: r.refetchID,
@@ -16324,6 +16872,359 @@ func (r *ListTypeDef) AsNode() Node {
 	}
 }
 
+// An immutable workspace for trusted native macOS builds. Changes return a new MacContainer. The workspace tracks inputs and outputs.
+//
+// Use withExec for unprivileged commands that keep workspace changes. Eligible commands can share a VM. In a shared VM, each command can write only in its workspace and in its own temporary directory. Use TMPDIR for temporary files.
+//
+// Use withSystemExec to run as root in a private VM and keep both workspace and VM filesystem changes.
+//
+// A service binding gives a command an endpoint in the VM. Any process in the VM that knows the address and port can connect.
+type MacContainer struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	id     *ID
+	stdout *string
+}
+type WithMacContainerFunc func(r *MacContainer) *MacContainer
+
+// With calls the provided function with current MacContainer.
+//
+// This is useful for reusability and readability by not breaking the calling chain.
+func (r *MacContainer) With(f WithMacContainerFunc) *MacContainer {
+	return f(r)
+}
+
+func (r *MacContainer) WithGraphQLQuery(q *querybuilder.Selection) *MacContainer {
+	return &MacContainer{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the MacContainer that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *MacContainer) withLoadedID(q *querybuilder.Selection, id ID) *MacContainer {
+	return &MacContainer{query: q, id: &id}
+}
+
+// Return the macOS desktop as a VNC service on TCP port 5900. Tunnel it to connect a VNC viewer. Desktop edits are discarded when the service stops. Requires a container without service bindings.
+func (r *MacContainer) Desktop() *Service {
+	q := r.query.Select("desktop")
+
+	return &Service{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Read a directory from the resulting Mac filesystem as a Dagger Directory. Use . for the working directory.
+func (r *MacContainer) Directory(path string) *Directory {
+	q := r.query.Select("directory")
+	q = q.Arg("path", path)
+
+	return &Directory{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Read a file from the resulting Mac filesystem as a Dagger File for export or use by another module.
+func (r *MacContainer) File(path string) *File {
+	q := r.query.Select("file")
+	q = q.Arg("path", path)
+
+	return &File{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// A unique identifier for this MacContainer.
+func (r *MacContainer) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *MacContainer) XXX_GraphQLType() string {
+	return "MacContainer"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *MacContainer) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *MacContainer) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *MacContainer) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// Read standard output from the last command. Fails if no command has run.
+func (r *MacContainer) Stdout(ctx context.Context) (string, error) {
+	if r.stdout != nil {
+		return *r.stdout, nil
+	}
+	q := r.query.Select("stdout")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// Evaluate pending commands and validate staged files. Return this container, or the first error.
+func (r *MacContainer) Sync() *MacContainer {
+	q := r.query.Select("sync")
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerTerminalOpts contains options for MacContainer.Terminal
+type MacContainerTerminalOpts struct {
+	// Executable and arguments for the interactive session. An empty list opens /bin/zsh.
+	Cmd []string
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+	DisableDaggerInDagger bool
+}
+
+// Open an interactive shell in the working directory. Edits are discarded on exit. Secret variables are omitted. Requires a container without service bindings.
+func (r *MacContainer) Terminal(opts ...MacContainerTerminalOpts) *MacContainer {
+	q := r.query.Select("terminal")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `cmd` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Cmd) {
+			q = q.Arg("cmd", opts[i].Cmd)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+	}
+
+	return &MacContainer{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// Copy the contents of a Dagger directory into the Mac filesystem. Entries at other paths are preserved.
+func (r *MacContainer) WithDirectory(path string, directory *Directory) *MacContainer {
+	assertNotNil("directory", directory)
+	q := r.query.Select("withDirectory")
+	q = q.Arg("path", path)
+	q = q.Arg("directory", directory)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Set a literal environment variable for later commands and terminals. Replaces any previous setting for this name.
+func (r *MacContainer) WithEnvVariable(name string, value string) *MacContainer {
+	q := r.query.Select("withEnvVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("value", value)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerWithExecOpts contains options for MacContainer.WithExec
+type MacContainerWithExecOpts struct {
+	// Run even if Dagger has a cached result for these inputs.
+	NoCache bool
+	// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+	TimeoutSeconds int
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+	DisableDaggerInDagger bool
+}
+
+// Run a command as the unprivileged VM user in the working directory. Keep changes to the workspace and discard other VM changes. Eligible commands can share a VM. Use TMPDIR for temporary files.
+func (r *MacContainer) WithExec(args []string, opts ...MacContainerWithExecOpts) *MacContainer {
+	q := r.query.Select("withExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+	}
+	q = q.Arg("args", args)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: refetchID,
+	}
+}
+
+// Copy a Dagger file into the Mac filesystem. Include the filename in the destination.
+func (r *MacContainer) WithFile(path string, file *File) *MacContainer {
+	assertNotNil("file", file)
+	q := r.query.Select("withFile")
+	q = q.Arg("path", path)
+	q = q.Arg("file", file)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Pass a secret to later withExec commands as an environment variable. A terminal omits secret variables.
+func (r *MacContainer) WithSecretVariable(name string, secret *Secret) *MacContainer {
+	assertNotNil("secret", secret)
+	q := r.query.Select("withSecretVariable")
+	q = q.Arg("name", name)
+	q = q.Arg("secret", secret)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// Bind a service for later commands. Use withServiceEndpointVariable to give a command its VM address and allocated TCP port. Service bindings bypass command result caching.
+func (r *MacContainer) WithServiceBinding(alias string, service *Service) *MacContainer {
+	assertNotNil("service", service)
+	q := r.query.Select("withServiceBinding")
+	q = q.Arg("alias", alias)
+	q = q.Arg("service", service)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerWithServiceEndpointVariableOpts contains options for MacContainer.WithServiceEndpointVariable
+type MacContainerWithServiceEndpointVariableOpts struct {
+	// URL scheme, for example tcp or http. An empty scheme returns host:port.
+	Scheme string
+}
+
+// Set a command variable to a bound service endpoint. Each command gets its own listener port. For a Docker client, use name DOCKER_HOST, alias docker, port 2375, and scheme tcp.
+func (r *MacContainer) WithServiceEndpointVariable(name string, alias string, port int, opts ...MacContainerWithServiceEndpointVariableOpts) *MacContainer {
+	q := r.query.Select("withServiceEndpointVariable")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `scheme` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Scheme) {
+			q = q.Arg("scheme", opts[i].Scheme)
+		}
+	}
+	q = q.Arg("name", name)
+	q = q.Arg("alias", alias)
+	q = q.Arg("port", port)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// MacContainerWithSystemExecOpts contains options for MacContainer.WithSystemExec
+type MacContainerWithSystemExecOpts struct {
+	// Run even if Dagger has a cached result for these inputs.
+	NoCache bool
+	// Command timeout in seconds. Zero selects the default of 1800 seconds. Maximum 7200.
+	TimeoutSeconds int
+	// Omit the nested Dagger session and its CLI. By default the VM can call the parent Dagger engine.
+	DisableDaggerInDagger bool
+}
+
+// Run a command as root inside a private VM in the working directory. Keep workspace and VM filesystem changes. Requires a provider that permits root and VM state capture. Secret variables are not supported.
+func (r *MacContainer) WithSystemExec(args []string, opts ...MacContainerWithSystemExecOpts) *MacContainer {
+	q := r.query.Select("withSystemExec")
+	refetchID := r.refetchID
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `noCache` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoCache) {
+			q = q.Arg("noCache", opts[i].NoCache)
+			refetchID = true
+		}
+		// `timeoutSeconds` optional argument
+		if !querybuilder.IsZeroValue(opts[i].TimeoutSeconds) {
+			q = q.Arg("timeoutSeconds", opts[i].TimeoutSeconds)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+	}
+	q = q.Arg("args", args)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: refetchID,
+	}
+}
+
+// Set the working directory for later commands, terminals, and path arguments. It starts at the workspace root.
+func (r *MacContainer) WithWorkdir(path string) *MacContainer {
+	q := r.query.Select("withWorkdir")
+	q = q.Arg("path", path)
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
+// AsNode returns this MacContainer as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *MacContainer) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // A Dagger module.
 type Module struct {
 	query *querybuilder.Selection
@@ -19225,6 +20126,40 @@ func (r *Query) LLMContent() *LLMContent {
 	}
 }
 
+// MacOpts contains options for Query.Mac
+type MacOpts struct {
+	// Required VM CPU architecture, for example arm64. Leave empty to accept any available architecture.
+	Arch string
+	// Required macOS version. Leave empty to accept any available version. The built-in image provider accepts 15 or 15.3.1. Other providers match the configured version exactly.
+	MacOSVersion string
+	// Required Xcode version. Configure a VM with this version installed. The built-in image does not supply Xcode. Leave empty if Xcode is optional.
+	XcodeVersion string
+}
+
+// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+func (r *Query) Mac(opts ...MacOpts) *MacContainer {
+	q := r.query.Select("mac")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `arch` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Arch) {
+			q = q.Arg("arch", opts[i].Arch)
+		}
+		// `macOSVersion` optional argument
+		if !querybuilder.IsZeroValue(opts[i].MacOSVersion) {
+			q = q.Arg("macOSVersion", opts[i].MacOSVersion)
+		}
+		// `xcodeVersion` optional argument
+		if !querybuilder.IsZeroValue(opts[i].XcodeVersion) {
+			q = q.Arg("xcodeVersion", opts[i].XcodeVersion)
+		}
+	}
+
+	return &MacContainer{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // Create a new module.
 func (r *Query) Module() *Module {
 	q := r.query.Select("module")
@@ -20479,7 +21414,7 @@ func (r *Service) MarshalJSON() ([]byte, error) {
 
 // ServicePortsOpts contains options for Service.Ports
 type ServicePortsOpts struct {
-	// Return only container ports declared before startup. Other service types return an empty list.
+	// Return ports declared before startup, including exposed container ports and the Mac desktop VNC port. Returns an empty list for tunnels.
 	Declared bool
 }
 
@@ -27165,6 +28100,12 @@ func NewLLM(opts ...LLMOpts) *LLM {
 func NewLLMContent() *LLMContent {
 	root := initRoot()
 	return root.LLMContent()
+}
+
+// Create an empty native macOS workspace. Dagger acquires a matching VM when an operation needs it.
+func Mac(opts ...MacOpts) *MacContainer {
+	root := initRoot()
+	return root.Mac(opts...)
 }
 
 // Create a new module.

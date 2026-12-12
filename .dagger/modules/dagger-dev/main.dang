@@ -106,7 +106,7 @@ type DaggerDev {
       .directory("/out/" + mod + "@" + version)
       .asWorkspace
     # No tests: a binary build reads none of the module's test records.
-    go(version: "1.27", test: ["!**"])
+    goRunner(version: "1.27", test: ["!**"])
       .module(ws: src, path: pkg)
       .packages(ws: src)
       .get(key: pkg)

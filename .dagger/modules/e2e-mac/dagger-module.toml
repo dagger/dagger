@@ -1,0 +1,9 @@
+name = "e2e-mac"
+engineVersion = "v1.0.0-beta.32"
+
+[runtime]
+source = "dang"
+
+[[dependencies]]
+name = "docker"
+source = "dagger.io/docker@9fbde5dd4c8cdb7077d9cd945a93dea21a064b34"

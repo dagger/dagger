@@ -1,0 +1,34 @@
+"""Configure the Go test runner for the Mac release checks."""
+type E2eMac {
+  """Optional Go build environment for the tests."""
+  pub base: Container
+
+  """Optional Docker API service for the tests. It must expose TCP port 2375."""
+  pub engine: Service
+
+  """Published CLI release tag, commit, or head."""
+  pub version: String! = "head"
+
+  """Base URL for the published CLI archives and checksums."""
+  pub releaseBase: String! = "https://dl.dagger.io/dagger"
+
+  """Dagger engine image to provision. Defaults to the image for the selected version."""
+  pub engineImage: String! = ""
+
+  """Create a disposable Docker Engine for the Mac provisioning tests."""
+  @up
+  pub disposableDocker: Service! {
+    docker.engine(version: "28.5.1", persist: false)
+  }
+
+  """Pass release settings and a Docker service to the Go tests."""
+  pub goBase(ws: Workspace!): Container! {
+    let buildBase = base ?? ws.resolve("dag://dagger-dev/go-base").container
+    let runner = buildBase
+      .withEnvVariable("DAGGER_TEST_MAC_VERSION", version)
+      .withEnvVariable("DAGGER_TEST_MAC_RELEASE_BASE", releaseBase)
+      .withEnvVariable("DAGGER_TEST_MAC_ENGINE_IMAGE", engineImage)
+    runner.withServiceBinding("mac-test-docker", engine ?? disposableDocker)
+      .withEnvVariable("DAGGER_TEST_MAC_DOCKER_HOST", "mac-test-docker")
+  }
+}
