@@ -440,7 +440,9 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 	if err != nil {
 		return err
 	}
+	ctx, treeDigests := core.CountTreeDigests(ctx)
 	walker := newRecipeWalker(cache, srv)
+	pairs := 0
 	for _, v := range verdicts {
 		if v.baseline == nil {
 			continue
@@ -448,6 +450,7 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		pairs++
 		before, after := v.values[baselineSide], v.values[comparedSide]
 		var a, b dagql.AnyResult = before.result, after.result
 		if before.reads.Valid && after.reads.Valid {
@@ -461,6 +464,8 @@ func compareArtifactRecipes(ctx context.Context, srv *dagql.Server, verdicts []*
 			v.kind, v.diff = core.ArtifactModified, diff
 		}
 	}
+	asked, ran := treeDigests()
+	slog.DebugContext(ctx, "compared recipes", "pairs", pairs, "treeDigestsAsked", asked, "treeDigestsRan", ran)
 	return nil
 }
 

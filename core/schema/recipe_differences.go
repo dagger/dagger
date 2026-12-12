@@ -61,6 +61,7 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 	}
 	walker := newRecipeWalker(cache, srv)
 	out := make([]recipePair, len(args.A))
+	ctx, treeDigests := core.CountTreeDigests(ctx)
 	for i := range args.A {
 		diff, err := s.compareRecipes(ctx, srv, walker, args.A[i], args.B[i])
 		if err != nil {
@@ -69,6 +70,8 @@ func (s *querySchema) recipeDifferences(ctx context.Context, _ *core.Query, args
 		}
 		out[i].Diff = diff
 	}
+	asked, ran := treeDigests()
+	slog.DebugContext(ctx, "compared recipes", "pairs", len(args.A), "treeDigestsAsked", asked, "treeDigestsRan", ran)
 	enc, err := json.Marshal(out)
 	if err != nil {
 		return nil, err
