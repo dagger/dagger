@@ -39,86 +39,111 @@ func TestManagerContinuesEndedArchive(t *testing.T) {
 				t.Fatal(err)
 			}
 			now = now.Add(time.Minute)
-			switch end {
-			case "closed":
-				if err := manager.BeginFinalizing(testTraceA); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := manager.Finalize(testTraceA, FinalizeInput{
-					SealAt: now, StoreSizeBytes: 1, BootstrapBytes: testBootstrap(t, first, HighWater{}, now, 0),
-				}); err != nil {
-					t.Fatal(err)
-				}
-			case "interrupted":
-				// The engine stopped under the session; the hash survives
-				// the restart with the manifest.
-				manager, err = NewManager(config)
-				if err != nil {
-					t.Fatal(err)
-				}
-			case "incomplete":
-				if err := manager.MarkIncomplete(testTraceA, errors.New("drain failed")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			ended, err := manager.Manifest(testTraceA)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(ended.State) != end || ended.ContinuationHash != testContinuation {
-				t.Fatalf("ended archive = %+v", ended)
-			}
+			manager = endTestArchiveSession(t, manager, config, end, first, now)
 
 			now = now.Add(time.Minute)
 			continued, err := manager.RegisterContinuable(testTraceA, "second", testContinuation)
 			if err != nil {
 				t.Fatalf("continuation of a %s archive: %v", end, err)
 			}
-			if continued.MainClientID != "second" || continued.State != StateActive || continued.TelemetryOnly ||
-				continued.ContinuationHash != testContinuation || continued.Bootstrap.File != "" || continued.ClosedAt != nil {
-				t.Fatalf("continued = %+v", continued)
-			}
-			if !continued.StartedAt.Equal(start) || continued.Title != "parked session" {
-				t.Fatalf("continued = %+v, want the original start and title", continued)
-			}
-			if !continued.ExpiresAt.Equal(now.Add(time.Hour)) {
-				t.Fatalf("expires = %s, want a fresh TTL", continued.ExpiresAt)
-			}
-			if _, err := os.Stat(manager.BootstrapPath(testTraceA)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("superseded bootstrap remains: %v", err)
-			}
-			if keep := manager.KeepSet(); keep["first"] || !keep["second"] {
-				t.Fatalf("keep set = %v, want the continuing store only", keep)
-			}
-			if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "second" {
-				t.Fatalf("lookup = %+v, %v", manifest, err)
-			}
+			checkContinuedTestArchive(t, manager, continued, start, now)
 
 			// Persisted: a restarted engine recovers the continuing archive,
 			// hash included, and a third session can continue it again.
-			restarted, err := NewManager(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			recovered, err := restarted.Manifest(testTraceA)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if recovered.MainClientID != "second" || recovered.State != StateInterrupted ||
-				recovered.ContinuationHash != testContinuation || !recovered.StartedAt.Equal(start) || recovered.Title != "parked session" {
-				t.Fatalf("recovered = %+v", recovered)
-			}
-			if _, err := restarted.RegisterContinuable(testTraceA, "third", testOtherContinuation); err == nil {
-				t.Fatal("another CLI's token continued the archive")
-			}
-			third, err := restarted.RegisterContinuable(testTraceA, "third", testContinuation)
-			if err != nil {
-				t.Fatalf("continuation after restart: %v", err)
-			}
-			if third.MainClientID != "third" || !third.StartedAt.Equal(start) {
-				t.Fatalf("third = %+v", third)
-			}
+			checkTestArchiveContinuesAfterRestart(t, config, start)
 		})
+	}
+}
+
+// endTestArchiveSession ends the session of the archive of testTraceA as
+// end says, checks it ended so, and returns the manager to go on with.
+func endTestArchiveSession(t *testing.T, manager *Manager, config Config, end string, first Manifest, now time.Time) *Manager {
+	t.Helper()
+	switch end {
+	case "closed":
+		if err := manager.BeginFinalizing(testTraceA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.Finalize(testTraceA, FinalizeInput{
+			SealAt: now, StoreSizeBytes: 1, BootstrapBytes: testBootstrap(t, first, HighWater{}, now, 0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	case "interrupted":
+		// The engine stopped under the session; the hash survives the
+		// restart with the manifest.
+		var err error
+		manager, err = NewManager(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+	case "incomplete":
+		if err := manager.MarkIncomplete(testTraceA, errors.New("drain failed")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ended, err := manager.Manifest(testTraceA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ended.State) != end || ended.ContinuationHash != testContinuation {
+		t.Fatalf("ended archive = %+v", ended)
+	}
+	return manager
+}
+
+// checkContinuedTestArchive checks that session "second" continued the
+// archive of testTraceA, superseding session "first"'s, at now.
+func checkContinuedTestArchive(t *testing.T, manager *Manager, continued Manifest, start, now time.Time) {
+	t.Helper()
+	if continued.MainClientID != "second" || continued.State != StateActive || continued.TelemetryOnly ||
+		continued.ContinuationHash != testContinuation || continued.Bootstrap.File != "" || continued.ClosedAt != nil {
+		t.Fatalf("continued = %+v", continued)
+	}
+	if !continued.StartedAt.Equal(start) || continued.Title != "parked session" {
+		t.Fatalf("continued = %+v, want the original start and title", continued)
+	}
+	if !continued.ExpiresAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("expires = %s, want a fresh TTL", continued.ExpiresAt)
+	}
+	if _, err := os.Stat(manager.BootstrapPath(testTraceA)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("superseded bootstrap remains: %v", err)
+	}
+	if keep := manager.KeepSet(); keep["first"] || !keep["second"] {
+		t.Fatalf("keep set = %v, want the continuing store only", keep)
+	}
+	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "second" {
+		t.Fatalf("lookup = %+v, %v", manifest, err)
+	}
+}
+
+// checkTestArchiveContinuesAfterRestart checks that a restarted engine
+// recovers session "second"'s continuing archive of testTraceA, hash
+// included, and that a third session of the same CLI, and only of it, can
+// continue it again.
+func checkTestArchiveContinuesAfterRestart(t *testing.T, config Config, start time.Time) {
+	t.Helper()
+	restarted, err := NewManager(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := restarted.Manifest(testTraceA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.MainClientID != "second" || recovered.State != StateInterrupted ||
+		recovered.ContinuationHash != testContinuation || !recovered.StartedAt.Equal(start) || recovered.Title != "parked session" {
+		t.Fatalf("recovered = %+v", recovered)
+	}
+	if _, err := restarted.RegisterContinuable(testTraceA, "third", testOtherContinuation); err == nil {
+		t.Fatal("another CLI's token continued the archive")
+	}
+	third, err := restarted.RegisterContinuable(testTraceA, "third", testContinuation)
+	if err != nil {
+		t.Fatalf("continuation after restart: %v", err)
+	}
+	if third.MainClientID != "third" || !third.StartedAt.Equal(start) {
+		t.Fatalf("third = %+v", third)
 	}
 }
 
