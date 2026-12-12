@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,6 +116,48 @@ func (AgentsSuite) TestSelection(ctx context.Context, t *testctx.T) {
 	out, err := modGen.With(daggerExec("agent", "-l", "-f=link", "editor")).Stdout(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"editor/agent"}, listedItemPaths(ctx, t, agentFixtureWorkspace(modGen), out))
+}
+
+// TestLoadModule covers `dagger agent -m`: a module loaded beside the
+// workspace's own lists its agents as if it were installed, in addition to
+// the workspace's, and in a workspace with no modules at all.
+func (AgentsSuite) TestLoadModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	installed, err := installAgents(t, c, "editor", "godoc")
+	require.NoError(t, err)
+	want, err := installed.With(daggerExec("agent", "-l", "-f=link")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Len(t, strings.Fields(want), 2)
+
+	beside, err := installAgents(t, c, "editor")
+	require.NoError(t, err)
+	out, err := beside.With(daggerExec("agent", "-l", "-f=link", "-m", "../godoc")).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, strings.Fields(want), strings.Fields(out))
+
+	bare, err := installAgents(t, c)
+	require.NoError(t, err)
+	bare = bare.WithNewFile("dagger.toml", "[modules]\n")
+	out, err = bare.With(daggerExec("agent", "-l", "-f=link", "-m", "../godoc", "--load-module", "../editor")).Stdout(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, strings.Fields(want), strings.Fields(out))
+
+	// The session's agent composes the loaded module's expertise. EOF exits
+	// before inference, but composition has already run its @agent.
+	out, err = bare.
+		WithNewFile("../editor/main.dang", `
+type Editor {
+  agent(base: LLM!): LLM! @agent {
+    raise "composed the -m module"
+  }
+}
+`).
+		WithEnvVariable("OPENAI_API_KEY", "unused").
+		WithEnvVariable("OPENAI_MODEL", "unused").
+		WithEnvVariable("OPENAI_BASE_URL", "http://127.0.0.1:1").
+		With(daggerExecFail("agent", "--progress=plain", "-m", "../editor")).CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "composed the -m module")
 }
 
 func (AgentsSuite) TestNestedDiscovery(ctx context.Context, t *testctx.T) {
