@@ -445,6 +445,40 @@ func genaiFinishedCleanly(reason genai.FinishReason) bool {
 	}
 }
 
+const geminiImportedCall = "skip_thought_signature_validator"
+
+// Gemini validates the first function call in each step of an ongoing tool
+// loop. For imported history there is no genuine signature to send; use its
+// documented placeholder (https://ai.google.dev/gemini-api/docs/thought-signatures).
+func (ep *LLMEndpoint) importedCallSignature() string {
+	if ep.Provider == Google {
+		// The native adapter decodes stored signatures into genai.Part bytes.
+		return base64.StdEncoding.EncodeToString([]byte(geminiImportedCall))
+	}
+	if strings.HasPrefix(strings.TrimPrefix(ep.Model, "google/"), "gemini-") {
+		// Gemini through OpenAI-compatible chat uses a string field instead.
+		return geminiImportedCall
+	}
+	return ""
+}
+
+// The Go SDK represents thoughtSignature as []byte, so even the documented
+// literal placeholder is base64-encoded. Restore only that reserved value on
+// function-call parts, after the SDK has assembled its JSON request.
+func literalGeminiImportedCalls(body map[string]any) map[string]any {
+	encoded := base64.StdEncoding.EncodeToString([]byte(geminiImportedCall))
+	contents, _ := body["contents"].([]map[string]any)
+	for _, msg := range contents {
+		parts, _ := msg["parts"].([]map[string]any)
+		for _, part := range parts {
+			if part["functionCall"] != nil && part["thoughtSignature"] == encoded {
+				part["thoughtSignature"] = geminiImportedCall
+			}
+		}
+	}
+	return body
+}
+
 // decodeThoughtSignature turns a base64-encoded thought signature (as stored on
 // an LLMContentBlock) back into the raw bytes Gemini expects. It returns nil for
 // an empty or malformed signature, so the part is sent without one.
@@ -506,6 +540,9 @@ func (c *GenaiClient) IsRetryable(err error) bool {
 }
 
 func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (_ *LLMResponse, rerr error) {
+	if err := checkReasoningNoteTail(history, false); err != nil {
+		return nil, err
+	}
 	// Stream this turn's content into per-block display spans.
 	dp := newDisplayPhases(ctx, opts.CallDigest, tools)
 	defer func() {
@@ -560,6 +597,7 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 		SystemInstruction: systemInstruction,
 		Tools:             genaiTools,
 		ThinkingConfig:    c.thinkingConfig(),
+		HTTPOptions:       &genai.HTTPOptions{ExtrasRequestProvider: literalGeminiImportedCalls},
 	}
 	// Apply an explicit maxTokens cap; left unset, Gemini defaults to the
 	// model's maximum output tokens.

@@ -20,6 +20,217 @@ import (
 	"github.com/dagger/dagger/engine"
 )
 
+func TestLLMModelSwapReplay(t *testing.T) {
+	ctx, _ := newLLMEndpointTestCtx(t)
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	llm, err := query.NewLLM(ctx, "claude-sonnet-4-5", "anthropic")
+	require.NoError(t, err)
+	ep, err := llm.Endpoint(ctx)
+	require.NoError(t, err)
+	blocks := []*LLMContentBlock{
+		{Kind: LLMContentThinking, Text: "reasoning", Signature: "thinking signature"},
+		{Kind: LLMContentText, Text: "checking", Signature: "text signature"},
+		{Kind: LLMContentToolCall, CallID: "id1", ToolName: "check", Arguments: JSON(`{"n":1}`), Signature: "call signature"},
+		{Kind: LLMContentToolCall, CallID: "id2", ToolName: "check", Arguments: JSON(`{"n":2}`)},
+	}
+	ep.Client = &liveConfigRetryClient{send: func() (*LLMResponse, error) { return &LLMResponse{Content: blocks}, nil }}
+	res, err := llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	require.NoError(t, err)
+	sel, err := responseSelector(res)
+	require.NoError(t, err)
+	require.Contains(t, sel.Args, dagql.NamedInput{Name: "replayKey", Value: dagql.Opt(dagql.String(ep.ReplayKey()))})
+	require.Contains(t, sel.Args, dagql.NamedInput{Name: "sourceModel", Value: dagql.Opt(dagql.String(ep.Model))})
+	// Key-only responses from older recipes can still resume natively, but
+	// can't attribute a readable note on a foreign route.
+	base := llm.WithResponseReplayKey(blocks[:1], LLMTokenUsage{}, res.replayKey, "").
+		WithResponseReplayKey(blocks, LLMTokenUsage{}, res.replayKey, "").
+		WithToolResult("id1", "one", false).WithToolResult("id2", "two", false)
+	for _, other := range []*LLMEndpoint{
+		{Provider: ep.Provider, Model: "another-model"},
+		{Provider: Other, Model: ep.Model},
+	} {
+		branch := base.WithModel(other.Model, string(other.Provider))
+		got := other.replayHistory(branch.Messages)
+		require.Len(t, got, 3) // thinking-only message omitted, not empty on the wire
+		require.Equal(t, "checking", got[0].TextContent())
+		require.Len(t, got[0].Content, 3)
+		for _, b := range got[0].Content {
+			require.Empty(t, b.Signature)
+		}
+		require.Equal(t, blocks[2].Arguments, got[0].Content[1].Arguments)
+		require.Equal(t, "check", got[0].Content[1].ToolName)
+		require.Equal(t, got[0].Content[1].CallID, got[1].ToolResultCallID())
+		require.Equal(t, got[0].Content[2].CallID, got[2].ToolResultCallID())
+		require.Same(t, base.Messages[2], got[1])
+
+		branch = branch.WithResponseReplayKey(blocks, LLMTokenUsage{}, other.ReplayKey(), "").WithModel(ep.Model, string(ep.Provider))
+		back := ep.replayHistory(branch.Messages)
+		require.Equal(t, blocks, back[1].Content)
+		require.Len(t, back[4].Content, 3)
+		require.Empty(t, back[4].Content[1].Signature)
+		require.Equal(t, blocks, base.Messages[1].Content)
+	}
+
+	google := &LLMEndpoint{Provider: Google, Model: "gemini-3-pro"}
+	wire, _, err := (&GenaiClient{}).prepareGenaiHistory(google.replayHistory(base.Messages))
+	require.NoError(t, err)
+	require.Equal(t, []byte("skip_thought_signature_validator"), wire[0].Parts[1].ThoughtSignature)
+	require.Empty(t, wire[0].Parts[2].ThoughtSignature)
+	require.Equal(t, wire[0].Parts[1].FunctionCall.ID, wire[1].Parts[0].FunctionResponse.ID)
+	require.Equal(t, wire[0].Parts[2].FunctionCall.ID, wire[1].Parts[1].FunctionResponse.ID)
+
+	client, requests := mediaRequestClient(t, "google")
+	request := sentMediaRequest(t, client, requests, append(llmTestHistory(), google.replayHistory(base.Messages)...))
+	var contents []struct {
+		Parts []struct {
+			ThoughtSignature string `json:"thoughtSignature"`
+		}
+	}
+	require.NoError(t, json.Unmarshal(request["contents"], &contents))
+	require.Equal(t, "skip_thought_signature_validator", contents[len(contents)-2].Parts[1].ThoughtSignature)
+	require.Empty(t, contents[len(contents)-2].Parts[2].ThoughtSignature)
+	require.Equal(t, google.ReplayKey(), (&LLMEndpoint{Provider: Google, Model: "models/gemini-3-pro"}).ReplayKey())
+	chat := &LLMEndpoint{Provider: OpenRouter, Model: "google/gemini-3-pro"}
+	messages, err := convertHistoryToOpenAI(chat.replayHistory(base.Messages))
+	require.NoError(t, err)
+	body, err := json.Marshal(messages)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"thought_signature":"skip_thought_signature_validator"`)
+
+	// An old recipe without provenance must never infer it from the
+	// destination, even if the restored receiver seems to pin a route.
+	legacy := llm.WithResponse(blocks, LLMTokenUsage{})
+	require.Empty(t, legacy.Messages[0].ReplayKey)
+	require.Len(t, ep.replayHistory(legacy.Messages)[0].Content, 3)
+	// Importing a mixed transcript on its final model doesn't establish
+	// that this receiver produced any of those replies.
+	imported := llm.WithModel(google.Model, string(google.Provider)).WithResponse(blocks, LLMTokenUsage{})
+	viaImport := google.replayHistory(imported.Messages)[0]
+	require.Len(t, viaImport.Content, 3)
+	require.Empty(t, viaImport.Content[0].Signature)
+	require.Equal(t, geminiImportedCall, string(decodeThoughtSignature(viaImport.Content[1].Signature)))
+	require.Equal(t, blocks, imported.Messages[0].Content)
+	haiku := &AnthropicClient{endpoint: &LLMEndpoint{Provider: Anthropic, Model: "claude-haiku-4-5", ReasoningMode: LLMReasoningBudget, ReasoningEffort: "high"}}
+	pending := haiku.endpoint.replayHistory(base.Messages)
+	thinking := func(history []*LLMMessage) bool {
+		return haiku.reasoningParams(history, nil, &LLMCallOpts{foreignToolTurn: haiku.endpoint.hasForeignToolTurn(history)}).enabled
+	}
+	require.False(t, thinking(pending))
+	require.True(t, thinking(append(pending, textMsg(LLMMessageRoleUser, "next"))))
+
+	// On switch-back, disabling thinking must not leave an earlier native
+	// thinking-only turn on the Anthropic wire as an empty assistant message.
+	client, requests = mediaRequestClient(t, "anthropic")
+	anthropic := client.(*AnthropicClient)
+	anthropic.endpoint.ReasoningMode, anthropic.endpoint.ReasoningEffort = LLMReasoningBudget, "high"
+	history := []*LLMMessage{textMsg(LLMMessageRoleUser, "before"), {Role: LLMMessageRoleAssistant, Content: blocks[:1], ReplayKey: anthropic.endpoint.ReplayKey()}, textMsg(LLMMessageRoleUser, "after")}
+	history = append(history, base.Messages...)
+	_, err = anthropic.SendQuery(ctx, anthropic.endpoint.replayHistory(history), nil, &LLMCallOpts{foreignToolTurn: anthropic.endpoint.hasForeignToolTurn(history)})
+	require.Error(t, err) // the test server captures and rejects the request
+	select {
+	case raw := <-requests:
+		var sent struct {
+			Messages []struct{ Content []json.RawMessage }
+		}
+		require.NoError(t, json.Unmarshal(raw, &sent))
+		require.NotEmpty(t, sent.Messages)
+		for _, msg := range sent.Messages {
+			require.NotEmpty(t, msg.Content)
+		}
+	default:
+		t.Fatalf("no request sent: %v", err)
+	}
+	recording := &LLMEndpoint{Client: newRecordedResponseProvider(nil)}
+	require.Equal(t, base.Messages, recording.replayHistory(base.Messages))
+}
+
+func TestLLMForeignThinkingText(t *testing.T) {
+	a := &LLMEndpoint{Provider: Anthropic, Model: "claude-sonnet"}
+	b := &LLMEndpoint{Provider: Google, Model: "gemini-pro"}
+	llm, err := (&Query{}).NewLLM(t.Context(), a.Model, string(a.Provider))
+	require.NoError(t, err)
+	blocks := []*LLMContentBlock{
+		{Kind: LLMContentText, Text: "before"},
+		{Kind: LLMContentThinking, Text: "line one\nline two", Signature: "private-thought-signature"},
+		{Kind: LLMContentThinking, Signature: "private-redacted-data"},
+		{Kind: LLMContentThinking, Text: "  ", Signature: "private-blank-thought"},
+		{Kind: LLMContentText, Text: "after", Signature: "private-text-signature"},
+		{Kind: LLMContentToolCall, CallID: "id", ToolName: "check", Arguments: JSON(`{}`), Signature: "private-call-signature"},
+	}
+	base := llm.WithResponseReplayKey(blocks, LLMTokenUsage{}, a.ReplayKey(), a.Model).WithToolResult("id", "ok", false)
+	branch := base.WithModel(b.Model, string(b.Provider))
+	history := b.replayHistory(branch.Messages)
+	require.Len(t, history, 2)
+	const note = "\n\nEarlier reasoning from claude-sonnet:\nline one\nline two\n[End of earlier reasoning]\n\n"
+	require.Equal(t, &LLMContentBlock{Kind: LLMContentText, Text: note, ReasoningNote: true}, history[0].Content[1])
+
+	client, requests := mediaRequestClient(t, "google")
+	request := sentMediaRequest(t, client, requests, append(llmTestHistory(), history...))
+	wire := string(request["contents"])
+	require.NotContains(t, wire, "private-")
+	var turns []struct {
+		Role  string
+		Parts []map[string]any
+	}
+	require.NoError(t, json.Unmarshal(request["contents"], &turns))
+	require.Len(t, turns, 3)
+	require.Equal(t, "model", turns[1].Role)
+	require.Len(t, turns[1].Parts, 4)
+	require.Equal(t, []map[string]any{{"text": "before"}, {"text": note}, {"text": "after"}}, turns[1].Parts[:3])
+	require.Contains(t, turns[1].Parts[3], "functionCall")
+	require.Contains(t, turns[2].Parts[0], "functionResponse")
+
+	// Chat concatenates text blocks into one assistant content string.
+	chat, err := convertHistoryToOpenAI(history)
+	require.NoError(t, err)
+	raw, err := json.Marshal(chat[0])
+	require.NoError(t, err)
+	var msg struct{ Role, Content string }
+	require.NoError(t, json.Unmarshal(raw, &msg))
+	require.Equal(t, "assistant", msg.Role)
+	require.Equal(t, "before"+note+"after", msg.Content)
+
+	// Adjacent plain text after the call is unrelated to the note. Keep
+	// both existing items instead of accidentally joining their numbers.
+	respTurn := history[0].Clone()
+	respTurn.Content = append(respTurn.Content, &LLMContentBlock{Kind: LLMContentText, Text: "Result: 1"}, &LLMContentBlock{Kind: LLMContentText, Text: "2 remaining"})
+	_, items, err := convertToCodexResponsesFormat([]*LLMMessage{respTurn, history[1]})
+	require.NoError(t, err)
+	require.Len(t, items, 5)
+	raw, err = json.Marshal(items)
+	require.NoError(t, err)
+	var sentItems []struct{ Role, Content string }
+	require.NoError(t, json.Unmarshal(raw, &sentItems))
+	require.Equal(t, "assistant", sentItems[0].Role)
+	require.Equal(t, "before"+note+"after", sentItems[0].Content)
+	require.Equal(t, "Result: 1", sentItems[2].Content)
+	require.Equal(t, "2 remaining", sentItems[3].Content)
+
+	bThought := []*LLMContentBlock{{Kind: LLMContentThinking, Text: "another observation", Signature: "private-B"}}
+	back := branch.WithResponseReplayKey(bThought, LLMTokenUsage{}, b.ReplayKey(), b.Model).WithModel(a.Model, string(a.Provider))
+	returned := a.replayHistory(back.Messages)
+	require.Equal(t, blocks, returned[0].Content) // native signed replay restored
+	require.Equal(t, []*LLMContentBlock{{Kind: LLMContentText, Text: "\n\nEarlier reasoning from gemini-pro:\nanother observation\n[End of earlier reasoning]\n\n", ReasoningNote: true}}, returned[2].Content)
+	require.Equal(t, blocks, base.Messages[0].Content)
+	require.Equal(t, bThought, back.Messages[2].Content)
+
+	// An explicit step with no queued user input must not promote a terminal
+	// assistant note to user input (or use it as an Anthropic prefill).
+	for _, provider := range []string{"google", "anthropic"} {
+		client, requests := mediaRequestClient(t, provider)
+		_, err := client.SendQuery(t.Context(), returned, nil, &LLMCallOpts{})
+		require.ErrorContains(t, err, "queue a user prompt")
+		require.Empty(t, requests)
+		if provider == "anthropic" {
+			// Anthropic merges the trailing assistant turns into one prefill.
+			_, err := client.SendQuery(t.Context(), append(returned, textMsg(LLMMessageRoleAssistant, "after")), nil, &LLMCallOpts{})
+			require.ErrorContains(t, err, "queue a user prompt")
+			require.Empty(t, requests)
+		}
+	}
+}
+
 type LLMTestQuery struct{}
 
 func (LLMTestQuery) Type() *ast.Type {

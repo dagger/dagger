@@ -479,15 +479,28 @@ func convertToCodexResponsesFormat(history []*LLMMessage) (systemPrompt string, 
 			// Emit blocks in their stored order so a reasoning item precedes the
 			// function call it produced, as the Responses API requires when the
 			// reasoning chain is resubmitted (Store:false).
-			for _, block := range msg.Content {
+			for i := 0; i < len(msg.Content); i++ {
+				block := msg.Content[i]
 				switch block.Kind {
 				case LLMContentText:
-					if block.Text != "" {
+					text := block.Text
+					if i+1 < len(msg.Content) && (block.ReasoningNote || msg.Content[i+1].ReasoningNote) {
+						// Responses uses one input item per text run. Keep a projected
+						// note with adjacent prose, never across a function call.
+						var run strings.Builder
+						run.WriteString(text)
+						for i+1 < len(msg.Content) && msg.Content[i+1].Kind == LLMContentText && (msg.Content[i].ReasoningNote || msg.Content[i+1].ReasoningNote) {
+							i++
+							run.WriteString(msg.Content[i].Text)
+						}
+						text = run.String()
+					}
+					if text != "" {
 						items = append(items, responses.ResponseInputItemUnionParam{
 							OfMessage: &responses.EasyInputMessageParam{
 								Role: responses.EasyInputMessageRoleAssistant,
 								Content: responses.EasyInputMessageContentUnionParam{
-									OfString: param.NewOpt(block.Text),
+									OfString: param.NewOpt(text),
 								},
 							},
 						})

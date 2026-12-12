@@ -638,23 +638,25 @@ func (s *llmSchema) withSystemPrompt(ctx context.Context, llm *core.LLM, args st
 
 func (s *llmSchema) withResponse(ctx context.Context, llm *core.LLM, args struct {
 	Content           []dagql.InputObject[core.LLMContentBlockInput]
-	InputTokens       int64 `default:"0"`
-	OutputTokens      int64 `default:"0"`
-	CachedTokenReads  int64 `default:"0"`
-	CachedTokenWrites int64 `default:"0"`
-	TotalTokens       int64 `default:"0"`
+	InputTokens       int64                        `default:"0"`
+	OutputTokens      int64                        `default:"0"`
+	CachedTokenReads  int64                        `default:"0"`
+	CachedTokenWrites int64                        `default:"0"`
+	TotalTokens       int64                        `default:"0"`
+	ReplayKey         dagql.Optional[dagql.String] `internal:"true"`
+	SourceModel       dagql.Optional[dagql.String] `internal:"true"`
 }) (*core.LLM, error) {
 	blocks, err := resolveLLMContent(ctx, args.Content)
 	if err != nil {
 		return nil, err
 	}
-	return llm.WithResponse(blocks, core.LLMTokenUsage{
+	return llm.WithResponseReplayKey(blocks, core.LLMTokenUsage{
 		InputTokens:       args.InputTokens,
 		OutputTokens:      args.OutputTokens,
 		CachedTokenReads:  args.CachedTokenReads,
 		CachedTokenWrites: args.CachedTokenWrites,
 		TotalTokens:       args.TotalTokens,
-	}), nil
+	}, args.ReplayKey.Value.String(), args.SourceModel.Value.String()), nil
 }
 
 func (s *llmSchema) withToolResult(ctx context.Context, llm *core.LLM, args struct {
