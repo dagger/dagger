@@ -206,6 +206,13 @@ type Params struct {
 	// ProfileEBPF names the eBPF programs to profile the session with.
 	ProfileEBPF []string
 
+	// ArchiveContinuationToken is a random secret the CLI generates once per
+	// process and passes to every session it opens. It lets a later session
+	// of the same process continue the telemetry archive an earlier session
+	// registered for the same trace, once that session has ended (see
+	// engine.ClientMetadata.ArchiveContinuationToken). Empty opts out.
+	ArchiveContinuationToken string
+
 	// HostPolicy limits what this client does on its host for the engine.
 	// Nil serves every host request. See HostPolicy.
 	HostPolicy *HostPolicy
@@ -250,6 +257,10 @@ type Client struct {
 	// on its trace subscription, and logsPresence whether the log push omits
 	// display text. Both are settled before Connect returns.
 	telemetryFeatures map[string]bool
+	// storeBase is where this session's own rows start in a store it
+	// continued (enginetel.LiveStoreBaseHeader); nil when its store started
+	// with it. Settled before Connect returns.
+	storeBase *enginetel.LiveStoreBase
 	// telemetryFrameAt is when the trace or log subscription last delivered
 	// a batch (UnixNano), for WaitTelemetryIdle.
 	telemetryFrameAt atomic.Int64
@@ -1242,6 +1253,9 @@ type otlpConsumer struct {
 	// features lists the optional live telemetry features (LiveFeature*)
 	// the engine named on the first response.
 	features map[string]bool
+	// storeBase is the first response's enginetel.LiveStoreBaseHeader; nil
+	// without one.
+	storeBase *enginetel.LiveStoreBase
 	// engineIngests records whether the engine stores the telemetry the
 	// client posts about itself (engine.ClientTelemetryIngestHeader), from
 	// the stream's first response.
@@ -1306,6 +1320,13 @@ func (c *otlpConsumer) Consume(ctx context.Context, cb func([]byte, liveTelemetr
 	}
 	c.enginePublishes = confirmsEnginePublishing(resp)
 	c.features = liveTelemetryFeatures(resp)
+	if v := resp.Header.Get(enginetel.LiveStoreBaseHeader); v != "" {
+		if base, err := enginetel.ParseLiveStoreBase(v); err == nil {
+			c.storeBase = &base
+		} else {
+			logger.Warn("ignoring an invalid store base", "err", err)
+		}
+	}
 	c.engineIngests = resp.Header.Get(engine.ClientTelemetryIngestHeader) == engine.ClientTelemetryIngestStore
 	span.SetAttributes(attribute.Bool("dagger.io/telemetry.engine_publishes", c.enginePublishes))
 
@@ -1463,9 +1484,14 @@ func (c *otlpConsumer) consumeResponse(
 		}
 		switch kind {
 		case enginetel.LiveFrameHello:
-			// The server announces where it resumed from; that is our own
-			// cursor echoed back, so it neither advances nor validates state.
+			// The server announces where it resumed from: our own cursor
+			// echoed back, or, for a stream opened without one, where it
+			// starts -- a session continuing a store starts at its end.
 			logger.ExtraDebug("subscribed to OTLP stream", "cursor", next)
+			if *cursor == 0 && next > 0 {
+				*cursor = next
+				c.delivered.advance(next)
+			}
 		case enginetel.LiveFrameTerminal:
 			if next != *cursor {
 				return false, fmt.Errorf("%w: terminal cursor %d, expected %d", enginetel.ErrInvalidLiveFrame, next, *cursor)
@@ -1615,6 +1641,7 @@ func (c *Client) exportTraces(ctx context.Context, httpClient *httpClient) error
 	c.ingestsTelemetry = exp.engineIngests && c.nestedSessionPort == 0
 	c.publishesTelemetry = c.forwardsWithoutCloud(exp.enginePublishes)
 	c.telemetryFeatures = exp.features
+	c.storeBase = exp.storeBase
 	// The frontend reads all of the session's display text from the store,
 	// so it must hold this client's own too.
 	c.logsPresence = c.EngineLogsPresence &&
@@ -2273,6 +2300,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 		CloudClaimID:                   cloudClaimID,
 		Profile:                        c.Profile,
 		ProfileEBPF:                    c.ProfileEBPF,
+		ArchiveContinuationToken:       c.ArchiveContinuationToken,
 	}
 	if c.primarySpan.IsValid() {
 		md.PrimaryTraceID = c.primarySpan.TraceID().String()

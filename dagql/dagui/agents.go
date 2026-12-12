@@ -231,7 +231,10 @@ func (db *DB) buildAgents(live TraceID) []*AgentNode {
 	}
 
 	// Lifecycle comes only from control revisions: select one per handle,
-	// preferring the live session's incarnation over imported ones.
+	// preferring the live trace's records over imported ones, and the newest
+	// among either. The live trace can hold several sessions' records for one
+	// agent: a CLI that closes its session while idle and connects another
+	// re-hydrates the agent into the new one.
 	selected := map[string]agentcontrol.Agent{}
 	liveTrace := live.String()
 	for _, projection := range db.agentControl.Agents() {
@@ -240,7 +243,7 @@ func (db *DB) buildAgents(live TraceID) []*AgentNode {
 			if old.Trace == liveTrace && projection.Trace != liveTrace {
 				continue
 			}
-			if projection.Trace != liveTrace && !projection.Activity.After(old.Activity) {
+			if (old.Trace == liveTrace) == (projection.Trace == liveTrace) && !newerAgentRecord(projection, old) {
 				continue
 			}
 		}
@@ -256,6 +259,13 @@ func (db *DB) buildAgents(live TraceID) []*AgentNode {
 		node.Control = &projection
 		node.Name, node.CallDigest = projection.Name, projection.CallDigest
 		node.State, node.StopReason = projection.State, projection.StopReason
+		if projection.State == "STOPPED" && projection.StopReason == "SESSION" && projection.PreTeardownState != "" &&
+			db.parkedSessions[projection.Session] {
+			// The live CLI closed this session while idle, and re-hydrates
+			// the agent into the next one: until then it is what it was,
+			// not stopped.
+			node.State, node.StopReason = projection.PreTeardownState, ""
+		}
 		node.SnapshotDigest = projection.Digest
 	}
 	sort.SliceStable(order, func(i, j int) bool {
@@ -269,6 +279,31 @@ func (db *DB) buildAgents(live TraceID) []*AgentNode {
 		return a[0].Before(b[0])
 	})
 	return order
+}
+
+// SetSessionParked records whether the live CLI closed the engine session
+// with the given ID while idle, meaning to re-hydrate its agents into another:
+// until it has, the roster shows the agents that session's teardown stopped
+// as they were.
+func (db *DB) SetSessionParked(sessionID string, parked bool) {
+	if db.parkedSessions[sessionID] == parked {
+		return
+	}
+	if parked {
+		if db.parkedSessions == nil {
+			db.parkedSessions = map[string]bool{}
+		}
+		db.parkedSessions[sessionID] = true
+	} else {
+		delete(db.parkedSessions, sessionID)
+	}
+	db.agentsGen++
+}
+
+// newerAgentRecord reports whether a is a later record of an agent than b:
+// by activity, then by revision.
+func newerAgentRecord(a, b agentcontrol.Agent) bool {
+	return a.Activity.After(b.Activity) || (a.Activity.Equal(b.Activity) && a.Revision > b.Revision)
 }
 
 // AgentRestore is one entry of a restore plan: what a resuming client needs

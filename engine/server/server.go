@@ -254,6 +254,9 @@ type Server struct {
 	daggerSessionsMu   sync.RWMutex
 	clientDBs          *clientdb.DBs
 	archives           *archive.Manager
+	// continuedStores are the archive stores sessions continue (see
+	// continueArchiveStore), one session at a time.
+	continuedStores continuedStoreClaims
 
 	locker *locker.Locker
 

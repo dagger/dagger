@@ -135,6 +135,13 @@ type frontendPretty struct {
 	statusLineData StatusLineData
 	llmCostFn      LLMCostFunc
 	llmToolsFn     LLMToolsProvider
+	// openedURL is the Cloud URL SetCloudURL last announced, so that the
+	// later sessions of one command's trace don't announce it again.
+	openedURL   string
+	openedURLMu sync.Mutex
+	// engineGate, when set, is what the frontend's own engine work goes
+	// through (see SetEngineGate).
+	engineGate     func(context.Context) (*dagger.Client, func(), error)
 	textInput      *tuist.TextInput
 	promptFrame    *PromptFrame
 	completionMenu *tuist.CompletionMenu
@@ -1841,12 +1848,21 @@ func (fe *frontendPretty) stopShell() {
 }
 
 func (fe *frontendPretty) SetCloudURL(ctx context.Context, url string, msg string, logged bool) {
-	if fe.OpenWeb {
+	fe.openedURLMu.Lock()
+	opened := url != "" && fe.openedURL == url
+	fe.openedURL = url
+	fe.openedURLMu.Unlock()
+	if fe.OpenWeb && !opened {
 		if err := browser.OpenURL(url); err != nil {
 			slog.Warn("failed to open URL", "url", url, "err", err)
 		}
 	}
 	fe.dispatch(func() {
+		if opened {
+			// Another session of the same trace (a reconnect after the
+			// command closed its session while idle): said already.
+			return
+		}
 		fe.cloudURL = url
 		if msg != "" {
 			slog.Warn(msg)
@@ -8097,10 +8113,38 @@ func (fe *frontendPretty) terminal() {
 	}
 }
 
+// SetEngineGate makes work the frontend starts against the engine on its own,
+// such as a span's terminal, go through gate: it returns the client to use,
+// reconnecting a session the command closed while idle, and keeps the session
+// open until the returned release is called.
+func (fe *frontendPretty) SetEngineGate(gate func(context.Context) (*dagger.Client, func(), error)) {
+	fe.dispatch(func() {
+		fe.engineGate = gate
+	})
+}
+
+// engineClient returns the client to start engine work with and the func to
+// call once it ends.
+func (fe *frontendPretty) engineClient(ctx context.Context, dag *dagger.Client, gate func(context.Context) (*dagger.Client, func(), error)) (*dagger.Client, func(), error) {
+	if gate == nil {
+		return dag, func() {}, nil
+	}
+	return gate(ctx)
+}
+
 func (fe *frontendPretty) terminalCallback(span *dagui.Span) func() error {
-	if fe.dag == nil {
+	dag, gate := fe.dag, fe.engineGate
+	if dag == nil && gate == nil {
 		// we haven't got a dag client, so can't open a terminal
 		return nil
+	}
+	terminal := func(open func(*dagger.Client) error) error {
+		dag, release, err := fe.engineClient(fe.runCtx, dag, gate)
+		if err != nil {
+			return err
+		}
+		defer release()
+		return open(dag)
 	}
 
 	// NOTE: this func is in the hot-path, so just use the call info to
@@ -8121,8 +8165,10 @@ func (fe *frontendPretty) terminalCallback(span *dagui.Span) func() error {
 			if err != nil {
 				return err
 			}
-			_, err = core.Ref[*core.Container](core.NewQuery(fe.dag), core.ID(id)).Terminal().Sync(fe.runCtx)
-			return err
+			return terminal(func(dag *dagger.Client) error {
+				_, err := core.Ref[*core.Container](core.NewQuery(dag), core.ID(id)).Terminal().Sync(fe.runCtx)
+				return err
+			})
 		}
 	case "Directory":
 		if span.IsRunning() {
@@ -8133,8 +8179,10 @@ func (fe *frontendPretty) terminalCallback(span *dagui.Span) func() error {
 			if err != nil {
 				return err
 			}
-			_, err = core.Ref[*core.Directory](core.NewQuery(fe.dag), core.ID(id)).Terminal().Sync(fe.runCtx)
-			return err
+			return terminal(func(dag *dagger.Client) error {
+				_, err := core.Ref[*core.Directory](core.NewQuery(dag), core.ID(id)).Terminal().Sync(fe.runCtx)
+				return err
+			})
 		}
 	case "Service":
 		return func() error {
@@ -8142,8 +8190,10 @@ func (fe *frontendPretty) terminalCallback(span *dagui.Span) func() error {
 			if err != nil {
 				return err
 			}
-			_, err = core.Ref[*core.Service](core.NewQuery(fe.dag), core.ID(id)).Terminal().Sync(fe.runCtx)
-			return err
+			return terminal(func(dag *dagger.Client) error {
+				_, err := core.Ref[*core.Service](core.NewQuery(dag), core.ID(id)).Terminal().Sync(fe.runCtx)
+				return err
+			})
 		}
 	}
 
@@ -8214,6 +8264,29 @@ func (fe *frontendPretty) AgentControl() (agents []agentcontrol.Agent, subscript
 	})
 	<-done
 	return
+}
+
+// SetSessionParked notes whether the CLI closed an engine session while idle
+// and has yet to replace it (dagui.DB.SetSessionParked).
+func (fe *frontendPretty) SetSessionParked(sessionID string, parked bool) {
+	fe.dispatch(func() {
+		fe.db.SetSessionParked(sessionID, parked)
+		fe.updateAgentRoster()
+		fe.Update()
+	})
+}
+
+// HasRunningService reports whether a service of the live trace is still
+// running (dagui.DB.HasRunningService), read on the event loop.
+func (fe *frontendPretty) HasRunningService() bool {
+	var running bool
+	done := make(chan struct{})
+	fe.dispatch(func() {
+		defer close(done)
+		running = fe.db.HasRunningService()
+	})
+	<-done
+	return running
 }
 
 // AgentRestorePlan projects the imported trace's agents into a restore plan

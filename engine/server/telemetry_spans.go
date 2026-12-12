@@ -58,7 +58,7 @@ func (ps *PubSub) SpansQueryHandler(w http.ResponseWriter, r *http.Request, reco
 	}
 	w.Header().Set("Content-Type", enginetel.LiveContentType)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set(enginetel.LiveFeaturesHeader, liveTelemetryFeatures)
+	record.setLiveTelemetryHeaders(w.Header())
 	for start := 0; start < len(result.Spans); start += spanQueryFrameRows {
 		rows := result.Spans[start:min(start+spanQueryFrameRows, len(result.Spans))]
 		payload, err := proto.Marshal(spanQueryBatch(rows, result))

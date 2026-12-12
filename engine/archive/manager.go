@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +56,8 @@ type Bootstrap struct {
 // Manifest describes one archive. An archive is identified by its trace ID
 // alone: the first session to register a trace owns its archive, except that
 // an ended telemetry-only archive yields to an agent session, or to a plain
-// session that started earlier (see RegisterTelemetryOnly).
+// session that started earlier (see RegisterTelemetryOnly), and an ended
+// archive yields to a later session of the same CLI (see RegisterContinuable).
 type Manifest struct {
 	Version      int    `json:"version"`
 	TraceID      string `json:"traceID"`
@@ -73,7 +76,33 @@ type Manifest struct {
 	Bootstrap     Bootstrap  `json:"bootstrap,omitempty"`
 	HighWater     HighWater  `json:"highWater"`
 	Failure       string     `json:"failure,omitempty"`
+
+	// ContinuationHash is the hex SHA-256 of the archive continuation token
+	// the registering session's main client presented, if any. A later
+	// session presenting the same token may continue the archive once it has
+	// ended (see RegisterContinuable). It is persisted so continuation
+	// survives an engine restart; the engine's archive API leaves it out.
+	ContinuationHash string `json:"continuationHash,omitempty"`
+
+	// Segments counts the sessions that registered the archive into its
+	// store: a session that continues the archive into its store (see
+	// RegisterContinuable) appends a segment. A continuing session that
+	// never registers (it recorded no agent state) leaves its rows in the
+	// store, past the sealed cut, uncounted; the next segment's cut covers
+	// them. Zero, as in manifests written before segments were counted,
+	// means one.
+	Segments int `json:"segments,omitempty"`
 }
+
+// SegmentCount is how many sessions recorded into the archive's store.
+func (manifest Manifest) SegmentCount() int {
+	return max(manifest.Segments, 1)
+}
+
+// ErrContinuationStoreMismatch refuses a continuation of an archive by a
+// session that records into another store than the archive's (see
+// RegisterContinuable).
+var ErrContinuationStoreMismatch = errors.New("a continuation must record into the archive's own store")
 
 type FailureKind string
 
@@ -128,6 +157,9 @@ type Manager struct {
 	mu      sync.RWMutex
 	entries map[string]*Manifest
 	corrupt map[string]error
+	// changed is closed and replaced whenever the index changes, under mu,
+	// waking AwaitContinuable.
+	changed chan struct{}
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -156,6 +188,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		root: cfg.Root, ttl: cfg.TTL, quota: cfg.QuotaBytes, now: cfg.Now,
 		removeStore: cfg.RemoveStore, storeSize: cfg.StoreSize,
 		entries: map[string]*Manifest{}, corrupt: map[string]error{},
+		changed: make(chan struct{}),
 	}
 	if err := m.load(); err != nil {
 		return nil, err
@@ -257,7 +290,7 @@ func validateManifest(manifest Manifest) error {
 	if manifest.Bootstrap.File != "" && manifest.Bootstrap.File != manifest.TraceID+".bootstrap" {
 		return errors.New("invalid bootstrap filename")
 	}
-	if manifest.HighWater.Spans < 0 || manifest.HighWater.Logs < 0 || manifest.HighWater.Metrics < 0 || manifest.SizeBytes < 0 {
+	if manifest.HighWater.Spans < 0 || manifest.HighWater.Logs < 0 || manifest.HighWater.Metrics < 0 || manifest.SizeBytes < 0 || manifest.Segments < 0 {
 		return errors.New("invalid archive bounds")
 	}
 	switch manifest.State {
@@ -277,7 +310,73 @@ func validateManifest(manifest Manifest) error {
 // exception is an ended telemetry-only archive: agent state outranks a plain
 // session's telemetry, so an agent session sharing its trace takes it over.
 func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
-	return m.register(traceID, mainClientID, false, time.Time{})
+	return m.register(traceID, mainClientID, registration{})
+}
+
+// RegisterContinuable is Register for a session whose main client presented
+// an archive continuation token; continuationHash is the token's hex SHA-256,
+// recorded in the manifest. A process like `dagger agent` closes its engine
+// session while idle and later opens a new one under the same trace, so a
+// later registration presenting the same hash continues the trace's archive
+// once its session has ended (closed, interrupted or incomplete), keeping its
+// start time and title, since it is the same user session.
+//
+// storeID is the store the registering session's main client records into
+// (Manifest.MainClientID). A session that found the archive to continue when
+// it connected (see AwaitContinuable) records into the archive's own store,
+// after the earlier sessions' rows: the archive then keeps its store and
+// gains a segment, so every reader of the store sees every session. A
+// continuation into another store (a session that fell back to a fresh store
+// when it connected) is refused with ErrContinuationStoreMismatch: taking the
+// archive over would leave its store, and every earlier session's telemetry,
+// to store GC.
+//
+// An archive whose session is still active or finalizing is never continued.
+// A nested session that inherited the trace has no token, or another one, so
+// it is refused as by Register. An empty continuationHash is Register.
+func (m *Manager) RegisterContinuable(traceID, storeID, continuationHash string) (Manifest, error) {
+	return m.register(traceID, storeID, registration{continuationHash: continuationHash})
+}
+
+// AwaitContinuable returns the archive a session whose main client presented
+// continuationHash for traceID would continue (see RegisterContinuable),
+// waiting while its session is still active or finalizing: the CLI closes a
+// session and connects the next one without waiting for the engine to seal
+// the first. ok is false when there is no archive to continue: none for the
+// trace, a telemetry-only one, or one registered with another token or none.
+// A context that ends first returns its error.
+func (m *Manager) AwaitContinuable(ctx context.Context, traceID, continuationHash string) (_ Manifest, ok bool, _ error) {
+	if continuationHash == "" {
+		return Manifest{}, false, nil
+	}
+	probe := Manifest{TraceID: traceID, ContinuationHash: continuationHash}
+	for {
+		m.mu.RLock()
+		existing, exists := m.entries[traceID]
+		var current Manifest
+		if exists {
+			current = *existing
+		}
+		changed := m.changed
+		m.mu.RUnlock()
+		if !exists || !continues(current, probe) {
+			return Manifest{}, false, nil
+		}
+		if current.State == StateClosed || current.State.Unsealed() {
+			return current, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return Manifest{}, false, fmt.Errorf("archive for trace %s is still %s: %w", traceID, current.State, context.Cause(ctx))
+		case <-changed:
+		}
+	}
+}
+
+// notifyLocked wakes AwaitContinuable. It requires mu held for writing.
+func (m *Manager) notifyLocked() {
+	close(m.changed)
+	m.changed = make(chan struct{})
 }
 
 // RegisterTelemetryOnly creates the active archive for a session that recorded
@@ -287,10 +386,17 @@ func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
 // trace: it supersedes an ended telemetry-only archive of a session that
 // started after it. It never displaces any other archive.
 func (m *Manager) RegisterTelemetryOnly(traceID, mainClientID string, startedAt time.Time) (Manifest, error) {
-	return m.register(traceID, mainClientID, true, startedAt)
+	return m.register(traceID, mainClientID, registration{telemetryOnly: true, startedAt: startedAt})
 }
 
-func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, startedAt time.Time) (Manifest, error) {
+// registration holds what distinguishes the Register variants.
+type registration struct {
+	telemetryOnly    bool
+	startedAt        time.Time
+	continuationHash string
+}
+
+func (m *Manager) register(traceID, mainClientID string, reg registration) (Manifest, error) {
 	if _, err := trace.TraceIDFromHex(traceID); err != nil {
 		return Manifest{}, fmt.Errorf("invalid canonical trace ID: %w", err)
 	}
@@ -298,12 +404,14 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 		return Manifest{}, errors.New("main client ID is required")
 	}
 	now := m.now().UTC()
+	startedAt := reg.startedAt
 	if startedAt.IsZero() {
 		startedAt = now
 	}
 	manifest := Manifest{
 		Version: ManifestVersion, TraceID: traceID, MainClientID: mainClientID,
-		TelemetryOnly: telemetryOnly, State: StateActive, StartedAt: startedAt.UTC(), ExpiresAt: now.Add(m.ttl),
+		TelemetryOnly: reg.telemetryOnly, ContinuationHash: reg.continuationHash,
+		State: StateActive, StartedAt: startedAt.UTC(), ExpiresAt: now.Add(m.ttl),
 	}
 	if err := validateManifest(manifest); err != nil {
 		return Manifest{}, err
@@ -311,16 +419,26 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 	// Every session that inherits the trace registers it from its telemetry
 	// export, so a later registration fails without waiting on updates.
 	m.mu.RLock()
-	_, err := m.registrableLocked(manifest)
+	_, _, err := m.registrableLocked(manifest)
 	m.mu.RUnlock()
 	if err != nil {
 		return Manifest{}, err
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	superseded, err := m.registrableLocked(manifest)
+	superseded, continued, err := m.registrableLocked(manifest)
 	if err != nil {
 		return Manifest{}, err
+	}
+	if continued {
+		// The same user session, reconnected: it started when the archive
+		// did, and keeps the title it was given.
+		manifest.StartedAt = superseded.StartedAt
+		manifest.Title = superseded.Title
+		if superseded.MainClientID == manifest.MainClientID {
+			// Recorded into the archive's own store: one more segment.
+			manifest.Segments = superseded.SegmentCount() + 1
+		}
 	}
 	// Unlike updates, the first write holds mu: a lookup racing a new
 	// archive waits to find it rather than missing it.
@@ -329,8 +447,11 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 	if err := m.writeManifest(manifest); err != nil {
 		return Manifest{}, err
 	}
+	m.notifyLocked()
 	if superseded != nil {
-		// The superseded store is no longer kept, so store GC collects it.
+		// A superseded store other than the new archive's is no longer
+		// kept, so store GC collects it. The sealed bootstrap of the earlier
+		// cut goes either way: the archive seals anew when this session ends.
 		if superseded.Bootstrap.File != "" {
 			if err := os.Remove(filepath.Join(m.root, superseded.Bootstrap.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("remove superseded archive bootstrap", "traceID", traceID, "err", err)
@@ -343,20 +464,43 @@ func (m *Manager) register(traceID, mainClientID string, telemetryOnly bool, sta
 	return manifest, nil
 }
 
-// registrableLocked requires mu or writeMu. It returns the ended
-// telemetry-only archive the registration would supersede, if any.
-func (m *Manager) registrableLocked(next Manifest) (*Manifest, error) {
+// registrableLocked requires mu or writeMu. It returns the ended archive the
+// registration would supersede, if any: a telemetry-only one, or one the
+// registration continues (continued), presenting the same continuation hash.
+func (m *Manager) registrableLocked(next Manifest) (superseded *Manifest, continued bool, _ error) {
 	if existing, exists := m.entries[next.TraceID]; exists {
 		ended := existing.State == StateClosed || existing.State.Unsealed()
 		if ended && existing.TelemetryOnly && (!next.TelemetryOnly || next.StartedAt.Before(existing.StartedAt)) {
-			return existing, nil
+			return existing, false, nil
 		}
-		return nil, fmt.Errorf("archive for trace %s is already registered", next.TraceID)
+		if ended && continues(*existing, next) {
+			if existing.MainClientID != next.MainClientID {
+				// Taking the archive over with another store would leave
+				// its own store, with every earlier session's telemetry,
+				// to store GC.
+				return nil, false, fmt.Errorf("archive for trace %s records into store %s, not %s: %w",
+					next.TraceID, existing.MainClientID, next.MainClientID, ErrContinuationStoreMismatch)
+			}
+			return existing, true, nil
+		}
+		// The state says why: a continuation that arrives while its
+		// predecessor is still finalizing is refused as active or finalizing.
+		return nil, false, fmt.Errorf("archive for trace %s is already registered: %w", next.TraceID, &Failure{Kind: FailureState, State: existing.State})
 	}
 	if err := m.corrupt[next.TraceID]; err != nil {
-		return nil, &Failure{Kind: FailureCorrupt, Err: err}
+		return nil, false, &Failure{Kind: FailureCorrupt, Err: err}
 	}
-	return nil, nil
+	return nil, false, nil
+}
+
+// continues reports whether next is a later session of the CLI that
+// registered existing: both agent archives, registered with the same
+// non-empty continuation hash.
+func continues(existing, next Manifest) bool {
+	if existing.TelemetryOnly || next.TelemetryOnly || existing.ContinuationHash == "" || next.ContinuationHash == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(existing.ContinuationHash), []byte(next.ContinuationHash)) == 1
 }
 
 func (m *Manager) BeginFinalizing(traceID string) error {
@@ -506,6 +650,7 @@ func (m *Manager) publish(ent *Manifest, next Manifest) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	*ent = next
+	m.notifyLocked()
 }
 
 func (m *Manager) mutable(traceID string, want State) (*Manifest, error) {
@@ -647,9 +792,12 @@ func (m *Manager) delete(manifest Manifest) error {
 	var result error
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	if current, ok := m.entries[manifest.TraceID]; !ok || current.MainClientID != manifest.MainClientID || !current.StartedAt.Equal(manifest.StartedAt) {
-		// Superseded by an agent session since GC chose it: the files are
-		// the new owner's now.
+	if current, ok := m.entries[manifest.TraceID]; !ok || current.MainClientID != manifest.MainClientID || !current.StartedAt.Equal(manifest.StartedAt) ||
+		current.SegmentCount() != manifest.SegmentCount() || current.State != manifest.State {
+		// Superseded or continued by an agent session since GC chose it:
+		// the files are the new owner's now. (A session continuing the
+		// archive into its store holds the store open from when it
+		// connects, so removeStore spared that.)
 		return nil
 	}
 	if manifest.Bootstrap.File != "" {
@@ -661,6 +809,7 @@ func (m *Manager) delete(manifest Manifest) error {
 	if result == nil {
 		m.mu.Lock()
 		delete(m.entries, manifest.TraceID)
+		m.notifyLocked()
 		m.mu.Unlock()
 	}
 	return result

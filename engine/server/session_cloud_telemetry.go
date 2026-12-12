@@ -20,6 +20,7 @@ import (
 
 	"github.com/dagger/dagger/engine"
 	engineclient "github.com/dagger/dagger/engine/client"
+	"github.com/dagger/dagger/engine/clientdb"
 	"github.com/dagger/dagger/engine/slog"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
 	cloudauth "github.com/dagger/dagger/internal/cloud/auth"
@@ -86,7 +87,7 @@ func (srv *Server) initializeSessionCloudTelemetry(sess *daggerSession, md *engi
 	if srv.sessionCloudFlushTimeout > 0 {
 		bound.timeout = srv.sessionCloudFlushTimeout
 	}
-	forwarder, err := srv.startCloudForwarder(sess.sessionID, sess.mainClientCallerID, spans, cacheSpans, logs, bound.timeout)
+	forwarder, err := srv.startCloudForwarder(sess.sessionID, sess.mainTelemetryStoreID(), sess.mainStore.base, spans, cacheSpans, logs, bound.timeout)
 	if err != nil {
 		slog.Warn("session telemetry not published to Cloud: cannot read the main client's telemetry store", "session", sess.sessionID, "error", err)
 		ctx, cancel := context.WithTimeout(context.Background(), bound.timeout)
@@ -105,9 +106,9 @@ func (srv *Server) initializeSessionCloudTelemetry(sess *daggerSession, md *engi
 }
 
 // startCloudForwarder starts forwarding the store of the session's main
-// client to Cloud through spans, cacheSpans and logs, keeping the store from
-// collection until the forwarder releases it.
-func (srv *Server) startCloudForwarder(sessionID, mainClientID string, spans, cacheSpans sdktrace.SpanExporter, logs sdklog.Exporter, shutdownTimeout time.Duration) (*cloudForwarder, error) {
+// client, after base, to Cloud through spans, cacheSpans and logs, keeping the
+// store from collection until the forwarder releases it.
+func (srv *Server) startCloudForwarder(sessionID, mainClientID string, base clientdb.HighWater, spans, cacheSpans sdktrace.SpanExporter, logs sdklog.Exporter, shutdownTimeout time.Duration) (*cloudForwarder, error) {
 	if srv.clientDBs == nil {
 		return nil, errors.New("no telemetry stores")
 	}
@@ -123,7 +124,7 @@ func (srv *Server) startCloudForwarder(sessionID, mainClientID string, spans, ca
 	}
 	var forwarder *cloudForwarder
 	released := make(chan struct{})
-	forwarder = newCloudForwarder(sessionID, mainClientID, db, spans, cacheSpans, logs, tuning, func() {
+	forwarder = newCloudForwarder(sessionID, mainClientID, db, base, spans, cacheSpans, logs, tuning, func() {
 		<-released
 		srv.cloudForwarders.remove(forwarder)
 	})

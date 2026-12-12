@@ -323,7 +323,7 @@ func (exp sessionSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace
 		eg.Go(func() error {
 			err := errByTarget[target]
 			if err == nil {
-				err = exp.ps.appendSpans(ctx, target, targetRows)
+				err = exp.ps.appendSpans(ctx, exp.sess.telemetryStoreID(target), targetRows)
 			}
 			for _, digest := range payloadsByTarget[target] {
 				exp.sess.settleCallPayload(digest, []string{target}, err == nil, final)
@@ -488,7 +488,7 @@ func (exp sessionLogExporter) Export(ctx context.Context, records []sdklog.Recor
 		eg.Go(func() error {
 			err := errByTarget[target]
 			if err == nil {
-				err = exp.ps.appendLogs(ctx, target, targetRows, controlTargets[target])
+				err = exp.ps.appendLogs(ctx, exp.sess.telemetryStoreID(target), targetRows, controlTargets[target])
 			}
 			for _, digest := range payloadsByTarget[target] {
 				exp.sess.settleCallPayload(digest, []string{target}, err == nil, final)
@@ -568,7 +568,7 @@ func (exp clientMetricExporter) Export(ctx context.Context, metrics *metricdata.
 	var eg errgroup.Group
 	for _, target := range route {
 		eg.Go(func() error {
-			if err := exp.ps.Metrics(target).Export(ctx, metrics); err != nil {
+			if err := exp.ps.Metrics(exp.record.daggerSession.telemetryStoreID(target)).Export(ctx, metrics); err != nil {
 				return fmt.Errorf("export metrics to %s: %w", target, err)
 			}
 			return nil
@@ -888,10 +888,15 @@ func fetchLogRows(ctx context.Context, db *clientdb.DB, since int64, limit int, 
 
 func (ps *PubSub) TracesSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedSpanRow(record.clientID)
-	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
+	return ps.serveLiveStream(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		return fetchTraceStreamBatchFiltered(ctx, db, since, limit, keep)
-	})
+	}, enginetel.MaxLivePayloadSize, liveStreamOptions{from: hwSpans})
 }
+
+// hwSpans, hwLogs and hwMetrics select one stream's row in a high water.
+func hwSpans(hw clientdb.HighWater) int64   { return hw.Spans }
+func hwLogs(hw clientdb.HighWater) int64    { return hw.Logs }
+func hwMetrics(hw clientdb.HighWater) int64 { return hw.Metrics }
 
 // fetchTraceStreamBatch is the trace stream's streamFetcher. Its binary
 // frames are written from the stored rows, without building the request's
@@ -918,11 +923,11 @@ func fetchTraceStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since i
 func (ps *PubSub) LogsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedLogRow(record.clientID)
 	if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayPresence {
-		return ps.serveLiveStream(w, r, record, presenceLogFetcher(keep), enginetel.MaxLivePayloadSize, liveStreamOptions{indexed: true})
+		return ps.serveLiveStream(w, r, record, presenceLogFetcher(keep), enginetel.MaxLivePayloadSize, liveStreamOptions{indexed: true, from: hwLogs})
 	}
-	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
+	return ps.serveLiveStream(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		return fetchLogStreamBatchFiltered(ctx, db, since, limit, keep)
-	})
+	}, enginetel.MaxLivePayloadSize, liveStreamOptions{from: hwLogs})
 }
 
 // fetchLogStreamBatchFiltered is fetchTraceStreamBatch for the log records
@@ -944,7 +949,7 @@ func fetchLogStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since int
 
 func (ps *PubSub) MetricsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedMetricRow(record.clientID)
-	return ps.streamHandler(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
+	return ps.serveLiveStream(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {
 		metrics, err := db.Read().SelectMetricsSince(ctx, clientdb.SelectMetricsSinceParams{
 			ID:    since,
 			Limit: int64(limit),
@@ -965,7 +970,7 @@ func (ps *PubSub) MetricsSubscribeHandler(w http.ResponseWriter, r *http.Request
 		return since, encodeMessage(&colmetricspb.ExportMetricsServiceRequest{
 			ResourceMetrics: clientdb.MetricsToPB(kept),
 		}), len(metrics), nil
-	})
+	}, enginetel.MaxLivePayloadSize, liveStreamOptions{from: hwMetrics})
 }
 
 // encodedSpanRow is one span encoded as a client DB row. ok is false when
@@ -1482,6 +1487,7 @@ var liveTelemetryFeatures = strings.Join([]string{
 	enginetel.LiveFeatureLogSearch,
 	enginetel.LiveFeatureFlush,
 	enginetel.LiveFeatureSpanQuery,
+	enginetel.LiveFeatureStoreContinuation,
 }, ",")
 
 // liveStreamOptions vary a live stream.
@@ -1492,6 +1498,14 @@ type liveStreamOptions struct {
 	// has nothing more, instead of polling until the client's telemetry
 	// drains. The fetcher bounds what "more" means.
 	oneShot bool
+	// from marks a subscription to the client's telemetry as it is pushed:
+	// one that names no cursor starts at the stream's row it selects from
+	// the client's clientRecord.liveStreamBase, rather than at the start of
+	// the store. A continuing session's main client is thus pushed only its
+	// own segment; reads of what came before are on demand. The hello
+	// frame names that start, and a client that named no cursor counts
+	// from it: the data and terminal cursors that follow are above it.
+	from func(clientdb.HighWater) int64
 }
 
 func acceptsBinaryTelemetry(accept string) bool {
@@ -1554,6 +1568,8 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 			// client to give up rather than reconnect every second.
 			return httpErr(fmt.Errorf("invalid telemetry cursor %q", cursor), http.StatusBadRequest)
 		}
+	} else if opts.from != nil {
+		since = opts.from(record.liveStreamBase())
 	}
 
 	if record.telemetryUnread {
@@ -1572,7 +1588,7 @@ func (ps *PubSub) serveLiveStream(w http.ResponseWriter, r *http.Request, record
 	defer db.Close()
 
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set(enginetel.LiveFeaturesHeader, liveTelemetryFeatures)
+	record.setLiveTelemetryHeaders(w.Header())
 	w.Header().Set(engine.ClientTelemetryIngestHeader, engine.ClientTelemetryIngestStore)
 	if sess := record.daggerSession; sess != nil && sess.publishesToCloud() {
 		w.Header().Set(engine.CloudTelemetryPublisherHeader, engine.CloudTelemetryPublisherEngine)

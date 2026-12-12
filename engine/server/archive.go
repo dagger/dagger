@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -96,7 +97,7 @@ func (sess *daggerSession) ensureArchive(traceID string) (rerr error) {
 		}
 		return nil
 	}
-	manifest, err := srv.archives.Register(traceID, sess.mainClientCallerID)
+	manifest, err := srv.archives.RegisterContinuable(traceID, sess.mainTelemetryStoreID(), sess.archiveContinuationHash())
 	if err != nil {
 		return err
 	}
@@ -107,6 +108,37 @@ func (sess *daggerSession) ensureArchive(traceID string) (rerr error) {
 	}
 	sess.archivePendingTitle = pendingArchiveTitle{}
 	return nil
+}
+
+// archiveContinuationHash is the hex SHA-256 of the archive continuation token
+// the session's main client presented, or empty when it presented none. Only
+// the main client's token counts: it is the CLI process that owns the session
+// and its trace, while nested clients are other processes. Only the hash is
+// recorded, so the token never rests on disk or reaches archive readers.
+func (sess *daggerSession) archiveContinuationHash() string {
+	sess.clientMu.RLock()
+	record := sess.clientRecords[sess.mainClientCallerID]
+	sess.clientMu.RUnlock()
+	if record == nil {
+		return ""
+	}
+	sess.scopeMu.Lock()
+	token := ""
+	if record.clientMetadata != nil {
+		token = record.clientMetadata.ArchiveContinuationToken
+	}
+	sess.scopeMu.Unlock()
+	return archiveContinuationHash(token)
+}
+
+// archiveContinuationHash is the hex SHA-256 of an archive continuation
+// token, or empty for none.
+func archiveContinuationHash(token string) string {
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
 // pendingArchiveTitle holds a session title that arrived before the archive
@@ -262,7 +294,8 @@ func (srv *Server) registerTelemetryArchive(sess *daggerSession) {
 	if traceID == "" {
 		return
 	}
-	if size, err := srv.clientDBs.StoreSize(sess.mainClientCallerID); err != nil || size == 0 {
+	store := sess.mainTelemetryStoreID()
+	if size, err := srv.clientDBs.StoreSize(store); err != nil || size == 0 {
 		// Nothing recorded, or nothing measurable to account for.
 		return
 	}
@@ -271,7 +304,7 @@ func (srv *Server) registerTelemetryArchive(sess *daggerSession) {
 	if sess.archiveManifest != nil || sess.archiveRegisterErr != nil {
 		return
 	}
-	manifest, err := srv.archives.RegisterTelemetryOnly(traceID, sess.mainClientCallerID, sess.startedAt)
+	manifest, err := srv.archives.RegisterTelemetryOnly(traceID, store, sess.startedAt)
 	if err != nil {
 		slog.Debug("not retaining session telemetry", "session", sess.sessionID, "traceID", traceID, "err", err)
 		return
@@ -355,7 +388,7 @@ func (srv *Server) finalizeSessionArchive(ctx context.Context, sess *daggerSessi
 		return err
 	}
 	sealAt := time.Now().UTC()
-	data, records, err := buildArchiveBootstrap(ctx, db, *manifest, cut, want, sealAt)
+	data, records, err := buildArchiveBootstrap(ctx, db, *manifest, sess.sessionID, cut, want, sealAt)
 	if err != nil {
 		return err
 	}
@@ -370,22 +403,27 @@ func (srv *Server) finalizeSessionArchive(ctx context.Context, sess *daggerSessi
 	return err
 }
 
-func buildArchiveBootstrap(ctx context.Context, db *clientdb.DB, manifest archive.Manifest, cut clientdb.HighWater, want agentcontrol.Expectation, sealAt time.Time) ([]byte, int64, error) {
-	return buildArchiveBootstrapWithPayloadLimit(ctx, db, manifest, cut, want, sealAt, archive.MaxBootstrapPayloadSize)
+func buildArchiveBootstrap(ctx context.Context, db *clientdb.DB, manifest archive.Manifest, sessionID string, cut clientdb.HighWater, want agentcontrol.Expectation, sealAt time.Time) ([]byte, int64, error) {
+	return buildArchiveBootstrapWithPayloadLimit(ctx, db, manifest, sessionID, cut, want, sealAt, archive.MaxBootstrapPayloadSize)
 }
 
 // buildArchiveBootstrapWithPayloadLimit is where a bootstrap is verified: the
-// final control rows must match the producer's witnessed roster (ControlRows),
-// and every snapshot's recipe closure must be present at the cut
-// (VerifyClosure). Readers only check the framing and checksum. The bootstrap
-// packs log rows only: a frame that rode its call span rather than a payload
-// log is packed as the payload record CallPayload synthesizes from the span,
-// so readers see one uniform shape.
-func buildArchiveBootstrapWithPayloadLimit(ctx context.Context, db *clientdb.DB, manifest archive.Manifest, cut clientdb.HighWater, want agentcontrol.Expectation, sealAt time.Time, maxPayloadSize int) ([]byte, int64, error) {
+// final control rows of the sealing session sessionID must match the
+// producer's witnessed roster (ControlRows), and every snapshot's recipe
+// closure must be present at the cut (VerifyClosure). Readers only check the
+// framing and checksum. The bootstrap packs log rows only: a frame that rode
+// its call span rather than a payload log is packed as the payload record
+// CallPayload synthesizes from the span, so readers see one uniform shape.
+//
+// The store of an archive continued by later sessions holds every session's
+// control records. The bootstrap packs the sealing session's alone: it is the
+// newest, and restored its predecessors' agents when it connected, so its
+// roster is the trace's latest agent state.
+func buildArchiveBootstrapWithPayloadLimit(ctx context.Context, db *clientdb.DB, manifest archive.Manifest, sessionID string, cut clientdb.HighWater, want agentcontrol.Expectation, sealAt time.Time, maxPayloadSize int) ([]byte, int64, error) {
 	if maxPayloadSize <= 0 || maxPayloadSize > archive.MaxBootstrapPayloadSize {
 		return nil, 0, fmt.Errorf("invalid bootstrap payload limit %d", maxPayloadSize)
 	}
-	rows, err := db.ControlRows(ctx, manifest.TraceID, cut.Logs, want)
+	rows, err := db.ControlRows(ctx, manifest.TraceID, sessionID, cut.Logs, want)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -494,7 +532,13 @@ func (srv *Server) serveArchiveHTTP(w http.ResponseWriter, r *http.Request, reco
 			exclude = m.TraceID
 		}
 		record.daggerSession.archiveMu.Unlock()
-		return writeArchiveJSON(w, http.StatusOK, srv.archives.List(r.URL.Query().Get("after"), exclude, limit))
+		page := srv.archives.List(r.URL.Query().Get("after"), exclude, limit)
+		for i := range page.Archives {
+			// Continuation is between the engine and the CLI that
+			// registered the archive; readers have no use for the hash.
+			page.Archives[i].ContinuationHash = ""
+		}
+		return writeArchiveJSON(w, http.StatusOK, page)
 	}
 	parts := strings.Split(path, "/")
 	if len(parts) > 2 {
@@ -531,6 +575,7 @@ func (srv *Server) serveArchiveHTTP(w http.ResponseWriter, r *http.Request, reco
 	}
 	if len(parts) == 1 {
 		m.HighWater = cut
+		m.ContinuationHash = ""
 		return writeArchiveJSON(w, http.StatusOK, m)
 	}
 	switch resource := parts[1]; resource {

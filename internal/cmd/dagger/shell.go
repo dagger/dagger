@@ -227,6 +227,54 @@ type shellCallHandler struct {
 
 	// cancel interrupts the entire shell session
 	cancel func()
+
+	// parker closes the engine session while the prompt is idle and
+	// reconnects when it is used again; nil when the session stays connected.
+	parker *agentParker
+}
+
+// enterEngine marks the start of work that needs the engine, reconnecting a
+// session closed while idle first. Call the returned func when the work ends.
+func (h *shellCallHandler) enterEngine(ctx context.Context) (func(), error) {
+	if h.parker == nil {
+		return func() {}, nil
+	}
+	return h.parker.enter(ctx)
+}
+
+// engineParked reports whether the engine session is closed while idle.
+func (h *shellCallHandler) engineParked() bool {
+	return h.parker != nil && h.parker.isParked()
+}
+
+// liveConversation maps a conversation captured before the engine session
+// was replaced to the one that took its place, by the agent it drives. A
+// conversation of the current session is returned as is.
+//
+// A captured conversation the new session did not restore (its agent was a
+// stopped tombstone, say) is an error: the action it was captured for must
+// not land on whichever conversation is focused now. The one exception is
+// the focused conversation of the replaced session that never started an
+// agent: there is nothing to restore it from, and the new session's focus
+// took its place.
+func (h *shellCallHandler) liveConversation(a *sessionAgent) (*sessionAgent, error) {
+	if a == nil || a.session == nil || !a.session.retired.Load() {
+		return a, nil
+	}
+	s, _ := h.llmMaybe()
+	if s == nil {
+		return a, nil
+	}
+	a.agentL.Lock()
+	handle := a.agentHandle
+	a.agentL.Unlock()
+	if current := s.agentByHandle(handle); current != nil {
+		return current, nil
+	}
+	if handle == "" && a.isTarget() {
+		return s.Target(), nil
+	}
+	return nil, fmt.Errorf("conversation %s was not restored after reconnecting to the engine", a.name)
 }
 
 // SubmitToTarget hands a submitted message to the FOCUSED conversation's
@@ -265,6 +313,10 @@ func (h *shellCallHandler) SubmitPromptToTarget(input idtui.PromptInput) bool {
 // whether there was anything to preempt, so the frontend can fall back to
 // cancelling a serial (shell) turn.
 func (h *shellCallHandler) InterruptTarget() bool {
+	if h.engineParked() {
+		// A session closed while idle has nothing running to preempt.
+		return false
+	}
 	s, err := h.llmMaybe()
 	if err != nil || s == nil {
 		return false
@@ -330,7 +382,7 @@ func (h *shellCallHandler) PreparePrompt(input idtui.PromptInput) idtui.PromptIn
 func (h *shellCallHandler) commandTarget(ctx context.Context) (*sessionAgent, error) {
 	submission, captured := ctx.Value(commandSubmissionKey{}).(*commandSubmission)
 	if captured && submission.target != nil {
-		return submission.target, nil
+		return h.liveConversation(submission.target)
 	}
 	s, err := h.llm(ctx)
 	if err != nil {
@@ -362,6 +414,11 @@ func (h *shellCallHandler) TargetAgentID() string {
 // when the session is not already driving it. Focus moves only by keypress,
 // and a failed attach leaves it where it was.
 func (h *shellCallHandler) FocusAgent(ctx context.Context, agentID, name, encodedID string) error {
+	leave, err := h.enterEngine(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	s, err := h.llm(ctx)
 	if err != nil {
 		return err
@@ -381,6 +438,10 @@ func (h *shellCallHandler) FocusAgent(ctx context.Context, agentID, name, encode
 // telemetry ingestion, so it must stay cheap; the engine round-trips happen
 // on a refresh goroutine.
 func (h *shellCallHandler) AgentStepped(agentHandle string) {
+	if h.engineParked() {
+		// A late record of the closed session: nothing to refresh from.
+		return
+	}
 	s, err := h.llmMaybe()
 	if err != nil || s == nil {
 		return
@@ -495,6 +556,16 @@ func (h *shellCallHandler) QueuedPromptSummary() string {
 func (h *shellCallHandler) BranchFromID(ctx context.Context, encodedID string, summary idtui.BranchSummary) func() error {
 	target, err := h.focusedConversation()
 	return func() error {
+		leave, enterErr := h.enterEngine(ctx)
+		if enterErr != nil {
+			return enterErr
+		}
+		defer leave()
+		live, liveErr := h.liveConversation(target)
+		if liveErr != nil {
+			return liveErr
+		}
+		target = live
 		if target == nil && err == nil {
 			// No session yet (nothing was ever prompted): initialize one; there
 			// is no focus to have preserved.
@@ -547,6 +618,15 @@ func (h *shellCallHandler) EditFromID(ctx context.Context, encodedID string) fun
 		return func() error { return fmt.Errorf("no LLM session active") }
 	}
 	return func() error {
+		leave, err := h.enterEngine(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		target, err := h.liveConversation(target)
+		if err != nil {
+			return err
+		}
 		base := core.Ref[*core.LLM](core.NewQuery(h.dag), core.ID(encodedID))
 		if err := target.Rewind(ctx, base); err != nil {
 			return err
@@ -646,11 +726,25 @@ func (h *shellCallHandler) Initialize(ctx context.Context) error {
 
 	h.state = NewStateStore(h.runner)
 
+	if err := h.loadInitialDefs(ctx, true); err != nil {
+		return err
+	}
+	if err := h.registerCommands(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadInitialDefs loads the module (or, without withModule, only the core)
+// definitions the shell starts with, and sets the working directory to the
+// initial context.
+func (h *shellCallHandler) loadInitialDefs(ctx context.Context, withModule bool) error {
 	// TODO: use `--workdir` and `--no-workdir` flags
 	var def *moduleDef
+	var err error
 	var cfg *configuredModule
 
-	if !h.noModule {
+	if !h.noModule && withModule {
 		def, cfg, err = h.maybeLoadModule(ctx, h.moduleURL, initModuleOpts{main: true})
 		if err != nil {
 			return err
@@ -688,10 +782,6 @@ func (h *shellCallHandler) Initialize(ctx context.Context) error {
 			"module", h.initwd.Module,
 			"loaded modules", h.debugLoadedModules(),
 		)
-	}
-
-	if err := h.registerCommands(); err != nil {
-		return err
 	}
 	return nil
 }
@@ -834,6 +924,14 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 	if input.Empty() {
 		return nil
 	}
+
+	// Whatever the input is, it runs against the engine: reconnect a session
+	// closed while idle, and keep it from closing until the input is handled.
+	leave, err := h.enterEngine(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 
 	// shellLine is the shell script actually executed below. In shell mode it
 	// is the line as typed; in prompt mode a "/command" is rewritten to its
@@ -1170,9 +1268,9 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 		if h.llmSession != nil {
 			// Run async: starting the server and querying the engine for the
 			// sidebar/browser handoff must not block the input goroutine.
-			return func() {
+			return h.withEngine(ctx, func() {
 				h.llmSession.ShowContextViz()
-			}
+			})
 		}
 	case key.MatchString(debugServerHotkey):
 		if h.llmSession != nil {
@@ -1186,13 +1284,13 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 		if h.llmSession != nil {
 			// Run async: ToggleAutocompact refreshes the status line, which
 			// makes engine round-trips we don't want on the input goroutine.
-			return func() {
+			return h.withEngine(ctx, func() {
 				h.llmSession.Target().ToggleAutocompact()
-			}
+			})
 		}
 	case key.MatchString("ctrl+s"):
 		if h.llmSession != nil {
-			return func() {
+			return h.withEngine(ctx, func() {
 				// Export takes long enough to look like a hang; acknowledge the
 				// keypress immediately, before the engine round-trips begin. On
 				// success the post-sync UI refresh repaints (or clears) the
@@ -1208,11 +1306,11 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 						Content: termenv.String("SAVE ERROR: " + err.Error()).Foreground(termenv.ANSIRed).String(),
 					})
 				}
-			}
+			})
 		}
 	case key.MatchString("ctrl+u"):
 		if h.llmSession != nil {
-			return func() {
+			return h.withEngine(ctx, func() {
 				// Same acknowledgment as ctrl+s: re-capturing the checkout is
 				// slow, and the user needs to see the key registered.
 				h.frontend.SetSidebarContent(idtui.SidebarSection{
@@ -1226,10 +1324,24 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 						Content: termenv.String("RESET ERROR: " + err.Error()).Foreground(termenv.ANSIRed).String(),
 					})
 				}
-			}
+			})
 		}
 	}
 	return nil
+}
+
+// withEngine wraps a key's asynchronous work in enterEngine: work that reaches
+// the engine reconnects a session closed while idle, and holds it open.
+func (h *shellCallHandler) withEngine(ctx context.Context, work func()) func() {
+	return func() {
+		leave, err := h.enterEngine(ctx)
+		if err != nil {
+			slog.Error("could not reconnect to the engine", "error", err)
+			return
+		}
+		defer leave()
+		work()
+	}
 }
 
 // Ctrl+Alt+P is intentionally absent from KeyBindings: it is an obscure debug

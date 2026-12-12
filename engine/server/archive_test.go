@@ -59,6 +59,12 @@ func controlTestRecord(t *testing.T, rec logapi.Record) sdklog.Record {
 	return capture.records[0]
 }
 func archiveFixture(t *testing.T) (*Server, *daggerSession, *clientdb.DB, agentcontrol.Expectation) {
+	return archiveFixtureWithContinuation(t, "")
+}
+
+// archiveFixtureWithContinuation is archiveFixture for a main client that
+// presents an archive continuation token.
+func archiveFixtureWithContinuation(t *testing.T, continuationToken string) (*Server, *daggerSession, *clientdb.DB, agentcontrol.Expectation) {
 	t.Helper()
 	root := t.TempDir()
 	dbs := clientdb.NewDBs(filepath.Join(root, "stores"))
@@ -67,7 +73,7 @@ func archiveFixture(t *testing.T) (*Server, *daggerSession, *clientdb.DB, agentc
 	srv := &Server{clientDBs: dbs, archives: manager}
 	sess := &daggerSession{sessionID: "session", mainClientCallerID: "main", clientRecords: map[string]*clientRecord{}}
 	sess.telemetryPubSub = NewPubSub(srv)
-	sess.clientRecords["main"] = &clientRecord{daggerSession: sess, clientID: "main", clientMetadata: &engine.ClientMetadata{ClientSecretToken: "secret"}}
+	sess.clientRecords["main"] = &clientRecord{daggerSession: sess, clientID: "main", clientMetadata: &engine.ClientMetadata{ClientSecretToken: "secret", ArchiveContinuationToken: continuationToken}}
 	require.NoError(t, sess.ensureArchive(archiveTestTrace))
 	db, err := dbs.Open(t.Context(), "main")
 	require.NoError(t, err)
@@ -190,7 +196,7 @@ func TestArchiveBootstrapSplitsLargeRecipeClosure(t *testing.T) {
 			cut, err := db.Checkpoint(t.Context())
 			require.NoError(t, err)
 
-			data, records, err := buildArchiveBootstrapWithPayloadLimit(t.Context(), db, *sess.archiveManifest, cut, want, time.Now(), maxPayloadSize)
+			data, records, err := buildArchiveBootstrapWithPayloadLimit(t.Context(), db, *sess.archiveManifest, sess.sessionID, cut, want, time.Now(), maxPayloadSize)
 			if oversized {
 				require.ErrorContains(t, err, "bootstrap log row 3")
 				require.Nil(t, data, "a single oversized recipe must not produce a partial bootstrap")
@@ -251,7 +257,7 @@ func TestArchiveBootstrapPacksSpanCarriedFrames(t *testing.T) {
 	cut, err := db.Checkpoint(t.Context())
 	require.NoError(t, err)
 
-	data, records, err := buildArchiveBootstrap(t.Context(), db, *sess.archiveManifest, cut, want, time.Now())
+	data, records, err := buildArchiveBootstrap(t.Context(), db, *sess.archiveManifest, sess.sessionID, cut, want, time.Now())
 	require.NoError(t, err)
 	require.EqualValues(t, 3, records, "the control row and both closure frames")
 	payloads := map[string]string{}
@@ -654,10 +660,10 @@ func TestArchiveReopensWithPersistedProjection(t *testing.T) {
 	reopened, err := dbs.Open(t.Context(), manifest.MainClientID)
 	require.NoError(t, err)
 	defer reopened.Close()
-	rows, err := reopened.ControlRows(t.Context(), archiveTestTrace, manifest.HighWater.Logs, want)
+	rows, err := reopened.ControlRows(t.Context(), archiveTestTrace, sess.sessionID, manifest.HighWater.Logs, want)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	data, _, err := buildArchiveBootstrap(t.Context(), reopened, manifest, clientdb.HighWater{Spans: manifest.HighWater.Spans, Logs: manifest.HighWater.Logs, Metrics: manifest.HighWater.Metrics}, want, time.Now())
+	data, _, err := buildArchiveBootstrap(t.Context(), reopened, manifest, sess.sessionID, clientdb.HighWater{Spans: manifest.HighWater.Spans, Logs: manifest.HighWater.Logs, Metrics: manifest.HighWater.Metrics}, want, time.Now())
 	require.NoError(t, err)
 	require.NotEmpty(t, data)
 }
@@ -736,6 +742,84 @@ func TestArchiveSharedTraceBelongsToFirstSession(t *testing.T) {
 	m, err := srv.archives.Manifest(archiveTestTrace)
 	require.NoError(t, err)
 	require.Equal(t, archive.StateClosed, m.State)
+	require.Equal(t, first.mainClientCallerID, m.MainClientID)
+}
+
+// TestArchiveContinuationByTheSameCLI: a later session whose main client
+// presents the same archive continuation token as the session that registered
+// a trace's archive (the same CLI process, reconnecting under its trace)
+// continues that archive, in its store, once it has been finalized. A session
+// without the token, as a nested session that inherited TRACEPARENT has,
+// still cannot, and neither can the same CLI before the first session's
+// archive has ended, or from a store other than the archive's.
+func TestArchiveContinuationByTheSameCLI(t *testing.T) {
+	const token = "cli-process-token"
+	newSession := func(srv *Server, id, token string) *daggerSession {
+		sess := &daggerSession{sessionID: id, mainClientCallerID: id + "-main", clientRecords: map[string]*clientRecord{}}
+		sess.telemetryPubSub = NewPubSub(srv)
+		sess.clientRecords[sess.mainClientCallerID] = &clientRecord{daggerSession: sess, clientID: sess.mainClientCallerID, clientMetadata: &engine.ClientMetadata{
+			ClientSecretToken: "secret", ArchiveContinuationToken: token,
+		}}
+		return sess
+	}
+	srv, first, _, _ := archiveFixtureWithContinuation(t, token)
+	require.NotEmpty(t, first.archiveManifest.ContinuationHash)
+	require.NotContains(t, first.archiveManifest.ContinuationHash, token, "only the token's hash is recorded")
+	require.NoError(t, srv.archives.SetTitle(archiveTestTrace, "parked agent"))
+
+	early := newSession(srv, "early", token)
+	require.ErrorContains(t, early.ensureArchive(archiveTestTrace), "already registered", "the first session still owns its archive")
+
+	require.NoError(t, srv.finalizeSessionArchive(t.Context(), first, nil))
+	sealed, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateClosed, sealed.State)
+
+	nested := newSession(srv, "nested", "")
+	require.ErrorContains(t, nested.ensureArchive(archiveTestTrace), "already registered")
+	other := newSession(srv, "other", "another-cli-token")
+	require.ErrorContains(t, other.ensureArchive(archiveTestTrace), "already registered")
+
+	// The hash stays between the engine and the CLI: archive readers never
+	// see it.
+	reader := newSession(srv, "reader", "").clientRecords["reader-main"]
+	for _, path := range []string{"/v1/telemetry/archives", "/v1/telemetry/archives/" + archiveTestTrace} {
+		rec := httptest.NewRecorder()
+		require.NoError(t, srv.serveArchiveHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil), reader))
+		require.Equal(t, http.StatusOK, rec.Code, path)
+		require.Contains(t, rec.Body.String(), archiveTestTrace, path)
+		require.NotContains(t, rec.Body.String(), "continuationHash", path)
+	}
+
+	// The same CLI recording into a store of its own (it did not continue
+	// the archive's store when it connected) can't take the archive over:
+	// that would leave the archive's store to store GC.
+	ownStore := newSession(srv, "own-store", token)
+	require.ErrorIs(t, ownStore.ensureArchive(archiveTestTrace), archive.ErrContinuationStoreMismatch)
+	m, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, sealed, m, "a refused continuation leaves the archive as it was")
+	require.True(t, srv.archives.KeepSet()[first.mainClientCallerID])
+
+	rejoined, _ := continuingSession(t, srv, token)
+	require.Equal(t, first.mainClientCallerID, rejoined.mainStore.id)
+	require.NoError(t, rejoined.ensureArchive(archiveTestTrace))
+	m, err = srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateActive, m.State)
+	require.Equal(t, first.mainClientCallerID, m.MainClientID, "the archive keeps its store")
+	require.True(t, m.StartedAt.Equal(sealed.StartedAt), "the continued archive keeps the session's start")
+	require.Equal(t, "parked agent", m.Title)
+	keep := srv.archives.KeepSet()
+	require.True(t, keep[first.mainClientCallerID])
+	require.False(t, keep[rejoined.mainClientCallerID])
+
+	// The continuing session seals the archive as its own.
+	rejoined.archiveExpected = agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{}, Subscriptions: map[agentcontrol.EdgeKey]int64{}}
+	require.NoError(t, srv.finalizeSessionArchive(t.Context(), rejoined, nil))
+	m, err = srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateClosed, m.State, "failure: %s", m.Failure)
 	require.Equal(t, first.mainClientCallerID, m.MainClientID)
 }
 

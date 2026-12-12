@@ -10,6 +10,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLiveStoreBaseRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	base := LiveStoreBase{Spans: 12, Logs: 340, Metrics: 0}
+	require.Equal(t, "12,340,0", base.String())
+	parsed, err := ParseLiveStoreBase(base.String())
+	require.NoError(t, err)
+	require.Equal(t, base, parsed)
+	for _, bad := range []string{"", "1,2", "1,2,3,4", "1,-2,3", "a,b,c", " 1,2,3"} {
+		_, err := ParseLiveStoreBase(bad)
+		require.Error(t, err, bad)
+	}
+}
+
 func TestLiveFrameRoundTrip(t *testing.T) {
 	t.Parallel()
 

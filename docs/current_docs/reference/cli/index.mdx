@@ -59,14 +59,15 @@ dagger agent [FILTERS] [OPTIONS]
 ### Options
 
 ```
-      --absolute              Show absolute links (alias: --abs)
-      --agent string          With -r, focus this restored agent (runtime handle or name) instead of the top-level one
-  -a, --all                   Expand matrices and list each item
-      --backfill              With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole
-  -f, --format FORMAT         Output FORMAT: table, link, or cli (requires --list) (default "table")
-  -l, --list                  List available agents
-      --module NAME           Select artifacts from module NAME
-  -r, --resume trace[=list]   Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)
+      --absolute                   Show absolute links (alias: --abs)
+      --agent string               With -r, focus this restored agent (runtime handle or name) instead of the top-level one
+  -a, --all                        Expand matrices and list each item
+      --backfill                   With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole
+  -f, --format FORMAT              Output FORMAT: table, link, or cli (requires --list) (default "table")
+      --idle-disconnect duration   Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. The session stays connected while agents or services run or work is unsaved. 0 keeps it connected (default 15m0s)
+  -l, --list                       List available agents
+      --module NAME                Select artifacts from module NAME
+  -r, --resume trace[=list]        Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)
 ```
 
 ### Options inherited from parent commands

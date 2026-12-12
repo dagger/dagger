@@ -195,7 +195,7 @@ func startForwardTestWithCache(t *testing.T, srv *Server, spans, cacheSpans, log
 	require.NoError(t, err)
 	var f *cloudForwarder
 	registered := make(chan struct{})
-	f = newCloudForwarder("session", "main", db, spans, cacheSpans, logs, tuning, func() {
+	f = newCloudForwarder("session", "main", db, clientdb.HighWater{}, spans, cacheSpans, logs, tuning, func() {
 		<-registered
 		srv.cloudForwarders.remove(f)
 	})
@@ -283,6 +283,37 @@ func forwardTestNames(prefix string, n int) []string {
 		names[i] = fmt.Sprintf("%s-%d", prefix, i)
 	}
 	return names
+}
+
+// A forwarder publishes its session's store through the end it had when the
+// session's telemetry ended: a later session that continues the trace's
+// archive appends to the same store, and publishes its rows itself, from
+// where this one ended (newCloudForwarder's base).
+func TestCloudForwarderStopsAtTheFinalEnd(t *testing.T) {
+	t.Parallel()
+	srv := forwardTestStore(t)
+	spans, logs := &forwardTestExporter{}, &forwardTestExporter{}
+	spans.mode.Store(forwardFail)
+	f := startForwardTest(t, srv, spans, logs, fastCloudForwardTuning())
+	writeForwardTestSpans(t, srv, 0, 5)
+	require.Eventually(t, func() bool { return spans.attempts.Load() >= 2 }, 10*time.Second, time.Millisecond)
+	f.finish()
+	// The next session's rows land while this one still publishes.
+	writeForwardTestSpans(t, srv, 5, 5)
+	spans.mode.Store(forwardOK)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, f.waitReleased(ctx))
+	require.Equal(t, forwardTestNames("span", 5), spans.received())
+
+	// The next session's forwarder starts where this one ended.
+	db, err := srv.clientDBs.Open(t.Context(), "main")
+	require.NoError(t, err)
+	next := &forwardTestExporter{}
+	g := newCloudForwarder("next", "main", db, clientdb.HighWater{Spans: 5}, next, &forwardTestExporter{}, &forwardTestExporter{}, fastCloudForwardTuning(), nil)
+	g.finish()
+	require.NoError(t, g.waitReleased(ctx))
+	require.Equal(t, []string{"span-5", "span-6", "span-7", "span-8", "span-9"}, next.received())
 }
 
 // Through an outage, however many rows pile up, each lane holds one batch:
@@ -497,7 +528,7 @@ func TestCloudForwarderStopsWhenCredentialUnusable(t *testing.T) {
 	tokenGone := &credentialGoneExporter{forwardTestExporter: spans}
 	db, err := srv.clientDBs.Open(t.Context(), "main")
 	require.NoError(t, err)
-	f := newCloudForwarder("session", "main", db, tokenGone, &forwardTestExporter{}, logs, fastCloudForwardTuning(), nil)
+	f := newCloudForwarder("session", "main", db, clientdb.HighWater{}, tokenGone, &forwardTestExporter{}, logs, fastCloudForwardTuning(), nil)
 	writeForwardTestSpans(t, srv, 0, 10)
 
 	require.Eventually(t, func() bool { return spans.attempts.Load() >= 5 }, 10*time.Second, time.Millisecond)

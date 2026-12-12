@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	telemetry "github.com/dagger/otel-go"
@@ -140,9 +141,13 @@ type cloudForwarder struct {
 
 	finishOnce sync.Once
 	finished   chan struct{} // closed once the store's end is final
-	timerMu    sync.Mutex
-	deadline   *time.Timer
-	done       chan struct{} // closed once released
+	// end is the store's final end, set before finished closes. A later
+	// session continuing the trace's archive appends to the same store
+	// after it (see mainTelemetryStore), which this session doesn't publish.
+	end      atomic.Pointer[clientdb.HighWater]
+	timerMu  sync.Mutex
+	deadline *time.Timer
+	done     chan struct{} // closed once released
 }
 
 // cloudForwardLane forwards one signal of the store.
@@ -192,9 +197,11 @@ func (lane *cloudForwardLane) wake() {
 	}
 }
 
-// newCloudForwarder starts forwarding db's spans and logs to Cloud through
-// spans and logs, which it owns from now on, as it owns the db reference.
-func newCloudForwarder(sessionID, clientID string, db *clientdb.DB, spans, cacheSpans sdktrace.SpanExporter, logs sdklog.Exporter, tuning cloudForwardTuning, onRelease func()) *cloudForwarder {
+// newCloudForwarder starts forwarding db's spans and logs after base to Cloud
+// through spans and logs, which it owns from now on, as it owns the db
+// reference. base is where the session's segment of a continued store starts
+// (see mainTelemetryStore): the earlier sessions published theirs.
+func newCloudForwarder(sessionID, clientID string, db *clientdb.DB, base clientdb.HighWater, spans, cacheSpans sdktrace.SpanExporter, logs sdklog.Exporter, tuning cloudForwardTuning, onRelease func()) *cloudForwarder {
 	f := &cloudForwarder{
 		sessionID:  sessionID,
 		clientID:   clientID,
@@ -219,30 +226,33 @@ func newCloudForwarder(sessionID, clientID string, db *clientdb.DB, spans, cache
 		return batch, err
 	}
 	ownCacheSpan := ownCacheSpanRow(sessionID)
+	// Rows past the store's final end are a later session's.
+	spanWithin := func(row *clientdb.Span) bool { return f.within(row.ID, hwSpans) }
 	f.cacheSpanLane = &cloudForwardLane{
 		signal: "cache spans",
 		fetch: func(ctx context.Context, since int64, limit int) (cloudForwardBatch, error) {
-			keep := func(row *clientdb.Span) bool { return forwardSpanRow(row) && ownCacheSpan(row) }
+			keep := func(row *clientdb.Span) bool { return spanWithin(row) && forwardSpanRow(row) && ownCacheSpan(row) }
 			next, req, rows, kept, err := fetchKeptSpanBatch(ctx, db, since, limit, tuning.batchRows, keep)
 			return spanBatch(cacheSpans, next, req, rows, kept, err)
 		},
-		end: func(hw clientdb.HighWater) int64 { return hw.Spans },
+		end: hwSpans,
 	}
 	f.lanes = []*cloudForwardLane{
 		f.cacheSpanLane,
 		{
 			signal: "spans",
 			fetch: func(ctx context.Context, since int64, limit int) (cloudForwardBatch, error) {
-				keep := func(row *clientdb.Span) bool { return forwardSpanRow(row) && !ownCacheSpan(row) }
+				keep := func(row *clientdb.Span) bool { return spanWithin(row) && forwardSpanRow(row) && !ownCacheSpan(row) }
 				next, req, rows, err := fetchSpanBatch(ctx, db, since, limit, keep)
 				return spanBatch(spans, next, req, rows, rows, err)
 			},
-			end: func(hw clientdb.HighWater) int64 { return hw.Spans },
+			end: hwSpans,
 		},
 		{
 			signal: "logs",
 			fetch: func(ctx context.Context, since int64, limit int) (cloudForwardBatch, error) {
-				next, req, rows, err := fetchLogBatch(ctx, db, since, limit, forwardLogRow)
+				keep := func(row *clientdb.Log) bool { return f.within(row.ID, hwLogs) && forwardLogRow(row) }
+				next, req, rows, err := fetchLogBatch(ctx, db, since, limit, keep)
 				batch := cloudForwardBatch{next: next, rows: rows, limited: rows}
 				if err == nil && len(req.GetResourceLogs()) > 0 {
 					batch.size = proto.Size(req)
@@ -252,13 +262,14 @@ func newCloudForwarder(sessionID, clientID string, db *clientdb.DB, spans, cache
 				}
 				return batch, err
 			},
-			end: func(hw clientdb.HighWater) int64 { return hw.Logs },
+			end: hwLogs,
 		},
 	}
 	var wg sync.WaitGroup
 	for _, lane := range f.lanes {
 		lane.kick = make(chan struct{}, 1)
 		lane.advanced = make(chan struct{})
+		lane.cursor = lane.end(base)
 		wg.Go(func() { f.run(lane) })
 	}
 	go func() {
@@ -266,6 +277,13 @@ func newCloudForwarder(sessionID, clientID string, db *clientdb.DB, spans, cache
 		f.release()
 	}()
 	return f
+}
+
+// within reports whether row id of the stream end selects is within the
+// store's final end, if it has one yet.
+func (f *cloudForwarder) within(id int64, end func(clientdb.HighWater) int64) bool {
+	final := f.end.Load()
+	return final == nil || id <= end(*final)
 }
 
 // forwardSpanRow and forwardLogRow leave out the rows another writer
@@ -404,6 +422,11 @@ func (f *cloudForwarder) run(lane *cloudForwardLane) {
 		// finish, so an empty read after it means the lane is done.
 		final := f.isFinished()
 		cursor, _ := lane.position()
+		if final && cursor >= lane.end(*f.end.Load()) {
+			// Published through the final end; what follows is a later
+			// session's.
+			return
+		}
 		batch, err := lane.fetch(f.ctx, cursor, limit)
 		if err != nil {
 			if f.ctx.Err() != nil {
@@ -540,6 +563,8 @@ func (f *cloudForwarder) finish() {
 			})
 		}
 		// The deadline must exist before caught-up lanes can release it.
+		end := f.db.HighWater()
+		f.end.Store(&end)
 		close(f.finished)
 		f.timerMu.Unlock()
 		for _, lane := range f.lanes {
@@ -564,7 +589,7 @@ func (f *cloudForwarder) waitCacheSpans(ctx context.Context) error {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	}
-	want := f.cacheSpanLane.end(f.db.HighWater())
+	want := f.cacheSpanLane.end(*f.end.Load())
 	for {
 		cursor, advanced := f.cacheSpanLane.position()
 		if cursor >= want {
@@ -601,6 +626,9 @@ func (f *cloudForwarder) release() {
 	f.timerMu.Unlock()
 	lg := slog.With("session", f.sessionID, "client", f.clientID)
 	end := f.db.HighWater()
+	if final := f.end.Load(); final != nil {
+		end = *final
+	}
 	unpublished := map[string]int64{}
 	for _, lane := range f.lanes {
 		cursor, _ := lane.position()

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -46,6 +48,25 @@ const (
 	LiveFeatureSpanQuery = "span-query"
 	// LiveSpanQueryPath is the endpoint of LiveFeatureSpanQuery.
 	LiveSpanQueryPath = "/v1/traces/query"
+	// LiveFeatureStoreContinuation: a later session whose main client
+	// continues this trace's archive (the same PrimaryTraceID and
+	// ArchiveContinuationToken, as `dagger agent` presents when it
+	// reconnects a parked session) records into the same store, after the
+	// earlier sessions' rows, with their row IDs unchanged: cursors and row
+	// IDs from an earlier session stay valid, and the span, log and search
+	// queries read every session's rows. Its push subscriptions start at
+	// its own rows unless they name a cursor. An engine without it starts
+	// each session's store afresh. Listed by every engine that implements
+	// it, whether or not the session continues one.
+	LiveFeatureStoreContinuation = "store-continuation"
+	// LiveStoreBaseHeader is set, by an engine with
+	// LiveFeatureStoreContinuation, on the live subscription responses of a
+	// main client whose session did continue an earlier session's store:
+	// where its own rows start (LiveStoreBase). Without it, the session's
+	// store started with the session -- a continuation can still fall back
+	// to that, e.g. when the earlier session was still archiving after a
+	// bounded wait -- and an earlier session's cursors don't apply.
+	LiveStoreBaseHeader = "X-Dagger-Telemetry-Store-Base"
 	// LiveDisplayParam selects the log push's display text mode; its only
 	// non-default value is LiveDisplayPresence.
 	LiveDisplayParam    = "display"
@@ -67,6 +88,36 @@ type LiveFlushResult struct {
 	Logs  int64 `json:"logs"`
 }
 
+// LiveStoreBase is the value of LiveStoreBaseHeader: the last row ID of each
+// stream that earlier sessions recorded into a continued store. The
+// continuing session's rows follow them.
+type LiveStoreBase struct {
+	Spans, Logs, Metrics int64
+}
+
+// String formats the base as LiveStoreBaseHeader carries it:
+// "<spans>,<logs>,<metrics>".
+func (b LiveStoreBase) String() string {
+	return fmt.Sprintf("%d,%d,%d", b.Spans, b.Logs, b.Metrics)
+}
+
+// ParseLiveStoreBase parses a LiveStoreBaseHeader value.
+func ParseLiveStoreBase(s string) (LiveStoreBase, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != 3 {
+		return LiveStoreBase{}, fmt.Errorf("invalid %s %q", LiveStoreBaseHeader, s)
+	}
+	var rows [3]int64
+	for i, part := range parts {
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || n < 0 {
+			return LiveStoreBase{}, fmt.Errorf("invalid %s %q", LiveStoreBaseHeader, s)
+		}
+		rows[i] = n
+	}
+	return LiveStoreBase{Spans: rows[0], Logs: rows[1], Metrics: rows[2]}, nil
+}
+
 // LiveFrameKind distinguishes the frames a live telemetry stream carries.
 type LiveFrameKind uint8
 
@@ -74,8 +125,11 @@ const (
 	// LiveFrameData carries one cursor-addressed protobuf payload.
 	LiveFrameData LiveFrameKind = iota
 	// LiveFrameHello opens a subscription. Its cursor is the position the
-	// server resumed from; it carries no payload and does not advance the
-	// consumer's cursor.
+	// server resumed from, and it carries no payload. That is the cursor the
+	// consumer sent, if it sent one. A consumer that sent none starts from
+	// the hello cursor, which is above zero for the push subscriptions of a
+	// session that continued an earlier session's store
+	// (LiveFeatureStoreContinuation).
 	LiveFrameHello
 	// LiveFrameTerminal marks a cleanly drained subscription. Its cursor is
 	// the last delivered cursor and it carries no payload.

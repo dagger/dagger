@@ -57,6 +57,46 @@ func TestCanonicalDormantRosterAndHistoryIsolation(t *testing.T) {
 	require.Len(t, projections, 2, "source and destination revisions remain independently indexed")
 }
 
+// TestRosterAcrossParkedSessions: a CLI that closes its engine session while
+// idle and re-hydrates its agents into a new one publishes both sessions'
+// records into one trace. The roster follows the newest, whatever the
+// sessions' IDs, and an agent the parked session's teardown stopped shows as
+// what it was until the new session takes over.
+func TestRosterAcrossParkedSessions(t *testing.T) {
+	db := NewDB()
+	live := trace.TraceID{1}
+	root := agentTestSpan(1, "live", SpanID{})
+	root.TraceID = TraceID{TraceID: live}
+	db.ImportSnapshots([]SpanSnapshot{root})
+	record := func(session string, revision int64, at int64, state string) agentcontrol.Agent {
+		return agentcontrol.Agent{
+			Key:      agentcontrol.Key{Namespace: agentcontrol.Namespace{Session: session, Trace: live.String(), Incarnation: session}, Handle: "chief"},
+			Revision: revision, Name: "agent", State: state, Digest: "xxh3:" + session, Activity: time.Unix(at, 0).UTC(),
+		}
+	}
+	// "zz" sorts after "aa": the roster must not pick by session ID.
+	idle := record("zz", 2, 10, "IDLE")
+	parked := record("zz", 3, 11, "STOPPED")
+	parked.StopReason, parked.PreTeardownState = "SESSION", "IDLE"
+	db.ingestLogs([]sdklog.Record{controlRecord(idle.Record()), controlRecord(parked.Record())}, true)
+	require.Equal(t, "STOPPED", db.Agents()[0].State, "a session ending under an agent stops it")
+
+	db.SetSessionParked("zz", true)
+	node := db.Agents()[0]
+	require.Equal(t, "IDLE", node.State, "a parked session's agent is what it was")
+	require.Empty(t, node.StopReason)
+
+	db.SetSessionParked("zz", false)
+	require.Equal(t, "STOPPED", db.Agents()[0].State, "an agent the rejoin skipped is stopped")
+	db.SetSessionParked("zz", true)
+
+	rejoined := record("aa", 1, 20, "RUNNING")
+	db.ingestLogs([]sdklog.Record{controlRecord(rejoined.Record())}, true)
+	node = db.Agents()[0]
+	require.Equal(t, "RUNNING", node.State, "the newest session's record wins")
+	require.Equal(t, "xxh3:aa", node.SnapshotDigest)
+}
+
 func TestCanonicalCaptureFailuresStayOutOfOutput(t *testing.T) {
 	db := NewDB()
 	a := agentcontrol.Agent{Key: agentcontrol.Key{Namespace: agentcontrol.Namespace{Session: "session", Trace: "trace", Incarnation: "runtime"}, Handle: "local"}, Name: "local", CaptureError: "no committed conversation"}
