@@ -71,5 +71,10 @@ func (generatorSchema) sync(ctx context.Context, parent dagql.ObjectResult[*core
 	}
 	result := *parent.Self()
 	result.Result = changes
+	// A completion has an identity of its own, and a label's plan is not it:
+	// __recipeDifferences looks through a label to the plan, so a completion
+	// that still named the plan would compare equal to every other completion
+	// of it.
+	result.Unlabelled = dagql.ObjectResult[*core.Generator]{}
 	return &result, nil
 }

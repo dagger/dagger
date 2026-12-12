@@ -2169,6 +2169,29 @@ func (GeneratorsSuite) TestGeneratorIdentity(ctx context.Context, t *testctx.T) 
 	require.False(t, madeAlike(t, c, generator, res.Node.Artifacts.FilterTypes.Items[0].Value.ID), "generator with another argument")
 }
 
+// A completed generator has an identity of its own. Each completion of a
+// generator runs it again, so two completions are not made alike, and neither is
+// made like the generator it completes, though __recipeDifferences looks through
+// the label of a generator to the plan under it.
+func (GeneratorsSuite) TestCompletedGeneratorsHaveTheirOwnIdentity(ctx context.Context, t *testctx.T) {
+	c, ws := generatorViewWorkspace(ctx, t, `type View {
+  generate: Changeset! @generate { directory.withNewFile("generated.txt", "generated").changes(directory) }
+}`, nil)
+	generator, _ := generatorIDs(t, c, ws)
+	complete := func() string {
+		res, err := testutil.QueryWithClient[struct {
+			Node struct{ Sync struct{ ID string } }
+		}](c, t, `query($id: ID!) { node(id: $id) { ... on Generator { sync { id } } } }`,
+			&testutil.QueryOptions{Variables: map[string]any{"id": generator}})
+		require.NoError(t, err)
+		return res.Node.Sync.ID
+	}
+	first, second := complete(), complete()
+	require.NotEqual(t, first, second, "each completion is a call of its own")
+	require.False(t, madeAlike(t, c, first, second), "two completions of one generator")
+	require.False(t, madeAlike(t, c, generator, first), "a generator and its completion")
+}
+
 // A generator's identity covers the arguments the engine fills in: of two
 // copies of the workspace, a change under a +defaultPath directory gives
 // another Generator and staleness check, and a change outside it does not.
