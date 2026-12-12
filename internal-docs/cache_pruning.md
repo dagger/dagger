@@ -1123,6 +1123,15 @@ the prune would stop short of its target. Without it, the credit of any set of
 results is at most what the estimate falls by when they are removed, in any
 order.
 
+The credit of a list is a frame's: `directResultBytes` is fixed for each result
+when the snapshot is taken, so a list that several candidates name is credited to
+none of them, even when the plan removes all of them. `RemovableBytes`, the
+plan's whole credit, therefore leaves out the bytes of each list whose records
+the plan removes together, and a plan can remove a little more than its target.
+What it leaves out is at most the bytes of the lists, which follow the distinct
+sets of paths and not the number of records: 200 lists took 2.1 MB at any number
+of records in the heap test, which is 3% of the term at 20,000 records.
+
 The sessions' services have their own small map (`sessionServices`), which is
 not counted: it has an entry for each session that has a service running.
 
