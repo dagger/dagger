@@ -152,6 +152,11 @@ type ImportTiming struct {
 	// listing's tar is rebuilt. A layer applied from its own tar counts none.
 	Files     int64
 	FileBytes int64
+	// Reapplied counts the layers applied apart that the import applied again
+	// onto their parents, in order, because the directories their entries
+	// made, with nothing below them, differ from those the apply onto the
+	// parent makes.
+	Reapplied int
 }
 
 // add adds o to t.
@@ -164,6 +169,7 @@ func (t *ImportTiming) add(o ImportTiming) {
 	t.Packed += o.Packed
 	t.Files += o.Files
 	t.FileBytes += o.FileBytes
+	t.Reapplied += o.Reapplied
 }
 
 // Release ends provider consumption. Copies of a locally exported chain share

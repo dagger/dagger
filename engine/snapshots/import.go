@@ -2,9 +2,11 @@ package snapshots
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/containerd/log"
 	"github.com/dagger/dagger/engine/wcprof"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/identity"
@@ -126,6 +128,9 @@ type appliedLayer struct {
 	// contents are the content blobs the layer's listing named, when it is
 	// one.
 	contents []ocispecs.Descriptor
+	// implicit are the directories the layer's extraction made for entries it
+	// has no header for, which its commit checks against its parent.
+	implicit []implicitDir
 	unlock   func()
 	timing   ImportTiming
 	err      error
@@ -183,9 +188,14 @@ func (cm *snapshotManager) importChainApart(ctx context.Context, chain *ExportCh
 			err = importInOrder(i)
 		} else {
 			var ref ImmutableRef
-			ref, err = cm.commitAppliedLayer(ctx, applied.mut, chain.Layers[i].Descriptor, applied.contents, *current, chain)
+			ref, err = cm.commitAppliedLayer(ctx, applied.mut, chain.Layers[i].Descriptor, applied.contents, applied.implicit, *current, chain)
 			applied.mut = nil
-			if err == nil {
+			if errors.Is(err, errApplyInOrder) {
+				// commitAppliedLayer has released the layer's snapshot
+				// and its lock on the layer on this parent, which the
+				// import in order takes again.
+				err = importInOrder(i)
+			} else if err == nil {
 				if *current != nil {
 					_ = (*current).Release(context.WithoutCancel(ctx))
 				}
@@ -260,18 +270,28 @@ func (cm *snapshotManager) applyChainLayer(ctx context.Context, chain *ExportCha
 		applied.err = err
 		return applied
 	}
-	if applied.err = cm.applyLayer(ctx, mut, desc, true, clock, true); applied.err != nil {
+	applyCtx, implicit := withImplicitDirs(ctx)
+	if applied.err = cm.applyLayer(applyCtx, mut, desc, true, clock, true); applied.err != nil {
 		_ = mut.Release(context.WithoutCancel(ctx))
 		return applied
 	}
 	applied.mut = mut
+	applied.implicit = implicit.dirs
 	return applied
 }
 
+// errApplyInOrder is what commitAppliedLayer returns for a layer whose
+// snapshot, applied apart, isn't the one the layer makes applied onto its
+// parent: the caller imports the layer in order instead.
+var errApplyInOrder = errors.New("the layer applied apart differs from the layer applied onto its parent")
+
 // commitAppliedLayer commits mut, desc's layer of chain applied apart, onto
 // parent, unless the engine has imported the layer on parent meanwhile: it
-// then reuses that and releases mut. It takes ownership of mut.
-func (cm *snapshotManager) commitAppliedLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, contents []ocispecs.Descriptor, parent ImmutableRef, chain *ExportChain) (_ ImmutableRef, rerr error) {
+// then reuses that and releases mut. A layer whose extraction made directories
+// for entries it has no header for (implicit) is committed only when they are
+// what the layer applied onto parent makes (appliedApartMatches); otherwise it
+// returns errApplyInOrder and releases mut. It takes ownership of mut.
+func (cm *snapshotManager) commitAppliedLayer(ctx context.Context, mut MutableRef, desc ocispecs.Descriptor, contents []ocispecs.Descriptor, implicit []implicitDir, parent ImmutableRef, chain *ExportChain) (_ ImmutableRef, rerr error) {
 	timing := chain.Timing
 	defer func() {
 		if mut != nil {
@@ -298,6 +318,20 @@ func (cm *snapshotManager) commitAppliedLayer(ctx context.Context, mut MutableRe
 		return ref, err
 	}
 	var ref ImmutableRef
+	if parent != nil && len(implicit) > 0 {
+		matches, err := cm.appliedApartMatches(ctx, parent, implicit)
+		if err != nil {
+			// The layer applied onto its parent is right whatever the
+			// failure was: it only costs a second apply.
+			log.G(ctx).WithError(err).Warnf("check layer %s applied apart against its parent: apply it in order", desc.Digest)
+		}
+		if err != nil || !matches {
+			if timing != nil {
+				timing.Reapplied++
+			}
+			return nil, errApplyInOrder
+		}
+	}
 	if parent == nil {
 		ref, err = mut.Commit(ctx)
 	} else {

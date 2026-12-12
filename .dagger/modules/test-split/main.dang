@@ -432,7 +432,7 @@ type TestSplit {
   snapshots, in a privileged test container
   """
   pub testEbpf: Void @check {
-    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema", ebpf: true, imageEntries: false)
+    testSpecific(["^TestCommandAccounting$", "^TestWorkloadAccounting$", "^TestExecSched$", "^TestImportChainOverlayTree$", "^TestImportChainOverlayDirectoryWithoutEntry$", "^TestDeclaredGitReadsFollowFromTheirInputs$", "^TestDeclaredFieldsFollowFromTheirInputs$"], pkg: "./engine/ebpf/nettracer ./engine/ebpf/execsched ./engine/snapshots ./core/schema", ebpf: true, imageEntries: false)
   }
 
   """
