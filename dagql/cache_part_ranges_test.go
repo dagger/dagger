@@ -344,6 +344,37 @@ func TestPartRangeReadsStreamBudget(t *testing.T) {
 	require.NoError(t, third.Close())
 }
 
+// A blob takes no more streams than it has chunks, however many the source
+// allows: a stream with no chunk to read would hold one of the engine's spare
+// streams for nothing.
+func TestPartRangeReadsStreamsAtMostChunks(t *testing.T) {
+	t.Parallel()
+	const spare = 10
+	for _, tc := range []struct {
+		name    string
+		chunks  int
+		workers int
+	}{{"fewer chunks than streams", 3, 3}, {"more chunks than streams", 12, 8}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stats := &partInstallStats{}
+			source, offer := rangeTestSource(t, tc.chunks<<20, func(cfg *partRangeConfig) {
+				cfg.streams, cfg.chunk, cfg.minBlob = 8, 1<<20, 1<<20
+				cfg.extra = semaphore.NewWeighted(spare)
+			})
+			reader, _ := openRangeTest(t, source, offer, nil, stats)
+			require.IsType(t, &partRangeReader{}, reader)
+			require.Equal(t, tc.workers, reader.(*partRangeReader).workers)
+			require.EqualValues(t, tc.workers, stats.streams.Load(), "the install reports the streams the blob had")
+			require.True(t, source.ranges.extra.TryAcquire(int64(spare-(tc.workers-1))), "the spare streams the blob didn't take are free")
+			require.False(t, source.ranges.extra.TryAcquire(1), "and no more")
+			source.ranges.extra.Release(int64(spare - (tc.workers - 1)))
+			require.NoError(t, reader.Close())
+			require.True(t, source.ranges.extra.TryAcquire(spare), "every spare stream is returned")
+		})
+	}
+}
+
 // Readers sharing the budget at once each read their blob whole.
 func TestPartRangeReadsConcurrent(t *testing.T) {
 	transport, source, offer, data, _ := rangeTestReader(t, 40<<20, func(cfg *partRangeConfig) {

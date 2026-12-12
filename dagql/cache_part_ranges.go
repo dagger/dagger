@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	// partStreams is how many requests a large blob is read with at once,
-	// the first included.
+	// partStreams is the most requests a large blob is read with at once, the
+	// first included: a blob of fewer chunks is read with as many as it has.
 	partStreams = 4
 	// partParallelMinBlob is the smallest blob read in parallel, and
 	// partChunkSize the range each request reads.
@@ -122,7 +122,8 @@ func (p *partContentProvider) get(ctx context.Context, url string, start, end in
 
 // rangeReader returns a reader that reads desc in parallel ranged chunks, or
 // nil when desc is read on one stream: below the size threshold, with
-// parallel reads off, or with no spare stream in the engine.
+// parallel reads off, with no more than one chunk, or with no spare stream in
+// the engine. A blob takes no more streams than it has chunks.
 func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Descriptor, url string, renewed bool) *partRangeReader {
 	if p.source == nil {
 		return nil
@@ -131,8 +132,11 @@ func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Des
 	if cfg.streams <= 1 || cfg.extra == nil || cfg.held == nil || desc.Size < cfg.minBlob || cfg.chunk <= 0 {
 		return nil
 	}
+	// A stream past the blob's last chunk would make no request, and would
+	// hold one of the engine's spare streams other blobs could read with.
+	chunks := (desc.Size + cfg.chunk - 1) / cfg.chunk
 	extra := 0
-	for extra < cfg.streams-1 && cfg.extra.TryAcquire(1) {
+	for int64(extra) < min(int64(cfg.streams), chunks)-1 && cfg.extra.TryAcquire(1) {
 		extra++
 	}
 	if extra == 0 {
@@ -149,7 +153,7 @@ func (p *partContentProvider) rangeReader(ctx context.Context, desc ocispecs.Des
 		workCtx:  workCtx,
 		stop:     stop,
 		chunk:    cfg.chunk,
-		chunks:   (desc.Size + cfg.chunk - 1) / cfg.chunk,
+		chunks:   chunks,
 		workers:  1 + extra,
 		window:   cfg.window,
 		slots:    cfg.held,
