@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"dagger.io/dagger/core"
 
@@ -227,6 +228,10 @@ type shellCallHandler struct {
 
 	// cancel interrupts the entire shell session
 	cancel func()
+	// exitRequested is set when the user leaves with exit or /exit.
+	exitRequested atomic.Bool
+	// afterPrompt, when set, runs after each handled prompt.
+	afterPrompt func()
 }
 
 // SubmitToTarget hands a submitted message to the FOCUSED conversation's
@@ -826,8 +831,12 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 
 	// If in exit command
 	if line == "exit" || line == "/exit" {
+		h.exitRequested.Store(true)
 		h.cancel()
 		return nil
+	}
+	if h.afterPrompt != nil {
+		defer h.afterPrompt()
 	}
 
 	// Empty input (an image-only prompt is valid).

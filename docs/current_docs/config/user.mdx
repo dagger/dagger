@@ -70,3 +70,57 @@ stopTimeout = "30s"
 ```
 
 `--stop-timeout` overrides this setting for one command. `0s` sends SIGKILL without SIGTERM.
+
+## Desktop notifications
+
+When the terminal UI needs you, it asks your terminal to raise a desktop notification: an approval or a prompt is waiting, or the agent you are driving has finished its turn or failed. A command that ran for more than 30 seconds also notifies when it finishes, if you have switched to another window. Notifications are terminal escape sequences, so only the interactive terminal UI sends them, never `--progress=plain` or other non-interactive output.
+
+The `DAGGER_TUI_NOTIFY` environment variable selects how to notify:
+
+| Value | Notification |
+|---|---|
+| `auto` (default) | Detected from the terminal, see below |
+| `iterm2` | OSC 9: iTerm2, WezTerm, and other terminals that support it |
+| `iterm2_with_bell` | OSC 9, followed by the terminal bell |
+| `kitty` | OSC 99: kitty |
+| `ghostty` | OSC 777: Ghostty, and other terminals with rxvt-style notifications |
+| `bell` | The terminal bell only |
+| `off` | Never notify |
+
+The values Claude Code's notification setting uses work too: `terminal_bell` for `bell`, and `notifications_disabled` for `off`. `osc9`, `osc99` and `osc777` name the escape sequences directly, and `none`, `disabled`, `0`, `false` and `no` also turn notifications off. An unrecognized value falls back to `auto`.
+
+With `auto`, Dagger recognizes iTerm2, WezTerm, kitty and Ghostty from `TERM_PROGRAM` and `TERM`, then from `LC_TERMINAL`, `KITTY_WINDOW_ID` and `GHOSTTY_RESOURCES_DIR`, which still identify the terminal inside tmux. Terminal.app gets the bell. Any other terminal gets no notifications: set `DAGGER_TUI_NOTIFY` to opt in.
+
+Notifications are skipped while the terminal is focused. Dagger asks the terminal to report focus changes; a terminal that does not report them is treated as unfocused, so it notifies for every approval, prompt and finished turn, though never for a finished command.
+
+Inside tmux, notifications pass through to the outer terminal only if tmux allows it, and tmux reports focus only if asked to. Add to your `~/.tmux.conf`:
+
+```text
+set -g allow-passthrough on  # tmux 3.3 or later
+set -g focus-events on
+```
+
+## Agent status in the terminal
+
+Terminals that support the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), such as Rex, can show what each agent of a terminal UI session is doing: working, waiting for you, done or failed. Dagger reports its agents as `app=dagger`, the way Claude Code reports its own as `app=claude-code`:
+
+- The session itself, as the terminal's main record: its first agent's state, or waiting for you whenever an approval, a prompt or a form is pending. Its title is the session title.
+- Every other agent, such as a staff worker, as a record of its own, nested under the agent that started it.
+
+An agent is reported as `working` while it runs a turn, `blocked` while it waits for an approval (`kind=permission`) or another answer (`kind=question`, or `kind=auth` for a password or token prompt), `done` once its turn finishes and `error` if it fails. When the session ends, its records are cleared.
+
+The `DAGGER_TUI_PROGRAM_STATUS` environment variable selects whether to report:
+
+| Value | Program status |
+|---|---|
+| `auto` (default) | Ask the terminal whether it supports the protocol, and report only if it does |
+| `on` | Report without asking |
+| `off` | Never report |
+
+Only the interactive terminal UI reports, never `--progress=plain` or other non-interactive output. Inside tmux or GNU screen, the terminal's answer to the question cannot reach Dagger, so `auto` does not report there: set `DAGGER_TUI_PROGRAM_STATUS=on` to report through the multiplexer's passthrough (with tmux, `allow-passthrough` must be on).
+
+## Resuming agent sessions after a terminal restart
+
+Terminals that support the [program resume protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577) set `OSC7577_TOKEN` in the environment of the programs they start. In such a terminal, `dagger agent` tells the terminal how to bring its session back if the terminal restarts: `dagger agent --resume=<trace-id>`, in the directory the session ran in. It reports as soon as the session can be resumed, from the engine's archive or from Dagger Cloud, and withdraws the report when you leave the session yourself, with Ctrl+D, `exit` or `/exit`. A session that ends because its terminal closed keeps it, since that is when the terminal needs it.
+
+Dagger removes `OSC7577_TOKEN` from its environment as it starts, so the engine, the commands it runs and agents never see it. It does not report inside tmux or GNU screen, nor when an engine is selected for the run alone (`--engine`, `DAGGER_ENGINE` or `_EXPERIMENTAL_DAGGER_RUNNER_HOST`) without Dagger Cloud to resume from, since the resumed command could reach another engine.
