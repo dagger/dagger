@@ -426,9 +426,49 @@ func (s *workspaceSchema) resolveSDKModuleScopeClients(
 		if err != nil {
 			return operationCtx, nil, err
 		}
+		if target, err = withModuleDefaults(operationCtx, current.Self(), staged.ConfigDir, recordedTarget, target); err != nil {
+			return operationCtx, nil, err
+		}
 		clients = append(clients, target)
 	}
 	return operationCtx, clients, nil
+}
+
+// withModuleDefaults gives target, the module the scope declares a client of
+// at recordedTarget, the settings that ws gives it, so the client is
+// generated as it is served.
+func withModuleDefaults(
+	ctx context.Context,
+	ws *core.Workspace,
+	configDir string,
+	recordedTarget string,
+	target dagql.ObjectResult[*core.ModuleSource],
+) (dagql.ObjectResult[*core.ModuleSource], error) {
+	if target.Self().Kind != core.ModuleSourceKindLocal || ws.HostPath() == "" {
+		return target, nil
+	}
+	modulePath, err := workspace.ResolveSDKManagedPath(configDir, recordedTarget)
+	if err != nil {
+		return target, err
+	}
+	local, ok := ws.ModuleDefaults(modulePath)
+	if !ok {
+		return target, nil
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return target, err
+	}
+	args, err := ModuleDefaultsAsModuleArgs(ctx, query.SecretSalt(), target, workspace.ModuleDefaults{Name: local.Name, Settings: local.Settings})
+	if err != nil || len(args) == 0 {
+		return target, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return target, err
+	}
+	err = srv.Select(ctx, target, &target, dagql.Selector{Field: "_withModuleDefaults", Args: args})
+	return target, err
 }
 
 func sdkGenerationScopeApplies(invocationCWD, scope string) bool {
