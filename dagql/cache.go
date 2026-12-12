@@ -260,6 +260,11 @@ type CacheMetadataEstimate struct {
 	// from one to the next takes (snapshotChainBytes). It is counted as it stands
 	// and not credited to any result: removing results does not free it.
 	UsageChainBytes int64
+	// ObservedBytes is what the observed records the cache holds take: each
+	// record and each list of paths that records share, and the maps that hold
+	// them (cache_observed_bytes.go). A result's record goes when the result
+	// does, and a list when no record names it.
+	ObservedBytes int64
 	// GraphMapEntries and GraphMapRemoved are, for each map of the graph that a
 	// prune may rebuild (GraphMapName), its length and the keys deleted from it
 	// since it was made (mapSlack). The estimate does not charge them: a profile
@@ -3542,6 +3547,11 @@ type Cache struct {
 	observedLists        map[digest.Digest]*observedList
 	observedListsDropped map[digest.Digest]uint64
 	observedListDrops    uint64
+	// observedBytes is what the records and lists the cache holds took when it
+	// held them (observedEntryBytes, observedListBytes), which the estimate's
+	// term for the records is made of (observedBytesLocked). Guarded by
+	// egraphMu.
+	observedBytes int64
 	// sessionServices count each session's services (ServiceStarted). Guarded
 	// by sessionServicesMu.
 	sessionServicesMu sync.Mutex
@@ -7395,6 +7405,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 		estimate.UsageChainBytes = c.usageChainBytes.Load()
 	}
 	estimate.StateByStructure = state.refreshBytes
+	estimate.ObservedBytes = c.observedBytesLocked()
 	for i, m := range c.graphMapList() {
 		if i >= GraphMapCount {
 			break
@@ -7405,7 +7416,7 @@ func (c *Cache) cacheMetadataEstimateLocked(external int64) CacheMetadataEstimat
 	if !state.refreshedAt.IsZero() {
 		estimate.StateRefreshedUnixNano = state.refreshedAt.UnixNano()
 	}
-	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes +
+	estimate.EstimatedBytes = estimate.OfferOwnerBytes + estimate.PayloadBytes + estimate.FrameBytes + estimate.ExternalBytes + estimate.StateBytes + estimate.UsageBytes + estimate.UsageChainBytes + estimate.ObservedBytes +
 		cacheMetadataResultEstimatedBytes*int64(estimate.ResultCount) +
 		cacheMetadataTermEstimatedBytes*int64(estimate.TermCount) +
 		cacheMetadataClassSlotEstimatedBytes*int64(estimate.ClassSlotCount) +

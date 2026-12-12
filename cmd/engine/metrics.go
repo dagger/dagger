@@ -192,6 +192,7 @@ var dagqlCacheMetadataMetrics = []struct{ name, help string }{
 	{"dagger_dagql_cache_metadata_state_bytes", "Bytes the dagql cache charges for its results' snapshot, lazy evaluation and complete-part state, a term of its memory estimate. A result is charged for a structure it makes after it joins the cache when the next metadata prune snapshot or usage measurement reaches it, so the term can be short of what the results hold until then"},
 	{"dagger_dagql_cache_metadata_usage_bytes", "Bytes the dagql cache charges for the usage maps of its results (the sizes and record types published for the identities each owns), a term of its memory estimate"},
 	{"dagger_dagql_cache_metadata_usage_chain_bytes", "Bytes the dagql cache's memo of snapshot chains takes, kept from one usage pass to the next and not freed by removing results, a term of its memory estimate"},
+	{"dagger_dagql_cache_metadata_observed_bytes", "Bytes the dagql cache's observed records take: each record and each list of paths that records share, and the maps that hold them, a term of its memory estimate"},
 	{"dagger_dagql_cache_metadata_external_bytes", "Bytes the engine holds in memory for the snapshots the dagql cache's results own, a term of its memory estimate"},
 }
 
@@ -240,6 +241,7 @@ func (c *dagqlCacheMetadataCollector) Collect(ch chan<- prometheus.Metric) {
 		float64(estimate.StateBytes),
 		float64(estimate.UsageBytes),
 		float64(estimate.UsageChainBytes),
+		float64(estimate.ObservedBytes),
 		float64(estimate.ExternalBytes),
 	} {
 		ch <- prometheus.MustNewConstMetric(c.descs[i], prometheus.GaugeValue, value)

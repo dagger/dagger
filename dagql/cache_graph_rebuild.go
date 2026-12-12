@@ -76,6 +76,10 @@ type graphMapSlack struct {
 	termInputProvenance    mapSlack
 	eqClassToDigests       mapSlack
 	egraphDigestToClass    mapSlack
+	observedByResult       mapSlack
+	observedByKey          mapSlack
+	observedLists          mapSlack
+	observedListsDropped   mapSlack
 }
 
 // graphMap is one map of the cache's graph that a prune may rebuild.
@@ -114,7 +118,7 @@ func idSetIndexMaps[K comparable, V cmp.Ordered](name string, x *idSetIndex[K, V
 
 // GraphMapCount is how many maps of the graph a prune may rebuild, which the
 // estimate reports the length and the count of deleted keys of (graphMaps).
-const GraphMapCount = 24
+const GraphMapCount = 28
 
 // graphMapNames are the names of the graph's maps, in the order the estimate
 // reports them. A test checks that they are GraphMapCount of them, which no check
@@ -155,6 +159,10 @@ func (c *Cache) graphMaps() []graphMap {
 		graphMapOf("termInputProvenance", &c.termInputProvenance, &s.termInputProvenance),
 		graphMapOf("eqClassToDigests", &c.eqClassToDigests, &s.eqClassToDigests),
 		graphMapOf("egraphDigestToClass", &c.egraphDigestToClass, &s.egraphDigestToClass),
+		graphMapOf("observedByResult", &c.observedByResult, &s.observedByResult),
+		graphMapOf("observedByKey", &c.observedByKey, &s.observedByKey),
+		graphMapOf("observedLists", &c.observedLists, &s.observedLists),
+		graphMapOf("observedListsDropped", &c.observedListsDropped, &s.observedListsDropped),
 		graphMapOf("egraphResultsByDigest.one", &c.egraphResultsByDigest.one, &c.egraphResultsByDigest.oneSlack),
 		graphMapOf("egraphResultsByDigest.rest", &c.egraphResultsByDigest.rest, &c.egraphResultsByDigest.restSlack),
 	}

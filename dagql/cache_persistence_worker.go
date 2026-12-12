@@ -78,7 +78,7 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 	for name, drop := range snapshot.goneObservedLists {
 		// A list dropped again since is still the next save's to see to.
 		if c.observedListsDropped[name] == drop {
-			delete(c.observedListsDropped, name)
+			deleteCounted(c.observedListsDropped, name, &c.graphSlack.observedListsDropped)
 		}
 	}
 	c.persistedResults = len(snapshot.next.entries)

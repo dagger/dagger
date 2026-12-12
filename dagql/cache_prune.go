@@ -535,6 +535,7 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"beforeStateBytes", report.Before.StateBytes,
 		"beforeUsageBytes", report.Before.UsageBytes,
 		"beforeUsageChainBytes", report.Before.UsageChainBytes,
+		"beforeObservedBytes", report.Before.ObservedBytes,
 		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
@@ -548,6 +549,7 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"afterPruneStateBytes", report.AfterPrune.StateBytes,
 		"afterPruneUsageBytes", report.AfterPrune.UsageBytes,
 		"afterPruneUsageChainBytes", report.AfterPrune.UsageChainBytes,
+		"afterPruneObservedBytes", report.AfterPrune.ObservedBytes,
 		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"candidateCount", report.CandidateCount,
 		"removableBytes", report.RemovableBytes,
@@ -1099,13 +1101,13 @@ func (c *Cache) pruneIncomingLocked(res *sharedResult, state sharedResultPayload
 
 // pruneDirectBytesLocked is what the memory stage frees with res: an
 // engine's uniform share, the state it is charged (state, as the snapshot
-// copied it), its payload and the frame it pays for, or a blob-backed cache's
-// value's own bytes. Requires egraphMu.
+// copied it), its payload, the frame it pays for and its observed record, or a
+// blob-backed cache's value's own bytes. Requires egraphMu.
 func (c *Cache) pruneDirectBytesLocked(res *sharedResult, uniform, state int64) int64 {
 	if c.blobBacked {
 		return res.storedValueBytes()
 	}
-	return uniform + state + res.payloadBytes.Load() + res.paidFrameBytes()
+	return uniform + state + res.payloadBytes.Load() + res.paidFrameBytes() + c.paidObservedBytesLocked(res)
 }
 
 // measuredSizes returns the disk stage's sizes of res's usage identities: its
