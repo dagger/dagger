@@ -17,10 +17,12 @@ import (
 	"github.com/juju/ansiterm/tabwriter"
 	"github.com/muesli/termenv"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel/trace"
 
 	"dagger.io/dagger"
 	"github.com/dagger/dagger/dagql/idtui"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/archive"
 	"github.com/dagger/dagger/engine/client"
 	"github.com/dagger/dagger/engine/slog"
@@ -33,11 +35,15 @@ var agentResume agentResumeFlag
 var agentTrace string
 var agentFocus string
 var agentBackfill bool
+var agentLoadModules []string
 
 var agentCmd = &cobra.Command{
 	Use:   "agent [FILTERS] [OPTIONS]",
 	Short: "Compose your installed agent modules and drop into an interactive prompt.",
 	Long: `Compose your installed agent modules and drop into an interactive prompt.
+
+Use -m to load a module beside the workspace's installed modules, e.g. one to
+have in every session whatever the repository: its agents are composed too.
 
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
@@ -80,7 +86,7 @@ Use /help for everyday commands and advanced options.`,
 				slog.Warn("failed to refresh LLM OAuth tokens", "error", err)
 			}
 		}
-		params, err := artifactClientParams(client.Params{SkipWorkspaceModules: true}, args)
+		params, err := agentClientParams(args, agentLoadModules)
 		if err != nil {
 			return err
 		}
@@ -155,7 +161,7 @@ Use /help for everyday commands and advanced options.`,
 			},
 		)
 		if resumed := resumeTrace.Load(); resumed != nil {
-			printResumeHint(cmd.ErrOrStderr(), *resumed)
+			printResumeHint(cmd.ErrOrStderr(), *resumed, agentLoadModules)
 		}
 		return err
 	},
@@ -202,11 +208,53 @@ func cloudTraceConfigured(ctx context.Context) bool {
 }
 
 // printResumeHint tells the user how to come back to the session they just
-// left, spelling out --resume since -r alone is easy to forget.
-func printResumeHint(w io.Writer, traceID string) {
+// left, spelling out --resume since -r alone is easy to forget. The modules
+// the session loaded with -m are repeated: artifact discovery reads the
+// calling client's loaded modules, so the restored agents find their tools
+// only when the resuming session loads the same ones.
+func printResumeHint(w io.Writer, traceID string, loadModules []string) {
 	out := termenv.NewOutput(w)
 	fmt.Fprintln(w, out.String("To resume this session, run:").Bold())
-	fmt.Fprintf(w, "  dagger agent --resume %s\n", traceID)
+	cmdline := []string{"dagger", "agent"}
+	for _, mod := range loadModules {
+		cmdline = append(cmdline, "-m", shellQuote(mod))
+	}
+	cmdline = append(cmdline, "--resume", traceID)
+	fmt.Fprintf(w, "  %s\n", strings.Join(cmdline, " "))
+}
+
+// agentClientParams connects `dagger agent` to the workspace the address
+// filters select, loading each -m module beside the workspace's own modules:
+// the agent composes the expertise of both. Unlike the -m of other commands,
+// which serves one module as the main module, these are not main modules, so
+// the workspace's own main module keeps its place, and the flag can repeat.
+func agentClientParams(args, loadModules []string) (client.Params, error) {
+	params := client.Params{SkipWorkspaceModules: true}
+	for _, ref := range loadModules {
+		if strings.TrimSpace(ref) == "" {
+			return params, errors.New("-m/--load-module requires a module (local path or git ref)")
+		}
+		params.ExtraModules = append(params.ExtraModules, engine.ExtraModule{Ref: ref})
+	}
+	return artifactClientParams(params, args)
+}
+
+// agentCommandLoadModules reads the -m values of an agent command line before
+// Cobra parses it, so the session that discovers the agent filters loads the
+// same modules the command will.
+func agentCommandLoadModules(cmd *cobra.Command, args []string) []string {
+	if cmd.Flags().Lookup("load-module") == nil {
+		return nil
+	}
+	var modules []string
+	flags := copyCommandFlags(cmd, "load modules")
+	_ = flags.ParseAll(args, func(flag *pflag.Flag, value string) error {
+		if flag.Name == "load-module" {
+			modules = append(modules, value)
+		}
+		return nil
+	})
+	return modules
 }
 
 // agentResumeFlag is the -r/--resume value: the trace to restore, or the
@@ -258,6 +306,9 @@ func resolveResumeFlags(resume agentResumeFlag, resumeSet bool, traceAlias strin
 
 func init() {
 	registerCommandArtifactFlags(agentCmd)
+	agentCmd.Flags().StringArrayVarP(&agentLoadModules, "load-module", "m", nil,
+		"Load `module` (local path or git ref) beside the workspace's modules and compose its agents too; repeat to load more")
+	setFlagCapabilities(agentCmd.Flags().Lookup("load-module"), mayCallEngine)
 	agentCmd.Flags().BoolVarP(&agentListMode, "list", "l", false, "List available agents")
 	agentCmd.Flags().VarP(&agentResume, "resume", "r",
 		"Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")

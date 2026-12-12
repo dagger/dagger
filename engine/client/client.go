@@ -2286,7 +2286,7 @@ func (c *Client) clientMetadata() engine.ClientMetadata {
 
 	md.ExtraModules = slices.Clone(c.ExtraModules)
 	if c.Module != "" {
-		md.ExtraModules = []engine.ExtraModule{{Ref: c.Module, Main: true}}
+		md.ExtraModules = append(md.ExtraModules, engine.ExtraModule{Ref: c.Module, Main: true})
 	}
 	if c.Module == "" && c.LoadWorkspaceModules {
 		md.LoadWorkspaceModules = true

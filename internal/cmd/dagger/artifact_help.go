@@ -144,7 +144,12 @@ func artifactFlagGroup(flag *pflag.Flag) (string, string) {
 	case "env":
 		group, usage = "Workspace options", "Apply workspace environment `name`"
 	case "load-module":
-		group, usage = "Workspace options", "Use a one-off `module`"
+		group = "Workspace options"
+		// dagger agent's -m repeats and loads beside the workspace's
+		// modules; its own usage says so.
+		if flag.Value.Type() != "stringArray" {
+			usage = "Use a one-off `module`"
+		}
 	case "engine":
 		group, usage = "Execution options", "Select an `engine` (or set DAGGER_ENGINE; run 'dagger help engine' for details)"
 	case "allow-llm":

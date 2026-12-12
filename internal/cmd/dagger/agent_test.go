@@ -16,6 +16,7 @@ import (
 	"dagger.io/dagger"
 	"github.com/dagger/dagger/dagql/dagui"
 	"github.com/dagger/dagger/dagql/idtui"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/archive"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/testctx"
@@ -58,6 +59,61 @@ func TestResumeServable(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestAgentLoadModuleFlag(t *testing.T) {
+	flag := agentCmd.Flags().Lookup("load-module")
+	require.NotNil(t, flag)
+	require.Equal(t, "m", flag.Shorthand)
+	require.Equal(t, "stringArray", flag.Value.Type(), "-m repeats to load several modules")
+	require.True(t, FlagAvailableForCommand(agentCmd, flag))
+
+	modules := agentCommandLoadModules(agentCmd, []string{
+		"-m", "github.com/vito/fab/notes", "--list", "editor",
+		"--load-module=./local", "--unknown-module-filter",
+	})
+	require.Equal(t, []string{"github.com/vito/fab/notes", "./local"}, modules)
+	require.Empty(t, agentCommandLoadModules(agentCmd, []string{"--list"}))
+}
+
+func TestAgentClientParams(t *testing.T) {
+	params, err := agentClientParams(nil, nil)
+	require.NoError(t, err)
+	require.True(t, params.SkipWorkspaceModules)
+	require.Empty(t, params.ExtraModules)
+	require.Empty(t, params.Module)
+
+	// -m modules load beside the workspace's, never as its main module.
+	params, err = agentClientParams([]string{"editor"}, []string{"github.com/vito/fab/notes", "./local"})
+	require.NoError(t, err)
+	require.True(t, params.SkipWorkspaceModules)
+	require.Empty(t, params.Module)
+	require.Equal(t, []engine.ExtraModule{
+		{Ref: "github.com/vito/fab/notes"},
+		{Ref: "./local"},
+	}, params.ExtraModules)
+	require.Nil(t, params.Workspace)
+
+	// An absolute filter still selects the workspace.
+	params, err = agentClientParams([]string{"dag://github.com/acme/repo@main:editor"}, []string{"./local"})
+	require.NoError(t, err)
+	require.NotNil(t, params.Workspace)
+	require.Equal(t, "github.com/acme/repo@main", *params.Workspace)
+	require.Equal(t, []engine.ExtraModule{{Ref: "./local"}}, params.ExtraModules)
+
+	_, err = agentClientParams(nil, []string{" "})
+	require.ErrorContains(t, err, "-m/--load-module requires a module")
+}
+
+func TestPrintResumeHint(t *testing.T) {
+	const traceID = "0123456789abcdef0123456789abcdef"
+	var out bytes.Buffer
+	printResumeHint(&out, traceID, nil)
+	require.Contains(t, out.String(), "  dagger agent --resume "+traceID+"\n")
+
+	out.Reset()
+	printResumeHint(&out, traceID, []string{"github.com/vito/fab/notes", "./my notes"})
+	require.Contains(t, out.String(), "  dagger agent -m github.com/vito/fab/notes -m './my notes' --resume "+traceID+"\n")
 }
 
 func TestValidateBackfillFlags(t *testing.T) {
