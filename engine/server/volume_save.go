@@ -79,12 +79,24 @@ func (v *volumeSaver) sessionEnded(sessionID, claim string) {
 		return
 	}
 	// The volumes' copies share the engine's processors, and their reads share its
-	// disk.
+	// disk, and their buffers its memory.
 	workers := max(2, runtime.NumCPU()/len(used))
-	reads := max(minSaveReads, saveReadsBudget/len(used))
-	for _, ident := range used {
-		v.start(ident, claim, workers, reads)
+	share := saveShare{
+		workers: workers,
+		reads:   max(minSaveReads, saveReadsBudget/len(used)),
+		window:  max(2*workers, min(volumecopy.DefaultWindow, savePackBuffersBudget/len(used))),
 	}
+	for _, ident := range used {
+		v.start(ident, claim, share)
+	}
+}
+
+// saveShare is what each of the saves that start together may use.
+type saveShare struct {
+	// workers is how many packs it compresses at once, reads how many files it
+	// reads at once, and window how many pack buffers of volumecopy.PackRawMax
+	// bytes it holds for the reads ahead of the workers.
+	workers, reads, window int
 }
 
 // saveReadsBudget is how many files the saves that start together read at once,
@@ -95,12 +107,20 @@ func (v *volumeSaver) sessionEnded(sessionID, claim string) {
 // the two workers each, and about six tenths of it with 8 for each. A session
 // with more than saveReadsBudget/minSaveReads volumes reads more than the budget
 // in all.
+//
+// savePackBuffersBudget is how many pack buffers the saves that start together
+// hold, in all: volumecopy.DefaultWindow for each of three saves, which is what
+// was measured for three volumes. One to three saves each have DefaultWindow,
+// and more share the budget. A save has at least two buffers for each of its
+// workers, which keeps every worker one pack ahead, so the total can exceed the
+// budget.
 const (
-	saveReadsBudget = 96
-	minSaveReads    = 8
+	saveReadsBudget       = 96
+	minSaveReads          = 8
+	savePackBuffersBudget = 3 * volumecopy.DefaultWindow
 )
 
-func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers, reads int) {
+func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, share saveShare) {
 	a := v.adapter
 	if a.stopped.Load() || !a.exports.tryBegin() {
 		return
@@ -114,7 +134,7 @@ func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers
 	go func() {
 		defer a.exports.end()
 		defer release()
-		v.save(ctx, ident, workers, reads)
+		v.save(ctx, ident, share)
 	}()
 }
 
@@ -166,7 +186,7 @@ func (v *volumeSaver) turn(id string) chan struct{} {
 // it to the service's connection. A save that does not end well leaves the
 // volume's state as it was, except one for which the service lacks an object
 // of an earlier copy: the next save is then of the whole volume.
-func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, workers, reads int) {
+func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, share saveShare) {
 	log := slog.With("key", ident.Key, "namespace", ident.Namespace)
 	turn := v.turn(ident.ID())
 	select {
@@ -219,10 +239,10 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, w
 
 	// Only the scan can tell whether the copy is of the whole volume: a state
 	// of another device is not built on.
-	log.Info("making a copy of a cache volume for the remote cache", "hasState", prev != nil, "workers", workers, "reads", reads)
+	log.Info("making a copy of a cache volume for the remote cache", "hasState", prev != nil, "workers", share.workers, "reads", share.reads, "window", share.window)
 	start := time.Now()
 	var progress volumecopy.Progress
-	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers, Reads: reads, Progress: &progress})
+	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: share.workers, Reads: share.reads, Window: share.window, Progress: &progress})
 	if err != nil {
 		failed := []any{"error", err,
 			"entries", progress.Entries.Load(), "hashedBytes", progress.HashedBytes.Load(),

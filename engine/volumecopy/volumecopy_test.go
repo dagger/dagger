@@ -915,7 +915,7 @@ func TestSaveIsTheSameWhateverItsReadsAndBuffers(t *testing.T) {
 		{1, 32, 64},
 	} {
 		got, _ := saveTree(t, fx.root, nil, func(o *SaveOptions) {
-			o.Workers, o.Reads, o.window = c.workers, c.reads, c.window
+			o.Workers, o.Reads, o.Window = c.workers, c.reads, c.window
 		})
 		require.Equal(t, want.State.ManifestDigest, got.State.ManifestDigest, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)
 		require.Equal(t, want.Objects, got.Objects, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)

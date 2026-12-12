@@ -37,6 +37,12 @@ type SaveOptions struct {
 	// the disk has reads queued while the workers compress. DefaultReads when
 	// zero.
 	Reads int
+	// Window is how many pack buffers of PackRawMax bytes the readers fill
+	// ahead of the workers, and so the most memory the save holds for them. The
+	// workers compress some of the packs in it, so a window of fewer than two
+	// for each worker leaves workers waiting for reads. The greater of
+	// DefaultWindow and two for each worker when zero.
+	Window int
 	// Level is the zstd level of the packs; 3 when zero.
 	Level int
 	// Progress, when set, counts how far the save has got while it runs, so
@@ -47,11 +53,8 @@ type SaveOptions struct {
 	// test sets them to make objects with little data.
 	objectMax   int64
 	smallObject int64
-	// window replaces the number of pack buffers the readers fill ahead of the
-	// workers, and readHook is called by a reader with the path of the file,
-	// before it reads it; a test sets them to make the readers wait for the
-	// workers, and to stop a save, or change a file, while it reads.
-	window   int
+	// readHook is called by a reader with the path of the file, before it reads
+	// it; a test sets it to stop a save, or change a file, while it reads.
 	readHook func(path string)
 }
 
@@ -59,10 +62,11 @@ type SaveOptions struct {
 // zero.
 const DefaultReads = 32
 
-// readWindow is how many pack buffers a save has, when it has few workers: the
-// ones the workers compress, and the ones the readers have filled or are
-// filling. A save with more than readWindow/2 workers has two for each.
-const readWindow = 16
+// DefaultWindow is how many pack buffers a save has when SaveOptions.Window is
+// zero and it has few workers: the ones the workers compress, and the ones the
+// readers have filled or are filling. A save with more than DefaultWindow/2
+// workers has two for each.
+const DefaultWindow = 16
 
 // Progress counts how far a save has got. Save adds to it as it works, so it
 // can be read while the save runs and after it fails, when Save returns no
@@ -773,9 +777,9 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 	}
 	// The buffers are nil until the dispatcher allocates them, so that a save of
 	// few packs holds few.
-	window := sv.opts.window
+	window := sv.opts.Window
 	if window <= 0 {
-		window = max(readWindow, 2*workers)
+		window = max(DefaultWindow, 2*workers)
 	}
 	pk.free = make(chan []byte, min(window, len(plans)))
 	for range cap(pk.free) {

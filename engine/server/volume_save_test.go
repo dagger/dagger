@@ -489,8 +489,8 @@ const (
 )
 
 // Each save logs, once, when its copy begins: whether there is a state to build
-// on, and with how many workers and reads at once. The line that ends the copy
-// says whether it was of the whole volume.
+// on, and with how many workers, reads at once and pack buffers. The line that
+// ends the copy says whether it was of the whole volume.
 func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	logs := captureLogs(t, nil)
 	e := newSaverEnv(t)
@@ -512,6 +512,7 @@ func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	for _, rec := range begins {
 		require.Equal(t, float64(max(2, runtime.NumCPU())), rec["workers"], "one volume has the engine's processors to itself")
 		require.Equal(t, float64(saveReadsBudget), rec["reads"], "one volume has the engine's budget of reads to itself")
+		require.Equal(t, float64(max(2*max(2, runtime.NumCPU()), volumecopy.DefaultWindow)), rec["window"], "one volume has the window a save has by default")
 	}
 	made := logs.find(t, copyMadeMsg, "go-mod")
 	require.Len(t, made, 2)
@@ -519,17 +520,24 @@ func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	require.Equal(t, false, made[1]["whole"])
 }
 
-// The saves that start together share the engine's reads: each has its share of
-// the budget, and never fewer than the fewest, so that many volumes do not each
-// get one read at a time.
-func TestVolumeSaverDividesItsReadsAmongTheSavesThatStartTogether(t *testing.T) {
+// The saves that start together share the engine's reads and its pack buffers:
+// each has its share of the budgets, and never fewer reads than the fewest, nor
+// fewer buffers than two for each worker, so that many volumes do not each get
+// one read at a time, and no worker waits for a pack to be read.
+func TestVolumeSaverDividesItsReadsAndBuffersAmongTheSavesThatStartTogether(t *testing.T) {
 	logs := captureLogs(t, nil)
 	e := newSaverEnv(t)
-	for _, c := range []struct{ volumes, reads, workers int }{
-		{1, saveReadsBudget, max(2, runtime.NumCPU())},
-		{4, saveReadsBudget / 4, max(2, runtime.NumCPU()/4)},
-		{saveReadsBudget/minSaveReads + 4, minSaveReads, max(2, runtime.NumCPU()/(saveReadsBudget/minSaveReads+4))},
+	for _, c := range []struct {
+		volumes int
+		// What the budgets give each save, before the least a save has.
+		reads, buffers int
+	}{
+		{1, saveReadsBudget, volumecopy.DefaultWindow},
+		{4, saveReadsBudget / 4, savePackBuffersBudget / 4},
+		{saveReadsBudget/minSaveReads + 4, minSaveReads, savePackBuffersBudget / (saveReadsBudget/minSaveReads + 4)},
 	} {
+		workers := max(2, runtime.NumCPU()/c.volumes)
+		window := max(2*workers, c.buffers)
 		require.GreaterOrEqual(t, c.reads, minSaveReads)
 		session := fmt.Sprintf("session of %d", c.volumes)
 		keys := make([]string, c.volumes)
@@ -545,10 +553,16 @@ func TestVolumeSaverDividesItsReadsAmongTheSavesThatStartTogether(t *testing.T) 
 		for _, key := range keys {
 			begins := logs.find(t, copyBeginsMsg, key)
 			require.Len(t, begins, 1, key)
+			require.Equal(t, float64(workers), begins[0]["workers"], "workers of %d volumes saved at once", c.volumes)
 			require.Equal(t, float64(c.reads), begins[0]["reads"], "reads of %d volumes saved at once", c.volumes)
-			require.Equal(t, float64(c.workers), begins[0]["workers"], "workers of %d volumes saved at once", c.volumes)
+			require.Equal(t, float64(window), begins[0]["window"], "buffers of %d volumes saved at once", c.volumes)
+			require.GreaterOrEqual(t, begins[0]["window"], float64(2*workers), "every worker is a pack ahead")
 		}
 	}
+
+	// A few volumes each have the window that was measured, many have the least.
+	require.Equal(t, volumecopy.DefaultWindow, savePackBuffersBudget/3)
+	require.Less(t, savePackBuffersBudget/16, 4, "16 volumes get fewer buffers than two for each of two workers")
 }
 
 // A copy that ends in an error says in the same line how far it got.
