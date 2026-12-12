@@ -691,8 +691,10 @@ func (a *RemoteCacheAdapter) CheckRestorePart(part dagql.ValueBundle) (*dagql.Ch
 // part that commits is answered even
 // when a release after the commit failed, as a merge is; one refused for
 // stale held rows, such as a later part naming an earlier part's record the
-// engine no longer has, is an error, and holds nothing. source names the set
-// file, for the log of a record whose payload fails at its first use.
+// engine no longer has, is a remotecache.RefusedError and holds nothing, and
+// its reply carries only the time its preparation and its commit took. source
+// names the set file, for the log of a record whose payload fails at its
+// first use.
 func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBundle, checked *dagql.CheckedValues, unretained []dagql.TransferOrdinal, known *dagql.KnownRows, source string) (dagql.MergeReply, time.Duration, error) {
 	if a.stopped.Load() {
 		return dagql.MergeReply{}, 0, ErrRemoteCacheAdapterClosed
@@ -714,7 +716,10 @@ func (a *RemoteCacheAdapter) RestorePart(ctx context.Context, part dagql.ValueBu
 		"priority_wait", priorityWait,
 		"error", err)
 	if err == nil && len(reply.Stale) > 0 {
-		return dagql.MergeReply{}, priorityWait, &remotecache.RefusedError{Err: staleRowsError(part, reply)}
+		// The part committed nothing, but its preparation and its commit's
+		// check took the time they took: the reply keeps that for the file's
+		// totals.
+		return dagql.MergeReply{Prepare: reply.Prepare, Commit: reply.Commit}, priorityWait, &remotecache.RefusedError{Err: staleRowsError(part, reply)}
 	}
 	if !reply.Committed {
 		return dagql.MergeReply{}, priorityWait, err

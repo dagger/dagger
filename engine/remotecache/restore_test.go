@@ -601,7 +601,7 @@ func TestRestoreGoesOnPastARefusedPart(t *testing.T) {
 	adapter := newFakeAdapter()
 	adapter.restore = func(_ context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
 		if part.Values[0].SenderNumber == 12 {
-			return dagql.MergeReply{}, &RefusedError{Err: errors.New("1 held rows are stale")}
+			return dagql.MergeReply{Prepare: 5 * time.Millisecond, Commit: 6 * time.Millisecond}, &RefusedError{Err: errors.New("1 held rows are stale")}
 		}
 		return merged(part, time.Now()), nil
 	}
@@ -622,6 +622,9 @@ func TestRestoreGoesOnPastARefusedPart(t *testing.T) {
 	require.False(t, report.Complete)
 	require.Equal(t, file.Error, report.Error)
 	require.Len(t, report.Parts, 3, "the report has the parts that merged")
+	// merged's parts took 3 ms to prepare and 4 ms to commit each.
+	require.Equal(t, 3*3*time.Millisecond+5*time.Millisecond, report.Prepare, "the refused part's time counts in the file's")
+	require.Equal(t, 3*4*time.Millisecond+6*time.Millisecond, report.Commit)
 }
 
 // A head's turns go on past a part the cache refused, as a whole's merge
@@ -690,6 +693,54 @@ func TestRestoreNamesTheRefusedPartsBeforeAnErrorThatStopsAFile(t *testing.T) {
 	require.Equal(t, 1, file.Parts)
 	require.Equal(t, "part 2: boom (after part 0: 1 held rows are stale)", file.Error)
 	require.Equal(t, []uint64{11, 12, 13}, seen(t, adapter, 3), "no part after the one that stopped it merges")
+}
+
+// A file left as its connection ends, after one of its parts was refused,
+// names the refusal in its error, as one that stops at another error does:
+// no later turn of the file ends it, and the stop event has only that error.
+func TestRestoreNamesTheRefusedPartsOfAFileLeftWhenItsConnectionEnds(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeAdapter()
+	release := make(chan struct{})
+	var released sync.Once
+	adapter.restore = func(ctx context.Context, part dagql.ValueBundle, _ *dagql.KnownRows) (dagql.MergeReply, error) {
+		switch part.Values[0].SenderNumber {
+		case 1:
+			<-release
+		case 11:
+			return dagql.MergeReply{}, &RefusedError{Err: errors.New("1 held rows are stale")}
+		case 21:
+			<-ctx.Done()
+			return dagql.MergeReply{}, context.Cause(ctx)
+		}
+		return merged(part, time.Now()), nil
+	}
+	s, _ := restoreSession(t, adapter)
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+	files := newFileServer(t)
+	headZ := files.add("headZ", setFile(t, dagql.ValueBundleVersion, part(1)))
+	headA := files.add("headA", setFile(t, dagql.ValueBundleVersion, part(11), part(12), part(13)))
+	headB := files.add("headB", setFile(t, dagql.ValueBundleVersion, part(21), part(22)))
+
+	// headZ's merge holds the lane until headA and headB have downloaded.
+	// Then headA's first part is refused, and headB's first part waits for
+	// the connection's end, which comes before headA's turn does.
+	s.dispatch(request(t, 1, protocol.TypeRestore, restoreOf("z", &headZ, nil)))
+	require.Equal(t, []uint64{1}, seen(t, adapter, 1))
+	s.dispatch(request(t, 2, protocol.TypeRestore, restoreOf("a", &headA, nil)))
+	s.dispatch(request(t, 3, protocol.TypeRestore, restoreOf("b", &headB, nil)))
+	require.Eventually(t, func() bool { return downloaded(s.restorer, headA.Digest, headB.Digest) }, 10*time.Second, time.Millisecond)
+	released.Do(func() { close(release) })
+	require.Equal(t, []uint64{11, 21}, seen(t, adapter, 2), "headA's first part is refused, then headB's merge waits")
+	s.cancel(errors.New("gone"))
+	reports := map[string]RestoreReport{}
+	for range 3 {
+		report := nextReport(t, adapter)
+		reports[report.Check] = report
+	}
+	left := reports["a"]
+	require.Empty(t, left.Parts, "no part of headA merged")
+	require.Equal(t, errRestoreConnectionEnded.Error()+" (after part 0: 1 held rows are stale)", left.Error)
 }
 
 // The rows a part lands on join the connection's known rows, as a merge's

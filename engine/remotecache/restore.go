@@ -919,7 +919,7 @@ func (r *restorer) abandon() {
 		if f.landed != nil {
 			f.landed()
 		}
-		f.result.Error = errRestoreConnectionEnded.Error()
+		f.result.Error = f.stoppedBy(errRestoreConnectionEnded).Error()
 		f.report.Error = f.result.Error
 		// A download still running is the session's, and is dropped with it.
 		select {
