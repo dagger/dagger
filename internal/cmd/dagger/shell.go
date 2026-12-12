@@ -250,21 +250,31 @@ func (h *shellCallHandler) engineParked() bool {
 // liveConversation maps a conversation captured before the engine session
 // was replaced to the one that took its place, by the agent it drives. A
 // conversation of the current session is returned as is.
-func (h *shellCallHandler) liveConversation(a *sessionAgent) *sessionAgent {
+//
+// A captured conversation the new session did not restore (its agent was a
+// stopped tombstone, say) is an error: the action it was captured for must
+// not land on whichever conversation is focused now. The one exception is
+// the focused conversation of the replaced session that never started an
+// agent: there is nothing to restore it from, and the new session's focus
+// took its place.
+func (h *shellCallHandler) liveConversation(a *sessionAgent) (*sessionAgent, error) {
 	if a == nil || a.session == nil || !a.session.retired.Load() {
-		return a
+		return a, nil
 	}
 	s, _ := h.llmMaybe()
 	if s == nil {
-		return a
+		return a, nil
 	}
 	a.agentL.Lock()
 	handle := a.agentHandle
 	a.agentL.Unlock()
 	if current := s.agentByHandle(handle); current != nil {
-		return current
+		return current, nil
 	}
-	return s.Target()
+	if handle == "" && a.isTarget() {
+		return s.Target(), nil
+	}
+	return nil, fmt.Errorf("conversation %s was not restored after reconnecting to the engine", a.name)
 }
 
 // SubmitToTarget hands a submitted message to the FOCUSED conversation's
@@ -372,7 +382,7 @@ func (h *shellCallHandler) PreparePrompt(input idtui.PromptInput) idtui.PromptIn
 func (h *shellCallHandler) commandTarget(ctx context.Context) (*sessionAgent, error) {
 	submission, captured := ctx.Value(commandSubmissionKey{}).(*commandSubmission)
 	if captured && submission.target != nil {
-		return h.liveConversation(submission.target), nil
+		return h.liveConversation(submission.target)
 	}
 	s, err := h.llm(ctx)
 	if err != nil {
@@ -551,7 +561,11 @@ func (h *shellCallHandler) BranchFromID(ctx context.Context, encodedID string, s
 			return enterErr
 		}
 		defer leave()
-		target = h.liveConversation(target)
+		live, liveErr := h.liveConversation(target)
+		if liveErr != nil {
+			return liveErr
+		}
+		target = live
 		if target == nil && err == nil {
 			// No session yet (nothing was ever prompted): initialize one; there
 			// is no focus to have preserved.
@@ -609,7 +623,10 @@ func (h *shellCallHandler) EditFromID(ctx context.Context, encodedID string) fun
 			return err
 		}
 		defer leave()
-		target := h.liveConversation(target)
+		target, err := h.liveConversation(target)
+		if err != nil {
+			return err
+		}
 		base := core.Ref[*core.LLM](core.NewQuery(h.dag), core.ID(encodedID))
 		if err := target.Rewind(ctx, base); err != nil {
 			return err

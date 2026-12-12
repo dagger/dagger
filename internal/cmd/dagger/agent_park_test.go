@@ -1,9 +1,11 @@
 package daggercmd
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/agentcontrol"
 	"github.com/stretchr/testify/require"
 )
@@ -58,6 +60,65 @@ func TestParkedAgentsSelectsTheClosedSession(t *testing.T) {
 	require.Equal(t, "worker", agents[1].Handle)
 	require.Equal(t, []agentcontrol.Subscription{edge}, edges,
 		"only the session's live edges: no removal tombstones, no other session's edges")
+}
+
+// TestLiveConversationAfterRejoin: an action captured before a rejoin goes to
+// the conversation that took its conversation's place, by agent, and fails
+// rather than landing on the focused conversation when the rejoin restored
+// none.
+func TestLiveConversationAfterRejoin(t *testing.T) {
+	old := &LLMSession{}
+	chief := old.newAgent("chief")
+	chief.agentHandle = "h1"
+	worker := old.newAgent("worker")
+	worker.agentHandle = "h2"
+	unstarted := old.newAgent("scratch")
+	old.agents = []*sessionAgent{chief, worker, unstarted}
+	old.target = worker
+
+	s := &LLMSession{}
+	restored := s.newAgent("chief")
+	restored.agentHandle = "h1"
+	s.agents = []*sessionAgent{restored}
+	s.target = restored
+
+	h := &shellCallHandler{llmSession: old}
+	// Captured while the old session is live, as the TUI's editor does.
+	edit := h.EditFromID(t.Context(), "unused")
+	branch := h.BranchFromID(t.Context(), "unused", idtui.BranchSummary{})
+
+	old.retire()
+	h.llmSession = s
+
+	live, err := h.liveConversation(chief)
+	require.NoError(t, err)
+	require.Same(t, restored, live, "a restored conversation is found by its agent")
+
+	live, err = h.liveConversation(restored)
+	require.NoError(t, err)
+	require.Same(t, restored, live, "a current conversation is itself")
+
+	_, err = h.liveConversation(worker)
+	require.ErrorContains(t, err, "conversation worker was not restored")
+
+	_, err = h.liveConversation(unstarted)
+	require.ErrorContains(t, err, "conversation scratch was not restored",
+		"an unfocused conversation without an agent has no replacement either")
+
+	old.target = unstarted
+	live, err = h.liveConversation(unstarted)
+	require.NoError(t, err)
+	require.Same(t, restored, live, "the focused conversation that never started an agent gives way to the new focus")
+	old.target = worker
+
+	// The worker's rewind and branch fail instead of rewinding the chief.
+	require.ErrorContains(t, edit(), "conversation worker was not restored")
+	require.ErrorContains(t, branch(), "conversation worker was not restored")
+
+	ctx := context.WithValue(t.Context(), commandSubmissionKey{}, &commandSubmission{target: worker})
+	_, err = h.commandTarget(ctx)
+	require.ErrorContains(t, err, "conversation worker was not restored",
+		"a command queued for the worker does not run against the focused conversation")
 }
 
 // TestCarryConversationState: what only the client knows about a
