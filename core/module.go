@@ -119,6 +119,11 @@ type Module struct {
 	// arguments, by original names, to resolve when a call omits the argument.
 	SchemaOverlay []workspace.SchemaOverlayEntry
 
+	// ClientSettingNames names the settings of a module that a generated
+	// client gets: their constructor arguments are served optional, with no
+	// default.
+	ClientSettingNames []string
+
 	// Salts the module content cache key with internal asModule options that
 	// can materially change the resulting module instance for the same source.
 	AsModuleVariantDigest string
@@ -1220,6 +1225,7 @@ type persistedModulePayload struct {
 	WorkspaceConfig               map[string]any                  `json:"workspaceConfig,omitempty"`
 	RequiredEnvSettings           []string                        `json:"requiredEnvSettings,omitempty"`
 	SchemaOverlay                 []workspace.SchemaOverlayEntry  `json:"schemaOverlay,omitempty"`
+	ClientSettingNames            []string                        `json:"clientSettingNames,omitempty"`
 	DefaultsFromDotEnv            bool                            `json:"defaultsFromDotEnv,omitempty"`
 	DisableDefaultFunctionCaching bool                            `json:"disableDefaultFunctionCaching,omitempty"`
 	AsModuleVariantDigest         string                          `json:"asModuleVariantDigest,omitempty"`
@@ -1325,6 +1331,7 @@ func (mod *Module) EncodePersistedObject(ctx context.Context, enc *dagql.Persist
 	persisted.WorkspaceConfig = mod.WorkspaceConfig
 	persisted.RequiredEnvSettings = mod.RequiredEnvSettings
 	persisted.SchemaOverlay = mod.SchemaOverlay
+	persisted.ClientSettingNames = mod.ClientSettingNames
 	persisted.DefaultsFromDotEnv = mod.DefaultsFromDotEnv
 	persisted.DisableDefaultFunctionCaching = mod.DisableDefaultFunctionCaching
 	persisted.AsModuleVariantDigest = mod.AsModuleVariantDigest
@@ -1452,6 +1459,7 @@ func (*Module) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDeco
 		WorkspaceConfig:               persisted.WorkspaceConfig,
 		RequiredEnvSettings:           persisted.RequiredEnvSettings,
 		SchemaOverlay:                 persisted.SchemaOverlay,
+		ClientSettingNames:            persisted.ClientSettingNames,
 		DefaultsFromDotEnv:            persisted.DefaultsFromDotEnv,
 		DisableDefaultFunctionCaching: persisted.DisableDefaultFunctionCaching,
 		AsModuleVariantDigest:         persisted.AsModuleVariantDigest,

@@ -260,7 +260,7 @@ func (fn *ModuleFunction) setCallInputs(ctx context.Context, opts *CallOpts) ([]
 		var defaultInput *FunctionCallArgValue
 		if hasUserDefault {
 			// 1. User-defined user default
-			userDefaultInput, err := userDefault.CallInput(ctx)
+			userDefaultInput, err := fn.sdkDefaultInput(ctx, userDefault)
 			if err != nil {
 				return nil, err
 			}
@@ -291,6 +291,10 @@ func (fn *ModuleFunction) mergeUserDefaultsTypeDefs(ctx context.Context) error {
 	}
 	updatedMetadata := fn.metadata
 	for argName, arg := range fn.args {
+		// A client's schema never holds a setting's value.
+		if fn.metadata.Name == "" && fn.mod.Self().isClientSetting(arg.metadata) {
+			continue
+		}
 		argDefault, ok, err := fn.UserDefault(ctx, argName)
 		if err != nil {
 			return fmt.Errorf("load user default for %s.%s: %w", fn.mod.Self().NameField, fn.metadata.Name, err)
@@ -781,6 +785,11 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	for _, argMetadataRes := range fn.metadata.Args {
 		argMetadata := argMetadataRes.Self()
 		if explicitArgs[argMetadata.Name] {
+			if opt, ok := args[argMetadata.Name].(dagql.Derefable); ok && fn.servedOptional(argMetadata) {
+				if _, present := opt.Deref(); !present {
+					return fmt.Errorf("argument %q cannot be null: omit it to get the workspace's value", argMetadata.Name)
+				}
+			}
 			// was explicitly set by the user, skip
 			continue
 		}
