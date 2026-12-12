@@ -742,6 +742,7 @@ impl Agent {
     /// The conversation the agent was spawned from: the tools, workspace and message history its loop started with.
     /// Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
     /// For an agent restored under a handle, this is the conversation it was restored from.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
     pub fn seed(&self) -> Llm {
         let query = self.selection.select("seed");
         Llm {
@@ -753,9 +754,51 @@ impl Agent {
     /// The conversation as of the last committed step: immutable, branchable, persistable.
     /// The seed conversation if the agent never stepped.
     /// Branching from it does not affect the agent.
+    /// Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
     pub fn snapshot(&self) -> Llm {
         let query = self.selection.select("snapshot");
         Llm {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+    /// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+    /// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+    pub async fn messages(&self) -> Result<Vec<LlmMessage>, DaggerError> {
+        let query = self.selection.select("messages");
+        let query = query.select("id");
+        let ids: Vec<Id> = query.execute(self.graphql_client.clone()).await?;
+        Ok(ids
+            .into_iter()
+            .map(|id| LlmMessage {
+                proc: self.proc.clone(),
+                selection: crate::querybuilder::query()
+                    .select("node")
+                    .arg("id", &id.0)
+                    .inline_fragment("LLMMessage"),
+                graphql_client: self.graphql_client.clone(),
+            })
+            .collect())
+    }
+    /// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn transcript(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("transcript");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub async fn last_reply(&self) -> Result<String, DaggerError> {
+        let query = self.selection.select("lastReply");
+        query.execute(self.graphql_client.clone()).await
+    }
+    /// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+    /// Readable from any session that holds the agent, like messages.
+    pub fn token_usage(&self) -> LlmTokenUsage {
+        let query = self.selection.select("tokenUsage");
+        LlmTokenUsage {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -17133,7 +17176,7 @@ impl Query {
     }
     /// Look up a live agent by its runtime handle, in this session or any other session of the engine.
     /// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
-    /// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+    /// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
     /// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
     ///
     /// # Arguments

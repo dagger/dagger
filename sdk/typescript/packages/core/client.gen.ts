@@ -4929,6 +4929,7 @@ export class Agent extends BaseClient {
   private readonly _id?: ID | undefined = undefined
   private readonly _error?: string | undefined = undefined
   private readonly _handle?: string | undefined = undefined
+  private readonly _lastReply?: string | undefined = undefined
   private readonly _name?: string | undefined = undefined
   private readonly _notify?: ID | undefined = undefined
   private readonly _pause?: ID | undefined = undefined
@@ -4937,6 +4938,7 @@ export class Agent extends BaseClient {
   private readonly _send?: ID | undefined = undefined
   private readonly _state?: AgentState | undefined = undefined
   private readonly _stop?: ID | undefined = undefined
+  private readonly _transcript?: string | undefined = undefined
   private readonly _wait?: ID | undefined = undefined
 
   /**
@@ -4947,6 +4949,7 @@ export class Agent extends BaseClient {
      _id?: ID,
      _error?: string,
      _handle?: string,
+     _lastReply?: string,
      _name?: string,
      _notify?: ID,
      _pause?: ID,
@@ -4955,6 +4958,7 @@ export class Agent extends BaseClient {
      _send?: ID,
      _state?: AgentState,
      _stop?: ID,
+     _transcript?: string,
      _wait?: ID,
    ) {
      super(ctx)
@@ -4962,6 +4966,7 @@ export class Agent extends BaseClient {
      this._id = _id
      this._error = _error
      this._handle = _handle
+     this._lastReply = _lastReply
      this._name = _name
      this._notify = _notify
      this._pause = _pause
@@ -4970,6 +4975,7 @@ export class Agent extends BaseClient {
      this._send = _send
      this._state = _state
      this._stop = _stop
+     this._transcript = _transcript
      this._wait = _wait
    }
 
@@ -5036,6 +5042,27 @@ export class Agent extends BaseClient {
   }
 
   /**
+   * The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  lastReply = async (): Promise<string> => {
+    if (this._lastReply) {
+      return this._lastReply
+    }
+
+    const ctx = this._ctx.select(
+      "lastReply",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
+  }
+
+  /**
    * Look up a previously sent message by its ref.
    * 
    * This is the lookup send pins its result's identity through: the returned handle's ID is an honest, replayable chain, addressable from any request in the session (the cancel-and-request-again contract).
@@ -5051,6 +5078,29 @@ export class Agent extends BaseClient {
       { ref },
     )
     return new AgentMessage(ctx)
+  }
+
+  /**
+   * The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+   * 
+   * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+   * 
+   * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+   * @experimental
+   */
+  messages = async (): Promise<LLMMessage[]> => {
+    type messages = {
+      id: ID
+    }
+
+    const ctx = this._ctx.select(
+      "messages",
+    ).select("id")
+
+    const response: Awaited<messages[]> = await ctx.execute()
+
+    
+    return response.map((r) => new LLMMessage(ctx.copy().selectNode(r.id, "LLMMessage")))
   }
 
   /**
@@ -5186,6 +5236,8 @@ export class Agent extends BaseClient {
    * Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
    * 
    * For an agent restored under a handle, this is the conversation it was restored from.
+   * 
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
    * @experimental
    */
   seed = (): LLM => {
@@ -5232,6 +5284,8 @@ export class Agent extends BaseClient {
    * The seed conversation if the agent never stepped.
    * 
    * Branching from it does not affect the agent.
+   * 
+   * Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
    * @experimental
    */
   snapshot = (): LLM => {
@@ -5278,6 +5332,41 @@ export class Agent extends BaseClient {
 
     
     return new Agent(ctx.copy().selectNode(response, "Agent"))
+  }
+
+  /**
+   * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  tokenUsage = (): LLMTokenUsage => {
+
+    const ctx = this._ctx.select(
+      "tokenUsage",
+    )
+    return new LLMTokenUsage(ctx)
+  }
+
+  /**
+   * The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+   * 
+   * Readable from any session that holds the agent, like messages.
+   * @experimental
+   */
+  transcript = async (): Promise<string> => {
+    if (this._transcript) {
+      return this._transcript
+    }
+
+    const ctx = this._ctx.select(
+      "transcript",
+    )
+
+    const response: Awaited<string> = await ctx.execute()
+
+    
+    return response
   }
 
   /**
@@ -19169,7 +19258,7 @@ export class Client extends BaseClient {
    * 
    * The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
    * 
-   * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+   * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
    * 
    * Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
    * @param handle The opaque runtime handle minted by the spawn that created the agent.

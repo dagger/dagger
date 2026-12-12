@@ -1084,6 +1084,33 @@ class Agent(Type):
         _ctx = self._select("id", _args)
         return await _ctx.execute(str)
 
+    async def last_reply(self) -> str:
+        """The text of the model's most recent reply as of the last committed
+        step: what snapshot's lastReply would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("lastReply", _args)
+        return await _ctx.execute(str)
+
     def message(self, ref: str) -> "AgentMessage":
         """Look up a previously sent message by its ref.
 
@@ -1109,6 +1136,24 @@ class Agent(Type):
         ]
         _ctx = self._select("message", _args)
         return AgentMessage(_ctx)
+
+    async def messages(self) -> list["LLMMessage"]:
+        """The conversation's message history as of the last committed step, as
+        structured messages: what snapshot's messages would return.
+
+        The seed conversation's messages if the agent never stepped. Unlike
+        snapshot, readable from any session that holds the agent, including
+        one that looked it up with the top-level agent(handle:).
+
+        Not to be confused with message(ref:), which looks up one message sent
+        to the agent's mailbox.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("messages", _args)
+        return await _ctx.execute_object_list(LLMMessage)
 
     async def name(self) -> str:
         """Display label for the agent; carries no identity.
@@ -1316,6 +1361,11 @@ class Agent(Type):
         For an agent restored under a handle, this is the conversation it was
         restored from.
 
+        Only the session that owns the agent may read it: the conversation is
+        bound to that session's resources. Another session can read the
+        agent's current conversation, not its seed, with messages or
+        transcript.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
         """
@@ -1386,6 +1436,10 @@ class Agent(Type):
 
         Branching from it does not affect the agent.
 
+        Only the session that owns the agent may read it: the conversation is
+        bound to that session's resources. From another session, read the
+        conversation's data with messages or transcript instead.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
         """
@@ -1444,6 +1498,47 @@ class Agent(Type):
             Arg("kill", kill, False),
         ]
         return await self._ctx.execute_sync(self, "stop", _args)
+
+    def token_usage(self) -> "LLMTokenUsage":
+        """The cumulative token usage of the conversation as of the last
+        committed step, summed across every API call: what snapshot's
+        tokenUsage would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("tokenUsage", _args)
+        return LLMTokenUsage(_ctx)
+
+    async def transcript(self) -> str:
+        """The message history as of the last committed step, rendered as a
+        plain-text transcript: what snapshot's transcript would return.
+
+        Readable from any session that holds the agent, like messages.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("transcript", _args)
+        return await _ctx.execute(str)
 
     async def wait(self) -> Self:
         """Block until the agent settles: IDLE, FAILED, or STOPPED. Read which
@@ -16486,8 +16581,9 @@ class Query(Root):
         once its session ends, it names no live agent, even if another session
         restores the same handle. Verbs that exchange session-bound values
         with an agent of another session (seed, snapshot, reseed, notify
-        across sessions) are not supported yet, and blocking waits across
-        sessions are not checked for deadlock cycles.
+        across sessions) are not supported yet: read its conversation with
+        messages, transcript, lastReply and tokenUsage instead. Blocking waits
+        across sessions are not checked for deadlock cycles.
 
         Unlike LLM.agent, which reconstructs an agent value without checking
         it, this is the checked lookup.

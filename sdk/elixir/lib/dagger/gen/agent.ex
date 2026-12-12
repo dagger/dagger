@@ -65,6 +65,23 @@ defmodule Dagger.Agent do
   end
 
   @doc """
+  The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+
+  Readable from any session that holds the agent, like messages.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec last_reply(t()) :: {:ok, String.t()} | {:error, term()}
+  def last_reply(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("lastReply")
+
+    Client.execute(agent.client, query_builder)
+  end
+
+  @doc """
   Look up a previously sent message by its ref.
 
   This is the lookup send pins its result's identity through: the returned handle's ID is an honest, replayable chain, addressable from any request in the session (the cancel-and-request-again contract).
@@ -84,6 +101,37 @@ defmodule Dagger.Agent do
       query_builder: query_builder,
       client: agent.client
     }
+  end
+
+  @doc """
+  The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+
+  The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+
+  Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec messages(t()) :: {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
+  def messages(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("messages") |> QB.select("id")
+
+    with {:ok, items} <- Client.execute(agent.client, query_builder) do
+      {:ok,
+       for %{"id" => id} <- items do
+         %Dagger.LLMMessage{
+           query_builder:
+             QB.query()
+             |> QB.select("node")
+             |> QB.put_arg("id", id)
+             |> QB.inline_fragment("LLMMessage"),
+           client: agent.client
+         }
+       end}
+    end
   end
 
   @doc """
@@ -270,6 +318,8 @@ defmodule Dagger.Agent do
 
   For an agent restored under a handle, this is the conversation it was restored from.
 
+  Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
+
   > #### Experimental {: .warning}
   >
   > "Agent APIs are likely to change."
@@ -330,6 +380,8 @@ defmodule Dagger.Agent do
 
   Branching from it does not affect the agent.
 
+  Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
+
   > #### Experimental {: .warning}
   >
   > "Agent APIs are likely to change."
@@ -388,6 +440,43 @@ defmodule Dagger.Agent do
          client: agent.client
        }}
     end
+  end
+
+  @doc """
+  The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+
+  Readable from any session that holds the agent, like messages.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec token_usage(t()) :: Dagger.LLMTokenUsage.t()
+  def token_usage(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("tokenUsage")
+
+    %Dagger.LLMTokenUsage{
+      query_builder: query_builder,
+      client: agent.client
+    }
+  end
+
+  @doc """
+  The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+
+  Readable from any session that holds the agent, like messages.
+
+  > #### Experimental {: .warning}
+  >
+  > "Agent APIs are likely to change."
+  """
+  @spec transcript(t()) :: {:ok, String.t()} | {:error, term()}
+  def transcript(%__MODULE__{} = agent) do
+    query_builder =
+      agent.query_builder |> QB.select("transcript")
+
+    Client.execute(agent.client, query_builder)
   end
 
   @doc """
