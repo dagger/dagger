@@ -4,6 +4,7 @@ import (
 	context "context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -90,21 +91,30 @@ func (p PromptAttachable) PromptAsk(ctx context.Context, req *AskRequest) (*AskR
 	return resp, nil
 }
 
-// askFallback asks through a frontend's plain prompts: yes/no and one-line
-// text through HandlePrompt, the rest through a form. Must hold promptMutex.
+// askFallback asks through a frontend's plain prompts: yes/no, one-line text
+// and selections (a numbered list) through HandlePrompt, the rest through a
+// form. Must hold promptMutex.
 func (p PromptAttachable) askFallback(ctx context.Context, req *AskRequest) (*AskResponse, error) {
 	text := AskPromptText(req)
+	if note := RememberedNote(req); note != "" {
+		text += "\n" + note
+	}
+	// Plain prompts show no title (forms do), so it heads their text.
+	plain := text
+	if title := req.GetTitle(); title != "" && req.GetMessage() != "" && title != req.GetMessage() {
+		plain = title + "\n\n" + text
+	}
 	switch input := req.GetInput().(type) {
 	case *AskRequest_Boolean:
 		confirm := input.Boolean.GetDefault()
-		if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), text, &confirm); err != nil {
+		if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), plain, &confirm); err != nil {
 			return nil, err
 		}
 		return &AskResponse{Answer: &AskResponse_Boolean{Boolean: confirm}}, nil
 	case *AskRequest_Text:
 		value := input.Text.GetDefault()
 		if !input.Text.GetMultiline() {
-			if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), text, &value); err != nil {
+			if err := p.promptHandler.HandlePrompt(ctx, req.GetTitle(), plain, &value); err != nil {
 				return nil, err
 			}
 			return &AskResponse{Answer: &AskResponse_Text{Text: value}}, nil
@@ -115,19 +125,7 @@ func (p PromptAttachable) askFallback(ctx context.Context, req *AskRequest) (*As
 		}
 		return &AskResponse{Answer: &AskResponse_Text{Text: value}}, nil
 	case *AskRequest_Select:
-		form, selected, err := SelectForm(&SelectRequest{
-			Title:         req.GetTitle(),
-			Prompt:        text,
-			Choices:       input.Select.GetChoices(),
-			DefaultChoice: input.Select.GetDefaultChoice(),
-		})
-		if err != nil {
-			return nil, err
-		}
-		if err := p.runForm(ctx, form); err != nil {
-			return nil, err
-		}
-		return &AskResponse{Answer: &AskResponse_Choice{Choice: *selected}}, nil
+		return p.askChoice(ctx, req.GetTitle(), plain, input.Select)
 	case *AskRequest_Secret:
 		// A form, never HandlePrompt: only a form masks what is typed. One
 		// line even when several were asked for: a text area cannot mask.
@@ -141,6 +139,110 @@ func (p PromptAttachable) askFallback(ctx context.Context, req *AskRequest) (*As
 	default:
 		return nil, status.Error(codes.InvalidArgument, "ask requires an input")
 	}
+}
+
+// askChoice asks for a choice through plain prompts, which work on any
+// terminal and with keystrokes alone: the choices as a numbered list,
+// answered by typing a number (or, when allowed, an answer of one's own),
+// then the notes when allowed. Must hold promptMutex.
+func (p PromptAttachable) askChoice(ctx context.Context, title, text string, sel *AskSelect) (*AskResponse, error) {
+	def := 1
+	for i, c := range sel.GetChoices() {
+		if c.GetId() == sel.GetDefaultChoice() {
+			def = i + 1
+		}
+	}
+	how := fmt.Sprintf("Answer with a number from 1 to %d", len(sel.GetChoices()))
+	if sel.GetAllowOther() {
+		how += ", or with an answer of your own"
+	}
+	question := text + "\n\n" + ChoiceList(sel) + "\n" + how
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		value := strconv.Itoa(def)
+		if err := p.promptHandler.HandlePrompt(ctx, title, question, &value); err != nil {
+			return nil, err
+		}
+		choice, other, ok := parseChoice(sel, value)
+		if !ok {
+			// Not again the whole question: it is still on the terminal.
+			question = fmt.Sprintf("%q is not one of the choices. %s", strings.TrimSpace(value), how)
+			continue
+		}
+		var notes string
+		if sel.GetAllowNotes() {
+			if err := p.promptHandler.HandlePrompt(ctx, "", "Notes for your answer, if any", &notes); err != nil {
+				return nil, err
+			}
+		}
+		return NewChoiceAnswer(choice, other, strings.TrimSpace(notes)), nil
+	}
+}
+
+// parseChoice reads a typed answer to sel: a choice's number or label, or
+// (if sel allows it) any other text, a number past the choices included,
+// which answers as other. IDs are never shown, so they answer nothing.
+func parseChoice(sel *AskSelect, typed string) (choice, other string, ok bool) {
+	typed = strings.TrimSpace(typed)
+	if typed == "" {
+		return "", "", false
+	}
+	choices := sel.GetChoices()
+	if n, err := strconv.Atoi(typed); err == nil && n >= 1 && n <= len(choices) {
+		return choices[n-1].GetId(), "", true
+	}
+	for _, c := range choices {
+		if strings.EqualFold(typed, c.GetLabel()) {
+			return c.GetId(), "", true
+		}
+	}
+	if sel.GetAllowOther() {
+		return "", typed, true
+	}
+	return "", "", false
+}
+
+// ChoiceList lists sel's choices for frontends that show only text, one
+// numbered line each, the recommended one marked, descriptions beneath.
+func ChoiceList(sel *AskSelect) string {
+	var b strings.Builder
+	for i, c := range sel.GetChoices() {
+		fmt.Fprintf(&b, "  %d. %s", i+1, c.GetLabel())
+		if c.GetId() == sel.GetRecommended() {
+			b.WriteString(" (recommended)")
+		}
+		b.WriteString("\n")
+		if desc := strings.TrimSpace(c.GetDescription()); desc != "" {
+			for _, l := range strings.Split(desc, "\n") {
+				b.WriteString("     " + l + "\n")
+			}
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// NewChoiceAnswer answers an AskSelect: with choice alone when there is
+// nothing else to say, which any engine understands, else with an
+// AskChoiceAnswer.
+func NewChoiceAnswer(choice, other, notes string) *AskResponse {
+	if other == "" && notes == "" {
+		return &AskResponse{Answer: &AskResponse_Choice{Choice: choice}}
+	}
+	return &AskResponse{Answer: &AskResponse_ChoiceAnswer{ChoiceAnswer: &AskChoiceAnswer{
+		Choice: choice,
+		Other:  other,
+		Notes:  notes,
+	}}}
+}
+
+// ChoiceAnswerOf reads an answer to an AskSelect, in either form.
+func ChoiceAnswerOf(resp *AskResponse) (choice, other, notes string) {
+	if a := resp.GetChoiceAnswer(); a != nil {
+		return a.GetChoice(), a.GetOther(), a.GetNotes()
+	}
+	return resp.GetChoice(), "", ""
 }
 
 func (p PromptAttachable) runForm(ctx context.Context, form *huh.Form) error {
@@ -171,15 +273,28 @@ func ValidateAsk(req *AskRequest) error {
 		}); err != nil {
 			return err
 		}
+		if rec := sel.GetRecommended(); rec != "" && !hasChoice(sel, rec) {
+			return status.Error(codes.InvalidArgument, "Invalid input: the recommended choice is not one of the choices")
+		}
 	}
 	return nil
 }
 
+func hasChoice(sel *AskSelect, id string) bool {
+	for _, c := range sel.GetChoices() {
+		if c.GetId() == id {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidAskAnswer checks that resp answers req: an answer of the kind asked
-// for, and for a selection one of its choices.
+// for, and for a selection one of its choices, or other text or notes only
+// where the selection allows them.
 func ValidAskAnswer(req *AskRequest, resp *AskResponse) error {
 	var ok bool
-	switch req.GetInput().(type) {
+	switch input := req.GetInput().(type) {
 	case *AskRequest_Boolean:
 		_, ok = resp.GetAnswer().(*AskResponse_Boolean)
 	case *AskRequest_Text:
@@ -187,14 +302,20 @@ func ValidAskAnswer(req *AskRequest, resp *AskResponse) error {
 	case *AskRequest_Secret:
 		_, ok = resp.GetAnswer().(*AskResponse_Secret)
 	case *AskRequest_Select:
-		var choice *AskResponse_Choice
-		if choice, ok = resp.GetAnswer().(*AskResponse_Choice); ok {
-			ok = false
-			for _, c := range req.GetSelect().GetChoices() {
-				if c.GetId() == choice.Choice {
-					ok = true
-					break
-				}
+		switch resp.GetAnswer().(type) {
+		case *AskResponse_Choice, *AskResponse_ChoiceAnswer:
+			sel := input.Select
+			choice, other, notes := ChoiceAnswerOf(resp)
+			switch {
+			case choice != "" && other != "":
+				// One answer or the other, never both.
+			case other != "":
+				ok = sel.GetAllowOther()
+			default:
+				ok = hasChoice(sel, choice)
+			}
+			if notes != "" && !sel.GetAllowNotes() {
+				ok = false
 			}
 		}
 	}
@@ -215,6 +336,16 @@ func AskPromptText(req *AskRequest) string {
 		text += "\n\n(requested by " + by + ")"
 	}
 	return text
+}
+
+// RememberedNote tells the user their answer to req will be remembered
+// beyond the session, and where, so they can forget it; "" when it will not
+// be. Client-side only: it names this client's configuration.
+func RememberedNote(req *AskRequest) string {
+	if req.GetPersistentKey() == "" || req.GetSecret() != nil {
+		return ""
+	}
+	return "Your answer will be remembered in " + promptAnswersFile + "."
 }
 
 // RequesterText names who asks, e.g. `agent "worker", module "keeper",
@@ -243,10 +374,16 @@ type rememberedAnswer struct {
 	Boolean *bool   `json:"boolean,omitempty"`
 	Text    *string `json:"text,omitempty"`
 	Choice  *string `json:"choice,omitempty"`
+	// Other and Notes complete a choice answered with an AskChoiceAnswer.
+	Other *string `json:"other,omitempty"`
+	Notes *string `json:"notes,omitempty"`
 }
 
+// rememberedAnswers is the whole file. Each answer is kept as it was
+// written, and only the one asked for decoded, so rewriting the file keeps
+// what a later client remembered in fields this one does not know.
 type rememberedAnswers struct {
-	Answers map[string]rememberedAnswer `json:"answers"`
+	Answers map[string]json.RawMessage `json:"answers"`
 }
 
 // not threadsafe, must be holding promptMutex
@@ -262,7 +399,7 @@ func loadAnswers() (*rememberedAnswers, error) {
 		}
 	}
 	if answers.Answers == nil {
-		answers.Answers = map[string]rememberedAnswer{}
+		answers.Answers = map[string]json.RawMessage{}
 	}
 	return answers, nil
 }
@@ -273,17 +410,27 @@ func loadAnswer(key string) (*AskResponse, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	a, ok := answers.Answers[key]
+	raw, ok := answers.Answers[key]
 	if !ok {
 		return nil, false, nil
+	}
+	var a rememberedAnswer
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return nil, false, nil //nolint:nilerr // not an answer this client understands: ask
+	}
+	deref := func(s *string) string {
+		if s == nil {
+			return ""
+		}
+		return *s
 	}
 	switch {
 	case a.Boolean != nil:
 		return &AskResponse{Answer: &AskResponse_Boolean{Boolean: *a.Boolean}}, true, nil
 	case a.Text != nil:
 		return &AskResponse{Answer: &AskResponse_Text{Text: *a.Text}}, true, nil
-	case a.Choice != nil:
-		return &AskResponse{Answer: &AskResponse_Choice{Choice: *a.Choice}}, true, nil
+	case a.Choice != nil, a.Other != nil:
+		return NewChoiceAnswer(deref(a.Choice), deref(a.Other), deref(a.Notes)), true, nil
 	}
 	return nil, false, nil
 }
@@ -298,6 +445,16 @@ func storeAnswer(key string, resp *AskResponse) error {
 		a.Text = &answer.Text
 	case *AskResponse_Choice:
 		a.Choice = &answer.Choice
+	case *AskResponse_ChoiceAnswer:
+		choice, other, notes := ChoiceAnswerOf(resp)
+		if other != "" {
+			a.Other = &other
+		} else {
+			a.Choice = &choice
+		}
+		if notes != "" {
+			a.Notes = &notes
+		}
 	default:
 		// Secrets, and anything unknown, are never remembered.
 		return nil
@@ -306,7 +463,11 @@ func storeAnswer(key string, resp *AskResponse) error {
 	if err != nil {
 		return err
 	}
-	answers.Answers[key] = a
+	entry, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	answers.Answers[key] = entry
 	data, err := json.MarshalIndent(answers, "", "  ")
 	if err != nil {
 		return err

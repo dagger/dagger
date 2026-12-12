@@ -17,7 +17,6 @@ import (
 	"github.com/dagger/dagger/util/cleanups"
 	"github.com/muesli/termenv"
 	"github.com/pkg/browser"
-	"github.com/vito/go-interact/interact"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -194,7 +193,7 @@ func (fe *frontendLogs) Shell(ctx context.Context, handler ShellHandler) {
 }
 
 func (fe *frontendLogs) HandlePrompt(ctx context.Context, _, prompt string, dest any) error {
-	return interact.NewInteraction(prompt).Resolve(dest)
+	return resolveInteraction(prompt, dest)
 }
 
 func (fe *frontendLogs) HandleForm(ctx context.Context, form *huh.Form) error {

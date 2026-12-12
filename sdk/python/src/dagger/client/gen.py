@@ -16455,6 +16455,317 @@ class Port(Type):
 
 
 @typecheck
+class Prompt(Type):
+    """A question for the user, answered in the terminal of the client
+    running the session.  Select the kind of answer wanted to ask it: each
+    selection asks, unless the answer is remembered."""
+
+    async def boolean(self, *, default: bool | None = False) -> bool:
+        """Ask for a yes or no answer.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        default:
+            The answer selected to begin with, and the answer when nobody can
+            be asked (the client is not interactive).
+
+        Returns
+        -------
+        bool
+            The `Boolean` scalar type represents `true` or `false`.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("default", default, False),
+        ]
+        _ctx = self._select("boolean", _args)
+        return await _ctx.execute(bool)
+
+    def choice(
+        self,
+        *,
+        allow_other: bool | None = False,
+        allow_notes: bool | None = False,
+    ) -> "PromptAnswer":
+        """Ask for one of the choices offered with withChoice; at least two are
+        needed.
+
+        The answers are remembered per set of choices: another set of choices
+        is another question.
+
+        When nobody can be asked (the client is not interactive), the
+        recommended choice is the answer; without one, this is an error.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        allow_other:
+            Let the user answer in their own words instead of making a choice.
+        allow_notes:
+            Let the user attach notes to their answer.
+        """
+        _args = [
+            Arg("allowOther", allow_other, False),
+            Arg("allowNotes", allow_notes, False),
+        ]
+        _ctx = self._select("choice", _args)
+        return PromptAnswer(_ctx)
+
+    async def id(self) -> str:
+        """A unique identifier for this Prompt.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    def secret(self, *, multiline: bool | None = False) -> "Secret":
+        """Ask for a secret value, masking the user's input.
+
+        The answer is never remembered beyond the session. When nobody can be
+        asked (the client is not interactive), this is an error.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        multiline:
+            Accept several lines.
+        """
+        _args = [
+            Arg("multiline", multiline, False),
+        ]
+        _ctx = self._select("secret", _args)
+        return Secret(_ctx)
+
+    async def string(
+        self,
+        *,
+        default: str | None = "",
+        multiline: bool | None = False,
+    ) -> str:
+        """Ask for a text answer.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        default:
+            The text the answer starts with, and the answer when nobody can be
+            asked (the client is not interactive).
+        multiline:
+            Accept several lines.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args = [
+            Arg("default", default, ""),
+            Arg("multiline", multiline, False),
+        ]
+        _ctx = self._select("string", _args)
+        return await _ctx.execute(str)
+
+    def with_choice(
+        self,
+        id: str,
+        label: str,
+        *,
+        description: str | None = "",
+        recommended: bool | None = False,
+    ) -> Self:
+        """Offer one more choice to answer with, after those already offered.
+
+        The choices are only asked for by choice: the other kinds of answer
+        take none.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        id:
+            What identifies the choice in the answer; unique among the
+            choices.
+        label:
+            The choice, as shown to the user.
+        description:
+            What choosing it means, shown beneath the label.
+        recommended:
+            Recommend this choice, which is marked so and selected to begin
+            with. At most one choice is recommended.
+            It is the answer when nobody can be asked (the client is not
+            interactive).
+        """
+        _args = [
+            Arg("id", id),
+            Arg("label", label),
+            Arg("description", description, ""),
+            Arg("recommended", recommended, False),
+        ]
+        _ctx = self._select("withChoice", _args)
+        return Prompt(_ctx)
+
+    def with_(self, cb: Callable[["Prompt"], "Prompt"]) -> "Prompt":
+        """Call the provided callable with current Prompt.
+
+        This is useful for reusability and readability by not breaking the calling chain.
+        """
+        return cb(self)
+
+
+@typecheck
+class PromptAnswer(Type):
+    """The user's answer to a question with choices."""
+
+    async def choice(self) -> str:
+        """The ID of the choice made, or an empty string when the user answered
+        in their own words (other).
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("choice", _args)
+        return await _ctx.execute(str)
+
+    async def id(self) -> str:
+        """A unique identifier for this PromptAnswer.
+
+        Note
+        ----
+        This is lazily evaluated, no operation is actually run.
+
+        Returns
+        -------
+        str
+            The `ID` scalar type represents a unique identifier, often used to
+            refetch an object or as key for a cache. The ID type appears in a
+            JSON response as a String; however, it is not intended to be
+            human-readable. When expected as an input type, any string (such
+            as `"4"`) or integer (such as `4`) input value will be accepted as
+            an ID.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("id", _args)
+        return await _ctx.execute(str)
+
+    async def notes(self) -> str:
+        """Notes the user attached to their answer; may be empty.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("notes", _args)
+        return await _ctx.execute(str)
+
+    async def other(self) -> str:
+        """The user's answer in their own words, instead of a choice; an empty
+        string when they made one.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("other", _args)
+        return await _ctx.execute(str)
+
+
+@typecheck
 class Query(Root):
     """The root of the DAG."""
 
@@ -17036,6 +17347,47 @@ class Query(Root):
         ]
         _ctx = self._select("node", _args)
         return await _ctx.execute_object(_NodeClient)
+
+    def prompt(
+        self,
+        message: str,
+        *,
+        key: str | None = None,
+    ) -> Prompt:
+        """Ask the user a question.
+
+        Nothing is asked until an answer is selected from the returned Prompt,
+        in the terminal of the client running the session, which shows who
+        asks: the agent, module and function, as the engine knows them.
+
+        Answers are remembered for the session, per asking module, message and
+        kind of answer (and, for a choice, the choices offered).
+
+        A module function that asks is never reused for another call. Calls on
+        an object it returns are cached by the function call, though: a
+        function returning an object built from an answer should declare a
+        per-session (or never) cache policy, so another session gets its own.
+
+        .. caution::
+            Experimental: Prompt APIs are likely to change.
+
+        Parameters
+        ----------
+        message:
+            The question, as Markdown.
+        key:
+            Remember answers beyond the session under this key, in the user's
+            configuration (prompt-answers.json in Dagger's configuration
+            directory, where they can be removed), for the asking module only.
+            The user is told so when asked.
+            Only modules loaded from git are remembered so; secrets never are.
+        """
+        _args = [
+            Arg("message", message),
+            Arg("key", key, None),
+        ]
+        _ctx = self._select("prompt", _args)
+        return Prompt(_ctx)
 
     def schema(self, json: JSON) -> "Schema":
         """Load a GraphQL introspection schema for merging.
@@ -21625,6 +21977,8 @@ __all__ = [
     "Platform",
     "Port",
     "PortForward",
+    "Prompt",
+    "PromptAnswer",
     "Query",
     "RegistryProtocol",
     "RemoteGitMirror",
