@@ -201,11 +201,13 @@ dagger generate -y
 
 Run the command from the first step again. It runs without the `dagger.json` notice.
 
+A PHP module written for the built-in 0.x runtime moves to the generated entrypoint at this step. Generation refuses a module that cannot move, such as one whose `source` is a subdirectory, and names the reason. Follow [Migrate from the built-in PHP runtime](../reference/sdks/php.mdx#migrate-from-the-built-in-php-runtime), then generate again.
+
 Commit the migration:
 
 - `dagger.toml`, the workspace configuration
 - `dagger-module.toml` in place of `dagger.json`, for each migrated module
-- The generated code, such as `dagger.gen.go` and `internal/dagger/` for a Go module, and the `.gitignore` that no longer excludes it
+- The generated code, such as `dagger.gen.go` and `internal/dagger/` for a Go module or `sdk/` and `composer.lock` for a PHP module, and the `.gitignore` that no longer excludes it
 - `dagger.lock`, which pins the images and Git refs the workspace uses
 
 Run `dagger generate` again after each change to a module, and commit the result.
