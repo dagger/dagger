@@ -267,6 +267,29 @@ func testWorkspaceGitCheckoutReuse(t *testing.T, discard bool, order string) {
 	require.NotSame(t, shallow.Self(), discarded1.Self())
 }
 
+func TestWorkspaceModulesWithoutConfig(t *testing.T) {
+	ctx := t.Context()
+	srv, err := dagql.NewServer(ctx, &core.Query{})
+	require.NoError(t, err)
+	srv.InstallObject(dagql.NewClass[*core.Workspace](srv))
+	ws := objectResult(t, srv, "workspace", &core.Workspace{})
+	s := &workspaceSchema{}
+
+	modules, err := s.modules(ctx, ws, struct{}{})
+	require.NoError(t, err)
+	require.NotNil(t, modules)
+	require.Empty(t, modules)
+
+	args := struct{ Name string }{Name: "example"}
+	_, err = s.module(ctx, ws, args)
+	require.EqualError(t, err, `module "example" is not installed in the workspace`)
+
+	env := "dev"
+	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{WorkspaceEnv: &env})
+	_, err = s.module(ctx, ws, args)
+	require.EqualError(t, err, `workspace env "dev" requires dagger.toml`)
+}
+
 func TestWorkspaceExportBaseCandidate(t *testing.T) {
 	for _, scenario := range []string{"matching origin", "matching no remote", "matching implicit origin", "origin mismatch", "extra remote", "sha256", "diverged", "rewritten", "routing mismatch", "push mismatch", "live", "mutable ref", "unevaluated", "remote backend", "directory", "overlay"} {
 		t.Run(scenario, func(t *testing.T) {
