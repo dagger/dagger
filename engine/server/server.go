@@ -110,6 +110,11 @@ type Server struct {
 	// hand it, so each session need not probe.
 	cloudReach cloudReachability
 
+	// agentIndex is the engine-wide index of live agents by handle, shared by
+	// every session's agent registry so any client holding a handle can
+	// address the agent (Query.agent). Nil disables cross-session lookup.
+	agentIndex *core.AgentIndex
+
 	//
 	// state directory/db paths
 	//
@@ -326,6 +331,8 @@ func NewServer(ctx context.Context, opts *NewServerOpts) (*Server, error) {
 		stateDiscarded: cfg.State.Discarded,
 
 		locker: locker.New(),
+
+		agentIndex: core.NewAgentIndex(),
 	}
 	if opts.EngineEvents != nil {
 		srv.engineEventExport = opts.EngineEvents

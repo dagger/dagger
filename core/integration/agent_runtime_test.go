@@ -2811,6 +2811,85 @@ func (AgentRuntimeSuite) TestRuntimeVerbsRequireRuntime(ctx context.Context, t *
 	}
 }
 
+// TestCrossSessionLookup covers Query.agent(handle:): a client of one engine
+// session addresses, by handle, a live agent spawned in another. The message
+// it sends is consumed by the agent's loop in the owning session (the reply
+// lands in the owner's snapshot), and the agent disappears from lookup when
+// that session closes.
+func (AgentRuntimeSuite) TestCrossSessionLookup(ctx context.Context, t *testctx.T) {
+	if _, nested := os.LookupEnv("DAGGER_SESSION_PORT"); nested {
+		t.Skip("needs two independent engine sessions")
+	}
+	owner := connect(ctx, t)
+	caller := connect(ctx, t)
+
+	const (
+		prompt = "a task from another session"
+		reply  = "done, from the owning session"
+	)
+	model := cannedRecordingModel(ctx, t, owner, sdkcore.NewQuery(owner).LLM().
+		WithPrompt(prompt).
+		WithResponse([]sdkcore.LLMContentBlockInput{
+			{Kind: sdkcore.LLMContentBlockKindText, Text: reply},
+		}))
+	h := spawnAgent(ctx, t, owner, spawnOpts{model: model, name: "factory-worker"})
+	handle := h.mustRun(ctx, t, `handle`).Get("handle").String()
+	require.NotEmpty(t, handle)
+
+	lookup := func(c *dagger.Client, handle, selection string) (gjson.Result, error) {
+		res := map[string]any{}
+		if err := c.Do(ctx,
+			&dagger.Request{
+				Query:     fmt.Sprintf(`query($handle: String!) { agent(handle: $handle) { %s } }`, selection),
+				Variables: map[string]any{"handle": handle},
+			},
+			&dagger.Response{Data: &res},
+		); err != nil {
+			return gjson.Result{}, err
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return gjson.Result{}, err
+		}
+		return gjson.Get(string(raw), "agent"), nil
+	}
+
+	// A handle that names no live agent fails instead of reading as IDLE.
+	_, err := lookup(caller, "bogus-"+rand.Text(), `state`)
+	require.ErrorContains(t, err, "no live agent")
+
+	out, err := lookup(caller, handle, `name state`)
+	require.NoError(t, err)
+	require.Equal(t, "factory-worker", out.Get("name").String())
+	require.Equal(t, "IDLE", out.Get("state").String())
+
+	// Send from the caller's session; the turn runs in the owner's.
+	out, err = lookup(caller, handle, fmt.Sprintf(`send(message: %q)`, prompt))
+	require.NoError(t, err)
+	msgID := out.Get("send").String()
+	require.NotEmpty(t, msgID)
+	callerView := &agentHandle{c: caller}
+	msg, err := callerView.msgRun(ctx, t, msgID, `delivery response`)
+	require.NoError(t, err)
+	require.Equal(t, "STARTED", msg.Get("delivery").String())
+	require.Equal(t, reply, msg.Get("response").String())
+
+	transcript, lastReply := h.snapshot(ctx, t)
+	require.Contains(t, transcript, prompt)
+	require.Equal(t, reply, lastReply)
+
+	// The owner's session-bound conversation is not handed across.
+	_, err = lookup(caller, handle, `snapshot { lastReply }`)
+	require.ErrorContains(t, err, "not supported yet")
+
+	// The agent lives and dies with its session.
+	require.NoError(t, owner.Close())
+	require.Eventually(t, func() bool {
+		_, err := lookup(caller, handle, `state`)
+		return err != nil && strings.Contains(err.Error(), "no live agent")
+	}, 30*time.Second, 100*time.Millisecond)
+}
+
 // TestRehydratePublishesIdentity covers §4.5: telemetry is the directory
 // (async-agents §3.3), so an agent that is restored but not started has to
 // publish its identity or it is invisible — and an agent a client cannot see

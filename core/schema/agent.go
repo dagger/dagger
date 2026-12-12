@@ -11,9 +11,12 @@ import (
 // agentSchema installs the Agent type: the async evaluation-loop entity of
 // hack/designs/async-agents.md. Agent instances are created by LLM.spawn
 // (minted, or restored under a supplied handle) and addressed through the
-// pure LLM.agent(handle:) lookup (core/schema/llm.go); this file installs the
-// type's lifecycle fields, all of which operate on the session-scoped runtime
-// registry (core.AgentRuntimes) rather than on the value.
+// pure LLM.agent(handle:) lookup (core/schema/llm.go) or the checked,
+// cross-session Query.agent(handle:); this file installs the type's lifecycle
+// fields, all of which operate on the session-scoped runtime registry
+// (core.AgentRuntimes) rather than on the value. A Query.agent value is
+// pinned to the registry it was resolved in (core.Agent.Incarnation), which
+// may be another session's, reached through the engine-wide core.AgentIndex.
 type agentSchema struct{}
 
 var _ SchemaResolvers = &agentSchema{}
@@ -32,6 +35,31 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			}
 			return agents.Reference(ctx, args.Handle)
 		}).View(AfterVersion("v1.0.0-0")),
+		// The cached constructor Query.agent pins its result through, like
+		// __agentReference but resolving other sessions' live agents too.
+		// The incarnation names the registry the lookup resolved, so the
+		// value (and its ID) is pinned to that one runtime.
+		dagql.NodeFunc("__agentLookup", func(ctx context.Context, _ dagql.ObjectResult[*core.Query], args struct {
+			Handle      string
+			Incarnation string
+		}) (dagql.ObjectResult[*core.Agent], error) {
+			agents, err := agentRuntimes(ctx)
+			if err != nil {
+				return dagql.ObjectResult[*core.Agent]{}, err
+			}
+			return agents.LookupReference(ctx, args.Handle, args.Incarnation)
+		}).View(AfterVersion("v1.0.0-0")),
+		dagql.NodeFunc("agent", s.lookup).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Checks the engine's live agent runtimes on every call.").
+			View(AfterVersion("v1.0.0-0")).
+			Doc(`Look up a live agent by its runtime handle, in this session or any other session of the engine.`,
+				`The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.`,
+				`The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.`,
+				`Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.`).
+			Args(
+				dagql.Arg("handle").Doc("The opaque runtime handle minted by the spawn that created the agent."),
+			),
 	}.Install(srv)
 
 	dagql.Fields[*core.Agent]{
@@ -57,10 +85,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// client tell whether a rostered agent is one it already drives —
 		// the correlation focus needs — and it grants nothing extra: you
 		// still need the handle to ask, so §3.3's capability model holds.
+		// The handle IS that capability: Query.agent(handle:) addresses the
+		// live agent from any session of the engine.
 		dagql.Func("handle", s.handle).
 			Experimental("Agent APIs are likely to change.").
 			Doc(`The opaque runtime handle minted by the spawn that created this agent.`,
-				`It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.`),
+				`It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.`,
+				`The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.`),
 
 		dagql.NodeFunc("state", s.state).
 			Experimental("Agent APIs are likely to change.").
@@ -75,9 +106,13 @@ func (s agentSchema) Install(srv *dagql.Server) {
 				`The snapshot holds the completed prefix — send or resume retries from it.`),
 
 		// Public Agent IDs carry their fixed seed. Handle-only references read
-		// it from the runtime, after initial composition has completed.
+		// it from the runtime, after initial composition has completed. Not
+		// cached: a Query.agent value is shared by every session that looked
+		// up the same runtime, and only the owner may read its seed, so the
+		// answer depends on the caller, not just the receiver.
 		dagql.NodeFunc("seed", s.seed).
 			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
 			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
 				`Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.`,
 				`For an agent restored under a handle, this is the conversation it was restored from.`),
@@ -108,8 +143,9 @@ func (s agentSchema) Install(srv *dagql.Server) {
 		// evidence is read by AgentMessage.delivery, not copied onto this value,
 		// so the same chain always denotes the same handle without freezing its
 		// current runtime state. The chain is per-session by construction (every
-		// Agent descends from Query.llm's PerSessionInput), so the cached handle
-		// can never leak across sessions. Caching is also what makes send's
+		// Agent descends from Query.llm's PerSessionInput, or from a reference
+		// bound to the session that resolved it), so the cached handle can
+		// never leak across sessions. Caching is also what makes send's
 		// re-exec pinning cheap: re-loading a pinned ID replays
 		// …agent(handle:…)!message(ref:…) and lands on the same cached instance.
 		dagql.NodeFunc("message", s.message).
@@ -202,6 +238,50 @@ func (s agentSchema) Install(srv *dagql.Server) {
 	core.AgentMessageDeliveries.Install(srv, AfterVersion("v1.0.0-0"))
 }
 
+// lookup is Query.agent: the checked, cross-session lookup. It re-checks
+// liveness on every call (the field is not cached), then pins its result's
+// identity through the cached __agentLookup constructor so imperative verbs
+// can return the agent's ID.
+func (s agentSchema) lookup(ctx context.Context, _ dagql.ObjectResult[*core.Query], args struct {
+	Handle string
+}) (res dagql.ObjectResult[*core.Agent], _ error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return res, err
+	}
+	rt, err := agents.Lookup(args.Handle)
+	if err != nil {
+		return res, err
+	}
+	return agentLookup(ctx, args.Handle, rt.Incarnation())
+}
+
+func agentLookup(ctx context.Context, handle, incarnation string) (res dagql.ObjectResult[*core.Agent], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return res, err
+	}
+	err = srv.Select(ctx, srv.Root(), &res, dagql.Selector{
+		Field: "__agentLookup",
+		Args: []dagql.NamedInput{
+			{Name: "handle", Value: dagql.String(handle)},
+			{Name: "incarnation", Value: dagql.String(incarnation)},
+		},
+	})
+	return res, err
+}
+
+// agentNotLive is the error for a value from the checked lookup whose pinned
+// runtime is gone: it named another session's agent, and that session has
+// ended. Projecting IDLE from that absence would report a dead agent as
+// healthy. Other values keep projecting from absence.
+func agentNotLive(agent dagql.ObjectResult[*core.Agent]) error {
+	if agent.Self().Incarnation == "" {
+		return nil
+	}
+	return core.ErrNoLiveAgent(agent.Self().Handle)
+}
+
 func (s agentSchema) parent(ctx context.Context, agent dagql.ObjectResult[*core.Agent], _ struct{}) (dagql.Nullable[dagql.ObjectResult[*core.Agent]], error) {
 	var result dagql.Nullable[dagql.ObjectResult[*core.Agent]]
 	agents, err := agentRuntimes(ctx)
@@ -213,10 +293,20 @@ func (s agentSchema) parent(ctx context.Context, agent dagql.ObjectResult[*core.
 		return result, err
 	}
 	if !found {
+		if err := agentNotLive(agent); err != nil {
+			return result, err
+		}
 		return result, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Handle)
 	}
 	if handle := rt.ParentHandle(); handle != "" {
-		parent, err := core.AgentReference(ctx, handle)
+		var parent dagql.ObjectResult[*core.Agent]
+		if agents.Owns(rt) {
+			parent, err = core.AgentReference(ctx, handle)
+		} else {
+			// Lineage lives in the owning session's registry; the parent is
+			// another of its agents, reached the same way.
+			parent, err = agentLookup(ctx, handle, rt.Incarnation())
+		}
 		if err != nil {
 			return result, err
 		}
@@ -269,6 +359,12 @@ func (s agentSchema) state(ctx context.Context, parent dagql.ObjectResult[*core.
 		// spawn, which creates the entry it names. The projected state of
 		// that absence is IDLE: mailbox empty, no turn open. Runtime verbs
 		// still reject the handle: only spawn may create the entry.
+		//
+		// A seed-free reference is different: it was resolved against a
+		// live entry, so its absence means the owning session ended.
+		if err := agentNotLive(parent); err != nil {
+			return "", err
+		}
 		return core.AgentStateIdle, nil
 	}
 	return rt.State(), nil
@@ -286,7 +382,7 @@ func (s agentSchema) loopError(ctx context.Context, parent dagql.ObjectResult[*c
 		return "", err
 	}
 	if !found {
-		return "", nil
+		return "", agentNotLive(parent)
 	}
 	return rt.LoopError(), nil
 }
@@ -304,7 +400,14 @@ func (s agentSchema) seed(ctx context.Context, parent dagql.ObjectResult[*core.A
 		return dagql.ObjectResult[*core.LLM]{}, err
 	}
 	if found {
+		if !agents.Owns(rt) {
+			// The seed is a value of the owning session.
+			return dagql.ObjectResult[*core.LLM]{}, core.ErrForeignAgent("seed")
+		}
 		return rt.Seed()
+	}
+	if err := agentNotLive(parent); err != nil {
+		return dagql.ObjectResult[*core.LLM]{}, err
 	}
 	return dagql.ObjectResult[*core.LLM]{}, fmt.Errorf("agent %q has no runtime entry in this session", parent.Self().Handle)
 }
@@ -319,8 +422,16 @@ func (s agentSchema) snapshot(ctx context.Context, parent dagql.ObjectResult[*co
 		return res, err
 	}
 	if !found {
+		if err := agentNotLive(parent); err != nil {
+			return res, err
+		}
 		// Never started: the last committed conversation is the seed.
 		return parent.Self().Seed, nil
+	}
+	if !agents.Owns(rt) {
+		// The snapshot is a value of the owning session, bound to its
+		// session resources.
+		return res, core.ErrForeignAgent("snapshot")
 	}
 	return rt.ComposedSnapshot()
 }
@@ -421,7 +532,7 @@ func (s agentSchema) resume(ctx context.Context, parent dagql.ObjectResult[*core
 	if err != nil {
 		return res, err
 	}
-	if err := rt.Resume(ctx); err != nil {
+	if err := agents.Resume(ctx, rt); err != nil {
 		return res, err
 	}
 	return agentSelfID(ctx, parent)
@@ -515,7 +626,7 @@ func (s agentSchema) beginEdit(ctx context.Context, parent dagql.ObjectResult[*c
 	if err != nil {
 		return dagql.ObjectResult[*core.LLM]{}, err
 	}
-	rt, err := agents.Require(ctx, parent)
+	rt, err := agents.RequireOwned(ctx, parent, "a conversation edit")
 	if err != nil {
 		return dagql.ObjectResult[*core.LLM]{}, err
 	}
@@ -530,7 +641,7 @@ func (s agentSchema) commitEdit(ctx context.Context, parent dagql.ObjectResult[*
 	if err != nil {
 		return res, err
 	}
-	rt, err := agents.Require(ctx, parent)
+	rt, err := agents.RequireOwned(ctx, parent, "a conversation edit")
 	if err != nil {
 		return res, err
 	}
@@ -559,7 +670,7 @@ func (s agentSchema) abortEdit(ctx context.Context, parent dagql.ObjectResult[*c
 	if err != nil {
 		return res, err
 	}
-	rt, err := agents.Require(ctx, parent)
+	rt, err := agents.RequireOwned(ctx, parent, "a conversation edit")
 	if err != nil {
 		return res, err
 	}
