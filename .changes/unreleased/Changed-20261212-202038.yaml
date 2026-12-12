@@ -1,0 +1,12 @@
+kind: Changed
+body: |
+  The remote cache prefetches large blobs and packs about twice as fast
+
+  The engine reads a large blob with up to 8 ranged requests instead of 4,
+  keeps 8 requests in flight for each prefetch job of large blobs, and reads 8
+  packs at once instead of 4. Against S3, a prefetch of large blobs takes 42–48%
+  less time and one of packs 49–62% less, for about a third more CPU per byte on
+  large blobs and up to about 210 MiB more memory while it runs.
+time: 2026-12-12T20:20:00Z
+custom:
+    Author: sipsma
