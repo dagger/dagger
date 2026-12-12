@@ -39,16 +39,9 @@ func (s mcpServer) genMcpToolHandler(tool LLMTool) mcpserver.ToolHandlerFunc {
 			return nil, fmt.Errorf("[dagger] expected MCP request method \"tools/call\" but received %q", request.Method)
 		}
 
-		result, err := tool.Call(ctx, request.Params.Arguments)
-		// TODO: differentiate user module's error from dagger error for better error message
-		if err != nil {
-			res := mcp.NewToolResultText(s.env.toolErrorResponse(ctx, err))
-			res.IsError = true
-			return res, nil
-		}
-		res, err := mcpToolResult(result)
-		if err != nil {
-			return nil, err
+		res, failed, err := s.callTool(ctx, tool, request.Params.Arguments)
+		if err != nil || failed {
+			return res, err
 		}
 
 		if err := s.setTools(ctx); err != nil {
@@ -57,6 +50,34 @@ func (s mcpServer) genMcpToolHandler(tool LLMTool) mcpserver.ToolHandlerFunc {
 
 		return res, nil
 	}
+}
+
+// callTool runs a tool for an MCP client and converts its result, reporting
+// whether the tool itself failed. The result is scrubbed of the session's
+// resolved secrets, as a conversation's tool results are (see
+// MCP.CallContent). Fails closed: without the set, nothing is returned.
+func (s mcpServer) callTool(ctx context.Context, tool LLMTool, args any) (_ *mcp.CallToolResult, failed bool, _ error) {
+	secrets, err := currentSessionSecrets(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("[dagger] session secrets: %w", err)
+	}
+
+	result, err := tool.Call(ctx, args)
+	// TODO: differentiate user module's error from dagger error for better error message
+	if err != nil {
+		res := mcp.NewToolResultText(secrets.Scrub(s.env.toolErrorResponse(ctx, err)))
+		res.IsError = true
+		return res, true, nil
+	}
+	res, err := mcpToolResult(result)
+	if err != nil {
+		return nil, false, err
+	}
+	res, err = scrubMCPToolResult(res, secrets)
+	if err != nil {
+		return nil, false, err
+	}
+	return res, false, nil
 }
 
 // mcpToolResult preserves native MCP content crossing the client/server SDK
@@ -160,6 +181,95 @@ func mcpContentResult(blocks []*LLMContentBlock) (*mcp.CallToolResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// scrubMCPToolResult returns result with secrets scrubbed from its text: text
+// content, embedded text resources and structured content. Media is left
+// alone, as in a conversation's tool results. A nil set scrubs nothing.
+func scrubMCPToolResult(result *mcp.CallToolResult, secrets *SessionSecrets) (*mcp.CallToolResult, error) {
+	if secrets == nil || result == nil {
+		return result, nil
+	}
+	scrubbed := *result
+	scrubbed.Content = make([]mcp.Content, len(result.Content))
+	for i, content := range result.Content {
+		switch c := content.(type) {
+		case mcp.TextContent:
+			c.Text = secrets.Scrub(c.Text)
+			content = c
+		case *mcp.TextContent:
+			cp := *c
+			cp.Text = secrets.Scrub(cp.Text)
+			content = &cp
+		case mcp.EmbeddedResource:
+			c.Resource = scrubMCPResourceContents(c.Resource, secrets)
+			content = c
+		case *mcp.EmbeddedResource:
+			cp := *c
+			cp.Resource = scrubMCPResourceContents(cp.Resource, secrets)
+			content = &cp
+		}
+		scrubbed.Content[i] = content
+	}
+	if result.StructuredContent != nil {
+		// Scrub the decoded strings, not the encoded JSON, where a secret
+		// with a quote or a control character is escaped and wouldn't match.
+		data, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			return nil, fmt.Errorf("[dagger] marshal structured tool result: %w", err)
+		}
+		var structured any
+		if err := json.Unmarshal(data, &structured); err != nil {
+			return nil, fmt.Errorf("[dagger] decode structured tool result: %w", err)
+		}
+		if clean, changed := scrubJSONStrings(structured, secrets); changed {
+			scrubbed.StructuredContent = clean
+		}
+	}
+	return &scrubbed, nil
+}
+
+// scrubJSONStrings scrubs secrets from every string, keys included, of a
+// decoded JSON value, reporting whether anything changed.
+func scrubJSONStrings(v any, secrets *SessionSecrets) (any, bool) {
+	switch v := v.(type) {
+	case string:
+		clean := secrets.Scrub(v)
+		return clean, clean != v
+	case []any:
+		changed := false
+		out := make([]any, len(v))
+		for i, item := range v {
+			var c bool
+			out[i], c = scrubJSONStrings(item, secrets)
+			changed = changed || c
+		}
+		return out, changed
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			cleanKey := secrets.Scrub(key)
+			cleanItem, c := scrubJSONStrings(item, secrets)
+			out[cleanKey] = cleanItem
+			changed = changed || c || cleanKey != key
+		}
+		return out, changed
+	}
+	return v, false
+}
+
+func scrubMCPResourceContents(resource mcp.ResourceContents, secrets *SessionSecrets) mcp.ResourceContents {
+	switch r := resource.(type) {
+	case mcp.TextResourceContents:
+		r.Text = secrets.Scrub(r.Text)
+		return r
+	case *mcp.TextResourceContents:
+		cp := *r
+		cp.Text = secrets.Scrub(cp.Text)
+		return &cp
+	}
+	return resource
 }
 
 func (s mcpServer) convertToMcpTools(llmTools []LLMTool) ([]mcpserver.ServerTool, error) {
