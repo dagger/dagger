@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/dagger/dagger/internal/fsutil"
@@ -367,16 +368,20 @@ func (s syncedInfo) Digest() digest.Digest { return s.dgst }
 // syncEntry hands HandleChange the entry at rel of root, as a sync does. The
 // digest of a file is of its content. That of a hard link is of the link's stat,
 // which the sender sends with no size, and nothing of the content.
-func syncEntry(t *testing.T, cc *cacheContext, root, rel, linkname string) {
+func syncEntry(t *testing.T, cc *cacheContext, root, rel, hardLinkTo string) {
 	t.Helper()
 	fp := filepath.Join(root, rel)
 	fi, err := os.Lstat(fp)
 	assert.NilError(t, err)
 	stat := &fstypes.Stat{Path: rel, Mode: uint32(fi.Mode()), Size_: fi.Size(), ModTime: fi.ModTime().UnixNano()}
 	assert.NilError(t, setUnixOpt(fp, fi, stat))
+	if fi.Mode()&os.ModeSymlink != 0 {
+		stat.Linkname, err = os.Readlink(fp)
+		assert.NilError(t, err)
+	}
 	var dgst digest.Digest
-	if linkname != "" {
-		stat.Linkname = linkname
+	if hardLinkTo != "" {
+		stat.Linkname = hardLinkTo
 		stat.Size_ = 0
 		entry := *stat
 		entry.Xattrs = nil
@@ -390,44 +395,65 @@ func syncEntry(t *testing.T, cc *cacheContext, root, rel, linkname string) {
 	assert.NilError(t, cc.HandleChange(fsutil.ChangeKindAdd, "/"+rel, syncedInfo{&statInfo{stat}, dgst}, nil))
 }
 
-// The digest of a hard link that a sync did not find the source of is of the
-// link's stat alone, which two files with other content share, and no filter
-// answers from it. The digest of one whose source it found is the source's, and
-// is answered.
-func TestChecksumFilteredRefusesAHardLinkWhoseSourceWasNotFound(t *testing.T) {
+// A hard link's record is answered when a sync found its source, and not when it
+// did not: the digest the link comes with is of its stat alone, which two files
+// with other content share. The link names its source by a path relative to the
+// root of the tree, and the source is not found by a name that leaves the tree,
+// or one that names a symlink or a directory, however late the entries arrive.
+// Every other entry is answered whatever the link is.
+func TestChecksumFilteredOfAHardLink(t *testing.T) {
 	ctx := context.Background()
 	src := t.TempDir()
 	assert.NilError(t, os.Chmod(src, 0o755))
 	writeFile(t, src, "a", "content of a")
 	assert.NilError(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
 	writeFile(t, src, "c", "content of c")
+	writeFile(t, src, "other/x", "content of x")
+	assert.NilError(t, os.Symlink("a", filepath.Join(src, "link")))
 
 	for _, tc := range []struct {
 		name string
-		// linkname is where the sync says b links to: relative to the root it
-		// syncs, or to a root above it, as with a directory imported from a
-		// repository.
+		// linkname is the name the sync gives for the source of b.
 		linkname string
-		found    bool
+		// linkFirst is whether b is handed over before the entries.
+		linkFirst bool
+		// answered is whether a filter that selects b is answered.
+		answered bool
 	}{
-		{"the source is at the name the link gives", "a", true},
-		{"the source is not at the name the link gives", "sub/a", false},
+		{"the source is at the name", "a", false, true},
+		{"the source is handed over after the link", "a", true, true},
+		{"no entry is at the name", "sub/a", false, false},
+		{"the name leaves the tree", "../a", false, false},
+		{"the name leaves the tree before the entries", "../a", true, false},
+		{"a symlink is at the name", "link", false, false},
+		{"a symlink is handed over after the link", "link", true, false},
+		{"a directory is at the name", "other", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc := newTestCacheContext(t)
+			if tc.linkFirst {
+				syncEntry(t, cc, src, "b", tc.linkname)
+			}
+			syncEntry(t, cc, src, "other", "")
 			syncEntry(t, cc, src, "a", "")
 			syncEntry(t, cc, src, "c", "")
-			syncEntry(t, cc, src, "b", tc.linkname)
+			syncEntry(t, cc, src, "other/x", "")
+			syncEntry(t, cc, src, "link", "")
+			if !tc.linkFirst {
+				syncEntry(t, cc, src, "b", tc.linkname)
+			}
 
 			for _, filter := range []layercopy.Filter{
 				{Include: []string{"a"}},
-				{Include: []string{"c"}},
+				{Include: []string{"c", "other"}},
+				{Include: []string{"link"}},
 				{Include: []string{"b"}},
+				{Include: []string{"a", "b"}},
 				{},
 			} {
-				selectsB := len(filter.Include) == 0 || filter.Include[0] == "b"
 				got, err := cc.checksumFiltered(ctx, bindMountable{src}, "/", filter, emptyHeader(t))
-				if selectsB && !tc.found {
+				selectsB := len(filter.Include) == 0 || slices.Contains(filter.Include, "b")
+				if selectsB && !tc.answered {
 					assert.ErrorContains(t, err, "cover its content", "%v", filter.Include)
 					continue
 				}
@@ -439,16 +465,16 @@ func TestChecksumFilteredRefusesAHardLinkWhoseSourceWasNotFound(t *testing.T) {
 	}
 }
 
-// A file record is answered only when it says its digest covers the content: a
-// scan says so, the save keeps it, and a record without it, as an engine saved
-// before the field, is not answered.
+// A file or symlink record is answered only when it says its digest covers the
+// content: a scan says so, the save keeps it, and a record without it, as an
+// engine saved before the field, is not answered.
 func TestChecksumFilteredRefusesRecordsThatDoNotSayTheyCoverTheContent(t *testing.T) {
 	ctx := context.Background()
 	src := filteredTree(t, nil)
 	md := &savedRefMetadata{saves: make(chan []byte, 8)}
 	cc, err := newCacheContext(md)
 	assert.NilError(t, err)
-	filter := layercopy.Filter{Include: []string{"pkg/x", "a.go"}}
+	filter := layercopy.Filter{Include: []string{"pkg/x", "a.go", "link"}}
 
 	// The files are read once, to make the records.
 	fileReadCounterEnable = true
@@ -475,19 +501,18 @@ func TestChecksumFilteredRefusesRecordsThatDoNotSayTheyCoverTheContent(t *testin
 	assert.NilError(t, saved.Unmarshal(<-md.saves))
 	var files int
 	for _, p := range saved.Paths {
-		if p.Record.Type == CacheRecordTypeFile && p.Record.Digest != "" {
+		if (p.Record.Type == CacheRecordTypeFile || p.Record.Type == CacheRecordTypeSymlink) && p.Record.Digest != "" {
 			files++
 			assert.Assert(t, p.Record.ContentHashed, "%q", convertKeyToPath([]byte(p.Path)))
 		}
 	}
 	assert.Assert(t, files > 0)
 
-	// Records without the field are not answered, except those of entries that
-	// are not files.
+	// Records without the field are not answered, except those of directories.
 	cc.mu.Lock()
 	txn := cc.tree.Txn()
 	cc.tree.Root().Walk(func(k []byte, cr *CacheRecord) bool {
-		if cr.Type == CacheRecordTypeFile {
+		if cr.Type == CacheRecordTypeFile || cr.Type == CacheRecordTypeSymlink {
 			old := *cr
 			old.ContentHashed = false
 			txn.Insert(k, &old)
@@ -499,9 +524,13 @@ func TestChecksumFilteredRefusesRecordsThatDoNotSayTheyCoverTheContent(t *testin
 	_, err = cc.checksumFiltered(ctx, bindMountable{src}, "/", filter, emptyHeader(t))
 	assert.ErrorContains(t, err, "cover its content")
 
-	noFiles := layercopy.Filter{Include: []string{"pkg/empty", "link", "dirlink", "dangling"}}
-	got, err := cc.checksumFiltered(ctx, bindMountable{src}, "/", noFiles, emptyHeader(t))
+	links := layercopy.Filter{Include: []string{"link", "dirlink", "dangling"}}
+	_, err = cc.checksumFiltered(ctx, bindMountable{src}, "/", links, emptyHeader(t))
+	assert.ErrorContains(t, err, "cover its content")
+
+	directories := layercopy.Filter{Include: []string{"pkg/empty"}}
+	got, err := cc.checksumFiltered(ctx, bindMountable{src}, "/", directories, emptyHeader(t))
 	assert.NilError(t, err)
-	want, _ = copyDigest(t, src, noFiles)
+	want, _ = copyDigest(t, src, directories)
 	assert.Equal(t, got, want)
 }
