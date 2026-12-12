@@ -42,6 +42,38 @@ func TestLocalCopyOnlyPaths(t *testing.T) {
 	}, got))
 }
 
+// The path of a change is in the directory the sync copies when it is that
+// directory or begins with it and a separator, as the copy's own rule is. A
+// sibling whose name begins with the directory's, as sub*x does with sub*, is
+// not in it, or what the content hasher records of the sibling would be taken
+// for what the copy holds.
+func TestCutCopyPath(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		copyPath, path string
+		want           string
+		in             bool
+	}{
+		{"sub", "sub", "", true},
+		{"sub", "sub/a", "/a", true},
+		{"a/b", "a/b/c/d", "/c/d", true},
+		{"sub*", "sub*/x/b", "/x/b", true},
+		{"sub", "other/a", "other/a", false},
+		{"sub", "sub2/a", "sub2/a", false},
+		{"sub*", "sub*x/b", "sub*x/b", false},
+		{"a/b", "a", "a", false},
+		{"a/b", "a/bc/d", "a/bc/d", false},
+	} {
+		t.Run(tc.copyPath+" "+tc.path, func(t *testing.T) {
+			t.Parallel()
+			got, in := (&localFS{copyPath: tc.copyPath}).cutCopyPath(tc.path)
+			assert.Equal(t, got, tc.want)
+			assert.Equal(t, in, tc.in)
+		})
+	}
+}
+
 // A hard link names its source by a path relative to the directory the sync
 // walks, while the content hasher's paths are relative to the directory the sync
 // copies, so the link's name is cut by that as the path of the change is, or it
@@ -74,6 +106,7 @@ func TestHandledStatCutsTheLinkNameOfThisSync(t *testing.T) {
 		{"a source outside the copy", "sub", "other/x", "other/x", 0o644, "../other/x"},
 		{"a source outside the copy that its pattern matches", "sub*", "sub!/a", "sub!/a", 0o644, "../sub!/a"},
 		{"a source in a parent of the copy", "sub/deep", "sub/a", "sub/a", 0o644, "../sub/a"},
+		{"a source in a sibling whose name begins as the copy's does", "sub*", "sub*x/a", "sub*x/a", 0o644, "../sub*x/a"},
 		{"no copy path", "", "sub/a", "sub/a", 0o644, "sub/a"},
 		{"the name of another sync's change", "", "a", "sub/a", 0o644, "a"},
 		{"the name of another sync's change, with a copy path", "sub", "sub/a", "other/a", 0o644, "/a"},
