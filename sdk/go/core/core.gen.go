@@ -12901,6 +12901,185 @@ func (r *GitRepository) AsNode() Node {
 	}
 }
 
+// A session that runs on a shared host.
+type GuestSession struct {
+	query *querybuilder.Selection
+	// refetchID is set when this object is built through a field marked
+	// @reevaluate: it fetches its ID on every use, so each use evaluates that
+	// field again.
+	refetchID bool
+
+	attached  *bool
+	clientId  *string
+	command   *string
+	hostname  *string
+	id        *ID
+	running   *bool
+	sessionId *string
+	startedAt *string
+}
+
+func (r *GuestSession) WithGraphQLQuery(q *querybuilder.Selection) *GuestSession {
+	return &GuestSession{
+		query: q,
+		// The query's origin is unknown: it may go through a field that
+		// must be reevaluated.
+		refetchID: true,
+	}
+}
+
+// withLoadedID is the GuestSession that q, a query of the node whose
+// ID is id, selects, knowing that ID (Loaded).
+func (r *GuestSession) withLoadedID(q *querybuilder.Selection, id ID) *GuestSession {
+	return &GuestSession{query: q, id: &id}
+}
+
+// A client is connected to the session.
+func (r *GuestSession) Attached(ctx context.Context) (bool, error) {
+	if r.attached != nil {
+		return *r.attached, nil
+	}
+	q := r.query.Select("attached")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The ID of the session's main client.
+func (r *GuestSession) ClientID(ctx context.Context) (string, error) {
+	if r.clientId != nil {
+		return *r.clientId, nil
+	}
+	q := r.query.Select("clientId")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The command line that started the session.
+func (r *GuestSession) Command(ctx context.Context) (string, error) {
+	if r.command != nil {
+		return *r.command, nil
+	}
+	q := r.query.Select("command")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The hostname of the client that started the session.
+func (r *GuestSession) Hostname(ctx context.Context) (string, error) {
+	if r.hostname != nil {
+		return *r.hostname, nil
+	}
+	q := r.query.Select("hostname")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// A unique identifier for this GuestSession.
+func (r *GuestSession) ID(ctx context.Context) (ID, error) {
+	if r.id != nil {
+		return *r.id, nil
+	}
+	q := r.query.Select("id")
+
+	var response ID
+
+	q = q.Bind(&response)
+	if r.refetchID {
+		return response, q.Execute(ctx)
+	}
+	return memoizedID(ctx, r.query, func() (ID, error) {
+		err := q.Execute(ctx)
+		return response, err
+	})
+}
+
+// XXX_GraphQLType is an internal function. It returns the native GraphQL type name
+func (r *GuestSession) XXX_GraphQLType() string {
+	return "GuestSession"
+}
+
+// XXX_GraphQLIDType is an internal function. It returns the native GraphQL type name for the ID of this object
+func (r *GuestSession) XXX_GraphQLIDType() string {
+	return "ID"
+}
+
+// XXX_GraphQLID is an internal function. It returns the underlying type ID
+func (r *GuestSession) XXX_GraphQLID(ctx context.Context) (string, error) {
+	id, err := r.ID(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(id), nil
+}
+
+func (r *GuestSession) MarshalJSON() ([]byte, error) {
+	id, err := r.ID(marshalCtx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(id)
+}
+
+// The session has requests in flight.
+func (r *GuestSession) Running(ctx context.Context) (bool, error) {
+	if r.running != nil {
+		return *r.running, nil
+	}
+	q := r.query.Select("running")
+
+	var response bool
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// The ID of the session.
+func (r *GuestSession) SessionID(ctx context.Context) (string, error) {
+	if r.sessionId != nil {
+		return *r.sessionId, nil
+	}
+	q := r.query.Select("sessionId")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// When the session started, in RFC3339 format.
+func (r *GuestSession) StartedAt(ctx context.Context) (string, error) {
+	if r.startedAt != nil {
+		return *r.startedAt, nil
+	}
+	q := r.query.Select("startedAt")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
+// AsNode returns this GuestSession as a Node.
+// This is a local type conversion — no GraphQL call.
+func (r *GuestSession) AsNode() Node {
+	return &NodeClient{
+		query:     r.query,
+		refetchID: r.refetchID,
+	}
+}
+
 // An internal persistent HTTP state.
 type HTTPState struct {
 	query *querybuilder.Selection
@@ -18631,6 +18810,7 @@ type Query struct {
 	id               *ID
 	serveModule      *Void
 	setSessionTitle  *Void
+	shareHost        *string
 	version          *string
 }
 
@@ -19077,6 +19257,43 @@ func (r *Query) Git(url string, opts ...GitOpts) *GitRepository {
 	}
 }
 
+// List the guest sessions of the calling client's shared host.
+//
+// The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+//
+// Experimental: Host sharing APIs are likely to change.
+func (r *Query) GuestSessions(ctx context.Context) ([]GuestSession, error) {
+	q := r.query.Select("guestSessions")
+
+	q = q.Select("id")
+
+	type guestSessions struct {
+		Id ID
+	}
+
+	convert := func(fields []guestSessions) []GuestSession {
+		out := []GuestSession{}
+
+		for i := range fields {
+			val := GuestSession{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "GuestSession")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []guestSessions
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
+}
+
 // Queries the host environment.
 func (r *Query) Host() *Host {
 	q := r.query.Select("host")
@@ -19408,6 +19625,32 @@ func (r *Query) SetSessionTitle(ctx context.Context, title string) error {
 	q = q.Arg("title", title)
 
 	return q.Execute(ctx)
+}
+
+// ShareHostOpts contains options for Query.ShareHost
+type ShareHostOpts struct {
+	// Lend only these parts of the host: "files", "secrets", "network", "git", "docker", or the name of a secret provider ("op", "vault"). A guest uses its own host for the other parts. In every share, a guest keeps its own terminal, prompts and standard streams.
+	Only []string
+}
+
+// Share the calling client's host with other clients of this engine.
+//
+// The host of a client is its machine: files, secrets, sockets, network tunnels, credentials, and its user-level configuration. The engine returns the calling client's host ID, which the client proves with its host key. A client that connects with this ID runs on the shared host, as a guest: the calling client serves the host requests of the guest. The share ends when the calling client's session ends. Only a session's main client may share its host, and only one time.
+//
+// Experimental: Host sharing APIs are likely to change.
+func (r *Query) ShareHost(ctx context.Context, opts ...ShareHostOpts) (string, error) {
+	q := r.query.Select("shareHost")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `only` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Only) {
+			q = q.Arg("only", opts[i].Only)
+		}
+	}
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // Creates source map metadata.
@@ -27125,6 +27368,16 @@ func Git(url string, opts ...GitOpts) *GitRepository {
 	return root.Git(url, opts...)
 }
 
+// List the guest sessions of the calling client's shared host.
+//
+// The client that shares its host sees every guest session. A guest sees the other sessions that its own host started on the shared host, so that it can attach to them.
+//
+// Experimental: Host sharing APIs are likely to change.
+func GuestSessions(ctx context.Context) ([]GuestSession, error) {
+	root := initRoot()
+	return root.GuestSessions(ctx)
+}
+
 // Queries the host environment.
 func NewHost() *Host {
 	root := initRoot()
@@ -27229,6 +27482,16 @@ func SetSecret(name string, plaintext string) *Secret {
 func SetSessionTitle(ctx context.Context, title string) error {
 	root := initRoot()
 	return root.SetSessionTitle(ctx, title)
+}
+
+// Share the calling client's host with other clients of this engine.
+//
+// The host of a client is its machine: files, secrets, sockets, network tunnels, credentials, and its user-level configuration. The engine returns the calling client's host ID, which the client proves with its host key. A client that connects with this ID runs on the shared host, as a guest: the calling client serves the host requests of the guest. The share ends when the calling client's session ends. Only a session's main client may share its host, and only one time.
+//
+// Experimental: Host sharing APIs are likely to change.
+func ShareHost(ctx context.Context, opts ...ShareHostOpts) (string, error) {
+	root := initRoot()
+	return root.ShareHost(ctx, opts...)
 }
 
 // Creates source map metadata.

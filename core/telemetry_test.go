@@ -233,6 +233,12 @@ func (ms *mockServer) SecretSalt() []byte                              { return 
 func (ms *mockServer) EngineVolumeState() EngineVolumeState            { return EngineVolumeState{} }
 func (ms *mockServer) FlushSessionTracesAndLogs(context.Context) error { return nil }
 func (ms *mockServer) SetSessionTitle(context.Context, string) error   { return nil }
+func (ms *mockServer) ShareHost(context.Context, []string) (string, error) {
+	return "", nil
+}
+func (ms *mockServer) GuestSessions(context.Context) ([]GuestSession, error) {
+	return nil, nil
+}
 func (ms *mockServer) SessionScopedContext(ctx context.Context) (context.Context, error) {
 	return context.WithoutCancel(ctx), nil
 }

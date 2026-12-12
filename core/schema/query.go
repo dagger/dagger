@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/introspection"
 	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/client/secretprovider"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
@@ -131,7 +133,71 @@ func (s *querySchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("title").Doc(`The title, sanitized to a single printable line.`),
 			),
+
+		dagql.Func("shareHost", s.shareHost).
+			View(AfterVersion("v1.0.0-0")).
+			DoNotCache("Registers the calling client with the engine.").
+			Experimental("Host sharing APIs are likely to change.").
+			Doc(`Share the calling client's host with other clients of this engine.`,
+				`The host of a client is its machine: files, secrets, sockets,
+				network tunnels, credentials, and its user-level
+				configuration. The engine returns the calling client's host ID, which
+				the client proves with its host key. A client that connects with
+				this ID runs on the shared host, as a guest: the calling client
+				serves the host requests of the guest. The share ends when the
+				calling client's session ends. Only a session's main client may
+				share its host, and only one time.`).
+			Args(
+				dagql.Arg("only").Doc(`Lend only these parts of the host: "files",
+					"secrets", "network", "git", "docker", or the name of a
+					secret provider ("op", "vault"). A guest uses its own host for the
+					other parts. In every share, a guest keeps its own terminal,
+					prompts and standard streams.`),
+			),
+
+		dagql.Func("guestSessions", s.guestSessions).
+			View(AfterVersion("v1.0.0-0")).
+			WithInput(dagql.PerCallInput).
+			NotReplayable("Reads live engine state.").
+			Experimental("Host sharing APIs are likely to change.").
+			Doc(`List the guest sessions of the calling client's shared host.`,
+				`The client that shares its host sees every guest session. A guest
+				sees the other sessions that its own host started on the shared
+				host, so that it can attach to them.`),
 	}.Install(srv)
+
+	dagql.Fields[core.GuestSession]{}.Install(srv)
+}
+
+func (s *querySchema) shareHost(ctx context.Context, parent *core.Query, args struct {
+	Only dagql.Optional[dagql.ArrayInput[dagql.String]]
+}) (dagql.String, error) {
+	// Without the argument, the share lends every part: only stays nil.
+	var only []string
+	if args.Only.Valid {
+		only = []string{}
+		for _, part := range args.Only.Value {
+			part := strings.ToLower(strings.TrimSpace(part.String()))
+			if !slices.Contains(engine.HostParts, part) && !slices.Contains(secretprovider.Schemes(), part) {
+				return "", fmt.Errorf("only: %q is not a part of the host (%s) or a secret provider (%s)",
+					part, strings.Join(engine.HostParts, ", "), strings.Join(slices.Sorted(slices.Values(secretprovider.Schemes())), ", "))
+			}
+			only = append(only, part)
+		}
+		if len(only) == 0 {
+			return "", errors.New("only: name a part of the host. To lend every part, omit the argument")
+		}
+	}
+	id, err := parent.ShareHost(ctx, only)
+	return dagql.String(id), err
+}
+
+func (s *querySchema) guestSessions(ctx context.Context, parent *core.Query, _ struct{}) (dagql.Array[core.GuestSession], error) {
+	sessions, err := parent.GuestSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return dagql.Array[core.GuestSession](sessions), nil
 }
 
 type setSessionTitleArgs struct {

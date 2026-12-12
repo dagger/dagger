@@ -199,6 +199,14 @@ func (s *currentTypeDefsTestServer) FlushSessionTracesAndLogs(context.Context) e
 	return nil
 }
 
+func (s *currentTypeDefsTestServer) ShareHost(context.Context, []string) (string, error) {
+	return "", nil
+}
+
+func (s *currentTypeDefsTestServer) GuestSessions(context.Context) ([]core.GuestSession, error) {
+	return nil, nil
+}
+
 func (s *currentTypeDefsTestServer) SetSessionTitle(context.Context, string) error {
 	return nil
 }
