@@ -722,6 +722,7 @@ impl Agent {
     }
     /// The opaque runtime handle minted by the spawn that created this agent.
     /// It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+    /// The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
     pub async fn handle(&self) -> Result<String, DaggerError> {
         let query = self.selection.select("handle");
         query.execute(self.graphql_client.clone()).await
@@ -17125,6 +17126,23 @@ impl Query {
     pub fn llm_content(&self) -> LlmContent {
         let query = self.selection.select("llmContent");
         LlmContent {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+    /// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+    /// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+    /// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - The opaque runtime handle minted by the spawn that created the agent.
+    pub fn agent(&self, handle: impl Into<String>) -> Agent {
+        let mut query = self.selection.select("agent");
+        query = query.arg("handle", handle.into());
+        Agent {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),

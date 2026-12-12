@@ -39,6 +39,8 @@ defmodule Dagger.Agent do
 
   It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
 
+  The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
+
   > #### Experimental {: .warning}
   >
   > "Agent APIs are likely to change."

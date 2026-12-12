@@ -517,6 +517,8 @@ func (r *Agent) Error(ctx context.Context) (string, error) {
 //
 // It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
 //
+// The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
+//
 // Experimental: Agent APIs are likely to change.
 func (r *Agent) Handle(ctx context.Context) (string, error) {
 	if r.handle != nil {
@@ -18660,6 +18662,25 @@ func (r *Query) Address(value string) *Address {
 	}
 }
 
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Query) Agent(handle string) *Agent {
+	q := r.query.Select("agent")
+	q = q.Arg("handle", handle)
+
+	return &Agent{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // BlobOpts contains options for Query.Blob
 type BlobOpts struct {
 	// Permissions of the new file. Example: 0600
@@ -26991,6 +27012,20 @@ func Loaded[T LoadedNode[T]](root *Query, id ID) T {
 func NewAddress(value string) *Address {
 	root := initRoot()
 	return root.Address(value)
+}
+
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+func NewAgent(handle string) *Agent {
+	root := initRoot()
+	return root.Agent(handle)
 }
 
 // Creates a file from arbitrary binary contents.

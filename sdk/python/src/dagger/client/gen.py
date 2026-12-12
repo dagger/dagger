@@ -1032,6 +1032,9 @@ class Agent(Type):
         discovers in the trace. Two spawns of an identical composition have
         different handles; a display name is shared freely.
 
+        The handle is a capability: any client of the engine that holds it can
+        address the live agent with the top-level agent(handle:) lookup.
+
         .. caution::
             Experimental: Agent APIs are likely to change.
 
@@ -16465,6 +16468,44 @@ class Query(Root):
         ]
         _ctx = self._select("address", _args)
         return Address(_ctx)
+
+    def agent(self, handle: str) -> Agent:
+        """Look up a live agent by its runtime handle, in this session or any
+        other session of the engine.
+
+        The handle is the capability: any client of the engine that holds an
+        agent's handle may address it, as published on its loop span as
+        dagger.io/agent.id. Fails if the handle names no live agent: one that
+        was never spawned or restored, or whose owning session has ended. An
+        agent of this session is found first; otherwise a handle restored into
+        more than one other session is ambiguous, and refused.
+
+        The agent still lives in, and dies with, the session that spawned it:
+        messages sent from here are consumed by its loop in that session, and
+        traced there. The returned agent stays bound to that one instance;
+        once its session ends, it names no live agent, even if another session
+        restores the same handle. Verbs that exchange session-bound values
+        with an agent of another session (seed, snapshot, reseed, notify
+        across sessions) are not supported yet, and blocking waits across
+        sessions are not checked for deadlock cycles.
+
+        Unlike LLM.agent, which reconstructs an agent value without checking
+        it, this is the checked lookup.
+
+        .. caution::
+            Experimental: Agent APIs are likely to change.
+
+        Parameters
+        ----------
+        handle:
+            The opaque runtime handle minted by the spawn that created the
+            agent.
+        """
+        _args = [
+            Arg("handle", handle),
+        ]
+        _ctx = self._select("agent", _args)
+        return Agent(_ctx)
 
     def blob(
         self,

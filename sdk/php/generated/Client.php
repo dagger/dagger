@@ -506,6 +506,22 @@ class Client extends Client\AbstractClient implements Client\IdAble, Node
     }
 
     /**
+     * Look up a live agent by its runtime handle, in this session or any other session of the engine.
+     *
+     * The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+     *
+     * The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.
+     *
+     * Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+     */
+    public function agent(string $handle): Agent
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('agent');
+        $innerQueryBuilder->setArgument('handle', $handle);
+        return new \Dagger\Agent($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Initialize a JSON value
      */
     public function json(): JsonValue
