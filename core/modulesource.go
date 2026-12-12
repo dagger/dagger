@@ -361,6 +361,16 @@ func (src ModuleSource) Clone() *ModuleSource {
 	return &src
 }
 
+// EditedClone is Clone for a mutator that may change what code the source
+// runs, so the copy no longer counts as read from its client's filesystem.
+func (src ModuleSource) EditedClone() *ModuleSource {
+	clone := src.Clone()
+	if clone.Local != nil {
+		clone.Local.ClientID = ""
+	}
+	return clone
+}
+
 func (src *ModuleSource) Evaluate(context.Context) error {
 	return nil
 }
@@ -2447,6 +2457,12 @@ func (src *ModuleSource) LoadContextGit(
 type LocalModuleSource struct {
 	Foreign              bool `json:"foreign,omitempty"`
 	ContextDirectoryPath string
+
+	// ClientID is the client whose filesystem the source was read from, when
+	// nothing else, such as a workspace's edits, changed what was read.
+	// ContextDirectoryPath is a path in that client's filesystem, which is
+	// not necessarily the host's.
+	ClientID string `json:"clientID,omitempty"`
 
 	// GitClients is what reading the git clients declared for the source
 	// found when it was loaded (see LoadDeclaredGitClients), and is nil when

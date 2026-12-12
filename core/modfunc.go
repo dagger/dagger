@@ -914,7 +914,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 			return err
 		}
 	}
-	clientsDigest, err := fn.declaredClientsDigest(ctx)
+	clientsDigest, err := fn.declaredClientsDigest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -982,7 +982,7 @@ func (fn *ModuleFunction) declaredGitClientsDigest(ctx context.Context) (string,
 // takes them from that workspace's selected config, read from the module's own
 // tree, and its clients from that workspace. A local module's are the current
 // workspace's. A module of a Git source is keyed on its commit instead.
-func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, error) {
+func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context, req *dagql.CallRequest) (string, error) {
 	mod := fn.mod.Self()
 	if !mod.Source.Valid || mod.Source.Value.Self() == nil {
 		return "", nil
@@ -1007,7 +1007,7 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 		if len(targets) == 0 {
 			return "", nil
 		}
-		return clientsDigest(ctx, dag, wsRes, targets)
+		return clientsDigest(ctx, dag, wsRes, targets, false, req)
 	}
 	if src.Kind != ModuleSourceKindLocal || src.Local == nil {
 		return "", nil
@@ -1050,7 +1050,10 @@ func (fn *ModuleFunction) declaredClientsDigest(ctx context.Context) (string, er
 	if err := dag.Select(ctx, dag.Root(), &wsRes, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 		return "", err
 	}
-	return clientsDigest(ctx, dag, wsRes, targets)
+	// A source that the gate serves no defaults (see workspaceLocalPath) must
+	// not share the results of one with the same code that it serves them.
+	served := src.Local.ClientID != "" && src.Local.ClientID == ws.ClientID
+	return clientsDigest(ctx, dag, wsRes, targets, served, req)
 }
 
 // clientClosure returns, in order, the clients declared for the module at
@@ -1070,9 +1073,29 @@ func clientClosure(modulePath string, declared func(modulePath string) []string)
 	return slices.Sorted(maps.Keys(targets))
 }
 
-// clientsDigest digests the modules at targets in the workspace.
-func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string) (string, error) {
+// clientsDigest digests the modules at targets in the workspace and, if
+// served, the schema overlay the workspace serves them with. When an overlay
+// entry may name an object, which can change while the workspace does not,
+// the call is also keyed on the main client.
+func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult[*Workspace], targets []string, served bool, req *dagql.CallRequest) (string, error) {
 	inputs := []string{declaredClientsInput}
+	for _, target := range targets {
+		local, _ := ws.Self().ModuleDefaults(target)
+		overlay := local.SchemaOverlay
+		if !served || len(overlay) == 0 {
+			continue
+		}
+		encoded, err := json.Marshal(overlay)
+		if err != nil {
+			return "", err
+		}
+		inputs = append(inputs, target, string(encoded))
+		if slices.ContainsFunc(overlay, mayNameObject) {
+			if err := keyCallOnMainClient(ctx, req); err != nil {
+				return "", err
+			}
+		}
+	}
 	for _, target := range targets {
 		var targetDigest string
 		if err := dag.Select(ctx, ws, &targetDigest,
@@ -1090,6 +1113,19 @@ func clientsDigest(ctx context.Context, dag *dagql.Server, ws dagql.ObjectResult
 		inputs = append(inputs, target, targetDigest)
 	}
 	return hashutil.HashStrings(inputs...).String(), nil
+}
+
+func mayNameObject(entry workspace.SchemaOverlayEntry) bool {
+	switch value := entry.DefaultValue.(type) {
+	case string:
+		return true
+	case []any:
+		return slices.ContainsFunc(value, func(elem any) bool {
+			_, ok := elem.(string)
+			return ok
+		})
+	}
+	return false
 }
 
 func keyCallOnMainClient(ctx context.Context, req *dagql.CallRequest) error {

@@ -162,8 +162,9 @@ func TestWorkspaceContentIdentityCoversEveryField(t *testing.T) {
 		"Address": true, "Cwd": true, "ConfigFile": true, "LockFile": true,
 	}
 	// The client route says where host operations go, not what the
-	// workspace holds.
-	excluded := map[string]bool{"ClientID": true, "hostPath": true}
+	// workspace holds. moduleDefaults derives from the config that source,
+	// selectedEnv and userConfigOverlay cover.
+	excluded := map[string]bool{"ClientID": true, "hostPath": true, "moduleDefaults": true}
 
 	typ := reflect.TypeOf(Workspace{})
 	for i := range typ.NumField() {
