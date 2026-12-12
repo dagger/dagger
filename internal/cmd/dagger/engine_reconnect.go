@@ -391,7 +391,7 @@ func (e *commandEngine) readErr(err error) error {
 		return err
 	}
 	// Without the sentinel: a later session may answer.
-	return fmt.Errorf("the engine session closed during the read: %s", err)
+	return fmt.Errorf("the engine session closed during the read: %s", err.Error())
 }
 
 // archiveConn is an engine transport for archive reads (archive.NewClient)

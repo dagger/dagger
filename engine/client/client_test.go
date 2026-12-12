@@ -373,7 +373,7 @@ func TestOTLPConsumerAdoptsHelloCursor(t *testing.T) {
 		name string
 		// data is the cursor of a data frame after the hello; 0 for none.
 		hello, data, terminal int64
-		delivered            int64
+		delivered             int64
 	}{
 		{name: "no rows", hello: 12, terminal: 12, delivered: 12},
 		{name: "rows after the start", hello: 12, data: 15, terminal: 15, delivered: 15},

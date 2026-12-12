@@ -137,11 +137,11 @@ type frontendPretty struct {
 	llmToolsFn     LLMToolsProvider
 	// openedURL is the Cloud URL SetCloudURL last announced, so that the
 	// later sessions of one command's trace don't announce it again.
-	openedURL      string
-	openedURLMu    sync.Mutex
+	openedURL   string
+	openedURLMu sync.Mutex
 	// engineGate, when set, is what the frontend's own engine work goes
 	// through (see SetEngineGate).
-	engineGate func(context.Context) (*dagger.Client, func(), error)
+	engineGate     func(context.Context) (*dagger.Client, func(), error)
 	textInput      *tuist.TextInput
 	promptFrame    *PromptFrame
 	completionMenu *tuist.CompletionMenu
