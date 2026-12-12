@@ -208,8 +208,26 @@ func scrubMCPToolResult(result *mcp.CallToolResult, secrets *SessionSecrets) (*m
 			cp := *c
 			cp.Resource = scrubMCPResourceContents(cp.Resource, secrets)
 			content = &cp
+		case mcp.ResourceLink:
+			content = scrubMCPResourceLink(c, secrets)
+		case *mcp.ResourceLink:
+			cp := scrubMCPResourceLink(*c, secrets)
+			content = &cp
 		}
 		scrubbed.Content[i] = content
+	}
+	if result.Meta != nil {
+		data, err := json.Marshal(result.Meta)
+		if err != nil {
+			return nil, fmt.Errorf("[dagger] marshal tool result meta: %w", err)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(data, &meta); err != nil {
+			return nil, fmt.Errorf("[dagger] decode tool result meta: %w", err)
+		}
+		if clean, changed := scrubJSONStrings(meta, secrets); changed {
+			scrubbed.Meta = mcp.NewMetaFromMap(clean.(map[string]any))
+		}
 	}
 	if result.StructuredContent != nil {
 		// Scrub the decoded strings, not the encoded JSON, where a secret
@@ -257,6 +275,13 @@ func scrubJSONStrings(v any, secrets *SessionSecrets) (any, bool) {
 		return out, changed
 	}
 	return v, false
+}
+
+func scrubMCPResourceLink(link mcp.ResourceLink, secrets *SessionSecrets) mcp.ResourceLink {
+	link.URI = secrets.Scrub(link.URI)
+	link.Name = secrets.Scrub(link.Name)
+	link.Description = secrets.Scrub(link.Description)
+	return link
 }
 
 func scrubMCPResourceContents(resource mcp.ResourceContents, secrets *SessionSecrets) mcp.ResourceContents {

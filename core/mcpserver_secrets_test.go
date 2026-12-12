@@ -73,6 +73,41 @@ func TestMCPServerScrubsSessionSecrets(t *testing.T) {
 		require.Equal(t, secret, native.StructuredContent.(map[string]any)["token"])
 	})
 
+	t.Run("links, meta and JSON-escaped text", func(t *testing.T) {
+		const key = "-----BEGIN KEY-----\nabc123\n-----END KEY-----"
+		RecordSessionSecret(ctx, []byte(key))
+		mirrored, err := json.Marshal(map[string]any{"key": key})
+		require.NoError(t, err)
+		native := &mcpsdk.CallToolResult{
+			Meta: mcpsdk.Meta{"k": "m " + secret},
+			Content: []mcpsdk.Content{
+				// A native result's text usually mirrors its structured
+				// content, JSON-encoded.
+				&mcpsdk.TextContent{Text: string(mirrored)},
+				&mcpsdk.ResourceLink{URI: "file:///" + secret, Name: "n " + secret, Description: "d " + secret},
+			},
+			StructuredContent: map[string]any{"key": key},
+		}
+		res, _, err := call(ctx, native, nil)
+		require.NoError(t, err)
+		require.Equal(t, `{"key":"***"}`+"\n", texts(res))
+		link := res.Content[1].(mcp.ResourceLink)
+		require.Equal(t, "file:///***", link.URI)
+		require.Equal(t, "n ***", link.Name)
+		require.Equal(t, "d ***", link.Description)
+		meta, err := json.Marshal(res.Meta)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"k":"m ***"}`, string(meta))
+		structured, err := json.Marshal(res.StructuredContent)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"key":"***"}`, string(structured))
+
+		// A list a module function returns is JSON text.
+		res, _, err = call(ctx, []string{"x", key}, nil)
+		require.NoError(t, err)
+		require.NotContains(t, texts(res), "abc123")
+	})
+
 	t.Run("a value never resolved is left alone", func(t *testing.T) {
 		res, _, err := call(ctx, "other: never-resolved", nil)
 		require.NoError(t, err)
