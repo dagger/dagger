@@ -304,6 +304,15 @@ label only — not an address, and not an identity: uniqueness is minted by
 `spawn`, so two spawns under one name are simply two agents sharing a label
 (agents need no `fork(label:)`-style discriminator).
 
+The one lookup is keyed by the capability itself: `Query.agent(handle:)`
+resolves a **live** agent by its runtime handle, in the caller's session or —
+through an engine-wide index — any other session of the engine, and fails if
+the handle names no live agent. Holding the handle is the authority, so this
+adds no namespace: it lets a long-running service and a user's terminal
+sessions message each other's agents. The agent still lives in, and dies with,
+the session that spawned it; values that are bound to that session (its seed
+and snapshot conversations) are not handed across.
+
 Orchestrators hold agents as **bound-object state**, the pattern
 `modules/editor` proves (a `todos` field plus `todoWrite(...): Editor!`
 rebinding mutated self; `step()` persists each rebind as a `.withTools`

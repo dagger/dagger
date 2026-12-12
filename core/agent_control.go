@@ -247,6 +247,10 @@ func (ars *AgentRuntimes) closeControl(ctx context.Context, cause error) (map[st
 	entries := make([]*AgentRuntime, 0, len(ars.entries))
 	for _, rt := range ars.entries {
 		entries = append(entries, rt)
+		// An agent lives and dies with its session: from here on, no other
+		// session can reach it. create refuses new entries once closing is
+		// set, so nothing registers after this.
+		ars.index.unregister(rt)
 	}
 	ars.mu.Unlock()
 	var stopErrs error
