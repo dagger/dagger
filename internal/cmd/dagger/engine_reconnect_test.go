@@ -268,9 +268,10 @@ func TestCommandEngineNeedsStoreContinuation(t *testing.T) {
 }
 
 // TestCommandReadsStoreLost: a rejoin the engine gave a fresh store, rather
-// than the earlier sessions', can't read back what they recorded: the fold is
-// told so, and the display text is read on from the new store's start. A
-// rejoin that continued the store keeps both.
+// than the earlier sessions' (they were still archiving past the engine's
+// wait), is refused before anything is restored into it, with a retryable
+// error: the reads keep what they read, and a later rejoin that continues the
+// store serves them. A rejoin that continued the store keeps both.
 func TestCommandReadsStoreLost(t *testing.T) {
 	h := newReconnectHarness(t)
 	var fresh atomic.Bool
@@ -300,7 +301,28 @@ func TestCommandReadsStoreLost(t *testing.T) {
 	require.NoError(t, h.eng.Disconnect())
 	fresh.Store(true)
 	_, err = h.eng.Connect(t.Context())
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errPreviousSessionArchiving)
+	require.False(t, h.connected(), "a session with a fresh store is closed, not kept")
+	require.False(t, h.fold.gone.Load(), "the fold keeps what was folded")
+	live.mu.Lock()
+	require.Equal(t, "40", live.cursor)
+	require.Equal(t, "30", live.retired["r"].cursor)
+	live.mu.Unlock()
+
+	fresh.Store(false)
+	_, err = h.eng.Connect(t.Context())
+	require.NoError(t, err, "a later attempt that continues the store connects")
+	require.True(t, h.connected())
+	require.False(t, h.fold.gone.Load())
+	live.mu.Lock()
+	require.Equal(t, "40", live.cursor)
+	require.Equal(t, "30", live.retired["r"].cursor)
+	live.mu.Unlock()
+
+	// The backstop, should a fresh-store session reach the reads anyway:
+	// the fold is told so, and the display text is read on from the new
+	// store's start.
+	h.eng.reads.attach(t.Context(), &engineSession{reads: &fakeSessionReads{name: "fresh", fresh: true}})
 	require.True(t, h.fold.gone.Load(), "a fresh store can't read back what was folded")
 	live.mu.Lock()
 	defer live.mu.Unlock()

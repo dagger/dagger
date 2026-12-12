@@ -157,6 +157,12 @@ func (e *commandEngine) Reconnectable() bool {
 // errSessionClosed ends the context of a session the command closed.
 var errSessionClosed = errors.New("engine session closed")
 
+// errPreviousSessionArchiving refuses a session the engine started with a
+// fresh store because the command's closed session was still archiving (see
+// Connect). It is retryable: the next input or read connects again, after
+// the gate's backoff for reads.
+var errPreviousSessionArchiving = errors.New("the engine is still archiving the previous session; try again shortly")
+
 // Connect connects a session unless one is open, returning its client. ctx
 // bounds the connection; the session itself belongs to the command.
 func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
@@ -196,6 +202,21 @@ func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
 	if err != nil {
 		endSess(err)
 		return nil, err
+	}
+	if e.reads != nil && e.reads.armed && e.reads.continues {
+		if _, continued := sess.reads.ContinuedStore(); !continued {
+			// The engine gave up waiting for the closed session to finish
+			// archiving and started this one with a fresh store. Restoring
+			// the agents into it would continue the trace's archive with
+			// that store, and the engine would collect the earlier one,
+			// with everything recorded before the session closed. Close it
+			// before anything is restored into it: a later attempt waits
+			// for the archiving again.
+			Frontend.SetClient(nil)
+			err := errors.Join(errPreviousSessionArchiving, e.shutSession(sess, nil))
+			endSess(err)
+			return nil, err
+		}
 	}
 	e.sess = sess
 	e.endSess = endSess
@@ -518,6 +539,7 @@ func (r *commandReads) attach(ctx context.Context, es *engineSession) {
 // storeLost handles a session that did not continue the earlier sessions'
 // store, although the engine continues stores: it fell back to a fresh one
 // (the earlier session was still archiving past the engine's wait, say).
+// Connect refuses such a session before it gets here; this is the backstop.
 // Nothing the earlier sessions recorded can be read from it, so the fold
 // says what it can't show and folds nothing more, and the display text
 // is read on from the new store's start: the spans requested so far keep
