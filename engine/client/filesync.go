@@ -270,7 +270,13 @@ func normalizeLocalImportStat(st *fstypes.Stat) {
 	// what the engine's mirror holds whatever was sent, so send that.
 	if os.FileMode(st.Mode)&os.ModeSymlink != 0 {
 		st.Mode |= uint32(os.ModePerm)
+		return
 	}
+	// Group and other write bits come from the umask a tree was created under
+	// (git checks out 0664 under umask 002 and 0644 under 022), not from the
+	// tree. Don't send them, so the engine's mirror and digest are the same
+	// whichever umask a checkout was made under.
+	st.Mode &^= 0o022
 }
 
 type FilesyncTarget Filesyncer
