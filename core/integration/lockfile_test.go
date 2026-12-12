@@ -226,10 +226,6 @@ func (LockfileSuite) TestDefaultReplacesInvalidLockfile(ctx context.Context, t *
 			`[["version","1"]]`,
 			`["","container.from",["alpine:latest"],"not-a-digest","pin"]`,
 		}, "\n"),
-		"malformed v2": strings.Join([]string{
-			`[["version","2"]]`,
-			`["","oci-sha"]`,
-		}, "\n"),
 	}
 
 	for name, lockContents := range tests {
@@ -274,6 +270,27 @@ func (LockfileSuite) TestDefaultMigratesInvalidLegacyLockfile(ctx context.Contex
 	legacyLockBytes, err := os.ReadFile(legacyLockPath)
 	require.NoError(t, err)
 	require.Equal(t, legacyLockContents, legacyLockBytes)
+}
+
+func (LockfileSuite) TestDefaultRejectsInvalidLockfileEntry(ctx context.Context, t *testctx.T) {
+	workdir := t.TempDir()
+	hostGitInit(t, workdir)
+	writeEmptyWorkspaceConfig(t, workdir)
+	queryPath := writeContainerFromQuery(t, workdir)
+	lockPath := filepath.Join(workdir, workspace.LockFileName)
+	lockContents := strings.Join([]string{
+		`[["version","2"]]`,
+		`["","oci-sha"]`,
+	}, "\n")
+	require.NoError(t, os.WriteFile(lockPath, []byte(lockContents), 0o600))
+
+	_, err := hostDaggerExec(ctx, t, workdir, "--silent", "query", "--doc", queryPath)
+	require.ErrorContains(t, err, "workspace lockfile contains an invalid entry")
+	require.ErrorContains(t, err, "lockfile line 2")
+
+	lockBytes, readErr := os.ReadFile(lockPath)
+	require.NoError(t, readErr)
+	require.Equal(t, lockContents, string(lockBytes))
 }
 
 func (LockfileSuite) TestDefaultRejectsFutureLockfile(ctx context.Context, t *testctx.T) {

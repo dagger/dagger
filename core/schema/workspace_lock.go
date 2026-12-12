@@ -172,6 +172,9 @@ func (s *workspaceSchema) readWorkspaceLockForOverlay(
 		if conflictErr := workspace.LockfileMergeConflictError(err); conflictErr != nil {
 			return nil, conflictErr
 		}
+		if entryErr := workspace.LockfileInvalidEntryError(err); entryErr != nil {
+			return nil, entryErr
+		}
 		slog.WarnContext(ctx, "invalid workspace lockfile; resetting it", "path", lockPath, "error", err)
 		return workspace.NewLock(), nil
 	}
