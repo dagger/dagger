@@ -622,7 +622,7 @@ func NewCache(
 		db = c.sqlDB
 	}
 	if err := c.importPersistedState(ctx); err != nil {
-		if errors.Is(err, errOwnerLeaseReconciliation) {
+		if keepStoreAfterImportError(ctx, err) {
 			return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
 		}
 		c.persistenceResetReason = CachePersistenceResetImportFailure
@@ -659,14 +659,18 @@ func NewCache(
 		}
 		return nil, fmt.Errorf("set persistence schema version: %w", err)
 	}
+	if err := c.openIdentity(ctx); err != nil {
+		return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
+	}
+	// The store is marked in use only now, once nothing in the open can fail:
+	// an engine's next open wipes a store marked in use (uncleanStore), so an
+	// open that fails before this point, a cancelled one included, leaves
+	// the mark as the last close left it.
 	if err := c.markStoreDirty(ctx); err != nil {
 		if closeErr := closeCacheDBs(db, c.pdb); closeErr != nil {
 			return nil, errors.Join(fmt.Errorf("mark clean_shutdown=0 at startup: %w", err), closeErr)
 		}
 		return nil, fmt.Errorf("mark clean_shutdown=0 at startup: %w", err)
-	}
-	if err := c.openIdentity(ctx); err != nil {
-		return nil, errors.Join(err, closeCacheDBs(db, c.pdb))
 	}
 	c.countBootRestored()
 	// The import changed every entry it restored, and no reader keeps answers
@@ -679,6 +683,25 @@ func NewCache(
 		c.queueRestoredTaughtContent()
 	}
 	return c, nil
+}
+
+// keepStoreAfterImportError reports whether a store whose import failed with
+// err is kept as it is, and the open fails, rather than wiped for a cold
+// start. It is kept when a lease reconciliation failed, and when the caller
+// cancelled the open: the failure then says nothing of the store, and its own
+// error may or may not wrap the cancellation, depending on the call that met
+// it. The import only reads the store, so the next open restores it as the
+// last save left it. The open releases no result of the import, which would
+// remove the owner leases that the store's rows still point at.
+func keepStoreAfterImportError(ctx context.Context, err error) bool {
+	if errors.Is(err, errOwnerLeaseReconciliation) {
+		return true
+	}
+	if ctx.Err() != nil {
+		slog.Warn("dagql persistence import cancelled; keeping the store", "err", err)
+		return true
+	}
+	return false
 }
 
 // uncleanStore reports whether an engine's store was left by a stop that
