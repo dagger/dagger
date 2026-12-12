@@ -235,6 +235,41 @@ func ErrForeignAgent(what string) error {
 	return fmt.Errorf("%s of an agent owned by another session is not supported yet", what)
 }
 
+// Conversation returns the agent's live conversation as of its last committed
+// step, for data-only reads (Agent.messages, transcript, lastReply,
+// tokenUsage). Unlike Agent.snapshot, it works for an agent owned by another
+// session: callers read only the plain message data off the returned LLM (and
+// its recipe digest, to key those reads) and never hand the value itself,
+// which is bound to the owner's session resources (workspace, tool objects,
+// secrets, sockets), across.
+//
+// An agent value with no runtime entry projects its seed, the conversation
+// it would start from, as snapshot does; a value from the checked lookup
+// whose owning session has ended names no live agent and fails.
+func (ars *AgentRuntimes) Conversation(ctx context.Context, agent dagql.ObjectResult[*Agent]) (res dagql.ObjectResult[*LLM], _ error) {
+	rt, found, err := ars.Get(ctx, agent)
+	if err != nil {
+		return res, err
+	}
+	if !found {
+		if agent.Self().Incarnation != "" {
+			return res, ErrNoLiveAgent(agent.Self().Handle)
+		}
+		if agent.Self().Seed.Self() != nil {
+			return agent.Self().Seed, nil
+		}
+		return res, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Handle)
+	}
+	snapshot, err := rt.ComposedSnapshot()
+	if err != nil {
+		return res, err
+	}
+	if snapshot.Self() == nil {
+		return res, fmt.Errorf("agent %q has no committed conversation", rt.name)
+	}
+	return snapshot, nil
+}
+
 // Resume resumes an entry's mailbox (see AgentRuntime.Resume), launching any
 // relaunched loop in the owning session's context.
 func (ars *AgentRuntimes) Resume(ctx context.Context, rt *AgentRuntime) error {

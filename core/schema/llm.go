@@ -1098,6 +1098,12 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 }
 
 func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*core.LLMMessage, error) {
+	return llmMessageList(llm), nil
+}
+
+// llmMessageList serves a conversation's history as the messages field
+// returns it (LLM.messages, Agent.messages).
+func llmMessageList(llm *core.LLM) []*core.LLMMessage {
 	// tokenUsage is a non-null field, so messages that never had usage
 	// recorded (prompts, tool results) must serve zeros rather than nil.
 	msgs := make([]*core.LLMMessage, len(llm.Messages))
@@ -1108,7 +1114,7 @@ func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*c
 		}
 		msgs[i] = msg
 	}
-	return msgs, nil
+	return msgs
 }
 
 func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {

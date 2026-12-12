@@ -2878,9 +2878,40 @@ func (AgentRuntimeSuite) TestCrossSessionLookup(ctx context.Context, t *testctx.
 	require.Contains(t, transcript, prompt)
 	require.Equal(t, reply, lastReply)
 
-	// The owner's session-bound conversation is not handed across.
+	// The owner's session-bound conversation is not handed across...
 	_, err = lookup(caller, handle, `snapshot { lastReply }`)
 	require.ErrorContains(t, err, "not supported yet")
+
+	// ...but its data is: the caller reads the conversation the owner's
+	// loop committed, reply included.
+	out, err = lookup(caller, handle, `messages { role content { kind text } } transcript lastReply tokenUsage { totalTokens }`)
+	require.NoError(t, err)
+	var roles, texts []string
+	for _, msg := range out.Get("messages").Array() {
+		roles = append(roles, msg.Get("role").String())
+		for _, block := range msg.Get("content").Array() {
+			if block.Get("kind").String() == "TEXT" {
+				texts = append(texts, block.Get("text").String())
+			}
+		}
+	}
+	require.Contains(t, roles, "USER")
+	require.Equal(t, "ASSISTANT", roles[len(roles)-1], "the reply is the last committed message")
+	require.Contains(t, texts, prompt)
+	require.Contains(t, texts, reply)
+	require.Equal(t, transcript, out.Get("transcript").String(), "the caller reads the owner's transcript")
+	require.Equal(t, reply, out.Get("lastReply").String())
+	require.True(t, out.Get("tokenUsage.totalTokens").Exists())
+
+	// The generated clients select each message's ID and load it back
+	// through node(id:): the IDs resolve, to the messages as that read
+	// listed them.
+	sdkMsgs, err := sdkcore.NewQuery(caller).Agent(handle).Messages(ctx)
+	require.NoError(t, err)
+	require.Len(t, sdkMsgs, len(roles))
+	lastRole, err := sdkMsgs[len(sdkMsgs)-1].Role(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.LLMMessageRoleAssistant, lastRole)
 
 	// The agent lives and dies with its session.
 	require.NoError(t, owner.Close())
