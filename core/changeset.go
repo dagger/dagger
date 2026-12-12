@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	containerdfs "github.com/containerd/continuity/fs"
@@ -1317,33 +1318,44 @@ func (ch *Changeset) Export(ctx context.Context, destPath string) (rerr error) {
 		return fmt.Errorf("failed to evaluate changeset after selector: %w", err)
 	}
 
+	// Written files get the current time, as with git apply, so the next upload of the host path sees a same-size edit.
+	mtime := time.Now().UnixNano()
+
 	return MountRef(ctx, dirSnapshot, func(root string, _ *mount.Mount) error {
 		root, err = containerdfs.RootPath(root, dirSelector)
 		if err != nil {
 			return err
 		}
-		outputFS, err := fsutil.NewFS(root)
-		if err != nil {
-			return err
-		}
-		outputFS, err = fsutil.NewFilterFS(outputFS, &fsutil.FilterOpt{
-			Map: func(p string, stat *fsutiltypes.Stat) fsutil.MapResult {
-				// These are literal paths, not glob patterns. Keeping a parent
-				// directory does not implicitly include its unchanged children.
-				if _, ok := exportedPaths[filepath.ToSlash(p)]; ok {
-					return fsutil.MapResultKeep
-				}
-				if os.FileMode(stat.Mode).IsDir() {
-					return fsutil.MapResultSkipDir
-				}
-				return fsutil.MapResultExclude
-			},
-		})
+		outputFS, err := changesetExportFS(root, exportedPaths, mtime)
 		if err != nil {
 			return err
 		}
 		return bk.LocalFSExport(ctx, outputFS, destPath, true, paths.Removed)
 	}, mountRefAsReadOnly)
+}
+
+// changesetExportFS is root as Export sends it: exportedPaths only, with the modification time of files set to mtime.
+func changesetExportFS(root string, exportedPaths map[string]struct{}, mtime int64) (fsutil.FS, error) {
+	outputFS, err := fsutil.NewFS(root)
+	if err != nil {
+		return nil, err
+	}
+	return fsutil.NewFilterFS(outputFS, &fsutil.FilterOpt{
+		Map: func(p string, stat *fsutiltypes.Stat) fsutil.MapResult {
+			// These are literal paths, not glob patterns. Keeping a parent
+			// directory does not implicitly include its unchanged children.
+			if _, ok := exportedPaths[filepath.ToSlash(p)]; ok {
+				if !os.FileMode(stat.Mode).IsDir() {
+					stat.ModTime = mtime
+				}
+				return fsutil.MapResultKeep
+			}
+			if os.FileMode(stat.Mode).IsDir() {
+				return fsutil.MapResultSkipDir
+			}
+			return fsutil.MapResultExclude
+		},
+	})
 }
 
 type ChangeType int
