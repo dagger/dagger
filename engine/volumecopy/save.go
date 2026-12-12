@@ -54,8 +54,11 @@ type SaveOptions struct {
 	objectMax   int64
 	smallObject int64
 	// readHook is called by a reader with the path of the file, before it reads
-	// it; a test sets it to stop a save, or change a file, while it reads.
+	// it, and hashHook by the hash pass with the path of the file and the
+	// context it reads in, before each read of a buffer; a test sets them to
+	// stop a save, or change a file, while it reads.
 	readHook func(path string)
+	hashHook func(ctx context.Context, path string)
 }
 
 // DefaultReads is how many files a save reads at once when SaveOptions.Reads is
@@ -310,7 +313,7 @@ func (sv *saver) classify(ctx context.Context, nodes []node) error {
 		}
 	}
 	// The extended attributes of what could have changed.
-	err := forEach(ctx, len(needXattrs), sv.opts.Workers, func(k int) error {
+	err := forEach(ctx, len(needXattrs), sv.opts.Workers, func(_ context.Context, k int) error {
 		i := needXattrs[k]
 		x, err := readXattrs(abs(sv.root, sv.entries[i].Path))
 		sv.entries[i].Xattrs = x
@@ -331,11 +334,11 @@ func (sv *saver) hash(ctx context.Context) error {
 	defer func() { sv.stats.Hash = time.Since(t0) }()
 	var hashed atomic.Int64
 	bufs := sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
-	err := forEach(ctx, len(sv.toHash), sv.opts.Reads, func(k int) error {
+	err := forEach(ctx, len(sv.toHash), sv.opts.Reads, func(ctx context.Context, k int) error {
 		e := &sv.entries[sv.toHash[k]]
 		bp := bufs.Get().(*[]byte)
 		defer bufs.Put(bp)
-		sum, err := hashFile(abs(sv.root, e.Path), e.Size, *bp)
+		sum, err := sv.hashFile(ctx, abs(sv.root, e.Path), e.Size, *bp)
 		if err != nil {
 			return err
 		}
@@ -395,7 +398,11 @@ func (sv *saver) hash(ctx context.Context) error {
 	return nil
 }
 
-func hashFile(path string, size int64, buf []byte) ([16]byte, error) {
+// hashFile reads the file, of size bytes, a buffer at a time, and returns its
+// hash. It stops between two reads once ctx has ended, so that a save that is
+// cancelled, or one of whose files failed, does not read the big files it is
+// hashing to the end.
+func (sv *saver) hashFile(ctx context.Context, path string, size int64, buf []byte) ([16]byte, error) {
 	var sum [16]byte
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -403,9 +410,23 @@ func hashFile(path string, size int64, buf []byte) ([16]byte, error) {
 	}
 	defer f.Close()
 	h := xxh3.New128()
-	n, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf)
-	if err != nil {
-		return sum, fmt.Errorf("read %s: %w", path, err)
+	var n int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return sum, context.Cause(ctx)
+		}
+		if sv.opts.hashHook != nil {
+			sv.opts.hashHook(ctx, path)
+		}
+		m, err := f.Read(buf)
+		_, _ = h.Write(buf[:m])
+		n += int64(m)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return sum, fmt.Errorf("read %s: %w", path, err)
+		}
 	}
 	if n != size {
 		return sum, fmt.Errorf("%s changed while it was read: it has %d bytes, and it had %d", path, n, size)
@@ -414,8 +435,9 @@ func hashFile(path string, size int64, buf []byte) ([16]byte, error) {
 }
 
 // forEach calls fn for each index below n, workers at once, and stops at the
-// first error.
-func forEach(ctx context.Context, n, workers int, fn func(i int) error) error {
+// first error. fn gets the context of the group, which ends when the first
+// error comes, or ctx ends.
+func forEach(ctx context.Context, n, workers int, fn func(ctx context.Context, i int) error) error {
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(max(workers, 1))
 	for i := range n {
@@ -423,7 +445,7 @@ func forEach(ctx context.Context, n, workers int, fn func(i int) error) error {
 			if err := ctx.Err(); err != nil {
 				return context.Cause(ctx)
 			}
-			return fn(i)
+			return fn(ctx, i)
 		})
 	}
 	return eg.Wait()

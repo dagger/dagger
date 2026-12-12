@@ -416,7 +416,7 @@ func (fl *fill) fetch(ctx context.Context, obj Object, off int64, buf []byte, ve
 // parallel calls fn for each index below n, as many at once as the pool has
 // workers, twice over: these are mostly waits for the file system.
 func (fl *fill) parallel(ctx context.Context, n int, fn func(i int) error) error {
-	return forEach(ctx, n, 2*fl.p.nworkers, func(i int) error {
+	return forEach(ctx, n, 2*fl.p.nworkers, func(_ context.Context, i int) error {
 		fl.begin()
 		defer fl.end()
 		return fn(i)

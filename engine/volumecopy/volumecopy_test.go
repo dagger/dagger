@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/pprof"
 	"sort"
 	"strings"
@@ -922,6 +923,11 @@ func TestSaveIsTheSameWhateverItsReadsAndBuffers(t *testing.T) {
 	}
 }
 
+// saveFrames match the frames of the goroutines a save starts: the save's own,
+// the dispatcher, the readers and the workers of the pack stage, and the ones
+// of the passes that read many files at once.
+var saveFrames = regexp.MustCompile(`volumecopy\.(Save|forEach|readSeg|\(\*saver\)|\(\*packer\))`)
+
 // requireNoSaveGoroutines checks that no goroutine of a save is left. Save
 // returns once the goroutines it started have ended, but the runtime may take a
 // moment to forget one that has just returned.
@@ -930,7 +936,7 @@ func requireNoSaveGoroutines(t *testing.T) {
 	var stacks bytes.Buffer
 	require.Eventually(t, func() bool {
 		stacks.Reset()
-		return pprof.Lookup("goroutine").WriteTo(&stacks, 2) == nil && !strings.Contains(stacks.String(), "volumecopy.(*saver)")
+		return pprof.Lookup("goroutine").WriteTo(&stacks, 2) == nil && !saveFrames.Match(stacks.Bytes())
 	}, 5*time.Second, 10*time.Millisecond, "a goroutine of the save is left:\n%s", &stacks)
 }
 
@@ -943,8 +949,9 @@ func requireNothingWritten(t *testing.T, dir string) {
 }
 
 // A save that is cancelled while it reads returns the cancellation at once,
-// starts no read after it, and leaves no goroutine and no object. The engine
-// cancels a save that outlasts the time it has.
+// starts no read after it but those that had passed their check of it, and
+// leaves no goroutine and no object. The engine cancels a save that outlasts
+// the time it has.
 //
 // It does not run in parallel with the other tests, because it looks for the
 // goroutines of saves in the whole process.
@@ -959,37 +966,50 @@ func TestSaveCancelledWhileItReadsStopsAndLeavesNothing(t *testing.T) {
 		o.Reads = reads
 		o.readHook = func(string) { all.Add(1) }
 	})
-	cancelAt := all.Load() / 4
-	require.Greater(t, cancelAt, int64(20), "the fixture has files to read after the cancellation")
+	cancelAt := int(all.Load() / 4)
+	require.Greater(t, cancelAt, 20, "the fixture has files to read after the cancellation")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var started atomic.Int64
-	var cancelled atomic.Value
+	// The count and the cancellation are one step, so a read that counts itself
+	// after it began after the cancellation. Only a reader that was between its
+	// check of the context and its read when the other cancelled can do that,
+	// and each of the others can be, once.
+	var mu sync.Mutex
+	var started, afterCancel int
+	var cancelled time.Time
 	dir := t.TempDir()
 	_, err := Save(ctx, fx.root, nil, SaveOptions{
 		Name: "test volume", Dir: dir, Workers: 4, Reads: reads,
 		readHook: func(string) {
-			if started.Add(1) == cancelAt {
-				cancelled.Store(time.Now())
+			mu.Lock()
+			defer mu.Unlock()
+			started++
+			if !cancelled.IsZero() {
+				afterCancel++
+			}
+			if started == cancelAt {
+				cancelled = time.Now()
 				cancel()
 			}
 		},
 	})
 	back := time.Now()
 	require.ErrorIs(t, err, context.Canceled)
-	at, ok := cancelled.Load().(time.Time)
-	require.True(t, ok, "the save ended before the read it was cancelled at")
-	require.Less(t, back.Sub(at), 5*time.Second, "the save returned late")
-	require.LessOrEqual(t, started.Load(), cancelAt+reads, "reads began after the cancellation")
-	require.Less(t, started.Load(), all.Load(), "the save read everything though it was cancelled")
+	mu.Lock()
+	defer mu.Unlock()
+	require.False(t, cancelled.IsZero(), "the save ended before the read it was cancelled at")
+	require.Less(t, back.Sub(cancelled), 5*time.Second, "the save returned late")
+	require.LessOrEqual(t, afterCancel, reads-1, "reads began after the cancellation")
+	require.Less(t, int64(started), all.Load(), "the save read everything though it was cancelled")
 	requireNothingWritten(t, dir)
 	requireNoSaveGoroutines(t)
 }
 
 // A save cancelled while all its readers are in a read, with its dispatcher
-// waiting to queue the next one and its workers waiting for a pack, ends once
-// the readers' reads end, and the readers read nothing more.
+// waiting to queue the next one and its workers waiting for a pack, does not
+// return while a reader is in a read, ends once the reads end, and the readers
+// read nothing more.
 func TestSaveCancelledWhileItsReadersAreBusyStopsAndLeavesNothing(t *testing.T) {
 	fx := newFixture(t)
 	fx.build()
@@ -999,6 +1019,9 @@ func TestSaveCancelledWhileItsReadersAreBusyStopsAndLeavesNothing(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	release := make(chan struct{})
+	// The readers are released if the test fails before it releases them.
+	releaseReaders := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseReaders)
 	var started atomic.Int64
 	dir := t.TempDir()
 	result := make(chan error, 1)
@@ -1013,13 +1036,13 @@ func TestSaveCancelledWhileItsReadersAreBusyStopsAndLeavesNothing(t *testing.T) 
 		result <- err
 	}()
 	require.Eventually(t, func() bool { return started.Load() == reads }, 10*time.Second, time.Millisecond, "the readers did not all begin a read")
+	cancel()
 	select {
 	case err := <-result:
-		t.Fatalf("the save ended with its readers in a read: %v", err)
-	case <-time.After(50 * time.Millisecond):
+		t.Fatalf("the save returned with its readers in a read: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	cancel()
-	close(release)
+	releaseReaders()
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
@@ -1055,5 +1078,113 @@ func TestSaveWhoseReadFailsStopsAndLeavesNothing(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.ErrorContains(t, err, "file100")
 	requireNothingWritten(t, dir)
+	requireNoSaveGoroutines(t)
+}
+
+// A save that is cancelled while it hashes a big file stops reading it: the
+// file of 9 MiB, which takes ten reads of a buffer, is cancelled at its first,
+// and only the reads of the files whose reads had passed their check of the
+// cancellation begin after it.
+func TestSaveCancelledWhileItHashesStopsReadingTheFiles(t *testing.T) {
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	const reads = 4
+
+	var bigReads atomic.Int64
+	saveTree(t, fx.root, nil, func(o *SaveOptions) {
+		o.Reads = reads
+		o.hashHook = func(_ context.Context, path string) {
+			if strings.HasSuffix(path, "big/data") {
+				bigReads.Add(1)
+			}
+		}
+	})
+	require.Greater(t, bigReads.Load(), int64(reads), "the big file takes more reads of a buffer than the save has files in its reads")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The cancellation and the count of the reads after it are one step.
+	var mu sync.Mutex
+	var cancelled bool
+	var afterCancel int
+	dir := t.TempDir()
+	_, err := Save(ctx, fx.root, nil, SaveOptions{
+		Name: "test volume", Dir: dir, Workers: 4, Reads: reads,
+		hashHook: func(_ context.Context, path string) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case cancelled:
+				afterCancel++
+			case strings.HasSuffix(path, "big/data"):
+				cancelled = true
+				cancel()
+			}
+		},
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	mu.Lock()
+	defer mu.Unlock()
+	require.True(t, cancelled, "the save ended before its read of the big file")
+	require.LessOrEqual(t, afterCancel, reads-1, "reads of buffers began after the cancellation")
+	requireNothingWritten(t, dir)
+	requireNoSaveGoroutines(t)
+}
+
+// A file that fails to hash ends the reads of the others, though the save's
+// context has not ended: one of two big files shrinks while it is read, and the
+// other, held in the middle of its hash until its context ends, reads no more
+// than the buffer it was about to read.
+func TestSaveWhoseHashOfAFileFailsStopsTheHashOfTheOthers(t *testing.T) {
+	fx := newFixture(t)
+	fx.build()
+	pass()
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	// held is closed when the copy is held at its second read, so that the
+	// other file shrinks with it in the middle of its hash.
+	held := make(chan struct{})
+	_, err := Save(context.Background(), fx.root, nil, SaveOptions{
+		Name: "test volume", Dir: t.TempDir(), Workers: 4,
+		// The five files that are hashed are all read at once.
+		Reads: 5,
+		hashHook: func(ctx context.Context, path string) {
+			mu.Lock()
+			calls[path]++
+			n := calls[path]
+			mu.Unlock()
+			switch {
+			case strings.HasSuffix(path, "big/data") && n == 2:
+				select {
+				case <-held:
+				case <-time.After(10 * time.Second):
+					t.Error("the copy of the big file was not held at its second read")
+				}
+				// The next read of this file is its end, short of its size.
+				if err := os.Truncate(path, 1<<20); err != nil {
+					t.Errorf("truncate %s: %v", path, err)
+				}
+			case strings.HasSuffix(path, "big/data-copy") && n == 2:
+				close(held)
+				select {
+				case <-ctx.Done():
+				case <-time.After(10 * time.Second):
+					t.Error("the context a file is hashed in did not end when another file failed")
+				}
+			}
+		},
+	})
+	require.ErrorContains(t, err, "changed while it was read")
+	mu.Lock()
+	defer mu.Unlock()
+	var copyReads int
+	for path, n := range calls {
+		if strings.HasSuffix(path, "big/data-copy") {
+			copyReads = n
+		}
+	}
+	require.Equal(t, 2, copyReads, "the file went on being read after another failed")
 	requireNoSaveGoroutines(t)
 }
