@@ -84,7 +84,7 @@ func TestLateParentRollUpCounts(t *testing.T) {
 				if span.lastRollUpCategory == stateUnknown {
 					continue
 				}
-				span.rollUpAncestors(nil, func(a *Span) {
+				naiveRollUpAncestors(span, nil, func(a *Span) {
 					if want[a] == nil {
 						want[a] = &RollUpState{}
 					}
