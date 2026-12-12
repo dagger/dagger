@@ -256,6 +256,11 @@ type ModuleSource struct {
 	// Clients are the clients generated for the module.
 	ConfigClients []*modules.ModuleConfigClient `field:"true" name:"configClients" doc:"The clients generated for the module."`
 
+	// ModuleDefaultsJSON and ModuleDefaultsSignature are the signed module
+	// defaults that a client generated from this source is served with.
+	ModuleDefaultsJSON      string
+	ModuleDefaultsSignature string
+
 	// SourceRootSubpath is the relative path from the context dir to the dir containing the module config.
 	SourceRootSubpath string `field:"true" name:"sourceRootSubpath" doc:"The path, relative to the context directory, that contains the module config."`
 	// SourceSubpath is the relative path from the context dir to the dir containing the module's source code
@@ -590,6 +595,8 @@ type persistedModuleSourcePayload struct {
 	ToolchainResultIDs                  []uint64                              `json:"toolchainResultIDs,omitempty"`
 	UserDefaults                        *EnvFile                              `json:"userDefaults,omitempty"`
 	ConfigClients                       []*modules.ModuleConfigClient         `json:"configClients,omitempty"`
+	ModuleDefaultsJSON                  string                                `json:"moduleDefaultsJson,omitempty"`
+	ModuleDefaultsSignature             string                                `json:"moduleDefaultsSignature,omitempty"`
 	SourceRootSubpath                   string                                `json:"sourceRootSubpath,omitempty"`
 	SourceSubpath                       string                                `json:"sourceSubpath,omitempty"`
 	OriginalRefString                   string                                `json:"originalRefString,omitempty"`
@@ -956,6 +963,8 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 		ConfigToolchains:                    slices.Clone(src.ConfigToolchains),
 		UserDefaults:                        src.UserDefaults,
 		ConfigClients:                       slices.Clone(src.ConfigClients),
+		ModuleDefaultsJSON:                  src.ModuleDefaultsJSON,
+		ModuleDefaultsSignature:             src.ModuleDefaultsSignature,
 		SourceRootSubpath:                   src.SourceRootSubpath,
 		SourceSubpath:                       src.SourceSubpath,
 		OriginalRefString:                   src.OriginalRefString,
@@ -1213,6 +1222,8 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 		Toolchains:                          toolchains,
 		UserDefaults:                        persisted.UserDefaults,
 		ConfigClients:                       slices.Clone(persisted.ConfigClients),
+		ModuleDefaultsJSON:                  persisted.ModuleDefaultsJSON,
+		ModuleDefaultsSignature:             persisted.ModuleDefaultsSignature,
 		SourceRootSubpath:                   persisted.SourceRootSubpath,
 		SourceSubpath:                       persisted.SourceSubpath,
 		OriginalRefString:                   persisted.OriginalRefString,

@@ -315,6 +315,8 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("asModule", s.moduleSourceAsModule, s.moduleSourceAsModuleCacheKey).
 			WithInput(eagerRuntimeInput).
 			Doc(`Load the source as a module. If this is a local source, the parent directory must have been provided during module source creation`),
+		dagql.Func("_withModuleDefaults", s.moduleSourceWithModuleDefaults).
+			Doc(`The module source, for a client generated with the given signed module defaults.`),
 		dagql.NodeFunc("_implementationScoped", s.moduleSourceImplementationScoped).
 			Doc(`The module source scoped to implementation identity only, i.e. source code and dependency content rather than client-specific provenance.`),
 		moduleDefinitionField(s.moduleSourceModuleDefinition),
@@ -4494,6 +4496,20 @@ func (s *moduleSourceSchema) moduleSourceClientSchemaIntrospectionJSON(
 	return s.clientSchemaIntrospectionJSONFile(ctx, dag, src, clientVersion)
 }
 
+func (s *moduleSourceSchema) moduleSourceWithModuleDefaults(
+	ctx context.Context,
+	src *core.ModuleSource,
+	args struct {
+		ModuleDefaultsJSON      string
+		ModuleDefaultsSignature string
+	},
+) (*core.ModuleSource, error) {
+	src = src.Clone()
+	src.ModuleDefaultsJSON = args.ModuleDefaultsJSON
+	src.ModuleDefaultsSignature = args.ModuleDefaultsSignature
+	return src, nil
+}
+
 // clientSchemaIntrospectionJSONFile builds the client-facing introspection
 // schema for srcInst: only the bound module is installed, as a normal
 // namespaced module, so a generated client reaches its functions via
@@ -4530,8 +4546,15 @@ func (s *moduleSourceSchema) clientSchemaIntrospectionJSONFile(
 	if srcInst.Self().SDK != nil {
 		// We must make sure to first check SDK to avoid checking a nil pointer on `SDKImpl`.
 		if _, ok := srcInst.Self().SDKImpl.AsRuntime(); ok {
+			var asModuleArgs []dagql.NamedInput
+			if src := srcInst.Self(); src.ModuleDefaultsJSON != "" {
+				asModuleArgs = []dagql.NamedInput{
+					{Name: "moduleDefaultsJson", Value: dagql.String(src.ModuleDefaultsJSON)},
+					{Name: "moduleDefaultsSignature", Value: dagql.String(src.ModuleDefaultsSignature)},
+				}
+			}
 			var mod dagql.ObjectResult[*core.Module]
-			if err := dag.Select(ctx, srcInst, &mod, dagql.Selector{Field: "asModule"}); err != nil {
+			if err := dag.Select(ctx, srcInst, &mod, dagql.Selector{Field: "asModule", Args: asModuleArgs}); err != nil {
 				return inst, fmt.Errorf("failed to transform module source into module: %w", err)
 			}
 
