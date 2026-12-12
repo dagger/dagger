@@ -1,0 +1,12 @@
+kind: Fixed
+body: |
+  An image restored from the remote cache no longer gives a directory the wrong owner, mode or extended attributes
+
+  A layer that has files under a directory but no entry for the directory
+  itself was restored with a root-owned `0755` directory without extended
+  attributes, in place of the directory the layers below have, such as a `/tmp`
+  without its sticky bit. A restored image now has the directories a pull gives
+  it.
+time: 2026-12-12T02:39:00Z
+custom:
+    Author: sipsma
