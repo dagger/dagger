@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 
 	"github.com/dagger/dagger/core"
@@ -257,7 +258,19 @@ func (s *secretSchema) uri(ctx context.Context, secret dagql.ObjectResult[*core.
 	return secret.Self().URI(ctx)
 }
 
+// errSecretPlaintextRefused is Secret.plaintext's error for a client that may
+// not read plaintexts (ClientMetadata.NoSecretPlaintext): a DangEval snippet.
+var errSecretPlaintextRefused = errors.New("Secret.plaintext is not available to DangEval snippets: pass the Secret itself (e.g. Container.withSecretVariable or withMountedSecret)") //nolint:staticcheck // the API field's name leads the message
+
 func (s *secretSchema) plaintext(ctx context.Context, secret dagql.ObjectResult[*core.Secret], args struct{}) (string, error) {
+	// Refused before anything is resolved, so a snippet can't even prompt
+	// for the secret. The field is DoNotCache: no cached result bypasses
+	// this. Only the API field is refused: the engine still reads the
+	// plaintext itself for the Secret passed to withSecretVariable and the
+	// like (core.Secret.Plaintext).
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.NoSecretPlaintext {
+		return "", errSecretPlaintextRefused
+	}
 	plaintext, err := secret.Self().Plaintext(ctx)
 	if err != nil {
 		return "", err
