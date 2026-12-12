@@ -416,8 +416,7 @@ func loadAnswer(key string) (*AskResponse, bool, error) {
 	}
 	var a rememberedAnswer
 	if err := json.Unmarshal(raw, &a); err != nil {
-		// Not an answer this client understands: ask.
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // not an answer this client understands: ask
 	}
 	deref := func(s *string) string {
 		if s == nil {
