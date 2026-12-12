@@ -26,6 +26,50 @@ import (
 
 var checksumG singleflight.Group[string, digest.Digest]
 
+// ExtraDigestLabelTree labels, on the call of a directory rooted at /, the
+// digest of the tree it holds: the digest Directory.digest returns, which is
+// also the content digest of a directory rooted at / that is keyed by its
+// files (GetContentHashFromDirectory). Directory.digest reads it
+// (TreeDigest), so it gives that digest without evaluating the directory. A
+// directory without the label has it worked out from its snapshot.
+//
+// The label is only set where the digest is that of the tree, so a content
+// digest that is not (a directory rooted below /, or one keyed by the copy
+// that made it) never has it, and the label stays right when a later content
+// digest replaces the one it was set with.
+const ExtraDigestLabelTree = "tree"
+
+// TreeLabels is the labels (ExtraDigestLabelTree) that go with the content
+// digest GetContentHashFromDirectory gives a directory rooted at dirPath: the
+// tree label for a directory rooted at /, whose content digest is the digest
+// of its tree, and none for one rooted below it, whose content digest also
+// holds where it is rooted.
+func TreeLabels(dirPath string) []string {
+	if path.Join("/", dirPath) != "/" {
+		return nil
+	}
+	return []string{ExtraDigestLabelTree}
+}
+
+// TreeDigest returns the digest of the tree of dir (ExtraDigestLabelTree),
+// when its call records it. It reads the call, so it doesn't evaluate dir.
+func TreeDigest(dir dagql.ObjectResult[*Directory]) (digest.Digest, bool) {
+	frame, err := dir.ResultCall()
+	if err != nil || frame == nil {
+		return "", false
+	}
+	return treeDigestOf(frame)
+}
+
+func treeDigestOf(frame *dagql.ResultCall) (digest.Digest, bool) {
+	for i := len(frame.ExtraDigests) - 1; i >= 0; i-- {
+		if extra := frame.ExtraDigests[i]; extra.Label == ExtraDigestLabelTree && extra.Digest != "" {
+			return extra.Digest, true
+		}
+	}
+	return "", false
+}
+
 // GetContentHashFromDirectory returns the content digest of the directory
 // rooted at dirPath in snapshot. A Directory is rooted at its path within its
 // snapshot, and that path is part of what it is: Directory.name reads it, and
@@ -266,10 +310,13 @@ func KeyDirectoryOnSync(ctx context.Context, dir dagql.ObjectResult[*Directory])
 	if err != nil {
 		return dir, err
 	}
+	labels := TreeLabels(dirPath)
 	if frame.ContentDigest() == dgst {
-		return dir, nil
+		if _, ok := treeDigestOf(frame); ok || len(labels) == 0 {
+			return dir, nil
+		}
 	}
-	return dir.WithContentDigest(ctx, dgst)
+	return dir.WithContentDigest(ctx, dgst, labels...)
 }
 
 // GetContentHashFromCopySources returns the content hash of what an unfiltered
