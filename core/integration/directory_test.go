@@ -272,8 +272,8 @@ func (DirectorySuite) TestFilterKeyedByTheFilesItSelects(ctx context.Context, t 
 
 // A filter keyed by the files it selects makes no copy of them until they are
 // read. The copy is a result of the engine's cache with a snapshot of its own,
-// which has no disk before it is made. An engine of the test's own shows only
-// its results.
+// which has no storage record before it is made. An engine of the test's own
+// shows only its results.
 func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	engineSvc, endpoint, err := startTunnelURL(ctx, sdkcore.NewQuery(c), devEngineContainerAsService(devEngineContainer(c)), 0, "tcp")
@@ -287,25 +287,27 @@ func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *tes
 	require.NoError(t, os.WriteFile(filepath.Join(src, "a"), []byte(rand.Text()), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(src, "b"), []byte(rand.Text()), 0o600))
 
-	// copies is how many copies of directories hold disk: the results of
-	// withDirectory that have a snapshot.
+	// copies is how many copies of directories have a snapshot: the results of
+	// withDirectory that have a storage record, which the cache lists in
+	// recordTypes. The disk a snapshot uses is no measure of it, as it depends on
+	// the filesystem: the entry of a copy showed none on XFS.
 	copies := func() int {
 		res, err := testutil.QueryWithClient[struct {
 			Engine struct {
 				LocalCache struct {
 					EntrySet struct {
 						Entries []struct {
-							Description    string
-							DiskSpaceBytes int
+							Description string
+							RecordTypes []string
 						}
 					}
 				}
 			}
-		}](ec, t, `{ engine { localCache { entrySet { entries { description diskSpaceBytes } } } } }`, nil)
+		}](ec, t, `{ engine { localCache { entrySet { entries { description recordTypes } } } } }`, nil)
 		require.NoError(t, err)
 		n := 0
 		for _, entry := range res.Engine.LocalCache.EntrySet.Entries {
-			if entry.Description == "withDirectory" && entry.DiskSpaceBytes > 0 {
+			if entry.Description == "withDirectory" && len(entry.RecordTypes) > 0 {
 				n++
 			}
 		}
