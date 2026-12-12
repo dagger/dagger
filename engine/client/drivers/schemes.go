@@ -38,12 +38,13 @@ const (
 var schemeCatalog = []Scheme{
 	{Scheme: "dagger-cloud", Value: "cloud", Group: groupCloud, Primary: true},
 
-	{Scheme: "image", Value: "image://IMAGE", Group: groupImage, Primary: true},
-	{Scheme: "image+docker", Value: "image+docker://IMAGE", Group: groupImage},
-	{Scheme: "image+apple", Value: "image+apple://IMAGE", Group: groupImage},
-	{Scheme: "image+podman", Value: "image+podman://IMAGE", Group: groupImage},
-	{Scheme: "image+finch", Value: "image+finch://IMAGE", Group: groupImage},
-	{Scheme: "image+nerdctl", Value: "image+nerdctl://IMAGE", Group: groupImage},
+	{Scheme: "image", Value: "image://[IMAGE]", Group: groupImage, Primary: true},
+	{Scheme: "image+docker", Value: "image+docker://[IMAGE]", Group: groupImage},
+	{Scheme: "image+apple", Value: "image+apple://[IMAGE]", Group: groupImage},
+	{Scheme: "image+podman", Value: "image+podman://[IMAGE]", Group: groupImage},
+	{Scheme: "image+finch", Value: "image+finch://[IMAGE]", Group: groupImage},
+	{Scheme: "image+nerdctl", Value: "image+nerdctl://[IMAGE]", Group: groupImage},
+	{Scheme: "image+kubectl", Value: "image+kubectl://[IMAGE]", Note: "runs the engine as a Kubernetes pod", Group: groupImage},
 
 	{Scheme: "container", Value: "container://NAME", Group: groupContainer, Primary: true},
 	{Scheme: "container+docker", Value: "container+docker://NAME", Group: groupContainer},

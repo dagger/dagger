@@ -1127,12 +1127,13 @@ VALUES
     cloud
 
   Start from an OCI image:
-    image://IMAGE
-    image+docker://IMAGE
-    image+apple://IMAGE
-    image+podman://IMAGE
-    image+finch://IMAGE
-    image+nerdctl://IMAGE
+    image://[IMAGE]
+    image+docker://[IMAGE]
+    image+apple://[IMAGE]
+    image+podman://[IMAGE]
+    image+finch://[IMAGE]
+    image+nerdctl://[IMAGE]
+    image+kubectl://[IMAGE] (runs the engine as a Kubernetes pod)
 
   Use a running engine container:
     container://NAME
@@ -1152,6 +1153,9 @@ VALUES
   Legacy Docker schemes:
     docker-image://IMAGE
     docker-container://NAME
+
+  Without an IMAGE, the image:// values run the engine image that this CLI
+  version ships with.
 
 PRIORITY
 
