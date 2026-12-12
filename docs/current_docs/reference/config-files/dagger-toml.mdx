@@ -73,6 +73,8 @@ region = "env://AWS_REGION"
 
 Dagger reads `AWS_REGION` from the caller's environment on each call. If the variable is unset, the setting doesn't apply: the module's default is used, and a required argument with no default is reported as missing. The value is a plain argument: it shows in traces and is stored in the cache, so pass credentials as a `Secret` argument instead — see [Secrets](../../config/secrets.mdx).
 
+The settings of a module installed from a local path also reach the [generated clients](../client-libraries/index.mdx) of the module that `dagger.toml` declares by that path, such as `./shop`. Each constructor argument that has a setting is optional in those clients, a required argument included. A module that depends on the module gets none of its settings.
+
 ## `[[modules.<name>.schema-overlay]]`
 
 Each entry gives one argument of a module's function a new default value. A call that passes the argument keeps the value it passes. A constructor argument takes a [module setting](#modulesname) instead.
