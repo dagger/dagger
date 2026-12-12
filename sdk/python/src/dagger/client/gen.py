@@ -18682,12 +18682,12 @@ class Socket(Type):
     """A Unix or TCP/IP socket that can be mounted into a container, or
     that a client can connect to."""
 
-    def as_endpoint(self) -> ServiceEndpoint:
+    def as_service_endpoint(self) -> ServiceEndpoint:
         """An endpoint that connects to this socket. Add it to a service with
         Service.withEndpoint.
         """
         _args: list[Arg] = []
-        _ctx = self._select("asEndpoint", _args)
+        _ctx = self._select("asServiceEndpoint", _args)
         return ServiceEndpoint(_ctx)
 
     async def id(self) -> str:

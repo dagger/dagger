@@ -21244,8 +21244,8 @@ func (r *Socket) withLoadedID(q *querybuilder.Selection, id ID) *Socket {
 }
 
 // An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
-func (r *Socket) AsEndpoint() *ServiceEndpoint {
-	q := r.query.Select("asEndpoint")
+func (r *Socket) AsServiceEndpoint() *ServiceEndpoint {
+	q := r.query.Select("asServiceEndpoint")
 
 	return &ServiceEndpoint{
 		query:     q,

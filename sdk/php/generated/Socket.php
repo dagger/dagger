@@ -25,9 +25,9 @@ class Socket extends Client\AbstractObject implements Client\IdAble, Node
     /**
      * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
      */
-    public function asEndpoint(): ServiceEndpoint
+    public function asServiceEndpoint(): ServiceEndpoint
     {
-        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asEndpoint');
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('asServiceEndpoint');
         return new \Dagger\ServiceEndpoint($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 }

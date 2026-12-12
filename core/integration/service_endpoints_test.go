@@ -431,7 +431,7 @@ func (ServiceEndpointSuite) TestEndpointSocket(ctx context.Context, t *testctx.T
 
 	t.Run("host unix socket", func(ctx context.Context, t *testctx.T) {
 		sockPath := hostEchoSocket(t)
-		ep := q.Host().UnixSocket(sockPath).AsEndpoint()
+		ep := q.Host().UnixSocket(sockPath).AsServiceEndpoint()
 		require.Equal(t, "host", dialText(ctx, t, ep.Socket(), "host"))
 	})
 
@@ -545,9 +545,9 @@ func (ServiceEndpointSuite) TestComposition(ctx context.Context, t *testctx.T) {
 		require.Equal(t, "web\ncount\nweb\n", out)
 	})
 
-	t.Run("Socket.asEndpoint", func(ctx context.Context, t *testctx.T) {
+	t.Run("Socket.asServiceEndpoint", func(ctx context.Context, t *testctx.T) {
 		sockPath := hostEchoSocket(t)
-		svc := q.Service().WithEndpoint("echo", q.Host().UnixSocket(sockPath).AsEndpoint().WithTCPPort(9000))
+		svc := q.Service().WithEndpoint("echo", q.Host().UnixSocket(sockPath).AsServiceEndpoint().WithTCPPort(9000))
 		out, err := bindingOutput(ctx, c, "app", svc, "echo hi | socat -t5 - TCP:echo.app:9000")
 		require.NoError(t, err, out)
 		require.Equal(t, "hi\n", out)
@@ -970,7 +970,7 @@ func (ServiceEndpointSuite) TestHostTunnel(ctx context.Context, t *testctx.T) {
 		sockPath := hostEchoSocket(t)
 		svc := q.Service().
 			WithEndpoint("web", web.Endpoint("tcp-80").WithTCPPort(0)).
-			WithEndpoint("echo", q.Host().UnixSocket(sockPath).AsEndpoint().WithTCPPort(0)).
+			WithEndpoint("echo", q.Host().UnixSocket(sockPath).AsServiceEndpoint().WithTCPPort(0)).
 			WithEndpoint("upper", q.Container().From(alpineImage).
 				AsStdioServer(core.ContainerAsStdioServerOpts{Args: []string{"tr", "a-z", "A-Z"}}).WithTCPPort(0))
 		tunnel, err := q.Host().Tunnel(svc).Start(ctx)

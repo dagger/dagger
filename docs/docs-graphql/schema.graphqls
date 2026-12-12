@@ -7406,7 +7406,7 @@ type Socket implements Node {
   """
   An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
   """
-  asEndpoint: ServiceEndpoint!
+  asServiceEndpoint: ServiceEndpoint!
 }
 
 """Source location information."""

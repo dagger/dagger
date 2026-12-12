@@ -18,10 +18,10 @@ defmodule Dagger.Socket do
   @doc """
   An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
   """
-  @spec as_endpoint(t()) :: Dagger.ServiceEndpoint.t()
-  def as_endpoint(%__MODULE__{} = socket) do
+  @spec as_service_endpoint(t()) :: Dagger.ServiceEndpoint.t()
+  def as_service_endpoint(%__MODULE__{} = socket) do
     query_builder =
-      socket.query_builder |> QB.select("asEndpoint")
+      socket.query_builder |> QB.select("asServiceEndpoint")
 
     %Dagger.ServiceEndpoint{
       query_builder: query_builder,

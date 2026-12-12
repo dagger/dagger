@@ -18510,8 +18510,8 @@ impl Socket {
         query.execute(self.graphql_client.clone()).await
     }
     /// An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
-    pub fn as_endpoint(&self) -> ServiceEndpoint {
-        let query = self.selection.select("asEndpoint");
+    pub fn as_service_endpoint(&self) -> ServiceEndpoint {
+        let query = self.selection.select("asServiceEndpoint");
         ServiceEndpoint {
             proc: self.proc.clone(),
             selection: query,

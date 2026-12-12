@@ -28,7 +28,7 @@ func (s *serviceEndpointSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Socket]{
-		dagql.Func("asEndpoint", s.socketAsEndpoint).
+		dagql.Func("asServiceEndpoint", s.socketAsServiceEndpoint).
 			Doc(`An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.`),
 	}.Install(srv)
 
@@ -125,7 +125,7 @@ func (s *serviceEndpointSchema) service(ctx context.Context, _ *core.Query, _ st
 	return &core.Service{Composite: true}, nil
 }
 
-func (s *serviceEndpointSchema) socketAsEndpoint(ctx context.Context, parent *core.Socket, _ struct{}) (*core.ServiceEndpoint, error) {
+func (s *serviceEndpointSchema) socketAsServiceEndpoint(ctx context.Context, parent *core.Socket, _ struct{}) (*core.ServiceEndpoint, error) {
 	return core.NewServiceEndpoint(parent), nil
 }
 

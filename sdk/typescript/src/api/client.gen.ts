@@ -18782,8 +18782,8 @@ export class Socket extends BaseClient {
   /**
    * An endpoint that connects to this socket. Add it to a service with Service.withEndpoint.
    */
-  asEndpoint = (): ServiceEndpoint => {
-    const ctx = this._ctx.select("asEndpoint")
+  asServiceEndpoint = (): ServiceEndpoint => {
+    const ctx = this._ctx.select("asServiceEndpoint")
     return new ServiceEndpoint(ctx)
   }
 }
