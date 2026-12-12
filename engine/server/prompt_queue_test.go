@@ -274,6 +274,33 @@ func TestPromptQueueCanceled(t *testing.T) {
 	require.Equal(t, http.StatusConflict, code)
 }
 
+// Requests for the same grant share one prompt; the first asker giving up
+// does not fail the others, which are asked again.
+func TestPromptQueueApprovalFirstAskerCanceled(t *testing.T) {
+	s, q := newPromptQueueTestSession(t)
+	module := s.client("module", sessionTestModuleResultWithGitSource(t, "staff", "https://github.com/org/staff", testStaffPin), nil, "owner")
+	first, cancel := context.WithCancel(s.ctx(module))
+	a := async(func() (bool, error) { return s.request(first, module, testReadSpec("thing")) })
+	p := awaitPrompts(t, q, 1)[0]
+	b := async(func() (bool, error) { return s.request(s.ctx(module), module, testReadSpec("thing")) })
+	cancel()
+	require.ErrorIs(t, (<-a).err, context.Canceled)
+	var again queuedPrompt
+	require.Eventually(t, func() bool {
+		prompts := q.list()
+		if len(prompts) != 1 || prompts[0].ID == p.ID {
+			return false
+		}
+		again = prompts[0]
+		return true
+	}, 10*time.Second, 5*time.Millisecond, "the second asker is asked again")
+	code, body := answerPrompt(t, s, again.ID, `{"approval":"session"}`)
+	require.Equal(t, http.StatusNoContent, code, body)
+	res := <-b
+	require.NoError(t, res.err)
+	require.True(t, res.value)
+}
+
 func TestPromptQueueOptIn(t *testing.T) {
 	asked := &approvalPromptServer{decide: func(*prompt.ApprovalRequest) prompt.ApprovalDecision { return prompt.APPROVAL_ALLOW_ONCE }}
 	s := newApprovalTestSession(t, func(srv *grpc.Server) { prompt.RegisterPromptServer(srv, asked) })
