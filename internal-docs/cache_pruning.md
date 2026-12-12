@@ -1098,19 +1098,30 @@ records name and a list is counted once.
   saved form (`observedListBytes`). Each is the heap the allocator gives the
   object (`heapmodel.AllocBytes`), computed once, when the cache holds it, and
   kept on the entry or the list so that dropping it gives back what was added.
-- **The four maps at their lengths.** `heapmodel.MapLayout.Bytes` of each, as the
-  usage maps are counted, and nothing for a map that holds nothing. The maps are
-  among the graph's maps that a prune rebuilds (`Map slack` below, and the rebuild
-  section above), so they come back to their lengths after a prune.
+- **The three maps at their lengths, and the names to delete.**
+  `heapmodel.MapLayout.Bytes` of `observedByResult`, `observedByKey` and
+  `observedLists`, as the usage maps are counted, and nothing for a map that holds
+  nothing. `observedListsDropped` is counted by its names, `observedDroppedKeyBytes`
+  each (twice a slot, which is what the model's tables of a few hundred names take
+  of each), because the removal of a result can add a name to it, and the credit
+  of a prune must be able to take that out as an exact amount (below). All four
+  maps are among the graph's maps that a prune rebuilds (`Map slack` below, and the
+  rebuild section above), so they come back to their lengths after a prune.
 
-A prune that removes a result is credited with its record, its place in the map
-of records and each list that no other record names (`paidObservedBytesLocked`,
-in `pruneDirectBytesLocked`). A list that two records name is credited to
-neither, as a frame that two results hold is, and stays counted until the last
-record goes. Removing the result frees the record at once, but the tables of the
-map it was in are given back only when a rebuild copies the map, so the credit
-for a record's place in the map is the step the model takes for the map at its
-length.
+A prune that removes a result is credited with its record and each list that no
+other record names, less `observedDroppedKeyBytes` for each such list, which the
+removal may add to the names a save still has to delete
+(`paidObservedBytesLocked`, in `pruneDirectBytesLocked`). A list that two records
+name is credited to neither, as a frame that two results hold is, and stays
+counted until the last record goes.
+
+The maps are not credited. The estimate counts them at their lengths, so a
+removal lowers the estimate by a step of the model only where the length crosses
+the size of a table, and a prune prices every candidate before it removes any.
+A step credited to each candidate would be credited once for every result, and
+the prune would stop short of its target. Without it, the credit of any set of
+results is at most what the estimate falls by when they are removed, in any
+order.
 
 The sessions' services have their own small map (`sessionServices`), which is
 not counted: it has an entry for each session that has a service running.
