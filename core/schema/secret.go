@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 
 	"github.com/dagger/dagger/core"
@@ -86,15 +87,36 @@ func (s *secretSchema) secret(
 	if _, _, err := secretprovider.ResolverForID(args.URI); err != nil {
 		return dagql.ObjectResult[*core.Secret]{}, err
 	}
-
-	concreteVal := &core.Secret{
-		URIVal:         args.URI,
-		SourceClientID: clientMetadata.ClientID,
+	// Ask which client the secret is read through before reading it: minting
+	// reads the plaintext right away (below) to derive the handle, so this is
+	// where an agent-driven module asking for the owner's host secret is
+	// approved or denied (see Server.AuthorizeSecret).
+	owner, err := parent.Self().AuthorizeSecret(ctx, args.URI)
+	if err != nil {
+		return dagql.ObjectResult[*core.Secret]{}, err
 	}
+
+	var concreteVal *core.Secret
 	var handle dagql.SessionResourceHandle
-	if args.CacheKey.Valid {
+	switch {
+	case owner != nil:
+		// An approved read of the owner's host: read it once, now, and hold
+		// the value, so the one approval does not let every later use read
+		// the owner's host again (for cmd://, run its command again). The
+		// handle comes from the value whatever cacheKey says: a cache key
+		// would give a mint that was never approved the same handle, and with
+		// it the cache entries of everything this secret was used in.
+		plaintext, err := (&core.Secret{URIVal: args.URI, SourceClientID: owner.ClientID}).Plaintext(ctx)
+		if err != nil {
+			return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("read secret %q: %w", args.URI, err)
+		}
+		concreteVal = &core.Secret{URIVal: args.URI, PlaintextVal: plaintext, PlaintextHeld: true}
+		handle = core.SecretHandleFromPlaintext(parent.Self().SecretSalt(), plaintext)
+	case args.CacheKey.Valid:
+		concreteVal = &core.Secret{URIVal: args.URI, SourceClientID: clientMetadata.ClientID}
 		handle = core.SecretHandleFromCacheKey(string(args.CacheKey.Value))
-	} else {
+	default:
+		concreteVal = &core.Secret{URIVal: args.URI, SourceClientID: clientMetadata.ClientID}
 		plaintext, err := concreteVal.Plaintext(ctx)
 		if err != nil {
 			slog.Warn("failed to get secret plaintext, falling back to random cache key", "uri", args.URI, "error", err)
@@ -236,7 +258,19 @@ func (s *secretSchema) uri(ctx context.Context, secret dagql.ObjectResult[*core.
 	return secret.Self().URI(ctx)
 }
 
+// errSecretPlaintextRefused is Secret.plaintext's error for a client that may
+// not read plaintexts (ClientMetadata.NoSecretPlaintext): a DangEval snippet.
+var errSecretPlaintextRefused = errors.New("Secret.plaintext is not available to DangEval snippets: pass the Secret itself (e.g. Container.withSecretVariable or withMountedSecret)") //nolint:staticcheck // the API field's name leads the message
+
 func (s *secretSchema) plaintext(ctx context.Context, secret dagql.ObjectResult[*core.Secret], args struct{}) (string, error) {
+	// Refused before anything is resolved, so a snippet can't even prompt
+	// for the secret. The field is DoNotCache: no cached result bypasses
+	// this. Only the API field is refused: the engine still reads the
+	// plaintext itself for the Secret passed to withSecretVariable and the
+	// like (core.Secret.Plaintext).
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.NoSecretPlaintext {
+		return "", errSecretPlaintextRefused
+	}
 	plaintext, err := secret.Self().Plaintext(ctx)
 	if err != nil {
 		return "", err

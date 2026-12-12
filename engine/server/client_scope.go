@@ -356,6 +356,7 @@ func cloneClientMetadata(metadata *engine.ClientMetadata) (*engine.ClientMetadat
 	cloned.ServedDeps = metadata.ServedDeps
 	cloned.CallerAgent = metadata.CallerAgent
 	cloned.InertAttachables = metadata.InertAttachables
+	cloned.NoSecretPlaintext = metadata.NoSecretPlaintext
 	return &cloned, nil
 }
 
