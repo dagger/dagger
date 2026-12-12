@@ -106,7 +106,12 @@ func (sr *immutableRef) ExportFileChain(ctx context.Context, refCfg config.RefCo
 	}
 	if !own {
 		unlock()
-		return sr.ExportChain(ctx, refCfg)
+		chain, err := sr.ExportChain(ctx, refCfg)
+		if err != nil {
+			return nil, err
+		}
+		chain.Stats.LockWait += lockWait
+		return chain, nil
 	}
 
 	// The new snapshot is held by this pin until its chain's own pin holds

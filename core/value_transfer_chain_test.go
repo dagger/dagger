@@ -292,6 +292,7 @@ func TestValueTransferPartsChainsBuildTogether(t *testing.T) {
 // chain of every export. When nothing holds its copy any longer and garbage
 // collection removes it, the next export copies the File again and succeeds.
 func TestValueExportOfAFileMountedByManyContainersBuildsItOnce(t *testing.T) {
+	t.Parallel()
 	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
 	rootfs, _ := producer.Build(t, nil, "rootfs.txt", "fs bytes")
 	tool, _ := producer.Build(t, nil, "bin/tool", "tool bytes")

@@ -148,6 +148,7 @@ func fileStats(chains ...*bkcache.ExportChain) (built, reused int) {
 // and each gets that layer. Another file of the snapshot is a chain of its
 // own.
 func TestExportFileChainOfOneFileIsBuiltOnce(t *testing.T) {
+	t.Parallel()
 	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
 	tree, _ := producer.BuildWith(t, nil, func(root string) {
 		writeExportFile(t, root, "etc/passwd", exportFilePasswd)
@@ -200,6 +201,7 @@ func TestExportFileChainOfOneFileIsBuiltOnce(t *testing.T) {
 // file then copies it again, and succeeds, and the exports after that reuse
 // the new copy.
 func TestExportFileChainCopiesAgainWhenItsCopyIsGone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	producer, consumer := testutil.NewStore(t), testutil.NewStore(t)
 	tree, _ := producer.BuildWith(t, nil, func(root string) {
@@ -237,6 +239,7 @@ func TestExportFileChainCopiesAgainWhenItsCopyIsGone(t *testing.T) {
 // The record of a file's copy is a label of the snapshot, so a restarted
 // manager exports the copy it recorded, with its blob, and diffs nothing.
 func TestExportFileChainReusesItsCopyAfterARestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := testutil.NewStore(t)
 	tree, _ := store.BuildWith(t, nil, func(root string) {

@@ -85,7 +85,8 @@ type ExportStats struct {
 	// adds as DiffTime does.
 	CompressTime time.Duration
 	// LockWait is the wait for the per-snapshot export lock, held by another
-	// export of the same layer.
+	// export of the same layer, and for the lock on a file's chain, held by
+	// another export of the same file of one snapshot (ExportFileChain).
 	LockWait time.Duration
 	// BuildWait is the wait for a build slot, shared with other exports, to
 	// build the diffed layers' blobs.
