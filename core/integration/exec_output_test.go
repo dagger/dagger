@@ -124,6 +124,10 @@ func (CachePersistenceSuite) TestExecKeepsTheInputOfAnUnchangedMount(ctx context
 	require.Zero(t, counted["written file"])
 	require.Zero(t, counted["unknown directory"])
 	require.Zero(t, counted["unknown file"])
+	// Here the roots the execs prepared are their inputs' own, so no output
+	// was left to a root that differs.
+	require.Zero(t, counted["root_differs directory"])
+	require.Zero(t, counted["root_differs file"])
 
 	for _, mount := range []string{"/dir", "/file"} {
 		require.Equal(t, snapshotOf(input, mount), snapshotOf(first, mount), "%s was left untouched by the first exec", mount)
@@ -131,4 +135,23 @@ func (CachePersistenceSuite) TestExecKeepsTheInputOfAnUnchangedMount(ctx context
 	}
 	require.NotEqual(t, snapshotOf(input, "/out"), snapshotOf(first, "/out"), "/out was written by the first exec")
 	require.Equal(t, snapshotOf(first, "/out"), snapshotOf(second, "/out"), "/out was left untouched by the second exec")
+
+	// A mode the process sets on a mount's root is not lost. The upper
+	// directory an exec prepares starts with the mode 0755, whatever its
+	// input's is, so the exec that gives the root back the mode 0755 changes
+	// nothing in it, but its output is not the input, which has the mode
+	// 0700.
+	modeOf := func(ctr *core.Container) int {
+		t.Helper()
+		stat, err := ctr.Directory("/dir").Stat(ctx, ".")
+		require.NoError(t, err)
+		mode, err := stat.Permissions(ctx)
+		require.NoError(t, err)
+		return mode
+	}
+	modes := q.Container().From(alpineImage).WithMountedDirectory("/dir", q.Directory().WithNewFile("f.txt", "f"))
+	locked := modes.WithExec([]string{"chmod", "0700", "/dir"})
+	require.Equal(t, 0o700, modeOf(locked), "the first exec set the mode")
+	unlocked := locked.WithExec([]string{"chmod", "0755", "/dir"})
+	require.Equal(t, 0o755, modeOf(unlocked), "the second exec set the mode back")
 }

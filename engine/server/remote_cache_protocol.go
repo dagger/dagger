@@ -483,15 +483,16 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 // execOutputAttrs are the engine's counts of what became of the outputs of the
 // execs it ran, by the kind of mount, since it started: exec_kept_<kind>
 // outputs that are their input, exec_written_<kind> outputs of a mount the
-// process wrote to, and exec_unknown_<kind> outputs of a mount the engine
-// couldn't tell about (core.ExecOutputStats).
+// process wrote to, exec_root_differs_<kind> outputs of a mount whose prepared
+// root differs from its input's, and exec_unknown_<kind> outputs of a mount the
+// engine couldn't tell about (core.ExecOutputStats).
 func execOutputAttrs() []any {
 	stats := core.ReadExecOutputStats()
-	attrs := make([]any, 0, 6*len(core.ExecOutputKindNames))
+	attrs := make([]any, 0, 8*len(core.ExecOutputKindNames))
 	for _, count := range []struct {
 		name   string
 		values [len(core.ExecOutputKindNames)]uint64
-	}{{"kept", stats.Kept}, {"written", stats.Written}, {"unknown", stats.Unknown}} {
+	}{{"kept", stats.Kept}, {"written", stats.Written}, {"root_differs", stats.RootDiffers}, {"unknown", stats.Unknown}} {
 		for i, kind := range core.ExecOutputKindNames {
 			attrs = append(attrs, "exec_"+count.name+"_"+kind, count.values[i])
 		}

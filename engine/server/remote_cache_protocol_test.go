@@ -835,7 +835,7 @@ func TestExportLogAttrs(t *testing.T) {
 	require.Equal(t, 1, attrs["busy_cleared"])
 	require.Equal(t, []string{"8:bookkeeping:9s"}, attrs["busy_cleared_named"])
 	require.Equal(t, time.Second, attrs["capture"])
-	for _, outcome := range []string{"kept", "written", "unknown"} {
+	for _, outcome := range []string{"kept", "written", "root_differs", "unknown"} {
 		for _, kind := range core.ExecOutputKindNames {
 			require.Contains(t, attrs, "exec_"+outcome+"_"+kind, "the engine's exec output counts")
 		}

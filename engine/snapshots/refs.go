@@ -74,11 +74,16 @@ const (
 	// its snapshotter has no directory of its own writes to look at.
 	UpperUnknown UpperStatus = iota
 	// UpperUntouched means nothing was written to the ref since it was
-	// stamped, so it holds exactly what its parent holds.
+	// stamped and the mount shows what its input shows, so it holds exactly
+	// what its parent holds.
 	UpperUntouched
 	// UpperWritten means something was written to the ref since it was
 	// stamped.
 	UpperWritten
+	// UpperRootDiffers means nothing was written to the ref since it was
+	// stamped, but the mount shows a root with other attributes than its
+	// input's, so it doesn't hold exactly what its parent holds.
+	UpperRootDiffers
 )
 
 type Mountable interface {

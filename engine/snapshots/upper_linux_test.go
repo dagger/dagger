@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,12 +22,17 @@ type upperFixture struct {
 	ctx   context.Context
 	child bkcache.MutableRef
 	upper string
+	// userxattr is whether the ref's overlay mount keeps the user.overlay.
+	// xattrs for itself.
+	userxattr bool
 }
 
 // newUpperFixture makes a mutable ref on a parent holding one file. The
 // mutable is a child of the parent, so an overlay store gives it an upper
 // directory of its own, which the test writes to directly: nothing is mounted.
-func newUpperFixture(t *testing.T, store *testutil.Store, withParent bool) *upperFixture {
+// prepareParent changes the root of the parent's directory before it is
+// committed.
+func newUpperFixture(t *testing.T, store *testutil.Store, withParent bool, prepareParent ...func(t *testing.T, root string)) *upperFixture {
 	t.Helper()
 	ctx := context.Background()
 	owner, err := store.Leases.Create(ctx, leases.WithRandomID())
@@ -38,7 +44,11 @@ func newUpperFixture(t *testing.T, store *testutil.Store, withParent bool) *uppe
 	if withParent {
 		base, err := store.Manager.New(ctx, nil)
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(writeDir(t, store, base), "base.txt"), []byte("base"), 0o644))
+		root, _ := mountDirs(t, store, base)
+		require.NoError(t, os.WriteFile(filepath.Join(root, "base.txt"), []byte("base"), 0o644))
+		for _, prepare := range prepareParent {
+			prepare(t, root)
+		}
 		parent, err = base.Commit(ctx)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, parent.Release(context.Background())) })
@@ -46,12 +56,14 @@ func newUpperFixture(t *testing.T, store *testutil.Store, withParent bool) *uppe
 	child, err := store.Manager.New(ctx, parent)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, child.Release(context.Background())) })
-	return &upperFixture{ctx: ctx, child: child, upper: writeDir(t, store, child)}
+	upper, options := mountDirs(t, store, child)
+	return &upperFixture{ctx: ctx, child: child, upper: upper, userxattr: slices.Contains(options, "userxattr")}
 }
 
-// writeDir returns the directory a mutable ref's mount writes to: the upper
-// directory of an overlay mount, or the source of a bind mount.
-func writeDir(t *testing.T, store *testutil.Store, ref bkcache.MutableRef) string {
+// mountDirs returns the directory a mutable ref's mount writes to, which is the
+// upper directory of an overlay mount or the source of a bind mount, and the
+// mount's options.
+func mountDirs(t *testing.T, store *testutil.Store, ref bkcache.MutableRef) (string, []string) {
 	t.Helper()
 	mountable, err := store.Snapshots.Mounts(context.Background(), ref.SnapshotID())
 	require.NoError(t, err)
@@ -60,98 +72,143 @@ func writeDir(t *testing.T, store *testutil.Store, ref bkcache.MutableRef) strin
 	defer func() { require.NoError(t, release()) }()
 	require.Len(t, mounts, 1)
 	if mounts[0].Type == "bind" {
-		return mounts[0].Source
+		return mounts[0].Source, mounts[0].Options
 	}
 	for _, opt := range mounts[0].Options {
 		if dir, ok := strings.CutPrefix(opt, "upperdir="); ok {
-			return dir
+			return dir, mounts[0].Options
 		}
 	}
 	t.Fatalf("no upper directory in %+v", mounts[0])
-	return ""
+	return "", nil
 }
 
 // settle waits out the granularity of the kernel's file timestamps, as the
 // start of a container does between the stamp and the process's first write.
 func settle() { time.Sleep(30 * time.Millisecond) }
 
+func setxattr(t *testing.T, path, name, value string) {
+	t.Helper()
+	if err := unix.Setxattr(path, name, []byte(value), 0); err != nil {
+		t.Skipf("the test can't set %s: %v", name, err)
+	}
+}
+
 // A mutable ref nothing was written to is untouched, and so stays until
 // something is: a file or a directory in it, a root's mode or owner, its
 // times or its xattrs, and an entry made and removed again, which leaves
-// nothing in the directory but still changed it. The xattr that the kernel
-// sets on the root when it mounts the directory is no write.
+// nothing in the directory but still changed it. The xattrs that overlayfs
+// keeps for itself are no write.
 func TestUpperStatusOfAnOverlayRef(t *testing.T) {
 	t.Parallel()
 	store := testutil.NewOverlayStore(t)
 	for _, tc := range []struct {
-		name  string
-		write func(t *testing.T, upper string)
+		name string
+		// parent changes the root of the ref's parent.
+		parent func(t *testing.T, root string)
+		// write is what the process does to the ref's upper directory.
+		write func(t *testing.T, f *upperFixture)
 		want  bkcache.UpperStatus
 	}{
-		{"nothing is written", func(*testing.T, string) {}, bkcache.UpperUntouched},
-		{"a file is created", func(t *testing.T, upper string) {
-			require.NoError(t, os.WriteFile(filepath.Join(upper, "new.txt"), nil, 0o644))
-		}, bkcache.UpperWritten},
-		{"a file of the parent is copied up", func(t *testing.T, upper string) {
-			require.NoError(t, os.WriteFile(filepath.Join(upper, "base.txt"), []byte("base"), 0o600))
-		}, bkcache.UpperWritten},
-		{"a directory is created", func(t *testing.T, upper string) {
-			require.NoError(t, os.Mkdir(filepath.Join(upper, "dir"), 0o755))
-		}, bkcache.UpperWritten},
-		{"an entry is created and removed", func(t *testing.T, upper string) {
-			path := filepath.Join(upper, "gone.txt")
+		{name: "nothing is written", want: bkcache.UpperUntouched},
+		{name: "a file is created", write: func(t *testing.T, f *upperFixture) {
+			require.NoError(t, os.WriteFile(filepath.Join(f.upper, "new.txt"), nil, 0o644))
+		}, want: bkcache.UpperWritten},
+		{name: "a file of the parent is copied up", write: func(t *testing.T, f *upperFixture) {
+			require.NoError(t, os.WriteFile(filepath.Join(f.upper, "base.txt"), []byte("base"), 0o600))
+		}, want: bkcache.UpperWritten},
+		{name: "a directory is created", write: func(t *testing.T, f *upperFixture) {
+			require.NoError(t, os.Mkdir(filepath.Join(f.upper, "dir"), 0o755))
+		}, want: bkcache.UpperWritten},
+		{name: "an entry is created and removed", write: func(t *testing.T, f *upperFixture) {
+			path := filepath.Join(f.upper, "gone.txt")
 			require.NoError(t, os.WriteFile(path, nil, 0o644))
 			require.NoError(t, os.Remove(path))
-		}, bkcache.UpperWritten},
-		{"the root's mode changes", func(t *testing.T, upper string) {
-			info, err := os.Stat(upper)
+		}, want: bkcache.UpperWritten},
+		{name: "the root's mode changes", write: func(t *testing.T, f *upperFixture) {
+			info, err := os.Stat(f.upper)
 			require.NoError(t, err)
-			require.NoError(t, os.Chmod(upper, info.Mode().Perm()^0o001))
-		}, bkcache.UpperWritten},
-		{"the root's times change", func(t *testing.T, upper string) {
-			when := time.Unix(1_000_000_000, 0)
-			require.NoError(t, os.Chtimes(upper, when, when))
-		}, bkcache.UpperWritten},
-		{"the root is given the mode it has", func(t *testing.T, upper string) {
+			require.NoError(t, os.Chmod(f.upper, info.Mode().Perm()^0o001))
+		}, want: bkcache.UpperWritten},
+		{name: "the root is given the mode it has", write: func(t *testing.T, f *upperFixture) {
 			// Changes the root's ctime, and nothing the process could see.
-			info, err := os.Stat(upper)
+			info, err := os.Stat(f.upper)
 			require.NoError(t, err)
-			require.NoError(t, os.Chmod(upper, info.Mode().Perm()))
-		}, bkcache.UpperUntouched},
-		{"the root's owner changes", func(t *testing.T, upper string) {
-			if err := os.Lchown(upper, 12345, 12345); err != nil {
+			require.NoError(t, os.Chmod(f.upper, info.Mode().Perm()))
+		}, want: bkcache.UpperUntouched},
+		{name: "the root's owner changes", write: func(t *testing.T, f *upperFixture) {
+			if err := os.Lchown(f.upper, 12345, 12345); err != nil {
 				t.Skipf("the test can't change owners: %v", err)
 			}
-		}, bkcache.UpperWritten},
-		{"the kernel sets its uuid xattr, as a mount does", func(t *testing.T, upper string) {
-			if err := unix.Setxattr(upper, "trusted.overlay.uuid", []byte("0123456789abcdef"), 0); err != nil {
-				t.Skipf("the test can't set trusted xattrs: %v", err)
+		}, want: bkcache.UpperWritten},
+		{name: "the root's times change", write: func(t *testing.T, f *upperFixture) {
+			when := time.Unix(1_000_000_000, 0)
+			require.NoError(t, os.Chtimes(f.upper, when, when))
+		}, want: bkcache.UpperWritten},
+		{name: "the root gets an xattr", write: func(t *testing.T, f *upperFixture) {
+			setxattr(t, f.upper, "user.upper-status", "y")
+		}, want: bkcache.UpperWritten},
+		{name: "the root gets an xattr that is data on this mount", write: func(t *testing.T, f *upperFixture) {
+			// On a mount without userxattr, overlayfs keeps the trusted.overlay.
+			// names for itself, and the user.overlay. ones are data.
+			if f.userxattr {
+				t.Skip("this mount keeps the user.overlay. xattrs for itself")
 			}
-		}, bkcache.UpperUntouched},
-		{"the root gets an xattr", func(t *testing.T, upper string) {
-			if err := unix.Setxattr(upper, "user.upper-status", []byte("y"), 0); err != nil {
-				t.Skipf("the store's filesystem refuses user xattrs: %v", err)
-			}
-		}, bkcache.UpperWritten},
-		{"a whiteout is made", func(t *testing.T, upper string) {
-			if err := unix.Mknod(filepath.Join(upper, "base.txt"), unix.S_IFCHR, 0); err != nil {
+			setxattr(t, f.upper, "user.overlay.uuid", "y")
+		}, want: bkcache.UpperWritten},
+		{name: "the kernel sets its uuid xattr, as a mount does", write: func(t *testing.T, f *upperFixture) {
+			setxattr(t, f.upper, "trusted.overlay.uuid", "0123456789abcdef")
+		}, want: bkcache.UpperUntouched},
+		{name: "a whiteout is made", write: func(t *testing.T, f *upperFixture) {
+			if err := unix.Mknod(filepath.Join(f.upper, "base.txt"), unix.S_IFCHR, 0); err != nil {
 				t.Skipf("the store can't make whiteouts: %v", err)
 			}
-		}, bkcache.UpperWritten},
-		{"a directory is made opaque", func(t *testing.T, upper string) {
-			dir := filepath.Join(upper, "dir")
+		}, want: bkcache.UpperWritten},
+		{name: "a directory is made opaque", write: func(t *testing.T, f *upperFixture) {
+			dir := filepath.Join(f.upper, "dir")
 			require.NoError(t, os.Mkdir(dir, 0o755))
-			if err := unix.Setxattr(dir, "trusted.overlay.opaque", []byte("y"), 0); err != nil {
-				t.Skipf("the store can't make directories opaque: %v", err)
-			}
-		}, bkcache.UpperWritten},
+			setxattr(t, dir, "trusted.overlay.opaque", "y")
+		}, want: bkcache.UpperWritten},
+
+		// The prepared upper's root is not always the parent's: containerd
+		// gives it the mode 0755 and the parent's owner, and no xattr.
+		{name: "the parent's root has another mode", parent: func(t *testing.T, root string) {
+			require.NoError(t, os.Chmod(root, 0o700))
+		}, want: bkcache.UpperRootDiffers},
+		{name: "the parent's root has another mode, and the process gives the root that mode", parent: func(t *testing.T, root string) {
+			require.NoError(t, os.Chmod(root, 0o700))
+		}, write: func(t *testing.T, f *upperFixture) {
+			require.NoError(t, os.Chmod(f.upper, 0o700))
+		}, want: bkcache.UpperUntouched},
+		{name: "the parent's root has another mode, and the process gives the root a third", parent: func(t *testing.T, root string) {
+			require.NoError(t, os.Chmod(root, 0o700))
+		}, write: func(t *testing.T, f *upperFixture) {
+			require.NoError(t, os.Chmod(f.upper, 0o711))
+		}, want: bkcache.UpperWritten},
+		{name: "the parent's root has an xattr", parent: func(t *testing.T, root string) {
+			setxattr(t, root, "user.parent", "y")
+		}, want: bkcache.UpperRootDiffers},
+		{name: "the parent's root has an xattr, and the process sets the same", parent: func(t *testing.T, root string) {
+			setxattr(t, root, "user.parent", "y")
+		}, write: func(t *testing.T, f *upperFixture) {
+			setxattr(t, f.upper, "user.parent", "y")
+		}, want: bkcache.UpperUntouched},
+		{name: "the parent's root has an xattr that overlayfs keeps for itself", parent: func(t *testing.T, root string) {
+			setxattr(t, root, "trusted.overlay.impure", "y")
+		}, want: bkcache.UpperUntouched},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := newUpperFixture(t, store, true)
+			var prepare []func(*testing.T, string)
+			if tc.parent != nil {
+				prepare = append(prepare, tc.parent)
+			}
+			f := newUpperFixture(t, store, true, prepare...)
 			require.NoError(t, f.child.StampUpper(f.ctx))
 			settle()
-			tc.write(t, f.upper)
+			if tc.write != nil {
+				tc.write(t, f)
+			}
 			status, err := f.child.UpperStatus(f.ctx)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, status)

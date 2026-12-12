@@ -29,15 +29,19 @@ var ExecOutputKindNames = [execOutputKinds]string{"rootfs", "directory", "file"}
 // by the kind of mount (ExecOutputKindNames):
 //   - Kept: the process left the mount unchanged, so the output is its input.
 //   - Written: the process wrote to the mount, so the output is a new snapshot.
+//   - RootDiffers: the process wrote nothing, but the mount's prepared root has
+//     other attributes than its input's (containerd gives it the mode 0755
+//     whatever its parent's is), so the output is a new snapshot.
 //   - Unknown: the engine couldn't tell, so the output is a new snapshot too.
 type ExecOutputStats struct {
-	Kept    [execOutputKinds]uint64
-	Written [execOutputKinds]uint64
-	Unknown [execOutputKinds]uint64
+	Kept        [execOutputKinds]uint64
+	Written     [execOutputKinds]uint64
+	RootDiffers [execOutputKinds]uint64
+	Unknown     [execOutputKinds]uint64
 }
 
 var execOutputCounts struct {
-	kept, written, unknown [execOutputKinds]atomic.Uint64
+	kept, written, rootDiffers, unknown [execOutputKinds]atomic.Uint64
 }
 
 // ReadExecOutputStats returns the counts so far.
@@ -46,6 +50,7 @@ func ReadExecOutputStats() ExecOutputStats {
 	for i := range execOutputKinds {
 		stats.Kept[i] = execOutputCounts.kept[i].Load()
 		stats.Written[i] = execOutputCounts.written[i].Load()
+		stats.RootDiffers[i] = execOutputCounts.rootDiffers[i].Load()
 		stats.Unknown[i] = execOutputCounts.unknown[i].Load()
 	}
 	return stats
@@ -96,6 +101,9 @@ func keepUnchangedOutput(ctx context.Context, cache bkcache.SnapshotManager, sta
 	switch status {
 	case bkcache.UpperWritten:
 		execOutputCounts.written[kind].Add(1)
+		return nil
+	case bkcache.UpperRootDiffers:
+		execOutputCounts.rootDiffers[kind].Add(1)
 		return nil
 	case bkcache.UpperUntouched:
 		kept, err := cache.GetBySnapshotID(ctx, input.SnapshotID(), bkcache.NoUpdateLastUsed)

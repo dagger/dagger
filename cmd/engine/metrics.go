@@ -48,7 +48,7 @@ var (
 
 // execOutputCounters count what became of the outputs of the execs the engine
 // ran, by what the process did to the mount (outcome: kept the mount's input,
-// wrote to it, or unknown) and the kind of mount (core.ExecOutputStats).
+// wrote to it, left a root that differs from the input's, or unknown) and the kind of mount (core.ExecOutputStats).
 func execOutputCounters() []prometheus.Collector {
 	var counters []prometheus.Collector
 	for _, outcome := range []struct {
@@ -57,6 +57,7 @@ func execOutputCounters() []prometheus.Collector {
 	}{
 		{"kept", func(s core.ExecOutputStats) []uint64 { return s.Kept[:] }},
 		{"written", func(s core.ExecOutputStats) []uint64 { return s.Written[:] }},
+		{"root_differs", func(s core.ExecOutputStats) []uint64 { return s.RootDiffers[:] }},
 		{"unknown", func(s core.ExecOutputStats) []uint64 { return s.Unknown[:] }},
 	} {
 		for i, kind := range core.ExecOutputKindNames {

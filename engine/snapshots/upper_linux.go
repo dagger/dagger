@@ -15,28 +15,41 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// upperRoot is what a mutable ref's upper directory shows of its own root: the
-// root's mode, owner and modification time, and its xattrs.
-type upperRoot struct {
+// rootState is what a directory shows of its own root: its mode, owner and
+// modification time, and its xattrs.
+type rootState struct {
 	mode     uint32
 	uid, gid uint32
 	mtime    unix.Timespec
 	xattrs   map[string]string
 }
 
-// upperStamp is the upper directory a mutable ref had when it was stamped,
-// and its root.
-type upperStamp struct {
-	dir  string
-	root upperRoot
+// sameAttrs reports whether a and b have the same mode, owner and xattrs.
+func (a rootState) sameAttrs(b rootState) bool {
+	return a.mode == b.mode && a.uid == b.uid && a.gid == b.gid && maps.Equal(a.xattrs, b.xattrs)
 }
 
-// kernelXattrs are the xattrs overlayfs sets on the root of an upper directory
-// itself when it mounts it: the filesystem's UUID. They are not writes of the
-// process, and they change the root's ctime, so a ctime is no sign of one.
-var kernelXattrs = map[string]bool{
-	"trusted.overlay.uuid": true,
-	"user.overlay.uuid":    true,
+// upperMount is the directories of an overlay mount of a mutable ref's
+// snapshot that UpperStatus looks at.
+type upperMount struct {
+	// upper is the directory the mount's writes land in.
+	upper string
+	// input is the top directory the mount reads below the upper: the
+	// directory of the snapshot the ref was prepared on.
+	input string
+	// private is the prefix of the xattr names overlayfs keeps for itself on
+	// this mount: names in it are neither listed nor settable through the
+	// mount, so they are never a write of the process. With the userxattr
+	// option, overlayfs keeps the user.overlay. names, and then the
+	// trusted.overlay. ones are plain data.
+	private string
+}
+
+// upperStamp is the state of a mutable ref's upper directory when it was
+// stamped.
+type upperStamp struct {
+	mount upperMount
+	root  rootState
 }
 
 // StampUpper records the state of the ref's upper directory, so that
@@ -44,11 +57,11 @@ var kernelXattrs = map[string]bool{
 // It does nothing when the ref has no upper directory to look at: UpperStatus
 // then reports UpperUnknown.
 func (sr *mutableRef) StampUpper(ctx context.Context) error {
-	dir, err := sr.upperDir(ctx)
-	if err != nil || dir == "" {
+	mnt, err := sr.upperMount(ctx)
+	if err != nil || mnt.upper == "" {
 		return err
 	}
-	root, err := readUpperRoot(dir)
+	root, err := readRoot(mnt.upper, mnt.private)
 	if err != nil {
 		return err
 	}
@@ -57,26 +70,35 @@ func (sr *mutableRef) StampUpper(ctx context.Context) error {
 	if sr.released {
 		return errors.Wrapf(errInvalid, "invalid mutable ref %p", sr)
 	}
-	sr.upperStamp = &upperStamp{dir: dir, root: root}
+	sr.upperStamp = &upperStamp{mount: mnt, root: root}
 	return nil
 }
 
 // UpperStatus reports whether anything was written to the ref since
-// StampUpper. The ref is untouched when its upper directory has no entry (a
-// created file or directory, a copy-up of either, a whiteout and an opaque
-// directory are all entries) and its root has the mode, owner, modification
-// time and xattrs it had at the stamp, apart from the xattrs the kernel sets
-// when it mounts the directory (kernelXattrs).
+// StampUpper.
 //
-// The root's modification time is part of what the next exec sees of the
-// mount, and an entry made and removed again moves it without leaving an entry.
-// An entry the process made and removed within one tick of the kernel's
-// timestamps doesn't move it, and then the mount holds what its input holds, so
-// keeping the input is right. Deleting an entry the input has leaves a
+// The ref is written when its upper directory has an entry (a created file or
+// directory, a copy-up of either, a whiteout and an opaque directory are all
+// entries), or when its root's modification time moved: the next exec sees
+// that time, and an entry made and removed again moves it without leaving an
+// entry. An entry the process made and removed within one tick of the kernel's
+// timestamps doesn't move it, and then the mount holds what its input holds,
+// so keeping the input is right. Deleting an entry the input has leaves a
 // whiteout, which is an entry.
 //
+// Otherwise the upper holds nothing, and the mount shows its root's own
+// attributes, which are the upper root's, not the input's. The ref is
+// untouched when the upper root's mode, owner and xattrs are the input root's.
+// They aren't always: containerd gives a prepared upper root the mode 0755
+// whatever its parent's is. When they differ, and are what they were at the
+// stamp, the process changed nothing, but the mount shows attributes its input
+// doesn't have, so the output can't be the input (UpperRootDiffers). When they
+// differ and aren't what they were at the stamp, the process changed them
+// (UpperWritten).
+//
 // The root's ctime is no part of this: the kernel changes it when it mounts the
-// directory.
+// directory, by setting the xattr trusted.overlay.uuid on the root, which is
+// private to overlayfs and so left out of the xattrs.
 func (sr *mutableRef) UpperStatus(ctx context.Context) (UpperStatus, error) {
 	sr.mu.Lock()
 	stamp := sr.upperStamp
@@ -88,43 +110,51 @@ func (sr *mutableRef) UpperStatus(ctx context.Context) (UpperStatus, error) {
 	if stamp == nil {
 		return UpperUnknown, nil
 	}
-	dir, err := sr.upperDir(ctx)
+	mnt, err := sr.upperMount(ctx)
 	if err != nil {
 		return UpperUnknown, err
 	}
-	if dir != stamp.dir {
+	if mnt != stamp.mount {
 		return UpperUnknown, nil
 	}
-	root, err := readUpperRoot(dir)
+	empty, err := isEmptyDir(mnt.upper)
 	if err != nil {
 		return UpperUnknown, err
 	}
-	if root.mode != stamp.root.mode || root.uid != stamp.root.uid || root.gid != stamp.root.gid ||
-		root.mtime != stamp.root.mtime || !maps.Equal(root.xattrs, stamp.root.xattrs) {
-		return UpperWritten, nil
-	}
-	empty, err := isEmptyDir(dir)
+	root, err := readRoot(mnt.upper, mnt.private)
 	if err != nil {
 		return UpperUnknown, err
 	}
-	if !empty {
+	if !empty || root.mtime != stamp.root.mtime {
 		return UpperWritten, nil
 	}
-	return UpperUntouched, nil
+	input, err := readRoot(mnt.input, mnt.private)
+	if err != nil {
+		return UpperUnknown, err
+	}
+	switch {
+	case root.sameAttrs(input):
+		return UpperUntouched, nil
+	case root.sameAttrs(stamp.root):
+		return UpperRootDiffers, nil
+	default:
+		return UpperWritten, nil
+	}
 }
 
-// upperDir returns the upper directory of the ref's snapshot, or "" when the
-// snapshot's mount isn't a single overlay mount: on another snapshotter, the
-// directory is the snapshot's whole filesystem, and nothing says what was
-// written to it.
-func (sr *mutableRef) upperDir(ctx context.Context) (string, error) {
+// upperMount returns the directories of the overlay mount of the ref's
+// snapshot, or the zero upperMount when the snapshot's mount isn't a single
+// overlay mount with a directory of its own writes and an input to read
+// below it. On another snapshotter, such as the native one, the directory
+// is the snapshot's whole filesystem, and nothing says what was written to it.
+func (sr *mutableRef) upperMount(ctx context.Context) (upperMount, error) {
 	mountable, err := sr.cm.Snapshotter.Mounts(ctx, sr.SnapshotID())
 	if err != nil {
-		return "", err
+		return upperMount{}, err
 	}
 	mounts, cleanup, err := mountable.Mount()
 	if err != nil {
-		return "", err
+		return upperMount{}, err
 	}
 	defer func() {
 		if cleanup != nil {
@@ -132,31 +162,41 @@ func (sr *mutableRef) upperDir(ctx context.Context) (string, error) {
 		}
 	}()
 	if len(mounts) != 1 || mounts[0].Type != "overlay" {
-		return "", nil
+		return upperMount{}, nil
 	}
+	mnt := upperMount{private: "trusted.overlay."}
 	for _, opt := range mounts[0].Options {
-		if dir, ok := strings.CutPrefix(opt, "upperdir="); ok {
-			return dir, nil
+		switch {
+		case opt == "userxattr":
+			mnt.private = "user.overlay."
+		case strings.HasPrefix(opt, "upperdir="):
+			mnt.upper = strings.TrimPrefix(opt, "upperdir=")
+		case strings.HasPrefix(opt, "lowerdir="):
+			// The first of the lower directories is the topmost.
+			mnt.input, _, _ = strings.Cut(strings.TrimPrefix(opt, "lowerdir="), ":")
 		}
 	}
-	return "", nil
+	if mnt.upper == "" || mnt.input == "" {
+		return upperMount{}, nil
+	}
+	return mnt, nil
 }
 
-func readUpperRoot(dir string) (upperRoot, error) {
+func readRoot(dir, private string) (rootState, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(dir, &st); err != nil {
-		return upperRoot{}, &os.PathError{Op: "lstat", Path: dir, Err: err}
+		return rootState{}, &os.PathError{Op: "lstat", Path: dir, Err: err}
 	}
-	xattrs, err := readXattrs(dir)
+	xattrs, err := readXattrs(dir, private)
 	if err != nil {
-		return upperRoot{}, err
+		return rootState{}, err
 	}
-	return upperRoot{mode: st.Mode, uid: st.Uid, gid: st.Gid, mtime: st.Mtim, xattrs: xattrs}, nil
+	return rootState{mode: st.Mode, uid: st.Uid, gid: st.Gid, mtime: st.Mtim, xattrs: xattrs}, nil
 }
 
-// readXattrs returns the xattrs of path with their values, without those the
-// kernel sets itself.
-func readXattrs(path string) (map[string]string, error) {
+// readXattrs returns the xattrs of path with their values, without those in
+// the private namespace of overlayfs.
+func readXattrs(path, private string) (map[string]string, error) {
 	var names []byte
 	for size := 256; ; size *= 2 {
 		names = make([]byte, size)
@@ -175,7 +215,7 @@ func readXattrs(path string) (map[string]string, error) {
 	}
 	xattrs := map[string]string{}
 	for _, name := range bytes.Split(names, []byte{0}) {
-		if len(name) == 0 || kernelXattrs[string(name)] {
+		if len(name) == 0 || strings.HasPrefix(string(name), private) {
 			continue
 		}
 		var value []byte
