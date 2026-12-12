@@ -8,8 +8,11 @@ body: |
   filesystem untouched, the output is now the input itself. On an engine whose
   snapshotter can't tell what a process wrote, the exec commits as before.
 
-  An image built through a `withExec` that wrote nothing to the root filesystem
-  has one empty layer fewer, so its layer count and its digest change.
+  An image built through a `withExec` that left the root filesystem untouched
+  has one empty layer fewer, so its layer count and its digest change. The
+  exec's own mounts of `/etc/resolv.conf` and `/etc/hosts` leave an entry in the
+  root filesystem of an image without those files, such as alpine, so its
+  layer stays.
 time: 2026-12-12T08:45:00.000000000+00:00
 custom:
     Author: sipsma
