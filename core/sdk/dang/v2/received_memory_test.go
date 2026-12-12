@@ -94,10 +94,26 @@ func TestReceivedSizeEstimate(t *testing.T) {
 			}
 			data, err := json.Marshal(list)
 			require.NoError(t, err)
-			before := liveHeap()
-			val, err := decodeReceivedJSON(data)
-			require.NoError(t, err)
-			retained := float64(int64(liveHeap()) - int64(before))
+			// The heap also holds whatever other goroutines of the test binary
+			// allocate meanwhile, which can be a large share of a small
+			// value's footprint (TestReceivedSizeEstimate/numbers measured
+			// 1.58x its estimate once in CI). Such noise adds to a
+			// measurement far more than it takes away, so take the least
+			// of a few.
+			var val any
+			retained := -1.0
+			for range 5 {
+				val = nil
+				before := liveHeap()
+				decoded, err := decodeReceivedJSON(data)
+				require.NoError(t, err)
+				measured := float64(int64(liveHeap()) - int64(before))
+				goruntime.KeepAlive(decoded)
+				if retained < 0 || measured < retained {
+					retained = measured
+				}
+				val = decoded
+			}
 			estimate := float64(receivedSize(val))
 			t.Logf("JSON %.2f MiB, retained %.2f MiB, estimated %.2f MiB (retained/estimate %.2f)",
 				float64(len(data))/(1<<20), retained/(1<<20), estimate/(1<<20), retained/estimate)
