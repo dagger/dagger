@@ -78,14 +78,29 @@ func (v *volumeSaver) sessionEnded(sessionID, claim string) {
 	if claim == "" || len(used) == 0 {
 		return
 	}
-	// The volumes' scans share the engine's processors.
+	// The volumes' copies share the engine's processors, and their reads share its
+	// disk.
 	workers := max(2, runtime.NumCPU()/len(used))
+	reads := max(minSaveReads, saveReadsBudget/len(used))
 	for _, ident := range used {
-		v.start(ident, claim, workers)
+		v.start(ident, claim, workers, reads)
 	}
 }
 
-func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers int) {
+// saveReadsBudget is how many files the saves that start together read at once,
+// in all, and minSaveReads is the fewest one save reads at once, however many
+// start together. A disk whose files are not in memory serves many reads at once
+// much faster than one by one: copying the three volumes of a Go lint took about
+// half the time with 96 reads in flight, 32 for each, than with the two reads of
+// the two workers each, and about six tenths of it with 8 for each. A session
+// with more than saveReadsBudget/minSaveReads volumes reads more than the budget
+// in all.
+const (
+	saveReadsBudget = 96
+	minSaveReads    = 8
+)
+
+func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers, reads int) {
 	a := v.adapter
 	if a.stopped.Load() || !a.exports.tryBegin() {
 		return
@@ -99,7 +114,7 @@ func (v *volumeSaver) start(ident cachevolumedir.Identity, claim string, workers
 	go func() {
 		defer a.exports.end()
 		defer release()
-		v.save(ctx, ident, workers)
+		v.save(ctx, ident, workers, reads)
 	}()
 }
 
@@ -151,7 +166,7 @@ func (v *volumeSaver) turn(id string) chan struct{} {
 // it to the service's connection. A save that does not end well leaves the
 // volume's state as it was, except one for which the service lacks an object
 // of an earlier copy: the next save is then of the whole volume.
-func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, workers int) {
+func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, workers, reads int) {
 	log := slog.With("key", ident.Key, "namespace", ident.Namespace)
 	turn := v.turn(ident.ID())
 	select {
@@ -204,10 +219,10 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, w
 
 	// Only the scan can tell whether the copy is of the whole volume: a state
 	// of another device is not built on.
-	log.Info("making a copy of a cache volume for the remote cache", "hasState", prev != nil, "workers", workers)
+	log.Info("making a copy of a cache volume for the remote cache", "hasState", prev != nil, "workers", workers, "reads", reads)
 	start := time.Now()
 	var progress volumecopy.Progress
-	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers, Progress: &progress})
+	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers, Reads: reads, Progress: &progress})
 	if err != nil {
 		failed := []any{"error", err,
 			"entries", progress.Entries.Load(), "hashedBytes", progress.HashedBytes.Load(),

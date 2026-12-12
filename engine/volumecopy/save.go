@@ -29,9 +29,14 @@ type SaveOptions struct {
 	// Dir is where Save writes the objects it makes, as files named by their
 	// digests. It exists, and belongs to this save.
 	Dir string
-	// Workers is how many files are read and packs compressed at once; the
-	// number of CPUs when zero.
+	// Workers is how many packs are compressed at once, and sets how many
+	// directories the scan lists at once; the number of CPUs when zero.
 	Workers int
+	// Reads is how many files are read at once: by the hash pass, and by the
+	// readers that fill the buffers of the packs ahead of the workers, so that
+	// the disk has reads queued while the workers compress. DefaultReads when
+	// zero.
+	Reads int
 	// Level is the zstd level of the packs; 3 when zero.
 	Level int
 	// Progress, when set, counts how far the save has got while it runs, so
@@ -42,7 +47,22 @@ type SaveOptions struct {
 	// test sets them to make objects with little data.
 	objectMax   int64
 	smallObject int64
+	// window replaces the number of pack buffers the readers fill ahead of the
+	// workers, and readHook is called by a reader with the path of the file,
+	// before it reads it; a test sets them to make the readers wait for the
+	// workers, and to stop a save, or change a file, while it reads.
+	window   int
+	readHook func(path string)
 }
+
+// DefaultReads is how many files a save reads at once when SaveOptions.Reads is
+// zero.
+const DefaultReads = 32
+
+// readWindow is how many pack buffers a save has, when it has few workers: the
+// ones the workers compress, and the ones the readers have filled or are
+// filling. A save with more than readWindow/2 workers has two for each.
+const readWindow = 16
 
 // Progress counts how far a save has got. Save adds to it as it works, so it
 // can be read while the save runs and after it fails, when Save returns no
@@ -147,6 +167,9 @@ func Save(ctx context.Context, root string, prev *State, opts SaveOptions) (_ *S
 	}
 	if opts.Workers <= 0 {
 		opts.Workers = runtime.NumCPU()
+	}
+	if opts.Reads <= 0 {
+		opts.Reads = DefaultReads
 	}
 	if opts.Level == 0 {
 		opts.Level = 3
@@ -304,7 +327,7 @@ func (sv *saver) hash(ctx context.Context) error {
 	defer func() { sv.stats.Hash = time.Since(t0) }()
 	var hashed atomic.Int64
 	bufs := sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
-	err := forEach(ctx, len(sv.toHash), sv.opts.Workers, func(k int) error {
+	err := forEach(ctx, len(sv.toHash), sv.opts.Reads, func(k int) error {
 		e := &sv.entries[sv.toHash[k]]
 		bp := bufs.Get().(*[]byte)
 		defer bufs.Put(bp)
@@ -683,78 +706,96 @@ func planPacks(segs []seg) []packPlan {
 	return plans
 }
 
+// readTask is the read of one segment of a pack, from its file into the buffer
+// of the pack.
+type readTask struct {
+	path string
+	off  int64
+	buf  []byte
+	pack *packReads
+}
+
+// packReads says how many reads of a pack are left, and closes done when none
+// is. A read that fails sets err.
+type packReads struct {
+	left atomic.Int32
+	done chan struct{}
+	err  atomic.Pointer[error]
+}
+
+func (p *packReads) finish(err error) {
+	if err != nil {
+		p.err.CompareAndSwap(nil, &err)
+	}
+	if p.left.Add(-1) == 0 {
+		close(p.done)
+	}
+}
+
 // pack reads the segments' bytes from the volume's files, compresses them in
 // packs as planned, and writes the packs, in order, into objects of up to
 // ObjectMax. packBase and objBase are the numbers the first new pack and the
 // first new object have in the manifest.
+//
+// The reads run ahead of the compression, so that the disk has many reads
+// queued while the workers compress. A dispatcher takes a buffer for each pack,
+// in order, and queues the reads of the pack's segments for Reads readers. A
+// worker takes the next pack, waits until its reads are done, compresses it and
+// gives the buffer back. The buffers are the window of packs that are read
+// ahead; the dispatcher waits when they are all taken.
+//
+// When the save is cancelled, or a step fails, each goroutine stops at its next
+// step, and pack returns once all of them have: a reader finishes the read it
+// is in, and reads nothing more.
 func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBase, objBase int) ([]Pack, []NewObject, error) {
 	if len(plans) == 0 {
 		return nil, nil, nil
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	workers := min(sv.opts.Workers, len(plans))
-	// results[i] is plan i's pack. A worker takes a slot before it takes a
-	// plan, and the writer gives the slot back once it has written the pack, so
-	// no more than 2*workers packs wait to be written.
-	results := make([]chan packed, len(plans))
-	for i := range results {
-		results[i] = make(chan packed, 1)
-	}
-	slots := make(chan struct{}, 2*workers)
-	var next atomic.Int64
 	eg, ectx := errgroup.WithContext(ctx)
-	for w := 0; w < workers; w++ {
-		eg.Go(func() error {
-			enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(sv.opts.Level)),
-				zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false))
-			if err != nil {
-				return err
-			}
-			defer enc.Close()
-			raw := make([]byte, 0, PackRawMax)
-			for {
-				select {
-				case slots <- struct{}{}:
-				case <-ectx.Done():
-					return context.Cause(ectx)
-				}
-				i := int(next.Add(1) - 1)
-				if i >= len(plans) {
-					<-slots
-					return nil
-				}
-				p := plans[i]
-				raw = raw[:0]
-				for j := p.first; j < p.end; j++ {
-					s := &segs[j]
-					pos := len(raw)
-					raw = raw[:pos+int(s.n)]
-					if err := readSeg(sv.root, sv.entries[s.entry].Path, s.off, raw[pos:]); err != nil {
-						return err
-					}
-					if s.sum {
-						sv.entries[s.entry].Hash = xxh3.Hash128(raw[pos:]).Bytes()
-					}
-					s.ext = Extent{Pack: uint32(packBase + i), Off: uint32(pos), Len: s.n}
-				}
-				comp := enc.EncodeAll(raw, nil)
-				if pg := sv.opts.Progress; pg != nil {
-					pg.PackedRawBytes.Add(int64(len(raw)))
-					pg.PackedBytes.Add(int64(len(comp)))
-				}
-				results[i] <- packed{comp: comp, raw: len(raw), sum: sha256.Sum256(comp)}
-			}
-		})
+	workers := min(sv.opts.Workers, len(plans))
+	pk := &packer{
+		sv: sv, ctx: ectx, cancel: cancel, segs: segs, plans: plans, packBase: packBase,
+		results: make([]chan packed, len(plans)),
+		reads:   make([]packReads, len(plans)),
+		bufs:    make([][]byte, len(plans)),
+		// A worker takes a slot before it takes a plan, and the writer gives the
+		// slot back once it has written the pack, so no more than 2*workers packs
+		// wait to be written.
+		slots: make(chan struct{}, 2*workers),
+		tasks: make(chan readTask, 4*sv.opts.Reads),
+	}
+	for i, p := range plans {
+		pk.results[i] = make(chan packed, 1)
+		pk.reads[i].done = make(chan struct{})
+		pk.reads[i].left.Store(int32(p.end - p.first))
+	}
+	// The buffers are nil until the dispatcher allocates them, so that a save of
+	// few packs holds few.
+	window := sv.opts.window
+	if window <= 0 {
+		window = max(readWindow, 2*workers)
+	}
+	pk.free = make(chan []byte, min(window, len(plans)))
+	for range cap(pk.free) {
+		pk.free <- nil
 	}
 
+	eg.Go(pk.dispatch)
+	for range min(sv.opts.Reads, len(segs)) {
+		eg.Go(pk.read)
+	}
+	for range workers {
+		eg.Go(pk.compress)
+	}
 	w := &objectWriter{dir: sv.opts.Dir, max: sv.opts.objectMax}
 	var packs []Pack
 	eg.Go(func() error {
 		for i := range plans {
 			var r packed
 			select {
-			case r = <-results[i]:
+			case r = <-pk.results[i]:
 			case <-ectx.Done():
 				return context.Cause(ectx)
 			}
@@ -763,7 +804,7 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 				return err
 			}
 			packs = append(packs, Pack{Object: uint32(objBase + obj), Off: off, Size: int64(len(r.comp)), Raw: int64(r.raw), Sum: r.sum})
-			<-slots
+			<-pk.slots
 		}
 		return w.finish()
 	})
@@ -773,6 +814,127 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 		return nil, nil, err
 	}
 	return packs, w.out, nil
+}
+
+// packer is one run of pack. ctx ends when the save is cancelled or a step
+// fails, and cancel ends it with a cause.
+type packer struct {
+	sv       *saver
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	segs     []seg
+	plans    []packPlan
+	packBase int
+
+	// results[i] is plan i's pack, and reads[i] says how far its reads are.
+	results []chan packed
+	reads   []packReads
+	// bufs[i] is the buffer plan i is read into, from the dispatcher to the
+	// worker that compresses the plan. free holds the buffers that are not in
+	// use, and the ones not yet allocated as nil.
+	bufs [][]byte
+	free chan []byte
+	// tasks are the reads queued for the readers, and slots bound the packs
+	// that wait to be written.
+	tasks chan readTask
+	slots chan struct{}
+	next  atomic.Int64
+}
+
+// dispatch takes a buffer for each plan, in order, and queues the reads of its
+// segments. It ends the queue when it has queued all of them, or when it stops.
+func (pk *packer) dispatch() error {
+	defer close(pk.tasks)
+	for i, p := range pk.plans {
+		var buf []byte
+		select {
+		case buf = <-pk.free:
+		case <-pk.ctx.Done():
+			return context.Cause(pk.ctx)
+		}
+		if buf == nil {
+			buf = make([]byte, 0, PackRawMax)
+		}
+		pk.bufs[i] = buf[:p.raw]
+		pos := 0
+		for j := p.first; j < p.end; j++ {
+			s := &pk.segs[j]
+			s.ext = Extent{Pack: uint32(pk.packBase + i), Off: uint32(pos), Len: s.n}
+			t := readTask{path: pk.sv.entries[s.entry].Path, off: s.off, buf: pk.bufs[i][pos : pos+int(s.n)], pack: &pk.reads[i]}
+			select {
+			case pk.tasks <- t:
+			case <-pk.ctx.Done():
+				return context.Cause(pk.ctx)
+			}
+			pos += int(s.n)
+		}
+	}
+	return nil
+}
+
+// read does the queued reads. After the save stops it does none, but still
+// counts each as done.
+func (pk *packer) read() error {
+	for t := range pk.tasks {
+		err := pk.ctx.Err()
+		if err == nil {
+			if pk.sv.opts.readHook != nil {
+				pk.sv.opts.readHook(t.path)
+			}
+			if err = readSeg(pk.sv.root, t.path, t.off, t.buf); err != nil {
+				pk.cancel(err)
+			}
+		} else {
+			err = context.Cause(pk.ctx)
+		}
+		t.pack.finish(err)
+	}
+	return nil
+}
+
+// compress takes plans, in order, as they are read, and compresses them.
+func (pk *packer) compress() error {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(pk.sv.opts.Level)),
+		zstd.WithEncoderConcurrency(1), zstd.WithEncoderCRC(false))
+	if err != nil {
+		return err
+	}
+	defer enc.Close()
+	for {
+		select {
+		case pk.slots <- struct{}{}:
+		case <-pk.ctx.Done():
+			return context.Cause(pk.ctx)
+		}
+		i := int(pk.next.Add(1) - 1)
+		if i >= len(pk.plans) {
+			<-pk.slots
+			return nil
+		}
+		select {
+		case <-pk.reads[i].done:
+		case <-pk.ctx.Done():
+			return context.Cause(pk.ctx)
+		}
+		if e := pk.reads[i].err.Load(); e != nil {
+			return *e
+		}
+		p, raw := pk.plans[i], pk.bufs[i]
+		for j := p.first; j < p.end; j++ {
+			if s := &pk.segs[j]; s.sum {
+				pk.sv.entries[s.entry].Hash = xxh3.Hash128(raw[s.ext.Off : s.ext.Off+s.ext.Len]).Bytes()
+			}
+		}
+		comp := enc.EncodeAll(raw, nil)
+		if pg := pk.sv.opts.Progress; pg != nil {
+			pg.PackedRawBytes.Add(int64(len(raw)))
+			pg.PackedBytes.Add(int64(len(comp)))
+		}
+		n := len(raw)
+		pk.bufs[i] = nil
+		pk.free <- raw[:0]
+		pk.results[i] <- packed{comp: comp, raw: n, sum: sha256.Sum256(comp)}
+	}
 }
 
 // readSeg reads len(buf) bytes of the file at off.

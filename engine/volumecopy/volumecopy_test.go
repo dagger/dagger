@@ -1,6 +1,7 @@
 package volumecopy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"sync"
@@ -890,4 +892,168 @@ func TestSaveSaysWhetherItMakesAWholeCopy(t *testing.T) {
 	require.Error(t, err)
 	_, known = progress.Whole()
 	require.False(t, known)
+}
+
+// A save has the same copy whatever its reads, its workers and its buffers: the
+// packs are read into buffers that the workers give back to be read into again,
+// and a buffer that was given back too early, or a pack read into the wrong
+// one, would change the copy. The fixture makes more packs than the smallest
+// windows have buffers.
+func TestSaveIsTheSameWhateverItsReadsAndBuffers(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	want, _ := saveTree(t, fx.root, nil, nil)
+	require.Greater(t, want.Stats.NewPacks, 3, "the fixture makes more packs than the smallest windows have buffers")
+
+	for _, c := range []struct{ workers, reads, window int }{
+		{1, 1, 1},
+		{4, 1, 1},
+		{2, 3, 2},
+		{4, 64, 2},
+		{1, 32, 64},
+	} {
+		got, _ := saveTree(t, fx.root, nil, func(o *SaveOptions) {
+			o.Workers, o.Reads, o.window = c.workers, c.reads, c.window
+		})
+		require.Equal(t, want.State.ManifestDigest, got.State.ManifestDigest, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)
+		require.Equal(t, want.Objects, got.Objects, "workers %d, reads %d, buffers %d", c.workers, c.reads, c.window)
+	}
+}
+
+// requireNoSaveGoroutines checks that no goroutine of a save is left. Save
+// returns once the goroutines it started have ended, but the runtime may take a
+// moment to forget one that has just returned.
+func requireNoSaveGoroutines(t *testing.T) {
+	t.Helper()
+	var stacks bytes.Buffer
+	require.Eventually(t, func() bool {
+		stacks.Reset()
+		return pprof.Lookup("goroutine").WriteTo(&stacks, 2) == nil && !strings.Contains(stacks.String(), "volumecopy.(*saver)")
+	}, 5*time.Second, 10*time.Millisecond, "a goroutine of the save is left:\n%s", &stacks)
+}
+
+// requireNothingWritten checks that a save that ended in an error left no object.
+func requireNothingWritten(t *testing.T, dir string) {
+	t.Helper()
+	left, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, left, "a save that failed left objects")
+}
+
+// A save that is cancelled while it reads returns the cancellation at once,
+// starts no read after it, and leaves no goroutine and no object. The engine
+// cancels a save that outlasts the time it has.
+//
+// It does not run in parallel with the other tests, because it looks for the
+// goroutines of saves in the whole process.
+func TestSaveCancelledWhileItReadsStopsAndLeavesNothing(t *testing.T) {
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	const reads = 4
+
+	var all atomic.Int64
+	saveTree(t, fx.root, nil, func(o *SaveOptions) {
+		o.Reads = reads
+		o.readHook = func(string) { all.Add(1) }
+	})
+	cancelAt := all.Load() / 4
+	require.Greater(t, cancelAt, int64(20), "the fixture has files to read after the cancellation")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var started atomic.Int64
+	var cancelled atomic.Value
+	dir := t.TempDir()
+	_, err := Save(ctx, fx.root, nil, SaveOptions{
+		Name: "test volume", Dir: dir, Workers: 4, Reads: reads,
+		readHook: func(string) {
+			if started.Add(1) == cancelAt {
+				cancelled.Store(time.Now())
+				cancel()
+			}
+		},
+	})
+	back := time.Now()
+	require.ErrorIs(t, err, context.Canceled)
+	at, ok := cancelled.Load().(time.Time)
+	require.True(t, ok, "the save ended before the read it was cancelled at")
+	require.Less(t, back.Sub(at), 5*time.Second, "the save returned late")
+	require.LessOrEqual(t, started.Load(), cancelAt+reads, "reads began after the cancellation")
+	require.Less(t, started.Load(), all.Load(), "the save read everything though it was cancelled")
+	requireNothingWritten(t, dir)
+	requireNoSaveGoroutines(t)
+}
+
+// A save cancelled while all its readers are in a read, with its dispatcher
+// waiting to queue the next one and its workers waiting for a pack, ends once
+// the readers' reads end, and the readers read nothing more.
+func TestSaveCancelledWhileItsReadersAreBusyStopsAndLeavesNothing(t *testing.T) {
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	const reads = 2
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := make(chan struct{})
+	var started atomic.Int64
+	dir := t.TempDir()
+	result := make(chan error, 1)
+	go func() {
+		_, err := Save(ctx, fx.root, nil, SaveOptions{
+			Name: "test volume", Dir: dir, Workers: 4, Reads: reads,
+			readHook: func(string) {
+				started.Add(1)
+				<-release
+			},
+		})
+		result <- err
+	}()
+	require.Eventually(t, func() bool { return started.Load() == reads }, 10*time.Second, time.Millisecond, "the readers did not all begin a read")
+	select {
+	case err := <-result:
+		t.Fatalf("the save ended with its readers in a read: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	close(release)
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the save did not end after the reads did")
+	}
+	require.Equal(t, int64(reads), started.Load(), "reads began after the cancellation")
+	requireNothingWritten(t, dir)
+	requireNoSaveGoroutines(t)
+}
+
+// A read that fails ends the save with its error, at once, and leaves no
+// goroutine and no object: here a file is gone when its turn to be read comes.
+func TestSaveWhoseReadFailsStopsAndLeavesNothing(t *testing.T) {
+	fx := newFixture(t)
+	fx.build()
+	pass()
+
+	dir := t.TempDir()
+	var once sync.Once
+	_, err := Save(context.Background(), fx.root, nil, SaveOptions{
+		Name: "test volume", Dir: dir, Workers: 4, Reads: 4,
+		readHook: func(path string) {
+			if strings.HasSuffix(path, "file100") {
+				once.Do(func() {
+					if err := os.Remove(filepath.Join(fx.root, path)); err != nil {
+						t.Errorf("remove %s: %v", path, err)
+					}
+				})
+			}
+		},
+	})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "file100")
+	requireNothingWritten(t, dir)
+	requireNoSaveGoroutines(t)
 }

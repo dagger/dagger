@@ -489,8 +489,8 @@ const (
 )
 
 // Each save logs, once, when its copy begins: whether there is a state to build
-// on, and with how many workers. The line that ends the copy says whether it
-// was of the whole volume.
+// on, and with how many workers and reads at once. The line that ends the copy
+// says whether it was of the whole volume.
 func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	logs := captureLogs(t, nil)
 	e := newSaverEnv(t)
@@ -511,11 +511,44 @@ func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	require.Equal(t, true, begins[1]["hasState"], "the first copy is what the second builds on")
 	for _, rec := range begins {
 		require.Equal(t, float64(max(2, runtime.NumCPU())), rec["workers"], "one volume has the engine's processors to itself")
+		require.Equal(t, float64(saveReadsBudget), rec["reads"], "one volume has the engine's budget of reads to itself")
 	}
 	made := logs.find(t, copyMadeMsg, "go-mod")
 	require.Len(t, made, 2)
 	require.Equal(t, true, made[0]["whole"])
 	require.Equal(t, false, made[1]["whole"])
+}
+
+// The saves that start together share the engine's reads: each has its share of
+// the budget, and never fewer than the fewest, so that many volumes do not each
+// get one read at a time.
+func TestVolumeSaverDividesItsReadsAmongTheSavesThatStartTogether(t *testing.T) {
+	logs := captureLogs(t, nil)
+	e := newSaverEnv(t)
+	for _, c := range []struct{ volumes, reads, workers int }{
+		{1, saveReadsBudget, max(2, runtime.NumCPU())},
+		{4, saveReadsBudget / 4, max(2, runtime.NumCPU()/4)},
+		{saveReadsBudget/minSaveReads + 4, minSaveReads, max(2, runtime.NumCPU()/(saveReadsBudget/minSaveReads+4))},
+	} {
+		require.GreaterOrEqual(t, c.reads, minSaveReads)
+		session := fmt.Sprintf("session of %d", c.volumes)
+		keys := make([]string, c.volumes)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("volume %d of %d", i, c.volumes)
+			e.mount(t, session, cachevolumedir.Identity{Key: keys[i]}, map[string]string{"file": "contents"})
+		}
+		e.saver.sessionEnded(session, "claim")
+		for range keys {
+			e.take(t).Done(nil)
+		}
+		e.idle(t)
+		for _, key := range keys {
+			begins := logs.find(t, copyBeginsMsg, key)
+			require.Len(t, begins, 1, key)
+			require.Equal(t, float64(c.reads), begins[0]["reads"], "reads of %d volumes saved at once", c.volumes)
+			require.Equal(t, float64(c.workers), begins[0]["workers"], "workers of %d volumes saved at once", c.volumes)
+		}
+	}
 }
 
 // A copy that ends in an error says in the same line how far it got.
