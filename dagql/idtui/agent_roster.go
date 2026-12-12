@@ -343,8 +343,9 @@ type agentRosterModel struct {
 // never come into view by focusing it.
 //
 // What needs the user must not hide in the part left out: an agent with no
-// tab that is WAITING_INPUT or FAILED counts on its nearest ancestor that the
-// neighborhood includes, which keeps (or regains) its tab to say so.
+// tab that is WAITING_INPUT, awaiting an approval, or FAILED counts on its
+// nearest ancestor that the neighborhood includes, which keeps (or regains)
+// its tab to say so.
 func buildAgentRosterModel(agents []*dagui.AgentNode, focused string, keep map[string]bool, entry func(*dagui.AgentNode) AgentRosterEntry) agentRosterModel {
 	n := len(agents)
 	if n == 0 {
@@ -413,7 +414,10 @@ func buildAgentRosterModel(agents []*dagui.AgentNode, focused string, keep map[s
 	waiting := make([]int, n)
 	failed := make([]int, n)
 	for i, agent := range agents {
-		if tab[i] || (agent.State != "WAITING_INPUT" && agent.State != "FAILED") {
+		// An agent blocked on an approval needs the user as much as one
+		// waiting for input: it counts toward the same "needs you".
+		needsYou := agent.State == "WAITING_INPUT" || entries[i].AwaitingApproval
+		if tab[i] || (!needsYou && agent.State != "FAILED") {
 			continue
 		}
 		at := i
@@ -421,7 +425,7 @@ func buildAgentRosterModel(agents []*dagui.AgentNode, focused string, keep map[s
 			at = parent[at]
 		}
 		tab[at] = true
-		if agent.State == "WAITING_INPUT" {
+		if needsYou {
 			waiting[at]++
 		} else {
 			failed[at]++

@@ -452,6 +452,32 @@ func TestAgentRosterModelUnfoldsToCarryAttention(t *testing.T) {
 	require.Zero(t, model.view.Done)
 }
 
+// TestAgentRosterModelBubblesHiddenApprovals: an approval blocks its agent
+// on the user like WAITING_INPUT does, so a hidden agent's pending approval
+// counts toward the nearest shown ancestor's "needs you", while a shown
+// agent carries its own approval cue and badges nobody.
+func TestAgentRosterModelBubblesHiddenApprovals(t *testing.T) {
+	agents := []*dagui.AgentNode{
+		rosterNode("agent", "", "IDLE"),
+		rosterNode("w", "agent", "RUNNING"),
+		rosterNode("r", "w", "RUNNING"),
+		rosterNode("deep", "r", "RUNNING"),
+	}
+	awaiting := map[string]bool{"r": true, "deep": true}
+	build := func(focused string) agentRosterModel {
+		return buildAgentRosterModel(agents, focused, nil, func(a *dagui.AgentNode) AgentRosterEntry {
+			return AgentRosterEntry{ID: a.ID, Name: a.Name, State: a.State, AwaitingApproval: awaiting[a.ID]}
+		})
+	}
+
+	model := build("agent")
+	require.Equal(t, []string{"agent*", "w +2?"}, rosterTabNames(model.view.Tabs))
+
+	model = build("w")
+	require.Equal(t, []string{"agent", "w*", "r +1?"}, rosterTabNames(model.view.Tabs))
+	require.True(t, model.view.Tabs[2].AwaitingApproval, "a shown agent keeps its own cue")
+}
+
 // TestAgentRosterModelShowsWhatTheCycleSkips: [/] steps over read-only
 // agents, so "focus it to see it" does not reach them. A watch-only agent's
 // children come into view with it -- a nested client's chief and its worker.
