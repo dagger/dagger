@@ -748,9 +748,10 @@ func TestArchiveSharedTraceBelongsToFirstSession(t *testing.T) {
 // TestArchiveContinuationByTheSameCLI: a later session whose main client
 // presents the same archive continuation token as the session that registered
 // a trace's archive (the same CLI process, reconnecting under its trace)
-// continues that archive once it has been finalized. A session without the
-// token, as a nested session that inherited TRACEPARENT has, still cannot,
-// and neither can the same CLI before the first session's archive has ended.
+// continues that archive, in its store, once it has been finalized. A session
+// without the token, as a nested session that inherited TRACEPARENT has,
+// still cannot, and neither can the same CLI before the first session's
+// archive has ended, or from a store other than the archive's.
 func TestArchiveContinuationByTheSameCLI(t *testing.T) {
 	const token = "cli-process-token"
 	newSession := func(srv *Server, id, token string) *daggerSession {
@@ -790,17 +791,28 @@ func TestArchiveContinuationByTheSameCLI(t *testing.T) {
 		require.NotContains(t, rec.Body.String(), "continuationHash", path)
 	}
 
-	rejoined := newSession(srv, "rejoined", token)
-	require.NoError(t, rejoined.ensureArchive(archiveTestTrace))
+	// The same CLI recording into a store of its own (it did not continue
+	// the archive's store when it connected) can't take the archive over:
+	// that would leave the archive's store to store GC.
+	ownStore := newSession(srv, "own-store", token)
+	require.ErrorIs(t, ownStore.ensureArchive(archiveTestTrace), archive.ErrContinuationStoreMismatch)
 	m, err := srv.archives.Manifest(archiveTestTrace)
 	require.NoError(t, err)
+	require.Equal(t, sealed, m, "a refused continuation leaves the archive as it was")
+	require.True(t, srv.archives.KeepSet()[first.mainClientCallerID])
+
+	rejoined, _ := continuingSession(t, srv, token)
+	require.Equal(t, first.mainClientCallerID, rejoined.mainStore.id)
+	require.NoError(t, rejoined.ensureArchive(archiveTestTrace))
+	m, err = srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
 	require.Equal(t, archive.StateActive, m.State)
-	require.Equal(t, rejoined.mainClientCallerID, m.MainClientID)
+	require.Equal(t, first.mainClientCallerID, m.MainClientID, "the archive keeps its store")
 	require.True(t, m.StartedAt.Equal(sealed.StartedAt), "the continued archive keeps the session's start")
 	require.Equal(t, "parked agent", m.Title)
 	keep := srv.archives.KeepSet()
-	require.False(t, keep[first.mainClientCallerID], "the superseded store is left to store GC")
-	require.True(t, keep[rejoined.mainClientCallerID])
+	require.True(t, keep[first.mainClientCallerID])
+	require.False(t, keep[rejoined.mainClientCallerID])
 
 	// The continuing session seals the archive as its own.
 	rejoined.archiveExpected = agentcontrol.Expectation{Agents: map[agentcontrol.Key]int64{}, Subscriptions: map[agentcontrol.EdgeKey]int64{}}
@@ -808,7 +820,7 @@ func TestArchiveContinuationByTheSameCLI(t *testing.T) {
 	m, err = srv.archives.Manifest(archiveTestTrace)
 	require.NoError(t, err)
 	require.Equal(t, archive.StateClosed, m.State, "failure: %s", m.Failure)
-	require.Equal(t, rejoined.mainClientCallerID, m.MainClientID)
+	require.Equal(t, first.mainClientCallerID, m.MainClientID)
 }
 
 // TestArchiveInitFailureIsNotFatal: an unusable archive directory disables

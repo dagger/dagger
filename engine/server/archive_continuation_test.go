@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -296,6 +297,45 @@ func TestArchiveContinuesIntoItsStore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []archive.AgentRevision{{Key: agent.Key, Revision: 1}}, result.Header.Completion.Agents,
 		"the bootstrap is the newest session's roster")
+}
+
+// TestArchiveFallbackKeepsTheArchiveStore: a session that connects while the
+// session it continues is still archiving, and outwaits the engine's wait,
+// falls back to a store of its own. Once the predecessor has sealed, that
+// session must not take the archive over: the archive keeps its store, with
+// everything recorded before the session connected, and store GC keeps it.
+func TestArchiveFallbackKeepsTheArchiveStore(t *testing.T) {
+	const token = "cli-process-token"
+	srv, first, _, _ := archiveFixtureWithContinuation(t, token)
+	require.NoError(t, srv.archives.SetTitle(archiveTestTrace, "parked agent"))
+
+	// The rejoining session connects while the first still archives, with
+	// a wait that runs out.
+	ended := make(chan struct{})
+	close(ended)
+	fallback := &daggerSession{sessionID: "fallback", mainClientCallerID: "fallback-main", clientRecords: map[string]*clientRecord{}, telemetryEnded: ended}
+	fallback.telemetryPubSub = NewPubSub(srv)
+	md := &engine.ClientMetadata{ClientSecretToken: "secret", ArchiveContinuationToken: token, PrimaryTraceID: archiveTestTrace}
+	fallback.clientRecords[fallback.mainClientCallerID] = &clientRecord{daggerSession: fallback, clientID: fallback.mainClientCallerID, clientMetadata: md}
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	srv.continueArchiveStore(waitCtx, fallback, md)
+	t.Cleanup(fallback.releaseMainTelemetryStore)
+	require.Empty(t, fallback.mainStore.id, "the wait ran out: the session records into its own store")
+
+	require.NoError(t, srv.finalizeSessionArchive(t.Context(), first, nil))
+	sealed, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, archive.StateClosed, sealed.State, sealed.Failure)
+
+	// Its first agent control record would register the archive.
+	require.ErrorIs(t, fallback.ensureArchive(archiveTestTrace), archive.ErrContinuationStoreMismatch)
+	m, err := srv.archives.Manifest(archiveTestTrace)
+	require.NoError(t, err)
+	require.Equal(t, sealed, m, "the archive is as its first session sealed it")
+	keep := srv.archives.KeepSet()
+	require.True(t, keep[first.mainClientCallerID], "the archive's store is kept from store GC")
+	require.False(t, keep[fallback.mainClientCallerID])
 }
 
 // TestArchiveContinuationWaitsForItsPredecessor: a session that connects

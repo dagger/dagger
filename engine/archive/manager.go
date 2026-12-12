@@ -99,6 +99,11 @@ func (manifest Manifest) SegmentCount() int {
 	return max(manifest.Segments, 1)
 }
 
+// ErrContinuationStoreMismatch refuses a continuation of an archive by a
+// session that records into another store than the archive's (see
+// RegisterContinuable).
+var ErrContinuationStoreMismatch = errors.New("a continuation must record into the archive's own store")
+
 type FailureKind string
 
 const (
@@ -321,8 +326,10 @@ func (m *Manager) Register(traceID, mainClientID string) (Manifest, error) {
 // it connected (see AwaitContinuable) records into the archive's own store,
 // after the earlier sessions' rows: the archive then keeps its store and
 // gains a segment, so every reader of the store sees every session. A
-// continuation into another store supersedes the archive instead, leaving
-// its store to store GC, as for a superseded telemetry-only archive.
+// continuation into another store (a session that fell back to a fresh store
+// when it connected) is refused with ErrContinuationStoreMismatch: taking the
+// archive over would leave its store, and every earlier session's telemetry,
+// to store GC.
 //
 // An archive whose session is still active or finalizing is never continued.
 // A nested session that inherited the trace has no token, or another one, so
@@ -467,6 +474,13 @@ func (m *Manager) registrableLocked(next Manifest) (superseded *Manifest, contin
 			return existing, false, nil
 		}
 		if ended && continues(*existing, next) {
+			if existing.MainClientID != next.MainClientID {
+				// Taking the archive over with another store would leave
+				// its own store, with every earlier session's telemetry,
+				// to store GC.
+				return nil, false, fmt.Errorf("archive for trace %s records into store %s, not %s: %w",
+					next.TraceID, existing.MainClientID, next.MainClientID, ErrContinuationStoreMismatch)
+			}
 			return existing, true, nil
 		}
 		// The state says why: a continuation that arrives while its

@@ -99,8 +99,9 @@ func (record *clientRecord) setLiveTelemetryHeaders(h http.Header) {
 // cut. So is an earlier continuing session that still holds the store
 // without having registered the archive (its rejoin failed before it restored
 // an agent, say), which the archive's state doesn't show. Anything else
-// leaves the main client its own store: the archive is then continued as
-// before, by superseding it, if at all.
+// leaves the main client its own store, from which the archive can't be
+// continued (archive.ErrContinuationStoreMismatch): the CLI closes such a
+// session and connects again.
 func (srv *Server) continueArchiveStore(ctx context.Context, sess *daggerSession, md *engine.ClientMetadata) {
 	if srv.archives == nil || srv.clientDBs == nil || md == nil || md.ArchiveContinuationToken == "" {
 		return

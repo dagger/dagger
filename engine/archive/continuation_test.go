@@ -16,7 +16,9 @@ const (
 
 // A later session of the same CLI (same continuation hash) continues the
 // trace's archive once its session has ended, sealed or not: the archive is
-// superseded, keeping its start time and title.
+// continued in its store, keeping its start time and title. A session that
+// records into another store (one that fell back to a fresh store when it
+// connected) is refused, so the archive's store is never left to store GC.
 func TestManagerContinuesEndedArchive(t *testing.T) {
 	for _, end := range []string{"closed", "interrupted", "incomplete"} {
 		t.Run(end, func(t *testing.T) {
@@ -42,7 +44,17 @@ func TestManagerContinuesEndedArchive(t *testing.T) {
 			manager = endTestArchiveSession(t, manager, config, end, first, now)
 
 			now = now.Add(time.Minute)
-			continued, err := manager.RegisterContinuable(testTraceA, "second", testContinuation)
+			if _, err := manager.RegisterContinuable(testTraceA, "second", testContinuation); !errors.Is(err, ErrContinuationStoreMismatch) {
+				t.Fatalf("continuation of a %s archive into another store: %v, want ErrContinuationStoreMismatch", end, err)
+			}
+			if unchanged, err := manager.Manifest(testTraceA); err != nil || string(unchanged.State) != end || unchanged.MainClientID != "first" {
+				t.Fatalf("archive after a refused continuation = %+v, %v; want it as it ended", unchanged, err)
+			}
+			if keep := manager.KeepSet(); !keep["first"] || keep["second"] {
+				t.Fatalf("keep set = %v, want the archive's store after a refused continuation", keep)
+			}
+
+			continued, err := manager.RegisterContinuable(testTraceA, "first", testContinuation)
 			if err != nil {
 				t.Fatalf("continuation of a %s archive: %v", end, err)
 			}
@@ -92,12 +104,13 @@ func endTestArchiveSession(t *testing.T, manager *Manager, config Config, end st
 	return manager
 }
 
-// checkContinuedTestArchive checks that session "second" continued the
-// archive of testTraceA, superseding session "first"'s, at now.
+// checkContinuedTestArchive checks that a second session continued the
+// archive of testTraceA in its store, "first", at now.
 func checkContinuedTestArchive(t *testing.T, manager *Manager, continued Manifest, start, now time.Time) {
 	t.Helper()
-	if continued.MainClientID != "second" || continued.State != StateActive || continued.TelemetryOnly ||
-		continued.ContinuationHash != testContinuation || continued.Bootstrap.File != "" || continued.ClosedAt != nil {
+	if continued.MainClientID != "first" || continued.State != StateActive || continued.TelemetryOnly ||
+		continued.ContinuationHash != testContinuation || continued.Bootstrap.File != "" || continued.ClosedAt != nil ||
+		continued.SegmentCount() != 2 {
 		t.Fatalf("continued = %+v", continued)
 	}
 	if !continued.StartedAt.Equal(start) || continued.Title != "parked session" {
@@ -109,16 +122,16 @@ func checkContinuedTestArchive(t *testing.T, manager *Manager, continued Manifes
 	if _, err := os.Stat(manager.BootstrapPath(testTraceA)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("superseded bootstrap remains: %v", err)
 	}
-	if keep := manager.KeepSet(); keep["first"] || !keep["second"] {
-		t.Fatalf("keep set = %v, want the continuing store only", keep)
+	if keep := manager.KeepSet(); !keep["first"] || len(keep) != 1 {
+		t.Fatalf("keep set = %v, want the archive's store only", keep)
 	}
-	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "second" {
+	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "first" {
 		t.Fatalf("lookup = %+v, %v", manifest, err)
 	}
 }
 
 // checkTestArchiveContinuesAfterRestart checks that a restarted engine
-// recovers session "second"'s continuing archive of testTraceA, hash
+// recovers the second session's continuing archive of testTraceA, hash
 // included, and that a third session of the same CLI, and only of it, can
 // continue it again.
 func checkTestArchiveContinuesAfterRestart(t *testing.T, config Config, start time.Time) {
@@ -131,18 +144,18 @@ func checkTestArchiveContinuesAfterRestart(t *testing.T, config Config, start ti
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recovered.MainClientID != "second" || recovered.State != StateInterrupted ||
+	if recovered.MainClientID != "first" || recovered.State != StateInterrupted ||
 		recovered.ContinuationHash != testContinuation || !recovered.StartedAt.Equal(start) || recovered.Title != "parked session" {
 		t.Fatalf("recovered = %+v", recovered)
 	}
-	if _, err := restarted.RegisterContinuable(testTraceA, "third", testOtherContinuation); err == nil {
+	if _, err := restarted.RegisterContinuable(testTraceA, "first", testOtherContinuation); err == nil {
 		t.Fatal("another CLI's token continued the archive")
 	}
-	third, err := restarted.RegisterContinuable(testTraceA, "third", testContinuation)
+	third, err := restarted.RegisterContinuable(testTraceA, "first", testContinuation)
 	if err != nil {
 		t.Fatalf("continuation after restart: %v", err)
 	}
-	if third.MainClientID != "third" || !third.StartedAt.Equal(start) {
+	if third.MainClientID != "first" || !third.StartedAt.Equal(start) || third.SegmentCount() != 3 {
 		t.Fatalf("third = %+v", third)
 	}
 }
@@ -389,7 +402,9 @@ func TestManagerContinuationRefused(t *testing.T) {
 }
 
 // GC that chose an ended archive before a later session continued it must not
-// delete the continuing archive, though it inherited the start time.
+// delete the continuing archive, though it kept the start time. (A session
+// continues an archive in its store, which the engine holds open from when the
+// session connects, so a real store removal would have spared the store too.)
 func TestManagerGCSparesContinuingArchive(t *testing.T) {
 	root := t.TempDir()
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
@@ -401,7 +416,7 @@ func TestManagerGCSparesContinuingArchive(t *testing.T) {
 		RemoveStore: func(clientID string) (bool, error) {
 			removed = append(removed, clientID)
 			if clientID == "first" {
-				_, registerErr = manager.RegisterContinuable(testTraceA, "second", testContinuation)
+				_, registerErr = manager.RegisterContinuable(testTraceA, "first", testContinuation)
 			}
 			return true, nil
 		},
@@ -429,9 +444,10 @@ func TestManagerGCSparesContinuingArchive(t *testing.T) {
 		t.Fatal(registerErr)
 	}
 	if len(removed) != 1 || removed[0] != "first" {
-		t.Fatalf("removed = %v, want the superseded store only", removed)
+		t.Fatalf("removed = %v, want the store GC chose only", removed)
 	}
-	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "second" || !manifest.StartedAt.Equal(registered.StartedAt) {
+	if manifest, err := manager.Manifest(testTraceA); err != nil || manifest.MainClientID != "first" || manifest.SegmentCount() != 2 ||
+		manifest.State != StateActive || !manifest.StartedAt.Equal(registered.StartedAt) {
 		t.Fatalf("continuing archive = %+v, %v; want it kept", manifest, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, testTraceA+".json")); err != nil {
