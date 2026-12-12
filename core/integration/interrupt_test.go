@@ -81,11 +81,18 @@ wait $pid
 code=$?
 elapsed=$(( $(date +%s) - start ))
 beats() { cat /marks/service.beat /marks/exec.beat 2>/dev/null | tr '\n' ' '; }
-before=$(beats)
-sleep 3
-after=$(beats)
-running=no
-if [ "$before" != "$after" ]; then running=yes; fi
+# The engine kills asynchronously: a forced interrupt's CLI exits as soon as
+# the engine has been told, so a beat can still land just after. Running
+# means beating on for 10s after the CLI exited, not one late beat.
+running=yes
+i=0
+while [ $i -lt 10 ]; do
+  before=$(beats)
+  sleep 1
+  after=$(beats)
+  if [ "$before" = "$after" ]; then running=no; break; fi
+  i=$((i+1))
+done
 echo "exit=$code"
 echo "service=$(cat /marks/service)"
 echo "exec=$(cat /marks/exec)"
