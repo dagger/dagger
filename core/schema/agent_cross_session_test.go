@@ -25,7 +25,12 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	base := agentIdentityLLM(t, ctxA, srvA)
 	chief, err := spawnIdentityAgent(ctxA, srvA, base, dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("chief"))})
 	require.NoError(t, err)
-	worker, err := spawnIdentityAgent(core.AgentToContext(ctxA, chief), srvA, base, dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("worker"))})
+	var workerSeed dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srvA.Select(ctxA, base, &workerSeed, dagql.Selector{
+		Field: "withPrompt",
+		Args:  []dagql.NamedInput{{Name: "prompt", Value: dagql.String("remember forty-two")}},
+	}))
+	worker, err := spawnIdentityAgent(core.AgentToContext(ctxA, chief), srvA, workerSeed, dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("worker"))})
 	require.NoError(t, err)
 	handle := worker.Self().Handle
 
@@ -111,7 +116,83 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 		var llm dagql.ObjectResult[*core.LLM]
 		err := srvB.Select(ctxB, remote, &llm, dagql.Selector{Field: field})
 		require.ErrorContains(t, err, fmt.Sprintf("%s of an agent owned by another session is not supported yet", field))
+		require.ErrorContains(t, err, "messages or transcript", "the refusal points at the reads that work")
 	}
+
+	// The conversation's data is not session-bound: both sessions read what
+	// the owner's snapshot holds.
+	var ownerSnapshot dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srvA.Select(ctxA, own, &ownerSnapshot, dagql.Selector{Field: "snapshot"}))
+	for _, reader := range []struct {
+		name  string
+		ctx   context.Context
+		srv   *dagql.Server
+		agent dagql.ObjectResult[*core.Agent]
+	}{
+		{"owner", ctxA, srvA, own},
+		{"caller", ctxB, srvB, remote},
+	} {
+		var msgs []dagql.ObjectResult[*core.LLMMessage]
+		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &msgs, dagql.Selector{Field: "messages"}), reader.name)
+		require.Len(t, msgs, len(ownerSnapshot.Self().Messages), reader.name)
+		last := msgs[len(msgs)-1].Self()
+		require.Equal(t, core.LLMMessageRoleUser, last.Role, reader.name)
+		require.Equal(t, "remember forty-two", last.TextContent(), reader.name)
+		require.NotNil(t, last.TokenUsage, "%s: tokenUsage is non-null, like LLM.messages", reader.name)
+
+		// Each message is addressable, as the generated clients need: they
+		// select its ID and load it back.
+		id, err := msgs[len(msgs)-1].ID()
+		require.NoError(t, err, reader.name)
+		loaded, err := dagql.NewID[*core.LLMMessage](id).Load(reader.ctx, reader.srv)
+		require.NoError(t, err, reader.name)
+		require.Equal(t, "remember forty-two", loaded.Self().TextContent(), reader.name)
+		// Reads of an unchanged conversation share one result rather than
+		// caching a copy of the history per call.
+		require.Equal(t, lastMessageDigest(t, reader.ctx, reader.srv, reader.agent), lastMessageDigest(t, reader.ctx, reader.srv, reader.agent), reader.name)
+
+		var transcript string
+		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &transcript, dagql.Selector{Field: "transcript"}), reader.name)
+		require.Equal(t, ownerSnapshot.Self().Transcript(), transcript, reader.name)
+		require.Contains(t, transcript, "[User]: remember forty-two", reader.name)
+
+		var lastReply string
+		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &lastReply, dagql.Selector{Field: "lastReply"}), reader.name)
+		require.Equal(t, "(no reply)", lastReply, reader.name)
+
+		var usage dagql.ObjectResult[*core.LLMTokenUsage]
+		require.NoError(t, reader.srv.Select(reader.ctx, reader.agent, &usage, dagql.Selector{Field: "tokenUsage"}), reader.name)
+		require.Zero(t, usage.Self().TotalTokens, reader.name)
+		_, err = usage.ID()
+		require.NoError(t, err, "%s: the usage is addressable too", reader.name)
+	}
+	messages := func(ctx context.Context, srv *dagql.Server, agent dagql.ObjectResult[*core.Agent]) error {
+		var msgs dagql.Array[*core.LLMMessage]
+		return srv.Select(ctx, agent, &msgs, dagql.Selector{Field: "messages"})
+	}
+	lastText := func(ctx context.Context, srv *dagql.Server, agent dagql.ObjectResult[*core.Agent]) string {
+		var msgs dagql.Array[*core.LLMMessage]
+		require.NoError(t, srv.Select(ctx, agent, &msgs, dagql.Selector{Field: "messages"}))
+		return msgs[len(msgs)-1].TextContent()
+	}
+
+	// The reads follow the live conversation: once the owner moves it, the
+	// caller reads the new one, and moving it back reads the old one again.
+	before := lastMessageDigest(t, ctxB, srvB, remote)
+	var moved dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srvA.Select(ctxA, base, &moved, dagql.Selector{
+		Field: "withPrompt",
+		Args:  []dagql.NamedInput{{Name: "prompt", Value: dagql.String("remember forty-three")}},
+	}))
+	require.NoError(t, arsA.Reseed(ctxA, worker, moved))
+	require.Equal(t, "remember forty-three", lastText(ctxB, srvB, remote))
+	require.NotEqual(t, before, lastMessageDigest(t, ctxB, srvB, remote))
+	var transcript string
+	require.NoError(t, srvB.Select(ctxB, remote, &transcript, dagql.Selector{Field: "transcript"}))
+	require.Contains(t, transcript, "remember forty-three")
+	require.NoError(t, arsA.Reseed(ctxA, worker, ownerSnapshot))
+	require.Equal(t, "remember forty-two", lastText(ctxB, srvB, remote))
+	require.Equal(t, before, lastMessageDigest(t, ctxB, srvB, remote))
 
 	// The agent dies with its session: lookups fail, and a held reference
 	// reports that rather than an idle agent.
@@ -119,6 +200,11 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	_, err = lookup(ctxB, srvB, handle)
 	require.ErrorContains(t, err, "no live agent")
 	_, err = state(ctxB, srvB, remote)
+	require.ErrorContains(t, err, "no live agent")
+	err = messages(ctxB, srvB, remote)
+	require.ErrorContains(t, err, "no live agent", "the cached read is not served once the owner has gone")
+	require.NotContains(t, err.Error(), "cache key", "the error reads like transcript's")
+	err = srvB.Select(ctxB, remote, &transcript, dagql.Selector{Field: "transcript"})
 	require.ErrorContains(t, err, "no live agent")
 	var resumed core.AgentID
 	err = srvB.Select(ctxB, remote, &resumed, dagql.Selector{Field: "resume"})
@@ -137,12 +223,27 @@ func TestAgentQueryLookupAcrossSessions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = state(ctxB, srvB, remote)
 	require.ErrorContains(t, err, "no live agent")
+	require.ErrorContains(t, messages(ctxB, srvB, remote), "no live agent",
+		"the held reference does not read the restored runtime's conversation")
 	again, err := lookup(ctxB, srvB, handle)
 	require.NoError(t, err)
 	st, err = state(ctxB, srvB, again)
 	require.NoError(t, err)
 	require.Equal(t, core.AgentStateIdle, st)
+	require.NoError(t, messages(ctxB, srvB, again), "a fresh lookup reads the restored conversation")
 	require.NotEmpty(t, again.Self().Incarnation)
 	require.NotEqual(t, remote.Self().Incarnation, again.Self().Incarnation,
 		"the fresh lookup is pinned to the restoring session's runtime, not served the cached dead one")
+}
+
+// lastMessageDigest reads an agent's messages and returns the recipe digest
+// of the last one: equal digests mean the reads shared one cached result.
+func lastMessageDigest(t *testing.T, ctx context.Context, srv *dagql.Server, agent dagql.ObjectResult[*core.Agent]) string {
+	t.Helper()
+	var msgs []dagql.ObjectResult[*core.LLMMessage]
+	require.NoError(t, srv.Select(ctx, agent, &msgs, dagql.Selector{Field: "messages"}))
+	require.NotEmpty(t, msgs)
+	digest, err := msgs[len(msgs)-1].RecipeDigest(ctx)
+	require.NoError(t, err)
+	return digest.String()
 }

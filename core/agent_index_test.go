@@ -273,6 +273,96 @@ func TestAgentCrossSessionRefusals(t *testing.T) {
 	require.ErrorContains(t, err, "not supported yet")
 }
 
+// testConversation builds a committed conversation holding the given
+// messages, to stand in for what an entry's loop stepped to.
+func testConversation(t *testing.T, msgs ...*LLMMessage) dagql.ObjectResult[*LLM] {
+	t.Helper()
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	llm := &LLM{Messages: msgs}
+	res, err := dagql.NewObjectResultForCall(llm, srv, &dagql.ResultCall{
+		Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "conversation",
+		Type: dagql.NewResultCallType(llm.Type()),
+	})
+	require.NoError(t, err)
+	return res
+}
+
+func textMessage(role LLMMessageRole, text string) *LLMMessage {
+	return &LLMMessage{Role: role, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: text}}}
+}
+
+// The conversation's data is readable across sessions, unlike the snapshot
+// value itself: Conversation resolves the owner's committed conversation.
+func TestAgentCrossSessionConversation(t *testing.T) {
+	h := newCrossSessionHarness(t)
+	ctxA, arsA := h.session("session-a")
+	_, arsB := h.session("session-b")
+	rtA, own := h.spawn(ctxA, arsA, "worker-handle", "worker")
+	committed := testConversation(t,
+		textMessage(LLMMessageRoleUser, "what is the answer?"),
+		textMessage(LLMMessageRoleAssistant, "forty-two"))
+	rtA.mu.Lock()
+	rtA.last = committed
+	rtA.mu.Unlock()
+	ref := pinnedRef(t, rtA)
+
+	// The owner and another session read the same committed conversation.
+	for name, read := range map[string]func() (dagql.ObjectResult[*LLM], error){
+		"owner":   func() (dagql.ObjectResult[*LLM], error) { return arsA.Conversation(t.Context(), own) },
+		"foreign": func() (dagql.ObjectResult[*LLM], error) { return arsB.Conversation(t.Context(), ref) },
+	} {
+		res, err := read()
+		require.NoError(t, err, name)
+		llm := res.Self()
+		require.Same(t, committed.Self(), llm, name)
+		require.Contains(t, llm.Transcript(), "[Assistant]: forty-two", name)
+		reply, ok := llm.LastReply()
+		require.True(t, ok, name)
+		require.Equal(t, "forty-two", reply, name)
+	}
+	// ...while the snapshot value itself stays with its owner.
+	_, err := arsB.RequireOwned(t.Context(), ref, "snapshot")
+	require.ErrorContains(t, err, "not supported yet")
+
+	// A later step is visible on the next read: nothing is cached.
+	stepped := testConversation(t,
+		textMessage(LLMMessageRoleUser, "what is the answer?"),
+		textMessage(LLMMessageRoleAssistant, "forty-two"),
+		textMessage(LLMMessageRoleUser, "are you sure?"),
+		textMessage(LLMMessageRoleAssistant, "quite"))
+	rtA.mu.Lock()
+	rtA.last = stepped
+	rtA.mu.Unlock()
+	llm, err := arsB.Conversation(t.Context(), ref)
+	require.NoError(t, err)
+	require.Len(t, llm.Self().Messages, 4)
+
+	// An entry still composing its initial conversation is not read.
+	rtA.mu.Lock()
+	rtA.composing = true
+	rtA.mu.Unlock()
+	_, err = arsB.Conversation(t.Context(), ref)
+	require.ErrorContains(t, err, "still composing")
+	rtA.mu.Lock()
+	rtA.composing = false
+	rtA.mu.Unlock()
+
+	// An unpinned value stays session-local: without an entry here it
+	// projects its own seed, or fails when it carries none.
+	_, err = arsB.Conversation(t.Context(), handleOnly(t, "worker-handle", "worker"))
+	require.ErrorContains(t, err, "no runtime entry in this session")
+	seed := testConversation(t, textMessage(LLMMessageRoleUser, "never started"))
+	llm, err = arsB.Conversation(t.Context(), testAgentValue(t, &Agent{Handle: "unstarted-handle", Name: "unstarted", Seed: seed}))
+	require.NoError(t, err)
+	require.Same(t, seed.Self(), llm.Self(), "a never-started agent's conversation is its seed")
+
+	// Once the owner ends, the held reference names no live agent.
+	require.NoError(t, arsA.KillAll(t.Context(), nil))
+	_, err = arsB.Conversation(t.Context(), ref)
+	require.ErrorContains(t, err, `no live agent has handle "worker-handle"`)
+}
+
 func TestAgentCrossSessionAmbiguousRestore(t *testing.T) {
 	h := newCrossSessionHarness(t)
 	ctxA, arsA := h.session("session-a")
@@ -329,6 +419,12 @@ func TestAgentCrossSessionPinnedAcrossRestore(t *testing.T) {
 	require.ErrorContains(t, err, "no live runtime")
 	_, err = arsB.Send(ctxB, ref, "still there?", "")
 	require.ErrorContains(t, err, "no live runtime")
+	// Nor does it read the restored runtime's conversation.
+	rtC.mu.Lock()
+	rtC.last = testConversation(t, textMessage(LLMMessageRoleUser, "an unrelated conversation"))
+	rtC.mu.Unlock()
+	_, err = arsB.Conversation(t.Context(), ref)
+	require.ErrorContains(t, err, "no live agent")
 
 	// A fresh lookup finds the restored instance, pinned anew.
 	rt, err := arsB.Lookup("worker-handle")

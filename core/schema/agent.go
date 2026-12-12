@@ -55,7 +55,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Look up a live agent by its runtime handle, in this session or any other session of the engine.`,
 				`The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.`,
-				`The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet, and blocking waits across sessions are not checked for deadlock cycles.`,
+				`The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.`,
 				`Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.`).
 			Args(
 				dagql.Arg("handle").Doc("The opaque runtime handle minted by the spawn that created the agent."),
@@ -115,14 +115,54 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			DoNotCache("Only the owning session may read the seed of an agent looked up across sessions.").
 			Doc(`The conversation the agent was spawned from: the tools, workspace and message history its loop started with.`,
 				`Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.`,
-				`For an agent restored under a handle, this is the conversation it was restored from.`),
+				`For an agent restored under a handle, this is the conversation it was restored from.`,
+				`Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.`),
 
 		dagql.NodeFunc("snapshot", s.snapshot).
 			Experimental("Agent APIs are likely to change.").
 			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").Reevaluate().
 			Doc(`The conversation as of the last committed step: immutable, branchable, persistable.`,
 				`The seed conversation if the agent never stepped.`,
-				`Branching from it does not affect the agent.`),
+				`Branching from it does not affect the agent.`,
+				`Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.`),
+
+		// Data-only reads of the conversation snapshot holds. Unlike
+		// snapshot, they hand back no LLM value bound to the owner's
+		// session resources, so they work for an agent looked up from
+		// another session too.
+		//
+		// The object-returning reads are not DoNotCache: a DoNotCache
+		// result is detached, and its list items have no ID, while the
+		// generated clients select each message's ID and load it back
+		// through node(id:). Instead they are keyed by the conversation
+		// they read (agentConversationCacheKey), resolved live on every
+		// call: a read after a step misses, and repeated reads of an
+		// unchanged conversation share one cached result rather than
+		// piling up a copy of the history per poll.
+		dagql.NodeFuncWithDynamicInputs("messages", s.messages, agentConversationCacheKey).
+			Experimental("Agent APIs are likely to change.").
+			Reevaluate().
+			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
+				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`),
+
+		dagql.NodeFunc("transcript", s.transcript).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
+			Doc(`The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.`,
+				`Readable from any session that holds the agent, like messages.`),
+
+		dagql.NodeFunc("lastReply", s.lastReply).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Reflects the loop's last committed step, which advances as the agent runs.").
+			Doc(`The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.`,
+				`Readable from any session that holds the agent, like messages.`),
+
+		dagql.NodeFuncWithDynamicInputs("tokenUsage", s.tokenUsage, agentConversationCacheKey).
+			Experimental("Agent APIs are likely to change.").
+			Reevaluate().
+			Doc(`The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.`,
+				`Readable from any session that holds the agent, like messages.`),
 
 		dagql.NodeFunc("send", s.send).
 			Experimental("Agent APIs are likely to change.").
@@ -402,7 +442,7 @@ func (s agentSchema) seed(ctx context.Context, parent dagql.ObjectResult[*core.A
 	if found {
 		if !agents.Owns(rt) {
 			// The seed is a value of the owning session.
-			return dagql.ObjectResult[*core.LLM]{}, core.ErrForeignAgent("seed")
+			return dagql.ObjectResult[*core.LLM]{}, fmt.Errorf("%w; messages or transcript read its current conversation, not its seed", core.ErrForeignAgent("seed"))
 		}
 		return rt.Seed()
 	}
@@ -431,9 +471,98 @@ func (s agentSchema) snapshot(ctx context.Context, parent dagql.ObjectResult[*co
 	if !agents.Owns(rt) {
 		// The snapshot is a value of the owning session, bound to its
 		// session resources.
-		return res, core.ErrForeignAgent("snapshot")
+		return res, fmt.Errorf("%w; read its messages or transcript instead", core.ErrForeignAgent("snapshot"))
 	}
 	return rt.ComposedSnapshot()
+}
+
+// agentConversation is the agent's committed conversation for the data-only
+// reads, resolved in whichever session owns it (core.AgentRuntimes.Conversation).
+func agentConversation(ctx context.Context, parent dagql.ObjectResult[*core.Agent]) (*core.LLM, error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conversation, err := agents.Conversation(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	return conversation.Self(), nil
+}
+
+// agentConversationInput is the implicit input agentConversationCacheKey keys
+// a conversation read by.
+const agentConversationInput = "agentConversation"
+
+// agentConversationCacheKey keys a cached conversation read (messages,
+// tokenUsage) by the conversation it reads: the recipe digest of the agent's
+// committed conversation, resolved live before every call. It also checks
+// liveness on every call: a read of an agent whose owner has gone is not
+// cached, so it reaches the resolver and fails rather than hitting an
+// earlier result.
+//
+// The resolver reads the conversation again. A step committing in between
+// stores the newer conversation's answer under the older key, which is only
+// ever asked for again if the agent is reseeded back to that very
+// conversation; a read then sees the later history until its next step.
+func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}, req *dagql.CallRequest) error {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return err
+	}
+	conversation, err := agents.Conversation(ctx, parent)
+	if err != nil {
+		// Leave the error to the resolver, which meets it again, so it
+		// reaches the caller as plainly as transcript's, from the call's
+		// own span, rather than wrapped as a cache-key failure.
+		req.DoNotCache = true
+		return nil
+	}
+	digest, err := conversation.RecipeDigest(ctx)
+	if err != nil {
+		return fmt.Errorf("agent %q conversation digest: %w", parent.Self().Name, err)
+	}
+	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
+}
+
+func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) ([]*core.LLMMessage, error) {
+	llm, err := agentConversation(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	return llmMessageList(llm), nil
+}
+
+func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
+	llm, err := agentConversation(ctx, parent)
+	if err != nil {
+		return "", err
+	}
+	return llm.Transcript(), nil
+}
+
+func (s agentSchema) lastReply(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
+	llm, err := agentConversation(ctx, parent)
+	if err != nil {
+		return "", err
+	}
+	reply, _ := llm.LastReply()
+	return reply, nil
+}
+
+func (s agentSchema) tokenUsage(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (*core.LLMTokenUsage, error) {
+	llm, err := agentConversation(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	// TokenUsage only sums the messages' recorded usage; it never consults
+	// the server it is given, so the caller's own is fine for a foreign
+	// agent's conversation.
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return llm.TokenUsage(ctx, srv)
 }
 
 func (s agentSchema) send(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args struct {
