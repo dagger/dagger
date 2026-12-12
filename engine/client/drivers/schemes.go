@@ -44,6 +44,7 @@ var schemeCatalog = []Scheme{
 	{Scheme: "image+podman", Value: "image+podman://IMAGE", Group: groupImage},
 	{Scheme: "image+finch", Value: "image+finch://IMAGE", Group: groupImage},
 	{Scheme: "image+nerdctl", Value: "image+nerdctl://IMAGE", Group: groupImage},
+	{Scheme: "image+kiri", Value: "image+kiri://IMAGE", Group: groupImage},
 
 	{Scheme: "container", Value: "container://NAME", Group: groupContainer, Primary: true},
 	{Scheme: "container+docker", Value: "container+docker://NAME", Group: groupContainer},
@@ -51,6 +52,7 @@ var schemeCatalog = []Scheme{
 	{Scheme: "container+podman", Value: "container+podman://NAME", Group: groupContainer},
 	{Scheme: "container+finch", Value: "container+finch://NAME", Group: groupContainer},
 	{Scheme: "container+nerdctl", Value: "container+nerdctl://NAME", Group: groupContainer},
+	{Scheme: "container+kiri", Value: "container+kiri://NAME", Group: groupContainer},
 
 	{Scheme: "tcp", Value: "tcp://HOST:PORT", Note: "no authentication", Group: groupDirect, Primary: true},
 	{Scheme: "tls", Value: "tls://HOST[:PORT]", Group: groupDirect, Primary: true},

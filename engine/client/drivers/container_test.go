@@ -32,6 +32,10 @@ var backends = []struct {
 		backend: docker{cmd: "nerdctl"},
 	},
 	{
+		name:    "kiri",
+		backend: docker{cmd: "kiri"},
+	},
+	{
 		name:    "apple",
 		backend: apple{},
 	},

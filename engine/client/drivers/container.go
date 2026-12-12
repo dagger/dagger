@@ -59,6 +59,9 @@ func init() {
 
 	register("image+nerdctl", nerdctlImageDriver)
 	register("container+nerdctl", nerdctlContainerDriver)
+
+	register("image+kiri", kiriImageDriver)
+	register("container+kiri", kiriContainerDriver)
 }
 
 var (
@@ -76,6 +79,9 @@ var (
 
 	finchImageDriver     = &imageDriver{docker{cmd: "finch"}}
 	finchContainerDriver = &containerDriver{docker{cmd: "finch"}}
+
+	kiriImageDriver     = &imageDriver{docker{cmd: "kiri"}}
+	kiriContainerDriver = &containerDriver{docker{cmd: "kiri"}}
 )
 
 var (

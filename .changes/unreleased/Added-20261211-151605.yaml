@@ -1,0 +1,6 @@
+kind: Added
+body: 'New engine selectors `image+kiri://IMAGE` and `container+kiri://NAME` run the engine on Kiri through the `kiri` CLI.'
+time: 2026-12-11T15:16:05Z
+custom:
+  Author: mfroembgen
+  PR: "15468"
