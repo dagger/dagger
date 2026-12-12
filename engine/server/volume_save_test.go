@@ -1,11 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	stdslog "log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +21,7 @@ import (
 	"github.com/dagger/dagger/engine/cachevolumedir"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
+	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/volumecopy"
 )
 
@@ -388,4 +396,133 @@ func TestVolumeSaverIsCountedWithTheExportsTheStopDrains(t *testing.T) {
 	e.mount(t, "s2", ident, nil)
 	e.saver.sessionEnded("s2", "claim-2")
 	require.Zero(t, e.adapter.exports.count(), "after the drain no save begins")
+}
+
+// logCapture keeps what the engine logs, as JSON lines.
+type logCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+// find returns the records with the message, for the volume with the key.
+func (c *logCapture) find(t *testing.T, msg, key string) []map[string]any {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var found []map[string]any
+	for _, line := range strings.Split(c.buf.String(), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &rec))
+		if rec["msg"] == msg && rec["key"] == key {
+			found = append(found, rec)
+		}
+	}
+	return found
+}
+
+// hookHandler tells hook each message before it logs it.
+type hookHandler struct {
+	stdslog.Handler
+	hook func(msg string)
+}
+
+func (h hookHandler) Handle(ctx context.Context, r stdslog.Record) error {
+	if h.hook != nil {
+		h.hook(r.Message)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h hookHandler) WithAttrs(attrs []stdslog.Attr) stdslog.Handler {
+	return hookHandler{h.Handler.WithAttrs(attrs), h.hook}
+}
+
+func (h hookHandler) WithGroup(name string) stdslog.Handler {
+	return hookHandler{h.Handler.WithGroup(name), h.hook}
+}
+
+// captureLogs makes the engine's default logger keep what it logs, until the
+// test ends. It sets the default, so a test that uses it does not run in
+// parallel with the others.
+func captureLogs(t *testing.T, hook func(msg string)) *logCapture {
+	t.Helper()
+	prev := slog.Default()
+	c := &logCapture{}
+	slog.SetDefault(slog.New(hookHandler{stdslog.NewJSONHandler(c, &stdslog.HandlerOptions{Level: stdslog.LevelDebug}), hook}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return c
+}
+
+const (
+	copyBeginsMsg = "making a copy of a cache volume for the remote cache"
+	copyFailedMsg = "making a copy of a cache volume failed"
+)
+
+// Each save logs, once, when its copy begins: whether the copy is of the whole
+// volume, and with how many workers.
+func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
+	logs := captureLogs(t, nil)
+	e := newSaverEnv(t)
+	ident := cachevolumedir.Identity{Key: "go-mod"}
+
+	e.mount(t, "s1", ident, manyFiles("a", 3))
+	e.saver.sessionEnded("s1", "claim-1")
+	e.take(t).Done(nil)
+	e.idle(t)
+	e.mount(t, "s2", ident, map[string]string{"new": "file"})
+	e.saver.sessionEnded("s2", "claim-2")
+	e.take(t).Done(nil)
+	e.idle(t)
+
+	begins := logs.find(t, copyBeginsMsg, "go-mod")
+	require.Len(t, begins, 2, "one line for each save")
+	require.Equal(t, true, begins[0]["whole"], "nothing to build on")
+	require.Equal(t, false, begins[1]["whole"], "the first copy is what the second builds on")
+	for _, rec := range begins {
+		require.Equal(t, float64(max(2, runtime.NumCPU())), rec["workers"], "one volume has the engine's processors to itself")
+	}
+}
+
+// A copy that ends in an error says in the same line how far it got.
+func TestVolumeSaverSaysHowFarACopyGotWhenItFails(t *testing.T) {
+	e := newSaverEnv(t)
+	// The copy cannot write its packs once the directory for them is gone. The
+	// hook runs in the save's goroutine, so it only counts what it removed.
+	var removed atomic.Int64
+	logs := captureLogs(t, func(msg string) {
+		if msg == copyBeginsMsg {
+			scratch, _ := filepath.Glob(filepath.Join(e.store.Dir(), "v1", "tmp", "save-*"))
+			for _, dir := range scratch {
+				if os.RemoveAll(dir) == nil {
+					removed.Add(1)
+				}
+			}
+		}
+	})
+	ident := cachevolumedir.Identity{Key: "go-build"}
+	e.mount(t, "s1", ident, manyFiles("a", 3))
+	e.saver.sessionEnded("s1", "claim-1")
+	e.idle(t)
+	e.none(t)
+
+	require.EqualValues(t, 1, removed.Load(), "the save's directory was there when its copy began")
+	require.Len(t, logs.find(t, copyBeginsMsg, "go-build"), 1)
+	failed := logs.find(t, copyFailedMsg, "go-build")
+	require.Len(t, failed, 1, "one line for the save")
+	require.Contains(t, failed[0]["error"], "no such file")
+	require.Greater(t, failed[0]["entries"], float64(3), "the root and the files were scanned")
+	require.Equal(t, float64(0), failed[0]["hashedBytes"], "the files are too small to be hashed")
+	require.Greater(t, failed[0]["packedRawBytes"], float64(0))
+	require.Greater(t, failed[0]["packedBytes"], float64(0))
+	require.Contains(t, failed[0], "seconds")
+	require.Empty(t, logs.find(t, "made a copy of a cache volume for the remote cache", "go-build"))
 }

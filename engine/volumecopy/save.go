@@ -34,11 +34,27 @@ type SaveOptions struct {
 	Workers int
 	// Level is the zstd level of the packs; 3 when zero.
 	Level int
+	// Progress, when set, counts how far the save has got while it runs, so
+	// that a caller can say so when the save ends in an error.
+	Progress *Progress
 
 	// objectMax and smallObject replace ObjectMax and SmallObject when set; a
 	// test sets them to make objects with little data.
 	objectMax   int64
 	smallObject int64
+}
+
+// Progress counts how far a save has got. Save adds to it as it works, so it
+// can be read while the save runs and after it fails, when Save returns no
+// stats. A save that ends well has counted what its SaveStats say.
+type Progress struct {
+	// Entries counts the entries the scan has listed, the root among them.
+	Entries atomic.Int64
+	// HashedBytes counts the bytes read to hash files.
+	HashedBytes atomic.Int64
+	// PackedRawBytes counts the bytes read to pack files, and PackedBytes what
+	// the packs made from them came to compressed.
+	PackedRawBytes, PackedBytes atomic.Int64
 }
 
 // NewObject is an object a save wrote.
@@ -113,7 +129,7 @@ func Save(ctx context.Context, root string, prev *State, opts SaveOptions) (_ *S
 		opts.smallObject = SmallObject
 	}
 	t0 := time.Now()
-	sc, err := scan(ctx, root, opts.Workers)
+	sc, err := scan(ctx, root, opts.Workers, opts.Progress)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +285,9 @@ func (sv *saver) hash(ctx context.Context) error {
 		e.Hash = sum
 		sv.hashed[sv.toHash[k]] = true
 		hashed.Add(e.Size)
+		if sv.opts.Progress != nil {
+			sv.opts.Progress.HashedBytes.Add(e.Size)
+		}
 		return nil
 	})
 	sv.stats.HashedBytes = hashed.Load()
@@ -690,6 +709,10 @@ func (sv *saver) pack(ctx context.Context, segs []seg, plans []packPlan, packBas
 					s.ext = Extent{Pack: uint32(packBase + i), Off: uint32(pos), Len: s.n}
 				}
 				comp := enc.EncodeAll(raw, nil)
+				if pg := sv.opts.Progress; pg != nil {
+					pg.PackedRawBytes.Add(int64(len(raw)))
+					pg.PackedBytes.Add(int64(len(comp)))
+				}
 				results[i] <- packed{comp: comp, raw: len(raw), sum: sha256.Sum256(comp)}
 			}
 		})

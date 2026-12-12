@@ -202,10 +202,15 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, w
 	}
 	defer os.RemoveAll(scratch)
 
+	log.Info("making a copy of a cache volume for the remote cache", "whole", prev == nil, "workers", workers)
 	start := time.Now()
-	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers})
+	var progress volumecopy.Progress
+	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers, Progress: &progress})
 	if err != nil {
-		log.Warn("making a copy of a cache volume failed", "error", err)
+		log.Warn("making a copy of a cache volume failed", "error", err,
+			"entries", progress.Entries.Load(), "hashedBytes", progress.HashedBytes.Load(),
+			"packedRawBytes", progress.PackedRawBytes.Load(), "packedBytes", progress.PackedBytes.Load(),
+			"seconds", time.Since(start).Seconds())
 		return
 	}
 	if err := pin.Check(); err != nil {

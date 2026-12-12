@@ -813,3 +813,40 @@ func TestManifest(t *testing.T) {
 	_, err = ParseManifest([]byte("not a manifest"))
 	require.Error(t, err)
 }
+
+// A save that ends well has counted, in its Progress, what its stats say.
+func TestSaveCountsItsProgress(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	var progress Progress
+	res, _ := saveTree(t, fx.root, nil, func(o *SaveOptions) { o.Progress = &progress })
+	require.Positive(t, res.Stats.HashedBytes, "the fixture has files that a save hashes")
+	require.Positive(t, res.Stats.PackedBytes)
+	require.Equal(t, int64(res.Stats.Entries), progress.Entries.Load())
+	require.Equal(t, res.Stats.HashedBytes, progress.HashedBytes.Load())
+	require.Equal(t, res.Stats.PackedRawBytes, progress.PackedRawBytes.Load())
+	require.Equal(t, res.Stats.PackedBytes, progress.PackedBytes.Load())
+}
+
+// A save that fails after it has scanned, hashed and compressed says how far it
+// got, though Save returns no stats: here its packs cannot be written.
+func TestSaveThatFailsSaysHowFarItGot(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	whole, _ := saveTree(t, fx.root, nil, nil)
+
+	var progress Progress
+	_, err := Save(context.Background(), fx.root, nil, SaveOptions{
+		Name: "test volume", Dir: filepath.Join(t.TempDir(), "missing"), Workers: 4, Progress: &progress,
+	})
+	require.Error(t, err)
+	require.Equal(t, int64(whole.Stats.Entries), progress.Entries.Load(), "the scan finished")
+	require.Equal(t, whole.Stats.HashedBytes, progress.HashedBytes.Load(), "the hash pass finished")
+	require.Positive(t, progress.PackedRawBytes.Load(), "a pack was compressed before the failure")
+	require.Positive(t, progress.PackedBytes.Load())
+	require.LessOrEqual(t, progress.PackedBytes.Load(), whole.Stats.PackedBytes)
+}

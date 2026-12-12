@@ -46,8 +46,9 @@ type scanned struct {
 }
 
 // scan lists everything under root, sorted by path, with the root first. It
-// lists many directories at once.
-func scan(ctx context.Context, root string, workers int) (*scanned, error) {
+// lists many directories at once, and counts the entries it has listed in
+// progress, when that is not nil.
+func scan(ctx context.Context, root string, workers int, progress *Progress) (*scanned, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(root, &st); err != nil {
 		return nil, fmt.Errorf("stat %s: %w", root, err)
@@ -57,6 +58,9 @@ func scan(ctx context.Context, root string, workers int) (*scanned, error) {
 	}
 	res := &scanned{dev: uint64(st.Dev)} //nolint:unconvert // types differ by platform
 	res.nodes = append(res.nodes, nodeOf("", &st, ""))
+	if progress != nil {
+		progress.Entries.Add(1)
+	}
 
 	var mu sync.Mutex
 	eg, ctx := errgroup.WithContext(ctx)
@@ -80,6 +84,9 @@ func scan(ctx context.Context, root string, workers int) (*scanned, error) {
 			res.nodes = append(res.nodes, local...)
 			res.skipped += skipped
 			mu.Unlock()
+			if progress != nil {
+				progress.Entries.Add(int64(len(local)))
+			}
 			for _, p := range subdirs {
 				walk(p)
 			}
