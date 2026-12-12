@@ -2498,6 +2498,7 @@ func (c *Cache) maybeResetEgraphLocked() {
 		}
 	}
 	c.observedLists = nil
+	c.observedBytes = 0
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
 	c.resetChargesLocked()
