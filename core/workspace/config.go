@@ -186,6 +186,34 @@ func mergeSchemaOverlay(base, over []SchemaOverlayEntry) []SchemaOverlayEntry {
 	return merged
 }
 
+// ModuleDefaultsByPath maps the workspace-root-relative path of each local
+// module entry to that entry's defaults. A path that several entries share
+// maps to none of them, since a client names a path and not an entry: shared
+// lists it.
+func ModuleDefaultsByPath(cfg *Config, configDir string) (modules map[string]ModuleDefaults, shared []string) {
+	if cfg == nil {
+		return nil, nil
+	}
+	modules = map[string]ModuleDefaults{}
+	for name, entry := range cfg.Modules {
+		modulePath := ResolveModuleEntrySource(configDir, entry.Source)
+		if !IsLocalRef(entry.Source, entry.Pin) || filepath.IsAbs(modulePath) {
+			continue
+		}
+		modulePath = filepath.ToSlash(modulePath)
+		if _, ok := modules[modulePath]; ok {
+			shared = append(shared, modulePath)
+		}
+		modules[modulePath] = ModuleDefaults{Name: name, SchemaOverlay: entry.SchemaOverlay}
+	}
+	slices.Sort(shared)
+	shared = slices.Compact(shared)
+	for _, modulePath := range shared {
+		delete(modules, modulePath)
+	}
+	return modules, shared
+}
+
 // SDKEntry registers an installed module as a named SDK in this workspace.
 type SDKEntry struct {
 	Module string              `json:"module" toml:"module"`

@@ -146,6 +146,10 @@ type Workspace struct {
 	// config declares, as read when this workspace was loaded. Internal only.
 	moduleClients map[string][]string
 
+	// moduleDefaults maps a local module's path to the defaults of its entry
+	// in the config, as read when this workspace was loaded.
+	moduleDefaults map[string]workspacepkg.ModuleDefaults
+
 	// clientModules are the modules the loading client served beside the
 	// workspace's own, with -m or through the API, when a workspace that holds
 	// its own content was loaded. Artifact discovery depends on them, so they
@@ -642,6 +646,20 @@ func (ws *Workspace) SetModuleClients(clients map[string][]string) {
 	ws.moduleClients = clients
 }
 
+// ModuleDefaults returns the defaults of the module that the workspace config
+// installs at modulePath, workspace-root-relative.
+func (ws *Workspace) ModuleDefaults(modulePath string) (workspacepkg.ModuleDefaults, bool) {
+	if ws == nil {
+		return workspacepkg.ModuleDefaults{}, false
+	}
+	local, ok := ws.moduleDefaults[modulePath]
+	return local, ok
+}
+
+func (ws *Workspace) SetModuleDefaults(modules map[string]workspacepkg.ModuleDefaults) {
+	ws.moduleDefaults = modules
+}
+
 // MountsDir returns the directory tree holding mounted content, keyed by
 // workspace-root-relative mount path, or false when the workspace has no
 // mounts.
@@ -781,6 +799,8 @@ type persistedWorkspacePayload struct {
 	SelectedEnv     string                        `json:"selectedEnv,omitempty"`
 	ModuleClients   map[string][]string           `json:"moduleClients,omitempty"`
 	ClientModules   []WorkspaceClientModule       `json:"clientModules,omitempty"`
+
+	ModuleDefaults map[string]workspacepkg.ModuleDefaults `json:"moduleDefaults,omitempty"`
 
 	UserConfigKey string `json:"userConfigKey,omitempty"`
 	// UserConfigOverlay is encoded with EncodeUserWorkspaceOverlay, which
@@ -952,6 +972,7 @@ func (ws *Workspace) EncodePersistedObject(ctx context.Context, enc *dagql.Persi
 		HostPath:        ws.hostPath,
 		SelectedEnv:     ws.selectedEnv,
 		ModuleClients:   ws.moduleClients,
+		ModuleDefaults:  ws.moduleDefaults,
 		ClientModules:   ws.clientModules,
 
 		UserConfigKey: ws.userConfigKey,
@@ -1042,6 +1063,7 @@ func (*Workspace) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 		hostPath:        persisted.HostPath,
 		selectedEnv:     persisted.SelectedEnv,
 		moduleClients:   persisted.ModuleClients,
+		moduleDefaults:  persisted.ModuleDefaults,
 		clientModules:   persisted.ClientModules,
 
 		userConfigKey: persisted.UserConfigKey,
