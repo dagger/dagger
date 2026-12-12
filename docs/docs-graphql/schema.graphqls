@@ -2611,6 +2611,65 @@ type Container implements Exportable & Node & Syncer {
   ): Service!
 
   """
+  Turn the container into a stdio server: a socket that starts a new process for each connection.
+
+  The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+
+  When the process exits with an error, the connection is aborted with that error.
+  """
+  asStdioServer(
+    """
+    Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+
+    If empty, the container's default command is used.
+    """
+    args: [String!] = []
+
+    """If the container has an entrypoint, prepend it to the args."""
+    useEntrypoint: Boolean = false
+
+    """
+    Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+    """
+    disableDaggerInDagger: Boolean = false
+
+    experimentalPrivilegedNesting: Boolean = false @deprecated(reason: "Commands can access Dagger by default. Use \"disableDaggerInDagger\" to opt out.")
+
+    """
+    Connect Dagger clients started by the command to the current engine as new
+    sessions, instead of as clients of the current session. Each connection gets
+    its own session, released when that client closes.
+
+    The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger
+    CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the
+    SDK download one.
+
+    Cannot be combined with "disableDaggerInDagger".
+    """
+    daggerInDaggerNewSession: Boolean = false
+
+    """
+    Execute the command with all root capabilities. This is similar to running a
+    command with "sudo" or executing "docker run" with the "--privileged" flag.
+    Containerization does not provide any security guarantees when using this
+    option. It should only be used when absolutely necessary and only with
+    trusted commands.
+    """
+    insecureRootCapabilities: Boolean = false
+
+    """
+    Replace "${VAR}" or "$VAR" in the args according to the current environment
+    variables defined in the container (e.g. "/$VAR/foo").
+    """
+    expand: Boolean = false
+
+    """
+    If set, skip the automatic init process injected into containers by default.
+    """
+    noInit: Boolean = false
+  ): Socket!
+
+  """
   Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.
 
   Be sure to set any exposed ports before calling this api.
@@ -7093,6 +7152,30 @@ type Service implements Node & Syncer {
   ): String!
 
   """
+  Returns a socket that connects to a TCP port of the service.
+
+  The service starts at the first connection, and stays up while a connection is open.
+  """
+  tcpSocket(
+    """The port number."""
+    port: Int!
+  ): Socket!
+
+  """
+  Returns a socket that connects to a unix socket in the container of the service.
+
+  The service starts at the first connection, and stays up while a connection is open.
+
+  The service must not use noInit: the injected init connects to the socket in the container.
+  """
+  unixSocket(
+    """
+    Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").
+    """
+    path: String!
+  ): Socket!
+
+  """
   Start the service and wait for its health checks to succeed.
 
   Services bound to a Container do not need to be manually started.
@@ -7123,7 +7206,9 @@ type Service implements Node & Syncer {
   terminal(cmd: [String!] = []): Service! @reevaluate
 }
 
-"""A Unix or TCP/IP socket that can be mounted into a container."""
+"""
+A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
+"""
 type Socket implements Node {
   """A unique identifier for this Socket."""
   id: ID!

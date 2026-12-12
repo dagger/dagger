@@ -32,6 +32,12 @@ const (
 	// reports that a nested exec's session helper failed to start or exited
 	// ("start-failed <error>\n" or "exited <status>\n").
 	SessionHelperStatusFDEnv = "_DAGGER_SESSION_HELPER_STATUS_FD"
+	// InitDialUnixEnv makes /.init connect to the unix socket at this path
+	// and copy its stdio to the connection, instead of starting a command.
+	// It writes InitDialUnixReady to stdout when it is connected. The engine
+	// uses it to connect to a unix socket in a running container.
+	InitDialUnixEnv   = "_DAGGER_INIT_DIAL_UNIX"
+	InitDialUnixReady = byte(0)
 )
 
 const (

@@ -3400,6 +3400,78 @@ class Container(Type):
         _ctx = self._select("asService", _args)
         return Service(_ctx)
 
+    def as_stdio_server(
+        self,
+        *,
+        args: list[str] | None = None,
+        use_entrypoint: bool | None = False,
+        disable_dagger_in_dagger: bool | None = False,
+        experimental_privileged_nesting: bool | None = False,
+        dagger_in_dagger_new_session: bool | None = False,
+        insecure_root_capabilities: bool | None = False,
+        expand: bool | None = False,
+        no_init: bool | None = False,
+    ) -> "Socket":
+        """Turn the container into a stdio server: a socket that starts a new
+        process for each connection.
+
+        The connection is the stdin and the stdout of the process. Its stderr
+        goes to the logs.
+
+        When the process exits with an error, the connection is aborted with
+        that error.
+
+        Parameters
+        ----------
+        args:
+            Command to run instead of the container's default command (e.g.,
+            ["node", "mcp-server.js"]).
+            If empty, the container's default command is used.
+        use_entrypoint:
+            If the container has an entrypoint, prepend it to the args.
+        disable_dagger_in_dagger:
+            Disable Dagger API access for the executed command. By default,
+            commands can connect to the current Dagger engine.
+        experimental_privileged_nesting:
+            .. deprecated:: Commands can access Dagger by default. Use
+            "disableDaggerInDagger" to opt out.
+        dagger_in_dagger_new_session:
+            Connect Dagger clients started by the command to the current
+            engine as new sessions, instead of as clients of the current
+            session. Each connection gets its own session, released when that
+            client closes.
+            The command reaches the engine through DAGGER_ENGINE, so SDKs run
+            a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the
+            container, or let the SDK download one.
+            Cannot be combined with "disableDaggerInDagger".
+        insecure_root_capabilities:
+            Execute the command with all root capabilities. This is similar to
+            running a command with "sudo" or executing "docker run" with the "
+            --privileged" flag. Containerization does not provide any security
+            guarantees when using this option. It should only be used when
+            absolutely necessary and only with trusted commands.
+        expand:
+            Replace "${VAR}" or "$VAR" in the args according to the current
+            environment variables defined in the container (e.g. "/$VAR/foo").
+        no_init:
+            If set, skip the automatic init process injected into containers
+            by default.
+        """
+        _args = [
+            Arg("args", [] if args is None else args, []),
+            Arg("useEntrypoint", use_entrypoint, False),
+            Arg("disableDaggerInDagger", disable_dagger_in_dagger, False),
+            Arg(
+                "experimentalPrivilegedNesting", experimental_privileged_nesting, False
+            ),
+            Arg("daggerInDaggerNewSession", dagger_in_dagger_new_session, False),
+            Arg("insecureRootCapabilities", insecure_root_capabilities, False),
+            Arg("expand", expand, False),
+            Arg("noInit", no_init, False),
+        ]
+        _ctx = self._select("asStdioServer", _args)
+        return Socket(_ctx)
+
     def as_tarball(
         self,
         *,
@@ -18048,12 +18120,51 @@ class Service(Type):
     def __await__(self):
         return self.sync().__await__()
 
+    def tcp_socket(self, port: int) -> "Socket":
+        """Returns a socket that connects to a TCP port of the service.
+
+        The service starts at the first connection, and stays up while a
+        connection is open.
+
+        Parameters
+        ----------
+        port:
+            The port number.
+        """
+        _args = [
+            Arg("port", port),
+        ]
+        _ctx = self._select("tcpSocket", _args)
+        return Socket(_ctx)
+
     def terminal(self, *, cmd: list[str] | None = None) -> Self:
         _args = [
             Arg("cmd", [] if cmd is None else cmd, []),
         ]
         _ctx = self._select("terminal", _args)
         return Service(_ctx)
+
+    def unix_socket(self, path: str) -> "Socket":
+        """Returns a socket that connects to a unix socket in the container of
+        the service.
+
+        The service starts at the first connection, and stays up while a
+        connection is open.
+
+        The service must not use noInit: the injected init connects to the
+        socket in the container.
+
+        Parameters
+        ----------
+        path:
+            Absolute path of the unix socket in the container (e.g.,
+            "/var/run/docker.sock").
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("unixSocket", _args)
+        return Socket(_ctx)
 
     async def up(
         self,
@@ -18118,7 +18229,8 @@ class Service(Type):
 
 @typecheck
 class Socket(Type):
-    """A Unix or TCP/IP socket that can be mounted into a container."""
+    """A Unix or TCP/IP socket that can be mounted into a container, or
+    that a client can connect to."""
 
     async def id(self) -> str:
         """A unique identifier for this Socket.

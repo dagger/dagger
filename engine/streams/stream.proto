@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+// Streams that a client opens on the session port. Each one is a gRPC call
+// that a client makes to the engine, on the same port and with the same token
+// as GraphQL.
+package dagger.stream.v1;
+
+option go_package = "github.com/dagger/dagger/engine/streams";
+
+// Socket connects to a Socket object.
+service Socket {
+  // Connect opens one connection to the socket that the request names in the
+  // "dagger-socket-id" header. The data goes in both directions. When the
+  // connection is open, the response headers include
+  // "dagger-socket-connected: true".
+  //
+  // The end of the client's stream closes the write direction of the
+  // connection; the client can still read. The end of the server's stream
+  // closes the connection: with status OK it is a normal close, and with an
+  // error status it is an abort.
+  rpc Connect(stream ConnectionData) returns (stream ConnectionData);
+}
+
+message ConnectionData {
+  // Bytes of the connection.
+  bytes data = 1;
+
+  // Only the server sets this. The other side closed its write direction:
+  // the client reads EOF, but it can still write.
+  bool close_write = 2;
+}

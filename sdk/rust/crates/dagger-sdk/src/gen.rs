@@ -3405,6 +3405,35 @@ pub struct ContainerAsServiceOpts<'a> {
     pub use_entrypoint: Option<bool>,
 }
 #[derive(Builder, Debug, PartialEq)]
+pub struct ContainerAsStdioServerOpts<'a> {
+    /// Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+    /// If empty, the container's default command is used.
+    #[builder(setter(into, strip_option), default)]
+    pub args: Option<Vec<&'a str>>,
+    /// Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+    /// The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+    /// Cannot be combined with "disableDaggerInDagger".
+    #[builder(setter(into, strip_option), default)]
+    pub dagger_in_dagger_new_session: Option<bool>,
+    /// Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+    #[builder(setter(into, strip_option), default)]
+    pub disable_dagger_in_dagger: Option<bool>,
+    /// Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+    #[builder(setter(into, strip_option), default)]
+    pub expand: Option<bool>,
+    #[builder(setter(into, strip_option), default)]
+    pub experimental_privileged_nesting: Option<bool>,
+    /// Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+    #[builder(setter(into, strip_option), default)]
+    pub insecure_root_capabilities: Option<bool>,
+    /// If set, skip the automatic init process injected into containers by default.
+    #[builder(setter(into, strip_option), default)]
+    pub no_init: Option<bool>,
+    /// If the container has an entrypoint, prepend it to the args.
+    #[builder(setter(into, strip_option), default)]
+    pub use_entrypoint: Option<bool>,
+}
+#[derive(Builder, Debug, PartialEq)]
 pub struct ContainerUpOpts<'a> {
     /// Command to run instead of the container's default command (e.g., ["go", "run", "main.go"]).
     /// If empty, the container's default command is used.
@@ -6152,6 +6181,63 @@ impl Container {
             query = query.arg("noInit", no_init);
         }
         Service {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Turn the container into a stdio server: a socket that starts a new process for each connection.
+    /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+    /// When the process exits with an error, the connection is aborted with that error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn as_stdio_server(&self) -> Socket {
+        let query = self.selection.select("asStdioServer");
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Turn the container into a stdio server: a socket that starts a new process for each connection.
+    /// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+    /// When the process exits with an error, the connection is aborted with that error.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - optional argument, see inner type for documentation, use <func>_opts to use
+    pub fn as_stdio_server_opts<'a>(&self, opts: ContainerAsStdioServerOpts<'a>) -> Socket {
+        let mut query = self.selection.select("asStdioServer");
+        if let Some(args) = opts.args {
+            query = query.arg("args", args);
+        }
+        if let Some(use_entrypoint) = opts.use_entrypoint {
+            query = query.arg("useEntrypoint", use_entrypoint);
+        }
+        if let Some(disable_dagger_in_dagger) = opts.disable_dagger_in_dagger {
+            query = query.arg("disableDaggerInDagger", disable_dagger_in_dagger);
+        }
+        if let Some(experimental_privileged_nesting) = opts.experimental_privileged_nesting {
+            query = query.arg(
+                "experimentalPrivilegedNesting",
+                experimental_privileged_nesting,
+            );
+        }
+        if let Some(dagger_in_dagger_new_session) = opts.dagger_in_dagger_new_session {
+            query = query.arg("daggerInDaggerNewSession", dagger_in_dagger_new_session);
+        }
+        if let Some(insecure_root_capabilities) = opts.insecure_root_capabilities {
+            query = query.arg("insecureRootCapabilities", insecure_root_capabilities);
+        }
+        if let Some(expand) = opts.expand {
+            query = query.arg("expand", expand);
+        }
+        if let Some(no_init) = opts.no_init {
+            query = query.arg("noInit", no_init);
+        }
+        Socket {
             proc: self.proc.clone(),
             selection: query,
             graphql_client: self.graphql_client.clone(),
@@ -17831,6 +17917,37 @@ impl Service {
             query = query.arg("scheme", scheme);
         }
         query.execute(self.graphql_client.clone()).await
+    }
+    /// Returns a socket that connects to a TCP port of the service.
+    /// The service starts at the first connection, and stays up while a connection is open.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - The port number.
+    pub fn tcp_socket(&self, port: isize) -> Socket {
+        let mut query = self.selection.select("tcpSocket");
+        query = query.arg("port", port);
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
+    }
+    /// Returns a socket that connects to a unix socket in the container of the service.
+    /// The service starts at the first connection, and stays up while a connection is open.
+    /// The service must not use noInit: the injected init connects to the socket in the container.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").
+    pub fn unix_socket(&self, path: impl Into<String>) -> Socket {
+        let mut query = self.selection.select("unixSocket");
+        query = query.arg("path", path.into());
+        Socket {
+            proc: self.proc.clone(),
+            selection: query,
+            graphql_client: self.graphql_client.clone(),
+        }
     }
     /// Start the service and wait for its health checks to succeed.
     /// Services bound to a Container do not need to be manually started.

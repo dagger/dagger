@@ -147,6 +147,22 @@ defmodule Dagger.Service do
     end
   end
 
+  @doc """
+  Returns a socket that connects to a TCP port of the service.
+
+  The service starts at the first connection, and stays up while a connection is open.
+  """
+  @spec tcp_socket(t(), integer()) :: Dagger.Socket.t()
+  def tcp_socket(%__MODULE__{} = service, port) do
+    query_builder =
+      service.query_builder |> QB.select("tcpSocket") |> QB.put_arg("port", port)
+
+    %Dagger.Socket{
+      query_builder: query_builder,
+      client: service.client
+    }
+  end
+
   @spec terminal(t(), [{:cmd, [String.t()]}]) :: Dagger.Service.t()
   def terminal(%__MODULE__{} = service, optional_args \\ []) do
     query_builder =
@@ -155,6 +171,24 @@ defmodule Dagger.Service do
       |> QB.maybe_put_arg("cmd", optional_args[:cmd])
 
     %Dagger.Service{
+      query_builder: query_builder,
+      client: service.client
+    }
+  end
+
+  @doc """
+  Returns a socket that connects to a unix socket in the container of the service.
+
+  The service starts at the first connection, and stays up while a connection is open.
+
+  The service must not use noInit: the injected init connects to the socket in the container.
+  """
+  @spec unix_socket(t(), String.t()) :: Dagger.Socket.t()
+  def unix_socket(%__MODULE__{} = service, path) do
+    query_builder =
+      service.query_builder |> QB.select("unixSocket") |> QB.put_arg("path", path)
+
+    %Dagger.Socket{
       query_builder: query_builder,
       client: service.client
     }

@@ -56,6 +56,48 @@ defmodule Dagger.Container do
   end
 
   @doc """
+  Turn the container into a stdio server: a socket that starts a new process for each connection.
+
+  The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+
+  When the process exits with an error, the connection is aborted with that error.
+  """
+  @spec as_stdio_server(t(), [
+          {:args, [String.t()]},
+          {:use_entrypoint, boolean() | nil},
+          {:disable_dagger_in_dagger, boolean() | nil},
+          {:experimental_privileged_nesting, boolean() | nil},
+          {:dagger_in_dagger_new_session, boolean() | nil},
+          {:insecure_root_capabilities, boolean() | nil},
+          {:expand, boolean() | nil},
+          {:no_init, boolean() | nil}
+        ]) :: Dagger.Socket.t()
+  def as_stdio_server(%__MODULE__{} = container, optional_args \\ []) do
+    query_builder =
+      container.query_builder
+      |> QB.select("asStdioServer")
+      |> QB.maybe_put_arg("args", optional_args[:args])
+      |> QB.maybe_put_arg("useEntrypoint", optional_args[:use_entrypoint])
+      |> QB.maybe_put_arg("disableDaggerInDagger", optional_args[:disable_dagger_in_dagger])
+      |> QB.maybe_put_arg(
+        "experimentalPrivilegedNesting",
+        optional_args[:experimental_privileged_nesting]
+      )
+      |> QB.maybe_put_arg(
+        "daggerInDaggerNewSession",
+        optional_args[:dagger_in_dagger_new_session]
+      )
+      |> QB.maybe_put_arg("insecureRootCapabilities", optional_args[:insecure_root_capabilities])
+      |> QB.maybe_put_arg("expand", optional_args[:expand])
+      |> QB.maybe_put_arg("noInit", optional_args[:no_init])
+
+    %Dagger.Socket{
+      query_builder: query_builder,
+      client: container.client
+    }
+  end
+
+  @doc """
   Package the container state as an OCI image, and return it as a tar archive
   """
   @spec as_tarball(t(), [

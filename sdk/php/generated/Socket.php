@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Dagger;
 
 /**
- * A Unix or TCP/IP socket that can be mounted into a container.
+ * A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
  */
 class Socket extends Client\AbstractObject implements Client\IdAble, Node
 {

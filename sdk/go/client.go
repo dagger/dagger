@@ -3,7 +3,9 @@ package dagger
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"sync"
 
@@ -149,6 +151,17 @@ func Connect(ctx context.Context, opts ...ClientOpt) (*Client, error) {
 // GraphQLClient returns the underlying graphql.Client
 func (c *Client) GraphQLClient() graphql.Client {
 	return connectionGraphQLClient{c}
+}
+
+// DoStream opens a stream on the engine connection: a gRPC call over HTTP/2,
+// such as a connection to a socket. It is for SDK packages, such as
+// dagger.io/dagger/core/socket.
+func (c *Client) DoStream(req *http.Request) (*http.Response, error) {
+	streams, ok := c.conn.(engineconn.StreamDoer)
+	if !ok {
+		return nil, fmt.Errorf("engine connection %T does not support streams", c.conn)
+	}
+	return streams.DoStream(req)
 }
 
 // Close the engine connection

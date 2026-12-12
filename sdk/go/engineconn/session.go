@@ -20,10 +20,15 @@ import (
 
 type cliSessionConn struct {
 	*http.Client
+	streams     *http.Client
 	childCancel context.CancelCauseFunc
 	childProc   *exec.Cmd
 	stderrBuf   *safeBuffer
 	logOutput   *drainingWriter
+}
+
+func (c *cliSessionConn) DoStream(req *http.Request) (*http.Response, error) {
+	return c.streams.Do(req)
 }
 
 func (c *cliSessionConn) Host() string {
@@ -295,6 +300,7 @@ func startCLISession(ctx context.Context, binPath string, cfg *Config) (_ Engine
 
 	return &cliSessionConn{
 		Client:      defaultHTTPClient(&params),
+		streams:     streamHTTPClient(&params),
 		childCancel: cmdCancel,
 		childProc:   proc,
 		stderrBuf:   stderrBuf,

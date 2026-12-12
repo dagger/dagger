@@ -3648,6 +3648,81 @@ func (r *Container) AsService(opts ...ContainerAsServiceOpts) *Service {
 	}
 }
 
+// ContainerAsStdioServerOpts contains options for Container.AsStdioServer
+type ContainerAsStdioServerOpts struct {
+	// Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+	//
+	// If empty, the container's default command is used.
+	Args []string
+	// If the container has an entrypoint, prepend it to the args.
+	UseEntrypoint bool
+	// Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+	DisableDaggerInDagger bool
+
+	// Deprecated: Commands can access Dagger by default. Use "disableDaggerInDagger" to opt out.
+	ExperimentalPrivilegedNesting bool
+	// Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+	//
+	// The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+	//
+	// Cannot be combined with "disableDaggerInDagger".
+	DaggerInDaggerNewSession bool
+	// Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+	InsecureRootCapabilities bool
+	// Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+	Expand bool
+	// If set, skip the automatic init process injected into containers by default.
+	NoInit bool
+}
+
+// Turn the container into a stdio server: a socket that starts a new process for each connection.
+//
+// The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+//
+// When the process exits with an error, the connection is aborted with that error.
+func (r *Container) AsStdioServer(opts ...ContainerAsStdioServerOpts) *Socket {
+	q := r.query.Select("asStdioServer")
+	for i := len(opts) - 1; i >= 0; i-- {
+		// `args` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Args) {
+			q = q.Arg("args", opts[i].Args)
+		}
+		// `useEntrypoint` optional argument
+		if !querybuilder.IsZeroValue(opts[i].UseEntrypoint) {
+			q = q.Arg("useEntrypoint", opts[i].UseEntrypoint)
+		}
+		// `disableDaggerInDagger` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DisableDaggerInDagger) {
+			q = q.Arg("disableDaggerInDagger", opts[i].DisableDaggerInDagger)
+		}
+		// `experimentalPrivilegedNesting` optional argument
+		if !querybuilder.IsZeroValue(opts[i].ExperimentalPrivilegedNesting) {
+			q = q.Arg("experimentalPrivilegedNesting", opts[i].ExperimentalPrivilegedNesting)
+		}
+		// `daggerInDaggerNewSession` optional argument
+		if !querybuilder.IsZeroValue(opts[i].DaggerInDaggerNewSession) {
+			q = q.Arg("daggerInDaggerNewSession", opts[i].DaggerInDaggerNewSession)
+		}
+		// `insecureRootCapabilities` optional argument
+		if !querybuilder.IsZeroValue(opts[i].InsecureRootCapabilities) {
+			q = q.Arg("insecureRootCapabilities", opts[i].InsecureRootCapabilities)
+		}
+		// `expand` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Expand) {
+			q = q.Arg("expand", opts[i].Expand)
+		}
+		// `noInit` optional argument
+		if !querybuilder.IsZeroValue(opts[i].NoInit) {
+			q = q.Arg("noInit", opts[i].NoInit)
+		}
+	}
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ContainerAsTarballOpts contains options for Container.AsTarball
 type ContainerAsTarballOpts struct {
 	// Identifiers for other platform specific containers.
@@ -20578,6 +20653,19 @@ func (r *Service) Sync(ctx context.Context) (*Service, error) {
 	}, nil
 }
 
+// Returns a socket that connects to a TCP port of the service.
+//
+// The service starts at the first connection, and stays up while a connection is open.
+func (r *Service) TCPSocket(port int) *Socket {
+	q := r.query.Select("tcpSocket")
+	q = q.Arg("port", port)
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // ServiceTerminalOpts contains options for Service.Terminal
 type ServiceTerminalOpts struct {
 	Cmd []string
@@ -20595,6 +20683,21 @@ func (r *Service) Terminal(opts ...ServiceTerminalOpts) *Service {
 	return &Service{
 		query:     q,
 		refetchID: true,
+	}
+}
+
+// Returns a socket that connects to a unix socket in the container of the service.
+//
+// The service starts at the first connection, and stays up while a connection is open.
+//
+// The service must not use noInit: the injected init connects to the socket in the container.
+func (r *Service) UnixSocket(path string) *Socket {
+	q := r.query.Select("unixSocket")
+	q = q.Arg("path", path)
+
+	return &Socket{
+		query:     q,
+		refetchID: r.refetchID,
 	}
 }
 
@@ -20657,7 +20760,7 @@ func (r *Service) AsSyncer() Syncer {
 	}
 }
 
-// A Unix or TCP/IP socket that can be mounted into a container.
+// A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
 type Socket struct {
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked

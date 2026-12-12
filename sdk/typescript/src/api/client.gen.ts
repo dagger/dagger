@@ -733,6 +733,54 @@ export type ContainerAsServiceOpts = {
   noInit?: boolean
 }
 
+export type ContainerAsStdioServerOpts = {
+  /**
+   * Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   *
+   * If empty, the container's default command is used.
+   */
+  args?: string[]
+
+  /**
+   * If the container has an entrypoint, prepend it to the args.
+   */
+  useEntrypoint?: boolean
+
+  /**
+   * Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   */
+  disableDaggerInDagger?: boolean
+
+  /**
+   * @deprecated Commands can access Dagger by default. Use "disableDaggerInDagger" to opt out.
+   */
+  experimentalPrivilegedNesting?: boolean
+
+  /**
+   * Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   *
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   *
+   * Cannot be combined with "disableDaggerInDagger".
+   */
+  daggerInDaggerNewSession?: boolean
+
+  /**
+   * Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   */
+  insecureRootCapabilities?: boolean
+
+  /**
+   * Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   */
+  expand?: boolean
+
+  /**
+   * If set, skip the automatic init process injected into containers by default.
+   */
+  noInit?: boolean
+}
+
 export type ContainerAsTarballOpts = {
   /**
    * Identifiers for other platform specific containers.
@@ -7009,6 +7057,31 @@ export class Container extends BaseClient {
   asService = (opts?: ContainerAsServiceOpts): Service => {
     const ctx = this._ctx.select("asService", { ...opts })
     return new Service(ctx)
+  }
+
+  /**
+   * Turn the container into a stdio server: a socket that starts a new process for each connection.
+   *
+   * The connection is the stdin and the stdout of the process. Its stderr goes to the logs.
+   *
+   * When the process exits with an error, the connection is aborted with that error.
+   * @param opts.args Command to run instead of the container's default command (e.g., ["node", "mcp-server.js"]).
+   *
+   * If empty, the container's default command is used.
+   * @param opts.useEntrypoint If the container has an entrypoint, prepend it to the args.
+   * @param opts.disableDaggerInDagger Disable Dagger API access for the executed command. By default, commands can connect to the current Dagger engine.
+   * @param opts.daggerInDaggerNewSession Connect Dagger clients started by the command to the current engine as new sessions, instead of as clients of the current session. Each connection gets its own session, released when that client closes.
+   *
+   * The command reaches the engine through DAGGER_ENGINE, so SDKs run a Dagger CLI: set _EXPERIMENTAL_DAGGER_CLI_BIN to one in the container, or let the SDK download one.
+   *
+   * Cannot be combined with "disableDaggerInDagger".
+   * @param opts.insecureRootCapabilities Execute the command with all root capabilities. This is similar to running a command with "sudo" or executing "docker run" with the "--privileged" flag. Containerization does not provide any security guarantees when using this option. It should only be used when absolutely necessary and only with trusted commands.
+   * @param opts.expand Replace "${VAR}" or "$VAR" in the args according to the current environment variables defined in the container (e.g. "/$VAR/foo").
+   * @param opts.noInit If set, skip the automatic init process injected into containers by default.
+   */
+  asStdioServer = (opts?: ContainerAsStdioServerOpts): Socket => {
+    const ctx = this._ctx.select("asStdioServer", { ...opts })
+    return new Socket(ctx)
   }
 
   /**
@@ -18193,9 +18266,33 @@ export class Service extends BaseClient {
 
     return new Service(ctx.copy().selectNode(response, "Service"))
   }
+
+  /**
+   * Returns a socket that connects to a TCP port of the service.
+   *
+   * The service starts at the first connection, and stays up while a connection is open.
+   * @param port The port number.
+   */
+  tcpSocket = (port: number): Socket => {
+    const ctx = this._ctx.select("tcpSocket", { port })
+    return new Socket(ctx)
+  }
   terminal = (opts?: ServiceTerminalOpts): Service => {
     const ctx = this._ctx.select("terminal", { ...opts })
     return new Service(ctx)
+  }
+
+  /**
+   * Returns a socket that connects to a unix socket in the container of the service.
+   *
+   * The service starts at the first connection, and stays up while a connection is open.
+   *
+   * The service must not use noInit: the injected init connects to the socket in the container.
+   * @param path Absolute path of the unix socket in the container (e.g., "/var/run/docker.sock").
+   */
+  unixSocket = (path: string): Socket => {
+    const ctx = this._ctx.select("unixSocket", { path })
+    return new Socket(ctx)
   }
 
   /**
@@ -18235,7 +18332,7 @@ export class Service extends BaseClient {
 }
 
 /**
- * A Unix or TCP/IP socket that can be mounted into a container.
+ * A Unix or TCP/IP socket that can be mounted into a container, or that a client can connect to.
  */
 export class Socket extends BaseClient {
   private readonly _id?: ID = undefined

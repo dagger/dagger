@@ -1,0 +1,368 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/dagger/dagger/engine/distconsts"
+	"github.com/dagger/dagger/internal/buildkit/session/sshforward"
+)
+
+// SocketConn is one live connection to a socket. Its data goes in both
+// directions.
+//
+// Read returns io.EOF when the other side closes its write direction or the
+// connection. Any other error from Read means that the connection was
+// aborted: for a stdio server, the process failed.
+type SocketConn interface {
+	io.ReadWriteCloser
+	// CloseWrite closes the write direction of the connection: the other side
+	// reads EOF. The connection can still read.
+	CloseWrite() error
+}
+
+// Connect opens a new connection to the socket.
+func (socket *Socket) Connect(ctx context.Context) (SocketConn, error) {
+	if socket == nil {
+		return nil, errors.New("socket is nil")
+	}
+	switch socket.Kind {
+	case SocketKindServiceTCP, SocketKindServiceUnix:
+		return socket.connectService(ctx)
+	case SocketKindStdioServer:
+		return socket.connectStdioServer(ctx)
+	default:
+		// A socket of the client's host, through its session attachables.
+		ctx, cancel := context.WithCancelCause(ctx)
+		stream, err := socket.ForwardAgentClient(ctx)
+		if err != nil {
+			cancel(err)
+			return nil, err
+		}
+		return &forwardConn{stream: stream, cancel: cancel}, nil
+	}
+}
+
+// connectService connects to a TCP port or a unix socket of a service. The
+// service starts if it does not run, and it stays attached until the
+// connection closes.
+//
+// For a unix socket, the injected /.init connects in the container, and its
+// stdio carries the connection. The container's mounts and symlinks then
+// apply as they do for any process in it.
+func (socket *Socket) connectService(ctx context.Context) (SocketConn, error) {
+	if socket.Service.Self() == nil {
+		return nil, fmt.Errorf("socket of kind %s has no service", socket.Kind)
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return nil, err
+	}
+	running, err := svcs.StartResult(ctx, socket.Service, false)
+	if err != nil {
+		return nil, fmt.Errorf("start service: %w", err)
+	}
+	detach := sync.OnceFunc(func() { svcs.Detach(context.WithoutCancel(ctx), running) })
+	if socket.Kind == SocketKindServiceUnix {
+		conn, err := dialContainerUnix(ctx, running, socket.Path, detach)
+		if err != nil {
+			detach()
+			return nil, err
+		}
+		return conn, nil
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		detach()
+		return nil, err
+	}
+	conn, err := bk.Dialer.DialContext(ctx, "tcp", net.JoinHostPort(running.Host, strconv.Itoa(socket.Port)))
+	if err != nil {
+		detach()
+		return nil, err
+	}
+	return &serviceConn{Conn: conn, detach: detach}, nil
+}
+
+// dialContainerUnix connects to a unix socket in the container of a running
+// service, through the injected /.init.
+func dialContainerUnix(ctx context.Context, running *RunningService, path string, detach func()) (SocketConn, error) {
+	if running.Exec == nil {
+		return nil, errors.New("service has no container")
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutR, stdoutW := io.Pipe()
+	stderr := &limitedBuffer{max: 4096}
+	// The helper must not stop when the request that opened the connection
+	// is done; Close stops it.
+	execCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	var execErr error
+	go func() {
+		execErr = running.Exec(execCtx, []string{"/.init"}, []string{distconsts.InitDialUnixEnv + "=" + path}, &ServiceIO{
+			Stdin:  stdinR,
+			Stdout: stdoutW,
+			Stderr: stderr,
+		})
+		if execErr != nil {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				execErr = fmt.Errorf("%s: %w", msg, execErr)
+			}
+		}
+		// Publish the error before the reader can see EOF.
+		close(done)
+		stdinR.Close()
+		stdoutW.Close()
+	}()
+	conn := &procConn{
+		stdin:  stdinW,
+		stdout: stdoutR,
+		// Stdout ends when the helper exits: done is closed by then.
+		wait: func() error {
+			<-done
+			return execErr
+		},
+		stop: func() error {
+			cancel(errors.New("connection closed"))
+			<-done
+			detach()
+			return nil
+		},
+	}
+	// The helper says when it is connected.
+	var ready [1]byte
+	if _, err := io.ReadFull(stdoutR, ready[:]); err != nil || ready[0] != distconsts.InitDialUnixReady {
+		conn.Close()
+		if execErr != nil {
+			err = execErr
+		} else if err == nil {
+			err = errors.New("unexpected output")
+		}
+		return nil, fmt.Errorf("connect to unix socket %s (the container needs the injected init): %w", path, err)
+	}
+	return conn, nil
+}
+
+// limitedBuffer keeps the first bytes written to it.
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if room := b.max - len(b.buf); room > 0 {
+		b.buf = append(b.buf, p[:min(len(p), room)]...)
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Close() error { return nil }
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+type serviceConn struct {
+	net.Conn
+	detach func()
+}
+
+func (c *serviceConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+func (c *serviceConn) Close() error {
+	err := c.Conn.Close()
+	c.detach()
+	return err
+}
+
+// connectStdioServer starts a new process of a stdio server. The connection
+// is the stdin and the stdout of the process. Its stderr goes to the logs.
+func (socket *Socket) connectStdioServer(ctx context.Context) (SocketConn, error) {
+	if socket.Service.Self() == nil {
+		return nil, errors.New("stdio server has no service")
+	}
+	query, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svcs, err := query.Services(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dig, err := socket.Service.ContentPreferredDigest(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("stdio server digest: %w", err)
+	}
+	// Stdin is a file: with any other reader, the runtime waits for the
+	// reader to end before it reports that the process exited.
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutR, stdoutW := io.Pipe()
+	// The process must not stop when the request that opened the connection
+	// is done; Close stops it.
+	running, release, err := svcs.StartInteractive(context.WithoutCancel(ctx), dig, socket.Service.Self(), &ServiceIO{
+		Stdin:           stdinR,
+		Stdout:          stdoutW,
+		SkipHealthcheck: true,
+	})
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		stdoutR.Close()
+		return nil, fmt.Errorf("start stdio server: %w", err)
+	}
+	return &procConn{
+		stdin:  stdinW,
+		stdout: stdoutR,
+		wait: func() error {
+			return running.Wait(context.Background())
+		},
+		stop: func() error {
+			defer release()
+			return running.Stop(context.Background(), true)
+		},
+	}, nil
+}
+
+// procConn is a connection to the stdin and the stdout of a process.
+type procConn struct {
+	stdin  *os.File
+	stdout *io.PipeReader
+	// wait returns the error of the process, after its stdout ends.
+	wait func() error
+	// stop stops the process, if it still runs.
+	stop func() error
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *procConn) Read(p []byte) (int, error) {
+	n, err := c.stdout.Read(p)
+	if errors.Is(err, io.EOF) {
+		// The process closed its stdout. If it failed, that is an abort.
+		if waitErr := c.wait(); waitErr != nil {
+			return n, waitErr
+		}
+	}
+	return n, err
+}
+
+func (c *procConn) Write(p []byte) (int, error) {
+	return c.stdin.Write(p)
+}
+
+// CloseWrite closes the stdin of the process.
+func (c *procConn) CloseWrite() error {
+	return c.stdin.Close()
+}
+
+// Close stops the process, if it still runs.
+func (c *procConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.stdin.Close()
+		c.stdout.Close()
+		c.closeErr = c.stop()
+	})
+	return c.closeErr
+}
+
+// forwardConn is a connection to a socket of a client's host, through its
+// session attachables.
+type forwardConn struct {
+	stream sshforward.SSH_ForwardAgentClient
+	cancel context.CancelCauseFunc
+	buf    []byte
+	eof    bool
+}
+
+func (c *forwardConn) Read(p []byte) (int, error) {
+	for len(c.buf) == 0 {
+		if c.eof {
+			return 0, io.EOF
+		}
+		msg, err := c.stream.Recv()
+		if err != nil {
+			return 0, err
+		}
+		c.buf = msg.Data
+		c.eof = msg.Eof
+	}
+	n := copy(p, c.buf)
+	c.buf = c.buf[n:]
+	return n, nil
+}
+
+func (c *forwardConn) Write(p []byte) (int, error) {
+	if err := c.stream.Send(&sshforward.BytesMessage{Data: p}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *forwardConn) CloseWrite() error {
+	return c.stream.CloseSend()
+}
+
+func (c *forwardConn) Close() error {
+	c.cancel(errors.New("socket connection closed"))
+	return nil
+}
+
+// PipeSocketConn copies data in both directions between a local connection
+// and a socket connection, then closes both. Each end of data closes the
+// write direction of the other side. An abort closes both at once.
+func PipeSocketConn(local net.Conn, remote SocketConn) {
+	defer local.Close()
+	defer remote.Close()
+	errs := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(remote, local)
+		if err == nil {
+			err = remote.CloseWrite()
+		}
+		errs <- err
+	}()
+	go func() {
+		_, err := io.Copy(local, remote)
+		if err == nil {
+			if cw, ok := local.(interface{ CloseWrite() error }); ok {
+				err = cw.CloseWrite()
+			} else {
+				err = local.Close()
+			}
+		}
+		errs <- err
+	}()
+	for range 2 {
+		if err := <-errs; err != nil {
+			return
+		}
+	}
+}
