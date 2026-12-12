@@ -1680,10 +1680,10 @@ func (ArtifactsSuite) TestSessionsRunTheChecksTheyShare(ctx context.Context, t *
 	require.False(t, empty)
 }
 
-// Two clients of one session, neither the other's ancestor, plan one and the
-// same check and generator of a module that runs as a container. The first
-// plans and exits before the second runs them, so the second runs them first.
-// The second must run them as itself, though the first planned them.
+// Sibling clients of one session plan one and the same check and generator of
+// a module that runs as a container. One client plans and exits. Another plans
+// them too, to compare, and later clients run them first. A client that runs them
+// must run them as itself, though the first planned them.
 func (ArtifactsSuite) TestSiblingClientsRunThePlansTheyShare(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	env, err := checksTestEnv(t, c)
@@ -1716,7 +1716,9 @@ func (ArtifactsSuite) TestSiblingClientsRunThePlansTheyShare(ctx context.Context
 	first := plan(client("first"))
 	second := plan(client("second"))
 
-	// The plans are one, whatever their labels hold.
+	// Each client labels the plans with its own workspace, and the plans are one.
+	require.NotEqual(t, first.Check, second.Check, "the two clients label the check with their own workspaces")
+	require.NotEqual(t, first.Generator, second.Generator, "the two clients label the generator with their own workspaces")
 	pairs, raw := recipeDifferences(t, c, []string{first.Check, first.Generator}, []string{second.Check, second.Generator})
 	require.Len(t, pairs, 2, raw)
 	for _, pair := range pairs {
