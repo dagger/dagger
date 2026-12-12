@@ -29,7 +29,7 @@ func observedBytesFromScratch(c *Cache) int64 {
 		observedMapBytes(observedByResultLayout, len(c.observedByResult)) +
 		observedMapBytes(observedByKeyLayout, len(c.observedByKey)) +
 		observedMapBytes(observedListsLayout, len(c.observedLists)) +
-		observedMapBytes(observedDroppedLayout, len(c.observedListsDropped))
+		int64(len(c.observedListsDropped))*observedDroppedKeyBytes
 }
 
 // The estimate counts each record when the cache holds it and each list of
@@ -90,9 +90,10 @@ func TestObservedBytesFollowTheRecordsAndListsTheCacheHolds(t *testing.T) {
 	require.Zero(t, observed(), "no record and no list is no bytes")
 }
 
-// A prune that removes a result frees the result's record, and its lists only
-// when no other record names them: a list others name stays counted, and is
-// credited to none of them.
+// A prune that removes a result is credited the result's record, and its lists
+// only when no other record names them: a list others name stays counted, and is
+// credited to none of them. What a list that the database holds adds to the
+// names a save still has to delete comes out of its credit.
 func TestPruneCreditsTheRecordsOfAResultItRemoves(t *testing.T) {
 	t.Parallel()
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
@@ -122,21 +123,103 @@ func TestPruneCreditsTheRecordsOfAResultItRemoves(t *testing.T) {
 	require.Equal(t, 2, list.records, "both records name the list")
 
 	// The list is counted once, so it is credited to neither record.
-	require.Equal(t, entry.bytes+observedByResultLayout.Step(2), paid(one))
+	require.Equal(t, entry.bytes, paid(one))
 	creditedTwo := paid(two)
 	require.GreaterOrEqual(t, drop(two), creditedTwo, "the estimate gives back at least what the prune was credited")
 
 	// The record that is left names the list alone, so it is credited with it.
 	alone := paid(one)
-	require.Equal(t, entry.bytes+observedByResultLayout.Step(1)+list.bytes, alone)
+	require.Equal(t, entry.bytes+list.bytes-observedDroppedKeyBytes, alone)
 	require.GreaterOrEqual(t, drop(one), alone, "the estimate gives back at least what the prune was credited")
+}
+
+// A prune prices the results it may remove before it removes any, and removes
+// some. The estimate falls at least by what the removed were credited, whatever
+// the length of the maps they are in: a step of the model that the maps take
+// where their length crosses a table's size is the fall of one removal, and
+// credited to every result it would have been, the prune would stop short.
+func TestPruneCreditOfResultsRemovedTogetherIsWhatTheEstimateGivesBack(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+
+	// Nine records with no key and no path: nothing of them is in a map but
+	// observedByResult, which a ninth entry takes from one group of slots to two.
+	const n = 9
+	results := make([]*sharedResult, n)
+	for i := range results {
+		field := fmt.Sprintf("plain-%d", i)
+		record := &ObservedRecord{Run: digest.FromString(field)}
+		results[i] = observedTestRun(t, ctx, c, srv, "session", field, record).cacheSharedResult()
+	}
+	require.Positive(t, observedByResultLayout.Step(n), "the ninth entry makes the map take more")
+
+	credited := make([]int64, n)
+	c.egraphMu.RLock()
+	require.Len(t, c.observedByResult, n)
+	for i, res := range results {
+		credited[i] = c.paidObservedBytesLocked(res)
+	}
+	c.egraphMu.RUnlock()
+
+	removeAll := func(removed []*sharedResult, paid []int64) {
+		t.Helper()
+		before := c.MetadataEstimate().ObservedBytes
+		c.egraphMu.Lock()
+		for _, res := range removed {
+			c.dropObservedLocked(res)
+		}
+		c.egraphMu.Unlock()
+		var credit int64
+		for _, p := range paid {
+			credit += p
+		}
+		freed := before - c.MetadataEstimate().ObservedBytes
+		require.GreaterOrEqual(t, freed, credit, "removing %d results: the estimate falls by %d, and they were credited %d", len(removed), freed, credit)
+	}
+	removeAll(results[:2], credited[:2])
+	removeAll(results[2:], credited[2:])
+	require.Zero(t, c.MetadataEstimate().ObservedBytes)
+}
+
+// A list that the database holds is a name for the next save to delete once its
+// last record goes, and the name takes bytes. The credit of the record that holds
+// the list last leaves them out, so that the estimate's fall is at least the
+// credit however many names the set holds.
+func TestPruneCreditTakesOutTheNameOfAListTheDatabaseHolds(t *testing.T) {
+	t.Parallel()
+	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
+	ctx = currentEntryTestSession(ctx, c, "session")
+	keep := observedTestRun(t, ctx, c, srv, "session", "keep", observedTestRecord("go.sum")).cacheSharedResult()
+	last := observedTestRun(t, ctx, c, srv, "session", "last", observedTestRecord("go.mod")).cacheSharedResult()
+	require.NotNil(t, keep)
+
+	// Eight names wait for a save, so the ninth makes a map of the model's
+	// tables take a step.
+	c.egraphMu.Lock()
+	for i := range 8 {
+		c.dropObservedListLocked(digest.FromString(fmt.Sprintf("gone-%d", i)))
+	}
+	for _, list := range c.observedLists {
+		list.captured.Store(true)
+	}
+	credit := c.paidObservedBytesLocked(last)
+	c.egraphMu.Unlock()
+
+	before := c.MetadataEstimate().ObservedBytes
+	c.egraphMu.Lock()
+	c.dropObservedLocked(last)
+	require.Len(t, c.observedListsDropped, 9)
+	c.egraphMu.Unlock()
+	freed := before - c.MetadataEstimate().ObservedBytes
+	require.GreaterOrEqual(t, freed, credit, "the estimate falls by %d, and the prune was credited %d", freed, credit)
 }
 
 // observedHeapRun gives n results records the way the engine gives them: an
 // exec that read paths of two directories, from lists that many records share,
 // and the calls whose reads it also holds. It returns the estimate's term for
-// them and the heap they take.
-func observedHeapRun(t *testing.T, n int) (counted, heap int64) {
+// them, the heap they take, and the part of the term that the lists are.
+func observedHeapRun(t *testing.T, n int) (counted, heap, listBytes int64) {
 	t.Helper()
 	const lists = 200
 	baseCtx := t.Context()
@@ -185,7 +268,12 @@ func observedHeapRun(t *testing.T, n int) (counted, heap int64) {
 	counted = c.MetadataEstimate().ObservedBytes
 	runtime.KeepAlive(c)
 	require.Equal(t, observedBytesFromScratch(c), counted)
-	return counted, heap
+	c.egraphMu.RLock()
+	for _, list := range c.observedLists {
+		listBytes += list.bytes
+	}
+	c.egraphMu.RUnlock()
+	return counted, heap, listBytes
 }
 
 // The estimate's term for the records follows the heap they take: the same
@@ -194,9 +282,9 @@ func observedHeapRun(t *testing.T, n int) (counted, heap int64) {
 func TestObservedBytesTrackTheHeapOfRecords(t *testing.T) {
 	// Not parallel: it reads the whole process's heap.
 	const n = 5000
-	counted, heap := observedHeapRun(t, n)
+	counted, heap, lists := observedHeapRun(t, n)
 	ratio := float64(counted) / float64(heap)
-	t.Logf("%d records: counted %d bytes, the heap holds %d, ratio %.2f (%d bytes a record counted, %d held)",
-		n, counted, heap, ratio, counted/n, heap/n)
+	t.Logf("%d records: counted %d bytes, the heap holds %d, ratio %.2f (%d bytes a record counted, %d held); the lists are %d of the bytes counted",
+		n, counted, heap, ratio, counted/n, heap/n, lists)
 	require.InDelta(t, 1.0, ratio, 0.25, "counted bytes against live heap")
 }

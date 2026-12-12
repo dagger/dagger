@@ -11,13 +11,15 @@ import (
 
 // The estimate counts the observed records the cache holds (cache_observed.go)
 // as ObservedBytes: what each record and each list of paths takes, which the
-// cache adds when it holds one and takes away when it drops it, and what the
-// four maps of the records take at their lengths. A record keeps the paths it
-// read in lists that records share, so a list is counted once, with the
-// record that made it, and again for no other.
+// cache adds when it holds one and takes away when it drops it, what the three
+// maps of the records take at their lengths, and what each name in the set of
+// the dropped lists takes. A record keeps the paths it read in lists that
+// records share, so a list is counted once, with the record that made it, and
+// again for no other.
 
-// The maps of the records, in the model of the runtime's maps (heapmodel): the
-// slot of each is its key and its element laid out as a struct.
+// The maps of the records that the estimate counts at their lengths, in the
+// model of the runtime's maps (heapmodel): the slot of each is its key and its
+// element laid out as a struct.
 var (
 	observedByResultLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
 		id    sharedResultID
@@ -31,11 +33,20 @@ var (
 		name digest.Digest
 		list *observedList
 	}{}))}
-	observedDroppedLayout = heapmodel.MapLayout{SlotBytes: int64(unsafe.Sizeof(struct {
-		name digest.Digest
-		drop uint64
-	}{}))}
 )
+
+// observedDroppedKeyBytes is what a name in observedListsDropped takes, twice
+// its slot, which is what the tables of a map of a few hundred names take of
+// each (the model gives 1.5 to 2.3 times the slots there). That map is counted
+// by its names, not by the model of its tables, because the removal of a record
+// can add a name to it and the prune is credited what that removal frees: a name
+// that costs the same whatever the map's length comes out of the credit as an
+// exact amount, and a step of the model at some length could not. The map holds
+// the lists the cache dropped since the last save, which are few.
+const observedDroppedKeyBytes = 2 * int64(unsafe.Sizeof(struct {
+	name digest.Digest
+	drop uint64
+}{}))
 
 // observedIndexSlotBytes is what a record takes of the index of its key, when it
 // has one: a pointer in the slice of the results under the key.
@@ -108,27 +119,35 @@ func observedMapBytes(layout heapmodel.MapLayout, entries int) int64 {
 }
 
 // observedBytesLocked is the estimate's term for the records: the bytes it
-// counted as it held each record and list, and the maps at their lengths.
-// Requires egraphMu.
+// counted as it held each record and list, the three maps at their lengths and
+// each name that a save still has to delete. Requires egraphMu.
 func (c *Cache) observedBytesLocked() int64 {
 	return c.observedBytes +
 		observedMapBytes(observedByResultLayout, len(c.observedByResult)) +
 		observedMapBytes(observedByKeyLayout, len(c.observedByKey)) +
 		observedMapBytes(observedListsLayout, len(c.observedLists)) +
-		observedMapBytes(observedDroppedLayout, len(c.observedListsDropped))
+		int64(len(c.observedListsDropped))*observedDroppedKeyBytes
 }
 
-// paidObservedBytesLocked is what a prune that removes res frees of the
-// records, and what deleteResultLocked drops of them: res's record, its place in
-// the map of records, and each list that no record but res's names. A list that
-// another record names stays counted, and is credited to none of them. Requires
-// egraphMu.
+// paidObservedBytesLocked is what a prune that removes res is credited for the
+// records: res's record and each list that no record but res's names, less the
+// name each such list may add to the lists a save still has to delete. It is at
+// most what the estimate falls by when res goes, so the credit of the results a
+// prune removes together is at most what the estimate falls by when it removes
+// them, whatever order it removes them in.
+//
+// The maps that the records are in are not credited. The estimate counts them at
+// their lengths, and removing a result shortens them by a step of the model
+// only where the length crosses a table's size, so a step is the fall of the
+// removal that crosses it, and not of each removal that a prune plans before it
+// makes any. A list that another record names stays counted, and is credited to
+// none of them. Requires egraphMu.
 func (c *Cache) paidObservedBytesLocked(res *sharedResult) int64 {
 	entry := c.observedByResult[res.id]
 	if entry == nil {
 		return 0
 	}
-	n := entry.bytes + observedByResultLayout.Step(len(c.observedByResult))
+	n := entry.bytes
 	for i, name := range entry.lists {
 		if slices.Contains(entry.lists[:i], name) {
 			continue
@@ -141,8 +160,11 @@ func (c *Cache) paidObservedBytesLocked(res *sharedResult) int64 {
 				named++
 			}
 		}
+		// Whether the database holds the list is not known until the removal
+		// (a save that runs between marks it), so the name it may add is
+		// always taken out.
 		if list := c.observedLists[name]; list != nil && list.records == named {
-			n += list.bytes
+			n += list.bytes - observedDroppedKeyBytes
 		}
 	}
 	return n
