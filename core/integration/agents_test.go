@@ -142,6 +142,11 @@ func (AgentsSuite) TestLoadModule(ctx context.Context, t *testctx.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, strings.Fields(want), strings.Fields(out))
 
+	// Rows printed to rerun select the loaded module's agents with the same -m.
+	out, err = bare.With(daggerExec("agent", "-l", "-f=cli", "-m", "../godoc")).Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "-m ../godoc")
+
 	// The session's agent composes the loaded module's expertise. EOF exits
 	// before inference, but composition has already run its @agent.
 	out, err = bare.
