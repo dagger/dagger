@@ -12,6 +12,7 @@ import (
 	"github.com/dagger/dagger/core/dagaddress"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/vektah/gqlparser/v2/ast"
 	"go.opentelemetry.io/otel/trace"
@@ -172,15 +173,17 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 	// in the same batch is visible. If it needs loading, release the lock first:
 	// srv.Load can be slow and may re-enter MCP, so it must not run under m.mu.
 	m.mu.Lock()
-	var toLoad *call.ID
+	var (
+		toLoad *call.ID
+		held   dagql.AnyObjectResult
+	)
 	for _, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
 		}
 		if b.object != nil {
-			obj := b.object
-			m.mu.Unlock()
-			return obj, true, nil
+			held = b.object
+			break
 		}
 		if b.id == nil {
 			m.mu.Unlock()
@@ -190,25 +193,42 @@ func (m *MCP) boundToolObject(ctx context.Context, srv *dagql.Server, typeName s
 		break
 	}
 	m.mu.Unlock()
-	if toLoad == nil {
+
+	var (
+		obj dagql.AnyObjectResult
+		err error
+	)
+	switch {
+	case held != nil:
+		if sessionMayUse(ctx, held) {
+			return held, true, nil
+		}
+		obj, err = loadHeldBoundObject(ctx, srv, held)
+	case toLoad != nil:
+		obj, err = LoadBoundObject(ctx, srv, toLoad)
+	default:
 		return nil, false, nil
 	}
-
-	obj, err := LoadBoundObject(ctx, srv, toLoad)
 	if err != nil {
 		return nil, true, fmt.Errorf("load bound object of type %q: %w", typeName, err)
 	}
 
 	// Store the loaded object back, unless another caller already did (or the
-	// binding was rebound in the meantime — then keep the newer value).
+	// binding was rebound in the meantime — then keep the newer value). Like
+	// a lazy binding's load, this lands on the step's own copy of the
+	// bindings and records nothing: the next step asks again, and by then the
+	// session holds what the load bound.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	heldID, wasHeld := engineResultID(held)
 	for i, b := range m.boundTools {
 		if b.typeName() != typeName {
 			continue
 		}
 		if b.object != nil {
-			return b.object, true, nil
+			if curID, ok := engineResultID(b.object); !wasHeld || !ok || curID != heldID {
+				return b.object, true, nil
+			}
 		}
 		// Loading through the caller's server can wrap the value in an older
 		// class with the same name. The binding's composition-time class is
@@ -256,6 +276,64 @@ func LoadBoundObject(ctx context.Context, srv *dagql.Server, id *call.ID) (dagql
 	if _, restored := recipes[id]; !restored || id == nil {
 		return srv.Load(ctx, id)
 	}
+	return loadRestoredBoundObject(ctx, srv, id)
+}
+
+// sessionMayUse reports whether the session ctx runs in holds every session
+// resource obj requires (dagql.Cache.SessionMayUse). Outside a session there
+// is nothing to check against.
+func sessionMayUse(ctx context.Context, obj dagql.AnyResult) bool {
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return true
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return true
+	}
+	return cache.SessionMayUse(ctx, md.SessionID, obj)
+}
+
+// loadHeldBoundObject returns the object to use for a binding whose loaded
+// object is held.
+//
+// The conversation only holds its tool objects: a session is served the
+// conversation without holding what an object was built with
+// (LLM.AttachDependencyResultsKinds). So the session is checked here, where
+// the object is used. When it may not use the object, another session loaded
+// it and this one was served the conversation by a cache hit, as when an
+// agent is resumed. That makes it a restored binding, whichever way the
+// conversation came back, so it loads as one, by its recipe (see
+// LoadBoundObject): a secret in the recipe asks the owner, and with the
+// answer the load finds the very object the conversation holds. A refusal is
+// an error for whatever wanted the object, a tool call say, and leaves the
+// binding as it is, to be asked for again by the next one.
+func loadHeldBoundObject(ctx context.Context, srv *dagql.Server, held dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
+	if sessionMayUse(ctx, held) {
+		return held, nil
+	}
+	recipe, err := held.RecipeID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("recipe of an object another session loaded: %w", err)
+	}
+	return loadRestoredBoundObject(ctx, srv, recipe)
+}
+
+// engineResultID is the number of the cache entry behind res, if it has one.
+func engineResultID(res dagql.AnyResult) (uint64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	id, err := res.ID()
+	if err != nil || id == nil || !id.IsHandle() {
+		return 0, false
+	}
+	return id.EngineResultID(), true
+}
+
+// loadRestoredBoundObject loads a restored agent's binding by its recipe, in
+// a fresh host-less client (see LoadBoundObject).
+func loadRestoredBoundObject(ctx context.Context, srv *dagql.Server, id *call.ID) (dagql.AnyObjectResult, error) {
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err

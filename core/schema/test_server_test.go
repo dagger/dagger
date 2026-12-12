@@ -31,6 +31,10 @@ type currentTypeDefsTestServer struct {
 	workspaceLock    *workspace.Lock
 	workspaceLockOK  bool
 	workspaceLockErr error
+
+	// enclosingFunctionCall is the function call the test's client runs in,
+	// if a test sets one.
+	enclosingFunctionCall *core.FunctionCall
 }
 
 func (*currentTypeDefsTestServer) CurrentClientModules(context.Context) ([]core.WorkspaceClientModule, error) {
@@ -94,7 +98,7 @@ func (s *currentTypeDefsTestServer) CurrentFunctionCall(context.Context) (*core.
 }
 
 func (s *currentTypeDefsTestServer) EnclosingFunctionCall(context.Context) (*core.FunctionCall, error) {
-	return nil, nil
+	return s.enclosingFunctionCall, nil
 }
 
 func (s *currentTypeDefsTestServer) CurrentWorkspace(context.Context) (*core.Workspace, error) {

@@ -52,8 +52,15 @@ const (
 	FreelistMapType   = FreelistType("hashmap")
 )
 
-// Options is accepted for compatibility; every field is ignored.
+// Options is accepted for compatibility; every field but Journal is ignored.
 type Options struct {
+	// Journal, when not empty, makes the database keep a journal of its
+	// committed transactions beside its file, and makes Open apply the
+	// journal of a database its last process never closed instead of
+	// refusing the file, if that journal was kept under the same value: see
+	// journal.go.
+	Journal string
+
 	Timeout         time.Duration
 	NoGrowSync      bool
 	NoFreelistSync  bool
@@ -307,6 +314,8 @@ type DB struct {
 	gen    uint64 // guarded by wmu
 	ids    uint64 // the last bucket id given out; guarded by wmu
 	closed atomic.Bool
+	// journal is the database's journal, if it keeps one; guarded by wmu.
+	journal *journal
 }
 
 func (db *DB) Path() string     { return db.path }
@@ -393,6 +402,9 @@ type Tx struct {
 	// of a bucket its parent holds. A handle that saw an older count looks its
 	// bucket up again before use.
 	relinks uint64
+	// ops are the write transaction's operations so far, as its journal
+	// record holds them, when the database keeps a journal.
+	ops []byte
 }
 
 func (tx *Tx) ID() int        { return int(tx.gen) }
@@ -436,6 +448,12 @@ func (tx *Tx) Commit() error {
 	}
 	if !tx.writable {
 		return errors.ErrTxNotWritable
+	}
+	if err := tx.journalCommit(); err != nil {
+		// What the journal does not hold was not committed.
+		tx.done = true
+		tx.db.wmu.Unlock()
+		return err
 	}
 	tx.db.root.Store(tx.root.data)
 	tx.done = true
@@ -579,6 +597,7 @@ func (b *Bucket) create(key []byte) *Bucket {
 	d.root = upsert(d.root, k, k, uint32(len(k)), nd, prio(k), b.tx.gen)
 	b.tx.relinks++
 	b.seen = b.tx.relinks
+	b.log(opCreateBucket, k, nil, 0)
 	c := b.tx.handle()
 	*c = Bucket{tx: b.tx, data: nd, parent: b, name: k, seen: b.tx.relinks}
 	return c
@@ -615,6 +634,7 @@ func (b *Bucket) DeleteBucket(key []byte) error {
 	d.root = remove(d.root, key, b.tx.gen)
 	b.tx.relinks++
 	b.seen = b.tx.relinks
+	b.log(opDeleteBucket, key, nil, 0)
 	return nil
 }
 
@@ -654,6 +674,7 @@ func (b *Bucket) Put(key []byte, value []byte) error {
 		p = prio(key)
 	}
 	d.root = upsert(d.root, kv[:len(key)], kv, uint32(len(key)), nil, p, b.tx.gen)
+	b.log(opPut, key, value, 0)
 	return nil
 }
 
@@ -670,6 +691,7 @@ func (b *Bucket) Delete(key []byte) error {
 	}
 	d := b.mutable()
 	d.root = remove(d.root, key, b.tx.gen)
+	b.log(opDelete, key, nil, 0)
 	return nil
 }
 
@@ -680,6 +702,7 @@ func (b *Bucket) SetSequence(v uint64) error {
 		return err
 	}
 	b.mutable().seq = v
+	b.log(opSetSequence, nil, nil, v)
 	return nil
 }
 
@@ -689,6 +712,7 @@ func (b *Bucket) NextSequence() (uint64, error) {
 	}
 	d := b.mutable()
 	d.seq++
+	b.log(opSetSequence, nil, nil, d.seq)
 	return d.seq, nil
 }
 

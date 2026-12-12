@@ -44,6 +44,7 @@ type traceRestore struct {
 type agentRestoreSource interface {
 	AgentRestorePlan() []dagui.AgentRestore
 	EncodedIDForCallDigest(digest string) (string, error)
+	AgentHandlesNamedBy(digest string) ([]string, error)
 }
 
 // restoreTarget is the session half of a restore: the verbs the plan is
@@ -101,6 +102,17 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 	plan, err := parentFirst(plan)
 	if err != nil {
 		return err
+	}
+	plan, leftOut := reachableAgents(src, plan, req.agent)
+	if len(leftOut) > 0 {
+		restoreNotice(ctx, leftOutNotice(leftOut))
+	}
+	for _, entry := range leftOut {
+		// A record the trace cannot restore from is still worth naming:
+		// it is a producer fault, whoever could have addressed the agent.
+		if !entry.Restorable() {
+			warnAgentNotRestored(entry, entry.Err)
+		}
 	}
 
 	// Resolve every anchor, validate every edge and check focus before creating
@@ -184,6 +196,11 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 		if len(edge.States) == 0 {
 			continue // removal tombstone, not a historical edge to resurrect
 		}
+		_, watchedLeftOut := leftOut[edge.Watched]
+		_, subscriberLeftOut := leftOut[edge.Subscriber]
+		if watchedLeftOut || subscriberLeftOut {
+			continue // between agents nothing restored can address
+		}
 		watched, watchedOK := agentIDs[edge.Watched]
 		subscriber, subscriberOK := agentIDs[edge.Subscriber]
 		if !watchedOK || !subscriberOK {
@@ -196,12 +213,25 @@ func executeRestoreGraph(ctx context.Context, src agentRestoreSource, dst restor
 				"watched", edge.Watched, "subscriber", edge.Subscriber, "reason", err)
 		}
 	}
+	// Adoption is best-effort too: a conversation the session cannot attach
+	// (e.g. a check's fixture agent whose model does not route) is skipped
+	// rather than costing the rest of the session. Its runtime stays
+	// re-hydrated, so a chief that binds it still reaches it.
+	adopted := make([]restoredAgent, 0, len(restored))
 	for _, r := range restored {
 		if err := dst.Adopt(ctx, r.entry, r.agentID); err != nil {
-			return fmt.Errorf("attach to restored agent %q (%s): %w", r.entry.Name, r.entry.ID, err)
+			err = fmt.Errorf("attach: %w", err)
+			skipped = append(skipped, fmt.Sprintf("%s: %v", restoreLabel(r.entry), err))
+			warnAgentNotRestored(r.entry, err)
+			continue
 		}
+		adopted = append(adopted, r)
 	}
-	focus, notice, err := selectFocus(restored, req.agent)
+	if len(adopted) == 0 {
+		return fmt.Errorf("no agent in trace %s could be restored:\n  %s",
+			req.traceID, strings.Join(skipped, "\n  "))
+	}
+	focus, notice, err := selectFocus(adopted, req.agent)
 	if err != nil {
 		return err
 	}
@@ -262,6 +292,97 @@ func parentFirst(plan []dagui.AgentRestore) ([]dagui.AgentRestore, error) {
 		}
 	}
 	return ordered, nil
+}
+
+// reachableAgents keeps the agents a resumed session can address: the
+// top-level agents, the one asked for by name or handle, and every agent the
+// last conversation of a kept agent names (its recipe holds the agent's
+// handle, e.g. a worker in its staff tool object), followed transitively.
+//
+// Lineage alone cannot tell: an agent spawned anywhere under an agent's tool
+// call records that agent as its parent, so the throwaway agents of a check
+// the agent ran look like its workers. They are not in its conversation,
+// though, so a resumed session could never reach them.
+//
+// Where a kept agent's recipe cannot be read, its lineage children are kept
+// instead, as before this rule: a gap must not lose a real worker.
+//
+// The plan stays parent-first. leftOut maps each agent left out to its entry.
+func reachableAgents(src agentRestoreSource, plan []dagui.AgentRestore, want string) (kept []dagui.AgentRestore, leftOut map[string]dagui.AgentRestore) {
+	byID := make(map[string]dagui.AgentRestore, len(plan))
+	children := map[string][]string{}
+	for _, entry := range plan {
+		byID[entry.ID] = entry
+	}
+	var queue []string
+	for _, entry := range plan {
+		_, parentKnown := byID[entry.ParentAgentID]
+		switch {
+		case entry.ParentAgentID == "" || !parentKnown:
+			queue = append(queue, entry.ID)
+		default:
+			children[entry.ParentAgentID] = append(children[entry.ParentAgentID], entry.ID)
+		}
+		if want != "" && (entry.ID == want || entry.Name == want) {
+			queue = append(queue, entry.ID)
+		}
+	}
+	reached := make(map[string]bool, len(plan))
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if reached[id] {
+			continue
+		}
+		reached[id] = true
+		entry := byID[id]
+		var named []string
+		var err error
+		if entry.Restorable() {
+			named, err = src.AgentHandlesNamedBy(entry.SnapshotDigest)
+		} else {
+			err = entry.Err
+		}
+		if err != nil {
+			slog.Debug("restored agent's recipe is unreadable; keeping its lineage children",
+				"agent", restoreLabel(entry), "reason", err)
+			queue = append(queue, children[id]...)
+			continue
+		}
+		for _, handle := range named {
+			if _, ok := byID[handle]; ok {
+				queue = append(queue, handle)
+			}
+		}
+	}
+	for _, entry := range plan {
+		if reached[entry.ID] {
+			kept = append(kept, entry)
+			continue
+		}
+		if leftOut == nil {
+			leftOut = map[string]dagui.AgentRestore{}
+		}
+		leftOut[entry.ID] = entry
+	}
+	return kept, leftOut
+}
+
+// leftOutNotice says which agents a restore left out, naming a few.
+func leftOutNotice(leftOut map[string]dagui.AgentRestore) string {
+	const shown = 5
+	names := make([]string, 0, len(leftOut))
+	for _, entry := range leftOut {
+		names = append(names, entry.Name)
+	}
+	sort.Strings(names)
+	names = slices.Compact(names)
+	list := strings.Join(names, ", ")
+	if len(names) > shown {
+		list = fmt.Sprintf("%s and %d more", strings.Join(names[:shown], ", "), len(names)-shown)
+	}
+	return fmt.Sprintf("left out %d agent(s) no restored conversation can address, e.g. spawned by a check: %s",
+		len(leftOut), list)
 }
 
 // resolveAnchor turns an entry's snapshot digest into the encoded ID of the

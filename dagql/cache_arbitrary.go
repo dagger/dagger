@@ -134,7 +134,12 @@ func (c *Cache) getOrInitArbitrary(
 	// shared-work scope must cover the callback regardless of how many waiters
 	// join it. DetachClientScope preserves the existing last-waiter cancellation
 	// semantics by removing caller cancellation before cancel is installed below.
-	callCtx := context.WithValue(ctx, arbitraryCacheContextKey{callKey: callKey}, struct{}{})
+	//
+	// The value belongs to the sessions that ask for it, whichever of their
+	// owner scopes asked first, and lasts as long as they do. So what its
+	// initializer claims, and may keep a reference to in the value, the
+	// session holds: not the asking scope, which may be released first.
+	callCtx := context.WithValue(WithSessionOwnerScope(ctx), arbitraryCacheContextKey{callKey: callKey}, struct{}{})
 	sharedWorkCtx, clientScopeLease, err := engine.DetachClientScope(
 		callCtx,
 		engine.ClientLeaseSharedWork,

@@ -26,14 +26,20 @@ func cacheOwnershipError(c *Cache, activeHolds ...*ongoingCall) error {
 	defer c.egraphMu.RUnlock()
 
 	expected := make(map[sharedResultID]int64, len(c.resultsByID))
-	for sessionID, resultIDs := range c.sessionResultIDsBySession {
+	var missing error
+	c.eachSessionResultEdgesLocked(func(sessionID, scope string, resultIDs map[sharedResultID]struct{}) bool {
 		for resultID := range resultIDs {
 			_, found := c.resultsByID[resultID]
 			if !found {
-				return fmt.Errorf("session %q references missing result %d", sessionID, resultID)
+				missing = fmt.Errorf("session %q scope %q references missing result %d", sessionID, scope, resultID)
+				return false
 			}
 			expected[resultID]++
 		}
+		return true
+	})
+	if missing != nil {
+		return missing
 	}
 	for resultID, shared := range c.resultsByID {
 		expected[resultID] += int64(len(shared.depParents))

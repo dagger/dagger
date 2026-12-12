@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
@@ -677,11 +678,12 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	// Lease acquisition may enter the client lifecycle registry. Never hold the
 	// agent registry mutex across it: lifecycle callbacks can inspect agents.
-	_, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
+	detached, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
 	if err != nil {
 		return nil, fmt.Errorf("retain agent client scope: %w", err)
 	}
 	rt := newAgentRuntime(ars, key, agent)
+	rt.retainCtx = detached
 	rt.composing = composing
 	rt.clientScopeLease = lease
 	rt.restored = restored
@@ -726,6 +728,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 		}
 	}
 	rt.control = newAgentControlPublisher(ctx)
+	rt.retainer = newAgentLeafRetainer(rt.retainCtx)
 	ars.entries[key] = rt
 	// Creation and initial publication are complete before exposing the entry.
 	rt.mu.Lock()
@@ -1256,6 +1259,13 @@ type AgentRuntime struct {
 	// Session teardown stops loops before releasing these tombstone leases.
 	clientScopeLease *engine.ClientLifecycleLease
 
+	// retainer keeps the latest committed conversation in the engine cache
+	// past this session (see agentLeafRetainer). retainCtx is the context its
+	// work runs under: the creating request's, detached under the tombstone
+	// lease above.
+	retainer  *agentLeafRetainer
+	retainCtx context.Context
+
 	key  string
 	name string
 
@@ -1287,6 +1297,7 @@ type AgentRuntime struct {
 	stopReason    AgentStopReason          // who ended it: a caller's stop, or session teardown
 	loopErr       error                    // why the loop failed, if it did
 	last          dagql.ObjectResult[*LLM] // last committed conversation (initially the seed)
+	lastScope     string                   // the owner scope that holds last, when one does (holdCommitted)
 	cancel        context.CancelCauseFunc  // kills the loop context (set on start)
 	stepCancel    context.CancelCauseFunc  // cancels the in-flight step's context (set while stepping)
 
@@ -1308,6 +1319,10 @@ type AgentRuntime struct {
 	consumed     []*agentMessageRecord
 	interruptSeq uint64
 	msgSeq       uint64
+
+	// workSeq numbers the pieces of work the loop holds cache results for
+	// until it commits them (see workScope).
+	workSeq atomic.Uint64
 
 	// wake unblocks the loop when it is idle. Stop and enqueue poke it;
 	// the loop re-checks the facts (stop request, mailbox) after every
@@ -1420,6 +1435,7 @@ func (rt *AgentRuntime) publishStateLocked() {
 // a state that no longer matches the conversation it is reading.
 func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[*LLM]) {
 	rt.last = next
+	rt.holdCommitted(ctx, next)
 	rt.lastRevision++
 	// Whatever input the new commit holds is the loop's own to step; only
 	// Reseed holds it back, and it marks that after committing.
@@ -1428,6 +1444,125 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
+	// The digest just published names this value, which the engine cache
+	// keeps past the session (holdCommitted), so resuming from that digest
+	// finds it rather than replaying its recipe. What the value refers to
+	// lazily is finished behind the commit, and the cache asked to save it.
+	rt.retainer.enqueue(next)
+}
+
+// retain has the session itself hold a value the entry keeps: its identity,
+// its seed, each committed conversation. The entry outlives the client that
+// produced the value: a loop runs under whichever client last started it, a
+// tool call's as often as not, and the tombstone it leaves stays addressable
+// and resumable for the rest of the session. Results that only that client
+// held go when it does (dagql.Cache.ReleaseOwnerScope), and the entry holds
+// its values as bare references, which keep nothing.
+func (rt *AgentRuntime) retain(ctx context.Context, res dagql.AnyResult) {
+	if res == nil {
+		return
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return
+	}
+	if err := cache.HoldSessionResult(dagql.WithSessionOwnerScope(ctx), md.SessionID, res); err != nil && !errors.Is(err, dagql.ErrCacheSessionReleased) {
+		slog.Warn("agent runtime: cannot retain value for the session", "agent", rt.name, "error", err)
+	}
+}
+
+// holdCommitted holds the conversation being committed, and lets go of the
+// one it replaces.
+//
+// A conversation's value is all the conversation is: its messages, and the
+// workspace, tools, skills and expertise it is bound to, which it declares
+// as its dependencies (LLM.AttachDependencyResults). The calls it came by,
+// every prompt, response and tool result back to the seed, each with the
+// workspace and tool states it was given, say only where it came from. So
+// the committed conversation stops depending on its receiver
+// (dagql.Cache.DetachReceiver), and an owner scope of its own holds it,
+// which the next commit releases: the conversation replaced, and what only
+// it kept, go once the step that made the new one lets go of its work
+// (workScope). What the session holds for an agent is then its current
+// conversation, not every one it ever had.
+//
+// The digest the commit publishes is unchanged, and so are the digests of
+// the calls made on the conversation afterwards. The calls themselves were
+// delivered to the client as they were made, so a client still has the
+// recipe of every earlier conversation: loading one (Reseed) evaluates
+// again the calls the cache no longer holds.
+//
+// The seed keeps its calls, which are how the agent was composed, and the
+// session holds it (retain).
+//
+// The conversation is also the one the engine cache keeps past the session
+// (agentLeafRetainer), as it stands once detached: on its own, so what is
+// kept and saved for an agent is its current conversation's state, however
+// long its history. It has that retention edge before anything that held the
+// conversation it replaces lets go, that one's owner scope here and the
+// step's after the commit: the edge never stands on a scope's hold.
+func (rt *AgentRuntime) holdCommitted(ctx context.Context, next dagql.ObjectResult[*LLM]) {
+	replaced := rt.holdDetached(ctx, next)
+	// Retained once it is detached: a result with a retention edge keeps
+	// the receiver its saved record names (DetachReceiver leaves it alone).
+	rt.retainer.retain(next)
+	if replaced != "" {
+		releaseOwnerScope(ctx, replaced)
+	}
+}
+
+// holdDetached has an owner scope of its own hold next, detached from its
+// receiver, and returns the scope that held the conversation it replaces,
+// if one did, for the caller to release. With the detach off, or where it
+// cannot be done, the session holds next as it is.
+func (rt *AgentRuntime) holdDetached(ctx context.Context, next dagql.ObjectResult[*LLM]) (replaced string) {
+	if !ScopedResultRelease() || !ConversationDetach() || next.Self() == nil {
+		rt.retain(ctx, next)
+		return ""
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return ""
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return ""
+	}
+	// Held before the scope of the one it replaces is released: they may be
+	// the same result, or depend on the same ones.
+	scope := fmt.Sprintf("agent/%s/committed/%d", rt.key, rt.lastRevision+1)
+	if err := cache.HoldSessionResult(dagql.WithOwnerScope(ctx, scope), md.SessionID, next); err != nil {
+		if !errors.Is(err, dagql.ErrCacheSessionReleased) {
+			slog.Warn("agent runtime: cannot hold committed conversation", "agent", rt.name, "error", err)
+		}
+		return ""
+	}
+	replaced = rt.lastScope
+	rt.lastScope = scope
+	if !sameResult(next, rt.seed) {
+		if _, err := cache.DetachReceiver(ctx, next); err != nil {
+			// It keeps its calls, and is otherwise as good.
+			slog.Warn("agent runtime: committed conversation keeps its history in the cache", "agent", rt.name, "error", err)
+		}
+	}
+	return replaced
+}
+
+// sameResult reports whether a and b are the same result in the cache.
+func sameResult(a, b dagql.AnyResult) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	aID, err := a.ID()
+	if err != nil || aID == nil || aID.EngineResultID() == 0 {
+		return false
+	}
+	bID, err := b.ID()
+	return err == nil && bID != nil && bID.EngineResultID() == aID.EngineResultID()
 }
 
 // State projects the entry's lifecycle state from its facts.
@@ -1498,6 +1633,7 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 	}
 	rt.self = self
 	rt.seed = seed
+	rt.retain(ctx, self)
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
 		// is that input pending on the conversation is stepped when the loop
@@ -1566,13 +1702,38 @@ func (rt *AgentRuntime) Snapshot() dagql.ObjectResult[*LLM] {
 // ComposedSnapshot is Snapshot for readers outside the runtime (Agent.snapshot):
 // like Seed, it refuses while spawn is still composing the initial
 // conversation, whose provisional value lacks the expertise being composed.
-func (rt *AgentRuntime) ComposedSnapshot() (dagql.ObjectResult[*LLM], error) {
+//
+// The caller's client holds the conversation it is given (handOutLocked).
+func (rt *AgentRuntime) ComposedSnapshot(ctx context.Context) (dagql.ObjectResult[*LLM], error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.composing {
 		return dagql.ObjectResult[*LLM]{}, fmt.Errorf("agent %q is still composing its initial conversation", rt.name)
 	}
+	rt.handOutLocked(ctx, rt.last)
 	return rt.last, nil
+}
+
+// handOutLocked has ctx's client hold the committed conversation it is being
+// given, as it holds any result it obtains from the cache. The next commit
+// lets go of this conversation (holdCommitted), and may come before the
+// reader has done anything with it. Called with rt.mu held: no commit is
+// made meanwhile, so the conversation is still held as the committed one.
+func (rt *AgentRuntime) handOutLocked(ctx context.Context, res dagql.ObjectResult[*LLM]) {
+	if res.Self() == nil {
+		return
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil || md.SessionID == "" {
+		return
+	}
+	if err := cache.HoldSessionResult(ctx, md.SessionID, res); err != nil && !errors.Is(err, dagql.ErrCacheSessionReleased) {
+		slog.Warn("agent runtime: cannot hold conversation for its reader", "agent", rt.name, "error", err)
+	}
 }
 
 // agentMessageContent validates user blocks and takes ownership of their data.
@@ -1896,7 +2057,9 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			return err
 		}
 		var next dagql.ObjectResult[*LLM]
-		if err := srv.Select(ctx, inst, &next, selector); err != nil {
+		workCtx, releaseWork := rt.workScope(ctx)
+		if err := srv.Select(workCtx, inst, &next, selector); err != nil {
+			releaseWork()
 			// The message was popped but never joined the turn: resolve
 			// it with the failure rather than leaving awaiters to hang on
 			// a record nothing will ever touch again.
@@ -1915,6 +2078,7 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 				rt.resolveLocked(rec, "", rt.interruptedMessageError())
 			})
 			rt.mu.Unlock()
+			releaseWork()
 			continue
 		}
 		rt.transitionLocked(func() {
@@ -1930,13 +2094,36 @@ func (rt *AgentRuntime) drainMailbox(ctx context.Context) error {
 			rt.turnOpen = true
 		})
 		rt.mu.Unlock()
+		// The commit holds the conversation; nothing else the Select
+		// obtained is kept.
+		releaseWork()
 	}
+}
+
+// workScope returns the context for one piece of the loop's work, a step or
+// the recording of a message, and the function that releases what the work
+// held in the cache. The work claims under an owner scope of its own
+// (dagql.WithOwnerScope): what a step obtains, its tool calls' results, the
+// values it passes them, what it reads to answer, is of no use once the step
+// is committed, unless the committed conversation depends on it, and that
+// the session holds (commitLast). The release must follow the commit.
+//
+// Work the step started that outlives it, a service or a call another
+// caller joined, keeps the scope until it is done (dagql.Cache.PinOwnerScope).
+func (rt *AgentRuntime) workScope(ctx context.Context) (context.Context, func()) {
+	if !ScopedResultRelease() {
+		return ctx, func() {}
+	}
+	scope := fmt.Sprintf("agent/%s/%d", rt.key, rt.workSeq.Add(1))
+	return dagql.WithOwnerScope(ctx, scope), func() { releaseOwnerScope(ctx, scope) }
 }
 
 // create initializes an inert entry before registry publication. The canonical
 // control projection, not a synthetic loop span, publishes every fresh or
 // restored dormant agent. No model loop is started by creation.
 func (rt *AgentRuntime) create(ctx context.Context, state AgentState, loopErr string) {
+	rt.retain(ctx, rt.self)
+	rt.retain(ctx, rt.seed)
 	rt.spanCtx = agentTelemetryContext(ctx)
 	rt.associateConversationLocked(ctx)
 	switch state {
@@ -1993,6 +2180,9 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 		return fmt.Errorf("acquire agent client scope: %w", err)
 	}
 	loopCtx, cancel := context.WithCancelCause(base)
+	// The loop runs on under the owner scope of whatever started it, another
+	// agent's step for one: what it holds there stays while it runs.
+	unpinOwnerScope := pinOwnerScope(ctx)
 	rt.cancel = cancel
 	rt.transitionLocked(func() {
 		rt.started = true
@@ -2000,6 +2190,7 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 	rt.mu.Unlock()
 
 	go func() {
+		defer unpinOwnerScope()
 		defer lease.Release()
 		rt.loop(loopCtx)
 	}()
@@ -2203,7 +2394,10 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 			// Each step gets its own cancellable context so Interrupt can
 			// preempt just the step: the loop context stays alive, which is
 			// exactly what distinguishes an interrupt from a stop below.
-			stepCtx, stepCancel := context.WithCancelCause(ctx)
+			// What it obtains from the cache it holds only until its
+			// conversation is committed (workScope).
+			workCtx, releaseWork := rt.workScope(ctx)
+			stepCtx, stepCancel := context.WithCancelCause(workCtx)
 			rt.transitionLocked(func() {
 				rt.turnOpen = true
 				rt.stepping = true
@@ -2235,6 +2429,7 @@ func (rt *AgentRuntime) loop(ctx context.Context) {
 				rt.commitLast(ctx, next)
 			})
 			rt.mu.Unlock()
+			releaseWork()
 			if err != nil {
 				if ctx.Err() != nil {
 					// Loop context canceled (stop --kill or session
@@ -2397,6 +2592,7 @@ func (rt *AgentRuntime) beginConversationEdit(ctx context.Context, token string,
 				edit.timer.Reset(lease)
 			}
 			snapshot = rt.last
+			rt.handOutLocked(ctx, snapshot)
 			rt.mu.Unlock()
 			return snapshot, nil
 		}
@@ -2598,6 +2794,7 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 			return fmt.Errorf("acquire resumed agent client scope: %w", err)
 		}
 		loopCtx, cancel := context.WithCancelCause(base)
+		unpinOwnerScope := pinOwnerScope(ctx)
 		rt.transitionLocked(func() {
 			rt.resetForRelaunchLocked()
 			// A FAILED (or killed) tombstone can hold a suspended turn:
@@ -2616,6 +2813,7 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 		})
 		rt.mu.Unlock()
 		go func() {
+			defer unpinOwnerScope()
 			defer lease.Release()
 			rt.loop(loopCtx)
 		}()

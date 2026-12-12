@@ -1439,6 +1439,11 @@ func (srv *Server) EnsureWorkspaceModules(ctx context.Context, include []string,
 	if err != nil {
 		return nil, err
 	}
+	// The modules load into the workspace owner's runtime, which keeps them
+	// as long as it lives: the owner holds them, not the client asking, which
+	// may be a function call's and gone long before (see
+	// clientResultOwnerScope).
+	ctx = dagql.WithOwnerScope(ctx, client.resultOwnerScope)
 	client.modulesMu.Lock()
 	configErr := client.configErr
 	client.modulesMu.Unlock()

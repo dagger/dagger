@@ -35,7 +35,7 @@ type PartRead struct {
 // session, with the session and its time, in the same batches.
 func WithPartReadReport(report func([]PartRead)) CacheOption {
 	return func(c *Cache) {
-		c.partReads = &partReadLog{report: report, seen: map[sharedResultID]*partReadsSeen{}, pending: map[sharedResultID]struct{}{}, sessions: map[string]map[sessionPartRead]struct{}{}}
+		c.partReads = &partReadLog{report: report, seen: map[sharedResultID]*partReadsSeen{}, pending: map[sharedResultID]struct{}{}, sessions: map[string]map[sharedResultID]map[PartKey]struct{}{}}
 	}
 }
 
@@ -53,18 +53,11 @@ type partReadLog struct {
 	pending   map[sharedResultID]struct{}
 	order     []sharedResultID
 	timer     *time.Timer
-	// sessions are, per session, the parts its reads that count have read
-	// so far, the whole entry as an empty part; sessionReads are those not
-	// reported yet, in the order they were read.
-	sessions     map[string]map[sessionPartRead]struct{}
+	// sessions are, per session and entry, the parts its reads that count
+	// have read so far, the whole entry as an empty part; sessionReads are
+	// those not reported yet, in the order they were read.
+	sessions     map[string]map[sharedResultID]map[PartKey]struct{}
 	sessionReads []PartRead
-}
-
-// sessionPartRead is a part, or with no part the whole, of an entry that a
-// session's read that counts read.
-type sessionPartRead struct {
-	id   sharedResultID
-	part PartKey
 }
 
 type partReadsSeen struct {
@@ -140,24 +133,28 @@ func (l *partReadLog) recordSession(session string, at time.Time, id sharedResul
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	seen := l.sessions[session]
-	if seen == nil {
-		seen = map[sessionPartRead]struct{}{}
-		l.sessions[session] = seen
+	entries := l.sessions[session]
+	if entries == nil {
+		entries = map[sharedResultID]map[PartKey]struct{}{}
+		l.sessions[session] = entries
 	}
-	if _, whole := seen[sessionPartRead{id: id}]; whole {
+	seen := entries[id]
+	if _, whole := seen[""]; whole {
 		return
+	}
+	if seen == nil {
+		seen = map[PartKey]struct{}{}
+		entries[id] = seen
 	}
 	if len(parts) == 0 {
 		parts = []PartKey{""}
 	}
 	added := false
 	for _, part := range parts {
-		key := sessionPartRead{id: id, part: part}
-		if _, ok := seen[key]; ok {
+		if _, ok := seen[part]; ok {
 			continue
 		}
-		seen[key] = struct{}{}
+		seen[part] = struct{}{}
 		l.sessionReads = append(l.sessionReads, PartRead{ResultID: uint64(id), Part: part, Session: session, At: at})
 		added = true
 	}
@@ -175,6 +172,35 @@ func (l *partReadLog) forgetSession(session string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.sessions, session)
+}
+
+// forgetSessionResults drops what a live session read of entries the cache
+// no longer holds, such as those a released owner scope of it held alone.
+func (l *partReadLog) forgetSessionResults(session string, ids []sharedResultID) {
+	if l == nil || len(ids) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries := l.sessions[session]
+	for _, id := range ids {
+		delete(entries, id)
+	}
+}
+
+// forgetResults drops what any live session read of entries the cache no
+// longer holds.
+func (l *partReadLog) forgetResults(ids []sharedResultID) {
+	if l == nil || len(ids) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, entries := range l.sessions {
+		for _, id := range ids {
+			delete(entries, id)
+		}
+	}
 }
 
 // forget drops what was read of an entry the cache no longer holds.

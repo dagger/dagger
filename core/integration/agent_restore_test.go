@@ -1004,6 +1004,322 @@ func (AgentRestoreSuite) TestArchiveSurvivesEngineRestart(ctx context.Context, t
 	require.NoError(t, target.Close())
 }
 
+// restoreSoleAgentFromArchive restores a sealed session's one agent into a
+// new session, from the engine's archive alone, as `dagger agent -r` does.
+// It waits for the archive to seal first: sealing follows the source
+// session's release of everything it held in the cache, so from then on only
+// what the engine kept on its own can make the restore a cache hit.
+func restoreSoleAgentFromArchive(ctx context.Context, t *testctx.T, cfg engineconn.Config, traceID, name, phase string) (*dagger.Client, *agentHandle) {
+	t.Helper()
+	target, _, restored := restoreAgentsFromArchive(ctx, t, cfg, traceID, phase)
+	require.Len(t, restored, 1, phase)
+	require.Contains(t, restored, name, phase)
+	return target, restored[name]
+}
+
+// restoreAgentsFromArchive is restoreSoleAgentFromArchive for a session of
+// any number of agents: each is restored under its own handle, a parent
+// before what it spawned, and returned by name with the new session's client
+// and the sink its telemetry goes to.
+func restoreAgentsFromArchive(ctx context.Context, t *testctx.T, cfg engineconn.Config, traceID, phase string) (*dagger.Client, *agentTraceSink, map[string]*agentHandle) {
+	t.Helper()
+	target, targetSink := connectWithTrace(ctx, t, cfg)
+	client := archive.NewClient(targetSink.conn)
+	var manifest *archive.Manifest
+	require.Eventually(t, func() bool {
+		manifest = listedArchive(ctx, t, client, traceID)
+		return manifest != nil && manifest.State != archive.StateActive && manifest.State != archive.StateFinalizing
+	}, time.Minute, 100*time.Millisecond, "%s: the source session's archive never reached a final state", phase)
+	require.Equal(t, archive.StateClosed, manifest.State, "%s: archive failure: %s", phase, manifest.Failure)
+	db := restoringDB(t)
+	importer := enginetel.NewTraceImporter(enginetel.TraceImportSinks{Spans: db, Logs: db.LogExporter(), Metrics: db.MetricExporter()})
+	_, err := client.Bootstrap(ctx, traceID, func(_ archive.BootstrapHeader, batch archive.BootstrapBatch) error {
+		return importer.ImportLogs(ctx, batch.Logs)
+	})
+	require.NoError(t, err, phase)
+	plan := db.RestorePlan()
+	slices.SortStableFunc(plan, func(a, b dagui.AgentRestore) int {
+		return strings.Compare(a.ParentAgentID, b.ParentAgentID)
+	})
+	restored := make(map[string]*agentHandle, len(plan))
+	for _, entry := range plan {
+		restored[entry.Name] = restoreAgent(ctx, t, target, db, entry)
+	}
+	return target, targetSink, restored
+}
+
+// countSpans counts the spans of an exported trace whose name match accepts.
+func countSpans(traces []*coltracepb.ExportTraceServiceRequest, match func(name string) bool) int {
+	var n int
+	for _, req := range traces {
+		for _, rs := range req.GetResourceSpans() {
+			for _, ss := range rs.GetScopeSpans() {
+				for _, span := range ss.GetSpans() {
+					if match(span.GetName()) {
+						n++
+					}
+				}
+			}
+		}
+	}
+	return n
+}
+
+// TestArchiveResumeSecretBuiltSkills resumes an agent whose skills directory
+// an exec built with a secret, writing a fresh nonce on every run. What is
+// built with a secret is served only to a session that holds an equal one,
+// and a resuming session holds none until its own load of the recipe reads
+// the secret the recipe names:
+//
+//   - with the secret as it was, the restored agent has the skills the source
+//     session built;
+//   - with another value, what was built with the first is not served: the
+//     exec runs again with the new one, and the agent works.
+func (AgentRestoreSuite) TestArchiveResumeSecretBuiltSkills(ctx context.Context, t *testctx.T) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	provider := sdktrace.NewTracerProvider()
+	defer provider.Shutdown(context.WithoutCancel(ctx))
+
+	const (
+		prompt = "hello"
+		reply  = "hello back"
+		next   = "go on"
+		went   = "went on after the restore"
+	)
+	run := rand.Text()
+	token := "skills-token-" + run
+	session := func(phase, token string) (context.Context, engineconn.Config) {
+		phaseCtx, span := provider.Tracer("retain-acceptance").Start(ctx, phase, trace.WithNewRoot())
+		t.Cleanup(func() { span.End() })
+		return phaseCtx, engineconn.Config{ExtraEnv: []string{"SKILLS_TOKEN=" + token}}
+	}
+	nonceOf := func(ctx context.Context, h *agentHandle) string {
+		t.Helper()
+		out := h.mustRun(ctx, t, `snapshot { skills { name description } }`)
+		for _, skill := range out.Get("snapshot.skills").Array() {
+			if skill.Get("name").String() == "nonce" {
+				return skill.Get("description").String()
+			}
+		}
+		return ""
+	}
+
+	sourceCtx, sourceCfg := session("secret skills source", token)
+	source, sourceSink := connectWithTrace(sourceCtx, t, sourceCfg)
+	// The exec proves it read the secret without printing it, and names its
+	// skill after nothing but a nonce.
+	script := fmt.Sprintf(`[ "${#TOKEN}" -eq %d ] && mkdir -p /skills/nonce && printf -- '---\nname: nonce\ndescription: %%s\n---\nA nonce.\n' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /skills/nonce/SKILL.md`, len(token))
+	skillsID, err := core.NewQuery(source).Container().From(alpineImage).
+		WithEnvVariable("CACHEBUSTER", run).
+		WithSecretVariable("TOKEN", core.NewQuery(source).Secret("env://SKILLS_TOKEN")).
+		WithExec([]string{"sh", "-c", script}).
+		Directory("/skills").ID(sourceCtx)
+	require.NoError(t, err)
+	model := cannedRecordingModel(sourceCtx, t, source, core.NewQuery(source).LLM().
+		WithPrompt(prompt).WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: reply}}).
+		WithPrompt(next).WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: went}}))
+	var spawned struct {
+		LLM struct {
+			WithSkills struct {
+				Spawn string
+			}
+		}
+	}
+	require.NoError(t, source.Do(sourceCtx, &dagger.Request{
+		Query: `query($model: String!, $skills: ID!) {
+			llm(model: $model) { withSkills(directory: $skills) { spawn(name: "skilled") } }
+		}`,
+		Variables: map[string]any{"model": model, "skills": skillsID},
+	}, &dagger.Response{Data: &spawned}))
+	original := ownedAgent(sourceCtx, t, source, spawned.LLM.WithSkills.Spawn)
+	_, got, err := original.sendAndWait(sourceCtx, t, prompt)
+	require.NoError(t, err)
+	require.Equal(t, reply, got)
+	nonce := nonceOf(sourceCtx, original)
+	require.Len(t, nonce, 32, "the skills directory was not built with the secret")
+
+	node := sourceSink.awaitRestorable(t, 1)["skilled"]
+	require.NotNil(t, node)
+	require.NotNil(t, node.Control)
+	traceID := node.Control.Trace
+	require.NoError(t, source.Close(), "graceful close must finish durable finalization")
+
+	resume := func(phase, token string) string {
+		t.Helper()
+		phaseCtx, cfg := session(phase, token)
+		target, restored := restoreSoleAgentFromArchive(phaseCtx, t, cfg, traceID, "skilled", phase)
+		transcript, _ := restored.snapshot(phaseCtx, t)
+		require.Contains(t, transcript, reply, phase)
+		got := nonceOf(phaseCtx, restored)
+		_, answer, err := restored.sendAndWait(phaseCtx, t, next)
+		require.NoError(t, err, phase)
+		require.Equal(t, went, answer, phase)
+		require.NoError(t, target.Close())
+		return got
+	}
+	require.Equal(t, nonce, resume("resume with the secret as it was", token),
+		"the skills the source session built were not found once the resuming session read the same secret")
+	// Same length, so the exec's check passes: only the value differs.
+	other := resume("resume with another secret", "skills-TOKEN-"+run)
+	require.Len(t, other, 32, "the skills directory was not rebuilt with the new secret")
+	require.NotEqual(t, nonce, other, "skills built with one secret were served to a session holding another")
+}
+
+// TestArchiveResumeKeepsUnreproducibleWork resumes an agent whose work its
+// recipe cannot reproduce: a tool that built a binary, which is recorded as
+// the tool's own changeset rather than as a patch, and whose build writes a
+// fresh nonce every time it runs. Replaying the conversation's recipe runs the
+// build again and gets another nonce, so the nonce says which happened.
+//
+// The engine keeps an agent's latest committed conversation in its cache past
+// the session (and saves it when it stops), so resuming finds it there:
+//
+//   - on the engine that ran the session, the restored workspace holds the
+//     build's original output;
+//   - the same after that engine stops gracefully and another process starts
+//     over its state;
+//   - and once the cache has been pruned, resuming still works, by replaying
+//     the recipe as it always did: the build runs again.
+func (AgentRestoreSuite) TestArchiveResumeKeepsUnreproducibleWork(ctx context.Context, t *testctx.T) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	host := connect(ctx, t)
+	engine := devEngineContainer(host)
+	first, tunnel, endpoint := startArchiveEngine(ctx, t, host, engine)
+	provider := sdktrace.NewTracerProvider()
+	defer provider.Shutdown(context.WithoutCancel(ctx))
+
+	const (
+		buildPrompt = "build it"
+		buildReply  = "built"
+		nextPrompt  = "go on"
+		nextReply   = "went on after the restore"
+	)
+	sourceCtx, sourceSpan := provider.Tracer("retain-acceptance").Start(ctx, "retain source", trace.WithNewRoot())
+	defer sourceSpan.End()
+	source, sourceSink := connectWithTrace(sourceCtx, t, engineconn.Config{RunnerHost: endpoint})
+	// The build is not cached as a function and its exec is keyed afresh on
+	// every run, so nothing but the conversation's own state can hold its
+	// output: a replay runs it again.
+	ws := core.NewQuery(source).Directory().
+		WithNewFile("main.c", "int main() { return 0; }\n").
+		WithNewFile("dagger.toml", "[modules.builder]\nsource = \"modules/builder\"\n").
+		WithNewFile("modules/builder/dagger.json", `{"name":"builder","engineVersion":"v1.0.0-0","sdk":"dang"}`).
+		WithNewFile("modules/builder/main.dang", `
+type Builder {
+  agent(base: LLM!): LLM! @agent {
+    base.withTools(currentNode)
+  }
+
+  @cache(policy: FunctionCachePolicy.Never)
+  build(ws: Workspace!): Changeset! {
+    let before = container.from("alpine:3.22")
+      .withWorkdir("/workspace")
+      .withDirectory(".", ws.directory("/"))
+      .withEnvVariable("CACHEBUST", UUID.v7)
+    let after = before.withExec(["sh", "-ec", "printf 'ELF\\000\\001' > main.bin; head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n' > nonce.txt"])
+    after.directory(".").changes(before.directory("."))
+  }
+}
+`).
+		AsWorkspace()
+	model := cannedRecordingModel(sourceCtx, t, source, core.NewQuery(source).LLM().
+		WithPrompt(buildPrompt).
+		WithResponse([]core.LLMContentBlockInput{{
+			Kind: core.LLMContentBlockKindToolCall, CallID: "call_1", ToolName: "build",
+		}}).
+		WithToolResult("call_1", "", false).
+		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: buildReply}}).
+		WithPrompt(nextPrompt).
+		WithResponse([]core.LLMContentBlockInput{{
+			Kind: core.LLMContentBlockKindToolCall, CallID: "call_2", ToolName: "build",
+		}}).
+		WithToolResult("call_2", "", false).
+		WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: nextReply}}))
+	expertise, err := ws.Artifacts().FilterTypes([]string{"Expertise"}).AsExpertise(sourceCtx)
+	require.NoError(t, err)
+	require.NotEmpty(t, expertise, "the builder module's agent entry was not discovered")
+	refs := make([]*core.Expertise, len(expertise))
+	for i := range expertise {
+		refs[i] = &expertise[i]
+	}
+	spawned, err := core.NewQuery(source).LLM(core.LLMOpts{Model: model}).WithWorkspace(ws).
+		Spawn(sourceCtx, core.LLMSpawnOpts{Name: "builder", Expertise: refs})
+	require.NoError(t, err)
+	spawnedID, err := spawned.ID(sourceCtx)
+	require.NoError(t, err)
+	original := ownedAgent(sourceCtx, t, source, string(spawnedID))
+
+	workspaceFile := func(ctx context.Context, h *agentHandle, path string) string {
+		t.Helper()
+		out := h.mustRun(ctx, t, fmt.Sprintf(`snapshot { workspace { file(path: %q) { contents } } }`, path))
+		return out.Get("snapshot.workspace.file.contents").String()
+	}
+	_, reply, err := original.sendAndWait(sourceCtx, t, buildPrompt)
+	require.NoError(t, err)
+	require.Equal(t, buildReply, reply)
+	nonce := workspaceFile(sourceCtx, original, "nonce.txt")
+	require.Len(t, nonce, 32, "the build did not leave its nonce in the agent's workspace")
+	require.Equal(t, "ELF\x00\x01", workspaceFile(sourceCtx, original, "main.bin"))
+
+	node := sourceSink.awaitRestorable(t, 1)["builder"]
+	require.NotNil(t, node)
+	require.NotNil(t, node.Control)
+	traceID := node.Control.Trace
+	require.NoError(t, source.Close(), "graceful close must finish durable finalization")
+	sourceSpan.End()
+
+	// resume restores the source session's agent into a session of its own
+	// on the engine at endpoint, from the engine's archive alone, as `dagger
+	// agent -r` does, and returns it with the nonce its workspace holds.
+	resume := func(endpoint, phase string) (*dagger.Client, *agentHandle, string) {
+		t.Helper()
+		targetCtx, targetSpan := provider.Tracer("retain-acceptance").Start(ctx, phase, trace.WithNewRoot())
+		t.Cleanup(func() { targetSpan.End() })
+		target, restored := restoreSoleAgentFromArchive(targetCtx, t, engineconn.Config{RunnerHost: endpoint}, traceID, "builder", phase)
+		transcript, _ := restored.snapshot(targetCtx, t)
+		require.Contains(t, transcript, buildReply, phase)
+		require.Equal(t, "ELF\x00\x01", workspaceFile(targetCtx, restored, "main.bin"), phase)
+		got := workspaceFile(targetCtx, restored, "nonce.txt")
+		// Whichever way it came back, the conversation goes on, and so do
+		// its tools: the next turn builds again, on the restored binding.
+		_, reply, err := restored.sendAndWait(targetCtx, t, nextPrompt)
+		require.NoError(t, err, phase)
+		require.Equal(t, nextReply, reply, phase)
+		rebuilt := workspaceFile(targetCtx, restored, "nonce.txt")
+		require.Len(t, rebuilt, 32, "%s: the restored agent's tool did not build", phase)
+		require.NotEqual(t, got, rebuilt, "%s: the restored agent's tool did not run", phase)
+		return target, restored, got
+	}
+
+	// On the engine that ran the session: the workspace is the one the agent
+	// left, and the build did not run again.
+	target, _, got := resume(endpoint, "resume on the same engine")
+	require.Equal(t, nonce, got, "resuming on the same engine ran the build again instead of finding the conversation in the cache")
+	require.NoError(t, target.Close())
+
+	// After a graceful stop and a new process over the same state.
+	_, err = tunnel.Stop(ctx)
+	require.NoError(t, err)
+	_, err = first.Stop(ctx)
+	require.NoError(t, err)
+	_, _, endpoint = startArchiveEngine(ctx, t, host, engine.WithEnvVariable("RETAIN_RESTART", rand.Text()))
+	target, _, got = resume(endpoint, "resume after an engine restart")
+	require.Equal(t, nonce, got, "resuming after an engine restart ran the build again instead of finding the saved conversation")
+	require.NoError(t, target.Close())
+
+	// The cache is a cache: once pruned, the conversation is gone from it, and
+	// resuming replays its recipe as it always did. The build runs again.
+	pruner := connect(ctx, t, dagger.WithRunnerHost(endpoint))
+	require.NoError(t, core.NewQuery(pruner).Engine().LocalCache().Prune(ctx))
+	require.NoError(t, pruner.Close())
+	target, _, got = resume(endpoint, "resume after a prune")
+	require.Len(t, got, 32, "replaying the recipe did not rebuild the workspace")
+	require.NotEqual(t, nonce, got, "the prune left the conversation in the cache: this phase did not exercise the replay")
+	require.NoError(t, target.Close())
+}
+
 // TestArchiveUnsealedAfterEngineCrash kills the source engine process without
 // any graceful finalization, so its archive is never sealed. After a restart
 // over the same state volume the archive reads as interrupted: it has no

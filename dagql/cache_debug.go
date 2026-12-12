@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
@@ -89,6 +91,7 @@ type CacheDebugResult struct {
 	EGraphDebugResult
 	ValueState                            any              `json:"value_state,omitempty"`
 	ResultCall                            *ResultCall      `json:"result_call,omitempty"`
+	ResultCallTooLarge                    bool             `json:"result_call_too_large,omitempty"`
 	ResultCallRecipeDigest                string           `json:"result_call_recipe_digest,omitempty"`
 	ResultCallRecipeDigestError           string           `json:"result_call_recipe_digest_error,omitempty"`
 	ResultCallContentPreferredDigest      string           `json:"result_call_content_preferred_digest,omitempty"`
@@ -232,20 +235,29 @@ func (c *Cache) debugSessionResultsSnapshot() []CacheDebugSessionResults {
 	}
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
-	if len(c.sessionResultIDsBySession) == 0 {
+	// A session holds what any of its owner scopes does.
+	bySession := map[string]map[sharedResultID]struct{}{}
+	c.eachSessionResultEdgesLocked(func(sessionID, _ string, resultIDs map[sharedResultID]struct{}) bool {
+		if len(resultIDs) == 0 {
+			return true
+		}
+		held := bySession[sessionID]
+		if held == nil {
+			held = make(map[sharedResultID]struct{}, len(resultIDs))
+			bySession[sessionID] = held
+		}
+		for resultID := range resultIDs {
+			held[resultID] = struct{}{}
+		}
+		return true
+	})
+	if len(bySession) == 0 {
 		return nil
 	}
-	sessionIDs := make([]string, 0, len(c.sessionResultIDsBySession))
-	for sessionID := range c.sessionResultIDsBySession {
-		sessionIDs = append(sessionIDs, sessionID)
-	}
-	slices.Sort(sessionIDs)
+	sessionIDs := slices.Sorted(maps.Keys(bySession))
 	out := make([]CacheDebugSessionResults, 0, len(sessionIDs))
 	for _, sessionID := range sessionIDs {
-		resultIDs := c.sessionResultIDsBySession[sessionID]
-		if len(resultIDs) == 0 {
-			continue
-		}
+		resultIDs := bySession[sessionID]
 		sharedResultIDs := make([]uint64, 0, len(resultIDs))
 		for resultID := range resultIDs {
 			sharedResultIDs = append(sharedResultIDs, uint64(resultID))
@@ -255,6 +267,377 @@ func (c *Cache) debugSessionResultsSnapshot() []CacheDebugSessionResults {
 			SessionID:       sessionID,
 			SharedResultIDs: sharedResultIDs,
 		})
+	}
+	return out
+}
+
+// CacheDebugSessionOwnership counts what one session holds in the cache: a
+// cheap summary of the tables that grow with a session's work.
+type CacheDebugSessionOwnership struct {
+	SessionID string `json:"session_id"`
+	// StartedAt is when the cache first saw the session: its first
+	// operation on the cache.
+	StartedAt time.Time `json:"started_at"`
+	// Results is how many distinct results the session holds, through its
+	// own scope or any owner scope.
+	Results int `json:"results"`
+	// SessionEdges is how many of them the session's own scope holds, and
+	// ScopedEdges how many edges its OwnerScopes other scopes hold.
+	SessionEdges int `json:"session_edges"`
+	OwnerScopes  int `json:"owner_scopes"`
+	ScopedEdges  int `json:"scoped_edges"`
+	// InstallSpanResults is how many (scope, result) pairs have recorded
+	// install spans, and InstallSpans how many spans they record in all.
+	InstallSpanResults int `json:"install_span_results"`
+	InstallSpans       int `json:"install_spans"`
+	LazySpans          int `json:"lazy_spans"`
+	LazyAnchors        int `json:"lazy_anchors"`
+	// InlineCallEntries is how many of the results the session holds have
+	// a frame that names a call inline, and InlineFrames and
+	// InlineFrameBytes what those hold for such calls
+	// (CacheDebugInlineCalls.Frames, FrameBytes). They count the results
+	// the session holds itself, and not what those depend on.
+	InlineCallEntries int   `json:"inline_call_entries"`
+	InlineFrames      int   `json:"inline_frames"`
+	InlineFrameBytes  int64 `json:"inline_frame_bytes"`
+	// HeldEstimatedBytes is the cache's estimate of what the Results hold,
+	// in the units of CacheDebugFreedCount (estimate). It counts the
+	// results the session holds itself, not what those depend on.
+	HeldEstimatedBytes int64 `json:"held_estimated_bytes"`
+	// PeakEdges is the most edges (SessionEdges + ScopedEdges) the session
+	// held at once (exact). A result two of its scopes hold is two edges,
+	// so its Results peaked at no more than this.
+	PeakEdges int `json:"peak_edges"`
+	// OwnerScopesReleased is how many of its owner scopes were released
+	// and OwnerScopeEdgesReleased how many edges they dropped (exact);
+	// FreedByScopeRelease is what left the cache for those releases, the
+	// dependencies they left unowned included.
+	OwnerScopesReleased     int                  `json:"owner_scopes_released"`
+	OwnerScopeEdgesReleased int                  `json:"owner_scope_edges_released"`
+	FreedByScopeRelease     CacheDebugFreedCount `json:"freed_by_scope_release"`
+	// OwnerScopeList lists the OwnerScopes holding the most edges, at most
+	// maxListedOwnerScopes of them, and OwnerScopesNotListed counts the
+	// rest.
+	OwnerScopeList       []CacheDebugOwnerScope `json:"owner_scope_list,omitempty"`
+	OwnerScopesNotListed int                    `json:"owner_scopes_not_listed,omitempty"`
+}
+
+// CacheDebugOwnership is the /debug/dagql/ownership snapshot.
+type CacheDebugOwnership struct {
+	// Results is how many results the cache holds in all, whoever holds
+	// them.
+	Results int `json:"results"`
+	// InlineCalls counts the frames the cache's entries hold for the calls
+	// their frames name inline, whoever holds the entries.
+	InlineCalls CacheDebugInlineCalls        `json:"inline_calls"`
+	Sessions    []CacheDebugSessionOwnership `json:"sessions"`
+	// Freed is what left the cache since the engine started, by what
+	// removed it. A session that ended is in it, and no longer in
+	// Sessions.
+	Freed CacheDebugFreed `json:"freed"`
+	// MetadataEstimate is the cache's estimate of its memory now, and
+	// MetadataPrunes what the prunes of that estimate did.
+	MetadataEstimate CacheDebugMetadataEstimate `json:"metadata_estimate"`
+	MetadataPrunes   CacheDebugMetadataPrunes   `json:"metadata_prunes"`
+	// RetainedSaves is what the retained store's saves did, absent for a
+	// cache without one (WithCrashRecovery).
+	RetainedSaves *CacheDebugRetainedSaves `json:"retained_saves,omitempty"`
+	// ClaimSites is where sessions claimed under their own scope while
+	// counting is on (SetClaimSites), and absent while it is off.
+	ClaimSites *CacheDebugClaimSites `json:"session_claim_sites,omitempty"`
+}
+
+// CacheDebugInlineCalls counts the frames the cache's entries hold for the
+// calls their frames name inline (ResultCallRef.Call): the calls of inputs
+// that have no result, such as an argument its field takes by lazy reference,
+// given as a recipe. An entry's frame holds the frames of such a call itself,
+// and the cache's estimate of its metadata (CacheMetadataEstimate) counts no
+// frame. This is a measure of its own, taken when it is asked for: nothing
+// keeps it, and nothing prunes by it.
+//
+// It counts the frames entries hold decoded. A blob-backed cache's entry
+// that holds its frame in its stored body is not counted.
+type CacheDebugInlineCalls struct {
+	// Entries is how many entries have a frame that names a call inline.
+	Entries int `json:"entries"`
+	// Frames is how many frames those entries hold for the calls they
+	// name inline, and the calls those name inline in turn. A frame counts
+	// once for an entry, however many paths lead to it from the entry's
+	// frame, and once for each entry that holds it.
+	Frames int `json:"frames"`
+	// DistinctFrames is how many frames those are, each counted once: as
+	// many as Frames when no two entries hold the same frame.
+	DistinctFrames int `json:"distinct_frames"`
+	// DistinctRecipes is how many recipe digests the distinct frames
+	// have: how many frames entries would hold if they shared the frames
+	// of a call. FramesWithoutRecipe is how many of the distinct frames
+	// are not among them, as their recipe digest could not be derived.
+	DistinctRecipes     int `json:"distinct_recipes"`
+	FramesWithoutRecipe int `json:"frames_without_recipe"`
+	// FrameBytes approximates the memory the Frames take
+	// (ResultCall.heldBytes), a frame two entries hold counted for each.
+	FrameBytes int64 `json:"frame_bytes"`
+}
+
+// debugEntryInlineCalls is what one entry holds for the calls its frame
+// names inline (CacheDebugInlineCalls.Frames, FrameBytes).
+type debugEntryInlineCalls struct {
+	frames int
+	bytes  int64
+}
+
+// debugInlineCallWalk counts the frames of the calls that entries' frames
+// name inline. It only reads the frames, and reads the cache where it
+// derives the recipe digest of a frame that names a result: it is used with
+// no lock held.
+type debugInlineCallWalk struct {
+	c      *Cache
+	counts CacheDebugInlineCalls
+	// bytes is what each distinct frame takes (ResultCall.heldBytes).
+	bytes   map[*ResultCall]int64
+	recipes map[digest.Digest]struct{}
+	// inEntry is the frames counted for the entry being walked.
+	inEntry map[*ResultCall]struct{}
+}
+
+// entry counts what the entry whose frame is frame holds for the calls the
+// frame names inline, and whether it names any. An entry that names none
+// costs a walk of its arguments.
+func (walk *debugInlineCallWalk) entry(frame *ResultCall) (debugEntryInlineCalls, bool) {
+	if frame == nil || frame.inlineCalls(func(*ResultCall, *ResultCallLiteral) bool { return false }) {
+		return debugEntryInlineCalls{}, false
+	}
+	if walk.bytes == nil {
+		walk.bytes = map[*ResultCall]int64{}
+		walk.recipes = map[digest.Digest]struct{}{}
+		walk.inEntry = map[*ResultCall]struct{}{}
+	}
+	clear(walk.inEntry)
+	var held debugEntryInlineCalls
+	walk.inputs(frame, &held)
+	walk.counts.Entries++
+	walk.counts.Frames += held.frames
+	walk.counts.FrameBytes += held.bytes
+	return held, true
+}
+
+// inputs adds to held the frames of the calls frame names inline that the
+// entry being walked has not counted yet, and not frame.
+func (walk *debugInlineCallWalk) inputs(frame *ResultCall, held *debugEntryInlineCalls) {
+	frame.inlineCalls(func(named *ResultCall, _ *ResultCallLiteral) bool {
+		if _, counted := walk.inEntry[named]; counted {
+			return true
+		}
+		walk.inEntry[named] = struct{}{}
+		size, known := walk.bytes[named]
+		if !known {
+			size = named.heldBytes()
+			walk.bytes[named] = size
+			walk.counts.DistinctFrames++
+			// The frame memoizes the digest, as it does for any that asks:
+			// a frame that names no result derives it from its own frames,
+			// and reads nothing of the cache.
+			if recipe, err := named.deriveRecipeDigest(walk.c); err == nil {
+				walk.recipes[recipe] = struct{}{}
+			} else {
+				walk.counts.FramesWithoutRecipe++
+			}
+		}
+		held.frames++
+		held.bytes += size
+		walk.inputs(named, held)
+		return true
+	})
+}
+
+// heldBytes approximates the memory frame takes without the calls it names
+// inline: the sizes of its own struct and of those of its type, module,
+// references, arguments and literals, and the lengths of their strings and
+// bytes. It is approximate: it counts a slice by its length and a string for
+// every frame that holds it, and leaves out what the allocator rounds up and
+// the digests the frame memoizes.
+func (frame *ResultCall) heldBytes() int64 {
+	const (
+		pointer = unsafe.Sizeof(uintptr(0))
+		ref     = unsafe.Sizeof(ResultCallRef{})
+	)
+	n := unsafe.Sizeof(ResultCall{}) + uintptr(len(frame.Kind)+len(frame.Field)+len(frame.SyntheticOp)+len(frame.View)+len(frame.Recipe))
+	for typ := frame.Type; typ != nil; typ = typ.Elem {
+		n += unsafe.Sizeof(*typ) + uintptr(len(typ.NamedType))
+	}
+	for _, effect := range frame.EffectIDs {
+		n += unsafe.Sizeof(effect) + uintptr(len(effect))
+	}
+	for _, extra := range frame.ExtraDigests {
+		n += unsafe.Sizeof(extra) + uintptr(len(extra.Digest)+len(extra.Label))
+	}
+	if frame.Receiver != nil {
+		n += ref
+	}
+	if mod := frame.Module; mod != nil {
+		n += unsafe.Sizeof(*mod) + uintptr(len(mod.Name)+len(mod.Ref)+len(mod.Pin))
+		if mod.ResultRef != nil {
+			n += ref
+		}
+	}
+	if carried := frame.ContentPreferred; carried != nil {
+		n += unsafe.Sizeof(*carried) + uintptr(len(carried.Recipe)+len(carried.Digest))
+	}
+	var literal func(lit *ResultCallLiteral)
+	args := func(args []*ResultCallArg) {
+		for _, arg := range args {
+			n += pointer
+			if arg != nil {
+				n += unsafe.Sizeof(*arg) + uintptr(len(arg.Name))
+				literal(arg.Value)
+			}
+		}
+	}
+	literal = func(lit *ResultCallLiteral) {
+		if lit == nil {
+			return
+		}
+		n += unsafe.Sizeof(*lit) + uintptr(len(lit.StringValue)+len(lit.BytesValue)+len(lit.EnumValue)+
+			len(lit.DigestedStringValue)+len(lit.DigestedStringDigest))
+		if lit.ResultRef != nil {
+			n += ref
+		}
+		for _, item := range lit.ListItems {
+			n += pointer
+			literal(item)
+		}
+		args(lit.ObjectFields)
+	}
+	args(frame.Args)
+	args(frame.ImplicitInputs)
+	return int64(n)
+}
+
+// DebugOwnership counts what each live session holds, and the frames the
+// cache's entries hold for the calls their frames name inline.
+func (c *Cache) DebugOwnership() CacheDebugOwnership {
+	if c == nil {
+		return CacheDebugOwnership{}
+	}
+	read := c.readGraphAs(workOther)
+	total := len(c.resultsByID)
+	estimate := c.cacheMetadataEstimateLocked()
+	// Each entry's frame is read here and walked once the lock is let go:
+	// a frame is replaced, never changed in place (entryFrame).
+	type decodedFrame struct {
+		id    sharedResultID
+		frame *ResultCall
+	}
+	frames := make([]decodedFrame, 0, total)
+	// payloads holds the entries' payload sizes, for the sessions'
+	// HeldEstimatedBytes: those of the few that have one.
+	payloads := map[sharedResultID]int64{}
+	for id, res := range c.resultsByID {
+		if frame := res.loadResultCall(); frame != nil {
+			frames = append(frames, decodedFrame{id: id, frame: frame})
+		}
+		if payload := res.payloadBytes.Load(); payload != 0 {
+			payloads[id] = payload
+		}
+	}
+	read.Unlock()
+	walk := debugInlineCallWalk{c: c}
+	inlineByEntry := map[sharedResultID]debugEntryInlineCalls{}
+	for _, entry := range frames {
+		if held, names := walk.entry(entry.frame); names {
+			inlineByEntry[entry.id] = held
+		}
+	}
+	walk.counts.DistinctRecipes = len(walk.recipes)
+
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	bySession := map[string]*CacheDebugSessionOwnership{}
+	session := func(sessionID string) *CacheDebugSessionOwnership {
+		s := bySession[sessionID]
+		if s == nil {
+			s = &CacheDebugSessionOwnership{SessionID: sessionID}
+			bySession[sessionID] = s
+		}
+		return s
+	}
+	distinct := map[string]map[sharedResultID]struct{}{}
+	c.eachSessionResultEdgesLocked(func(sessionID, scope string, resultIDs map[sharedResultID]struct{}) bool {
+		s := session(sessionID)
+		if scope == "" {
+			s.SessionEdges += len(resultIDs)
+		} else {
+			s.OwnerScopes++
+			s.ScopedEdges += len(resultIDs)
+		}
+		held := distinct[sessionID]
+		if held == nil {
+			held = make(map[sharedResultID]struct{}, len(resultIDs))
+			distinct[sessionID] = held
+		}
+		for resultID := range resultIDs {
+			held[resultID] = struct{}{}
+		}
+		return true
+	})
+	for sessionID, held := range distinct {
+		s := session(sessionID)
+		s.Results = len(held)
+		s.HeldEstimatedBytes = cacheMetadataResultEstimatedBytes * int64(len(held))
+		for resultID := range held {
+			s.HeldEstimatedBytes += payloads[resultID]
+		}
+		if len(inlineByEntry) == 0 {
+			continue
+		}
+		for resultID := range held {
+			if inline, names := inlineByEntry[resultID]; names {
+				s.InlineCallEntries++
+				s.InlineFrames += inline.frames
+				s.InlineFrameBytes += inline.bytes
+			}
+		}
+	}
+	for sessionID, byScope := range c.sessionResultInstallSpans {
+		s := session(sessionID)
+		for _, byResult := range byScope {
+			s.InstallSpanResults += len(byResult)
+			for _, installs := range byResult {
+				for range installs.all {
+					s.InstallSpans++
+				}
+			}
+		}
+	}
+	for sessionID, spans := range c.sessionLazySpansBySession {
+		session(sessionID).LazySpans = len(spans)
+	}
+	for sessionID, anchors := range c.sessionLazyAnchors {
+		session(sessionID).LazyAnchors = len(anchors)
+	}
+	for sessionID, s := range bySession {
+		s.OwnerScopeList, s.OwnerScopesNotListed = c.debugOwnerScopesLocked(sessionID)
+		if state, ok := c.sessionLifecycles.Load(sessionID); ok {
+			stats := &state.(*cacheSessionLifecycle).stats
+			s.StartedAt = stats.startedAt
+			s.PeakEdges = stats.peakEdges
+			s.OwnerScopesReleased = stats.scopesReleased
+			s.OwnerScopeEdgesReleased = stats.scopeEdgesReleased
+			s.FreedByScopeRelease = stats.freedByScopeRelease.load()
+		}
+	}
+	out := CacheDebugOwnership{
+		Results:     total,
+		InlineCalls: walk.counts,
+		Sessions:    make([]CacheDebugSessionOwnership, 0, len(bySession)),
+		Freed:            c.debugFreed(),
+		MetadataEstimate: debugMetadataEstimate(estimate),
+		MetadataPrunes:   c.debugMetadataPrunes(),
+		RetainedSaves:    c.debugRetainedSaves(),
+		ClaimSites:       c.debugClaimSites(),
+	}
+	for _, sessionID := range slices.Sorted(maps.Keys(bySession)) {
+		out.Sessions = append(out.Sessions, *bySession[sessionID])
 	}
 	return out
 }
@@ -1410,6 +1793,15 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 
 			frame := res.loadResultCall()
 			observed, found := callDigests[frame]
+			// Written as JSON, a call the frame names inline is written
+			// once for every path to it (ResultCall.inlineCallBytes): a
+			// frame a save would leave out for that is left out here too
+			// (ResultCallTooLarge), and its digests still say what it is.
+			writtenFrame := frame
+			frameTooLarge := frame.inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+			if frameTooLarge {
+				writtenFrame = nil
+			}
 			if frame != nil && !found {
 				// Do not reconstruct a new frame while holding egraphMu.
 				const unavailable = "result call added or replaced during debug snapshot preparation"
@@ -1458,7 +1850,8 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 					SnapshotLinks:              links,
 					FromImage:                  fromImageLocked(res),
 				},
-				ResultCall:                            frame,
+				ResultCall:                            writtenFrame,
+				ResultCallTooLarge:                    frameTooLarge,
 				ResultCallRecipeDigest:                observed.recipeDigest,
 				ResultCallRecipeDigestError:           observed.recipeDigestErr,
 				ResultCallContentPreferredDigest:      observed.contentPreferredDigest,

@@ -9,6 +9,7 @@ import (
 
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/agentcontrol"
+	"github.com/dagger/dagger/engine/slog"
 	telemetry "github.com/dagger/otel-go"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -298,6 +299,13 @@ func (ars *AgentRuntimes) closeControl(ctx context.Context, cause error) (map[st
 	for _, rt := range entries {
 		if err := rt.control.close(ctx); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("finalize agent %q: %w", rt.name, err))
+		}
+		// The last commit's retention edge must exist before the session
+		// releases its cache ownership, which follows this. A retainer that
+		// does not finish in time only costs the next resume its cache hit:
+		// it is not an error of the teardown or of the archive's cut.
+		if err := rt.retainer.close(ctx); err != nil {
+			slog.Warn("agent: the committed conversation may not outlive the session in the cache", "agent", rt.name, "error", err)
 		}
 		rt.clientScopeLease.Release()
 	}

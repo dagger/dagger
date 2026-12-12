@@ -29,9 +29,20 @@ import (
 type fakeRestorePlan struct {
 	plan    []dagui.AgentRestore
 	anchors map[string]string // snapshot digest -> encoded conversation ID
+	// named maps a snapshot digest to the agent handles its recipe names.
+	// A digest missing from it has an unreadable recipe, so the restore
+	// falls back to lineage: nil keeps every agent, as before the rule.
+	named map[string][]string
 }
 
 func (f *fakeRestorePlan) AgentRestorePlan() []dagui.AgentRestore { return f.plan }
+
+func (f *fakeRestorePlan) AgentHandlesNamedBy(digest string) ([]string, error) {
+	if handles, ok := f.named[digest]; ok {
+		return handles, nil
+	}
+	return nil, fmt.Errorf("call %s never reached this client", digest)
+}
 
 func (f *fakeRestorePlan) EncodedIDForCallDigest(digest string) (string, error) {
 	if id, ok := f.anchors[digest]; ok {
@@ -48,6 +59,7 @@ type fakeRestoreTarget struct {
 	focused  string
 	adopted  map[string]string // runtime handle -> encoded agent handle
 	failOn   string            // runtime handle whose Rehydrate fails
+	adoptErr string            // runtime handle whose Adopt fails
 	rehydrat map[string]string // runtime handle -> snapshot it was re-hydrated from
 }
 
@@ -76,6 +88,9 @@ func (f *fakeRestoreTarget) Subscribe(_ context.Context, watched, subscriber str
 
 func (f *fakeRestoreTarget) Adopt(_ context.Context, entry dagui.AgentRestore, agentID string) error {
 	f.calls = append(f.calls, "adopt:"+entry.ID)
+	if entry.ID == f.adoptErr {
+		return errors.New("illegal base64 data at input byte 2")
+	}
 	f.adopted[entry.ID] = agentID
 	return nil
 }
@@ -323,6 +338,135 @@ func TestRestoreSkipsARefusedRehydration(t *testing.T) {
 	require.Equal(t, "agent-tests", dst.focused)
 	require.Contains(t, warnings.String(), "interactive (agent-chief)")
 	require.Contains(t, warnings.String(), "already has a runtime entry")
+}
+
+// TestRestoreSkipsARefusedAttach: an agent the session cannot attach (a check's
+// fixture agent whose model does not route) is skipped like one the engine
+// refused to re-hydrate, and is never focused.
+func TestRestoreSkipsARefusedAttach(t *testing.T) {
+	warnings := captureRestoreWarnings(t)
+	src, dst := chiefAndWorkers(), newFakeRestoreTarget()
+	dst.adoptErr = "agent-chief"
+	require.NoError(t, executeRestorePlan(t.Context(), src, dst, restoreRequest()))
+	require.Equal(t, []string{
+		"rehydrate:agent-chief", "rehydrate:agent-scout", "rehydrate:agent-tests",
+		"adopt:agent-chief", "adopt:agent-scout", "adopt:agent-tests",
+		"focus:agent-tests",
+	}, dst.calls)
+	require.Contains(t, warnings.String(), "interactive (agent-chief)")
+	require.Contains(t, warnings.String(), "illegal base64 data")
+}
+
+// TestRestoreFailsWhenNothingCanBeAttached: skipping every attach is still a
+// failed restore, listing why.
+func TestRestoreFailsWhenNothingCanBeAttached(t *testing.T) {
+	src := &fakeRestorePlan{
+		plan:    chiefAndWorkers().plan[:1],
+		anchors: chiefAndWorkers().anchors,
+	}
+	dst := newFakeRestoreTarget()
+	dst.adoptErr = "agent-chief"
+	err := executeRestorePlan(t.Context(), src, dst, restoreRequest())
+	require.ErrorContains(t, err, "no agent in trace")
+	require.ErrorContains(t, err, "interactive (agent-chief): attach: illegal base64 data")
+	require.NotContains(t, dst.calls, "focus:agent-chief")
+}
+
+// checkFixtures is chiefAndWorkers after the chief ran a check that spawned
+// agents of its own: lineage records them as the chief's children, like its
+// workers, but only the workers are in the chief's conversation.
+func checkFixtures() *fakeRestorePlan {
+	src := chiefAndWorkers()
+	now := time.Unix(1_700_000_000, 0)
+	src.plan = append(src.plan,
+		dagui.AgentRestore{
+			ID: "agent-fixture-chief", Name: "fixture-chief", State: "STOPPED",
+			SnapshotDigest: "xxh3:fixture-chief", ParentAgentID: "agent-chief",
+			LastActivity: now.Add(4 * time.Minute),
+		},
+		dagui.AgentRestore{
+			ID: "agent-twice", Name: "twice", State: "STOPPED",
+			SnapshotDigest: "xxh3:twice", ParentAgentID: "agent-chief",
+			LastActivity: now.Add(4 * time.Minute),
+		},
+		dagui.AgentRestore{
+			ID: "agent-helper", Name: "helper", State: "IDLE",
+			SnapshotDigest: "xxh3:helper", ParentAgentID: "agent-scout",
+			LastActivity: now,
+		},
+	)
+	src.anchors["xxh3:fixture-chief"] = "llm:fixture-chief"
+	src.anchors["xxh3:twice"] = "llm:twice"
+	src.anchors["xxh3:helper"] = "llm:helper"
+	src.named = map[string][]string{
+		"xxh3:chief": {"agent-chief", "agent-scout", "agent-tests", "agent-absent"},
+		"xxh3:scout": {"agent-helper"},
+		"xxh3:tests": {},
+		// The fixture chief holds its fixture: neither is reached, since
+		// nothing kept names the fixture chief.
+		"xxh3:fixture-chief": {"agent-twice"},
+		"xxh3:twice":         {},
+		"xxh3:helper":        {},
+	}
+	return src
+}
+
+// TestRestoreLeavesOutAgentsNoConversationNames: agents spawned under the
+// chief's tool calls but absent from its conversation (a check's fixtures)
+// are left out, with one notice, along with the edges between them; a worker's
+// own worker, named by the worker, is kept.
+func TestRestoreLeavesOutAgentsNoConversationNames(t *testing.T) {
+	warnings := captureRestoreWarnings(t)
+	src, dst := checkFixtures(), newFakeRestoreTarget()
+	ns := agentcontrol.Namespace{Session: "source", Trace: restoreRequest().traceID, Incarnation: "generation"}
+	for i := range src.plan {
+		src.plan[i].Source = agentcontrol.Key{Namespace: ns, Handle: src.plan[i].ID}
+	}
+	edges := []agentcontrol.Subscription{
+		{EdgeKey: agentcontrol.EdgeKey{Namespace: ns, Watched: "agent-twice", Subscriber: "agent-fixture-chief"}, Revision: 1, States: []string{"IDLE"}},
+	}
+	require.NoError(t, executeRestoreGraph(t.Context(), src, dst, restoreRequest(), edges))
+	require.Equal(t, []string{
+		"rehydrate:agent-chief", "rehydrate:agent-scout", "rehydrate:agent-tests", "rehydrate:agent-helper",
+		"adopt:agent-chief", "adopt:agent-scout", "adopt:agent-tests", "adopt:agent-helper",
+		"focus:agent-chief",
+	}, dst.calls)
+	require.NotContains(t, warnings.String(), "dropped subscription",
+		"an edge between left-out agents is not a loss worth a warning")
+}
+
+// TestRestoreKeepsTheAgentAskedFor: --agent (or a rejoin's focus) names an
+// agent outright, so it is kept even when no conversation names it.
+func TestRestoreKeepsTheAgentAskedFor(t *testing.T) {
+	src, dst := checkFixtures(), newFakeRestoreTarget()
+	req := restoreRequest()
+	req.agent = "fixture-chief"
+	require.NoError(t, executeRestorePlan(t.Context(), src, dst, req))
+	require.Contains(t, dst.calls, "rehydrate:agent-fixture-chief")
+	require.Contains(t, dst.calls, "rehydrate:agent-twice", "named by the agent asked for")
+	require.Equal(t, "agent-fixture-chief", dst.focused)
+}
+
+// TestRestoreFallsBackToLineageWhenARecipeIsUnreadable: a gap in a kept
+// agent's recipe must not lose its workers, so its lineage children are kept.
+func TestRestoreFallsBackToLineageWhenARecipeIsUnreadable(t *testing.T) {
+	src, dst := checkFixtures(), newFakeRestoreTarget()
+	delete(src.named, "xxh3:chief")
+	require.NoError(t, executeRestorePlan(t.Context(), src, dst, restoreRequest()))
+	for _, id := range []string{"agent-chief", "agent-scout", "agent-tests", "agent-fixture-chief", "agent-twice", "agent-helper"} {
+		require.Contains(t, dst.calls, "rehydrate:"+id)
+	}
+}
+
+func TestLeftOutNotice(t *testing.T) {
+	leftOut := map[string]dagui.AgentRestore{}
+	for i, name := range []string{"b", "a", "a", "c", "d", "e", "f"} {
+		id := fmt.Sprint(i)
+		leftOut[id] = dagui.AgentRestore{ID: id, Name: name}
+	}
+	require.Equal(t,
+		"left out 7 agent(s) no restored conversation can address, e.g. spawned by a check: a, b, c, d, e and 1 more",
+		leftOutNotice(leftOut))
 }
 
 // TestRestoreFailsWhenNothingCanBeRestored: best-effort degrades a restore,

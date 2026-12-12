@@ -157,7 +157,28 @@ type persistRead struct {
 	// prints are, in tests that note always, each unit's fingerprint of
 	// what changes under egraphMu held for writing (checkPersistNotes).
 	prints *persistPrints
+	// onlyRetained says the read is of the retained roots' closure alone,
+	// for a save of those while the engine runs (SaveRetained): only they
+	// start the closure. refused are then the entries an earlier attempt of
+	// that save could not write, as Cache.persistRefused are a stop's.
+	onlyRetained bool
+	refused      map[sharedResultID]struct{}
+	// framesTooLarge are the entries read whose frames name more calls
+	// inline than a save writes nested (maxSavedInlineCallBytes).
+	framesTooLarge []sharedResultID
 }
+
+// maxSavedInlineCallBytes is how many bytes of a saved frame's JSON can be
+// the calls it writes nested (ResultCall.inlineCallBytes): those it names
+// inline and does not write as IDs (ResultCall.savedForm), and, in the JSON
+// of an export or of a debug snapshot, which write no IDs, every call it
+// names inline. A megabyte is far more than a recipe written as a tree
+// takes while it is one a start should read back, parse and hold for as
+// long as the entry lives; a recipe that shares its calls many times over is
+// past it by orders of magnitude, whatever the figure: the tool object of
+// one agent session, 318 calls and half a megabyte as a recipe, is 251
+// million calls written as a tree.
+const maxSavedInlineCallBytes = 1 << 20
 
 // persistEntryRead is what a save read of one entry.
 type persistEntryRead struct {
@@ -166,8 +187,9 @@ type persistEntryRead struct {
 	// is read of one it didn't.
 	present bool
 	// valid says the entry is attached cleanly with its payload prepared,
-	// root that it is a stored root.
-	valid, root bool
+	// root that it is a stored root, and retained that a caller asked for
+	// that root (RetainResult).
+	valid, root, retained bool
 	// edges and classes are where its ownership edges and its output
 	// classes are, in the read's edges and ids.
 	edgeAt, edgeN   int32
@@ -294,6 +316,27 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	// Cloud's numbers: one refused at its preparation
 	// (prepareMergedPayloadsForSave) is left out, with all that owns it.
 	e.valid = res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
+	refused := c.persistRefused
+	if rd.onlyRetained {
+		refused = rd.refused
+	}
+	if _, refused := refused[id]; refused {
+		// Its record could not be encoded in this save's earlier attempt:
+		// it is left out too, with all that owns it.
+		e.valid = false
+	}
+	// A frame's JSON writes a call the frame names inline once for every
+	// path to it, unless the save writes the call as its ID
+	// (ResultCall.savedForm). An entry whose frame would write more than
+	// maxSavedInlineCallBytes of those it writes out is left out as well,
+	// with all that owns it, and its frame is not read: the stored roots
+	// that own it are not there after a restart, and their calls run again,
+	// as they did before anything kept them.
+	frameTooLarge := !c.blobBacked && res.loadResultCall().savedInlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+	if frameTooLarge {
+		e.valid = false
+		rd.framesTooLarge = append(rd.framesTooLarge, id)
+	}
 	e.edgeAt = int32(len(rd.edges))
 	for depID := range c.ownedResultIDsLocked(res) {
 		rd.edges = append(rd.edges, depID)
@@ -356,7 +399,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	var edge *persistdb.MirrorPersistedEdge
 	var edgePrint rowsPrint
 	if pe, root := c.persistedEdgesByResult[id]; root {
-		e.root = true
+		e.root, e.retained = true, pe.retained
 		edge = &persistdb.MirrorPersistedEdge{
 			ResultID:          int64(id),
 			CreatedAtUnixNano: pe.createdAtUnixNano,
@@ -398,7 +441,8 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	}
 	next.row = resultRowPrint(seed, row)
 	run := savedRunLocked(res)
-	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, run, res.runRan, offers); err != nil {
+	heldDeps := c.heldDeps[id]
+	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, run, res.runRan, offers, heldDeps); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
@@ -461,6 +505,13 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			if payload.snapshotLinkIntent != nil {
 				payload.snapshotOwnerLinks = cloneSnapshotRefLinks(payload.snapshotLinkIntent.Links)
 			}
+			result.recordDeps = make([]sharedResultID, 0, len(deps))
+			for _, depID := range res.deps {
+				result.recordDeps = append(result.recordDeps, depID)
+			}
+			for _, depID := range heldDeps {
+				result.heldDeps = append(result.heldDeps, uint64(depID))
+			}
 			result.imported = res.imported
 			result.persistDeclined = res.persistDeclined
 			result.boundSession = res.boundSession
@@ -468,7 +519,9 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.runRan = res.runRan
 			result.pendingOffers = offers
 			result.storedParts = res.storedPartsLocked()
-			result.frame = res.loadResultCall().clone()
+			if !frameTooLarge {
+				result.frame = res.loadResultCall().clone()
+			}
 			result.self = payload.self
 			result.isObject = payload.isObject
 			result.hasValue = payload.hasValue
@@ -959,11 +1012,24 @@ func (rd *persistRead) assemble(nextResultID sharedResultID, writes uint64) (per
 			}
 		}
 	}
+	slices.Sort(rd.framesTooLarge)
+	snapshot.framesTooLarge = slices.Compact(rd.framesTooLarge)
 	selected := make([]bool, len(entries))
 	var stack []int32
 	for i := range entries {
-		if entries[i].root && !invalid[i] {
-			stack = append(stack, int32(i))
+		e := &entries[i]
+		if !e.root || (rd.onlyRetained && !e.retained) {
+			continue
+		}
+		if invalid[i] {
+			if e.retained {
+				snapshot.retainedLeftOut = append(snapshot.retainedLeftOut, e.id)
+			}
+			continue
+		}
+		stack = append(stack, int32(i))
+		if e.retained {
+			snapshot.retainedRoots = append(snapshot.retainedRoots, uint64(e.id))
 		}
 	}
 	kept := 0

@@ -95,7 +95,8 @@ func TestCoreSchemaObjectsHavePersistedFamilies(t *testing.T) {
 // persistedSchemaExpectedWithoutCodec is the exact set of installed core
 // object types with no persisted codec in this batch, each with its
 // source-backed reason. None of them is excluded inside a codec: an admitted
-// value of one of these types still fails the whole save, as it does today.
+// value of one of these types cannot be encoded, and an engine's save leaves it
+// out with the stored roots that own it.
 var persistedSchemaExpectedWithoutCodec = []string{
 	// These runtime and middleware values have no persisted representation.
 	"Agent(*core.Agent encode=false decode=false family=false)",
@@ -117,7 +118,6 @@ var persistedSchemaExpectedWithoutCodec = []string{
 	"Generator(*core.Generator encode=false decode=false family=false)",
 	// These conversation values have no persisted representation.
 	"GitPushResult(*core.GitPushResult encode=false decode=false family=false)",
-	"LLM(*core.LLM encode=false decode=false family=false)",
 	"LLMContentBlock(*core.LLMContentBlock encode=false decode=false family=false)",
 	"LLMMessage(*core.LLMMessage encode=false decode=false family=false)",
 	"LLMMessageOrigin(*core.LLMMessageOrigin encode=false decode=false family=false)",

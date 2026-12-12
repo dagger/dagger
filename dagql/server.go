@@ -1640,6 +1640,117 @@ type recipeLoadState struct {
 
 	mu    sync.Mutex
 	loads map[string]*recipeLoadFuture
+	// resources are, for each vertex bindRecipeSessionResources looked
+	// beneath, the vertices there whose calls bind session resources.
+	resources map[string][]recipeSessionResource
+}
+
+// recipeSessionResource is a recipe vertex whose call binds session
+// resources for the session making it, and the handles its result in the
+// cache carries: a secret's or a socket's constructor.
+type recipeSessionResource struct {
+	id      *call.ID
+	handles []SessionResourceHandle
+}
+
+// bindRecipeSessionResources makes the calls of the recipe beneath id that
+// bind any of the session resources unmet, and reports whether one did so: a
+// lookup of id that was refused for want of them is then worth repeating.
+//
+// A result that depends on a session resource, a secret or a socket, is
+// served only to a session that holds an equal one. A session resuming work
+// another one did holds none yet, so its load of a recipe finds the result
+// and is refused it. Running the recipe would get there anyway: it would make
+// the secret's call first, binding the handle, and then find every dependent
+// call in the cache. This does that first step alone, so the refused vertex
+// itself is a hit and nothing between it and the secret is run or loaded.
+//
+// Nothing is granted that running the recipe would not grant: the calls made
+// are the recipe's own, reached through the inputs loading evaluates (not
+// through lazy references), and made exactly as loading makes them, under the
+// caller's context and whatever asks before a secret is read there. A call
+// that fails, a secret that is declined or no longer has the value the
+// result was made with, leaves the lookup a miss, and the load goes on as it
+// always did.
+func (state *recipeLoadState) bindRecipeSessionResources(id *call.ID, unmet []SessionResourceHandle) bool {
+	resources := state.recipeSessionResources(id)
+	if len(resources) == 0 {
+		return false
+	}
+	if resources[0].id.Digest() == id.Digest() {
+		// The vertex binds a resource itself: running it is the way.
+		return false
+	}
+	bound := false
+	for _, resource := range resources {
+		if !slices.ContainsFunc(resource.handles, func(handle SessionResourceHandle) bool {
+			return slices.Contains(unmet, handle)
+		}) {
+			continue
+		}
+		// Loads are shared within the state, so a resource several vertices
+		// want is bound once, and each waits for it.
+		if _, err := state.load(resource.id); err == nil {
+			bound = true
+		}
+	}
+	return bound
+}
+
+// recipeSessionResources returns the vertices at and beneath id, through the
+// inputs loading evaluates, whose calls bind session resources: those whose
+// result in the cache carries a handle of its own. id itself comes first when
+// it is one.
+func (state *recipeLoadState) recipeSessionResources(id *call.ID) []recipeSessionResource {
+	if id == nil || id.IsHandle() {
+		return nil
+	}
+	key := id.Digest().String()
+	state.mu.Lock()
+	if found, ok := state.resources[key]; ok {
+		state.mu.Unlock()
+		return found
+	}
+	if state.resources == nil {
+		state.resources = make(map[string][]recipeSessionResource)
+	}
+	// A provisional empty entry guards against cycles in malformed recipes.
+	state.resources[key] = nil
+	state.mu.Unlock()
+
+	var found []recipeSessionResource
+	if handles := state.cache.sessionResourceHandlesOfDigests(state.ctx, id.Digest(), id.ExtraDigests()); len(handles) > 0 {
+		found = append(found, recipeSessionResource{id: id, handles: handles})
+	}
+	owned := len(found) > 0
+	for _, input := range state.directRecipeInputIDs(id, state.srv.lazyRefArgNames(id)) {
+		beneath := state.recipeSessionResources(input)
+		if len(beneath) == 0 {
+			continue
+		}
+		if len(found) == 0 {
+			// Most vertices bind nothing and reach resources through one
+			// input, their receiver: they share its list.
+			found = beneath
+			continue
+		}
+		for _, resource := range beneath {
+			if slices.ContainsFunc(found, func(have recipeSessionResource) bool {
+				return have.id.Digest() == resource.id.Digest()
+			}) {
+				continue
+			}
+			if !owned {
+				found, owned = slices.Clone(found), true
+			}
+			found = append(found, resource)
+		}
+	}
+
+	state.mu.Lock()
+	state.resources[key] = found
+	state.mu.Unlock()
+	return found
 }
 
 func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
@@ -1671,10 +1782,24 @@ func (state *recipeLoadState) load(id *call.ID) (AnyResult, error) {
 
 func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	callCtx := state.ctx
-	if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
+	var unmet []SessionResourceHandle
+	if hit, ok, err := state.cache.lookupCacheForDigestsUnmet(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests(), &unmet); err != nil {
 		return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
 	} else if ok {
+		state.reportLoaded(id, hit)
 		return hit, nil
+	}
+	// The cache holds this vertex's result, and only session resources the
+	// session has not bound keep it from the session. The recipe says where
+	// they come from: make those calls, as running the recipe would first,
+	// and look again before running anything else of it.
+	if len(unmet) > 0 && state.bindRecipeSessionResources(id, unmet) {
+		if hit, ok, err := state.cache.lookupCacheForDigests(callCtx, state.sessionID, state.srv, id.Digest(), id.ExtraDigests()); err != nil {
+			return nil, fmt.Errorf("load %s: fast cache lookup: %w", idInputDebugString(id), err)
+		} else if ok {
+			state.reportLoaded(id, hit)
+			return hit, nil
+		}
 	}
 
 	if nth := int(id.Nth()); nth != 0 {
@@ -1760,9 +1885,39 @@ func (state *recipeLoadState) loadRecipeVertex(id *call.ID) (AnyResult, error) {
 	if hit, ok, err := state.cache.lookupCallRequest(callCtx, state.sessionID, srv, req); err != nil {
 		return nil, fmt.Errorf("load %s: structural cache lookup: %w", idInputDebugString(id), err)
 	} else if ok {
+		state.reportLoaded(id, hit)
 		return hit, nil
 	}
 	return baseObj.Select(callCtx, srv, sel)
+}
+
+// reportLoaded tells telemetry the recipe of a vertex the load found in the
+// cache, as the loader was given it.
+//
+// A client is told the calls of a recipe as they are made, and by the walks
+// telemetry makes from a call's frame through the frames of its inputs in
+// the cache. A vertex found in the cache makes no call, and what the cache
+// records of it may no longer reach the calls beneath: a result detached from
+// its receiver (Cache.DetachReceiver) knows that call by digest alone. The
+// client that sent the recipe has it, but the trace of its session, which is
+// all that a later session resuming from that trace is given, would not. The
+// ID is the whole recipe, so the load reports it from there: nothing is
+// loaded or run for it, and the result stays as it is.
+func (state *recipeLoadState) reportLoaded(id *call.ID, hit AnyResult) {
+	around := state.srv.telemetry
+	if around == nil || id == nil || id.IsHandle() {
+		return
+	}
+	frame, err := resultCallFromRecipeIDInput(state.ctx, id, recipeCallMemo{})
+	if err != nil || frame == nil {
+		return
+	}
+	frame.knowRecipeDigest(id.Digest())
+	_, done := around(state.ctx, &CallRequest{ResultCall: frame, Loaded: true})
+	if done != nil {
+		var noErr error
+		done(hit, true, &noErr)
+	}
 }
 
 func (state *recipeLoadState) directRecipeInputIDs(id *call.ID, lazyRefs map[string]bool) []*call.ID {

@@ -124,6 +124,7 @@ func (walk *platformDigestWalk) digest(frame *ResultCall, command bool) (digest.
 		Type:        frame.Type,
 		Field:       frame.Field,
 		SyntheticOp: frame.SyntheticOp,
+		Recipe:      frame.Recipe,
 		View:        frame.View,
 		Nth:         frame.Nth,
 		Receiver:    frame.Receiver,

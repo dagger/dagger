@@ -58,6 +58,16 @@ type CallRequest struct {
 	// internal CallRequest constructions that never pass through AroundFunc
 	// leave it nil.
 	CacheEvidence *CacheDecision
+
+	// Loaded marks a request for a call that is not being made: a load of
+	// its recipe found the result in the cache (Server.LoadType), and the
+	// request's frame is that recipe as the loader was given it, every
+	// call of it inline. Telemetry is handed it only to deliver those calls
+	// to the loader's client (core.AroundFunc): it starts no span for it and
+	// reports no cache decision. Like ReceiverTypeName it is request-only
+	// carrier state, and like CacheEvidence it belongs to one invocation, so
+	// Clone leaves it out.
+	Loaded bool
 }
 
 func (req *CallRequest) Clone() *CallRequest {
