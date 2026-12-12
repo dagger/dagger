@@ -18,6 +18,7 @@ import (
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
@@ -428,6 +429,7 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		attrs = append(attrs, "skipped_roots", named)
 	}
 	attrs = append(attrs, busy.attrs()...)
+	attrs = append(attrs, execOutputAttrs()...)
 	// Why the export left out none of the known rows nothing stands on,
 	// though it could have: only ever a bug (dagql's keepNeededRows).
 	if keptEveryRow != "" {
@@ -476,6 +478,25 @@ func exportLogAttrs(req protocol.Export, skipped []protocol.SkippedRoot, values 
 		"content_preferred", carried.records,
 		"content_preferred_bytes", carried.bytes,
 		"services_without_content_preferred", carried.servicesWithout)
+}
+
+// execOutputAttrs are the engine's counts of what became of the outputs of the
+// execs it ran, by the kind of mount, since it started: exec_kept_<kind>
+// outputs that are their input, exec_written_<kind> outputs of a mount the
+// process wrote to, and exec_unknown_<kind> outputs of a mount the engine
+// couldn't tell about (core.ExecOutputStats).
+func execOutputAttrs() []any {
+	stats := core.ReadExecOutputStats()
+	attrs := make([]any, 0, 6*len(core.ExecOutputKindNames))
+	for _, count := range []struct {
+		name   string
+		values [len(core.ExecOutputKindNames)]uint64
+	}{{"kept", stats.Kept}, {"written", stats.Written}, {"unknown", stats.Unknown}} {
+		for i, kind := range core.ExecOutputKindNames {
+			attrs = append(attrs, "exec_"+count.name+"_"+kind, count.values[i])
+		}
+	}
+	return attrs
 }
 
 // offerLogAttrs are an offered part's log attributes: the entry offered to,

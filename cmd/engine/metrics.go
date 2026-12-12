@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/engine/server"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -45,6 +46,32 @@ var (
 	})
 )
 
+// execOutputCounters count what became of the outputs of the execs the engine
+// ran, by what the process did to the mount (outcome: kept the mount's input,
+// wrote to it, or unknown) and the kind of mount (core.ExecOutputStats).
+func execOutputCounters() []prometheus.Collector {
+	var counters []prometheus.Collector
+	for _, outcome := range []struct {
+		name  string
+		count func(core.ExecOutputStats) []uint64
+	}{
+		{"kept", func(s core.ExecOutputStats) []uint64 { return s.Kept[:] }},
+		{"written", func(s core.ExecOutputStats) []uint64 { return s.Written[:] }},
+		{"unknown", func(s core.ExecOutputStats) []uint64 { return s.Unknown[:] }},
+	} {
+		for i, kind := range core.ExecOutputKindNames {
+			counters = append(counters, prometheus.NewCounterFunc(prometheus.CounterOpts{
+				Name:        "dagger_exec_outputs_total",
+				Help:        "Outputs of writable mounts of execs, by what the process did to the mount",
+				ConstLabels: prometheus.Labels{"outcome": outcome.name, "mount": kind},
+			}, func() float64 {
+				return float64(outcome.count(core.ReadExecOutputStats())[i])
+			}))
+		}
+	}
+	return counters
+}
+
 // setupMetricsServer starts an HTTP server to expose Prometheus metrics
 func setupMetricsServer(ctx context.Context, srv *server.Server, addr string) error {
 	if err := prometheus.Register(connectedClientsGauge); err != nil {
@@ -64,6 +91,11 @@ func setupMetricsServer(ctx context.Context, srv *server.Server, addr string) er
 	}
 	if err := prometheus.Register(localCacheCorruptDBResetGauge); err != nil {
 		return err
+	}
+	for _, counter := range execOutputCounters() {
+		if err := prometheus.Register(counter); err != nil {
+			return err
+		}
 	}
 
 	// Only update local cache metrics at most every 5 minutes to avoid excessive holding
