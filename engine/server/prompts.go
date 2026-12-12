@@ -313,6 +313,10 @@ func askRequest(spec *core.PromptRequest) (*prompt.AskRequest, error) {
 // promptAsk asks owner's client. A client predating PromptAsk gets the
 // closest question it knows (see promptAskLegacy).
 func (srv *Server) promptAsk(ctx context.Context, owner *clientRuntime, req *prompt.AskRequest, spec *core.PromptRequest) (*prompt.AskResponse, error) {
+	if q := owner.promptQueue(); q != nil {
+		// The owner answers from its queue, which checks the answer.
+		return q.ask(ctx, req)
+	}
 	conn, available, err := srv.SpecificClientAttachableConn(ctx, owner.clientID, core.SpecificClientAttachableConnOpts{IfAvailable: true})
 	if err != nil {
 		return nil, err

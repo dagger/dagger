@@ -193,6 +193,10 @@ func (srv *Server) requestApproval(ctx context.Context, client, owner *clientRun
 // the same question as a yes/no prompt, where yes allows for the session, as
 // it did before approvals had a grant scope.
 func (srv *Server) promptApproval(ctx context.Context, owner *clientRuntime, req *prompt.ApprovalRequest) (prompt.ApprovalDecision, error) {
+	if q := owner.promptQueue(); q != nil {
+		// The owner answers from its queue (see prompt_queue.go).
+		return q.approve(ctx, req)
+	}
 	conn, available, err := srv.SpecificClientAttachableConn(ctx, owner.clientID, core.SpecificClientAttachableConnOpts{IfAvailable: true})
 	if err != nil {
 		return prompt.APPROVAL_DENY, err
