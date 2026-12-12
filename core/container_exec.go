@@ -101,6 +101,15 @@ type ContainerExecOpts struct {
 
 	// Let the command use transparent huge pages where the host provides them
 	TransparentHugePages bool `default:"false"`
+
+	// Mount an isolated copy-on-write scratch directory at this path for the
+	// exec. The directory is discarded from the exec's output container so
+	// temporary build state never bloats cached snapshots or distributed caches.
+	SeedPath string `default:""`
+
+	// Volatile affinity key selecting a best-effort prior snapshot for SeedPath.
+	// Never enters the exec's cache key, ID, telemetry, or persisted state.
+	SeedKey string `default:""`
 }
 
 type ContainerExecState struct {
@@ -304,10 +313,13 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 			return persistedContainerExecLazy{}, err
 		}
 	}
+	persistedOpts := lazy.State.Opts
+	// SeedKey is a volatile execution hint and must never be persisted.
+	persistedOpts.SeedKey = ""
 	return persistedContainerExecLazy{
 		ParentResultID:        parentID,
 		ModuleContextResultID: moduleContextID,
-		Opts:                  lazy.State.Opts,
+		Opts:                  persistedOpts,
 		ExecMD:                lazy.State.originalExecMD,
 	}, nil
 }
@@ -1564,6 +1576,16 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			}
 			opts.RedirectStdin = path
 		}
+		if opts.SeedPath == "" && opts.SeedKey != "" {
+			return fmt.Errorf("seedKey requires seedPath")
+		}
+		if opts.SeedPath != "" {
+			path, err := resolveContainerInputPath(container, opts.SeedPath, opts.Expand)
+			if err != nil {
+				return err
+			}
+			opts.SeedPath = path
+		}
 
 		execMD, err := container.execMeta(ctx, opts, state.ExecMD, state.ModuleContext)
 		if err != nil {
@@ -2062,6 +2084,38 @@ func (state *ContainerExecState) evaluateOutputs(ctx context.Context, container 
 			if err := materializeState(socketState); err != nil {
 				return failPrepare(err)
 			}
+		}
+
+		if opts.SeedPath != "" {
+			seedDest := absPath(container.Config.WorkingDir, opts.SeedPath)
+			if seedDest == "/" {
+				return failPrepare(fmt.Errorf("seedPath cannot be /"))
+			}
+			desc := fmt.Sprintf("seed %s from exec %s", seedDest, strings.Join(metaSpec.Args, " "))
+			seedMutable, seedDepth, err := prepareExecSeedMount(ctx, cache, opts.SeedKey, desc)
+			if err != nil {
+				return failPrepare(fmt.Errorf("seed mount %s: %w", seedDest, err))
+			}
+			seedState := &execMountState{
+				Dest:      seedDest,
+				Selector:  "/",
+				MountType: pb.MountType_BIND,
+			}
+			if opts.SeedKey != "" {
+				seedKey := opts.SeedKey
+				seedState.OutputMutable = seedMutable
+				seedState.ApplyOutput = func(ref bkcache.ImmutableRef) error {
+					globalExecSeeds.Put(ctx, cache, seedKey, ref, seedDepth)
+					return nil
+				}
+			} else {
+				seedState.ActiveRef = seedMutable
+			}
+			seedMount := execMount(seedMutable)
+			seedMount.Dest = seedDest
+			seedMount.Selector = "/"
+			execMounts = append(execMounts, seedMount)
+			mountStates = append(mountStates, seedState)
 		}
 
 		sort.Slice(execMounts, func(i, j int) bool {
