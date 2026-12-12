@@ -60,6 +60,14 @@ type Agent struct {
 	// identity role: uniqueness comes from Handle, never from the
 	// caller's choice of name.
 	Name string
+
+	// Incarnation pins the value to one session's runtime registry: set
+	// only by the checked lookup (Query.agent), which may resolve another
+	// session's agent. Such a value addresses that registry's entry and
+	// nothing else — when the owning session ends, it names no live agent,
+	// even if another session later restores the same handle. Empty (every
+	// other value) addresses this session's own entry for the handle.
+	Incarnation string
 }
 
 func (*Agent) Type() *ast.Type {
@@ -123,11 +131,19 @@ func (ars *AgentRuntimes) Reference(ctx context.Context, handle string) (dagql.O
 	if !found {
 		return result, fmt.Errorf("agent handle %q has no runtime entry in this session: spawn or restore it first", handle)
 	}
+	return agentReferenceResult(ctx, "agent-reference:"+ars.incarnation+":"+handle, &Agent{Handle: handle, Name: rt.name})
+}
+
+// agentReferenceResult builds a seed-free Agent value for the current call,
+// cache-eligible only in sessions that bound the given resource: the runtime
+// it was resolved against.
+func agentReferenceResult(ctx context.Context, resource string, agent *Agent) (dagql.ObjectResult[*Agent], error) {
+	var result dagql.ObjectResult[*Agent]
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return result, err
 	}
-	result, err = dagql.NewObjectResultForCurrentCall(ctx, srv, &Agent{Handle: handle, Name: rt.name})
+	result, err = dagql.NewObjectResultForCurrentCall(ctx, srv, agent)
 	if err != nil {
 		return result, err
 	}
@@ -139,11 +155,11 @@ func (ars *AgentRuntimes) Reference(ctx context.Context, handle string) (dagql.O
 	if err != nil {
 		return result, err
 	}
-	resource := dagql.SessionResourceHandle("agent-reference:" + ars.incarnation + ":" + handle)
-	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, resource, true); err != nil {
+	handleResource := dagql.SessionResourceHandle(resource)
+	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, handleResource, true); err != nil {
 		return result, err
 	}
-	return result.WithSessionResourceHandle(ctx, resource)
+	return result.WithSessionResourceHandle(ctx, handleResource)
 }
 
 // AgentState is the computed lifecycle state of an agent's runtime entry.
@@ -232,6 +248,10 @@ type AgentMessage struct {
 	// and a reply's replyTo names. It is the message's only public
 	// identifier — the pinned chain is …agent(handle:)!message(ref:).
 	Ref string
+	// Incarnation is the registry incarnation whose entry holds the record,
+	// so a message handle held in another session never resolves against a
+	// different runtime that later took the same agent handle.
+	Incarnation string
 }
 
 func (*AgentMessage) Type() *ast.Type {
@@ -363,8 +383,11 @@ type agentMessageRecord struct {
 //
 // The registry is session-scoped — created alongside Services in the session
 // state (engine/server/session.go) — so keys carry no session component.
+// Sessions of one engine share an AgentIndex, through which lookups that miss
+// this table reach another session's live entries (see agent_index.go).
 type AgentRuntimes struct {
 	entries     map[string]*AgentRuntime
+	index       *AgentIndex
 	mu          sync.Mutex
 	closeMu     sync.Mutex
 	closing     bool
@@ -411,10 +434,19 @@ type agentEvent struct {
 	text          string
 }
 
-// NewAgentRuntimes returns a new, empty AgentRuntimes registry.
+// NewAgentRuntimes returns a new, empty AgentRuntimes registry that shares no
+// engine-wide index: only its own entries are addressable.
 func NewAgentRuntimes() *AgentRuntimes {
+	return NewAgentRuntimesWithIndex(nil)
+}
+
+// NewAgentRuntimesWithIndex returns a new, empty AgentRuntimes registry that
+// publishes its entries to, and falls back to, the given engine-wide index.
+// A nil index behaves like NewAgentRuntimes.
+func NewAgentRuntimesWithIndex(index *AgentIndex) *AgentRuntimes {
 	return &AgentRuntimes{
 		entries:     map[string]*AgentRuntime{},
+		index:       index,
 		incarnation: uuid.NewString(),
 		waits:       map[string]map[string][]agentWaitEdge{},
 	}
@@ -566,15 +598,25 @@ func originOmittedFromChain(origin *LLMMessageOrigin, senderKey, receiverKey str
 // It never creates an entry: an instance nothing in this session ever minted
 // or re-hydrated has no runtime, and its observable state (IDLE, snapshot ==
 // the value's own conversation) is projected from that absence.
+//
+// A value from the checked lookup (Query.agent) is pinned to the registry it
+// was resolved in, which may be another session's: use Owns to tell. Every
+// other value addresses only this session's table.
 func (ars *AgentRuntimes) Get(ctx context.Context, agent dagql.ObjectResult[*Agent]) (*AgentRuntime, bool, error) {
 	key, err := agentKey(agent)
 	if err != nil {
 		return nil, false, err
 	}
-	ars.mu.Lock()
-	defer ars.mu.Unlock()
-	rt, found := ars.entries[key]
+	rt, found := ars.resolveIn(key, agent.Self().Incarnation)
 	return rt, found, nil
+}
+
+// errAgentNotFound is Require's error for an agent with no reachable entry.
+func (ars *AgentRuntimes) errAgentNotFound(agent *Agent) error {
+	if agent.Incarnation != "" && agent.Incarnation != ars.incarnation {
+		return fmt.Errorf("agent %q (%s) has no live runtime: the session that owned it has ended", agent.Name, agent.Handle)
+	}
+	return fmt.Errorf("agent %q has no runtime in this session: it must be spawned or re-hydrated before it can be addressed", agent.Name)
 }
 
 // Require returns the runtime entry for an agent that was explicitly created
@@ -586,7 +628,7 @@ func (ars *AgentRuntimes) Require(ctx context.Context, agent dagql.ObjectResult[
 		return nil, err
 	}
 	if !found {
-		return nil, fmt.Errorf("agent %q has no runtime in this session: it must be spawned or re-hydrated before it can be addressed", agent.Self().Name)
+		return nil, ars.errAgentNotFound(agent.Self())
 	}
 	rt.mu.Lock()
 	composing := rt.composing
@@ -676,13 +718,14 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	// Lease acquisition may enter the client lifecycle registry. Never hold the
 	// agent registry mutex across it: lifecycle callbacks can inspect agents.
-	_, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
+	home, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgentTombstone, key)
 	if err != nil {
 		return nil, fmt.Errorf("retain agent client scope: %w", err)
 	}
 	rt := newAgentRuntime(ars, key, agent)
 	rt.composing = composing
 	rt.clientScopeLease = lease
+	rt.home = home
 	rt.restored = restored
 	rt.controlNamespace = agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: ars.incarnation}
 	if md, err := engine.ClientMetadataFromContext(ctx); err == nil {
@@ -726,6 +769,10 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	rt.control = newAgentControlPublisher(ctx)
 	ars.entries[key] = rt
+	// Visible to other sessions from the moment it is visible here; still
+	// under ars.mu, so teardown's unregistration (also under ars.mu, after
+	// closing is set) cannot miss it.
+	ars.index.register(rt)
 	// Creation and initial publication are complete before exposing the entry.
 	rt.mu.Lock()
 	rt.publishControlLocked()
@@ -786,7 +833,9 @@ func (ars *AgentRuntimes) recordsInNamespace(handle string, ns agentcontrol.Name
 // have stepped), and a reseed that finds none must be too (the caller's
 // bookkeeping is wrong).
 func (ars *AgentRuntimes) Reseed(ctx context.Context, agent dagql.ObjectResult[*Agent], conversation dagql.ObjectResult[*LLM]) error {
-	rt, err := ars.Require(ctx, agent)
+	// The conversation is a value of this session; the entry's loop runs in
+	// its owner's.
+	rt, err := ars.RequireOwned(ctx, agent, "reseed")
 	if err != nil {
 		return err
 	}
@@ -875,14 +924,16 @@ func (ars *AgentRuntimes) Send(ctx context.Context, agent dagql.ObjectResult[*Ag
 	// No-op if the loop is already running. Enqueue-then-start (rather
 	// than the reverse) guarantees the loop's very first mailbox check
 	// sees the message; in the running case the enqueue's wake poke covers
-	// delivery.
-	if err := rt.start(ctx); err != nil {
+	// delivery. A loop started on behalf of another session's caller runs
+	// in its owning session (launchContext).
+	if err := rt.start(ars.launchContext(ctx, rt)); err != nil {
 		return nil, err
 	}
 	return &AgentMessage{
 		AgentHandle: rt.key,
 		AgentName:   rt.name,
 		Ref:         ref,
+		Incarnation: rt.ars.incarnation,
 	}, nil
 }
 
@@ -999,6 +1050,12 @@ func (ars *AgentRuntimes) Notify(ctx context.Context, target, subscriber dagql.O
 	}
 	if sub.key == rt.key {
 		return fmt.Errorf("agent %q cannot subscribe to its own lifecycle", rt.name)
+	}
+	if sub.ars != rt.ars {
+		// Event delivery resolves the subscriber in the watched agent's
+		// registry, and the control archive validates both endpoints of a
+		// subscription within one session's roster.
+		return ErrForeignAgent("a subscription between an agent and a subscriber")
 	}
 	set := make(map[AgentState]bool, len(states))
 	for _, state := range states {
@@ -1182,6 +1239,9 @@ func (ars *AgentRuntimes) LookupMessage(ctx context.Context, agent dagql.ObjectR
 		return nil, err
 	}
 	if !found {
+		if inc := agent.Self().Incarnation; inc != "" && inc != ars.incarnation {
+			return nil, ars.errAgentNotFound(agent.Self())
+		}
 		return nil, fmt.Errorf("agent %q has no runtime entry in this session", agent.Self().Name)
 	}
 	rt.mu.Lock()
@@ -1194,14 +1254,16 @@ func (ars *AgentRuntimes) LookupMessage(ctx context.Context, agent dagql.ObjectR
 		AgentHandle: rt.key,
 		AgentName:   rt.name,
 		Ref:         ref,
+		Incarnation: rt.ars.incarnation,
 	}, nil
 }
 
 func (ars *AgentRuntimes) runtimeForMessage(msg *AgentMessage) (*AgentRuntime, error) {
-	ars.mu.Lock()
-	rt, found := ars.entries[msg.AgentHandle]
-	ars.mu.Unlock()
+	rt, found := ars.resolveIn(msg.AgentHandle, msg.Incarnation)
 	if !found {
+		if msg.Incarnation != "" && msg.Incarnation != ars.incarnation {
+			return nil, fmt.Errorf("agent %q has no live runtime: the session that owned it has ended", msg.AgentName)
+		}
 		return nil, fmt.Errorf("agent %q has no runtime entry in this session", msg.AgentName)
 	}
 	return rt, nil
@@ -1262,6 +1324,12 @@ type AgentRuntime struct {
 	// primitives use to register waits-for edges (§4.5) and the event
 	// dispatcher uses to resolve subscribers.
 	ars *AgentRuntimes
+
+	// home is the creating request's context, detached under the tombstone
+	// lease: the owning session's query, dagql server and client scope. A
+	// loop launched on behalf of a caller in another session starts from it,
+	// so the loop runs in the session that owns the agent (launchContext).
+	home context.Context
 
 	// self is the runtime's agent identity. Spawn finalizes it with the composed
 	// seed before activation. The loop binds it into its context so tools can

@@ -467,18 +467,20 @@ type Agent struct {
 	// field again.
 	refetchID bool
 
-	error  *string
-	handle *string
-	id     *ID
-	name   *string
-	notify *ID
-	pause  *ID
-	reseed *ID
-	resume *ID
-	send   *ID
-	state  *AgentState
-	stop   *ID
-	wait   *ID
+	error      *string
+	handle     *string
+	id         *ID
+	lastReply  *string
+	name       *string
+	notify     *ID
+	pause      *ID
+	reseed     *ID
+	resume     *ID
+	send       *ID
+	state      *AgentState
+	stop       *ID
+	transcript *string
+	wait       *ID
 }
 
 func (r *Agent) WithGraphQLQuery(q *querybuilder.Selection) *Agent {
@@ -516,6 +518,8 @@ func (r *Agent) Error(ctx context.Context) (string, error) {
 // The opaque runtime handle minted by the spawn that created this agent.
 //
 // It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+//
+// The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
 //
 // Experimental: Agent APIs are likely to change.
 func (r *Agent) Handle(ctx context.Context) (string, error) {
@@ -576,6 +580,23 @@ func (r *Agent) MarshalJSON() ([]byte, error) {
 	return json.Marshal(id)
 }
 
+// The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+//
+// Readable from any session that holds the agent, like messages.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) LastReply(ctx context.Context) (string, error) {
+	if r.lastReply != nil {
+		return *r.lastReply, nil
+	}
+	q := r.query.Select("lastReply")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
+}
+
 // Look up a previously sent message by its ref.
 //
 // This is the lookup send pins its result's identity through: the returned handle's ID is an honest, replayable chain, addressable from any request in the session (the cancel-and-request-again contract).
@@ -591,6 +612,45 @@ func (r *Agent) Message(ref string) *AgentMessage {
 		query:     q,
 		refetchID: r.refetchID,
 	}
+}
+
+// The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+//
+// The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+//
+// Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) Messages(ctx context.Context) ([]LLMMessage, error) {
+	q := r.query.Select("messages")
+
+	q = q.Select("id")
+
+	type messages struct {
+		Id ID
+	}
+
+	convert := func(fields []messages) []LLMMessage {
+		out := []LLMMessage{}
+
+		for i := range fields {
+			val := LLMMessage{id: &fields[i].Id}
+			val.query = selectNode(q.Root(), fields[i].Id, "LLMMessage")
+			out = append(out, val)
+		}
+
+		return out
+	}
+	var response []messages
+
+	q = q.Bind(&response)
+
+	err := q.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return convert(response), nil
 }
 
 // Display label for the agent; carries no identity.
@@ -749,6 +809,8 @@ func (r *Agent) Resume(ctx context.Context) (*Agent, error) {
 //
 // For an agent restored under a handle, this is the conversation it was restored from.
 //
+// Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
+//
 // Experimental: Agent APIs are likely to change.
 func (r *Agent) Seed() *LLM {
 	q := r.query.Select("seed")
@@ -806,6 +868,8 @@ func (r *Agent) Send(ctx context.Context, message string, opts ...AgentSendOpts)
 //
 // Branching from it does not affect the agent.
 //
+// Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
+//
 // Experimental: Agent APIs are likely to change.
 func (r *Agent) Snapshot() *LLM {
 	q := r.query.Select("snapshot")
@@ -859,6 +923,37 @@ func (r *Agent) Stop(ctx context.Context, opts ...AgentStopOpts) (*Agent, error)
 		query: selectNode(q.Root(), id, "Agent"),
 		id:    &id,
 	}, nil
+}
+
+// The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+//
+// Readable from any session that holds the agent, like messages.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) TokenUsage() *LLMTokenUsage {
+	q := r.query.Select("tokenUsage")
+
+	return &LLMTokenUsage{
+		query:     q,
+		refetchID: true,
+	}
+}
+
+// The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+//
+// Readable from any session that holds the agent, like messages.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Agent) Transcript(ctx context.Context) (string, error) {
+	if r.transcript != nil {
+		return *r.transcript, nil
+	}
+	q := r.query.Select("transcript")
+
+	var response string
+
+	q = q.Bind(&response)
+	return response, q.Execute(ctx)
 }
 
 // Block until the agent settles: IDLE, FAILED, or STOPPED. Read which from state afterwards.
@@ -18660,6 +18755,25 @@ func (r *Query) Address(value string) *Address {
 	}
 }
 
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+func (r *Query) Agent(handle string) *Agent {
+	q := r.query.Select("agent")
+	q = q.Arg("handle", handle)
+
+	return &Agent{
+		query:     q,
+		refetchID: r.refetchID,
+	}
+}
+
 // BlobOpts contains options for Query.Blob
 type BlobOpts struct {
 	// Permissions of the new file. Example: 0600
@@ -26991,6 +27105,20 @@ func Loaded[T LoadedNode[T]](root *Query, id ID) T {
 func NewAddress(value string) *Address {
 	root := initRoot()
 	return root.Address(value)
+}
+
+// Look up a live agent by its runtime handle, in this session or any other session of the engine.
+//
+// The handle is the capability: any client of the engine that holds an agent's handle may address it, as published on its loop span as dagger.io/agent.id. Fails if the handle names no live agent: one that was never spawned or restored, or whose owning session has ended. An agent of this session is found first; otherwise a handle restored into more than one other session is ambiguous, and refused.
+//
+// The agent still lives in, and dies with, the session that spawned it: messages sent from here are consumed by its loop in that session, and traced there. The returned agent stays bound to that one instance; once its session ends, it names no live agent, even if another session restores the same handle. Verbs that exchange session-bound values with an agent of another session (seed, snapshot, reseed, notify across sessions) are not supported yet: read its conversation with messages, transcript, lastReply and tokenUsage instead. Blocking waits across sessions are not checked for deadlock cycles.
+//
+// Unlike LLM.agent, which reconstructs an agent value without checking it, this is the checked lookup.
+//
+// Experimental: Agent APIs are likely to change.
+func NewAgent(handle string) *Agent {
+	root := initRoot()
+	return root.Agent(handle)
 }
 
 // Creates a file from arbitrary binary contents.

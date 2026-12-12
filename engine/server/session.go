@@ -1236,7 +1236,7 @@ func (srv *Server) initializeDaggerSession(
 	sess.mainAttachablesCtx, sess.endMainAttachables = context.WithCancelCause(context.Background())
 	sess.shutdownCh = make(chan struct{})
 	sess.services = core.NewServices()
-	sess.agents = core.NewAgentRuntimes()
+	sess.agents = core.NewAgentRuntimesWithIndex(srv.agentIndex)
 	sess.mcpSessions = core.NewMCPSessions()
 	sess.authProvider = auth.NewRegistryAuthProvider()
 	sess.resolver = serverresolver.New(serverresolver.Opts{

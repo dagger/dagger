@@ -51,6 +51,8 @@ class Agent extends Client\AbstractObject implements Client\IdAble, Node
      * The opaque runtime handle minted by the spawn that created this agent.
      *
      * It is the same value the agent's loop span publishes as dagger.io/agent.id, so a client can correlate the agent with what it discovers in the trace. Two spawns of an identical composition have different handles; a display name is shared freely.
+     *
+     * The handle is a capability: any client of the engine that holds it can address the live agent with the top-level agent(handle:) lookup.
      */
     public function handle(): string
     {
@@ -86,6 +88,8 @@ class Agent extends Client\AbstractObject implements Client\IdAble, Node
      * Fixed by the spawn; stepping does not move it (see snapshot for the latest committed step). Its workspace is the baseline the agent's own changes are measured from.
      *
      * For an agent restored under a handle, this is the conversation it was restored from.
+     *
+     * Only the session that owns the agent may read it: the conversation is bound to that session's resources. Another session can read the agent's current conversation, not its seed, with messages or transcript.
      */
     public function seed(): LLM
     {
@@ -99,11 +103,59 @@ class Agent extends Client\AbstractObject implements Client\IdAble, Node
      * The seed conversation if the agent never stepped.
      *
      * Branching from it does not affect the agent.
+     *
+     * Only the session that owns the agent may read it: the conversation is bound to that session's resources. From another session, read the conversation's data with messages or transcript instead.
      */
     public function snapshot(): LLM
     {
         $innerQueryBuilder = new \Dagger\Client\QueryBuilder('snapshot');
         return new \Dagger\LLM($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
+     * The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.
+     *
+     * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
+     *
+     * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+     */
+    public function messages(): array
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('messages');
+        return (array)$this->queryLeaf($leafQueryBuilder, 'messages');
+    }
+
+    /**
+     * The message history as of the last committed step, rendered as a plain-text transcript: what snapshot's transcript would return.
+     *
+     * Readable from any session that holds the agent, like messages.
+     */
+    public function transcript(): string
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('transcript');
+        return (string)$this->queryLeaf($leafQueryBuilder, 'transcript');
+    }
+
+    /**
+     * The text of the model's most recent reply as of the last committed step: what snapshot's lastReply would return.
+     *
+     * Readable from any session that holds the agent, like messages.
+     */
+    public function lastReply(): string
+    {
+        $leafQueryBuilder = new \Dagger\Client\QueryBuilder('lastReply');
+        return (string)$this->queryLeaf($leafQueryBuilder, 'lastReply');
+    }
+
+    /**
+     * The cumulative token usage of the conversation as of the last committed step, summed across every API call: what snapshot's tokenUsage would return.
+     *
+     * Readable from any session that holds the agent, like messages.
+     */
+    public function tokenUsage(): LLMTokenUsage
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('tokenUsage');
+        return new \Dagger\LLMTokenUsage($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**
