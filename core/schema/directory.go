@@ -846,7 +846,7 @@ func (s *directorySchema) withDirectoryDockerfileCompatResultHashed(
 		return releaseErr(fmt.Errorf("failed to content hash dockerfile copy: %w", err))
 	}
 	res.Self().SetFilesDigest(filesDgst)
-	res, err = res.WithContentDigest(ctx, dgst)
+	res, err = res.WithContentDigest(ctx, dgst, core.TreeLabels(dirPath)...)
 	if err != nil {
 		return releaseErr(fmt.Errorf("failed to content hash dockerfile copy: %w", err))
 	}
@@ -1064,6 +1064,12 @@ func (s *directorySchema) withPatchFile(ctx context.Context, parent dagql.Object
 }
 
 func (s *directorySchema) digest(ctx context.Context, parent dagql.ObjectResult[*core.Directory], args struct{}) (dagql.String, error) {
+	// A directory whose call records the digest of its tree has it already:
+	// reading it evaluates nothing, so the digest of a lazy filter makes no
+	// copy.
+	if dgst, ok := core.TreeDigest(parent); ok {
+		return dagql.NewString(dgst.String()), nil
+	}
 	digest, err := parent.Self().Digest(ctx, parent)
 	if err != nil {
 		return "", err
@@ -2308,7 +2314,14 @@ func maintainContentHashing[A any](
 		if parentCall.ContentDigest() != "" {
 			if keyWithoutEvaluating != nil {
 				if dgst, ok := keyWithoutEvaluating(ctx, parent, args); ok {
-					return res.WithContentDigest(ctx, dgst)
+					// That digest is the one contentHashed would give res
+					// (GetContentHashFromDirectory), so it is the digest of
+					// the tree when res is rooted at /.
+					var labels []string
+					if dirPath, ok := res.Self().Dir.Peek(); ok {
+						labels = core.TreeLabels(dirPath)
+					}
+					return res.WithContentDigest(ctx, dgst, labels...)
 				}
 			}
 			res, filesDgst, err := contentHashed(ctx, res)
@@ -2439,7 +2452,7 @@ func contentHashed(ctx context.Context, res dagql.ObjectResult[*core.Directory])
 	if err != nil {
 		return res, "", fmt.Errorf("failed to make directory content hashed: %w", err)
 	}
-	res, err = res.WithContentDigest(ctx, dgst)
+	res, err = res.WithContentDigest(ctx, dgst, core.TreeLabels(dirPath)...)
 	if err != nil {
 		return res, "", fmt.Errorf("failed to make directory content hashed: %w", err)
 	}

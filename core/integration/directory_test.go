@@ -331,6 +331,69 @@ func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *tes
 	require.NoError(t, err)
 	require.Equal(t, []string{"b"}, entries)
 	require.Equal(t, 2, copies(), "the copy was not made when its files were read")
+
+	// The digest of a directory keyed by its files is the key it already has,
+	// so reading it makes no copy, and it is what the digest of the copy is.
+	// The engine's entries are read three times here and no more: a version of
+	// this test that read them after every digest ran its engine out of memory.
+	tree := t.TempDir()
+	write := func(name, content string, mode os.FileMode) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(tree, name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tree, name), []byte(content), mode))
+		require.NoError(t, os.Chmod(filepath.Join(tree, name), mode))
+	}
+	seed := rand.Text()
+	write("a.go", seed+" a", 0o644)
+	write("a_test.go", seed+" a test", 0o644)
+	write("run.sh", seed+" run", 0o755)
+	write("pkg/x/x.go", seed+" x", 0o644)
+	require.NoError(t, os.MkdirAll(filepath.Join(tree, "pkg/empty"), 0o755))
+	require.NoError(t, os.Symlink("pkg/x/x.go", filepath.Join(tree, "link")))
+	root := sdkcore.NewQuery(ec).Host().Directory(tree)
+
+	filters := []struct {
+		name string
+		opts sdkcore.DirectoryFilterOpts
+	}{
+		{"everything", sdkcore.DirectoryFilterOpts{}},
+		{"go files", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}}},
+		{"go files without tests", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}, Exclude: []string{"*_test.go"}}},
+		{"a tree", sdkcore.DirectoryFilterOpts{Include: []string{"pkg"}}},
+		{"an empty directory", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/empty"}}},
+		{"a link", sdkcore.DirectoryFilterOpts{Include: []string{"link"}}},
+		{"a script", sdkcore.DirectoryFilterOpts{Include: []string{"run.sh"}}},
+		{"nothing", sdkcore.DirectoryFilterOpts{Include: []string{"missing"}}},
+	}
+	lazies := make([]*sdkcore.Directory, len(filters))
+	digests := make([]string, len(filters))
+	for i, tc := range filters {
+		lazies[i] = root.Filter(tc.opts)
+		digests[i], err = lazies[i].Digest(ctx)
+		require.NoError(t, err, tc.name)
+	}
+	require.Equal(t, 2, copies(), "the digest of a filter made its copy")
+
+	// The same files copied into an empty directory by another call, which has
+	// no digest of its own recorded, so its digest is that of its snapshot.
+	for i, tc := range filters {
+		want, err := sdkcore.NewQuery(ec).Directory().WithDirectory("/", lazies[i]).Digest(ctx)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, want, digests[i], tc.name)
+	}
+	copied := copies()
+	require.Greater(t, copied, 2, "the digests of the copies did not evaluate them")
+
+	// A directory keyed by the copy that made it has no digest of its tree
+	// recorded, so its digest is that of its snapshot, which is evaluated.
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, "c"), []byte(rand.Text()), 0o600))
+	merged := host.WithDirectory("/more", sdkcore.NewQuery(ec).Host().Directory(other))
+	_, err = merged.ID(ctx)
+	require.NoError(t, err)
+	mergedDigest, err := merged.Digest(ctx)
+	require.NoError(t, err)
+	require.Regexp(t, `^sha256:[0-9a-f]{64}$`, mergedDigest)
+	require.Greater(t, copies(), copied, "the digest of the merged directory did not evaluate it")
 }
 
 // A hard link in a directory imported with .gitignore rules is a file with the
