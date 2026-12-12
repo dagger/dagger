@@ -1359,6 +1359,9 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 	if job.lane == partPrefetchSmall && p.cfg.smallStreams > 1 {
 		streams = p.cfg.smallStreams
 	}
+	if packs, ok := provider.(snapshots.PackProvider); ok && streams > 1 {
+		wanted = firstOfEachRead(wanted, packs)
+	}
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
@@ -1415,6 +1418,30 @@ func (p *partPrefetcher) fetch(ctx context.Context, job *partPrefetchJob, record
 	}
 	wg.Wait()
 	return blobs, bytes, stats, failure
+}
+
+// firstOfEachRead orders descs so that the first blob of each read of the
+// blob store comes before the second of any, each part in the order given. A
+// blob in a pack comes with the pack's other blobs, one read, so a job that
+// starts a pack's blobs one after another has few reads in flight, and the
+// engine's pack reads sit idle: with the first blob of each pack first, the
+// blobs in flight are different reads, and the later blobs of a pack find it
+// read already.
+func firstOfEachRead(descs []ocispecs.Descriptor, packs snapshots.PackProvider) []ocispecs.Descriptor {
+	read := map[digest.Digest]bool{}
+	first := make([]ocispecs.Descriptor, 0, len(descs))
+	var later []ocispecs.Descriptor
+	for _, desc := range descs {
+		if id, ok := packs.PackOf(desc.Digest); ok {
+			if read[id] {
+				later = append(later, desc)
+				continue
+			}
+			read[id] = true
+		}
+		first = append(first, desc)
+	}
+	return append(first, later...)
 }
 
 // wanted reports whether an offer still wants job's download of d.

@@ -2,8 +2,10 @@ package dagql
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/engine/remotecache/pack"
 	"github.com/dagger/dagger/engine/snapshots"
@@ -127,4 +129,41 @@ func TestOfferInstallFromPackRenews(t *testing.T) {
 	require.Equal(t, packs, requests[0].Packs, "the renewal names the chain's packs")
 	require.Equal(t, 1, transport.count(url))
 	require.Zero(t, transport.open.Load())
+}
+
+// A prefetch job of small blobs starts the first blob of each pack before the
+// second of any: with two blobs in flight at once, the layers of two packs
+// are the requests made, not one pack's layers one after the other.
+func TestPartPrefetchStartsEachPackFirst(t *testing.T) {
+	t.Parallel()
+	a, b := newChainFixture(t, "pack-a"), newChainFixture(t, "pack-b")
+	f := newExhaustionFixture(t, a, b)
+	idA, dataA := packTestObject(t, a)
+	idB, dataB := packTestObject(t, b)
+	const urlA, urlB = "https://fixed.invalid/pack-a/pack", "https://fixed.invalid/pack-b/pack"
+	f.transport.serve(urlA, dataA)
+	f.transport.serve(urlB, dataB)
+	hold := make(chan struct{})
+	defer close(hold)
+	f.transport.fault(urlA, contentTestFault{stallAfter: -1, hold: hold})
+	f.transport.fault(urlB, contentTestFault{stallAfter: -1, hold: hold})
+	// One offer of both packs' layers, each pack's layers next to each other.
+	offer := packTestOffer(a, idA, urlA)
+	other := packTestOffer(b, idB, urlB)
+	offer.Chain.Layers = append(offer.Chain.Layers, other.Chain.Layers...)
+	maps.Copy(offer.Chain.Addresses, other.Chain.Addresses)
+	maps.Copy(offer.Chain.Packs, other.Chain.Packs)
+	f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1 << 30, workers: 1, smallWorkers: 1, smallStreams: 2, budget: 1 << 30, ttl: time.Hour, queue: 8}
+	t.Cleanup(f.cache.closePartPrefetch)
+	key, err := partAddressKey(f.address)
+	require.NoError(t, err)
+	f.attach(t, f.receiver, offer)
+	f.cache.egraphMu.Lock()
+	accepted := f.receiver.cacheSharedResult().partOfferLocked(key)
+	f.cache.egraphMu.Unlock()
+	require.NotNil(t, accepted)
+	f.cache.partOfferAccepted(f.ctx, f.receiver.cacheSharedResult(), key, accepted)
+	require.Eventually(t, func() bool {
+		return f.transport.count(urlA) == 1 && f.transport.count(urlB) == 1
+	}, 10*time.Second, 10*time.Millisecond, "both packs are requested while the two blobs in flight are held")
 }

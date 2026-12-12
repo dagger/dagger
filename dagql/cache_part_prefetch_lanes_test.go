@@ -3,7 +3,10 @@ package dagql
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/opencontainers/go-digest"
+	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,6 +119,38 @@ func TestPartPrefetchSmallBlobOwnLane(t *testing.T) {
 		}
 		return true
 	}, 10*time.Second, 10*time.Millisecond, "the small blobs are prefetched while the large download is held")
+}
+
+// stubPacks is a PackProvider over a table of the packs' blobs.
+type stubPacks map[digest.Digest]digest.Digest
+
+func (s stubPacks) PackOf(blob digest.Digest) (digest.Digest, bool) {
+	id, ok := s[blob]
+	return id, ok
+}
+
+func (stubPacks) OpenPack(context.Context, digest.Digest) (io.ReadCloser, error) {
+	return nil, errors.New("not opened")
+}
+
+// A job starts the first blob of each pack before the second of any, and its
+// loose blobs among the first ones; each part keeps the order it was given.
+func TestPartPrefetchFirstOfEachRead(t *testing.T) {
+	t.Parallel()
+	descs := make([]ocispecs.Descriptor, 8)
+	for i := range descs {
+		descs[i] = ocispecs.Descriptor{Digest: digest.FromString(fmt.Sprint("blob", i))}
+	}
+	packA, packB := digest.FromString("pack a"), digest.FromString("pack b")
+	// Blobs 0, 1 and 4 are in pack A, 2 and 5 in pack B, and 3, 6 and 7 are loose.
+	packs := stubPacks{descs[0].Digest: packA, descs[1].Digest: packA, descs[4].Digest: packA, descs[2].Digest: packB, descs[5].Digest: packB}
+	given := slices.Clone(descs)
+	var order []int
+	for _, d := range firstOfEachRead(descs, packs) {
+		order = append(order, slices.IndexFunc(descs, func(o ocispecs.Descriptor) bool { return o.Digest == d.Digest }))
+	}
+	require.Equal(t, []int{0, 2, 3, 6, 7, 1, 4, 5}, order)
+	require.Equal(t, given, descs, "the caller's list is not reordered")
 }
 
 // acceptOffer attaches chain's offer to row and queues it for prefetch, as a
