@@ -146,6 +146,7 @@ type ModuleEntry struct {
 // on top of the defaults in the module's code.
 type ModuleDefaults struct {
 	Name          string               `json:"name"`
+	Settings      map[string]any       `json:"settings,omitempty"`
 	SchemaOverlay []SchemaOverlayEntry `json:"schemaOverlay,omitempty"`
 }
 
@@ -204,7 +205,7 @@ func ModuleDefaultsByPath(cfg *Config, configDir string) (modules map[string]Mod
 		if _, ok := modules[modulePath]; ok {
 			shared = append(shared, modulePath)
 		}
-		modules[modulePath] = ModuleDefaults{Name: name, SchemaOverlay: entry.SchemaOverlay}
+		modules[modulePath] = ModuleDefaults{Name: name, Settings: entry.Settings, SchemaOverlay: entry.SchemaOverlay}
 	}
 	slices.Sort(shared)
 	shared = slices.Compact(shared)

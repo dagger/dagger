@@ -137,8 +137,9 @@ func TestModuleDefaultsByPath(t *testing.T) {
 	t.Parallel()
 
 	overlay := []SchemaOverlayEntry{{Object: "A", Function: "f", Argument: "x", DefaultValue: "y"}}
+	settings := map[string]any{"jobs": int64(8)}
 	cfg := &Config{Modules: map[string]ModuleEntry{
-		"a":      {Source: "./a", SchemaOverlay: overlay},
+		"a":      {Source: "./a", Settings: settings, SchemaOverlay: overlay},
 		"git":    {Source: "github.com/acme/mod", Pin: "abc", SchemaOverlay: overlay},
 		"b":      {Source: "./b", SchemaOverlay: overlay},
 		"b-copy": {Source: "b"},
@@ -147,7 +148,7 @@ func TestModuleDefaultsByPath(t *testing.T) {
 	}}
 	modules, shared := ModuleDefaultsByPath(cfg, "ci")
 	require.Equal(t, map[string]ModuleDefaults{
-		"ci/a":     {Name: "a", SchemaOverlay: overlay},
+		"ci/a":     {Name: "a", Settings: settings, SchemaOverlay: overlay},
 		"ci/plain": {Name: "plain"},
 	}, modules)
 	require.Equal(t, []string{"ci/b"}, shared)
