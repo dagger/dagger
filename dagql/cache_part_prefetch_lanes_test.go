@@ -153,6 +153,42 @@ func TestPartPrefetchFirstOfEachRead(t *testing.T) {
 	require.Equal(t, given, descs, "the caller's list is not reordered")
 }
 
+// A large-lane job has at most largeRequests range requests in flight at
+// once, however many streams its blob's reader has, and partStreams when the
+// configuration gives none.
+func TestPartPrefetchLargeRequestCap(t *testing.T) {
+	// The blob's reader has more streams than partStreams and the blob has a
+	// chunk for each, so that only the job's bound keeps the requests below
+	// the reader's streams, as each case expects.
+	const chunk = 256 << 10
+	streams := partStreams + 4
+	for _, tc := range []struct {
+		name     string
+		requests int
+		want     int
+	}{{"configured", 3, 3}, {"unset", 0, partStreams}, {"above the default", partStreams + 2, partStreams + 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			large := newSizedChainFixture(t, "large", streams*chunk)
+			require.GreaterOrEqual(t, len(large.blobs[0])/chunk, streams, "a chunk for each of the reader's streams")
+			f := newExhaustionFixture(t, large)
+			ranges := &f.cache.partContentSource.ranges
+			ranges.streams, ranges.minBlob, ranges.chunk = streams, chunk, chunk
+			f.cache.partPrefetchConfig = &partPrefetchConfig{largeBlob: 1, workers: 1, largeRequests: tc.requests, budget: 1 << 30, ttl: time.Hour, queue: 8}
+			t.Cleanup(f.cache.closePartPrefetch)
+			hold := make(chan struct{})
+			defer close(hold)
+			for i := range large.blobs {
+				f.transport.fault(fmt.Sprintf("https://fixed.invalid/large/%d", i), contentTestFault{stallAfter: -1, hold: hold})
+			}
+			f.acceptOffer(t, f.receiver, large)
+			first := "https://fixed.invalid/large/0"
+			require.Eventually(t, func() bool { return f.transport.count(first) == tc.want }, 10*time.Second, 10*time.Millisecond, "the job's requests are made")
+			require.Never(t, func() bool { return f.transport.count(first) > tc.want }, 300*time.Millisecond, 10*time.Millisecond, "no request past the bound is made while they are held")
+		})
+	}
+}
+
 // acceptOffer attaches chain's offer to row and queues it for prefetch, as a
 // merge's offer is accepted.
 func (f *exhaustionFixture) acceptOffer(t *testing.T, row AnyResult, chain chainFixture) {
