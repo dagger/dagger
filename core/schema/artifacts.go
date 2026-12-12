@@ -459,10 +459,13 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 	if err != nil {
 		return nil, err
 	}
+	artifact, _ := dagql.UnwrapAs[*core.Artifact](parent)
+	if _, ok := dagql.UnwrapAs[*core.Generator](result); ok {
+		return s.labelGenerator(ctx, artifact, result.(dagql.AnyObjectResult))
+	}
 	if _, ok := dagql.UnwrapAs[*core.Check](result); !ok {
 		return result, nil
 	}
-	artifact, _ := dagql.UnwrapAs[*core.Artifact](parent)
 	opts := artifactURIArgs{}
 	address, err := s.artifactURI(ctx, artifact, opts)
 	if err != nil {
@@ -479,19 +482,60 @@ func (s *artifactsSchema) value(ctx context.Context, parent dagql.AnyResult, arg
 	if err != nil {
 		return nil, err
 	}
+	labelArgs := []dagql.NamedInput{
+		{Name: "address", Value: dagql.String(address)},
+		{Name: "collectionItem", Value: dagql.Boolean(artifact.IsCollectionItem())},
+		{Name: "generatorAddress", Value: dagql.String(generatorAddress)},
+	}
+	workspaceArg, err := workspaceLabelArg(artifact)
+	if err != nil {
+		return nil, err
+	}
+	labelArgs = append(labelArgs, workspaceArg...)
 	var check dagql.ObjectResult[*core.Check]
 	// This engine-owned call uses the new signature even for older clients.
 	// Record its version so saved calls can keep using that signature later.
 	err = srv.Select(ctx, result.(dagql.AnyObjectResult), &check, dagql.Selector{
 		Field: "__withAddress",
 		View:  call.View(core.GeneratorProjectionVersion),
-		Args: []dagql.NamedInput{
-			{Name: "address", Value: dagql.String(address)},
-			{Name: "collectionItem", Value: dagql.Boolean(artifact.IsCollectionItem())},
-			{Name: "generatorAddress", Value: dagql.String(generatorAddress)},
-		},
+		Args:  labelArgs,
 	})
 	return check, err
+}
+
+// labelGenerator labels a generator for its caller. The generator a module
+// function plans holds no workspace, so every client that plans the same call
+// shares it. The label holds the workspace the artifact was planned in, and a
+// run of it binds that workspace and its client. An artifact with no such
+// workspace, such as a generator an LLM's tool object exposes, has none to
+// hold, and the generator runs in its caller's context.
+func (s *artifactsSchema) labelGenerator(ctx context.Context, artifact *core.Artifact, generator dagql.AnyObjectResult) (dagql.AnyResult, error) {
+	workspaceArg, err := workspaceLabelArg(artifact)
+	if err != nil || len(workspaceArg) == 0 {
+		return generator, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var label dagql.ObjectResult[*core.Generator]
+	err = srv.Select(ctx, generator, &label, dagql.Selector{Field: "__withWorkspace", Args: workspaceArg})
+	return label, err
+}
+
+// workspaceLabelArg is the workspace argument of a label of what the artifact
+// evaluates to: the workspace it evaluates in (see Artifact.EvaluationWorkspace),
+// or no argument for an artifact with none.
+func workspaceLabelArg(artifact *core.Artifact) ([]dagql.NamedInput, error) {
+	workspace := artifact.EvaluationWorkspace()
+	if workspace.Self() == nil {
+		return nil, nil
+	}
+	id, err := workspace.ID()
+	if err != nil {
+		return nil, err
+	}
+	return []dagql.NamedInput{{Name: "workspace", Value: dagql.Opt(dagql.NewID[*core.Workspace](id))}}, nil
 }
 
 func (*artifactsSchema) evaluateValue(ctx context.Context, parent dagql.AnyResult, args map[string]dagql.Input) (dagql.AnyResult, error) {

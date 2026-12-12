@@ -467,17 +467,22 @@ func (a *Artifact) unqualifiedPath() []string {
 	return slices.Delete(path, qualifier, qualifier+1)
 }
 
+// EvaluationWorkspace is the workspace the artifact evaluates in: its own
+// Workspace, else its ContextWorkspace (see BoundArtifacts). It is zero for an
+// artifact with neither.
+func (a *Artifact) EvaluationWorkspace() dagql.ObjectResult[*Workspace] {
+	if a.Workspace.Self() != nil {
+		return a.Workspace
+	}
+	return a.ContextWorkspace
+}
+
 // WorkspaceContext binds the workspace the artifact evaluates in into ctx:
 // its owning client for host routing, and the workspace itself for
-// contextual and Workspace-typed arguments. That is the artifact's own
-// Workspace, else its ContextWorkspace (see BoundArtifacts); with neither,
-// ctx is left as is.
+// contextual and Workspace-typed arguments. With no such workspace (see
+// EvaluationWorkspace), ctx is left as is.
 func (a *Artifact) WorkspaceContext(ctx context.Context) (context.Context, error) {
-	ws := a.Workspace
-	if ws.Self() == nil {
-		ws = a.ContextWorkspace
-	}
-	return withWorkspaceForEvaluation(ctx, ws)
+	return withWorkspaceForEvaluation(ctx, a.EvaluationWorkspace())
 }
 
 func (a *Artifacts) WithoutArtifacts(other *Artifacts) (*Artifacts, error) {

@@ -222,10 +222,13 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 	}
 	planned := env.attach(t, ctx, cache, srv, "planned-check", &Check{
 		Assertion: dagql.NonNull(dagql.String("lints")),
-		Receiver:  receiver, Workspace: wsRes, Function: "lint", Inputs: inputs, CacheTTL: 60,
+		Receiver:  receiver, Function: "lint", Inputs: inputs, CacheTTL: 60,
 	}).(dagql.ObjectResult[*Check])
+	// The plan holds no workspace, as equal plans of every caller share it. The
+	// label for one caller holds that caller's.
 	addressed := planned.Self().Clone()
 	addressed.Address, addressed.Unaddressed = "dag://cold/lint", planned
+	addressed.Workspace = wsRes
 	addressed.CollectionItem = true
 	addressedRes := env.attach(t, ctx, cache, srv, "addressed-check", addressed)
 	ids := map[string]uint64{}
@@ -273,8 +276,9 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 		require.Equal(t, "lints", restored.Assertion.Value.String())
 		require.Equal(t, int64(60), restored.CacheTTL)
 		require.Equal(t, receiverID, persistedRowID(t, cache, restored.Receiver))
-		require.Equal(t, wsID, persistedRowID(t, cache, restored.Workspace))
+		require.Nil(t, restored.Workspace.Self(), "round %d: a plan holds no workspace", round)
 		restoredAddressed := load("addressed")
+		require.Equal(t, wsID, persistedRowID(t, cache, restoredAddressed.Workspace), "round %d: a label keeps its workspace", round)
 		require.Equal(t, "dag://cold/lint", restoredAddressed.Address)
 		require.True(t, restoredAddressed.CollectionItem, "round %d: a collection item stays one", round)
 		require.Equal(t, ids["planned"], persistedRowID(t, cache, restoredAddressed.Unaddressed))

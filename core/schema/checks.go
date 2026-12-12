@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/dagaddress"
@@ -21,37 +22,61 @@ const checkCollectionMetadataVersion = "v1.0.0-beta.26"
 
 func (s checksSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.Check](srv).View(AfterVersion("v1.0.0-0")))
-	run := keptFromContent(dagql.NodeFuncWithDynamicInputs("__run", s.run, s.cachePolicy), checkFromContent)
+	run := keptFromContent(dagql.NodeFuncWithDynamicInputs("__run", s.run, s.cachePolicy), runFromContent)
 	// The check's own span, which sync starts, is the one frontends show, so
 	// a call of __run shows none of its own. It is cached, so it still reports
 	// its cache decision, on a span no view shows (CallRequest.NoTelemetry):
 	// the remote cache learns what a check ran from it.
 	run.Spec.NoTelemetry = true
 	dagql.Fields[*core.Check]{
-		keptFromContent(dagql.NodeFunc("__withAddress", func(_ context.Context, check dagql.ObjectResult[*core.Check], args struct {
-			Address          string
-			CollectionItem   bool   `default:"false"`
-			GeneratorAddress string `default:""`
-		}) (*core.Check, error) {
-			copy := check.Self().Clone()
-			copy.Address = args.Address
-			// Keep the artifact's identity separate from the cached check body.
-			copy.CollectionItem = args.CollectionItem
-			copy.StaleGenerator = args.GeneratorAddress
-			if copy.Unaddressed.Self() == nil {
-				copy.Unaddressed = check
-			}
-			return copy, nil
-		}).View(AllVersion).Args(
+		keptFromContent(dagql.NodeFunc("__withAddress", s.withAddress).View(AllVersion).Args(
 			dagql.Arg("collectionItem").View(AfterVersion(checkCollectionMetadataVersion)),
 			dagql.Arg("generatorAddress").View(AfterVersion(core.GeneratorProjectionVersion)),
-		), checkFromContent),
+			dagql.Arg("workspace").View(AfterVersion(core.GeneratorProjectionVersion)),
+		), labelFromContent),
 		dagql.NodeFunc("sync", s.sync).DoNotCache("Report each check execution request.").Doc("Run the check and retain its result."),
 		run,
 		dagql.NodeFunc("__reads", s.reads).Doc("What the check reads, as a directory of files of its workspace, where that is known apart from the check's identity: two checks of a workspace before and after a change with the same one are the same check. Null for every check but an SDK's staleness check, and for that one where it can't be said. It does not hold for a workspace given by a Git URL, whose Git metadata generation can read: don't ask there."),
 		dagql.NodeFunc("pass", s.pass).DoNotCache("Read the current check result.").Doc("Run the check and return whether it passes."),
 		dagql.NodeFunc("error", s.error).DoNotCache("Read the current check result.").Doc("Run the check and return its failure, if any."),
 	}.Install(srv)
+}
+
+type checkLabelArgs struct {
+	Address          string
+	CollectionItem   bool   `default:"false"`
+	GeneratorAddress string `default:""`
+	Workspace        dagql.Optional[dagql.ID[*core.Workspace]]
+}
+
+// withAddress labels a check for the caller that planned it. The label holds
+// the address the caller knows the check by, and the workspace the caller
+// planned it in, or none when the call names none. Running the label binds that
+// workspace and its client (see sync), while the check under it, which equal
+// plans share, holds neither.
+func (s checksSchema) withAddress(ctx context.Context, check dagql.ObjectResult[*core.Check], args checkLabelArgs) (*core.Check, error) {
+	copy := check.Self().Clone()
+	copy.Address = args.Address
+	// Keep the artifact's identity separate from the cached check body.
+	copy.CollectionItem = args.CollectionItem
+	copy.StaleGenerator = args.GeneratorAddress
+	// A check read from an older engine's storage may hold a workspace. A run
+	// binds only the label's.
+	copy.Workspace = dagql.ObjectResult[*core.Workspace]{}
+	if args.Workspace.Valid {
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		copy.Workspace, err = args.Workspace.Value.Load(ctx, srv)
+		if err != nil {
+			return nil, fmt.Errorf("load the workspace of a check label: %w", err)
+		}
+	}
+	if copy.Unaddressed.Self() == nil {
+		copy.Unaddressed = check
+	}
+	return copy, nil
 }
 
 // reads is what the check reads, where that is known apart from its identity.
@@ -135,6 +160,14 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 			telemetry.EndWithCause(span, &failure)
 		}()
 	}
+	// The run is the caller's: it binds the workspace the label holds, which is
+	// the one the caller planned the check in, and that workspace's client.
+	// Another client that planned an equal check holds another label, so no run
+	// is bound to a client that is not the caller or one of its ancestors.
+	ctx, failure = core.WithPlanningWorkspace(ctx, check.Self().Workspace)
+	if failure != nil {
+		return dagql.ObjectResult[*core.Check]{}, failure
+	}
 	var result dagql.ObjectResult[*core.Check]
 	target := check
 	if check.Self().Unaddressed.Self() != nil {
@@ -157,15 +190,35 @@ func (s checksSchema) sync(ctx context.Context, check dagql.ObjectResult[*core.C
 	return result, nil
 }
 
-// checkFromContent reports whether a check runs in a workspace identified by
-// its content and is planned the same way in a later session (see
-// keptFromContent): not one whose function is cached per call or session. A
-// generator's check reports the generator's state on every run, so it is
-// never kept.
-func checkFromContent(check dagql.ObjectResult[*core.Check]) bool {
+// labelFromContent reports whether a check label is planned the same way in a
+// later session (see keptFromContent): its workspace is identified by its
+// content, and its function is not cached per call or session. A generator's
+// check reports the generator's state on every run, so it is never kept.
+func labelFromContent(ctx context.Context, check dagql.ObjectResult[*core.Check], args checkLabelArgs) bool {
+	if !plannedAgainFromContent(check) || !args.Workspace.Valid {
+		return false
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return false
+	}
+	workspace, err := args.Workspace.Value.Load(ctx, srv)
+	return err == nil && workspaceFromContent(workspace)
+}
+
+// runFromContent reports whether a check's run is the same in a later session
+// (see keptFromContent): sync bound a workspace identified by its content into
+// the run, and the check is not one that is never kept (see labelFromContent).
+func runFromContent(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) bool {
+	workspace, _ := core.WorkspaceFromContext(ctx)
+	return plannedAgainFromContent(check) && workspaceFromContent(workspace)
+}
+
+// plannedAgainFromContent holds for a check whose function is not cached per
+// call or session, and which is no generator's staleness check.
+func plannedAgainFromContent(check dagql.ObjectResult[*core.Check]) bool {
 	planned, err := check.ResultCall()
-	return err == nil && !planned.SessionBound() &&
-		workspaceFromContent(check.Self().Workspace) && check.Self().Generator.Self() == nil
+	return err == nil && !planned.SessionBound() && check.Self().Generator.Self() == nil
 }
 
 func (s checksSchema) run(ctx context.Context, check dagql.ObjectResult[*core.Check], _ struct{}) (dagql.ObjectResult[*core.Check], error) {

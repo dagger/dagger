@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -19,9 +20,34 @@ func (s generatorSchema) Install(srv *dagql.Server) {
 		// Each completed generator has its own identity. Its source function
 		// still controls whether generation itself is cached.
 		dagql.NodeFunc("sync", s.sync).WithInput(dagql.PerCallInput).Doc("Run the generator and retain its result."),
+		dagql.NodeFunc("__withWorkspace", s.withWorkspace).Doc("A label of this generator for the caller that planned it in a workspace. Running the label binds that workspace and its client. The generator under it, which equal plans share, holds neither."),
 		stale,
 	}.Install(srv)
 }
+
+// withWorkspace labels a generator for the caller that planned it in
+// args.Workspace. The generator under the label holds no workspace, so every
+// client that plans the same function shares it, and a run of the label binds
+// its caller's own workspace and client (see core.Generator.Changeset).
+func (generatorSchema) withWorkspace(ctx context.Context, parent dagql.ObjectResult[*core.Generator], args struct {
+	Workspace dagql.ID[*core.Workspace]
+}) (*core.Generator, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	workspace, err := args.Workspace.Load(ctx, srv)
+	if err != nil {
+		return nil, fmt.Errorf("load the workspace of a generator label: %w", err)
+	}
+	label := *parent.Self()
+	label.Workspace = workspace
+	if label.Unlabelled.Self() == nil {
+		label.Unlabelled = parent
+	}
+	return &label, nil
+}
+
 func (generatorSchema) changeset(ctx context.Context, parent dagql.ObjectResult[*core.Generator], _ struct{}) (dagql.ObjectResult[*core.Changeset], error) {
 	return parent.Self().Changeset(ctx)
 }
