@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	stdslog "log/slog"
 	"os"
 	"path/filepath"
@@ -451,24 +452,45 @@ func (h hookHandler) WithGroup(name string) stdslog.Handler {
 }
 
 // captureLogs makes the engine's default logger keep what it logs, until the
-// test ends. It sets the default, so a test that uses it does not run in
-// parallel with the others.
+// test ends. It sets the default, which also sends the standard log's output to
+// the capture, so a test that uses it does not run in parallel with the others,
+// and the standard log's writer and flags are put back when the test ends.
 func captureLogs(t *testing.T, hook func(msg string)) *logCapture {
 	t.Helper()
 	prev := slog.Default()
+	prevWriter, prevFlags := log.Writer(), log.Flags()
 	c := &logCapture{}
 	slog.SetDefault(slog.New(hookHandler{stdslog.NewJSONHandler(c, &stdslog.HandlerOptions{Level: stdslog.LevelDebug}), hook}))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		// Restoring the built-in default does not restore these.
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+	})
 	return c
+}
+
+// A test that has captured the logs leaves the standard log as it found it.
+func TestCaptureLogsRestoresTheStandardLog(t *testing.T) {
+	writer, flags := log.Writer(), log.Flags()
+	t.Run("capture", func(t *testing.T) {
+		logs := captureLogs(t, nil)
+		log.Print("while capturing")
+		require.Contains(t, logs.buf.String(), "while capturing", "the standard log goes to the capture")
+	})
+	require.Equal(t, writer, log.Writer())
+	require.Equal(t, flags, log.Flags())
 }
 
 const (
 	copyBeginsMsg = "making a copy of a cache volume for the remote cache"
+	copyMadeMsg   = "made a copy of a cache volume for the remote cache"
 	copyFailedMsg = "making a copy of a cache volume failed"
 )
 
-// Each save logs, once, when its copy begins: whether the copy is of the whole
-// volume, and with how many workers.
+// Each save logs, once, when its copy begins: whether there is a state to build
+// on, and with how many workers. The line that ends the copy says whether it
+// was of the whole volume.
 func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 	logs := captureLogs(t, nil)
 	e := newSaverEnv(t)
@@ -485,11 +507,15 @@ func TestVolumeSaverLogsWhenACopyBegins(t *testing.T) {
 
 	begins := logs.find(t, copyBeginsMsg, "go-mod")
 	require.Len(t, begins, 2, "one line for each save")
-	require.Equal(t, true, begins[0]["whole"], "nothing to build on")
-	require.Equal(t, false, begins[1]["whole"], "the first copy is what the second builds on")
+	require.Equal(t, false, begins[0]["hasState"], "nothing to build on")
+	require.Equal(t, true, begins[1]["hasState"], "the first copy is what the second builds on")
 	for _, rec := range begins {
 		require.Equal(t, float64(max(2, runtime.NumCPU())), rec["workers"], "one volume has the engine's processors to itself")
 	}
+	made := logs.find(t, copyMadeMsg, "go-mod")
+	require.Len(t, made, 2)
+	require.Equal(t, true, made[0]["whole"])
+	require.Equal(t, false, made[1]["whole"])
 }
 
 // A copy that ends in an error says in the same line how far it got.
@@ -519,10 +545,38 @@ func TestVolumeSaverSaysHowFarACopyGotWhenItFails(t *testing.T) {
 	failed := logs.find(t, copyFailedMsg, "go-build")
 	require.Len(t, failed, 1, "one line for the save")
 	require.Contains(t, failed[0]["error"], "no such file")
+	require.Equal(t, true, failed[0]["whole"], "the scan ended, and there was no state")
 	require.Greater(t, failed[0]["entries"], float64(3), "the root and the files were scanned")
 	require.Equal(t, float64(0), failed[0]["hashedBytes"], "the files are too small to be hashed")
 	require.Greater(t, failed[0]["packedRawBytes"], float64(0))
 	require.Greater(t, failed[0]["packedBytes"], float64(0))
 	require.Contains(t, failed[0], "seconds")
-	require.Empty(t, logs.find(t, "made a copy of a cache volume for the remote cache", "go-build"))
+	require.Empty(t, logs.find(t, copyMadeMsg, "go-build"))
+}
+
+// A copy that fails in its scan has not chosen what to build on, so its line
+// does not say whether the copy is of the whole volume.
+func TestVolumeSaverDoesNotSayWhetherACopyThatFailedItsScanIsWhole(t *testing.T) {
+	e := newSaverEnv(t)
+	var removed atomic.Int64
+	logs := captureLogs(t, func(msg string) {
+		if msg == copyBeginsMsg {
+			volumes, _ := filepath.Glob(filepath.Join(e.store.Dir(), "v1", "volumes", "*", "fs"))
+			for _, dir := range volumes {
+				if os.RemoveAll(dir) == nil {
+					removed.Add(1)
+				}
+			}
+		}
+	})
+	e.mount(t, "s1", cachevolumedir.Identity{Key: "go-build"}, manyFiles("a", 3))
+	e.saver.sessionEnded("s1", "claim-1")
+	e.idle(t)
+	e.none(t)
+
+	require.EqualValues(t, 1, removed.Load(), "the volume was there when its copy began")
+	failed := logs.find(t, copyFailedMsg, "go-build")
+	require.Len(t, failed, 1)
+	require.Equal(t, float64(0), failed[0]["entries"])
+	require.NotContains(t, failed[0], "whole")
 }

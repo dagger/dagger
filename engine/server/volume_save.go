@@ -202,15 +202,21 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, w
 	}
 	defer os.RemoveAll(scratch)
 
-	log.Info("making a copy of a cache volume for the remote cache", "whole", prev == nil, "workers", workers)
+	// Only the scan can tell whether the copy is of the whole volume: a state
+	// of another device is not built on.
+	log.Info("making a copy of a cache volume for the remote cache", "hasState", prev != nil, "workers", workers)
 	start := time.Now()
 	var progress volumecopy.Progress
 	res, err := volumecopy.Save(ctx, pin.Path(), prev, volumecopy.SaveOptions{Name: ident.Key, Dir: scratch, Workers: workers, Progress: &progress})
 	if err != nil {
-		log.Warn("making a copy of a cache volume failed", "error", err,
+		failed := []any{"error", err,
 			"entries", progress.Entries.Load(), "hashedBytes", progress.HashedBytes.Load(),
 			"packedRawBytes", progress.PackedRawBytes.Load(), "packedBytes", progress.PackedBytes.Load(),
-			"seconds", time.Since(start).Seconds())
+			"seconds", time.Since(start).Seconds()}
+		if whole, known := progress.Whole(); known {
+			failed = append(failed, "whole", whole)
+		}
+		log.Warn("making a copy of a cache volume failed", failed...)
 		return
 	}
 	if err := pin.Check(); err != nil {
@@ -218,8 +224,9 @@ func (v *volumeSaver) save(ctx context.Context, ident cachevolumedir.Identity, w
 		return
 	}
 	st := res.Stats
+	whole, _ := progress.Whole()
 	log.Info("made a copy of a cache volume for the remote cache",
-		"entries", st.Entries, "files", st.Files, "changed", st.Changed, "unchanged", st.Unchanged,
+		"whole", whole, "entries", st.Entries, "files", st.Files, "changed", st.Changed, "unchanged", st.Unchanged,
 		"touched", st.Touched, "deduped", st.Deduped, "unchangedCopy", res.Unchanged,
 		"newObjects", st.NewObjects, "newPacks", st.NewPacks, "droppedObjects", st.Dropped,
 		"hashedBytes", st.HashedBytes, "packedRawBytes", st.PackedRawBytes, "packedBytes", st.PackedBytes,

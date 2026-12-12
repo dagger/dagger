@@ -55,6 +55,35 @@ type Progress struct {
 	// PackedRawBytes counts the bytes read to pack files, and PackedBytes what
 	// the packs made from them came to compressed.
 	PackedRawBytes, PackedBytes atomic.Int64
+
+	// whole is what Whole reports: 0 until Save has chosen the copy to build
+	// on, then 1 for a copy of the whole volume and 2 for one built on a state.
+	whole atomic.Int32
+}
+
+// Whole says whether the save makes a copy of the whole volume: it was given
+// no state to build on, or the state is of another device. known is false until
+// the scan has ended and Save has chosen the state to build on, which a save
+// that fails in its scan never does.
+func (p *Progress) Whole() (whole, known bool) {
+	switch p.whole.Load() {
+	case 1:
+		return true, true
+	case 2:
+		return false, true
+	}
+	return false, false
+}
+
+func (p *Progress) setWhole(whole bool) {
+	if p == nil {
+		return
+	}
+	if whole {
+		p.whole.Store(1)
+	} else {
+		p.whole.Store(2)
+	}
 }
 
 // NewObject is an object a save wrote.
@@ -138,6 +167,7 @@ func Save(ctx context.Context, root string, prev *State, opts SaveOptions) (_ *S
 		// Another device: its inode numbers say nothing here.
 		sv.prev = nil
 	}
+	opts.Progress.setWhole(sv.prev == nil)
 	sv.stats.Scan = time.Since(t0)
 	sv.stats.Skipped = sc.skipped
 	defer func() {

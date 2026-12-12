@@ -849,4 +849,45 @@ func TestSaveThatFailsSaysHowFarItGot(t *testing.T) {
 	require.Positive(t, progress.PackedRawBytes.Load(), "a pack was compressed before the failure")
 	require.Positive(t, progress.PackedBytes.Load())
 	require.LessOrEqual(t, progress.PackedBytes.Load(), whole.Stats.PackedBytes)
+	isWhole, known := progress.Whole()
+	require.True(t, known, "the scan ended")
+	require.True(t, isWhole)
+}
+
+// A save says whether it makes a copy of the whole volume from the choice of
+// the state it builds on, which a state of another device does not survive.
+func TestSaveSaysWhetherItMakesAWholeCopy(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t)
+	fx.build()
+	pass()
+	whole := func(prev *State) (res *Saved, whole, known bool) {
+		var progress Progress
+		res, _ = saveTree(t, fx.root, prev, func(o *SaveOptions) { o.Progress = &progress })
+		whole, known = progress.Whole()
+		return res, whole, known
+	}
+
+	first, isWhole, known := whole(nil)
+	require.True(t, known)
+	require.True(t, isWhole, "there is no state to build on")
+
+	pass()
+	_, isWhole, known = whole(first.State)
+	require.True(t, known)
+	require.False(t, isWhole, "the state is of this device")
+
+	otherDevice := *first.State
+	otherDevice.Dev++
+	_, isWhole, known = whole(&otherDevice)
+	require.True(t, known)
+	require.True(t, isWhole, "a state of another device is not built on")
+
+	// A scan that fails has not chosen yet.
+	var progress Progress
+	_, err := Save(context.Background(), filepath.Join(t.TempDir(), "missing"), first.State,
+		SaveOptions{Name: "test volume", Dir: t.TempDir(), Workers: 4, Progress: &progress})
+	require.Error(t, err)
+	_, known = progress.Whole()
+	require.False(t, known)
 }
