@@ -2629,45 +2629,39 @@ func (AgentRuntimeSuite) TestHostServiceAfterPark(ctx context.Context, t *testct
 		WithNewFile("main.dang", `
 type Probe {
   target: Service!
+  let visits: Int! = 0
+  let saved: Container! = container
 
   new(target: Service!) {
     self.target = target
     self
   }
 
-  visit(turn: String!): String! {
-    container().from("`+alpineImage+`")
+  visit: Probe! {
+    visits += 1
+    self.saved = container.from("`+alpineImage+`")
       .withServiceBinding("counter", target)
-      .withExec(["wget", "-qO-", "http://counter/?add=" + turn])
-      .stdout
+      .withExec(["wget", "-qO-", "http://counter/?add=" + toString(visits)])
+      .sync
+    self
   }
+
+  @cache(policy: FunctionCachePolicy.Never)
+  receipt: String! { "receipt " + toString(visits) + ": " + saved.stdout }
 }
 `).AsModuleSource().AsModule().Serve(ctx))
 	tool := queryID(ctx, t, c, fmt.Sprintf(`{ probe(target: %q) { id } }`, svcID), "probe.id")
 
-	// Distinct execs force a real request on each side of the disconnect.
-	recording := q.LLM()
-	for _, turn := range []string{"before", "after"} {
-		recording = recording.WithPrompt(turn).
-			WithResponse([]sdkcore.LLMContentBlockInput{{
-				Kind: sdkcore.LLMContentBlockKindToolCall, CallID: turn, ToolName: "visit",
-				Arguments: sdkcore.JSON(fmt.Sprintf(`{"turn":%q}`, turn)),
-			}}).
-			WithToolResult(turn, "", false).
-			WithResponse([]sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: "done"}})
-	}
+	recording := recomposeRecordingTurn(q.LLM(), "before", "visit", "receipt")
+	recording = recomposeRecordingTurn(recording, "after", "receipt", "visit", "receipt")
 	h := spawnAgent(ctx, t, c, spawnOpts{
 		model: cannedRecordingModel(ctx, t, c, recording), name: "visitor", toolIDs: []sdkcore.ID{tool},
 	})
-	visit := func(h *agentHandle, turn, want string) {
-		t.Helper()
-		_, _, err := h.sendAndWait(ctx, t, turn)
-		require.NoError(t, err)
-		transcript, _ := h.snapshot(ctx, t)
-		require.Contains(t, transcript, want)
-	}
 	seed := sink.awaitAgent(t, "IDLE").SnapshotDigest
-	visit(h, "before", "count: 1")
+	_, _, err = h.sendAndWait(ctx, t, "before")
+	require.NoError(t, err)
+	before, _ := h.snapshot(ctx, t)
+	require.Contains(t, before, "receipt 1: count: 1")
 
 	// Park with the service dormant. Wait for the completed turn's anchor:
 	// the seed also advertised IDLE and telemetry can lag the reply.
@@ -2691,7 +2685,16 @@ type Probe {
 	target := connect(ctx, t)
 	restored, err := rehydrateAgent(ctx, target, anchor, node.ID, node.Name, node.State, "")
 	require.NoError(t, err)
-	visit(restored, "after", "count: 2")
+	// Reading the saved container must not repeat its request. Only the
+	// distinct exec in visit should reach the host again.
+	_, _, err = restored.sendAndWait(ctx, t, "after")
+	require.NoError(t, err)
+	transcript, _ := restored.snapshot(ctx, t)
+	_, after, ok := strings.Cut(transcript, "[User]: after")
+	require.True(t, ok, transcript)
+	require.Contains(t, after, "receipt 1: count: 1")
+	require.Contains(t, after, "receipt 2: count: 2")
+	require.NotContains(t, after, "[Tool result ERROR]")
 }
 
 // TestRehydrateAdoptsConversation covers the verb a restore is built out of
