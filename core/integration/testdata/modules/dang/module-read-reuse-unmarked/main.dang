@@ -1,0 +1,50 @@
+# An entrypoint that declares no callDigest, so the engine cannot tell the
+# module's process from the other execs the entrypoint starts. Its function
+# runs in a container, as a module's own code does, and returns a value that
+# changes whenever the function runs.
+type Entrypoint implements ModuleEntrypoint {
+  # The module's files, which types and call read through currentModule.
+  pub sources(workspace: Workspace!): Directory! {
+    directory
+      .withDirectory(workspace.cwd, workspace.directory(".", exclude: ["**/.git"], gitignore: true))
+  }
+
+  pub types: [TypeDef!]! {
+    [
+      typeDef
+        .withObject("Unmarked")
+        .withConstructor(
+          function("", typeDef.withObject("Unmarked")),
+        )
+        .withFunction(
+          function("Pure", typeDef.withKind(TypeDefKind.STRING_KIND)),
+        ),
+    ]
+  }
+
+  let run: String! {
+    container
+      .from("alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f")
+      .withExec(
+        ["sh", "-ec", '''sh
+          printf '"%s"' "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d '[:space:]')" > /result.json
+          '''],
+        experimentalPrivilegedNesting: true,
+      )
+      .file("/result.json")
+      .contents
+  }
+
+  pub call(
+    receiverType: String!,
+    receiverValue: JSON,
+    fnName: String!,
+    fnArgs: JSON!,
+  ): JSON! {
+    if (fnName == "") {
+      ("{}" :: JSON!)
+    } else {
+      (run :: JSON!)
+    }
+  }
+}
