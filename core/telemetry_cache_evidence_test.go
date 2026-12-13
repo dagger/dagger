@@ -9,6 +9,7 @@ package core
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -297,6 +298,70 @@ func TestRecordCacheEvidenceMappingRemoteHit(t *testing.T) {
 		telemetryattrs.CacheSelfDigestAttr:     selfDig.String(),
 		telemetryattrs.CachePairingDigestAttr:  selfDig.String(),
 	})
+}
+
+// A call of a module function that checked plans of what the function read at
+// other commits says how many it made again and how many steps those made,
+// whether a record answered it or the function ran.
+func TestRecordCacheEvidenceMappingReadPlansChecked(t *testing.T) {
+	t.Parallel()
+	selfDig := digest.FromString("evidence-read-plans-self")
+	for _, tc := range []struct {
+		name     string
+		outcome  dagql.CacheOutcome
+		route    dagql.CacheHitRoute
+		checked  [2]int
+		expected map[string]string
+	}{
+		{
+			name:    "answered by a record",
+			outcome: dagql.CacheOutcomeHit,
+			route:   dagql.CacheHitRouteReadRecord,
+			checked: [2]int{2, 7},
+			expected: map[string]string{
+				telemetryattrs.CacheHitRouteAttr:         "read-record",
+				telemetryattrs.CacheReadPlansCheckedAttr: "2",
+				telemetryattrs.CacheReadStepsCheckedAttr: "7",
+			},
+		},
+		{
+			name:    "no plan answered",
+			outcome: dagql.CacheOutcomeExecuted,
+			checked: [2]int{3, 0},
+			expected: map[string]string{
+				telemetryattrs.CacheReadPlansCheckedAttr: "3",
+				telemetryattrs.CacheReadStepsCheckedAttr: "0",
+			},
+		},
+		{
+			name:    "none checked",
+			outcome: dagql.CacheOutcomeExecuted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sr, span := evidenceTestRecordingSpan(t)
+			span.SetAttributes(appendCacheEvidenceAttrs(context.Background(), nil, &dagql.CacheDecision{
+				Outcome:               tc.outcome,
+				HitRoute:              tc.route,
+				ReadPlansChecked:      tc.checked[0],
+				ReadStepsChecked:      tc.checked[1],
+				MissUnknownInputIndex: -1,
+				SelfDigest:            selfDig,
+				PairingDigest:         selfDig,
+			}, nil)...)
+
+			got := evidenceTestCacheAttrs(t, evidenceTestEndedAttrs(t, sr, span))
+			want := map[string]string{
+				telemetryattrs.CacheContractAttr:      telemetryattrs.CacheContractV1,
+				telemetryattrs.CacheOutcomeAttr:       string(tc.outcome),
+				telemetryattrs.CacheSelfDigestAttr:    selfDig.String(),
+				telemetryattrs.CachePairingDigestAttr: selfDig.String(),
+			}
+			maps.Copy(want, tc.expected)
+			assert.DeepEqual(t, got, want)
+		})
+	}
 }
 
 // A serve-time miss stamps its reason on the executed call. The remote fact of

@@ -2621,6 +2621,12 @@ type FunctionCall struct {
 	// count as reads made under it.
 	readScope dagql.ReadScope
 
+	// readCollector collects what this function call reads of the commit it
+	// runs at, when the cache records it (dagql.CurrentReadCollector), carried
+	// engine-side only like readScope: the calls the module's requests make
+	// are the function's direct calls.
+	readCollector *dagql.ReadCollector
+
 	// engineWork marks a call made as the engine's own work (WithEngineWork),
 	// such as an SDK building a module's runtime. It is carried engine-side
 	// only like processSpan: the calls its module makes are the engine's own
@@ -2856,6 +2862,16 @@ func (fnCall *FunctionCall) MarkPrompted() {
 // Prompted reports whether MarkPrompted was called.
 func (fnCall *FunctionCall) Prompted() bool {
 	return fnCall != nil && fnCall.prompted != nil && fnCall.prompted.Load()
+}
+
+// ReadCollector returns the collector of what this function call reads, which
+// the requests its module makes carry (dagql.ContextWithReadCollector), or nil
+// for a call that is not being recorded.
+func (fnCall *FunctionCall) ReadCollector() *dagql.ReadCollector {
+	if fnCall == nil {
+		return nil
+	}
+	return fnCall.readCollector
 }
 
 // EngineWork reports whether the call was made as the engine's own work

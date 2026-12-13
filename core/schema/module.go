@@ -281,6 +281,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			),
 
 		dagql.FuncWithDynamicInputs("currentModule", s.currentModule, s.currentModuleCacheKey).
+			AmbientHandle().
 			Doc(`The module currently being served in the session, if any.`),
 
 		dagql.Func("currentTypeDefs", s.currentTypeDefs).
@@ -297,6 +298,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 		dagql.Func("currentFunctionCall", s.currentFunctionCall).
 			WithInput(dagql.PerClientInput).
+			CallIdentity().
 			Doc(`The FunctionCall context that the SDK caller is currently executing in.`,
 				`If the caller is not currently executing in a function, this will
 				return an error.`),
@@ -334,6 +336,8 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Args:       dagql.NewInputSpecs(),
 			DoNotCache: "Depends on the ambient module function call context.",
 			ViewFilter: AfterVersion("v1.0.0-0"),
+			// the receiver of the call is what the call's own key and slots fix
+			ReadMetadata: dagql.ReadMetadata{CallIdentity: true},
 		},
 		func(ctx context.Context, _ dagql.AnyResult, _ map[string]dagql.Input) (dagql.AnyResult, error) {
 			query, err := core.CurrentQuery(ctx)
@@ -445,6 +449,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 
 	dagql.Fields[*core.CurrentModule]{
 		dagql.NodeFunc("contextDirectory", s.currentModuleContextDirectory).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The module's context directory loaded into the engine (plus any generated code that may have been created).`,
 				`It holds the module's source code and every other file the engine loaded for the module, at their paths relative to the context root. Use sourceSubpath to locate the source code in it.`),
@@ -453,6 +458,7 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 			Doc(`The dependencies of the module.`),
 
 		dagql.NodeFunc("generatedContextDirectory", s.currentModuleGeneratedContextDirectory).
+			StaticImplementationField().
 			Doc("The generated files and directories made on top of the module source's context directory."),
 
 		dagql.FuncWithDynamicInputs("gitRef", s.currentModuleGitRef, s.currentModuleNamingCacheKey).
@@ -464,18 +470,22 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				`A function result cached across sessions is not recomputed when the repository changes: use the PER_SESSION or NEVER cache policy for a function that returns what it reads from this field.`),
 
 		dagql.Func("name", s.currentModuleName).
+			StaticImplementationField().
 			Doc(`The name of the module being executed in`),
 
 		dagql.FuncWithDynamicInputs("naming", s.currentModuleNaming, s.currentModuleNamingCacheKey).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-beta.26")).
 			Experimental(identifierExperimental).
 			Doc(`The names the engine gives this module's own declarations: the same as its source's ModuleSource.naming, for module runtimes, which have no ModuleSource.`,
 				`It answers for the module under its own name (ModuleSource.moduleName), by the naming rules of the version the module is named by. A workspace or toolchain that loads the module under another name namespaces its types under that name instead, which this doesn't reflect.`),
 
 		dagql.NodeFunc("source", s.currentModuleSource).
+			StaticImplementationField().
 			Doc(`The directory containing the module's source code loaded into the engine (plus any generated code that may have been created).`),
 
 		dagql.Func("sourceSubpath", s.currentModuleSourceSubpath).
+			StaticImplementationField().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The path to the directory containing the module's source code, relative to the context directory.`),
 

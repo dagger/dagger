@@ -154,6 +154,12 @@ type ExecutionMetadata struct {
 	// (dagql.CurrentReadScope), captured and handed over like CallerRecipe:
 	// the process's requests count as reads made under that call.
 	ReadScope dagql.ReadScope `json:"-"`
+	// ReadCollector collects what the function whose own code runs in the exec
+	// reads of the commit it runs at (dagql.CurrentReadCollector): the calls
+	// the process makes through its nested client are that function's direct
+	// calls. It is captured and handed over like ReadScope, and is nil for an
+	// exec that is not a function's module process.
+	ReadCollector *dagql.ReadCollector `json:"-"`
 
 	// ServiceAliases groups binding aliases by the address the running
 	// service registered. These names contain session and module domains

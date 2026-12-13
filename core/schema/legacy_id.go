@@ -59,6 +59,8 @@ func (h *legacyIDHook) installLegacyID(typeName string, returnType dagql.Typed, 
 			Type: idScalar,
 		}),
 		ViewFilter: view,
+		// the result is the one the ID names
+		ReadMetadata: dagql.ReadMetadata{HandleIdentity: true},
 	}, func(ctx context.Context, _ dagql.AnyResult, args map[string]dagql.Input) (dagql.AnyResult, error) {
 		idable, ok := dagql.UnwrapAs[dagql.IDable](args["id"])
 		if !ok {

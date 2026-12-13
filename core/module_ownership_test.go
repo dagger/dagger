@@ -89,6 +89,14 @@ func (sdk *moduleOwnershipRuntime) constructed() int {
 func installModuleOwnershipTestClasses(dag *dagql.Server) {
 	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*Module]{Typed: &Module{}}))
 	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*ModuleSource]{Typed: &ModuleSource{}}))
+	// the context directories of the modules' sources, whose digests key the
+	// modules' implementations
+	dag.InstallObject(dagql.NewClass(dag, dagql.ClassOpts[*Directory]{Typed: &Directory{}}))
+	dagql.Fields[*Directory]{
+		dagql.Func("digest", func(_ context.Context, dir *Directory, _ struct{}) (dagql.String, error) {
+			return dagql.String(dir.filesDigest), nil
+		}),
+	}.Install(dag)
 	dagql.Fields[*Module]{
 		dagql.NodeFunc("_implementationScoped", func(ctx context.Context, mod dagql.ObjectResult[*Module], _ struct{}) (dagql.ObjectResult[*Module], error) {
 			res, err := dagql.NewObjectResultForCurrentCall(ctx, dag, mod.Self().Clone())
@@ -194,11 +202,15 @@ type moduleOwnershipModuleOpts struct {
 	// installedAs installs the module under another name than its source's.
 	installedAs string
 	// revision, if set, gives the module's source a context directory of its
-	// own, whose digest is made from it.
+	// own, whose digest is made from it, and keys the source by it. Without
+	// it the source has a context directory common to the modules of a test.
 	revision            string
 	explicitConstructor bool
-	deps                []Mod
-	includeSelf         bool
+	// git makes the module's source a Git module's, so that its calls carry
+	// the commit it is loaded at.
+	git         bool
+	deps        []Mod
+	includeSelf bool
 }
 
 // module builds and attaches an operational module in the given session. Its
@@ -213,12 +225,20 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 		SDKImpl:            f.runtime,
 		UserDefaults:       NewEnvFile(true),
 	}
+	if opts.git {
+		src.Kind = ModuleSourceKindGit
+		src.Git = &GitModuleSource{Commit: "0123456789abcdef0123456789abcdef01234567"}
+	}
 	srcOp := "ownership-source-" + name
+	// Every module's source has a context directory, which the hook of its
+	// functions reads the module's implementation from.
+	contextRevision := "unversioned"
 	if opts.revision != "" {
 		srcOp += "-" + opts.revision
-		src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+opts.revision,
-			&Directory{filesDigest: digest.FromString(opts.revision)})
+		contextRevision = opts.revision
 	}
+	src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
+		&Directory{filesDigest: digest.FromString(contextRevision)})
 	srcRes := newTypeDefDetachedResult(f.t, f.dag, srcOp, src)
 	installed := name
 	if opts.installedAs != "" {

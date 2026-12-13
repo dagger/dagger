@@ -1484,6 +1484,12 @@ func (obj *ModuleObject) installConstructor(ctx context.Context, dag *dagql.Serv
 		if objDef.SourceMap.Valid {
 			spec.Directives = append(spec.Directives, objDef.SourceMap.Value.Self().TypeDirective())
 		}
+		if mod.GetSource().CarriesRevision() {
+			// The object is the module's at the commit it is served from, so
+			// a function that calls the constructor holds a handle to its
+			// commit, which a plan makes again at another one.
+			spec.ReadMetadata = dagql.ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
+		}
 
 		dag.Root().ObjectType().Extend(
 			spec,
@@ -1532,6 +1538,10 @@ func (obj *ModuleObject) installConstructor(ctx context.Context, dag *dagql.Serv
 	spec.ModuleProvider = moduleProvider
 	spec.GetDynamicInput = fn.DynamicInputsForCall
 	spec.ImplicitInputs = append(spec.ImplicitInputs, fn.cacheImplicitInputs()...)
+	// A function that calls the constructor makes a call of a module function,
+	// which a plan makes again from the cache alone. The constructor has no
+	// receiver, so its own call leaves no record yet.
+	spec.ReadMetadata.PlanHook = newModuleReadHook(fn)
 
 	dag.Root().ObjectType().Extend(
 		spec,
@@ -1658,6 +1668,7 @@ func (obj *ModuleObject) installMainMethods(ctx context.Context, dag *dagql.Serv
 		proxySpec.Module = moduleID
 		proxySpec.ModuleProvider = moduleProvider
 		proxySpec.DoNotCache = "Workspace main proxy is pure routing; the inner constructor and method calls cache on their own."
+		proxySpec.ReadMetadata.PlanHook = nil
 		proxySpec.NoTelemetry = true
 
 		methodName := proxySpec.Name
@@ -1758,6 +1769,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 			spec.Type = &Generator{}
 			spec.ViewFilter = AfterVersion(fun.ProjectionVersion())
 			spec.IsPersistable = false
+			spec.ReadMetadata.PlanHook = nil
 			fields = append(fields, dagql.Field[*ModuleObject]{
 				Spec: &spec,
 				Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -1813,6 +1825,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// must run fresh gets a new Check object, and every read of one
 		// object shares its run.
 		projectionSpec.TTL = 0
+		projectionSpec.ReadMetadata.PlanHook = nil
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -1976,6 +1989,10 @@ func objFun(ctx context.Context, mod dagql.ObjectResult[*Module], objDef *Object
 	spec.ModuleProvider = moduleProvider
 	spec.GetDynamicInput = modFun.DynamicInputsForCall
 	spec.ImplicitInputs = append(spec.ImplicitInputs, modFun.cacheImplicitInputs()...)
+	// A call of the function records what it reads of the commit it runs at.
+	// The fields that plan or route a call of it, which copy this spec, do not
+	// run the function and must not.
+	spec.ReadMetadata.PlanHook = newModuleReadHook(modFun)
 	installed := newInstalledServer(dag)
 
 	return dagql.Field[*ModuleObject]{

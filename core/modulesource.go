@@ -1321,6 +1321,29 @@ func (src *ModuleSource) Pin() string {
 	}
 }
 
+// CarriesRevision is whether the module the source loads is served from a
+// revision of a Git tree, so that the module its functions run in is not the
+// same at two commits of the tree: a Git module, which its commit pins, and a
+// module served from a Git module's tree. Both are keyed by their commit
+// (the module's _implementationScoped).
+func (src *ModuleSource) CarriesRevision() bool {
+	if src == nil {
+		return false
+	}
+	switch src.Kind {
+	case ModuleSourceKindGit:
+		return src.Git != nil
+	case ModuleSourceKindDir:
+		if src.DirSrc == nil {
+			return false
+		}
+		repo := src.DirSrc.OriginGit.Self()
+		return repo != nil && repo.Remote != nil && repo.Remote.Head != nil
+	default:
+		return false
+	}
+}
+
 // GetRelatedModules returns the related modules (dependencies or toolchains)
 // based on the type.
 func (src *ModuleSource) GetRelatedModules(typ ModuleRelationType) []dagql.ObjectResult[*ModuleSource] {

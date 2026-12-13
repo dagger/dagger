@@ -819,6 +819,16 @@ const (
 	// grew after it was chosen, beyond what this session has loaded.
 	CacheMissRequirementsGrewAttr = "dagger.io/cache.miss.requirements_grew"
 
+	// CacheReadPlansCheckedAttr and CacheReadStepsCheckedAttr (decimal
+	// strings, hits and executed misses, absent when no plan was checked) say
+	// what a module function's call that missed by its own key cost before it
+	// ran or was answered by a record of what the function read at another
+	// commit (CacheHitRouteReadRecord): how many plans of such reads were made
+	// again here, and how many steps those made. A check that finds nothing
+	// costs them as one that answers.
+	CacheReadPlansCheckedAttr = "dagger.io/cache.read.plans_checked"
+	CacheReadStepsCheckedAttr = "dagger.io/cache.read.steps_checked"
+
 	// Remote candidates a miss lost, each "true", executed misses only,
 	// absent otherwise. A remote candidate is a value a Cloud merge installed
 	// (as for CacheHitRemoteAttr).

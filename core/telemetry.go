@@ -56,6 +56,9 @@ func AroundFunc(
 // cache, on the function call whose work made the call, which requires
 // what the result requires if it tracks borrowing (FunctionCall.NoteWorkResult).
 func noteModuleCallResult(ctx context.Context, res dagql.AnyResult) error {
+	// Which function call made this one is the engine's bookkeeping, no read
+	// of the commit by the function that made it.
+	ctx = dagql.WithoutReadState(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil //nolint:nilerr // not a client's call: no function call made it
@@ -504,6 +507,11 @@ func appendCacheEvidenceAttrs(ctx context.Context, attrs []attribute.KeyValue, e
 			attrs = append(attrs, attribute.String(telemetryattrs.CacheMissRemoteLookupAttr, ev.MissRemoteLookup))
 		}
 	}
+	if ev.ReadPlansChecked > 0 {
+		attrs = append(attrs,
+			attribute.String(telemetryattrs.CacheReadPlansCheckedAttr, strconv.Itoa(ev.ReadPlansChecked)),
+			attribute.String(telemetryattrs.CacheReadStepsCheckedAttr, strconv.Itoa(ev.ReadStepsChecked)))
+	}
 	attrs = appendAdoptionAttrs(attrs, ev)
 	attrs = appendPersistedAttr(attrs, ev)
 	if ev.LookupAtUnixNano != 0 {
@@ -693,6 +701,9 @@ func parseCallerCalleeRefs(ctx context.Context, q *Query, frame *dagql.ResultCal
 	if frame == nil || frame.Module == nil {
 		return nil, nil
 	}
+	// Who made the call is for telemetry, no read of the commit by the
+	// function that made it.
+	ctx = dagql.WithoutReadState(ctx)
 	cm, _ := q.MainClientCallerMetadata(ctx)
 	fc, _ := q.CurrentFunctionCall(ctx)
 	m, _ := q.CurrentModule(ctx)

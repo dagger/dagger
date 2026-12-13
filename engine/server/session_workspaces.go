@@ -54,6 +54,7 @@ func (srv *Server) invalidateClientWorkspace(ctx context.Context) error {
 
 // CurrentWorkspace returns the cached workspace for the current client.
 func (srv *Server) CurrentWorkspace(ctx context.Context) (*core.Workspace, error) {
+	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
