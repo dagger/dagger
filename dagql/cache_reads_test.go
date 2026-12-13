@@ -160,6 +160,7 @@ func TestReadPlanDigestIsOfItsSteps(t *testing.T) {
 		{"frontier", func(s *ReadStep) { s.Frontier = false }},
 		{"receiver's input", func(s *ReadStep) { s.Receiver.Index = 2 }},
 		{"receiver's kind", func(s *ReadStep) { s.Receiver = literal("x") }},
+		{"receiver is the root", func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefRoot} }},
 		{"argument's name", func(s *ReadStep) { s.Args[0].Name = "dir" }},
 		{"argument's value", func(s *ReadStep) { s.Args[0].Value = literal("b.txt") }},
 		{"argument's kind", func(s *ReadStep) { s.Args[0].Value = ReadStepRef{Kind: ReadRefSlot} }},

@@ -652,6 +652,67 @@ e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
 - A term leaves with its target (`removeResultFromEgraphLocked`). The index
   is in memory only, and is counted in `CacheMetadataEstimate.ReadIndexBytes`.
 
+### Recording What A Function Read
+
+`dagql/cache_read_collector.go` makes the records. A field that runs a module
+function declares a `ReadPlanHook` (`ReadMetadata.PlanHook`). When a call of
+it runs, `getOrInitCallInner` asks the hook about the call (`Prepare`: the
+base, the inputs that carry the commit, the other inputs) and puts a
+`ReadCollector` in the context of the function. The collector sees each call
+the function makes directly, as it exits `GetOrInitCall`, whether the call was
+answered by the cache, joined a call that was running, or ran. It does not see
+the calls a cached call's own resolver makes: that call's result stands for
+them, as `CallScopes` treats them. A call that is not cached runs whenever
+the function does, but from a context of its own, which a plan could not make
+its calls again from, so the calls its resolver makes are not steps: the
+collector only decides whether they leave the function a record
+(`readState.pinOnly`).
+
+- A call that takes a value that carries the commit (a tainted one), or runs
+  a module function, is a step: a handle derivation when its field declares
+  `PassthroughHandle` (the plan reads through the result and keeps no
+  answer), and otherwise a frontier read, with the answer a call at another
+  commit must return. An object's answer is the class of its content, and a
+  value's is the class named by a digest of its type and literal.
+- A call that takes a result that has a place in the plan, one a frontier read
+  returned or an input of the call, and returns an object, derives a value
+  from it: a step with no answer, since the plan checks what it takes, whose
+  result has a place of its own. One that cannot be made again (not cached
+  under its own key, failed, a list's item, given a result inside a list or an
+  object) is no step and pins nothing, but its result is remembered as made
+  from the plan (`ReadCollector.reached`), and so is the result of any call
+  that takes it. A step that nothing takes the result of is pruned.
+- A step takes each result it is given from a place of the plan: a slot (an
+  input that carries the commit), the step that returned it, or one of the
+  call's other inputs that is a result (`ReadRefInput`). Any other result is a
+  recipe of its own that holds no entry of the cache. A result made from the
+  plan (`reached`), a recipe that names one or one that has a place, a recipe
+  with a sensitive argument, and one with a call that is not a field's, cannot
+  be a plan's: a kept call that takes one pins the function. The collector
+  decides this from the calls it saw, not from the frame of the entry a
+  result has: when the cache answers a derivation, the entry it returns keeps
+  the frame of the call that made it first, which names the results of that
+  call.
+- The steps are in the same order for the same reads, whatever order the calls
+  returned in (`finish`): by depth, and by the digests of the steps within it.
+- Anything else the function does that a plan cannot make again pins the
+  function: it has no record, and caches as it does without a hook. The
+  reasons are listed at the top of the file.
+- The collector keeps results and digests while the function runs. The class
+  of each answer is taken in the hold of the cache that indexes the record
+  (`finishReadRecord`), as no class number may be kept across a hold.
+- What a call reads of the commit outside its inputs (`MarkAmbientRevision`)
+  pins the function. The marks of a call's planning, and of its resolver when
+  the call is not cached, are set on its request. Those of the resolver of a
+  call keyed to its session are kept on its result (`sharedResult.readMarks`),
+  so a later call that the result answers has read the same, and the calls
+  made inside that resolver tell it, as marks, that they ran module
+  functions. What a resolver read is its call's even when the call fails
+  (`CallRequest.resolverReadMarks`). The resolver of any other cached call
+  sets none: its key must hold what it read.
+- A module function keyed to its session, and one whose result is bound to its
+  session, leave no record.
+
 ## Why Input Provenance Exists
 
 Each term stores per-input provenance (`termInputProvenance`):
