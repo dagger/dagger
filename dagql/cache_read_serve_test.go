@@ -44,7 +44,16 @@ type serveWorld struct {
 	stepContext func(context.Context)
 	// handle is the session resource that needs requires.
 	handle SessionResourceHandle
+
+	// currents is how many times the handle to the commit a function runs at
+	// was found, and statics how many times the value its implementation
+	// fixes was made.
+	currents, statics atomic.Int32
 }
+
+// activeCommit is the context value that says which commit the work under it
+// runs at, as the module a function is served from does (ActiveModuleCall).
+type activeCommit struct{}
 
 // serveHook is the hook of a function of the world. Its slot is the commit the
 // function is called on, and its one input that carries nothing of the commit
@@ -96,18 +105,26 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 		}
 		inputs = append(inputs, ReadPlanInput{Result: recv})
 	}
-	return &ReadPlanCall{
+	call := &ReadPlanCall{
 		BaseSelfDigest: h.base,
 		Slots:          slots,
 		NonRevInputs:   inputs,
 		Server:         h.w.srv,
-		Context: func(ctx context.Context) context.Context {
-			if h.w.stepContext != nil {
-				h.w.stepContext(ctx)
-			}
-			return ctx
-		},
-	}, nil
+	}
+	commit := -1
+	if slot != nil {
+		commit = slot.Unwrap().(*cacheTestObject).Value
+	}
+	call.Context = func(ctx context.Context) context.Context {
+		if h.w.stepContext != nil {
+			h.w.stepContext(ctx)
+		}
+		if commit >= 0 {
+			ctx = context.WithValue(ctx, activeCommit{}, commit)
+		}
+		return ctx
+	}
+	return call, nil
 }
 
 func (h *serveHook) Returned(context.Context, AnyResult, func(AnyResult) bool) (bool, error) {
@@ -133,7 +150,43 @@ func newServeWorld(t *testing.T) *serveWorld {
 	type tagged struct{ Tag string }
 	type pathed struct{ Path string }
 
+	// current is the handle to the commit the work under the context runs at,
+	// as Query.currentModule is: its key holds the commit, which its hook reads.
+	type currentArgs struct {
+		Commit Optional[Int] `internal:"true"`
+	}
+	current := NodeFuncWithDynamicInputs("current", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args currentArgs) (Result[*cacheTestObject], error) {
+		w.currents.Add(1)
+		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(args.Commit.Value)})
+	}, func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ currentArgs, req *CallRequest) error {
+		commit, ok := ctx.Value(activeCommit{}).(int)
+		if !ok {
+			return fmt.Errorf("no commit is active")
+		}
+		MarkAmbientRevision(ctx)
+		return req.SetArgInput(ctx, "commit", NewInt(commit), false)
+	})
+	current.Spec.ReadMetadata = ReadMetadata{AmbientHandle: true, PassthroughHandle: true}
+
+	// fixed is a field of the handle that the implementation fixes, as
+	// CurrentModule.name is: its value is the same at every commit, and its
+	// hook reads the commit from outside the call's inputs, as the hook of
+	// CurrentModule.naming does.
+	fixed := NodeFuncWithDynamicInputs("fixed", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}) (Result[*cacheTestObject], error) {
+		w.statics.Add(1)
+		res, err := NewResultForCurrentCall(ctx, &cacheTestObject{Value: 7})
+		if err != nil {
+			return Result[*cacheTestObject]{}, err
+		}
+		return res.WithContentDigest(ctx, digest.FromString("fixed"))
+	}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{}, _ *CallRequest) error {
+		MarkAmbientRevision(ctx)
+		return nil
+	})
+	fixed.Spec.ReadMetadata.StaticImplementationField = true
+
 	Fields[cacheTestQuery]{
+		current,
 		NodeFunc("commit", func(ctx context.Context, _ ObjectResult[cacheTestQuery], args struct{ N Int }) (Result[*cacheTestObject], error) {
 			return NewResultForCurrentCall(ctx, &cacheTestObject{Value: int(args.N)})
 		}),
@@ -183,6 +236,7 @@ func newServeWorld(t *testing.T) *serveWorld {
 			return NewInt(w.file(self.Value, args.Path)), nil
 		}),
 		sub,
+		fixed,
 		volatile,
 		timed,
 		module("fn", NodeFunc("fn", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
@@ -294,6 +348,43 @@ func newServeWorld(t *testing.T) *serveWorld {
 				return 0, err
 			}
 			return NewInt(run*1000000 + int(res.Unwrap().(Int))), nil
+		})),
+		// a function that finds the commit it runs at as a module does
+		module("viaCurrent", NodeFunc("viaCurrent", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			cur, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "current"})
+			if err != nil {
+				return 0, err
+			}
+			x, err := w.readInt(ctx, cur.(AnyObjectResult), "a")
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000 + x), nil
+		})),
+		// a function that calls a function on what the implementation fixes of
+		// the handle to its commit, and reads through the handle
+		module("viaFixed", NodeFunc("viaFixed", func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
+			run := int(w.fns.Add(1))
+			ctx = context.WithValue(ctx, activeCommit{}, self.Self().Value)
+			cur, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "current"})
+			if err != nil {
+				return 0, err
+			}
+			x, err := w.readInt(ctx, cur.(AnyObjectResult), "a")
+			if err != nil {
+				return 0, err
+			}
+			fixed, err := cur.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "fixed"})
+			if err != nil {
+				return 0, err
+			}
+			res, err := fixed.(AnyObjectResult).Select(ctx, w.srv, Selector{Field: "child2", Args: []NamedInput{{Name: "tag", Value: NewString(args.Tag)}}})
+			if err != nil {
+				return 0, err
+			}
+			return NewInt(run*1000000 + int(res.Unwrap().(Int)) + x), nil
 		})),
 		module("viaSub", NodeFunc("viaSub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
 			run := int(w.fns.Add(1))
@@ -986,4 +1077,89 @@ func TestAPlanWhoseStepReadsTheCommitFromOutsideItsInputsIsNotAnAnswer(t *testin
 	_, res = w.value(3, "parent", "t")
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.parents.Load(), "the function ran")
+}
+
+// A function that reads through the handle to the commit it runs at is
+// compared at another commit by the same steps: the handle is found there, by
+// the plan's making the call again where the other commit is active.
+func TestACallThatReadThroughTheHandleToItsCommitIsAnsweredWhenTheReadIsTheSame(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 6})
+
+	first, _ := w.value(1, "viaCurrent", "t")
+	require.Equal(t, 1005, first)
+	require.EqualValues(t, 1, w.currents.Load())
+
+	second, res := w.value(2, "viaCurrent", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.EqualValues(t, 2, w.currents.Load(), "the handle was found for the second commit, where it is active")
+
+	third, res := w.value(3, "viaCurrent", "t")
+	require.Equal(t, 2006, third)
+	require.False(t, res.HitCache())
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// A field of the handle that the implementation fixes is made again at another
+// commit, and not taken from the cache alone, as the handle's own field is read
+// from it: what it reads of the commit from outside its inputs is covered by
+// the step, and the value it returns carries nothing of the commit, so a call
+// of a function on it is asked for from the cache alone.
+func TestAFieldTheImplementationFixesIsMadeAgainAndItsValueIsNoSlot(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.set(3, map[string]int{"a": 6})
+
+	first, _ := w.value(1, "viaFixed", "t")
+	require.Equal(t, 1001012, first)
+	require.EqualValues(t, 1, w.statics.Load())
+	require.EqualValues(t, 1, w.children.Load())
+
+	second, res := w.value(2, "viaFixed", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache(), "the call was answered, not run")
+	require.EqualValues(t, 1, w.fns.Load(), "the function did not run")
+	require.EqualValues(t, 2, w.statics.Load(), "the field was made again at the second commit, whose handle takes what the commit changes")
+	require.EqualValues(t, 1, w.children.Load(), "the function called on its value was asked for from the cache alone")
+
+	_, res = w.value(3, "viaFixed", "t")
+	require.False(t, res.HitCache(), "the read through the handle is not the same at the third commit")
+	require.EqualValues(t, 2, w.fns.Load())
+}
+
+// The result of a step of a field the implementation fixes carries nothing of
+// what the commit changes, so the steps that take it are asked for from the
+// cache alone, unlike those that take the handle it was made from.
+func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	w.set(2, map[string]int{"a": 5})
+	w.value(1, "viaFixed", "t")
+	plan := w.onlyPlan(&readHook{base: digest.FromString("viaFixed")})
+
+	call := &ReadPlanCall{Server: w.srv, Context: func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, activeCommit{}, 2)
+	}}
+	results := make([]AnyResult, len(plan.Steps))
+	tainted := make([]bool, len(plan.Steps))
+	var seen []string
+	for i, step := range plan.Steps {
+		if step.Field != "current" && step.Field != "fixed" {
+			continue
+		}
+		res, resultTainted, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, step.takesTainted(tainted))
+		require.NoError(t, err, step.Field)
+		results[i], tainted[i] = res, resultTainted
+		seen = append(seen, step.Field)
+		require.Equal(t, step.Field == "current", resultTainted, "the result of the %s step", step.Field)
+	}
+	require.Equal(t, []string{"current", "fixed"}, seen)
 }
