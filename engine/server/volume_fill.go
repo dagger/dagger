@@ -22,8 +22,11 @@ import (
 // one pool of connections, workers and memory (volumecopy.Pool), so several
 // volumes take no more of them than one.
 type volumeFiller struct {
-	// ctx outlives each fill and ends them all: it is the integration's.
+	// ctx outlives each fill and ends them all. It ends with the
+	// integration's context, or when abort cancels it, which the engine's
+	// stop does before it waits for the exports.
 	ctx      context.Context
+	cancel   context.CancelCauseFunc
 	store    *cachevolumedir.Store
 	platform string
 	pool     *volumecopy.Pool
@@ -37,7 +40,8 @@ type volumeFiller struct {
 }
 
 func newVolumeFiller(ctx context.Context, store *cachevolumedir.Store, platform string, pool *volumecopy.Pool) *volumeFiller {
-	return &volumeFiller{ctx: ctx, store: store, platform: platform, pool: pool}
+	ctx, cancel := context.WithCancelCause(ctx)
+	return &volumeFiller{ctx: ctx, cancel: cancel, store: store, platform: platform, pool: pool}
 }
 
 // fill reserves each volume the copies are of, which a step that mounts it
@@ -173,8 +177,18 @@ func (f *volumeFiller) run(reservation *cachevolumedir.Fill, ident cachevolumedi
 	slog.Info("filled a cache volume from the remote cache", args...)
 }
 
+// abort refuses later fills and cancels the fills in progress, with cause. It
+// does not wait for them (stop does): a fill ends at the next file it would
+// write.
+func (f *volumeFiller) abort(cause error) {
+	f.mu.Lock()
+	f.stopped = true
+	f.mu.Unlock()
+	f.cancel(cause)
+}
+
 // stop refuses later fills, and returns once every fill has ended, or ctx
-// does. The fills end when the filler's context does.
+// does. The fills end when the filler's context does, which abort ends.
 func (f *volumeFiller) stop(ctx context.Context) error {
 	f.mu.Lock()
 	f.stopped = true

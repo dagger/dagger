@@ -367,20 +367,27 @@ func (a *RemoteCacheAdapter) close(cause error) {
 	a.cancel(cause)
 }
 
-// Stop lets the exports in progress finish, then closes the adapter and joins
-// Run within ctx, the deadline engine shutdown already passes. Lookups stop at
-// once. The exports get until ctx's deadline less stopReserve; the service may
-// still start exports meanwhile, and Stop waits for those too. Without a
-// deadline they get as long as ctx lasts. It is idempotent and keeps the first
-// result. A Run that ignores cancellation is reported, not terminated.
+// Stop cancels the cache volume fills, lets the exports in progress finish,
+// then closes the adapter and joins Run within ctx, the deadline engine
+// shutdown already passes. Lookups stop at once. The exports get until ctx's
+// deadline less stopReserve; the service may still start exports meanwhile,
+// and Stop waits for those too. Without a deadline they get as long as ctx
+// lasts. It is idempotent and keeps the first result. A Run that ignores
+// cancellation is reported, not terminated.
 func (a *RemoteCacheAdapter) Stop(ctx context.Context) error {
 	a.stopOnce.Do(func() {
+		// At a stop no session mounts a volume that is being filled, so the
+		// fills are cancelled first: they would compete for the disk with the
+		// saves the exports' drain waits for, and would have only what is left
+		// of ctx to unwind in.
+		if a.fills != nil {
+			a.fills.abort(errServerShuttingDown)
+		}
 		a.exportsCut = !a.drainExports(ctx)
 		logPartPrefetchCounts(a.cache.PartPrefetchCounts())
 		a.close(errServerShuttingDown)
-		// The fills end with the integration's context, which close
-		// cancelled; the cache volume directory can't be given up
-		// before they have.
+		// The cache volume directory can't be given up before the fills have
+		// ended.
 		if a.fills != nil {
 			if err := a.fills.stop(ctx); err != nil {
 				a.stopErr = fmt.Errorf("cache volume fills did not stop: %w", err)

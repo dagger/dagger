@@ -18,6 +18,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/cachevolumedir"
+	"github.com/dagger/dagger/engine/remotecache"
 	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/dagger/dagger/engine/volumecopy"
 )
@@ -480,6 +481,62 @@ func TestCacheVolumeFillsEndWhenTheIntegrationStops(t *testing.T) {
 	require.NoError(t, r.err)
 	defer r.pin.Release()
 	require.True(t, r.pin.Created(), "the fill ended without the volume, and the step made it")
+}
+
+// The engine's stop cancels the fills before it waits for the exports: a fill
+// does not compete with them for the disk, and has the whole of the stop's time
+// to end in.
+func TestRemoteCacheStopCancelsTheFillsBeforeTheExportsEnd(t *testing.T) {
+	t.Parallel()
+	name := protocol.VolumeName{Key: "go-build", Platform: "linux/amd64"}
+	c, _ := savedCopy(t, name)
+	store, err := cachevolumedir.Open(t.TempDir(), cachevolumedir.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	shutdownCtx, shutdown := context.WithCancelCause(t.Context())
+	defer shutdown(nil)
+	srv := &Server{engineCache: newGCTestCache(t), shutdownCtx: shutdownCtx, cacheVolumeDir: store,
+		defaultPlatform: ocispecs.Platform{OS: "linux", Architecture: "amd64"}}
+	release, started := make(chan struct{}), make(chan struct{})
+	adapters := make(chan *RemoteCacheAdapter, 1)
+	require.NoError(t, srv.startRemoteCacheIntegration(&RemoteCacheIntegrationConfig{Run: func(ctx context.Context, a *RemoteCacheAdapter) error {
+		adapters <- a
+		_ = a.Export(ctx, protocol.Export{Roots: []uint64{goneNumber}}, nil, func(ctx context.Context, _ remotecache.Export) error {
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		})
+		<-ctx.Done()
+		return nil
+	}}))
+	adapter := <-adapters
+	within(t, started)
+	g := &fileGetter{gate: make(chan struct{})}
+	adapter.FillVolumes([]protocol.VolumeCopy{c}, g.get)
+
+	// The stop has no deadline, so it waits for the export as long as it lasts.
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.stopRemoteCacheIntegration(t.Context()) }()
+	require.NoError(t, adapter.fills.wait(shortContext(t, 5*time.Second)), "the fill ends while the export is in progress")
+	select {
+	case err := <-stopped:
+		t.Fatalf("the stop ended with its export in progress: %v", err)
+	default:
+	}
+
+	close(release)
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop did not end once its export did")
+	}
+	require.NoError(t, store.Close(), "nothing is reserved")
 }
 
 func shortContext(t *testing.T, d time.Duration) context.Context {
