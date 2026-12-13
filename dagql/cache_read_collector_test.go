@@ -2248,3 +2248,54 @@ func TestCallsWhoseInputsAreOneEntryLeaveNoRecord(t *testing.T) {
 		require.Len(t, h.onlyPlan(hook).Steps, 1, "inputs are compared by what they are, so one entry for two is no hazard")
 	})
 }
+
+// A function is given each input of its call by the ID the caller wrote, which
+// the cache resolved to a result when the call was made and may resolve to
+// another when the function passes the ID back, as the lowest result of the
+// class that can be served changes. The number the ID named stands for the
+// slot the call's reference resolved to, so the function's reads are found by
+// it either way.
+func TestTheNumberAnIDNamedStandsForTheSlotOfTheCallItWasResolvedTo(t *testing.T) {
+	t.Parallel()
+	// again is a result of the class of the one the ID resolved to, which an
+	// ID of the named result resolves to when the function passes it back
+	passedBack := func(named, again AnyResult) *ResultCallRef {
+		return &ResultCallRef{ResultID: uint64(resultID(again)), shared: again.cacheSharedResult(), named: resultID(named)}
+	}
+
+	t.Run("a slot", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		older := h.callObjectClassed(h.ctx, h.request("seeded", nil), 3, "one class")
+		ws := h.callObjectClassed(h.ctx, h.request("ws", nil), 3, "one class")
+		again := h.callObjectClassed(h.ctx, h.request("again", nil), 3, "one class")
+		require.NotEqual(t, resultID(older), resultID(ws))
+
+		hook := newReadHook("fn", older)
+		// the call's own reference resolved the ID of ws to older
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			req := h.request("contents", again, strArg("path", "a"))
+			req.Receiver = passedBack(ws, again)
+			h.call(ctx, req, 7)
+			return nil
+		}, refLiteralArg("in", h.byID(ws)))
+		plan := h.onlyPlan(hook)
+		require.Len(t, plan.Steps, 1, "the read through what the ID named")
+		require.Equal(t, ReadStepRef{Kind: ReadRefSlot, Index: 0}, plan.Steps[0].Receiver)
+	})
+
+	t.Run("a number that is another slot", func(t *testing.T) {
+		t.Parallel()
+		h := newCollectorTest(t)
+		a := h.published("a", 1)
+		b := h.published("b", 2)
+		req := h.request("fn", nil)
+		call := &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}
+		rc := newReadCollector(req, call, []sharedResultID{resultID(a), resultID(b)}, nil, nil)
+		require.NotNil(t, rc)
+		require.False(t, rc.nameAs(resultID(b), resultID(a)), "a number that is a slot already stands for no other")
+		require.True(t, rc.nameAs(resultID(a), resultID(a)), "a result is named by itself")
+		require.True(t, rc.nameAs(sharedResultID(1<<40), resultID(a)))
+		require.Equal(t, rc.refs[resultID(a)], rc.refs[sharedResultID(1<<40)])
+	})
+}
