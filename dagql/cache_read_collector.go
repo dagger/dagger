@@ -377,6 +377,12 @@ type ReadCollector struct {
 // the cache slots, and whose other inputs are nonRev, the answers of them
 // all, and inputs, the results of those that are results of the cache (0 for
 // one that is not), both in the order of ReadPlanCall.NonRevInputs.
+//
+// It is nil when two slots are one result, or an input that is not a slot is
+// the result of one: what the function reads through the second is recorded as
+// read through the first, and the record would answer a call that has two
+// results of the commit by what the first read. Inputs are compared by what they
+// are, so two of them may be one result.
 func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []sharedResultID, nonRev []string) *ReadCollector {
 	rc := &ReadCollector{
 		field:   req.Field,
@@ -393,13 +399,19 @@ func newReadCollector(req *CallRequest, call *ReadPlanCall, slots, inputs []shar
 		keys:    make(map[string]int),
 	}
 	for i, id := range slots {
-		if _, ok := rc.refs[id]; !ok {
-			rc.refs[id] = ReadStepRef{Kind: ReadRefSlot, Index: uint16(i)}
+		if _, ok := rc.refs[id]; ok {
+			slog.Debug("a module function's call leaves no read record: two of its slots are one result", "field", req.Field)
+			return nil
 		}
+		rc.refs[id] = ReadStepRef{Kind: ReadRefSlot, Index: uint16(i)}
 	}
 	for i, id := range inputs {
-		if _, ok := rc.refs[id]; id == 0 || ok {
+		if id == 0 {
 			continue
+		}
+		if _, ok := rc.refs[id]; ok {
+			slog.Debug("a module function's call leaves no read record: one of its inputs is a slot", "field", req.Field)
+			return nil
 		}
 		if _, ok := rc.inputs[id]; !ok {
 			rc.inputs[id] = uint16(i)
@@ -434,10 +446,23 @@ func resultCallRefID(ref *ResultCallRef) sharedResultID {
 	return sharedResultID(ref.ResultID)
 }
 
+// resultCallRefIDs are the numbers a plan may hold the result a reference
+// names by, in the order they are looked for: the number its ID named, when the
+// cache resolved that to another (ResultCallRef.named), which is the number a
+// function was given and passes back, and the number of the result it names.
+// Either is 0 when there is none.
+func resultCallRefIDs(ref *ResultCallRef) [2]sharedResultID {
+	if ref == nil {
+		return [2]sharedResultID{}
+	}
+	return [2]sharedResultID{ref.named, resultCallRefID(ref)}
+}
+
 func (rc *ReadCollector) refTaintedLocked(ref *ResultCallRef) bool {
-	if id := resultCallRefID(ref); id != 0 {
-		_, tainted := rc.refs[id]
-		return tainted
+	for _, id := range resultCallRefIDs(ref) {
+		if _, tainted := rc.refs[id]; tainted && id != 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -503,8 +528,12 @@ func (rc *ReadCollector) ofPlanLocked(ref *ResultCallRef) bool {
 	if _, _, ok := rc.placeLocked(ref); ok {
 		return true
 	}
-	_, reached := rc.reached[resultCallRefID(ref)]
-	return reached
+	for _, id := range resultCallRefIDs(ref) {
+		if _, reached := rc.reached[id]; reached && id != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // takesPlanLocked reports whether the call is given a result of the plan: one
@@ -530,18 +559,19 @@ func (rc *ReadCollector) takesPlanLocked(req *CallRequest) bool {
 // returned it; or the call's input that is a result. tainted is whether the
 // result carries the commit.
 func (rc *ReadCollector) placeLocked(ref *ResultCallRef) (place ReadStepRef, tainted, ok bool) {
-	id := resultCallRefID(ref)
-	if id == 0 {
-		return ReadStepRef{}, false, false
-	}
-	if place, ok := rc.refs[id]; ok {
-		return place, true, true
-	}
-	if at, ok := rc.outputs[id]; ok {
-		return ReadStepRef{Kind: ReadRefStep, Index: at}, false, true
-	}
-	if at, ok := rc.inputs[id]; ok {
-		return ReadStepRef{Kind: ReadRefInput, Index: at}, false, true
+	for _, id := range resultCallRefIDs(ref) {
+		if id == 0 {
+			continue
+		}
+		if place, ok := rc.refs[id]; ok {
+			return place, true, true
+		}
+		if at, ok := rc.outputs[id]; ok {
+			return ReadStepRef{Kind: ReadRefStep, Index: at}, false, true
+		}
+		if at, ok := rc.inputs[id]; ok {
+			return ReadStepRef{Kind: ReadRefInput, Index: at}, false, true
+		}
 	}
 	return ReadStepRef{}, false, false
 }
@@ -696,7 +726,11 @@ func (c *Cache) standaloneReadRef(ctx context.Context, rc *ReadCollector, ref *R
 	if id != 0 {
 		rc.mu.Lock()
 		kept := rc.recipes[id]
-		_, reached := rc.reached[id]
+		reached := false
+		for _, named := range resultCallRefIDs(ref) {
+			_, ok := rc.reached[named]
+			reached = reached || (ok && named != 0)
+		}
 		rc.mu.Unlock()
 		if reached {
 			return nil, errReachesPlaced
@@ -767,7 +801,7 @@ func (c *Cache) checkReachesNoPlace(rc *ReadCollector, frame *ResultCall) error 
 			return visitFrame(ref.Call)
 		}
 		rc.mu.Lock()
-		placed := rc.ofPlanIDLocked(id)
+		placed := rc.ofPlanIDLocked(id) || (ref.named != 0 && rc.ofPlanIDLocked(ref.named))
 		_, clean := rc.clean[id]
 		rc.mu.Unlock()
 		switch {
@@ -1098,6 +1132,9 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		return
 	}
 	if !kept {
+		if identity && meta.HandleIdentity && hasEntry && shared.isObject {
+			rc.handThrough(req, shared)
+		}
 		return
 	}
 
@@ -1192,6 +1229,101 @@ func (c *Cache) recordRead(ctx context.Context, rc *ReadCollector, req *CallRequ
 		if _, seen := rc.outputs[result]; !seen {
 			rc.outputs[result] = uint16(at)
 		}
+	}
+}
+
+// readStanding is what the plan holds a result as: the place of a result that
+// carries the commit, the step that returned it as the result of a frontier
+// read, its place as an input of the call, and whether a call the plan does not
+// make returned it from a result of the plan (reached).
+type readStanding struct {
+	tainted  bool
+	place    ReadStepRef
+	output   bool
+	outputAt uint16
+	input    bool
+	inputAt  uint16
+	reached  bool
+}
+
+func (st readStanding) held() bool { return st.tainted || st.output || st.input || st.reached }
+
+func (rc *ReadCollector) standingLocked(id sharedResultID) (st readStanding) {
+	if id == 0 {
+		return st
+	}
+	st.place, st.tainted = rc.refs[id]
+	st.outputAt, st.output = rc.outputs[id]
+	st.inputAt, st.input = rc.inputs[id]
+	_, st.reached = rc.reached[id]
+	return st
+}
+
+func (rc *ReadCollector) setStandingLocked(id sharedResultID, st readStanding) {
+	if st.tainted {
+		rc.refs[id] = st.place
+	}
+	if st.output {
+		rc.outputs[id] = st.outputAt
+	}
+	if st.input {
+		rc.inputs[id] = st.inputAt
+	}
+	if st.reached {
+		rc.reached[id] = struct{}{}
+	}
+}
+
+// handThrough gives the result a call that hands a handle through returned the
+// standing of the result its ID named. A function loads a result from an ID it
+// was given, and is handed the result of the ID's class that the cache picks,
+// which is the one the ID named only when no older result of the class
+// can be served: what it reads through that result is a read through the one
+// it named. A result the plan holds in another way already is two things, and
+// the function has no record.
+func (rc *ReadCollector) handThrough(req *CallRequest, to *sharedResult) {
+	var from readStanding
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.closed || rc.pinned != "" {
+		return
+	}
+	conflict := false
+	for _, args := range [][]*ResultCallArg{req.AuthoredArgs, req.Args} {
+		for _, arg := range args {
+			if arg == nil {
+				continue
+			}
+			literalRefers(arg.Value, func(ref *ResultCallRef) bool {
+				for _, id := range resultCallRefIDs(ref) {
+					if id == 0 {
+						continue
+					}
+					st := rc.standingLocked(id)
+					switch {
+					case !st.held():
+					case from.held() && st != from:
+						conflict = true
+					default:
+						from = st
+					}
+				}
+				return false
+			})
+		}
+	}
+	if conflict {
+		rc.pinLocked("a call handed a result through that the plan holds in two ways")
+		return
+	}
+	if !from.held() {
+		return
+	}
+	switch existing := rc.standingLocked(to.id); {
+	case !existing.held():
+		rc.setStandingLocked(to.id, from)
+	case existing != from:
+		rc.pinLocked("a call handed a result through that the plan holds in another way")
 	}
 }
 

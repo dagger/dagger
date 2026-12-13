@@ -693,6 +693,19 @@ collector only decides whether they leave the function a record
   result has: when the cache answers a derivation, the entry it returns keeps
   the frame of the call that made it first, which names the results of that
   call.
+- A function's process names a result by the number an ID gave it, and an ID
+  is resolved to the lowest-numbered usable result of its output class, which
+  can be an older one. The reference the cache makes of such an ID keeps the
+  number it named (`ResultCallRef.named`, runtime only), and the collector looks
+  a reference up by that number first and by the resolved one second. A call that
+  hands a handle through (`HandleIdentity`, as loading a result from its ID does)
+  gives the result it returns the place of the result its ID named
+  (`handThrough`), and pins the function when the plan holds that result in
+  another way.
+- Two slots that are one result, or an input that is also a slot, are no
+  slots the collector can tell apart: what is read through the second would
+  be recorded through the first. Such a call has no collector. Two inputs that
+  are one result are compared by what they are, so they are no hazard.
 - The steps are in the same order for the same reads, whatever order the calls
   returned in (`finish`): by depth, and by the digests of the steps within it.
 - Anything else the function does that a plan cannot make again pins the
