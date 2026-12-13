@@ -134,7 +134,16 @@ func (l *Loader) externalSDKForModule(
 		return nil, fmt.Errorf("failed to load sdk module %q: %w", sdk.Source, err)
 	}
 
-	return newModuleSDK(ctx, query, sdkMod, dagql.ObjectResult[*core.Directory]{}, sdk.Config)
+	loaded, err := newModuleSDK(ctx, query, sdkMod, dagql.ObjectResult[*core.Directory]{}, sdk.Config)
+	if err != nil {
+		return nil, err
+	}
+	// The SDK module's files are not in the module's context directory, so
+	// the module's implementation digest takes them from here.
+	if err := dag.Select(ctx, sdkModSrc, &loaded.externalDigest, dagql.Selector{Field: "digest"}); err != nil {
+		return nil, fmt.Errorf("failed to digest sdk module %q: %w", sdk.Source, err)
+	}
+	return loaded, nil
 }
 
 func (l *Loader) namedSDK(

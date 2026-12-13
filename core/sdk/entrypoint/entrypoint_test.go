@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/core/modules"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +62,25 @@ func TestClassifySource(t *testing.T) {
 		require.NoError(t, err, source)
 		require.Equal(t, want, got, source)
 	}
+}
+
+// An entrypoint inside the module has no external directory: the module's
+// context directory holds it.
+func TestExternalDirectoryIsNoneForPathsInsideTheModule(t *testing.T) {
+	t.Parallel()
+
+	for _, source := range []string{".", "./entrypoint", "entrypoint", "internal/dagger/entrypoint"} {
+		src := &core.ModuleSource{Entrypoint: &modules.ModuleEntrypointConfig{Kind: modules.ModuleEntrypointKindDang, Source: source}}
+		directory, external, err := ExternalDirectory(t.Context(), nil, src)
+		require.NoError(t, err, source)
+		require.False(t, external, source)
+		require.Nil(t, directory.Self(), source)
+	}
+
+	directory, external, err := ExternalDirectory(t.Context(), nil, &core.ModuleSource{})
+	require.NoError(t, err)
+	require.False(t, external, "a source without an entrypoint")
+	require.Nil(t, directory.Self())
 }
 
 func TestFunctionArgsJSON(t *testing.T) {

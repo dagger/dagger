@@ -106,6 +106,28 @@ func IsLocalSource(ctx context.Context, src *core.ModuleSource) (bool, error) {
 	return kind == sourceKindLocal, err
 }
 
+// ExternalDirectory returns the entrypoint directory when entrypoint.source
+// names one outside the module's context directory: a module reference or an
+// address. Its files are part of the module's implementation, though its
+// context holds none of them. For a path inside the module, which its context
+// holds, it returns false.
+func ExternalDirectory(
+	ctx context.Context,
+	dag *dagql.Server,
+	src *core.ModuleSource,
+) (dagql.ObjectResult[*core.Directory], bool, error) {
+	var directory dagql.ObjectResult[*core.Directory]
+	if src.Entrypoint == nil {
+		return directory, false, nil
+	}
+	kind, err := classifySource(ctx, src, src.Entrypoint.Source)
+	if err != nil || kind == sourceKindLocal {
+		return directory, false, err
+	}
+	directory, err = resolveSourceDirectory(ctx, dag, src, src.Entrypoint.Source)
+	return directory, err == nil, err
+}
+
 // FindConfigFile finds the file called name that governs the entrypoint
 // source, the way Dang finds a dang.toml: the nearest one in the entrypoint
 // directory or above it, but never above the module directory. It returns the
