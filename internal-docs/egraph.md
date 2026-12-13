@@ -429,6 +429,7 @@ This removes a materialized result from the graph when ownership drains to zero.
 
 It:
 
+- removes the read terms the result is the target of (see "Read Index")
 - removes result-term associations
 - removes exact digest indexes recorded for the result
 - for broadly indexed imported results, also scans affected output classes to
@@ -447,7 +448,8 @@ or change ownership timing.
 This is maintenance rather than hot-path lookup, but it matters.
 
 A class ends when its last use goes (no live term takes it as an input or
-gives it as an output, and no entry names it as an output class), when a
+gives it as an output, no read term takes it as an input, and no entry names
+it as an output class), when a
 union joins it into another, or when it was made and never used. The cache
 keeps each class's uses as terms and entries name it
 (`dagql/cache_eqclass_uses.go`), and the operation that ends a class notes it.
@@ -621,6 +623,34 @@ That last step is the actual congruence-closure behavior.
 
 This is why the implementation is more than "union-find over digests." The term
 repair step is what propagates "equivalent inputs imply equivalent outputs."
+
+## Read Index
+
+`dagql/cache_reads.go` keeps what a module function's calls read, so that a
+call can be answered again at another commit of its module. It sits beside the
+e-graph and uses its classes, and its terms are **not** `egraphTerm`s.
+
+- A `ReadPlan` is the steps a function reads by, in order, with its
+  arguments as the caller wrote them. Its digest is of the steps alone, so a
+  function that reads the same way at every commit has one plan.
+- A `ReadTerm` ties the result a call returned (its target) to a plan and to
+  eq-classes: those of the call's non-revision inputs and of what each frontier
+  step returned (the answers).
+- A base (`BaseSelfDigest`) keeps at most `maxReadPlansPerBase` plans, the ones
+  used last, by the same `boundedBucket` rule other candidate lists use. A plan
+  leaves when the bound drops it, or with its last term.
+- Each term is indexed under a key for every count of its answers from none to
+  all, so a plan being made again is checked step by step, and the last step
+  finds the terms. Lookups only read, so a reader holding `egraphMu` for
+  reading may use them.
+- A term uses the class of each of its inputs (`egraphUses`), so no class it
+  names is freed while it is indexed. A union that joins a class a term names
+  into another re-keys the term (`joinReadTermsLocked`), and unions nothing:
+  two terms that came to share a key are two answers, and their targets'
+  classes stay apart. This is why the terms are not e-graph terms, which
+  congruence closure would merge.
+- A term leaves with its target (`removeResultFromEgraphLocked`). The index
+  is in memory only, and is counted in `CacheMetadataEstimate.ReadIndexBytes`.
 
 ## Why Input Provenance Exists
 
